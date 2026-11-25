@@ -209,6 +209,10 @@ pub enum VoiceReport {
     /// report: the call's actor checks it against the organisation's own destinations before anything
     /// rings.
     Transfer(TransferRequest),
+    /// The bot asks for a new call to be placed, and is waiting on the answer. Untrusted like every report:
+    /// the call's actor checks it against the organisation's own destinations, exactly as a transfer is,
+    /// before anything is placed.
+    Originate(OriginateRequest),
     /// The bot says it is ready for a call it was told about before the call was answered, naming the
     /// instance that is to take the media connection when it has one. Only ever made by
     /// [`VoiceSessions::ready`], which has checked the session is one being prepared and the address is
@@ -258,25 +262,30 @@ pub enum TransferAnswer {
     },
 }
 
-/// Where a transfer's answer goes: the bot's request, held open until the transfer is settled.
+/// Where a bot's request is answered: held open until its answer is known.
 ///
 /// One answer and no more: the first [`Self::answer`] takes the channel, so a second is dropped rather
 /// than reaching a request that has already been answered. Dropped unanswered — the call ended, the block
 /// it was asked from was left — the waiting request learns that from the channel closing, and is never
 /// left to time out on its own.
-#[derive(Clone, Default)]
-pub struct TransferReply(Arc<Mutex<Option<tokio::sync::oneshot::Sender<TransferAnswer>>>>);
+pub struct Reply<Answer>(Arc<Mutex<Option<tokio::sync::oneshot::Sender<Answer>>>>);
 
-impl TransferReply {
+/// Where a transfer's answer goes.
+pub type TransferReply = Reply<TransferAnswer>;
+
+/// Where a bot's request for a new call is answered.
+pub type OriginateReply = Reply<OriginateAnswer>;
+
+impl<Answer> Reply<Answer> {
     /// A reply, and the receiver the waiting request reads its answer from.
-    pub fn new() -> (Self, tokio::sync::oneshot::Receiver<TransferAnswer>) {
+    pub fn new() -> (Self, tokio::sync::oneshot::Receiver<Answer>) {
         let (sender, receiver) = tokio::sync::oneshot::channel();
         (Self(Arc::new(Mutex::new(Some(sender)))), receiver)
     }
 
     /// Answer the request, once. Whether this was the answer that reached it: `false` when it had already
     /// been answered or nobody is waiting any more.
-    pub fn answer(&self, answer: TransferAnswer) -> bool {
+    pub fn answer(&self, answer: Answer) -> bool {
         let sender = self
             .0
             .lock()
@@ -286,20 +295,68 @@ impl TransferReply {
     }
 }
 
-impl std::fmt::Debug for TransferReply {
+impl<Answer> Clone for Reply<Answer> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<Answer> Default for Reply<Answer> {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(None)))
+    }
+}
+
+impl<Answer> std::fmt::Debug for Reply<Answer> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("TransferReply")
+        formatter.write_str("Reply")
     }
 }
 
 /// Two replies are the same reply when they reach the same request.
-impl PartialEq for TransferReply {
+impl<Answer> PartialEq for Reply<Answer> {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
-impl Eq for TransferReply {}
+impl<Answer> Eq for Reply<Answer> {}
+
+/// A bot's request for a new call: a callback, "I will call them for you". Where it goes is named exactly as
+/// a transfer's is, one of the organisation's destinations or a number; what the new call's bot is for is the
+/// bot's own words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OriginateRequest {
+    pub to: TransferAsked,
+    /// What the bot on the new call is for, as the brief of a call placed through the API says it.
+    pub instructions: String,
+    pub reply: OriginateReply,
+}
+
+/// What a bot's request for a new call is answered with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OriginateAnswer {
+    /// The call was accepted and is being placed under this id, which is the id its record is written under.
+    Placed { call_id: String },
+    /// No call was placed, and the call asking is untouched. `code` is the machine-readable reason.
+    Refused {
+        code: &'static str,
+        message: String,
+        kind: OriginateRefusal,
+    },
+}
+
+/// What kind of refusal an originate was, which decides the status it is answered with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OriginateRefusal {
+    /// The organisation does not allow it: an unlisted name, a mode, a number while any number is off, a
+    /// number the outbound flow will not place.
+    NotAllowed,
+    /// The organisation is at one of its limits, and a call may be asked for again after `retry_after_secs`.
+    Limit { retry_after_secs: u64 },
+    /// This PBX cannot place a call just now.
+    Unavailable,
+}
 
 /// One live session: whose call it is, which bot it was minted for, what that bot is told, and where a
 /// report goes.
@@ -370,7 +427,9 @@ impl VoiceReport {
         match self {
             Self::Finished | Self::Failed { .. } => true,
             Self::Accept | Self::Decline { .. } => kind == SessionKind::Consult,
-            Self::Chose { .. } | Self::Transfer(_) => kind == SessionKind::Call,
+            Self::Chose { .. } | Self::Transfer(_) | Self::Originate(_) => {
+                kind == SessionKind::Call
+            }
             // Never a bot's to send: [`VoiceSessions::ready`] makes it.
             Self::Ready { .. } => false,
         }

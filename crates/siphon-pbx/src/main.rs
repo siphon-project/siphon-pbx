@@ -1040,6 +1040,8 @@ async fn serve(
                 siphon_pbx_core::originate::RATE_WINDOW,
             );
             let slot = Arc::new(siphon_pbx_control::originate::ControlSlot::default());
+            // Where a call's actor finds the originator, which is built from these services and so set below.
+            let originate_slot = Arc::new(siphon_pbx_control::originate::OriginateSlot::default());
             let services = Services {
                 recordings: Arc::new(siphon_pbx_control::recordings::DatabaseRecordings::new(
                     database.clone(),
@@ -1130,6 +1132,7 @@ async fn serve(
                 // is not any one call's own state, and a pickup is one call reaching another.
                 ringing: Arc::new(siphon_pbx_control::ringing::RingingCalls::new()),
                 call_limits: Arc::clone(&call_limits),
+                originate: Arc::clone(&originate_slot),
                 // The same control connection every call arrives on, so a warm transfer's consult is one of
                 // this application's channels and can be bridged to the caller.
                 placer: Arc::new(siphon_pbx_control::originate::LivePlacer::new(Arc::clone(
@@ -1155,6 +1158,8 @@ async fn serve(
                 call_limits,
             );
             originate = Some(Arc::new(originator.clone()));
+            // A voice bot's request for a call back reaches this same originator, so the API's limits count it.
+            originate_slot.set(Arc::new(originator.clone()));
             Some(tokio::spawn(supervisor::supervise(
                 settings,
                 services,

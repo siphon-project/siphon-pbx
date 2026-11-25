@@ -52,6 +52,14 @@ pub trait CallHistory: Send + Sync + 'static {
         transfer: &'a audit::VoiceBotTransfer<'a>,
     ) -> AuditFuture<'a>;
 
+    /// Write a call a voice bot asked this PBX to place, whether it was placed or refused, into the audit
+    /// log of the call's organisation. See `siphon_pbx_core::audit::record_voice_bot_originate`.
+    fn record_originate<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        originate: &'a audit::VoiceBotOriginate<'a>,
+    ) -> AuditFuture<'a>;
+
     fn record<'a>(&'a self, call: &'a CallRecord) -> RecordFuture<'a>;
 
     /// Write a finished call this PBX placed because an API token asked it to, under the id the request
@@ -137,6 +145,18 @@ impl CallHistory for DatabaseHistory {
             &self.database,
             tenant,
             transfer,
+        ))
+    }
+
+    fn record_originate<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        originate: &'a audit::VoiceBotOriginate<'a>,
+    ) -> AuditFuture<'a> {
+        Box::pin(audit::record_voice_bot_originate(
+            &self.database,
+            tenant,
+            originate,
         ))
     }
 

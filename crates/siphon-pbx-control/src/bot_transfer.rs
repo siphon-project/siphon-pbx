@@ -129,6 +129,100 @@ pub fn authorise(
     }
 }
 
+/// Where the organisation's outbound flow sends a number a bot asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboundRoute {
+    pub trunks: Vec<siphon_pbx_flow::ids::TrunkId>,
+    /// The number as the flow wrote it for the carrier.
+    pub number: String,
+    pub caller_id: siphon_pbx_flow::model::CallerId,
+    pub ring_secs: u16,
+}
+
+/// What is done about a number that is one of the emergency services' by the organisation's own number plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Emergency {
+    /// Refused before the flow is asked, whatever the flow would do: a call placed by a program to the
+    /// emergency services, on a line a person may then not be on, is not something any flow may permit. How a
+    /// call placed through the API is treated, and a bot's callback with it.
+    Refuse,
+    /// Left to the flow, as a transfer to a number always has been.
+    LeaveToTheFlow,
+}
+
+/// What the organisation's outbound flow does with a number a bot asked for, before anything is placed:
+/// **the one place a bot's transfer to a number and a bot's callback are both put to the flow**, so a
+/// number the flow will not place is refused alike for both. Placed as no extension's call, the
+/// organisation's flow.
+pub async fn route_a_number_out(
+    resolver: &dyn crate::resolve::FlowResolver,
+    tenant: &siphon_pbx_core::TenantId,
+    number: &str,
+    caller_number: &str,
+    emergency: Emergency,
+    now: jiff::Timestamp,
+) -> Result<OutboundRoute, Refused> {
+    let flow = match resolver.outbound_flow(tenant, None, now).await {
+        Ok(Some(flow)) => flow,
+        Ok(None) => {
+            return Err(Refused::new(
+                "no_outbound_flow",
+                "the organisation has no published outbound flow to place the call through",
+            ));
+        }
+        Err(error) => {
+            tracing::error!(
+                organisation = %tenant,
+                %error,
+                "the organisation's outbound flow could not be read for a voice bot's call"
+            );
+            return Err(Refused::new(
+                "not_available",
+                "the organisation's outbound flow could not be read",
+            ));
+        }
+    };
+    if emergency == Emergency::Refuse
+        && siphon_pbx_flow::directory::Directory::number_plan(flow.directory.as_ref()).is_some_and(
+            |plan| {
+                siphon_pbx_flow::numbers::read(plan, number).destination
+                    == siphon_pbx_flow::numbers::Destination::Emergency
+            },
+        )
+    {
+        return Err(Refused::new(
+            "emergency_number",
+            "a voice bot may not place a call to the emergency services",
+        ));
+    }
+    match crate::transfer_route::route_a_transfer_out(
+        resolver,
+        tenant,
+        &flow.flow,
+        flow.directory.as_ref(),
+        number,
+        caller_number,
+        now,
+    )
+    .await
+    {
+        crate::transfer_route::Routed::OutThroughTrunks {
+            trunks,
+            number,
+            caller_id,
+            ring_secs,
+        } => Ok(OutboundRoute {
+            trunks,
+            number,
+            caller_id,
+            ring_secs,
+        }),
+        crate::transfer_route::Routed::NotPlaced { why } => {
+            Err(Refused::new("outbound_flow_refuses", why))
+        }
+    }
+}
+
 /// The address a REFER names for a number: a `tel:` URI (RFC 3966), since the caller's side places the
 /// call itself and the number is all it needs.
 pub fn tel_uri(number: &str) -> String {

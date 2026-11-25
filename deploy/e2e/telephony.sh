@@ -9470,6 +9470,176 @@ invites="$(cat "$work"/carrier/carrier_busy_uas_*_messages.log 2>/dev/null | tr 
 api_call PUT /organisation/outbound-flow \
   "$(jq -cn --arg flow "$outbound_flow" '{flow_id: $flow}')" >/dev/null
 fi
+if step 3 "a voice bot places a call back while it holds a call: it rings the destination, the same bot serves it, the first call is untouched, and a destination or number not allowed is refused"; then
+# **A bot asks for a new call; the organisation decides, and the PBX places it.** The stub bot, serving a caller's
+# call, posts `POST /voice/sessions/{token}/originate` (its own session route, authenticated by its secret like a
+# report) for a destination the organisation lists with the mode `cold`, for one that lists only `warm` and
+# `refer`, and for a number while "any number" is off. What is proven on the wire and in the stub's own summary
+# of what it was answered, never in a log: the callback left by the trunk the outbound flow names (the digest
+# carrier of the step above, which answers it), the same bot was dialled for it on a session of its own and
+# spoke to the called party, the caller's own call stayed up beside it and ended only when its bot finished, and
+# the history keeps both, the new one naming the call that asked.
+[ -n "${originate_trunk:-}" ] && [ -n "${originate_flow:-}" ] ||
+  fail "the call placed through the API step above did not leave the digest trunk and its outbound flow"
+cp "$here/stub_bot.py" "$work/scenarios/stub_bot.py"
+cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
+cp "$here/invite_voice_bot_uac.xml" "$work/scenarios/invite_voice_bot_uac.xml"
+sed -e "s#CARRIER_PASSWORD#$originate_password#" "$here/carrier_challenges_uas.xml" \
+  >"$work/carrier/carrier_challenges_uas.xml"
+configure_stub_bots
+api_call PUT /organisation/outbound-flow \
+  "$(jq -cn --arg flow "$originate_flow" '{flow_id: $flow}')" >/dev/null
+# `callback` lists cold, which is what lets a bot ring it; `lobby` lists only the ways a caller is handed on, so a
+# bot may not ring it back; "any number" is off, so a bot may not name one.
+api_call PUT /settings/transfer-destinations '{
+  "destinations": [
+    {"name": "callback", "description": "The person who asked to be called back",
+     "target": {"number": "+15550130"}, "modes": ["cold"]},
+    {"name": "lobby", "description": "The front desk line",
+     "target": {"number": "+15550131"}, "modes": ["warm", "refer"]}
+  ],
+  "allow_any_number": false}' |
+  jq -e '.allow_any_number == false and (.destinations | length) == 2' >/dev/null ||
+  fail "the organisation's destinations for a call back were not set"
+callback_flow="$(publish_flow "$(jq -cn --arg bot "$bot_id" '{
+  name: "Bot that calls back",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550156"]}},
+    {id: "talk", position: {x: 200, y: 0}, block: {type: "voice_bot", bot: $bot,
+      instructions: "Help the caller, and call someone back if they ask.", max_secs: 60}},
+    {id: "done", position: {x: 400, y: 0}, block: {type: "hang_up"}},
+    {id: "no-bot", position: {x: 400, y: 100}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "talk"},
+    {from: "talk", port: "completed", to: "done"},
+    {from: "talk", port: "unavailable", to: "no-bot"}
+  ]
+}')")"
+
+rm -f "$work"/carrier/carrier_challenges_uas_*_messages.log
+carrier_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" --volume "$work/carrier:/carrier" --workdir /carrier \
+  "$sipp_image" -sf /carrier/carrier_challenges_uas.xml \
+  -i "$stack_address" -p 5093 -mi "$stack_address" -mp 6193 -m 10 -timeout 180s -trace_msg)"
+# Two connections to this one bot: the caller's, which asks, and the call it asked for.
+bot_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+  python /scenarios/stub_bot.py --host "$stack_address" --port "$BOT_PORT" \
+  --pbx "http://$stack_address:8080" --secret "$bot_secret" \
+  --finish --listen-secs 2 --linger-secs 1 --calls 2 --originate-hold-secs 10 \
+  --originate '[{"destination": "callback", "instructions": "Call them back about the order."},
+    {"destination": "lobby", "instructions": "Not allowed."},
+    {"number": "+15550133", "instructions": "Not allowed either."}]')"
+listening=""
+for _ in $(seq 40); do
+  if [ "$(said "$bot_container" "is listening on")" -ge 1 ]; then
+    listening=1
+    break
+  fi
+  sleep 0.25
+done
+[ -n "$listening" ] || fail "the stub bot did not start listening"
+call_id="e2e-bot-callback-$run@example.invalid"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_voice_bot_uac.xml -i "$stack_address" -p 5310 -mi "$stack_address" -mp 6310 \
+  -s +15550156 -cid_str "$call_id" \
+  -m 1 -timeout 90s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$bot_container" 2>&1 | tail -n 30 >&2
+  docker rm --force "$bot_container" "$carrier_container" >/dev/null 2>&1 || true
+  fail "the call a voice bot asked for a call back on was not carried to its end by the bot"
+fi
+timeout 60 docker wait "$bot_container" >/dev/null 2>&1 || true
+docker logs "$bot_container" >"$work/bot-$call_id.log" 2>&1 || true
+docker rm --force "$bot_container" >/dev/null 2>&1 || true
+bot_container=""
+docker rm --force "$carrier_container" >/dev/null 2>&1 || true
+carrier_container=""
+received="$(cat "$work"/carrier/carrier_challenges_uas_*_messages.log 2>/dev/null | tr -d '\r' || true)"
+served="$(sed -n 's/^served: //p' "$work/bot-$call_id.log")"
+[ "$(wc -l <<<"$served")" = 2 ] || {
+  cat "$work/bot-$call_id.log" >&2
+  fail "the stub bot served $(wc -l <<<"$served") calls, not the caller's and the call back"
+}
+asking="$(jq -c 'select(.originates != null)' <<<"$served")"
+called_back="$(jq -c 'select(.originates == null)' <<<"$served")"
+[ -n "$asking" ] && [ -n "$called_back" ] || fail "one of the two calls asked and the other did not: $served"
+
+# **What the bot was answered.** The listed destination placed (`202` and the new call's id); the one that does
+# not list `cold` and the number while any number is off, each `403` with its reason. The refusals are the
+# positive control's partners: the same route and the same bot, one request to the next.
+placed_id="$(jq -r '.originates[0].body.placed' <<<"$asking")"
+jq -e '.originates | (map(.status) == [202, 403, 403])
+  and (.[0].body.placed | test("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"))
+  and .[1].body.refused == "mode_not_allowed" and .[2].body.refused == "any_number_not_allowed"' \
+  <<<"$asking" >/dev/null || fail "the bot was not answered as a call back is: $asking"
+
+# **The first call was untouched**: its caller's scenario ended only on the BYE the PBX sends once the bot
+# reported (the step passed above), the bot heard the caller before and after asking, and the record says the
+# bot's own report ended it.
+jq -e '.brief_status == 200 and .report_status == 204 and .audio_frames_in > 25
+  and .audio_frames_in_after_originate > 5 and .audio_frames_out > 25' <<<"$asking" >/dev/null ||
+  fail "the call the bot asked from was disturbed by asking: $asking"
+record="$(call_record "$call_id")"
+jq -e --arg flow "$callback_flow" '.flow_id == $flow and .final_code == 200
+  and (.trace | any(.node == "talk" and .step == "left" and .port == "completed"))
+  and (.voice_bots | length == 1)' <<<"$record" >/dev/null ||
+  fail "the call the bot asked from was kept as $record"
+
+# **The call it asked for**: the carrier was rung at the destination's own number, which the bot never saw, by
+# the trunk's credential, presenting the outbound flow's number; and no carrier was rung for the two refusals.
+grep -qE "^INVITE sip:\+15550130@${stack_address//./\\.}(:5093)? SIP/2\.0\$" <<<"$received" ||
+  fail "the call back did not reach the trunk's carrier as a call to the destination's number: $received"
+grep -qE '^Authorization: Digest .*username="office-pbx"' <<<"$received" ||
+  fail "the call back did not answer the carrier's challenge with the trunk's credential: $received"
+grep -qE '^From: .*<sip:\+15550119@' <<<"$received" ||
+  fail "the call back did not present the number its outbound flow chose: $received"
+grep -q '^SIP/2.0 200 OK' <<<"$received" || fail "the carrier never took the call back: $received"
+[ "$(grep -cE '^INVITE sip:\+1555013[13]@' <<<"$received" || true)" = 0 ] ||
+  fail "a call was placed for a request the organisation does not allow: $received"
+# Served by the same bot, on a session of its own, with the words the asking bot gave, and spoken to.
+jq -e '.brief_status == 200 and .report_status == 204 and .brief.kind == "call"
+  and (.brief.instructions | contains("Call them back about the order"))
+  and .audio_frames_in > 25 and .audio_frames_out > 25' <<<"$called_back" >/dev/null ||
+  fail "the bot's view of the call back was $called_back"
+[ "$(jq -r '.target' <<<"$called_back" | grep -o 'session=[0-9a-f.]*')" != \
+  "$(jq -r '.target' <<<"$asking" | grep -o 'session=[0-9a-f.]*')" ] ||
+  fail "the call back was served on the session of the call that asked"
+
+# **The history shows both**, the new one filed under the id the bot was answered with, as placed by a voice
+# bot, and naming the call that asked; it ended answered, and the bot's finish hung it up.
+asking_sip_call_id="$(jq -r .sip_call_id <<<"$record")"
+callback_record=""
+for _ in $(seq 40); do
+  callback_record="$(api_call GET "/calls?limit=100" |
+    jq -c --arg id "$placed_id" '[.[] | select(.id == $id)] | .[0] // empty')"
+  [ -n "$callback_record" ] && break
+  sleep 1
+done
+[ -n "$callback_record" ] || fail "the call back is not in the call history under the id the bot was given"
+jq -e --arg sip "$asking_sip_call_id" --arg trunk "$originate_trunk" '.origin == "api"
+  and .api_token.name == "voice bot on call \($sip)" and .api_token.id == null
+  and .trunk_id == $trunk and .final_code == 200 and .dialled_number == "+15550130"
+  and .outcome.outcome == "dialled_out"
+  and (.trace | any(.step == "note" and (.text | contains("the voice bot on call \($sip) asked"))))' \
+  <<<"$callback_record" >/dev/null || fail "the call back was kept as $callback_record"
+# And the organisation's audit log: the bot as the actor, once placed and twice refused, naming the call.
+api_call GET "/audit?limit=30" | jq -e --arg sip "$asking_sip_call_id" '
+  [.[] | select(.actor_kind == "voice_bot")] as $bot
+  | ($bot | map(select(.action == "call.originated" and (.subject | contains($sip)))) | length) == 1
+  and ($bot | map(select(.action == "call.originate_refused" and (.subject | contains($sip)))) | length) == 2
+  and ($bot | all(.[]; (.subject | contains("15550130") | not)))' >/dev/null ||
+  fail "the bot's requests for a call were not audited as the bot's"
+printf '   (the bot placed %s through the trunk and was refused twice; the first call ran on to its own end)\n' \
+  "$placed_id"
+
+# Put back: the outbound flow the rest of this run published, and no destinations.
+api_call PUT /organisation/outbound-flow \
+  "$(jq -cn --arg flow "$outbound_flow" '{flow_id: $flow}')" >/dev/null
+api_call PUT /settings/transfer-destinations '{"destinations": [], "allow_any_number": false}' >/dev/null
+fi
 if step 3 "a recorded call joined to a plain-RTP carrier: the recording carries on across the bridge as a second part, and both parts hold audio"; then
 # **THE STEP THIS FEATURE EXISTS FOR.** A recording is attached to the media engine's session for a call,
 # and bridging a second party onto an answered caller REPLACES that session: siphon-sip mints a fresh

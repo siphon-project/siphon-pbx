@@ -1575,6 +1575,43 @@ only while the call is at the voice block the session was opened for.
 - **A call placed through the API** (`destination.voice_bot`) is driven without a flow, and its bot's
   transfer is refused (`not_yet_supported_on_placed_calls`) rather than left unanswered.
 
+### A voice bot places a call back
+
+`POST /voice/sessions/{token}/originate {destination | number, instructions}`: the bot, on a caller's call,
+asks the PBX to place a new call ("I will call them for you"). Authenticated exactly as a report and a transfer
+are (the session token and that session's bot's own secret; any miss, and a session that is no longer live, is
+the same bare `404`). Answered at once, never held open, and **the call it was asked from is untouched
+whichever way it is answered**: nothing is sent to it.
+
+- **Authorised by the transfer's own check**, `bot_transfer::authorise`, in the call's actor, against the
+  organisation's destinations read when the bot asks and the voice block's subset of them, and a number
+  against `allow_any_number` and the organisation's outbound flow (`bot_transfer::route_a_number_out`, the one
+  function a transfer to a number uses too). It asks for the mode **`cold`**: a callback is a call the PBX
+  places itself through the organisation's trunks, which is what `cold` already says an administrator allows
+  for a destination, and the model has no mode of its own for it. So a destination that lists only `warm` or
+  `refer` may not be rung back, and one that is an extension, a ring or a queue is refused `not_a_number`
+  because the originator calls a number out. The emergency services are refused whatever the flow says.
+- **Placed by the one originator** the API places calls with (`Originate::place`), so the same limits count it
+  (five at once and twenty a minute by default, shared with `POST /api/v1/calls` and with a bot's transfer to a
+  number). The new call is a `destination.voice_bot` call of **the same bot**, with `instructions` as its brief's
+  instructions and the organisation's destinations in its context as any API-placed bot call has them, on a
+  voice session of its own. A call placed through the API cannot itself ask for a call back or transfer yet
+  (`not_yet_supported_on_placed_calls`).
+- **Answers**: `202 {placed: <call id>}`, the id the new call's record is written under. `403 {refused,
+  message}` for what the organisation does not allow (`unknown_destination`, `mode_not_allowed`,
+  `any_number_not_allowed`, `not_a_number`, `outbound_flow_refuses`, `no_outbound_flow`, `emergency_number`,
+  `not_on_a_consult`), as the transfer route answers `403`. `429 {refused: at_capacity | rate_limited,
+  retry_after_secs}` with `Retry-After`, as `POST /api/v1/calls` answers its limits. `422 {refused: invalid}` for
+  a body that cannot be read (both or neither of `destination` and `number`, instructions over the longest a
+  block may give). `503 {refused}` where this PBX cannot place a call just now. The route is the bot's and is
+  not in the OpenAPI document, as the other session routes are not.
+- **Recorded**: the new call's record is written under that id as a call placed through the API, with no token
+  and the name `voice bot on call <SIP Call-ID of the call that asked>`, and its path opens with a note naming
+  the call. The calls table has no parent-call column, so that name and the note are the link. The
+  organisation's audit log has one entry per request with the bot as the actor: `call.originated` for one that
+  was placed and `call.originate_refused` for one that was not, subject `<name or number> asked by the voice
+  bot on call <SIP Call-ID>[: <reason>]`, never where a named destination leads.
+
 ## Data
 
 - **Postgres** holds configuration, flows and their versions, CDRs with path traces, voicemail

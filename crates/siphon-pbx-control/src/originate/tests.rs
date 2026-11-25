@@ -45,7 +45,7 @@ fn request(destination: Destination) -> Request {
         tenant: tenant(),
         to: "+15550100".to_owned(),
         destination,
-        token: grant(),
+        requested_by: siphon_pbx_core::originate::Requester::Token(grant()),
     }
 }
 
@@ -132,6 +132,10 @@ struct FakeResolver {
     context_asks: Mutex<Vec<TenantId>>,
     /// The extension each read of the outbound flow was made for, in order: `None` for a call placed from none.
     flow_asks: Mutex<Vec<Option<String>>>,
+    /// What each organisation's bot is told of its transfer destinations, by organisation. Nothing for one
+    /// that is not here.
+    transfers:
+        std::collections::HashMap<TenantId, siphon_pbx_core::transfer_destinations::TransferBrief>,
 }
 
 impl FakeResolver {
@@ -142,6 +146,7 @@ impl FakeResolver {
             bot_audio: siphon_pbx_core::voice_bot_audio::AudioSettings::default(),
             context_asks: Mutex::new(Vec::new()),
             flow_asks: Mutex::new(Vec::new()),
+            transfers: std::collections::HashMap::new(),
         }
     }
 }
@@ -318,6 +323,7 @@ impl FlowResolver for FakeResolver {
             .unwrap_or_else(PoisonError::into_inner)
             .push(tenant.clone());
         let tenant = tenant.clone();
+        let transfer = self.transfers.get(&tenant).cloned().unwrap_or_default();
         Box::pin(async move {
             Ok(siphon_pbx_core::call_context::ContextSources {
                 organisation: siphon_pbx_core::call_context::OrganisationContext {
@@ -329,7 +335,7 @@ impl FlowResolver for FakeResolver {
                 },
                 dialling_plan: None,
                 trunk: None,
-                transfer: siphon_pbx_core::transfer_destinations::TransferBrief::default(),
+                transfer,
             })
         })
     }
@@ -347,6 +353,14 @@ impl CallHistory for FakeHistory {
         _transfer: &'a siphon_pbx_core::audit::VoiceBotTransfer<'a>,
     ) -> crate::history::AuditFuture<'a> {
         // A placed call's flow is not given a voice bot in these tests, so nothing here asks to transfer.
+        Box::pin(async { Ok(()) })
+    }
+
+    fn record_originate<'a>(
+        &'a self,
+        _tenant: &'a TenantId,
+        _originate: &'a siphon_pbx_core::audit::VoiceBotOriginate<'a>,
+    ) -> crate::history::AuditFuture<'a> {
         Box::pin(async { Ok(()) })
     }
 
@@ -906,7 +920,7 @@ async fn a_call_to_a_bot_leaves_through_the_outbound_flows_trunk_and_ends_when_t
         "the outbound flow version that routed it"
     );
     assert_eq!(origination.id, CALL_ID);
-    assert_eq!(origination.token, ApiTokenId::new(TOKEN));
+    assert_eq!(origination.token, Some(ApiTokenId::new(TOKEN)));
     assert_eq!(origination.token_name, "Backend");
     assert_eq!(origination.trunk.as_deref(), Some(FIRST_TRUNK));
     assert_eq!(
@@ -1824,5 +1838,166 @@ fn what_a_placed_call_says_on_the_rail_reaches_its_driver() {
             channel
         ),
         None
+    );
+}
+
+/// **A call a voice bot asked for is the bot's, not a token's, and names the call that asked.** It is
+/// placed as an API-placed bot call is: the same bot is handed the answered call, its brief says what the
+/// asking bot said it is for, and carries the call's own organisation's destinations and nobody else's. Its
+/// record has no token and says which call asked, in its trace and in the name it is filed under.
+#[tokio::test]
+async fn a_call_a_voice_bot_asked_for_names_the_call_that_asked_and_briefs_only_its_own_organisations_destinations()
+ {
+    use siphon_pbx_core::transfer_destinations::{BriefDestination, TransferBrief, TransferMode};
+    let brief_of = |name: &str| TransferBrief {
+        destinations: vec![BriefDestination {
+            name: name.into(),
+            description: format!("the {name} line"),
+            modes: vec![TransferMode::Cold],
+        }],
+        any_number: false,
+    };
+    let mut resolver = FakeResolver::new(Some(outbound(&[FIRST_TRUNK])));
+    resolver.bot = Some(BotContext::Organisation);
+    resolver.transfers.insert(tenant(), brief_of("support"));
+    resolver
+        .transfers
+        .insert(TenantId::new(OTHER_TENANT), brief_of("rival"));
+    let harness = harness(
+        resolver,
+        vec![Script::Placed {
+            first: vec![answered()],
+            on_hangup: vec![ended("bye", None)],
+            on_dial_out: Vec::new(),
+            report: None,
+        }],
+    );
+    let mut asked = to_the_bot();
+    asked.requested_by = siphon_pbx_core::originate::Requester::VoiceBot {
+        bot: siphon_pbx_core::VoiceBotId::new(BOT),
+        sip_call_id: "asking-call@example.invalid".to_owned(),
+    };
+    let context = &harness.context;
+    let read = async {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let placement = harness.placer.placements().pop().expect("placed");
+        let token = session_of(&placement).expect("a session");
+        let owner = SessionOwner {
+            tenant: tenant(),
+            bot: siphon_pbx_core::VoiceBotId::new(BOT),
+        };
+        let brief = harness
+            .voice_sessions
+            .brief(&token, &owner)
+            .expect("live while the call is");
+        harness
+            .voice_sessions
+            .report(&token, &owner, VoiceReport::Finished)
+            .expect("delivered");
+        (placement, brief)
+    };
+    let limits = Limits::new(5, 100, Duration::from_secs(60));
+    let permit = limits.admit(&tenant(), Instant::now()).expect("admitted");
+    let ((), (placement, brief)) = tokio::join!(drive(asked, context, permit), read);
+    // The same bot, handed the answered call on a session of its own.
+    assert_eq!(placement.bot.expect("a bot's leg").bot, BOT);
+    let brief = serde_json::to_value(&brief).expect("json");
+    assert_eq!(brief["instructions"], "Remind them of the appointment.");
+    assert_eq!(brief["kind"], "call");
+    let destinations = brief["context"]["destinations"]
+        .as_array()
+        .expect("the organisation's destinations");
+    assert_eq!(destinations.len(), 1, "{destinations:?}");
+    assert_eq!(destinations[0]["name"], "support");
+    assert!(
+        !brief.to_string().contains("rival"),
+        "another organisation's destination reached the brief: {brief}"
+    );
+    let records = harness
+        .history
+        .records
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let [(record, origination)] = records.as_slice() else {
+        panic!("one call recorded: {records:?}");
+    };
+    assert_eq!(origination.id, CALL_ID);
+    assert_eq!(origination.token, None, "no token asked");
+    assert_eq!(
+        origination.token_name,
+        "voice bot on call asking-call@example.invalid"
+    );
+    assert!(
+        notes(record)
+            .iter()
+            .any(|note| note.contains("the voice bot on call asking-call@example.invalid asked")),
+        "{:?}",
+        notes(record)
+    );
+}
+
+/// A call placed through the API cannot ask for another yet: it has no block to say which destinations its bot
+/// may use. The request is answered refused at once, so the bot is not left holding it, and the call goes on.
+#[tokio::test]
+async fn a_bot_on_a_call_placed_through_the_api_is_refused_a_call_back_and_its_call_goes_on() {
+    let harness = harness(
+        FakeResolver::new(Some(outbound(&[FIRST_TRUNK]))),
+        vec![Script::Placed {
+            first: vec![answered()],
+            on_hangup: vec![ended("bye", None)],
+            on_dial_out: Vec::new(),
+            report: None,
+        }],
+    );
+    let context = &harness.context;
+    let read = async {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let placement = harness.placer.placements().pop().expect("placed");
+        let token = session_of(&placement).expect("a session");
+        let owner = SessionOwner {
+            tenant: tenant(),
+            bot: siphon_pbx_core::VoiceBotId::new(BOT),
+        };
+        let (reply, answer) = siphon_pbx_core::voice_sessions::OriginateReply::new();
+        harness
+            .voice_sessions
+            .report(
+                &token,
+                &owner,
+                VoiceReport::Originate(siphon_pbx_core::voice_sessions::OriginateRequest {
+                    to: siphon_pbx_core::voice_sessions::TransferAsked::Number(
+                        "+15550142".to_owned(),
+                    ),
+                    instructions: "Call them back.".to_owned(),
+                    reply,
+                }),
+            )
+            .expect("delivered");
+        let answered = answer.await.expect("answered");
+        // Still up: it is the bot's own finish that ends it.
+        assert!(
+            harness.placer.verbs().is_empty(),
+            "{:?}",
+            harness.placer.verbs()
+        );
+        harness
+            .voice_sessions
+            .report(&token, &owner, VoiceReport::Finished)
+            .expect("delivered");
+        answered
+    };
+    let limits = Limits::new(5, 100, Duration::from_secs(60));
+    let permit = limits.admit(&tenant(), Instant::now()).expect("admitted");
+    let ((), answered) = tokio::join!(drive(to_the_bot(), context, permit), read);
+    assert!(
+        matches!(
+            answered,
+            siphon_pbx_core::voice_sessions::OriginateAnswer::Refused {
+                code: "not_yet_supported_on_placed_calls",
+                ..
+            }
+        ),
+        "{answered:?}"
     );
 }

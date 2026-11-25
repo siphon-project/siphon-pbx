@@ -138,9 +138,11 @@ pub struct Origination {
     /// The id the record is written under, chosen when the call was asked for: it is what the request was
     /// answered with, so the program that asked can find the call in the history once it is over.
     pub id: String,
-    /// The token that asked for it.
-    pub token: ApiTokenId,
-    /// Its name as it was then, so the record still says who asked once the token is revoked.
+    /// The token that asked for it; none for a call a voice bot asked for.
+    pub token: Option<ApiTokenId>,
+    /// Who asked, as it was then, so the record still says once the token is revoked: the token's name, or
+    /// `voice bot on call <Call-ID>` for the call a voice bot asked for, which is how that call is found from
+    /// the one that asked.
     pub token_name: String,
     /// The trunk the call left through, when it reached one.
     pub trunk: Option<String>,
@@ -530,7 +532,9 @@ async fn insert_row(
     let flow_id = row.flow_id.map(FlowId::as_str);
     let caller_extension = row.caller_extension.map(ExtensionId::as_str);
     let id = origination.map(|origination| origination.id.as_str());
-    let token = origination.map(|origination| origination.token.as_str());
+    let token = origination
+        .and_then(|origination| origination.token.as_ref())
+        .map(ApiTokenId::as_str);
     let token_name = origination.map(|origination| origination.token_name.as_str());
     // A flow names a trunk by whatever id it was drawn with, and one that is not a trunk's id names no trunk
     // rather than failing the whole record.

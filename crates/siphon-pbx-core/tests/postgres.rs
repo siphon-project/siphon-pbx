@@ -29427,7 +29427,7 @@ async fn a_call_placed_through_the_api_is_kept_with_its_token_and_trunk_and_read
         &placed_call(&tenant, "placed-1@siphon"),
         &Origination {
             id: id.clone(),
-            token: grant.id.clone(),
+            token: Some(grant.id.clone()),
             token_name: grant.name.clone(),
             trunk: Some(trunk.id.as_str().to_owned()),
         },
@@ -29486,7 +29486,7 @@ async fn a_call_placed_through_the_api_is_kept_with_its_token_and_trunk_and_read
         &placed_call(&tenant, "placed-2@siphon"),
         &Origination {
             id: crossed.clone(),
-            token: theirs.details.id.clone(),
+            token: Some(theirs.details.id.clone()),
             token_name: "Theirs".to_owned(),
             trunk: Some(their_trunk.id.as_str().to_owned()),
         },
@@ -29537,7 +29537,7 @@ async fn a_call_placed_through_the_api_is_kept_with_its_token_and_trunk_and_read
             &placed_call(&tenant, "placed-3@siphon"),
             &Origination {
                 id: "not-a-uuid".to_owned(),
-                token: second.details.id.clone(),
+                token: Some(second.details.id.clone()),
                 token_name: "Another".to_owned(),
                 trunk: None,
             },
@@ -33867,6 +33867,139 @@ async fn a_voice_bots_transfer_is_in_its_organisations_audit_log_under_the_bots_
             && entry.organisation.as_deref() == Some("Example Office")
     }));
     drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
+/// A call a voice bot asked for is in its organisation's audit log under the bot's name, placed or refused,
+/// and nowhere else; and the record of the call it asked for carries no token, names the call that asked, and
+/// is still a placed call (outbound, as the call history files one).
+#[tokio::test]
+async fn a_call_a_voice_bot_asked_for_is_audited_under_the_bot_and_recorded_as_placed_by_the_call_that_asked()
+ {
+    use siphon_pbx_core::calls::Origination;
+    use siphon_pbx_core::{originate, voice_bots};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let operator = the_operator(&test).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
+        .await
+        .expect("second organisation");
+    let key = MasterKey::new([0x5a; 32]);
+    let networks = voice_bots::PrivateNetworks::none();
+    let ours = voice_bots::create(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        Some(&key),
+        true,
+        &networks,
+        &endpoint_bot("Front desk", "wss://bot.example.com/stream", None),
+    )
+    .await
+    .expect("our bot");
+    let before_theirs = audit::list(database, audit::AuditScope::Tenant(&other), None, 100)
+        .await
+        .expect("their log")
+        .len();
+
+    let placed = audit::VoiceBotOriginate {
+        bot: &ours.id,
+        sip_call_id: "call-1@example.invalid",
+        to: "sales",
+        refused: None,
+    };
+    audit::record_voice_bot_originate(database, &tenant, &placed)
+        .await
+        .expect("placed");
+    let refused = audit::VoiceBotOriginate {
+        refused: Some("this organisation does not let its bot\nname a number"),
+        to: "+15550142",
+        ..placed.clone()
+    };
+    audit::record_voice_bot_originate(database, &tenant, &refused)
+        .await
+        .expect("refused");
+    let log = audit::list(database, audit::AuditScope::Tenant(&tenant), None, 2)
+        .await
+        .expect("our log");
+    let seen: Vec<(audit::ActorKind, &str, &str, &str)> = log
+        .iter()
+        .map(|entry| {
+            (
+                entry.actor_kind,
+                entry.actor.as_str(),
+                entry.action.as_str(),
+                entry.subject.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            (
+                audit::ActorKind::VoiceBot,
+                "Front desk",
+                "call.originate_refused",
+                "+15550142 asked by the voice bot on call call-1@example.invalid: this organisation \
+                 does not let its bot name a number",
+            ),
+            (
+                audit::ActorKind::VoiceBot,
+                "Front desk",
+                "call.originated",
+                "sales asked by the voice bot on call call-1@example.invalid",
+            ),
+        ]
+    );
+    assert!(log.iter().all(|entry| entry.token.is_none()));
+    let theirs_log = audit::list(database, audit::AuditScope::Tenant(&other), None, 100)
+        .await
+        .expect("their log");
+    assert_eq!(
+        theirs_log.len(),
+        before_theirs,
+        "nothing filed under another organisation"
+    );
+
+    // The call it asked for: written under the id the bot was answered with, no token, filed under the call
+    // that asked.
+    let id = originate::new_call_id().expect("id");
+    let requester = originate::Requester::VoiceBot {
+        bot: ours.id.clone(),
+        sip_call_id: "call-1@example.invalid".to_owned(),
+    };
+    assert!(requester.token().is_none());
+    let written = calls::record_originated(
+        database,
+        &siphon_pbx_core::instances::NodeId::default(),
+        &placed_call(&tenant, "placed-by-a-bot@siphon"),
+        &Origination {
+            id: id.clone(),
+            token: None,
+            token_name: requester.name(),
+            trunk: None,
+        },
+    )
+    .await
+    .expect("recorded");
+    assert_eq!(written, id);
+    let viewer = Viewer::Everything(tenant.clone());
+    let listed = calls::by_sip_call_id(database, &viewer, "placed-by-a-bot@siphon")
+        .await
+        .expect("listed");
+    let [call] = listed.as_slice() else {
+        panic!("one call: {listed:?}");
+    };
+    assert_eq!(call.id, id);
+    assert_eq!(call.origin, "api");
+    assert_eq!(
+        call.api_token
+            .as_ref()
+            .map(|token| (token.id.clone(), token.name.clone())),
+        Some((None, "voice bot on call call-1@example.invalid".to_owned()))
+    );
     test.finish().await.expect("cleanup");
 }
 

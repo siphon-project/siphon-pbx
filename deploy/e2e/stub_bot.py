@@ -38,6 +38,13 @@ reattached, which reports as told — the bot carrying on with the caller after 
 each says which it was (`consult`, `reattached`), and the caller's first one says when its verdict came
 (`verdict_at`) so the harness can measure how soon the caller was back (`reattached_at`).
 
+**A call back is a second connection on the same port.** `--originate` is a JSON list of requests for a new call
+(`POST /voice/sessions/{token}/originate`), made in order by the first caller's connection after it has listened,
+each answered at once (`202 {"placed": id}`, or a `403`/`429` with `{"refused": reason}`). The first connection
+then goes on listening for `--originate-hold-secs`, so the call it asked for rings, is answered and is served by
+this bot on a connection of its own (run with `--calls 2`), before the first reports as it was told. The summary
+of the first says what each request was answered with (`originates`).
+
 **A Prepare bot block is two more kinds of connection on the same port**: a plain HTTP `POST /prepare`, which is
 the PBX telling the bot about a call that is still ringing, and a later one carrying `{"event": "cancelled"}`
 when the call is not coming. Both are signed (`X-Siphon-Timestamp`, `X-Siphon-Signature`: the hex
@@ -87,6 +94,10 @@ OPCODE_PONG = 0xA
 # arrived: a second connection on a token already seen is the caller given back after a warm transfer.
 SESSIONS: dict[str, dict] = {}
 SESSIONS_LOCK = threading.Lock()
+
+# Whether a connection has already taken `--originate`. A call back is a second call served by this same bot,
+# and it must not ask for a call back of its own: only the first connection that is a caller's does.
+ORIGINATE_TAKEN = {"taken": False}
 
 # How loud the tone is, as a fraction of full scale. Quiet enough not to clip after the engine resamples
 # and re-encodes it, loud enough to be unmistakably not silence.
@@ -485,6 +496,27 @@ def serve_one_call(connection: socket.socket, arguments: argparse.Namespace) -> 
         voice.join(timeout=2)
         return seen
 
+    # A call back, when asked for: each request in turn, answered at once, and then the caller's own call carries
+    # on beside the new one while it rings and is served.
+    if arguments.originate and token and arguments.pbx and not returning and kind != "consult":
+        with SESSIONS_LOCK:
+            first = not ORIGINATE_TAKEN["taken"]
+            ORIGINATE_TAKEN["taken"] = True
+        if first:
+            seen["originates"] = []
+            for asked in json.loads(arguments.originate):
+                status, body = call_pbx(
+                    arguments.pbx,
+                    f"/voice/sessions/{token}/originate",
+                    arguments.secret,
+                    asked,
+                    timeout=30,
+                )
+                seen["originates"].append({"asked": asked, "status": status, "body": body})
+            before = seen["audio_frames_in"]
+            listen(connection, arguments.originate_hold_secs, seen)
+            seen["audio_frames_in_after_originate"] = seen["audio_frames_in"] - before
+
     # Transfers, when asked for: each request in turn, held open until the PBX answers with its verdict,
     # while the tone carries on — the caller is still with the bot while the destination rings. A
     # transfer that went through hands the caller on and the engine closes this socket; one that did not
@@ -599,6 +631,19 @@ def main() -> int:
         "that completes, and otherwise reports as told",
     )
     parser.add_argument("--transfer-timeout-secs", type=float, default=240.0)
+    parser.add_argument(
+        "--originate",
+        default="",
+        help="a JSON list of requests for a new call to make, in order, after listening: each is "
+        '{"destination": name} or {"number": n}, with "instructions"',
+    )
+    parser.add_argument(
+        "--originate-hold-secs",
+        type=float,
+        default=8.0,
+        help="how long the caller's connection goes on listening after asking for a call back, so the new call "
+        "rings and is served meanwhile",
+    )
     parser.add_argument(
         "--consult",
         default="accept",

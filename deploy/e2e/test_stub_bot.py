@@ -146,7 +146,7 @@ class ConsultVerdict(unittest.TestCase):
         return argparse.Namespace(
             pbx=self.base, secret="secret", other_secret="", listen_secs=0.2, linger_secs=0.1,
             transfer="", transfer_timeout_secs=5.0, close_wait_secs=2.0, consult=consult,
-            fail=False, finish=True, report="sales",
+            fail=False, finish=True, report="sales", originate="", originate_hold_secs=0.2,
         )
 
     def _serve(self, token: str, consult: str) -> dict:
@@ -180,6 +180,101 @@ class ConsultVerdict(unittest.TestCase):
         self.assertNotIn("reattached", first)
         again = self._serve("consult-4", "silent")
         self.assertTrue(again["reattached"])
+
+
+class _OriginatePbx(BaseHTTPRequestHandler):
+    """A PBX holding one caller's session: it places a call back to `sales` and refuses anything else."""
+
+    asked: list = []
+
+    def do_GET(self) -> None:  # noqa: N802 - the name http.server calls
+        self._answer(200, {"kind": "call", "options": []})
+
+    def do_POST(self) -> None:  # noqa: N802
+        length = int(self.headers.get("content-length", "0"))
+        body = json.loads(self.rfile.read(length) or b"{}")
+        _OriginatePbx.asked.append((self.path, self.headers.get("authorization"), body))
+        if self.path.endswith("/originate"):
+            if body.get("destination") == "sales":
+                self._answer(202, {"placed": "11111111-2222-4333-8444-555555555555"})
+            else:
+                self._answer(403, {"refused": "unknown_destination", "message": "not listed"})
+        else:
+            self.send_response(204)
+            self.end_headers()
+
+    def _answer(self, status: int, body: dict) -> None:
+        raw = json.dumps(body).encode("utf-8")
+        self.send_response(status)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def log_message(self, *_arguments) -> None:
+        pass
+
+
+class OriginateRequests(unittest.TestCase):
+    """The stub's half of a call back: what it asks for, what it is answered, and who asks."""
+
+    def setUp(self) -> None:
+        _OriginatePbx.asked = []
+        stub_bot.SESSIONS.clear()
+        stub_bot.ORIGINATE_TAKEN["taken"] = False
+        self.server = HTTPServer(("127.0.0.1", 0), _OriginatePbx)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.server.server_port}"
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+    def _serve(self, token: str, originate: str) -> dict:
+        arguments = argparse.Namespace(
+            pbx=self.base, secret="secret", other_secret="", listen_secs=0.2, linger_secs=0.1,
+            transfer="", transfer_timeout_secs=5.0, close_wait_secs=2.0, consult="accept",
+            fail=False, finish=True, report="sales", originate=originate, originate_hold_secs=0.2,
+        )
+        engine = _Engine(token)
+        closer = threading.Timer(1.5, engine.close)
+        closer.start()
+        try:
+            return stub_bot.serve_one_call(engine.theirs, arguments)
+        finally:
+            closer.cancel()
+            engine.theirs.close()
+            engine.ours.close()
+
+    def test_the_first_caller_asks_in_order_and_reads_each_answer_with_its_reason(self) -> None:
+        asked = [
+            {"destination": "sales", "instructions": "Call them back."},
+            {"destination": "billing"},
+        ]
+        seen = self._serve("origin-1", json.dumps(asked))
+        self.assertEqual(
+            [(entry["status"], entry["body"]) for entry in seen["originates"]],
+            [
+                (202, {"placed": "11111111-2222-4333-8444-555555555555"}),
+                (403, {"refused": "unknown_destination", "message": "not listed"}),
+            ],
+        )
+        self.assertEqual([entry["asked"] for entry in seen["originates"]], asked)
+        posts = [(path, auth) for path, auth, _ in _OriginatePbx.asked if path.endswith("/originate")]
+        self.assertEqual(posts, [("/voice/sessions/origin-1/originate", "Bearer secret")] * 2)
+        # And it went on to report as told.
+        self.assertEqual(seen["report"], {"outcome": "finished"})
+
+    def test_the_call_it_asked_for_does_not_ask_again(self) -> None:
+        asked = json.dumps([{"destination": "sales"}])
+        self._serve("origin-2", asked)
+        callback = self._serve("origin-3", asked)
+        # The control is the first, above: the second connection on the same bot asks for nothing.
+        self.assertNotIn("originates", callback)
+        self.assertEqual(
+            [path for path, _, _ in _OriginatePbx.asked if path.endswith("/originate")],
+            ["/voice/sessions/origin-2/originate"],
+        )
 
 
 class _PreparePbx(BaseHTTPRequestHandler):

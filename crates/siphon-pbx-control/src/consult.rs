@@ -134,7 +134,10 @@ pub async fn pump(
                 // Nor does a ready callback, which only a session being prepared takes, and a consult's
                 // session is opened live.
                 Some(
-                    VoiceReport::Chose { .. } | VoiceReport::Transfer(_) | VoiceReport::Ready { .. },
+                    VoiceReport::Chose { .. }
+                    | VoiceReport::Transfer(_)
+                    | VoiceReport::Originate(_)
+                    | VoiceReport::Ready { .. },
                 ) => continue,
                 None => {
                     reports_open = false;

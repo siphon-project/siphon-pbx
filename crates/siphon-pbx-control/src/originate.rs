@@ -40,7 +40,9 @@ use siphon_control_client::{Call, SipClient};
 use siphon_pbx_core::TenantId;
 use siphon_pbx_core::call_context::{self, BotContext, CallFacts};
 use siphon_pbx_core::calls::{CallDetails, CallRecord, LegEnd, LegOutcome, LegRecord, Origination};
-use siphon_pbx_core::originate::{Destination, Limits, Originate, Permit, Refusal, Request};
+use siphon_pbx_core::originate::{
+    Destination, Limits, Originate, Permit, Refusal, Request, Requester,
+};
 use siphon_pbx_core::siphon_sip::{PHONE_ANCHOR_PROFILE, voice_bot_profile_name};
 use siphon_pbx_core::voice_sessions::{SessionBrief, SessionOwner, SessionToken, VoiceReport};
 use siphon_pbx_flow::executor::{Outcome, Step, TraceEntry};
@@ -406,6 +408,25 @@ impl Reattachments {
     }
 }
 
+/// Where a call's actor finds the originator, which is built after the services the actors share and needs
+/// them. Set once, when the originator exists; empty until then, and in a process that places no calls.
+#[derive(Default)]
+pub struct OriginateSlot {
+    originator: std::sync::OnceLock<Arc<dyn Originate>>,
+}
+
+impl OriginateSlot {
+    /// Set the originator. The first one stays.
+    pub fn set(&self, originator: Arc<dyn Originate>) {
+        let _ = self.originator.set(originator);
+    }
+
+    /// The originator, once there is one.
+    pub fn get(&self) -> Option<Arc<dyn Originate>> {
+        self.originator.get().cloned()
+    }
+}
+
 /// Places the calls API tokens ask for, within each organisation's limits.
 #[derive(Clone)]
 pub struct Originator {
@@ -636,10 +657,18 @@ async fn drive(request: Request, context: &Context, permit: Permit) {
         caller_extension: None,
         attempt: 0,
     };
-    run.note(format!(
-        "placed because the API token \u{201c}{}\u{201d} asked for a call to {}",
-        request.token.name, request.to
-    ));
+    let asked = match &request.requested_by {
+        Requester::Token(grant) => format!(
+            "placed because the API token \u{201c}{}\u{201d} asked for a call to {}",
+            grant.name, request.to
+        ),
+        // The record names the call that asked, so the two are read together.
+        Requester::VoiceBot { sip_call_id, .. } => format!(
+            "placed because the voice bot on call {sip_call_id} asked for a call to {}",
+            request.to
+        ),
+    };
+    run.note(asked);
     let ending = match &request.destination {
         Destination::VoiceBot { bot, instructions } => {
             run.note(format!("the voice bot {bot} takes it once it is answered"));
@@ -1055,6 +1084,16 @@ impl Run<'_> {
                         request.reply.answer(siphon_pbx_core::voice_sessions::TransferAnswer::Refused {
                             code: "not_yet_supported_on_placed_calls",
                             message: "a call placed through the API cannot be transferred yet".to_owned(),
+                        });
+                    }
+                    // The same, for a call back: the organisation's destinations and the bot's block subset
+                    // are a flow's, and a call placed through the API has neither, so nothing is placed.
+                    Some(VoiceReport::Originate(request)) => {
+                        self.note(format!("the voice bot asked for a call to {}, which a call placed through the API cannot do yet", request.to.as_str()));
+                        request.reply.answer(siphon_pbx_core::voice_sessions::OriginateAnswer::Refused {
+                            code: "not_yet_supported_on_placed_calls",
+                            message: "a call placed through the API cannot ask for another call yet".to_owned(),
+                            kind: siphon_pbx_core::voice_sessions::OriginateRefusal::NotAllowed,
                         });
                     }
                     // A verdict is a consult's to give, and the session refuses it on this one before it is
@@ -1474,8 +1513,12 @@ impl Run<'_> {
         };
         let origination = Origination {
             id: self.request.call_id.clone(),
-            token: self.request.token.id.clone(),
-            token_name: self.request.token.name.clone(),
+            token: self
+                .request
+                .requested_by
+                .token()
+                .map(|grant| grant.id.clone()),
+            token_name: self.request.requested_by.name(),
             trunk: self.trunk.as_ref().map(|trunk| trunk.as_str().to_owned()),
         };
         if let Err(error) = services

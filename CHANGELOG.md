@@ -8,6 +8,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A voice bot can place a call back while it holds a call.** `POST /voice/sessions/{token}/originate
+  {destination | number, instructions}` (the bot's secret, like a report) asks the PBX to call a destination or
+  a number; it is allowed exactly as a transfer is, for the mode `cold`, and a number needs the organisation's
+  "any number" setting and its outbound flow. The call is placed with the same limits as `POST /api/v1/calls`,
+  served by the same bot with the instructions given, and answered `202 {placed}`, `403`, `429` or `422`. The
+  call it was asked from is untouched. The new call's record names the call that asked, and the bot's request
+  is audited either way. No migration.
+
 - **New organisations can start with a recording notice and a record step.** With the new operator setting
   `record_new_organisations` on (off by default), the flow a new organisation starts with plays the operator's
   notice, records the call and then hands it to the voice bot; a call that cannot be recorded is still served.

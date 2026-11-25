@@ -16,8 +16,8 @@ use siphon_pbx_core::live_call_registry::{EndReply, LiveCall, LiveCallRegistry};
 use siphon_pbx_core::trunks::{DiversionHeaders, Identification};
 use siphon_pbx_core::voice_bot_media::BotMedia;
 use siphon_pbx_core::voice_sessions::{
-    BriefOption, SessionBrief, SessionOwner, SessionToken, TransferAnswer, VoiceReport,
-    VoiceSessions,
+    BriefOption, OriginateAnswer, OriginateRefusal, SessionBrief, SessionOwner, SessionToken,
+    TransferAnswer, VoiceReport, VoiceSessions,
 };
 use siphon_pbx_flow::directory::{Directory as _, StaticDirectory};
 use siphon_pbx_flow::executor::{
@@ -355,6 +355,9 @@ pub struct Services {
     /// The per-organisation caps on calls this PBX places itself, which a voice bot's transfer to a number
     /// counts against as a call placed through the API does: the same limits, shared with the originator.
     pub call_limits: Arc<siphon_pbx_core::originate::Limits>,
+    /// The originator, which a voice bot's request for a call back is handed to: the same one the API places
+    /// calls with, so the same limits count it. Empty in a process that places no calls.
+    pub originate: Arc<crate::originate::OriginateSlot>,
     /// Places a second call on the control connection this call is on: the consult of a voice bot's warm
     /// transfer, which has to be one of this application's own channels for the two to be bridged.
     pub placer: Arc<dyn crate::originate::Placer>,
@@ -1010,6 +1013,13 @@ pub async fn run(
                             Some(event) => event,
                             None => continue,
                         }
+                    }
+                    // A voice bot asks for a new call to be placed, a callback. Checked here against the same
+                    // settings a transfer is, and answered at once: it is nothing the flow decides, and the
+                    // call it was asked from is untouched whichever way it is answered.
+                    Some(CallInput::VoiceReported { report: VoiceReport::Originate(request) }) => {
+                        calling.bot_asks_to_originate(request, services, &tenant).await;
+                        continue;
                     }
                     // The consult of a warm transfer: its leg and its bot's verdict, read here into what the
                     // flow is told, or nothing for one that is no longer the flow's to decide.
@@ -6657,49 +6667,23 @@ impl Calling<'_> {
                 // Through the organisation's own outbound flow, as a phone dialling it would be: which
                 // trunk, what is shown and whether the number is called at all are the flow's to decide,
                 // and a flow that refuses it refuses the transfer.
-                let now = services.clock.now();
-                // A voice bot's transfer is nobody's extension placing a call: the organisation's flow.
-                let flow = match services.resolver.outbound_flow(tenant, None, now).await {
-                    Ok(Some(flow)) => flow,
-                    Ok(None) => {
-                        return refused(
-                            "no_outbound_flow",
-                            "the organisation has no published outbound flow to place the call through"
-                                .to_owned(),
-                        );
-                    }
-                    Err(error) => {
-                        tracing::error!(
-                            sip_call_id = self.sip_call_id,
-                            %error,
-                            "the organisation's outbound flow could not be read for a voice bot's transfer"
-                        );
-                        return refused(
-                            "not_available",
-                            "the organisation's outbound flow could not be read".to_owned(),
-                        );
-                    }
-                };
-                let routed = crate::transfer_route::route_a_transfer_out(
+                let crate::bot_transfer::OutboundRoute {
+                    trunks,
+                    number: number_out,
+                    caller_id,
+                    ring_secs,
+                } = match crate::bot_transfer::route_a_number_out(
                     services.resolver.as_ref(),
                     tenant,
-                    &flow.flow,
-                    flow.directory.as_ref(),
                     &number,
                     &self.caller_number,
-                    now,
+                    crate::bot_transfer::Emergency::LeaveToTheFlow,
+                    services.clock.now(),
                 )
-                .await;
-                let (trunks, number_out, caller_id, ring_secs) = match routed {
-                    crate::transfer_route::Routed::OutThroughTrunks {
-                        trunks,
-                        number,
-                        caller_id,
-                        ring_secs,
-                    } => (trunks, number, caller_id, ring_secs),
-                    crate::transfer_route::Routed::NotPlaced { why } => {
-                        return refused("outbound_flow_refuses", why.to_owned());
-                    }
+                .await
+                {
+                    Ok(route) => route,
+                    Err(refusal) => return refused(refusal.code, refusal.message),
                 };
                 if mode == TransferMode::Refer {
                     // The caller's side places this call itself, so none of the organisation's trunks
@@ -6763,6 +6747,255 @@ impl Calling<'_> {
             leg,
             timeout_ms,
         })
+    }
+
+    /// A voice bot asks for a new call to be placed, a callback: check it against the organisation's own
+    /// settings exactly as a transfer is checked, place it through the one originator the API places calls
+    /// with, and answer the bot at once. **The call this was asked from is not touched, whichever way it is
+    /// answered**: nothing is sent to it and nothing on it moves.
+    ///
+    /// **Authorisation is [`crate::bot_transfer::authorise`]**, the very function a transfer uses, asked for
+    /// [`TransferMode::Cold`]: a callback is a call the PBX places itself through the organisation's own
+    /// trunks, which is what `cold` already says an administrator allows for a destination, and it names no
+    /// mode of its own. A destination that lists only `warm` or `refer` is therefore not one a bot may ring
+    /// back, and a destination that is not a number (an extension, a ring, a queue) is refused, because the
+    /// originator calls a number out through the outbound flow. A number needs the organisation's "any
+    /// number" setting and the outbound flow's say, as a transfer's does.
+    async fn bot_asks_to_originate(
+        &mut self,
+        request: siphon_pbx_core::voice_sessions::OriginateRequest,
+        services: &Services,
+        tenant: &TenantId,
+    ) {
+        use siphon_pbx_core::transfer_destinations::TransferMode;
+
+        let to = request.to.as_str().to_owned();
+        let refuse = |this: &Self, code: &'static str, message: String, kind: OriginateRefusal| {
+            tracing::info!(
+                sip_call_id = this.sip_call_id,
+                to,
+                code,
+                message,
+                "a voice bot's request for a call was refused; nothing was placed"
+            );
+            this.answer_an_originate(
+                &request.reply,
+                OriginateAnswer::Refused {
+                    code,
+                    message,
+                    kind,
+                },
+                &to,
+                services,
+                tenant,
+            );
+        };
+        let Some(voice) = self.voice.as_ref() else {
+            // The block it was asked from has been left: nothing is waiting on a bot here any more.
+            request.reply.answer(OriginateAnswer::Refused {
+                code: "call_moved_on",
+                message: "the call has moved on from the bot".to_owned(),
+                kind: OriginateRefusal::Unavailable,
+            });
+            return;
+        };
+        let (bot, subset) = (
+            siphon_pbx_core::VoiceBotId::new(voice.bot.as_str()),
+            voice.destinations.clone(),
+        );
+        let siphon_pbx_core::transfer_destinations::ForATransfer {
+            destinations: listed,
+            any_number,
+            ..
+        } = match services.resolver.transfer_settings(tenant).await {
+            Ok(settings) => settings,
+            Err(error) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    %error,
+                    "the organisation's transfer destinations could not be read for a voice bot's request for a call"
+                );
+                return refuse(
+                    self,
+                    "not_available",
+                    "the organisation's transfer destinations could not be read".to_owned(),
+                    OriginateRefusal::Unavailable,
+                );
+            }
+        };
+        let number = match crate::bot_transfer::authorise(
+            &request.to,
+            TransferMode::Cold,
+            &listed,
+            subset.as_deref(),
+            any_number,
+        ) {
+            Ok(crate::bot_transfer::Authorised::Number(number)) => number,
+            Ok(_) => {
+                return refuse(
+                    self,
+                    "not_a_number",
+                    format!("{to} does not lead to a number, and a call back is placed to one"),
+                    OriginateRefusal::NotAllowed,
+                );
+            }
+            Err(refusal) => {
+                return refuse(
+                    self,
+                    refusal.code,
+                    refusal.message,
+                    OriginateRefusal::NotAllowed,
+                );
+            }
+        };
+        // Put to the outbound flow now, so a number it will not place is refused to the bot rather than
+        // placed and then failed in the record.
+        match crate::bot_transfer::route_a_number_out(
+            services.resolver.as_ref(),
+            tenant,
+            &number,
+            "",
+            crate::bot_transfer::Emergency::Refuse,
+            services.clock.now(),
+        )
+        .await
+        {
+            Ok(_) => {}
+            Err(refusal) => {
+                // The organisation's own setting says no, or says nothing to place a call by: refused as a
+                // transfer is. Only a flow that could not be read is this PBX's fault.
+                let kind = if refusal.code == "not_available" {
+                    OriginateRefusal::Unavailable
+                } else {
+                    OriginateRefusal::NotAllowed
+                };
+                return refuse(self, refusal.code, refusal.message, kind);
+            }
+        }
+        let Some(originate) = services.originate.get() else {
+            return refuse(
+                self,
+                "not_available",
+                "this PBX places no calls".to_owned(),
+                OriginateRefusal::Unavailable,
+            );
+        };
+        let call_id = match siphon_pbx_core::originate::new_call_id() {
+            Ok(call_id) => call_id,
+            Err(error) => {
+                tracing::error!(sip_call_id = self.sip_call_id, %error, "a call id could not be made for a voice bot's call");
+                return refuse(
+                    self,
+                    "not_available",
+                    "a call could not be started".to_owned(),
+                    OriginateRefusal::Unavailable,
+                );
+            }
+        };
+        let placing = siphon_pbx_core::originate::Request {
+            call_id: call_id.clone(),
+            tenant: tenant.clone(),
+            to: number,
+            // The same bot, with the bot's own words for what it is for on the new call; the brief is made
+            // as an API-placed bot call's is, with the organisation's destinations in it.
+            destination: siphon_pbx_core::originate::Destination::VoiceBot {
+                bot: bot.clone(),
+                instructions: request.instructions.clone(),
+            },
+            requested_by: siphon_pbx_core::originate::Requester::VoiceBot {
+                bot,
+                sip_call_id: self.sip_call_id.to_owned(),
+            },
+        };
+        match originate.place(placing) {
+            Ok(()) => {
+                tracing::info!(
+                    sip_call_id = self.sip_call_id,
+                    to,
+                    call_id,
+                    "a voice bot's request for a call is allowed; it is being placed"
+                );
+                self.answer_an_originate(
+                    &request.reply,
+                    OriginateAnswer::Placed { call_id },
+                    &to,
+                    services,
+                    tenant,
+                );
+            }
+            Err(refusal) => {
+                let (code, kind) = match refusal {
+                    siphon_pbx_core::originate::Refusal::NotConnected => {
+                        ("not_connected", OriginateRefusal::Unavailable)
+                    }
+                    siphon_pbx_core::originate::Refusal::AtCapacity { .. } => (
+                        "at_capacity",
+                        OriginateRefusal::Limit {
+                            retry_after_secs: 1,
+                        },
+                    ),
+                    siphon_pbx_core::originate::Refusal::TooManyRequests {
+                        retry_after, ..
+                    } => (
+                        "rate_limited",
+                        OriginateRefusal::Limit {
+                            retry_after_secs: retry_after.as_secs().max(1),
+                        },
+                    ),
+                };
+                refuse(self, code, refusal.to_string(), kind);
+            }
+        }
+    }
+
+    /// Answer a voice bot's request for a call, and record it in the audit log of the call's organisation:
+    /// **the one place such a request is answered**, so no path answers the bot without the entry. Written
+    /// on a task of its own, so a slow log never holds the call up; a write that fails says so at error
+    /// level and the call goes on.
+    fn answer_an_originate(
+        &self,
+        reply: &siphon_pbx_core::voice_sessions::OriginateReply,
+        answer: OriginateAnswer,
+        to: &str,
+        services: &Services,
+        tenant: &TenantId,
+    ) {
+        if let Some(voice) = self.voice.as_ref() {
+            let history = Arc::clone(&services.history);
+            let tenant = tenant.clone();
+            let bot = siphon_pbx_core::VoiceBotId::new(voice.bot.as_str());
+            let sip_call_id = self.sip_call_id.to_owned();
+            let to = to.to_owned();
+            let refused = match &answer {
+                OriginateAnswer::Placed { .. } => None,
+                OriginateAnswer::Refused { message, .. } => Some(message.clone()),
+            };
+            tokio::spawn(async move {
+                let originate = siphon_pbx_core::audit::VoiceBotOriginate {
+                    bot: &bot,
+                    sip_call_id: &sip_call_id,
+                    to: &to,
+                    refused: refused.as_deref(),
+                };
+                if let Err(error) = history.record_originate(&tenant, &originate).await {
+                    tracing::error!(
+                        sip_call_id,
+                        tenant = %tenant.as_str(),
+                        bot = bot.as_str(),
+                        to,
+                        %error,
+                        "a voice bot's request for a call could not be written to the organisation's audit \
+                         log; the call goes on"
+                    );
+                }
+            });
+        }
+        if !reply.answer(answer) {
+            tracing::info!(
+                sip_call_id = self.sip_call_id,
+                "the voice bot was no longer waiting for its call back's answer"
+            );
+        }
     }
 
     /// Answer the bot's transfer request with the verdict the flow reached, and keep the call's place under
@@ -7177,6 +7410,17 @@ impl Calling<'_> {
                     });
                     Event::CommandFailed {
                         reason: "an unchecked transfer request reached the flow".to_owned(),
+                    }
+                }
+                // The same for a request for a new call: answered where it arrives, never given to the flow.
+                VoiceReport::Originate(request) => {
+                    request.reply.answer(OriginateAnswer::Refused {
+                        code: "not_served",
+                        message: "the request could not be checked".to_owned(),
+                        kind: OriginateRefusal::Unavailable,
+                    });
+                    Event::CommandFailed {
+                        reason: "an unchecked request for a call reached the flow".to_owned(),
                     }
                 }
             },
@@ -8423,6 +8667,12 @@ mod tests {
         after_refer: Vec<CallInput>,
         /// The organisation's cap on calls placed out; five at once unless a test says.
         call_limit: Option<u32>,
+        /// How many calls the organisation may ask for in a minute; a hundred unless a test says.
+        calls_per_minute: Option<u32>,
+        /// The originator is not connected to the control plane, so it places nothing.
+        originator_disconnected: bool,
+        /// There is no originator at all, as in a process that places no calls.
+        no_originator: bool,
         /// What happens on the call once a ring has answered and the two parties are talking,
         /// delivered in order between the answer and the caller's hang-up.
         ///
@@ -10451,6 +10701,9 @@ mod tests {
         hop_legs: Mutex<Vec<(String, Vec<siphon_pbx_core::calls::LegRecord>)>>,
         /// Every voice bot's transfer written to an audit log, with the organisation whose log it is.
         transfers: Mutex<Vec<AuditedTransfer>>,
+        /// Every call a voice bot asked for written to an audit log: the organisation, the action and the
+        /// subject, as the entry reads.
+        originates: Mutex<Vec<(TenantId, String, String)>>,
     }
 
     /// One audit entry of a voice bot's transfer, as [`FakeHistory`] was handed it.
@@ -10503,6 +10756,14 @@ mod tests {
                 .clone()
         }
 
+        /// The calls a bot asked for that were written to an audit log, once the spawned writes have run.
+        fn originates(&self) -> Vec<(TenantId, String, String)> {
+            self.originates
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+
         /// The transfers written to an audit log. The actor spawns each write so a slow log can never
         /// hold a call up, so the spawned tasks are let run first: each finishes in one poll here.
         async fn transfers(&self) -> Vec<AuditedTransfer> {
@@ -10536,6 +10797,22 @@ mod tests {
                     action: transfer.action(),
                     subject: transfer.subject(),
                 });
+            Box::pin(async { Ok(()) })
+        }
+
+        fn record_originate<'a>(
+            &'a self,
+            tenant: &'a TenantId,
+            originate: &'a siphon_pbx_core::audit::VoiceBotOriginate<'a>,
+        ) -> crate::history::AuditFuture<'a> {
+            self.originates
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((
+                    tenant.clone(),
+                    originate.action().to_owned(),
+                    originate.subject(),
+                ));
             Box::pin(async { Ok(()) })
         }
 
@@ -12924,6 +13201,49 @@ mod tests {
         }
     }
 
+    /// Stands in for the originator: records what it is asked to place and, as the real one does, admits each
+    /// call against the organisation's limits and holds its place for as long as the test runs.
+    struct FakeOriginator {
+        limits: Arc<siphon_pbx_core::originate::Limits>,
+        placed: Mutex<Vec<siphon_pbx_core::originate::Request>>,
+        permits: Mutex<Vec<siphon_pbx_core::originate::Permit>>,
+        connected: bool,
+    }
+
+    impl siphon_pbx_core::originate::Originate for FakeOriginator {
+        fn place(
+            &self,
+            request: siphon_pbx_core::originate::Request,
+        ) -> Result<(), siphon_pbx_core::originate::Refusal> {
+            if !self.connected {
+                return Err(siphon_pbx_core::originate::Refusal::NotConnected);
+            }
+            let permit = self
+                .limits
+                .admit(&request.tenant, std::time::Instant::now())?;
+            self.permits
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(permit);
+            self.placed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(request);
+            Ok(())
+        }
+
+        fn in_progress(&self, _tenant: &TenantId, _call_id: &str) -> bool {
+            false
+        }
+
+        fn calls_in_progress(&self, _tenant: &TenantId) -> usize {
+            self.permits
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len()
+        }
+    }
+
     /// Places a warm transfer's consult as the plan says, and delivers what follows into the call's mailbox.
     struct FakePlacer {
         refused: Option<VerbError>,
@@ -13075,6 +13395,10 @@ mod tests {
         live_calls_left: usize,
         /// Every voice bot's transfer written to an audit log, in order.
         audited_transfers: Vec<AuditedTransfer>,
+        /// Every call a voice bot asked for that the originator accepted, in order.
+        originated: Vec<siphon_pbx_core::originate::Request>,
+        /// Every request for a call written to an audit log, in order: organisation, action, subject.
+        audited_originates: Vec<(TenantId, String, String)>,
         /// Every time a bot was told about the call before it was answered.
         prepares: Vec<PrepareRequest>,
         /// Every time a bot was told the call is not coming.
@@ -13131,6 +13455,24 @@ mod tests {
             ..FakeAnnouncements::default()
         });
         let voice_sessions = Arc::new(siphon_pbx_core::voice_sessions::VoiceSessions::default());
+        // The originator a bot's request for a call back reaches: it records what it is asked to place, and
+        // holds each call's place under the organisation's cap, which the one `Limits` also counts for a
+        // transfer to a number.
+        let originator = Arc::new(FakeOriginator {
+            limits: siphon_pbx_core::originate::Limits::new(
+                plan.call_limit.unwrap_or(5),
+                plan.calls_per_minute.unwrap_or(100),
+                Duration::from_secs(60),
+            ),
+            placed: Mutex::new(Vec::new()),
+            permits: Mutex::new(Vec::new()),
+            connected: !plan.originator_disconnected,
+        });
+        let originate_slot = Arc::new(crate::originate::OriginateSlot::default());
+        if !plan.no_originator {
+            originate_slot
+                .set(Arc::clone(&originator) as Arc<dyn siphon_pbx_core::originate::Originate>);
+        }
         let live_calls = Arc::new(LiveCallRegistry::new(
             siphon_pbx_core::instances::NodeId::default(),
         ));
@@ -13258,11 +13600,8 @@ mod tests {
                 as Arc<dyn crate::transcription::Transcription>,
             queues: Arc::clone(&queues),
             ringing: Arc::clone(&ringing),
-            call_limits: siphon_pbx_core::originate::Limits::new(
-                plan.call_limit.unwrap_or(5),
-                100,
-                Duration::from_secs(60),
-            ),
+            call_limits: Arc::clone(&originator.limits),
+            originate: Arc::clone(&originate_slot),
             placer: Arc::clone(&placer) as Arc<dyn crate::originate::Placer>,
             preparation: Arc::clone(&preparation) as Arc<dyn BotPreparation>,
             live_calls: Arc::clone(&live_calls),
@@ -13321,7 +13660,14 @@ mod tests {
         }
         // Before the record is built, whose fields hold locks: the writes the actor spawned run first.
         let audited_transfers = history.transfers().await;
+        let audited_originates = history.originates();
         Finished {
+            originated: originator
+                .placed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            audited_originates,
             summary,
             remote_reached: announcements.reached(),
             remote_requests: announcements.requests(),
@@ -20996,6 +21342,493 @@ mod tests {
             "outbound_flow_refuses"
         );
         assert!(finished.dials_out.is_empty(), "{:?}", finished.dials_out);
+    }
+
+    // ── a voice bot asks for a call back ───────────────────────────────────────────────────────────
+
+    use siphon_pbx_core::voice_sessions::{
+        OriginateAnswer, OriginateRefusal, OriginateReply, OriginateRequest,
+    };
+
+    /// The bot asks for `to` to be called back, with `instructions` for the bot on that call, once it has
+    /// the caller; and the receiver its answer reaches.
+    fn bot_asking_for_a_call(
+        asked: Vec<TransferAsked>,
+    ) -> (
+        Vec<CallInput>,
+        Vec<tokio::sync::oneshot::Receiver<OriginateAnswer>>,
+    ) {
+        let mut inputs = Vec::new();
+        let mut answers = Vec::new();
+        for to in asked {
+            let (reply, answer) = OriginateReply::new();
+            inputs.push(CallInput::VoiceReported {
+                report: VoiceReport::Originate(OriginateRequest {
+                    to,
+                    instructions: "Call them back about the order.".to_owned(),
+                    reply,
+                }),
+            });
+            answers.push(answer);
+        }
+        (inputs, answers)
+    }
+
+    fn refusal_of(answer: OriginateAnswer) -> (&'static str, OriginateRefusal) {
+        match answer {
+            OriginateAnswer::Refused { code, kind, .. } => (code, kind),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    /// A conversation whose voice block offers the bot only `names` of the organisation's destinations.
+    fn conversation_flow_offering(names: &[&str]) -> Flow {
+        flow(
+            vec![
+                node(
+                    "talk",
+                    Block::VoiceBot(VoiceBot {
+                        bot: Some(VoiceBotId::from(BOT_ID)),
+                        instructions: "Help the caller.".to_owned(),
+                        max_secs: 60,
+                        destinations: Some(names.iter().map(|name| (*name).into()).collect()),
+                    }),
+                ),
+                node("bye", Block::HangUp),
+            ],
+            vec![
+                edge("inbound", port::NEXT, "talk"),
+                edge("talk", port::COMPLETED, "bye"),
+                edge("talk", port::UNAVAILABLE, "bye"),
+            ],
+        )
+    }
+
+    /// A call whose bot asks for each of `asked` in turn, against an outbound flow that places everything,
+    /// with `settings` for its organisation.
+    async fn call_asking_for(
+        asked: Vec<TransferAsked>,
+        settings: Option<siphon_pbx_core::transfer_destinations::ForATransfer>,
+        flow: Flow,
+        plan: Plan,
+    ) -> (Finished, Vec<OriginateAnswer>) {
+        let mut resolver = FakeResolver::new(Lookup::Live(flow));
+        resolver.outbound_flow = Some(dial_out_flow(CallerId::Trunk));
+        call_asking_with(resolver, asked, settings, plan).await
+    }
+
+    async fn call_asking_with(
+        resolver: FakeResolver,
+        asked: Vec<TransferAsked>,
+        settings: Option<siphon_pbx_core::transfer_destinations::ForATransfer>,
+        plan: Plan,
+    ) -> (Finished, Vec<OriginateAnswer>) {
+        let (after_bot, answers) = bot_asking_for_a_call(asked);
+        let finished = run_call_with(
+            resolver,
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                after_bot,
+                transfer_settings: settings,
+                ..plan
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let mut settled = Vec::new();
+        for answer in answers {
+            settled.push(answer.await.expect("every request is answered"));
+        }
+        (finished, settled)
+    }
+
+    fn the_one_answer(mut answers: Vec<OriginateAnswer>) -> OriginateAnswer {
+        assert_eq!(answers.len(), 1, "{answers:?}");
+        answers.remove(0)
+    }
+
+    /// **A destination that leads to a number is called back through the originator**, as the same bot, with
+    /// the words the asking bot gave; the answer carries the new call's id, the request is audited with the
+    /// bot as the actor, and **the call it was asked from is untouched**: every verb sent to it, and every
+    /// call placed beside it, is what the same call does when the bot asks for nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_bots_call_back_to_a_listed_number_is_placed_as_the_same_bot_and_leaves_its_own_call_alone()
+     {
+        let (finished, answers) = call_asking_for(
+            vec![named("sales")],
+            destinations(false),
+            conversation_flow(),
+            Plan::default(),
+        )
+        .await;
+        let OriginateAnswer::Placed { call_id } = the_one_answer(answers) else {
+            panic!("expected the call to be placed");
+        };
+        assert!(siphon_pbx_core::is_uuid(&call_id), "{call_id}");
+        let [placed] = finished.originated.as_slice() else {
+            panic!("one call placed: {:?}", finished.originated);
+        };
+        assert_eq!(placed.call_id, call_id);
+        assert_eq!(placed.tenant, TenantId::new(TENANT));
+        // The destination's own number, which the bot never saw.
+        assert_eq!(placed.to, "+15550199");
+        assert_eq!(
+            placed.destination,
+            siphon_pbx_core::originate::Destination::VoiceBot {
+                bot: siphon_pbx_core::VoiceBotId::new(BOT_ID),
+                instructions: "Call them back about the order.".to_owned(),
+            }
+        );
+        let record = finished.records.first().expect("the call was recorded");
+        assert!(matches!(
+            &placed.requested_by,
+            siphon_pbx_core::originate::Requester::VoiceBot { bot, sip_call_id }
+                if bot.as_str() == BOT_ID && *sip_call_id == record.sip_call_id
+        ));
+        let [(tenant, action, subject)] = finished.audited_originates.as_slice() else {
+            panic!("one audit entry: {:?}", finished.audited_originates);
+        };
+        assert_eq!(tenant, &TenantId::new(TENANT));
+        assert_eq!(action, "call.originated");
+        assert_eq!(
+            subject,
+            &format!(
+                "sales asked by the voice bot on call {}",
+                record.sip_call_id
+            )
+        );
+        assert!(!subject.contains("15550199"), "{subject}");
+        // The positive control for "untouched": the same call, the bot asking for nothing.
+        let (quiet, _) = call_asking_for(
+            Vec::new(),
+            destinations(false),
+            conversation_flow(),
+            Plan::default(),
+        )
+        .await;
+        // Each call's bot has a session of its own, which is the one thing that differs.
+        let verbs_of = |finished: &Finished| {
+            let text = format!("{:?}", finished.verbs);
+            let mut parts = text.split("session=");
+            let first = parts.next().unwrap_or_default().to_owned();
+            parts.fold(first, |text, part| {
+                text + part.get(32..).unwrap_or_default()
+            })
+        };
+        assert_eq!(
+            verbs_of(&finished),
+            verbs_of(&quiet),
+            "nothing was sent to the call"
+        );
+        assert_eq!(finished.dials, quiet.dials);
+        assert_eq!(finished.dials_out, quiet.dials_out);
+        assert_eq!(finished.summary.ending, quiet.summary.ending);
+        assert!(quiet.originated.is_empty() && quiet.audited_originates.is_empty());
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    /// A number the bot names goes through when the organisation allows any number and its outbound flow
+    /// places it, and is refused when it does not allow it (`403`, `any_number_not_allowed`) or when the
+    /// outbound flow will not place it (`outbound_flow_refuses`): each refusal is audited and places nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_bots_call_back_to_a_number_needs_any_number_and_the_outbound_flows_say_so() {
+        let number = || TransferAsked::Number("+15550142".to_owned());
+        // Allowed, and placed through the flow.
+        let (on, answers) = call_asking_for(
+            vec![number()],
+            destinations(true),
+            conversation_flow(),
+            Plan::default(),
+        )
+        .await;
+        assert!(matches!(
+            the_one_answer(answers),
+            OriginateAnswer::Placed { .. }
+        ));
+        assert_eq!(on.originated[0].to, "+15550142");
+
+        // Off: refused, and audited as a refusal.
+        let (off, answers) = call_asking_for(
+            vec![number()],
+            destinations(false),
+            conversation_flow(),
+            Plan::default(),
+        )
+        .await;
+        assert_eq!(
+            refusal_of(the_one_answer(answers)),
+            ("any_number_not_allowed", OriginateRefusal::NotAllowed)
+        );
+        assert!(off.originated.is_empty(), "{:?}", off.originated);
+        let [(_, action, subject)] = off.audited_originates.as_slice() else {
+            panic!("one audit entry: {:?}", off.audited_originates);
+        };
+        assert_eq!(action, "call.originate_refused");
+        assert!(
+            subject.starts_with("+15550142 asked by the voice bot on call"),
+            "{subject}"
+        );
+
+        // On, but an outbound flow that places nothing: the toll gate, which a call back may not go round.
+        let mut resolver = FakeResolver::new(Lookup::Live(conversation_flow()));
+        resolver.outbound_flow = Some(Flow {
+            name: "Nothing out".to_owned(),
+            nodes: vec![node("out", Block::Outbound), node("bye", Block::HangUp)],
+            edges: vec![edge("out", port::NEXT, "bye")],
+        });
+        let (blocked, answers) = call_asking_with(
+            resolver,
+            vec![number()],
+            destinations(true),
+            Plan::default(),
+        )
+        .await;
+        assert_eq!(
+            refusal_of(the_one_answer(answers)),
+            ("outbound_flow_refuses", OriginateRefusal::NotAllowed)
+        );
+        assert!(blocked.originated.is_empty(), "{:?}", blocked.originated);
+        assert_eq!(blocked.audited_originates.len(), 1);
+
+        // An organisation with no outbound flow at all places nothing either.
+        let resolver = FakeResolver::new(Lookup::Live(conversation_flow()));
+        let (none, answers) = call_asking_with(
+            resolver,
+            vec![number()],
+            destinations(true),
+            Plan::default(),
+        )
+        .await;
+        assert_eq!(
+            refusal_of(the_one_answer(answers)),
+            ("no_outbound_flow", OriginateRefusal::NotAllowed)
+        );
+        assert!(none.originated.is_empty());
+    }
+
+    /// The emergency services are never called by a bot, whatever the flow would do with the number.
+    #[tokio::test(start_paused = true)]
+    async fn a_bot_may_not_ask_for_a_call_to_the_emergency_services() {
+        let mut resolver = FakeResolver::new(Lookup::Live(conversation_flow()));
+        resolver.outbound_flow = Some(dial_out_flow(CallerId::Trunk));
+        let (finished, answers) = call_asking_with(
+            resolver,
+            vec![TransferAsked::Number("112".to_owned())],
+            destinations(true),
+            Plan::default(),
+        )
+        .await;
+        assert_eq!(
+            refusal_of(the_one_answer(answers)),
+            ("emergency_number", OriginateRefusal::NotAllowed)
+        );
+        assert!(finished.originated.is_empty());
+    }
+
+    /// A name the organisation does not list, and one the voice block left out, are refused alike
+    /// (`unknown_destination`); the same name is placed once the block offers it, which is what makes the
+    /// refusal mean something.
+    #[tokio::test(start_paused = true)]
+    async fn a_bots_call_back_to_an_unlisted_name_or_one_the_block_left_out_is_refused() {
+        let (unlisted, answers) = call_asking_for(
+            vec![named("nobody")],
+            destinations(false),
+            conversation_flow(),
+            Plan::default(),
+        )
+        .await;
+        assert_eq!(
+            refusal_of(the_one_answer(answers)),
+            ("unknown_destination", OriginateRefusal::NotAllowed)
+        );
+        assert!(unlisted.originated.is_empty());
+
+        let (left_out, answers) = call_asking_for(
+            vec![named("sales")],
+            destinations(false),
+            conversation_flow_offering(&["support"]),
+            Plan::default(),
+        )
+        .await;
+        assert_eq!(
+            refusal_of(the_one_answer(answers)),
+            ("unknown_destination", OriginateRefusal::NotAllowed)
+        );
+        assert!(left_out.originated.is_empty());
+
+        // The control: the block offers it.
+        let (offered, answers) = call_asking_for(
+            vec![named("sales")],
+            destinations(false),
+            conversation_flow_offering(&["sales"]),
+            Plan::default(),
+        )
+        .await;
+        assert!(matches!(
+            the_one_answer(answers),
+            OriginateAnswer::Placed { .. }
+        ));
+        assert_eq!(offered.originated.len(), 1);
+    }
+
+    /// **A callback is allowed for the mode `cold`, the one that already says the PBX rings the destination
+    /// itself**: a number destination that lists only `warm` or `refer` is refused (`mode_not_allowed`), one
+    /// that lists `cold` is placed, and a destination that is an extension is refused because the originator
+    /// calls a number out.
+    #[tokio::test(start_paused = true)]
+    async fn a_bots_call_back_follows_the_cold_mode_and_needs_a_destination_that_is_a_number() {
+        let settings = |modes: Vec<TransferMode>| {
+            Some(siphon_pbx_core::transfer_destinations::ForATransfer {
+                destinations: vec![TransferDestination {
+                    name: "mobile".into(),
+                    description: "The manager's mobile".to_owned(),
+                    target: TransferTarget::Number("+15550177".to_owned()),
+                    modes,
+                }],
+                any_number: false,
+                hold_prompt: None,
+            })
+        };
+        for modes in [
+            vec![TransferMode::Warm],
+            vec![TransferMode::Refer],
+            vec![TransferMode::Warm, TransferMode::Refer],
+        ] {
+            let (finished, answers) = call_asking_for(
+                vec![named("mobile")],
+                settings(modes.clone()),
+                conversation_flow(),
+                Plan::default(),
+            )
+            .await;
+            assert_eq!(
+                refusal_of(the_one_answer(answers)),
+                ("mode_not_allowed", OriginateRefusal::NotAllowed),
+                "{modes:?}"
+            );
+            assert!(finished.originated.is_empty(), "{modes:?}");
+        }
+        let (finished, answers) = call_asking_for(
+            vec![named("mobile")],
+            settings(vec![TransferMode::Warm, TransferMode::Cold]),
+            conversation_flow(),
+            Plan::default(),
+        )
+        .await;
+        assert!(matches!(
+            the_one_answer(answers),
+            OriginateAnswer::Placed { .. }
+        ));
+        assert_eq!(finished.originated[0].to, "+15550177");
+
+        // `support` is an extension that lists cold: it is not a number, so there is nothing to call out.
+        let (finished, answers) = call_asking_for(
+            vec![named("support")],
+            destinations(false),
+            conversation_flow(),
+            Plan::default(),
+        )
+        .await;
+        assert_eq!(
+            refusal_of(the_one_answer(answers)),
+            ("not_a_number", OriginateRefusal::NotAllowed)
+        );
+        assert!(finished.originated.is_empty());
+    }
+
+    /// **The organisation's own limits count it**: the sixth call at once, and the twenty-first in a minute,
+    /// are refused as `Limit`s with a wait, audited, and place nothing; every one before them is placed.
+    #[tokio::test(start_paused = true)]
+    async fn a_bots_calls_back_are_held_to_the_organisations_concurrent_and_per_minute_limits() {
+        let asked = |count: usize| vec![named("sales"); count];
+        // Five at once: the sixth is at capacity.
+        let (finished, answers) = call_asking_for(
+            asked(6),
+            destinations(false),
+            conversation_flow(),
+            Plan::default(),
+        )
+        .await;
+        let (placed, refused): (Vec<_>, Vec<_>) = answers
+            .into_iter()
+            .partition(|answer| matches!(answer, OriginateAnswer::Placed { .. }));
+        assert_eq!((placed.len(), refused.len()), (5, 1));
+        assert_eq!(
+            refusal_of(refused.into_iter().next().expect("one refused")),
+            (
+                "at_capacity",
+                OriginateRefusal::Limit {
+                    retry_after_secs: 1
+                }
+            )
+        );
+        assert_eq!(finished.originated.len(), 5);
+        assert_eq!(
+            finished.audited_originates.len(),
+            6,
+            "a refusal is audited too"
+        );
+        assert_eq!(
+            finished
+                .audited_originates
+                .iter()
+                .filter(|(_, action, _)| action == "call.originate_refused")
+                .count(),
+            1
+        );
+
+        // Twenty in a minute, however many are up at once: the twenty-first is rate limited.
+        let (finished, answers) = call_asking_for(
+            asked(21),
+            destinations(false),
+            conversation_flow(),
+            Plan {
+                call_limit: Some(100),
+                calls_per_minute: Some(20),
+                ..Plan::default()
+            },
+        )
+        .await;
+        let (placed, refused): (Vec<_>, Vec<_>) = answers
+            .into_iter()
+            .partition(|answer| matches!(answer, OriginateAnswer::Placed { .. }));
+        assert_eq!((placed.len(), refused.len()), (20, 1));
+        let (code, kind) = refusal_of(refused.into_iter().next().expect("one refused"));
+        assert_eq!(code, "rate_limited");
+        assert!(
+            matches!(kind, OriginateRefusal::Limit { retry_after_secs } if (1..=60).contains(&retry_after_secs)),
+            "{kind:?}"
+        );
+        assert_eq!(finished.originated.len(), 20);
+    }
+
+    /// A PBX that cannot place calls right now says so, and one with no originator at all does too; neither
+    /// touches the call.
+    #[tokio::test(start_paused = true)]
+    async fn a_bots_call_back_is_refused_as_unavailable_where_the_pbx_cannot_place_calls() {
+        for plan in [
+            Plan {
+                originator_disconnected: true,
+                ..Plan::default()
+            },
+            Plan {
+                no_originator: true,
+                ..Plan::default()
+            },
+        ] {
+            let (finished, answers) = call_asking_for(
+                vec![named("sales")],
+                destinations(false),
+                conversation_flow(),
+                plan,
+            )
+            .await;
+            let (_, kind) = refusal_of(the_one_answer(answers));
+            assert_eq!(kind, OriginateRefusal::Unavailable);
+            assert!(finished.originated.is_empty());
+            assert_eq!(finished.audited_originates.len(), 1);
+        }
     }
 
     #[tokio::test(start_paused = true)]

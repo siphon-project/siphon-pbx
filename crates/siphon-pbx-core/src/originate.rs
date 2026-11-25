@@ -61,8 +61,40 @@ pub struct Request {
     /// to the carrier, exactly as it does for a number a phone dials.
     pub to: String,
     pub destination: Destination,
-    /// The token that asked, which the call is recorded and audited against.
-    pub token: TokenGrant,
+    /// Who asked, which the call is recorded and audited against.
+    pub requested_by: Requester,
+}
+
+/// Who asked for a call to be placed.
+#[derive(Debug, Clone)]
+pub enum Requester {
+    /// An organisation's API token, through `POST /api/v1/calls`.
+    Token(TokenGrant),
+    /// A voice bot on a call of the organisation's, which asked for a callback while it was talking.
+    VoiceBot {
+        bot: VoiceBotId,
+        /// The Call-ID of the call the bot asked from, which the new call's record names so the two can be
+        /// read together.
+        sip_call_id: String,
+    },
+}
+
+impl Requester {
+    /// The API token that asked, when one did.
+    pub fn token(&self) -> Option<&TokenGrant> {
+        match self {
+            Self::Token(grant) => Some(grant),
+            Self::VoiceBot { .. } => None,
+        }
+    }
+
+    /// Who asked, as the call's record names it: the token's own name, or the bot's call.
+    pub fn name(&self) -> String {
+        match self {
+            Self::Token(grant) => grant.name.clone(),
+            Self::VoiceBot { sip_call_id, .. } => format!("voice bot on call {sip_call_id}"),
+        }
+    }
 }
 
 /// Why a call was not placed.

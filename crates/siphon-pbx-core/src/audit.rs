@@ -462,6 +462,79 @@ pub async fn record_voice_bot_transfer(
     Ok(())
 }
 
+/// A call a voice bot asked this PBX to place while it was on another, and whether it was: what the
+/// organisation's audit log records about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceBotOriginate<'a> {
+    /// The bot that asked: one of the organisation's own, or the deployment's.
+    pub bot: &'a VoiceBotId,
+    /// The Call-ID of the call the bot asked from, which its record in the call log carries too.
+    pub sip_call_id: &'a str,
+    /// The destination's name or the number the bot asked for. **Never where a named destination leads.**
+    pub to: &'a str,
+    /// Why it was not placed, for one that was not.
+    pub refused: Option<&'a str>,
+}
+
+impl VoiceBotOriginate<'_> {
+    /// `call.originated` for one that was placed, as a call placed with an API token is recorded, and
+    /// `call.originate_refused` for one that was not.
+    pub fn action(&self) -> &'static str {
+        if self.refused.is_some() {
+            "call.originate_refused"
+        } else {
+            "call.originated"
+        }
+    }
+
+    /// The entry's subject: where to, which call asked, and why when it was refused.
+    pub fn subject(&self) -> String {
+        let mut subject = format!(
+            "{} asked by the voice bot on call {}",
+            fit(self.to),
+            fit(self.sip_call_id)
+        );
+        if let Some(reason) = self.refused.filter(|reason| !reason.trim().is_empty()) {
+            subject.push_str(": ");
+            subject.push_str(&fit(reason));
+        }
+        subject
+    }
+}
+
+/// Record a call a voice bot asked for in `tenant`'s audit log, the bot as the actor, as
+/// [`record_voice_bot_transfer`] does for a transfer: one entry per request, written once it is answered,
+/// a refused one included.
+pub async fn record_voice_bot_originate(
+    database: &Database,
+    tenant: &TenantId,
+    originate: &VoiceBotOriginate<'_>,
+) -> Result<()> {
+    let connection = database.get().await?;
+    let subject = originate.subject();
+    connection
+        .execute(
+            "INSERT INTO audit_log (tenant_id, actor_kind, actor_id, actor_name, action, subject)
+             SELECT $1::text::uuid, $2, $3::text::uuid,
+                    coalesce(
+                        (SELECT name FROM voice_bots
+                         WHERE tenant_id = $1::text::uuid AND id = $3::text::uuid),
+                        (SELECT name FROM deployment_voice_bot WHERE id = $3::text::uuid),
+                        'a voice bot'
+                    ),
+                    $4, $5",
+            &[
+                &tenant.as_str(),
+                &ActorKind::VoiceBot.as_str(),
+                &originate.bot.as_str(),
+                &originate.action(),
+                &subject,
+            ],
+        )
+        .await?;
+    Ok(())
+}
+
 /// The changes a scope may see, newest first; with `before`, only those written before that entry.
 pub async fn list(
     database: &Database,

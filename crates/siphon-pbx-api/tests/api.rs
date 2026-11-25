@@ -13300,6 +13300,310 @@ async fn the_hold_prompt_is_the_organisations_own_and_cannot_be_deleted_while_it
     assert!(office.delete(&delete).await.status.is_success());
 }
 
+/// An endpoint bot of `app`'s organisation holding `secret`; its id.
+async fn a_bot_with_secret(app: &mut App, secret: &str) -> String {
+    let created = app
+        .json(
+            "POST",
+            "/api/v1/voice-bots",
+            json!({
+                "name": "Assistant", "endpoint": "ws://127.0.0.1:9001/stream", "secret": secret,
+            }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+    created.body["id"].as_str().expect("id").to_owned()
+}
+
+/// Stands in for a call's actor on a session: answers each request for a new call by the name asked for,
+/// as the actor answers one (`sales` placed, `billing` not allowed, `busy` at a limit, `down` unavailable), and
+/// hands back what it was asked for.
+fn a_call_answering_requests_for_calls(
+    mut reports: tokio::sync::mpsc::Receiver<siphon_pbx_core::voice_sessions::VoiceReport>,
+) -> tokio::task::JoinHandle<Vec<(String, String)>> {
+    use siphon_pbx_core::voice_sessions::{
+        OriginateAnswer, OriginateRefusal, TransferAsked, VoiceReport,
+    };
+    tokio::spawn(async move {
+        let mut asked = Vec::new();
+        while let Some(report) = reports.recv().await {
+            let VoiceReport::Originate(request) = report else {
+                continue;
+            };
+            let to = match &request.to {
+                TransferAsked::Destination(name) => name.as_str().to_owned(),
+                TransferAsked::Number(number) => number.clone(),
+            };
+            asked.push((to.clone(), request.instructions.clone()));
+            let refused = |code, kind| OriginateAnswer::Refused {
+                code,
+                message: format!("{to} was refused"),
+                kind,
+            };
+            let answer = match to.as_str() {
+                "sales" | "+15550142" => OriginateAnswer::Placed {
+                    call_id: "11111111-2222-4333-8444-555555555555".to_owned(),
+                },
+                "busy" => refused(
+                    "at_capacity",
+                    OriginateRefusal::Limit {
+                        retry_after_secs: 7,
+                    },
+                ),
+                "down" => refused("not_connected", OriginateRefusal::Unavailable),
+                _ => refused("unknown_destination", OriginateRefusal::NotAllowed),
+            };
+            request.reply.answer(answer);
+        }
+        asked
+    })
+}
+
+/// The originate route: authenticated as a report and a transfer are, answered at once with `202 {placed}`,
+/// `403` for what the organisation does not allow, `429` with `Retry-After` at a limit, `503` where nothing
+/// can be placed and `422` for a request that cannot be read; a consult's bot is refused, and a request the
+/// session does not take, or that fails the secret, reaches nothing and is the bare `404` every miss is.
+#[tokio::test]
+async fn a_bots_request_for_a_call_is_authenticated_like_a_transfer_and_answered_with_its_status() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let bot = office
+        .json(
+            "POST",
+            "/api/v1/voice-bots",
+            json!({
+                "name": "Assistant", "endpoint": "ws://127.0.0.1:9001/stream",
+                "secret": "the-assistants-own-secret",
+            }),
+        )
+        .await;
+    assert_eq!(bot.status, StatusCode::OK, "{}", bot.body);
+    let bot_id = bot.body["id"].as_str().expect("id").to_owned();
+    let secret = "the-assistants-own-secret";
+    let reports = open_a_session(&office, "00000000000000d1", &office_id, &bot_id);
+    let call = a_call_answering_requests_for_calls(reports);
+    let path = "/voice/sessions/00000000000000d1/originate";
+
+    // The positive control: a destination and a number, each placed, answered `202` with the new call's id.
+    for body in [
+        json!({"destination": "sales", "instructions": "Call them back about the order."}),
+        json!({"number": "+15550142", "instructions": "Remind them."}),
+    ] {
+        let placed = office
+            .session_request(path, secret, Some(body.clone()), None)
+            .await;
+        assert_eq!(
+            placed.status,
+            StatusCode::ACCEPTED,
+            "{body}: {}",
+            placed.body
+        );
+        assert_eq!(
+            placed.body["placed"],
+            "11111111-2222-4333-8444-555555555555"
+        );
+        assert_eq!(placed.cache_control.as_deref(), Some("no-store"));
+    }
+
+    // What the organisation does not allow: `403` with the reason, nothing placed.
+    let not_allowed = office
+        .session_request(path, secret, Some(json!({"destination": "billing"})), None)
+        .await;
+    assert_eq!(
+        not_allowed.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        not_allowed.body
+    );
+    assert_eq!(not_allowed.body["refused"], "unknown_destination");
+    assert!(not_allowed.body["message"].is_string());
+
+    // A limit: `429`, the wait in `Retry-After` and in the body.
+    let limited = office
+        .session_request(path, secret, Some(json!({"destination": "busy"})), None)
+        .await;
+    assert_eq!(
+        limited.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        limited.body
+    );
+    assert_eq!(limited.body["refused"], "at_capacity");
+    assert_eq!(limited.body["retry_after_secs"], 7);
+    assert_eq!(
+        limited
+            .headers
+            .get(header::RETRY_AFTER)
+            .map(|value| value.as_bytes()),
+        Some(b"7".as_slice())
+    );
+
+    // A PBX that cannot place a call just now: `503`.
+    let down = office
+        .session_request(path, secret, Some(json!({"destination": "down"})), None)
+        .await;
+    assert_eq!(
+        down.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        down.body
+    );
+    assert_eq!(down.body["refused"], "not_connected");
+
+    // A request this cannot read is `422`, and never reaches the call.
+    let too_long = "x".repeat(siphon_pbx_flow::validate::MAX_VOICE_INSTRUCTIONS + 1);
+    for body in [
+        json!({"destination": "sales", "number": "+15550142"}),
+        json!({"instructions": "Call them."}),
+        json!({"destination": "sales", "mode": "cold"}),
+        json!({"number": "1".repeat(40)}),
+        json!({"destination": "sales", "instructions": too_long}),
+    ] {
+        let unread = office
+            .session_request(path, secret, Some(body.clone()), None)
+            .await;
+        assert_eq!(
+            unread.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{body}: {}",
+            unread.body
+        );
+        assert_eq!(unread.body["refused"], "invalid");
+    }
+
+    // A wrong secret, none, and a browser's request are the bare `404`.
+    for credential in ["not-the-secret", ""] {
+        let wrong = office
+            .session_request(
+                path,
+                credential,
+                Some(json!({"destination": "sales"})),
+                None,
+            )
+            .await;
+        assert_eq!(wrong.status, StatusCode::NOT_FOUND, "{credential:?}");
+        assert_eq!(wrong.body, Value::Null);
+    }
+
+    // A consult's bot is not on the caller's call: refused, with its reason.
+    let _consult = open_a_consult(&office, "00000000000000d2", &office_id, &bot_id);
+    let on_a_consult = office
+        .session_request(
+            "/voice/sessions/00000000000000d2/originate",
+            secret,
+            Some(json!({"destination": "sales"})),
+            None,
+        )
+        .await;
+    assert_eq!(
+        on_a_consult.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        on_a_consult.body
+    );
+    assert_eq!(on_a_consult.body["refused"], "not_on_a_consult");
+
+    // Once the session is gone the route names nothing.
+    office
+        .state
+        .voice_sessions
+        .close(&siphon_pbx_core::voice_sessions::SessionToken::new(
+            "00000000000000d1",
+        ));
+    let asked = call.await.expect("the call's side");
+    assert_eq!(
+        asked.iter().map(|(to, _)| to.as_str()).collect::<Vec<_>>(),
+        vec!["sales", "+15550142", "billing", "busy", "down"],
+        "only the readable, authenticated requests reached the call"
+    );
+    assert_eq!(asked[0].1, "Call them back about the order.");
+    let gone = office
+        .session_request(path, secret, Some(json!({"destination": "sales"})), None)
+        .await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+    test.finish().await.expect("cleanup");
+}
+
+/// **A bot of one organisation cannot ask for a call on another's session**, and cannot be answered from it:
+/// with two organisations on one instance, each bot's own secret places on its own session (the positive
+/// control) and is a bare `404` on the other's, which nothing then hears.
+#[tokio::test]
+async fn one_organisations_bot_cannot_ask_for_a_call_on_anothers_session() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let (mut other, other_id) =
+        onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let office_bot = a_bot_with_secret(&mut office, "the-offices-secret").await;
+    let other_bot = a_bot_with_secret(&mut other, "the-others-secret").await;
+    let office_call = a_call_answering_requests_for_calls(open_a_session(
+        &office,
+        "00000000000000e1",
+        &office_id,
+        &office_bot,
+    ));
+    let other_call = a_call_answering_requests_for_calls(open_a_session(
+        &other,
+        "00000000000000e2",
+        &other_id,
+        &other_bot,
+    ));
+    let ask = json!({"destination": "sales"});
+
+    // Each organisation's bot on its own call: placed.
+    let own = office
+        .session_request(
+            "/voice/sessions/00000000000000e1/originate",
+            "the-offices-secret",
+            Some(ask.clone()),
+            None,
+        )
+        .await;
+    assert_eq!(own.status, StatusCode::ACCEPTED, "{}", own.body);
+    let theirs = other
+        .session_request(
+            "/voice/sessions/00000000000000e2/originate",
+            "the-others-secret",
+            Some(ask.clone()),
+            None,
+        )
+        .await;
+    assert_eq!(theirs.status, StatusCode::ACCEPTED, "{}", theirs.body);
+
+    // The office's secret on the other's session, and the other's on the office's: nothing.
+    for (credential, session) in [
+        ("the-offices-secret", "00000000000000e2"),
+        ("the-others-secret", "00000000000000e1"),
+    ] {
+        let crossed = office
+            .session_request(
+                &format!("/voice/sessions/{session}/originate"),
+                credential,
+                Some(ask.clone()),
+                None,
+            )
+            .await;
+        assert_eq!(crossed.status, StatusCode::NOT_FOUND, "{session}");
+        assert_eq!(crossed.body, Value::Null);
+    }
+    for session in ["00000000000000e1", "00000000000000e2"] {
+        office
+            .state
+            .voice_sessions
+            .close(&siphon_pbx_core::voice_sessions::SessionToken::new(session));
+    }
+    for (name, call) in [("office", office_call), ("other", other_call)] {
+        let asked = call.await.expect("the call's side");
+        assert_eq!(
+            asked.len(),
+            1,
+            "{name}: only its own bot's request reached it: {asked:?}"
+        );
+    }
+    test.finish().await.expect("cleanup");
+}
+
 /// A consult takes a verdict and nothing else, and a caller's session takes no verdict: `accept` and
 /// `decline` reach the consult's call, a consult's transfer is refused `403 not_on_a_consult`, and a verdict
 /// on a caller's own session is the `404` any report that reaches nothing gets.
@@ -24226,7 +24530,7 @@ async fn a_token_that_may_place_calls_asks_for_one_to_its_own_bot_or_extension_a
     assert_eq!(asked[0].call_id, call_id);
     assert_eq!(asked[0].to, "+15550100");
     assert_ne!(asked[0].tenant.as_str(), other_id, "the office's own call");
-    assert_eq!(asked[0].token.name, "Backend");
+    assert_eq!(asked[0].requested_by.name(), "Backend");
     assert_eq!(
         asked[0].destination,
         siphon_pbx_core::originate::Destination::VoiceBot {
@@ -24573,8 +24877,8 @@ async fn a_token_reads_back_only_the_calls_it_placed_and_the_history_says_which_
         },
         &siphon_pbx_core::calls::Origination {
             id: call_id.clone(),
-            token: request.token.id.clone(),
-            token_name: request.token.name.clone(),
+            token: request.requested_by.token().map(|grant| grant.id.clone()),
+            token_name: request.requested_by.name(),
             trunk: Some(trunk_id.clone()),
         },
     )
@@ -25865,6 +26169,71 @@ async fn a_bots_request_reaching_the_wrong_node_is_served_by_the_node_holding_it
         .await;
     assert_eq!(wrong.status, StatusCode::NOT_FOUND, "{}", wrong.body);
     assert_eq!(wrong.body, Value::Null);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_request_for_a_call_reaching_the_wrong_node_is_answered_by_the_node_holding_the_session()
+{
+    // The same two nodes. The request lands on node B; node A's call places it, or refuses it at a limit, and
+    // node B relays the answer as it came, with the wait back in `Retry-After`.
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let bot = a_voice_bot(&mut office, "Assistant").await;
+    let node_a = office.as_a_node("node-a", 0, CLUSTER_NETWORK);
+    let port = listening(siphon_pbx_api::cluster_router(node_a.state.clone())).await;
+    let mut node_b = office.as_a_node("node-b", port, CLUSTER_NETWORK);
+    a_live_member(&test, "node-a", "127.0.0.1").await;
+    a_live_member(&test, "node-b", "127.0.0.1").await;
+    let (token, reports) = a_minted_session(&node_a, &office_id, &bot);
+    let call = a_call_answering_requests_for_calls(reports);
+    let path = format!("/voice/sessions/{token}/originate");
+    let secret = "the-organisations-bot-secret";
+
+    let placed = node_b
+        .session_request(&path, secret, Some(json!({"destination": "sales"})), None)
+        .await;
+    assert_eq!(placed.status, StatusCode::ACCEPTED, "{}", placed.body);
+    assert_eq!(
+        placed.body["placed"],
+        "11111111-2222-4333-8444-555555555555"
+    );
+    let limited = node_b
+        .session_request(&path, secret, Some(json!({"destination": "busy"})), None)
+        .await;
+    assert_eq!(
+        limited.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        limited.body
+    );
+    assert_eq!(
+        limited
+            .headers
+            .get(header::RETRY_AFTER)
+            .map(|value| value.as_bytes()),
+        Some(b"7".as_slice())
+    );
+    let refused = node_b
+        .session_request(&path, secret, Some(json!({"destination": "billing"})), None)
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    // Node A still authorises: a wrong secret is its bare 404, through node B too.
+    let wrong = node_b
+        .session_request(
+            &path,
+            "not-the-secret",
+            Some(json!({"destination": "sales"})),
+            None,
+        )
+        .await;
+    assert_eq!(wrong.status, StatusCode::NOT_FOUND);
+    node_a
+        .state
+        .voice_sessions
+        .close(&siphon_pbx_core::voice_sessions::SessionToken::new(&token));
+    assert_eq!(call.await.expect("the call's side").len(), 3);
     test.finish().await.expect("cleanup");
 }
 

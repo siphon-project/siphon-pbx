@@ -162,6 +162,13 @@ impl CallHistory for FakeHistory {
     ) -> AuditFuture<'a> {
         unreachable!("a recording session transfers nothing")
     }
+    fn record_originate<'a>(
+        &'a self,
+        _tenant: &'a TenantId,
+        _originate: &'a siphon_pbx_core::audit::VoiceBotOriginate<'a>,
+    ) -> AuditFuture<'a> {
+        unreachable!("a recording session originates nothing")
+    }
     fn record<'a>(&'a self, _call: &'a CallRecord) -> RecordFuture<'a> {
         unreachable!("a recording session is written as one")
     }

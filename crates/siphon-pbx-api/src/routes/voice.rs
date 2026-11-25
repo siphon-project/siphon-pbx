@@ -51,8 +51,9 @@ use siphon_pbx_core::voice_bots::{
     self, BotAuthentication, HostedRuntime, Role, VoiceBot, VoiceBotSettings,
 };
 use siphon_pbx_core::voice_sessions::{
-    SessionBrief, SessionOwner, SessionToken, TransferAnswer, TransferAsked, TransferReply,
-    TransferRequest, VoiceReport,
+    OriginateAnswer, OriginateRefusal, OriginateReply, OriginateRequest, SessionBrief,
+    SessionOwner, SessionToken, TransferAnswer, TransferAsked, TransferReply, TransferRequest,
+    VoiceReport,
 };
 
 use crate::AppState;
@@ -459,6 +460,7 @@ enum SessionRoute {
     Brief,
     Report,
     Transfer,
+    Originate,
     Ready,
 }
 
@@ -554,13 +556,15 @@ async fn answered_elsewhere(
         SessionRoute::Brief => format!("http://{target}/voice/sessions/{token}"),
         SessionRoute::Report => format!("http://{target}/voice/sessions/{token}/report"),
         SessionRoute::Transfer => format!("http://{target}/voice/sessions/{token}/transfer"),
+        SessionRoute::Originate => format!("http://{target}/voice/sessions/{token}/originate"),
         SessionRoute::Ready => format!("http://{target}/voice/sessions/{token}/ready"),
     };
     let request = match route {
         SessionRoute::Brief => https::Request::get(&url),
-        SessionRoute::Report | SessionRoute::Transfer | SessionRoute::Ready => {
-            https::Request::post(&url, "application/json", body.to_vec())
-        }
+        SessionRoute::Report
+        | SessionRoute::Transfer
+        | SessionRoute::Originate
+        | SessionRoute::Ready => https::Request::post(&url, "application/json", body.to_vec()),
     }
     .and_then(|request| request.secret_header("authorization", &format!("Bearer {presented}")))
     .and_then(|request| request.header(FORWARDED_HEADER, forwarding.node().as_str()))
@@ -576,7 +580,10 @@ async fn answered_elsewhere(
         // A transfer is held open on the owning node until it is settled, so its forward waits as long.
         deadline: match route {
             SessionRoute::Transfer => TRANSFER_ANSWER_DEADLINE + FORWARD_DEADLINE,
-            SessionRoute::Brief | SessionRoute::Report | SessionRoute::Ready => FORWARD_DEADLINE,
+            SessionRoute::Brief
+            | SessionRoute::Report
+            | SessionRoute::Originate
+            | SessionRoute::Ready => FORWARD_DEADLINE,
         },
         max_response_bytes: FORWARD_MAX_RESPONSE_BYTES,
     };
@@ -630,6 +637,36 @@ async fn answered_elsewhere(
                 )
                     .into_response(),
             )
+        }
+        // A request for a call back is answered at once on the owning node, with a body that says why for
+        // anything but a call placed. The bot proved the session before it was asked anything, so the answer
+        // is relayed as it came, and a limit's wait is put back in the header it was read from.
+        Ok(answer)
+            if matches!(route, SessionRoute::Originate)
+                && matches!(answer.status, 202 | 403 | 422 | 429 | 503) =>
+        {
+            let status =
+                StatusCode::from_u16(answer.status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+            let retry_after = serde_json::from_slice::<serde_json::Value>(&answer.body)
+                .ok()
+                .and_then(|body| body.get("retry_after_secs")?.as_u64())
+                .filter(|_| status == StatusCode::TOO_MANY_REQUESTS);
+            let mut response = (
+                status,
+                no_store(),
+                [(
+                    axum::http::header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                )],
+                answer.body,
+            )
+                .into_response();
+            if let Some(seconds) = retry_after {
+                response
+                    .headers_mut()
+                    .insert(axum::http::header::RETRY_AFTER, HeaderValue::from(seconds));
+            }
+            Some(response)
         }
         Ok(answer) => {
             tracing::debug!(
@@ -1167,6 +1204,186 @@ pub async fn transfer(
             transfer_settled(
                 "failed",
                 Some("the transfer had no verdict in time".to_owned()),
+            )
+        }
+    }
+}
+
+/// The longest a request for a new call is held open waiting to be answered. The call it is asked on answers
+/// from its own mailbox, which is checked and placed at once and never waits on anything the far end does, so
+/// this is only ever reached by a call that has stopped answering for itself.
+pub const ORIGINATE_ANSWER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// A new call, as a bot asks for it: where to, and what the bot on it is for.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OriginateBody {
+    /// One of the organisation's destinations, by the name the brief gave it.
+    #[serde(default)]
+    destination: Option<String>,
+    /// A number, when the brief says any number may be named.
+    #[serde(default)]
+    number: Option<String>,
+    /// What the bot on the new call is for, in the words a block's instructions would use.
+    #[serde(default)]
+    instructions: String,
+}
+
+fn originate_refused(
+    status: StatusCode,
+    reason: &'static str,
+    message: impl Into<String>,
+    retry_after_secs: Option<u64>,
+) -> Response {
+    let mut body = serde_json::json!({ "refused": reason, "message": message.into() });
+    if let (Some(seconds), Some(fields)) = (retry_after_secs, body.as_object_mut()) {
+        // In the body as well as the header, so the node a request was handed on from can put the header
+        // back.
+        fields.insert("retry_after_secs".to_owned(), seconds.into());
+    }
+    let mut response = (status, no_store(), Json(body)).into_response();
+    if let Some(seconds) = retry_after_secs {
+        response
+            .headers_mut()
+            .insert(axum::http::header::RETRY_AFTER, HeaderValue::from(seconds));
+    }
+    response
+}
+
+/// Place a new call because the bot on this one asks for it: a callback.
+///
+/// Authenticated exactly as a report and a transfer are: the session token names the call, that session's
+/// bot's own secret proves who is asking, and a request that fails either, or whose session is no longer live,
+/// is the same `404`. Once that has passed the answers say what was wrong, and **the call asked from is
+/// untouched whichever it is**:
+///
+///   * `202 {"placed": "<call id>"}`: accepted and being placed, under the id its record will be written
+///     under, as `POST /api/v1/calls` answers `202`. The new call has a voice session of its own, served by the
+///     same bot, whose brief says what `instructions` said and lists the organisation's destinations.
+///   * `403 {"refused": "<reason>"}`: the organisation does not allow it. Authorised by exactly the check a
+///     transfer is (`bot_transfer::authorise` in the control crate) for the mode `cold`, so an unlisted
+///     name, a name outside the block's subset, a destination that does not allow `cold` or is not a number,
+///     a number while "any number" is off, and a number the outbound flow will not place are refused, as are
+///     the emergency services. A consult's bot is refused `not_on_a_consult`.
+///   * `429 {"refused": "at_capacity" | "rate_limited"}` with `Retry-After`: the organisation's limits on
+///     calls the PBX places, the same five at once and twenty a minute that `POST /api/v1/calls` is held to.
+///   * `422 {"refused": "invalid"}`: a body this cannot read, or one that names both or neither of
+///     `destination` and `number`, a number longer than any number, or instructions over the longest a block
+///     may give.
+///   * `503 {"refused": ...}`: this PBX cannot place a call just now.
+pub async fn originate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(token): Path<String>,
+    body: Bytes,
+) -> Response {
+    let token = SessionToken::new(token);
+    if let Some(answer) =
+        answered_elsewhere(&state, &headers, &token, SessionRoute::Originate, &body).await
+    {
+        return answer;
+    }
+    let Some(owner) = authorised(&state, &headers, &token).await.map(|a| a.owner) else {
+        return nothing();
+    };
+    let invalid = |message: String| {
+        originate_refused(StatusCode::UNPROCESSABLE_ENTITY, "invalid", message, None)
+    };
+    let asked = match serde_json::from_slice::<OriginateBody>(&body) {
+        Ok(asked) => asked,
+        Err(error) => {
+            return invalid(format!(
+                "the request is {{\"destination\": \"<name>\" or \"number\": \"<number>\", \"instructions\": \"<words>\"}}: {error}"
+            ));
+        }
+    };
+    if asked.instructions.chars().count() > siphon_pbx_flow::validate::MAX_VOICE_INSTRUCTIONS {
+        return invalid(format!(
+            "instructions may have at most {} characters",
+            siphon_pbx_flow::validate::MAX_VOICE_INSTRUCTIONS
+        ));
+    }
+    let to = match (asked.destination, asked.number) {
+        (Some(destination), None) => TransferAsked::Destination(
+            siphon_pbx_flow::ids::TransferDestinationName::new(destination.trim()),
+        ),
+        (None, Some(number)) if number.chars().count() <= MAX_TRANSFER_NUMBER => {
+            TransferAsked::Number(number.trim().to_owned())
+        }
+        (None, Some(_)) => return invalid("that is longer than any number".to_owned()),
+        _ => return invalid("name exactly one of destination and number".to_owned()),
+    };
+    let (reply, answer) = OriginateReply::new();
+    let request = OriginateRequest {
+        to,
+        instructions: asked.instructions,
+        reply,
+    };
+    if let Err(error) = state
+        .voice_sessions
+        .report(&token, &owner, VoiceReport::Originate(request))
+    {
+        // A consult's bot is not the one on the caller's call: its session is proven, so saying why is no
+        // disclosure, and a consult is a question put to a destination, which places nothing.
+        if error == siphon_pbx_core::voice_sessions::ReportError::NotForThisSession {
+            return originate_refused(
+                StatusCode::FORBIDDEN,
+                "not_on_a_consult",
+                "a bot consulting a destination cannot ask for a call; report accept or decline",
+                None,
+            );
+        }
+        tracing::debug!(
+            organisation = %owner.tenant,
+            bot = %owner.bot,
+            %error,
+            "a voice bot's request for a call was not delivered"
+        );
+        return nothing();
+    }
+    match tokio::time::timeout(ORIGINATE_ANSWER_DEADLINE, answer).await {
+        Ok(Ok(OriginateAnswer::Placed { call_id })) => (
+            StatusCode::ACCEPTED,
+            no_store(),
+            Json(serde_json::json!({ "placed": call_id })),
+        )
+            .into_response(),
+        Ok(Ok(OriginateAnswer::Refused {
+            code,
+            message,
+            kind,
+        })) => match kind {
+            OriginateRefusal::NotAllowed => {
+                originate_refused(StatusCode::FORBIDDEN, code, message, None)
+            }
+            OriginateRefusal::Limit { retry_after_secs } => originate_refused(
+                StatusCode::TOO_MANY_REQUESTS,
+                code,
+                message,
+                Some(retry_after_secs),
+            ),
+            OriginateRefusal::Unavailable => {
+                originate_refused(StatusCode::SERVICE_UNAVAILABLE, code, message, None)
+            }
+        },
+        // The call ended, or left the bot's block, before the request was read.
+        Ok(Err(_)) => originate_refused(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "call_moved_on",
+            "the call ended or moved on before the request was read",
+            None,
+        ),
+        Err(_) => {
+            tracing::error!(
+                organisation = %owner.tenant,
+                bot = %owner.bot,
+                "a voice bot's request for a call had no answer within its deadline"
+            );
+            originate_refused(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "not_answered",
+                "the call did not answer the request in time",
+                None,
             )
         }
     }
