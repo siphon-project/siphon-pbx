@@ -9,5 +9,5 @@ web/dist-browser-phone/
 docs/
 deploy/
 *.md
-CLAUDE.md
-.claude/
+# Every dotfile and dot-directory at the root: local settings and credentials never enter an image.
+.*

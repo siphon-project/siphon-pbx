@@ -17,10 +17,7 @@
 # Byte-code from running the script tests (deploy/e2e/test_*.py) in place.
 __pycache__/
 
-# Local tooling / editor scratch, never committed.
-CLAUDE.md
-AGENTS.md
-.claude/
+# Editor scratch, never committed.
 *.plan
 plans/
 # Scratch git worktrees checked out at the repo root. A stray `git add -A`
