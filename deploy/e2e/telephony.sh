@@ -9697,8 +9697,10 @@ api_call PUT /settings/transfer-destinations "$(jq -cn --arg desk "$placed_desk"
   jq -e '.allow_any_number == false and (.destinations | length) == 3' >/dev/null ||
   fail "the organisation's destinations for a placed call's bot were not set"
 
-# placed_bot_call <stub bot arguments...>: the stub, then the call the API token places to it, printed as the
-# placed call's id. The stub is told what to ask for; it serves one call, or two where it asks for a call back.
+# placed_bot_call <stub bot arguments...>: the stub, then the call the API token places to it, its id left in
+# `placed_id`. Not printed and read through `$(...)`: that runs in a subshell, which would lose `bot_container`
+# and leave `transfer_bot_saw` waiting on no container at all. The stub is told what to ask for; it serves one
+# call, or two where it asks for a call back.
 placed_bot_call() {
   bot_container="$(docker run --detach $(sipp_network) \
     --volume "$work/scenarios:/scenarios:ro" "$python_image" \
@@ -9717,7 +9719,7 @@ placed_bot_call() {
   reply="$(place_through_the_api +15550130 "$(jq -cn --arg bot "$bot_id" \
     '{voice_bot: $bot, instructions: "Help them, and hand them to support if they ask."}')")"
   [ "$(tail -n 1 <<<"$reply")" = 202 ] || fail "the call was not accepted: $reply"
-  head -n 1 <<<"$reply" | jq -r .id
+  placed_id="$(head -n 1 <<<"$reply" | jq -r .id)"
 }
 # the_placed_call <placed id>: its record in the call history, filed under the id the API answered with.
 the_placed_call() {
@@ -9746,9 +9748,9 @@ phone_container="$(docker run --detach $(sipp_network) \
   -i "$stack_address" -p 5142 -mi "$stack_address" -mp 6242 \
   -m 1 -timeout 120s)"
 engine_lines_before="$(engine_log | wc -l)"
-placed_id="$(placed_bot_call --finish --listen-secs 2 --linger-secs 1 --calls 1 \
+placed_bot_call --finish --listen-secs 2 --linger-secs 1 --calls 1 \
   --transfer '[{"destination": "billing", "mode": "cold"},
-    {"destination": "support", "mode": "cold", "summary": "wants to change an order"}]')"
+    {"destination": "support", "mode": "cold", "summary": "wants to change an order"}]'
 # The bot is told how its transfer came out, and its stream is closed by the engine once the pair is bridged.
 seen="$(transfer_bot_saw "$placed_id")"
 # Up, and listed as the call this PBX placed: ended from the console, which is the BYE both parties wait for.
@@ -9773,7 +9775,7 @@ if [ "$(timeout 60 docker wait "$phone_container" 2>/dev/null || echo "did not f
   printf 'the bot was answered: %s\n' "$seen" >&2
   tail -n 40 "$work/bot-$placed_id.log" >&2 || true
   compose logs --no-color siphon-pbx 2>&1 | sed "s/$(printf '\033')\[[0-9;]*m//g" |
-    grep -E 'transfer|placed|adopt|ring|voice bot' | tail -n 60 >&2 || true
+    grep -v -E 'GET /(calls|extensions)|health' | tail -n 80 >&2 || true
   compose logs --no-color siphon-sip 2>&1 | tail -n 60 >&2 || true
 fi
 phone_passed "$phone_container" "the extension a bot on a placed call transferred the call to"
@@ -9827,8 +9829,8 @@ phone_container="$(docker run --detach $(sipp_network) \
   -sf /scenarios/phone_rings_on_uas.xml \
   -i "$stack_address" -p 5142 -mi "$stack_address" -mp 6242 \
   -m 1 -timeout 120s)"
-placed_id="$(placed_bot_call --finish --listen-secs 2 --linger-secs 1 --calls 1 \
-  --transfer '[{"destination": "support", "mode": "cold"}]')"
+placed_bot_call --finish --listen-secs 2 --linger-secs 1 --calls 1 \
+  --transfer '[{"destination": "support", "mode": "cold"}]'
 placed_call_ended "$placed_id" >/dev/null
 seen="$(transfer_bot_saw "$placed_id")"
 phone_passed "$phone_container" "the extension that rang for a placed call's transfer and was not answered"
@@ -9858,9 +9860,9 @@ carrier_container="$(docker run --detach $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" --volume "$work/carrier:/carrier" --workdir /carrier \
   "$sipp_image" -sf /carrier/carrier_challenges_uas.xml \
   -i "$stack_address" -p 5093 -mi "$stack_address" -mp 6193 -m 10 -timeout 180s -trace_msg)"
-placed_id="$(placed_bot_call --finish --listen-secs 2 --linger-secs 1 --calls 2 --originate-hold-secs 10 \
+placed_bot_call --finish --listen-secs 2 --linger-secs 1 --calls 2 --originate-hold-secs 10 \
   --originate '[{"destination": "callback", "instructions": "Call them back about the order."},
-    {"destination": "lobby", "instructions": "Not allowed."}]')"
+    {"destination": "lobby", "instructions": "Not allowed."}]'
 placed_call_ended "$placed_id" >/dev/null
 timeout 60 docker wait "$bot_container" >/dev/null 2>&1 || true
 docker logs "$bot_container" >"$work/bot-$placed_id.log" 2>&1 || true
