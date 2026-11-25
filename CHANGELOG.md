@@ -8,6 +8,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **The operator console can pick, clear and apply the default-flow template.** The operator's Voice bot page has a
+  Default-flow template section: it shows the current template (source organisation and flow, version, short digest,
+  who set it and when) or that none is set, lets the operator choose an organisation and use the flow that takes its
+  catch-all as the template, and clears it after a confirmation. A `422 template_refused` is listed reason by reason
+  with the block each is about, and `no_deployment_voice_bot` says to set the bot first. An organisation's page has a
+  Replace default flow with template button behind a confirmation (new published version, name and number claims
+  kept, previous version kept, draft edits discarded), disabled with a reason while no template is set.
+
 - **The operator can make an organisation's flow the default-flow template.** `PUT
   /operator/voice-bot/default-flow-template {organisation_id, flow_id}` takes a snapshot of that flow's live version
   (`GET` reads it, `DELETE` clears it; `voice-bot:write`) and, while it is set, every default flow is a copy of it

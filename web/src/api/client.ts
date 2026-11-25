@@ -166,6 +166,9 @@ import type {
   DeploymentRecordingDeliverySettings,
   DeploymentVoiceBot,
   DefaultFlowUpdate,
+  DefaultFlowTemplate,
+  OrganisationClaims,
+  ReplacedDefaultFlow,
   RecordingDeliveryRead,
   RecordingDeliverySettings,
   RecordingDeliveryWritten,
@@ -579,6 +582,12 @@ export const api = {
       unbindImsLine: (id: string, extension: string) =>
         remove(`/operator/organisations/${segment(id)}/ims-lines/${segment(extension)}`),
       invite: (id: string, email: string) => post<Invitation>(`/operator/organisations/${segment(id)}/invite`, { email }),
+      /** What its live flows claim, which names the flow that takes its catch-all. */
+      claimed: (id: string) => get<OrganisationClaims>(`/operator/organisations/${segment(id)}/numbers`),
+      /** Give the flow holding its catch-all the template as a new published version (200), or make that flow
+       *  when it has none (201). 409 `conflict` while no template is set, 409 `no_deployment_voice_bot`. */
+      replaceDefaultFlow: (id: string) =>
+        post<ReplacedDefaultFlow>(`/operator/organisations/${segment(id)}/default-flow/replace`, { confirm: true }),
       /** A one-time link into the organisation, to open on its own hostname and act as it there. */
       view: (id: string) => post<ViewLink>(`/operator/organisations/${segment(id)}/view`),
       /** Its Microsoft Teams subdomain: it is `<label>.<base>` to Teams. Refused (409 `teams_not_enabled`)
@@ -654,6 +663,25 @@ export const api = {
        *  Never run by anything but this request. */
       updateDefaultFlows: (dryRun: boolean) =>
         post<DefaultFlowUpdate>("/operator/voice-bot/default-flow", { dry_run: dryRun }),
+      /** The flow default flows are made from. Read as null while none is set (the server answers 404). */
+      template: {
+        get: async (): Promise<DefaultFlowTemplate | null> => {
+          try {
+            return await get<DefaultFlowTemplate>("/operator/voice-bot/default-flow-template");
+          } catch (error) {
+            if (error instanceof ApiError && error.status === 404) return null;
+            throw error;
+          }
+        },
+        /** A 422 `template_refused` carries every reason in `error.reasons`; 409 `no_deployment_voice_bot`
+         *  while there is no bot. */
+        set: (organisationId: string, flowId: string) =>
+          put<DefaultFlowTemplate>("/operator/voice-bot/default-flow-template", {
+            organisation_id: organisationId,
+            flow_id: flowId,
+          }),
+        clear: () => remove("/operator/voice-bot/default-flow-template"),
+      },
     },
     /** The announcement endpoint the deployment provides for every organisation. Its signing secret is
      *  shown once, when it is made or rotated, and never comes back. Removing it is refused (409) while a

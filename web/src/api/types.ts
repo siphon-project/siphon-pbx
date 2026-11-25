@@ -1787,6 +1787,75 @@ export interface DefaultFlowUpdate {
   organisations: OrganisationDefaultFlow[];
 }
 
+/** The flow a default flow is made from: a snapshot of an organisation's live flow, with where it came from. */
+export interface DefaultFlowTemplate {
+  source_organisation_id: string;
+  source_flow_id: string;
+  /** The version of the source flow that was live when the template was taken. */
+  source_version: number;
+  /** The SHA-256, in hex, of the document as the database holds it. */
+  sha256: string;
+  /** What a default flow made from it records as its version: `template/<sha256>`. */
+  version: string;
+  set_at: string;
+  /** The operator who chose it, by name as they were then. */
+  set_by: string;
+  document: Flow;
+}
+
+/** One reason a flow cannot be the template, from a 422 `template_refused`. */
+export interface TemplateRefusal {
+  code: TemplateRefusalCode;
+  message: string;
+  /** The block it is about, when it is about one. */
+  node?: string;
+}
+
+export type TemplateRefusalCode =
+  | "no_entry"
+  | "several_entries"
+  | "outbound_entry"
+  | "not_catch_all"
+  | "numbers_claimed"
+  | "foreign_announcement_endpoint"
+  | "foreign_prompt"
+  | "bot_named"
+  | "names_extension"
+  | "names_mailbox"
+  | "names_schedule"
+  | "names_toggle"
+  | "names_queue"
+  | "names_trunk"
+  | "names_flow"
+  | "names_transfer_destination"
+  | "names_organisation"
+  | "does_not_validate";
+
+/** The flow that answers an organisation's catch-all, as the operator's claims read names it. */
+export interface ClaimedBy {
+  flow_id: string;
+  flow_name: string;
+}
+
+/** What an organisation's live flows claim; the operator reads it to find the flow that takes every other number. */
+export interface OrganisationClaims {
+  numbers: (ClaimedBy & { number: string })[];
+  ranges: (ClaimedBy & { from: string; to: string })[];
+  catch_all: ClaimedBy | null;
+}
+
+/** What replacing an organisation's default flow with the template did. */
+export interface ReplacedDefaultFlow {
+  flow: string;
+  /** The organisation had no flow holding its catch-all, so one was made (201) rather than versioned (200). */
+  created: boolean;
+  /** The version live before, when the flow already existed. */
+  previous_version: number | null;
+  published_version: number;
+  /** What the default is recorded as: `template/<sha256>`. */
+  version: string;
+}
+
 /** The voice bot the deployment provides, as the operator sets it. `secret` is write-only: required the
  *  first time, and null (or empty) on a change keeps the stored one. `default_flow_for_new_organisations`
  *  left out keeps the stored value. */

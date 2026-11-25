@@ -1,0 +1,200 @@
+{
+  "claims": {
+    "catch_all": {
+      "flow_id": "00000000-0000-4000-8000-000000000002",
+      "flow_name": "Every call to the voice bot"
+    },
+    "numbers": [],
+    "ranges": []
+  },
+  "no_bot": {
+    "error": {
+      "code": "no_deployment_voice_bot",
+      "message": "this deployment has no voice bot, so a flow that hands every call to it cannot be applied; the operator sets one first"
+    }
+  },
+  "no_template": {
+    "error": {
+      "code": "conflict",
+      "message": "this deployment has no default flow template: make an organisation's flow the template first"
+    }
+  },
+  "refused": {
+    "error": {
+      "code": "template_refused",
+      "message": "this flow cannot be the default flow template: the voice block “bot” names a bot: a template's bot blocks name no bot, so each organisation reaches the operator's bot; the voice bot's instructions (block “bot”) name Source Office; write {organisation} instead so each organisation's bot names its own; the flow has 2 entry blocks, a template has one",
+      "reasons": [
+        {
+          "code": "bot_named",
+          "message": "the voice block “bot” names a bot: a template's bot blocks name no bot, so each organisation reaches the operator's bot",
+          "node": "bot"
+        },
+        {
+          "code": "names_organisation",
+          "message": "the voice bot's instructions (block “bot”) name Source Office; write {organisation} instead so each organisation's bot names its own",
+          "node": "bot"
+        },
+        {
+          "code": "several_entries",
+          "message": "the flow has 2 entry blocks, a template has one"
+        }
+      ]
+    }
+  },
+  "replaced": {
+    "created": false,
+    "flow": "00000000-0000-4000-8000-000000000002",
+    "previous_version": 2,
+    "published_version": 3,
+    "version": "template/3f2a9c1e5b7d8046a1c2e3f405162738495a6b7c8d9e0f1a2b3c4d5e6f708192"
+  },
+  "replaced_created": {
+    "created": true,
+    "flow": "00000000-0000-4000-8000-000000000002",
+    "previous_version": null,
+    "published_version": 1,
+    "version": "template/3f2a9c1e5b7d8046a1c2e3f405162738495a6b7c8d9e0f1a2b3c4d5e6f708192"
+  },
+  "template": {
+    "document": {
+      "edges": [
+        {
+          "from": "voice-bot",
+          "port": "completed",
+          "to": "bot-finished"
+        },
+        {
+          "from": "voice-bot",
+          "port": "unavailable",
+          "to": "no-bot"
+        },
+        {
+          "from": "inbound",
+          "port": "next",
+          "to": "prepare-voice-bot"
+        },
+        {
+          "from": "prepare-voice-bot",
+          "port": "ready",
+          "to": "remote-announcement"
+        },
+        {
+          "from": "prepare-voice-bot",
+          "port": "unavailable",
+          "to": "remote-announcement"
+        },
+        {
+          "from": "remote-announcement",
+          "port": "next",
+          "to": "record-call"
+        },
+        {
+          "from": "remote-announcement",
+          "port": "unavailable",
+          "to": "record-call"
+        },
+        {
+          "from": "record-call",
+          "port": "next",
+          "to": "voice-bot"
+        },
+        {
+          "from": "record-call",
+          "port": "failed",
+          "to": "voice-bot"
+        }
+      ],
+      "name": "Every call to the voice bot",
+      "nodes": [
+        {
+          "block": {
+            "catch_all": true,
+            "numbers": [],
+            "ranges": [],
+            "type": "inbound"
+          },
+          "id": "inbound",
+          "position": {
+            "x": 40.0,
+            "y": 40.0
+          }
+        },
+        {
+          "block": {
+            "bot": null,
+            "instructions": "You answer the telephone for {organisation}. Greet the caller, find out what they need and help them as well as you can. When the conversation is over, say goodbye.",
+            "max_secs": 600,
+            "type": "voice_bot"
+          },
+          "id": "voice-bot",
+          "position": {
+            "x": 872.0,
+            "y": 40.0
+          }
+        },
+        {
+          "block": {
+            "type": "hang_up"
+          },
+          "id": "bot-finished",
+          "position": {
+            "x": 1080.0,
+            "y": 40.0
+          }
+        },
+        {
+          "block": {
+            "type": "hang_up"
+          },
+          "id": "no-bot",
+          "position": {
+            "x": 1080.0,
+            "y": 208.0
+          }
+        },
+        {
+          "block": {
+            "endpoint": "00000000-0000-4000-8000-0000000000e1",
+            "type": "remote_announcement"
+          },
+          "id": "remote-announcement",
+          "position": {
+            "x": 456.0,
+            "y": 40.0
+          }
+        },
+        {
+          "block": {
+            "bot": null,
+            "max_wait_secs": 10,
+            "type": "prepare_voice_bot"
+          },
+          "id": "prepare-voice-bot",
+          "position": {
+            "x": 248.0,
+            "y": 40.0
+          }
+        },
+        {
+          "block": {
+            "announcement": null,
+            "max_secs": 3600,
+            "type": "record_call"
+          },
+          "id": "record-call",
+          "position": {
+            "x": 664.0,
+            "y": 40.0
+          }
+        }
+      ]
+    },
+    "set_at": "2026-11-25T21:00:00Z",
+    "set_by": "Example Operator",
+    "sha256": "3f2a9c1e5b7d8046a1c2e3f405162738495a6b7c8d9e0f1a2b3c4d5e6f708192",
+    "source_flow_id": "00000000-0000-4000-8000-000000000002",
+    "source_organisation_id": "00000000-0000-4000-8000-000000000001",
+    "source_version": 3,
+    "version": "template/3f2a9c1e5b7d8046a1c2e3f405162738495a6b7c8d9e0f1a2b3c4d5e6f708192"
+  }
+}

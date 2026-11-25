@@ -484,3 +484,109 @@ impl IntoResponse for ApiError {
 
 /// A handler result.
 pub type ApiResult<T> = Result<T, ApiError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use siphon_pbx_core::default_flow_template::{DefaultFlowTemplate, Refusal, RefusalCode};
+    use siphon_pbx_core::flows::{Claimed, ClaimedBy};
+    use siphon_pbx_core::new_organisation_flow::Replaced;
+    use siphon_pbx_core::{FlowId, TenantId};
+    use siphon_pbx_flow::ids::NodeId;
+
+    /// What a route answers with for an error, as the client reads it.
+    async fn answer(error: Error) -> serde_json::Value {
+        let response = ApiError::from(error).into_response();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("body");
+        serde_json::from_slice(&bytes).expect("json")
+    }
+
+    /// The JSON the default-flow template routes emit, pinned to
+    /// `web/src/api/default-flow-template.fixture.json`: the console's tests read that same file, so its types
+    /// are held to what these serialisers write. Regenerate with SIPHON_PBX_WRITE_FIXTURES=1.
+    #[tokio::test]
+    async fn the_json_the_console_reads_is_pinned_to_a_fixture_the_server_wrote() {
+        let source = TenantId::new("00000000-0000-4000-8000-000000000001");
+        let flow = FlowId::new("00000000-0000-4000-8000-000000000002");
+        let digest = "3f2a9c1e5b7d8046a1c2e3f405162738495a6b7c8d9e0f1a2b3c4d5e6f708192";
+        let document = serde_json::from_str(
+            &include_str!("../../siphon-pbx-core/tests/fixtures/default_flow_template.json")
+                .replace(
+                    "DEPLOYMENT_ENDPOINT",
+                    "00000000-0000-4000-8000-0000000000e1",
+                ),
+        )
+        .expect("the template fixture is a flow");
+        let template = DefaultFlowTemplate {
+            source_organisation_id: source,
+            source_flow_id: flow.clone(),
+            source_version: 3,
+            sha256: digest.to_owned(),
+            version: format!("template/{digest}"),
+            set_at: "2026-11-25T21:00:00Z".parse().expect("timestamp"),
+            set_by: "Example Operator".to_owned(),
+            document,
+        };
+        let refused = answer(Error::TemplateRefused(vec![
+            Refusal {
+                code: RefusalCode::BotNamed,
+                message: "the voice block \u{201c}bot\u{201d} names a bot: a template's bot blocks name no bot, so each organisation reaches the operator's bot".to_owned(),
+                node: Some(NodeId::from("bot")),
+            },
+            Refusal {
+                code: RefusalCode::NamesOrganisation,
+                message: "the voice bot's instructions (block \u{201c}bot\u{201d}) name Source Office; write {organisation} instead so each organisation's bot names its own".to_owned(),
+                node: Some(NodeId::from("bot")),
+            },
+            Refusal {
+                code: RefusalCode::SeveralEntries,
+                message: "the flow has 2 entry blocks, a template has one".to_owned(),
+                node: None,
+            },
+        ]))
+        .await;
+        let served = serde_json::json!({
+            "template": template,
+            "refused": refused,
+            "no_bot": answer(Error::NoDeploymentVoiceBot).await,
+            "no_template": answer(Error::Conflict(
+                "this deployment has no default flow template: make an organisation's flow the template first".to_owned()
+            )).await,
+            "replaced": Replaced {
+                flow: flow.clone(),
+                created: false,
+                previous_version: Some(2),
+                published_version: 3,
+                version: format!("template/{digest}"),
+            },
+            "replaced_created": Replaced {
+                flow: flow.clone(),
+                created: true,
+                previous_version: None,
+                published_version: 1,
+                version: format!("template/{digest}"),
+            },
+            "claims": Claimed {
+                numbers: Vec::new(),
+                ranges: Vec::new(),
+                catch_all: Some(ClaimedBy {
+                    flow_id: flow,
+                    flow_name: "Every call to the voice bot".to_owned(),
+                }),
+            },
+        });
+        let expected = format!("{}\n", serde_json::to_string_pretty(&served).expect("json"));
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../web/src/api/default-flow-template.fixture.json");
+        if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+            std::fs::write(&path, &expected).expect("write fixture");
+        }
+        let actual = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(
+            actual == expected,
+            "web/src/api/default-flow-template.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+        );
+    }
+}

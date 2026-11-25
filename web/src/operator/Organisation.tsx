@@ -17,6 +17,7 @@ import { serviceActions } from "../organisationState";
 import { Link, navigate } from "../router";
 import { timeZones } from "../timezones";
 import { AccessCard } from "./AccessCard";
+import { ReplaceDefaultFlowCard } from "./DefaultFlowTemplate";
 import { SignInCard } from "./SignInCard";
 import { DiallingPlanCard } from "./DiallingPlanCard";
 import { ImsCard } from "./ImsCard";
@@ -519,6 +520,8 @@ export function OrganisationPage({ id }: { id: string }) {
               )}
             </div>
 
+
+            <ReplaceDefaultFlowCard organisation={record} />
 
             <div className="card panel stack">
               <div className="panel-head">

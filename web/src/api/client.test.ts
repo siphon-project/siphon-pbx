@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError, api, whenUnauthorized } from "./client";
+import templateFixture from "./default-flow-template.fixture.json";
 import teamsFixture from "./teams.fixture.json";
 import type { Prompt } from "./types";
 
@@ -185,5 +186,68 @@ describe("creating an organisation", () => {
     expect(fetch.mock.calls[1]?.[0]).toBe("/api/v1/operator/dialling-plans");
     await api.organisation.diallingPlans();
     expect(fetch.mock.calls[2]?.[0]).toBe("/api/v1/organisation/dialling-plans");
+  });
+});
+
+describe("the default-flow template API", () => {
+  const respond = (status: number, body: unknown) =>
+    vi.fn<(url: string, init: RequestInit) => Promise<Response>>(
+      async () =>
+        status === 204
+          ? new Response(null, { status })
+          : new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } }),
+    );
+
+  it("reads the template the server emitted", async () => {
+    vi.stubGlobal("fetch", respond(200, templateFixture.template));
+    await expect(api.operator.voiceBot.template.get()).resolves.toEqual(templateFixture.template);
+  });
+
+  it("reads 404 as no template, and any other failure as an error", async () => {
+    vi.stubGlobal("fetch", respond(404, { error: { code: "not_found", message: "default flow template not found" } }));
+    await expect(api.operator.voiceBot.template.get()).resolves.toBeNull();
+    vi.stubGlobal("fetch", respond(503, { error: { code: "unavailable", message: "later" } }));
+    await expect(failure(api.operator.voiceBot.template.get())).resolves.toMatchObject({ status: 503 });
+  });
+
+  it("puts the organisation and flow, and keeps the refusal's reasons in the error body", async () => {
+    const fetch = respond(422, templateFixture.refused);
+    vi.stubGlobal("fetch", fetch);
+    const error = await failure(api.operator.voiceBot.template.set("org-1", "flow-1"));
+    expect(fetch).toHaveBeenCalledWith(
+      "/api/v1/operator/voice-bot/default-flow-template",
+      expect.objectContaining({ method: "PUT", body: JSON.stringify({ organisation_id: "org-1", flow_id: "flow-1" }) }),
+    );
+    expect(error).toBeInstanceOf(ApiError);
+    expect((error as ApiError).code).toBe("template_refused");
+    expect(((error as ApiError).body as typeof templateFixture.refused).error.reasons).toHaveLength(3);
+  });
+
+  it("clears the template with a DELETE", async () => {
+    const fetch = respond(204, null);
+    vi.stubGlobal("fetch", fetch);
+    await api.operator.voiceBot.template.clear();
+    expect(fetch).toHaveBeenCalledWith(
+      "/api/v1/operator/voice-bot/default-flow-template",
+      expect.objectContaining({ method: "DELETE" }),
+    );
+  });
+
+  it("posts the replace with the confirmation the server requires and reads what it answered", async () => {
+    const fetch = respond(200, templateFixture.replaced);
+    vi.stubGlobal("fetch", fetch);
+    await expect(api.operator.organisations.replaceDefaultFlow("org-1")).resolves.toEqual(templateFixture.replaced);
+    expect(fetch).toHaveBeenCalledWith(
+      "/api/v1/operator/organisations/org-1/default-flow/replace",
+      expect.objectContaining({ method: "POST", body: JSON.stringify({ confirm: true }) }),
+    );
+  });
+
+  it("reads the flow that takes an organisation's catch-all from its claims", async () => {
+    const fetch = respond(200, templateFixture.claims);
+    vi.stubGlobal("fetch", fetch);
+    const claims = await api.operator.organisations.claimed("org-1");
+    expect(claims.catch_all?.flow_name).toBe("Every call to the voice bot");
+    expect(fetch).toHaveBeenCalledWith("/api/v1/operator/organisations/org-1/numbers", expect.objectContaining({ method: "GET" }));
   });
 });
