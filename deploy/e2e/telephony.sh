@@ -9769,6 +9769,13 @@ fi
 # summaries: the called party's audio reached the relay and the relay carried it to the phone.
 [ "$(office_status_for POST "/calls/live/$(uri_encoded "$(jq -r .id <<<"$placed_live")")/hang-up")" = 204 ] ||
   fail "the transferred call was not ended through the API"
+if [ "$(timeout 60 docker wait "$phone_container" 2>/dev/null || echo "did not finish")" != 0 ]; then
+  printf 'the bot was answered: %s\n' "$seen" >&2
+  tail -n 40 "$work/bot-$placed_id.log" >&2 || true
+  compose logs --no-color siphon-pbx 2>&1 | sed "s/$(printf '\033')\[[0-9;]*m//g" |
+    grep -E 'transfer|placed|adopt|ring|voice bot' | tail -n 60 >&2 || true
+  compose logs --no-color siphon-sip 2>&1 | tail -n 60 >&2 || true
+fi
 phone_passed "$phone_container" "the extension a bot on a placed call transferred the call to"
 docker rm --force "$phone_container" >/dev/null 2>&1 || true
 phone_container=""
