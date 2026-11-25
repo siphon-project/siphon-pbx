@@ -1056,6 +1056,9 @@ pub struct RegisteringTrunk {
     pub realm: Option<String>,
     pub interval_secs: u32,
     pub contact_user: String,
+    /// Whether the trunk is set to register. Always true for [`registering_served_by`]; a trunk found by
+    /// [`registering_by_aor`] may have had registering turned off since siphon-sip registered it.
+    pub registers: bool,
 }
 
 impl std::fmt::Debug for RegisteringTrunk {
@@ -1073,6 +1076,7 @@ impl std::fmt::Debug for RegisteringTrunk {
             .field("realm", &self.realm)
             .field("interval_secs", &self.interval_secs)
             .field("contact_user", &self.contact_user)
+            .field("registers", &self.registers)
             .finish()
     }
 }
@@ -1108,7 +1112,7 @@ pub async fn registering_served_by(
         .query(
             &format!(
                 "SELECT id::text, tenant_id::text, name, host, port, transport, username, realm,
-                        registration_interval, contact_user, password
+                        registration_interval, contact_user, password, registers
                  FROM trunks
                  WHERE {REGISTERING} AND (owner_node = $1 OR handoff_node = $1)
                  ORDER BY tenant_id, name"
@@ -1117,6 +1121,47 @@ pub async fn registering_served_by(
         )
         .await?;
     rows.iter().map(|row| opened(row, key)).collect()
+}
+
+/// The one trunk whose [`registration_aor`] is `aor`, wherever it is owned and whether or not it is still
+/// set to register, with its password opened under the master key. What `/internal/registrants/lookup`
+/// answers: siphon-sip asks for the credentials of a registration it holds but no longer serves, to
+/// de-register it.
+///
+/// The match is on the AoR exactly as [`registration_aor`] forms it (`sip:username@host`, the host as
+/// stored, which is lower case), compared in SQL as the same concatenation and then confirmed against
+/// [`registration_aor`] itself, so a spelling that differs from the served one never matches. A username
+/// may itself contain `@`, so the AoR is not taken apart.
+///
+/// Nothing guarantees an AoR names one trunk: no constraint spans `(username, host)`, so two
+/// organisations (or two trunks of one) may share it. The answer is then deterministic: a trunk set to
+/// register first, then by organisation and name, which is the order of [`registering_served_by`], then
+/// by id.
+pub async fn registering_by_aor(
+    database: &Database,
+    key: &MasterKey,
+    aor: &str,
+) -> Result<Option<RegisteringTrunk>> {
+    let connection = database.get().await?;
+    let rows = connection
+        .query(
+            "SELECT id::text, tenant_id::text, name, host, port, transport, username, realm,
+                    registration_interval, contact_user, password, registers
+             FROM trunks
+             WHERE trunks.authentication = 'digest'
+               AND trunks.username IS NOT NULL AND trunks.password IS NOT NULL
+               AND 'sip:' || trunks.username || '@' || trunks.host = $1
+             ORDER BY trunks.registers DESC, tenant_id, name, id",
+            &[&aor],
+        )
+        .await?;
+    for row in &rows {
+        let trunk = opened(row, key)?;
+        if registration_aor(&trunk.username, &trunk.host) == aor {
+            return Ok(Some(trunk));
+        }
+    }
+    Ok(None)
 }
 
 /// The SQL condition that the `trunks` row is a registering trunk: one that registers, with digest
@@ -1155,6 +1200,7 @@ fn opened(row: &Row, key: &MasterKey) -> Result<RegisteringTrunk> {
         interval_secs: u32::try_from(row.get::<_, i32>(8))
             .map_err(|_| corrupt("the registration interval is out of range".to_owned()))?,
         contact_user: row.get(9),
+        registers: row.get(11),
         password,
         id,
     })
@@ -1839,6 +1885,7 @@ mod tests {
             realm: Some("carrier.example".to_owned()),
             interval_secs: 3600,
             contact_user: "0123456789abcdef0123456789abcdef".to_owned(),
+            registers: true,
         };
         let printed = format!("{trunk:?}");
         assert!(

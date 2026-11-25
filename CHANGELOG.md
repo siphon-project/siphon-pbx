@@ -15,7 +15,13 @@ All notable changes to siphon-pbx are documented here. The format follows
   with the block each is about, and `no_deployment_voice_bot` says to set the bot first. An organisation's page has a
   Replace default flow with template button behind a confirmation (new published version, name and number claims
   kept, previous version kept, draft edits discarded), disabled with a reason while no template is set.
-
+- **`GET /internal/registrants/lookup?aor=<aor>` answers one registrant by its address-of-record.** For siphon-sip's
+  registrant source (`lookup_url`): with a persistent registrar it de-registers, at startup, registrations it holds
+  but no longer serves, and needs that trunk's credential. The body is one row in the list's own shape, matched on
+  the AoR the list derives (`sip:username@host`, exact), whichever node owns the trunk and whether or not it is
+  still set to register (`enabled: false` then). Same bearer token as the list; `400` without an `aor`, `404` for
+  no trunk, `503` without the master key. Not held back until the node's first ownership beat. A shared AoR
+  answers the trunk set to register, then the first by organisation and name.
 - **The operator can make an organisation's flow the default-flow template.** `PUT
   /operator/voice-bot/default-flow-template {organisation_id, flow_id}` takes a snapshot of that flow's live version
   (`GET` reads it, `DELETE` clears it; `voice-bot:write`) and, while it is set, every default flow is a copy of it

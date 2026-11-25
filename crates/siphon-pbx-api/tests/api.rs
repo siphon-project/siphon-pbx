@@ -9685,6 +9685,268 @@ async fn two_nodes_each_serve_their_own_siphon_sip_their_own_trunks_and_every_ca
     test.finish().await.expect("cleanup");
 }
 
+/// What `/internal/registrants/lookup` is asked: the AoR, URL-encoded as siphon-sip fills `{aor}`.
+fn lookup_path(aor: &str) -> String {
+    let encoded: String = aor
+        .bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                char::from(byte).to_string()
+            }
+            other => format!("%{other:02X}"),
+        })
+        .collect();
+    format!("/internal/registrants/lookup?aor={encoded}")
+}
+
+/// siphon-sip asks for one registrant by its AoR, whoever owns it and whether or not it is still set to
+/// register, and is answered the very row the list serves: the credential it needs to de-register what it
+/// still holds. A trunk another node owns is the point: it is not in this node's list at all.
+///
+/// The positive controls are the list (the trunk really is absent from this node's, so the lookup is not
+/// the list under another name) and the known AoR answered on the server that refuses the unknown one.
+#[tokio::test]
+async fn one_registrant_is_looked_up_by_its_aor_whichever_node_owns_it_and_in_the_lists_own_shape()
+{
+    use siphon_pbx_core::instances::{self, NodeId, Role};
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_, mut office) = onboard(&test).await;
+    for account in ["account-1", "account-2", "account-3"] {
+        let trunk = office
+            .json(
+                "POST",
+                "/api/v1/trunks",
+                registering_account(account, account),
+            )
+            .await;
+        assert_eq!(trunk.status, StatusCode::CREATED, "{}", trunk.body);
+    }
+    let role = Role {
+        registers_trunks: true,
+        cluster_address: None,
+    };
+    for node in ["pbx-node-a", "pbx-node-b"] {
+        instances::register(
+            &test.database,
+            &NodeId::parse(node).expect("node id"),
+            &role,
+            "test",
+            siphon_pbx_core::migrate::latest_version(),
+        )
+        .await
+        .expect("register the node");
+    }
+    let mut first = office
+        .with_registration_token("t0ken")
+        .as_node("pbx-node-a");
+    let mut second = office
+        .with_registration_token("t0ken")
+        .as_node("pbx-node-b");
+    first.beat_for_trunks().await;
+    second.beat_for_trunks().await;
+
+    let listed = first
+        .fetch(
+            "/internal/registrants?node=pbx-node-a",
+            Some("t0ken"),
+            false,
+        )
+        .await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    let own: Vec<Value> = listed.body["registrants"].as_array().expect("rows").clone();
+    let own_accounts: Vec<&str> = own
+        .iter()
+        .map(|row| row["username"].as_str().expect("username"))
+        .collect();
+    let foreign = ["account-1", "account-2", "account-3"]
+        .into_iter()
+        .find(|account| !own_accounts.contains(account))
+        .expect("a trunk the other node owns");
+    let foreign_aor = format!("sip:{foreign}@carrier.example");
+    assert!(
+        own.iter().all(|row| row["aor"] != foreign_aor.as_str()),
+        "the positive control: this node's list does not carry {foreign_aor}"
+    );
+
+    // A trunk this node owns: the row is the list's element, in JSON value terms identical.
+    let served = &own[0];
+    let found = first
+        .fetch(
+            &lookup_path(served["aor"].as_str().expect("aor")),
+            Some("t0ken"),
+            false,
+        )
+        .await;
+    assert_eq!(found.status, StatusCode::OK, "{}", found.body);
+    assert_eq!(&found.body, served);
+    assert_eq!(found.cache_control.as_deref(), Some("no-store"));
+
+    // A trunk another node owns: still answered, with its credential.
+    let other = first
+        .fetch(&lookup_path(&foreign_aor), Some("t0ken"), false)
+        .await;
+    assert_eq!(other.status, StatusCode::OK, "{}", other.body);
+    assert_eq!(other.body["aor"], foreign_aor.as_str());
+    assert_eq!(other.body["username"], foreign);
+    assert_eq!(other.body["password"], "the carrier's shared secret");
+    // And it is what the owning node's own list serves for it.
+    let owners_list = second
+        .fetch(
+            "/internal/registrants?node=pbx-node-b",
+            Some("t0ken"),
+            false,
+        )
+        .await;
+    let owners_row = owners_list.body["registrants"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .find(|row| row["aor"] == foreign_aor.as_str())
+        .expect("the owning node's list carries it");
+    assert_eq!(&other.body, owners_row);
+
+    // Unknown: 404, on the same server that answered the known one just above.
+    for unknown in [
+        "sip:nobody@carrier.example",
+        "sip:account-1@elsewhere.example",
+        // The AoR as the list emits it, no other spelling of it: no scheme, or the host in capitals.
+        "account-1@carrier.example",
+        "sip:account-1@CARRIER.EXAMPLE",
+    ] {
+        let missing = first
+            .fetch(&lookup_path(unknown), Some("t0ken"), false)
+            .await;
+        assert_eq!(missing.status, StatusCode::NOT_FOUND, "{unknown}");
+        assert!(
+            !missing.body.to_string().contains("shared secret"),
+            "{}",
+            missing.body
+        );
+    }
+
+    // No AoR, or an empty one: 400, not 404 (a question that names nothing is not a trunk missing).
+    for path in [
+        "/internal/registrants/lookup",
+        "/internal/registrants/lookup?aor=",
+        "/internal/registrants/lookup?other=1",
+    ] {
+        let refused = first.fetch(path, Some("t0ken"), false).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{path}");
+    }
+    test.finish().await.expect("cleanup");
+}
+
+/// A trunk no longer set to register is still answered, with its credential: it is exactly the one siphon-sip
+/// may still hold a registration for and must de-register. The list no longer carries it.
+#[tokio::test]
+async fn a_trunk_no_longer_set_to_register_is_still_looked_up_with_its_credential() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_, mut office) = onboard(&test).await;
+    let created = office
+        .json(
+            "POST",
+            "/api/v1/trunks",
+            registering_account("Carrier", "office-pbx"),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let id = created.body["id"].as_str().expect("id").to_owned();
+    let mut server = office.with_registration_token("t0ken");
+    server.beat_for_trunks().await;
+    let aor = "sip:office-pbx@carrier.example";
+    let registering = server.fetch(&lookup_path(aor), Some("t0ken"), false).await;
+    assert_eq!(registering.status, StatusCode::OK, "{}", registering.body);
+    assert_eq!(registering.body["enabled"], true);
+
+    let mut changed = registering_account("Carrier", "office-pbx");
+    changed["registers"] = json!(false);
+    let updated = office
+        .json("PUT", &format!("/api/v1/trunks/{id}"), changed)
+        .await;
+    assert_eq!(updated.status, StatusCode::OK, "{}", updated.body);
+    server.beat_for_trunks().await;
+
+    // The positive control: the list really has dropped it.
+    assert_eq!(
+        served_accounts(&mut server, "/internal/registrants").await,
+        (StatusCode::OK, Vec::<String>::new())
+    );
+    let disabled = server.fetch(&lookup_path(aor), Some("t0ken"), false).await;
+    assert_eq!(disabled.status, StatusCode::OK, "{}", disabled.body);
+    assert_eq!(disabled.body["enabled"], false);
+    assert_eq!(disabled.body["username"], "office-pbx");
+    assert_eq!(disabled.body["password"], "the carrier's shared secret");
+    assert_eq!(disabled.body["realm"], registering.body["realm"]);
+    test.finish().await.expect("cleanup");
+}
+
+/// The lookup is refused to whoever does not hold the token, exactly as the list is, and a refusal
+/// carries nothing of the trunk. The same request with the token is answered, so the refusal is the token's.
+#[tokio::test]
+async fn the_lookup_is_refused_without_the_token_as_the_list_is() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_, mut office) = onboard(&test).await;
+    let created = office
+        .json(
+            "POST",
+            "/api/v1/trunks",
+            registering_account("Carrier", "office-pbx"),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let mut server = office.with_registration_token("t0ken");
+    server.beat_for_trunks().await;
+    let path = lookup_path("sip:office-pbx@carrier.example");
+    for (token, origin) in [(None, false), (Some("nope"), false), (Some("t0ken"), true)] {
+        let refused = server.fetch(&path, token, origin).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNAUTHORIZED,
+            "{token:?} {origin}"
+        );
+        assert!(
+            !refused.body.to_string().contains("shared secret"),
+            "{}",
+            refused.body
+        );
+    }
+    let allowed = server.fetch(&path, Some("t0ken"), false).await;
+    assert_eq!(allowed.status, StatusCode::OK, "{}", allowed.body);
+    test.finish().await.expect("cleanup");
+}
+
+/// Nothing stops two trunks sharing a username and host (no constraint spans them, and two organisations
+/// may each hold an account at one carrier), so the lookup must pick the same one every time: the one set
+/// to register, then the first by organisation and name.
+#[tokio::test]
+async fn two_trunks_sharing_an_aor_are_looked_up_deterministically() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_, mut office) = onboard(&test).await;
+    // Created in the order that would answer wrongly if the order were insertion: the one that does not
+    // register first, and the later name second.
+    let mut idle = registering_account("Aaa idle", "shared-account");
+    idle["registers"] = json!(false);
+    idle["password"] = json!("the idle one");
+    let mut later = registering_account("Zzz later", "shared-account");
+    later["password"] = json!("the later one");
+    let mut earlier = registering_account("Mmm earlier", "shared-account");
+    earlier["password"] = json!("the earlier one");
+    for body in [idle, later, earlier] {
+        let created = office.json("POST", "/api/v1/trunks", body).await;
+        assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    }
+    let mut server = office.with_registration_token("t0ken");
+    server.beat_for_trunks().await;
+    let path = lookup_path("sip:shared-account@carrier.example");
+    for _ in 0..3 {
+        let found = server.fetch(&path, Some("t0ken"), false).await;
+        assert_eq!(found.status, StatusCode::OK, "{}", found.body);
+        assert_eq!(found.body["password"], "the earlier one", "{}", found.body);
+        assert_eq!(found.body["enabled"], true);
+    }
+    test.finish().await.expect("cleanup");
+}
+
 /// A registering trunk can be pinned to a node by its id, and the pin is checked like any other setting:
 /// a malformed node id, or a pin on a trunk that does not register, is refused.
 #[tokio::test]

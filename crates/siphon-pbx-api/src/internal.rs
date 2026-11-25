@@ -833,8 +833,9 @@ struct RegistrantRow {
     realm: Option<String>,
     interval: u32,
     transport: String,
-    /// Always true. A trunk that should not be registered is not in the list at all, and siphon-sip's
-    /// reconcile de-registers an absent row exactly as it de-registers a disabled one.
+    /// Always true in the list: a trunk that should not be registered is not in it at all, and siphon-sip's
+    /// reconcile de-registers an absent row exactly as it de-registers a disabled one. Only the lookup of a
+    /// trunk no longer set to register says false.
     enabled: bool,
 }
 
@@ -934,41 +935,99 @@ pub async fn registrants(
             return unavailable();
         }
     };
-    let registrants = trunks
-        .into_iter()
-        .map(|trunk| RegistrantRow {
-            aor: trunks::registration_aor(&trunk.username, &trunk.host),
-            registrar: format!("sip:{}", trunks::sip_authority(&trunk.host, trunk.port)),
-            username: trunk.username,
-            password: trunk.password,
-            realm: trunk.realm,
-            interval: trunk.interval_secs,
-            transport: trunk.transport.as_str().to_owned(),
-            enabled: true,
-            // No `contact`: siphon-sip fills it with its own advertised address, as it did when these
-            // were written into its configuration file. No `gateway` either — at v1.11.1 a registrant
-            // row's `gateway` is parsed and then read by nothing. The gateway destination does not link
-            // back to this row either: it carries its own credential (see `GatewayRow`).
-        })
-        .collect();
+    let registrants = trunks.into_iter().map(registrant_row).collect();
     written_as_json(&RegistrantList {
         version: CONTRACT_VERSION,
         registrants,
     })
 }
 
+/// A trunk as the row siphon-sip reads: the one shape the list and the lookup both answer in.
+///
+/// No `contact`: siphon-sip fills it with its own advertised address, as it did when these were written
+/// into its configuration file. No `gateway` either, at v1.11.1 a registrant row's `gateway` is parsed and
+/// then read by nothing. The gateway destination does not link back to this row either: it carries its own
+/// credential (see `GatewayRow`).
+fn registrant_row(trunk: trunks::RegisteringTrunk) -> RegistrantRow {
+    RegistrantRow {
+        aor: trunks::registration_aor(&trunk.username, &trunk.host),
+        registrar: format!("sip:{}", trunks::sip_authority(&trunk.host, trunk.port)),
+        username: trunk.username,
+        password: trunk.password,
+        realm: trunk.realm,
+        interval: trunk.interval_secs,
+        transport: trunk.transport.as_str().to_owned(),
+        enabled: trunk.registers,
+    }
+}
+
+/// What the lookup is asked: the address-of-record, URL-decoded by the query extractor.
+#[derive(Debug, Deserialize)]
+pub struct RegistrantLookupQuery {
+    aor: Option<String>,
+}
+
+/// One registrant by its address-of-record, for siphon-sip's registrant source (it reaches this through
+/// its `lookup_url`): with a persistent registrar it de-registers, at startup, a registration it holds but
+/// no longer serves, and needs that trunk's credential to do it.
+///
+/// **The row is the list's own** ([`registrant_row`]), as exactly one object, not a list, and is matched on
+/// the AoR the list derives ([`siphon_pbx_core::trunks::registration_aor`]): `sip:username@host`, the
+/// host as stored (lower case), compared exactly. The same bearer token as the list, refused the same way.
+///
+/// **Whichever node owns the trunk, and whether or not it is still set to register**: what siphon-sip no
+/// longer serves is what it asks about. A trunk no longer set to register answers with `enabled: false`.
+/// When two trunks share an AoR (no constraint prevents it) the one set to register is answered, then the
+/// first by organisation and name.
+///
+/// `400` for no AoR or an empty one, `404` for no trunk, `503` when the master key is missing or the read
+/// fails (never an empty answer). **Not gated on the node's first ownership beat**, unlike the list: that
+/// gate exists because an empty list reads as "de-register everything", while this answers one trunk or
+/// refuses, and its answer does not depend on what the node owns. The node a poll names is not checked
+/// either, since the answer does not depend on it.
+pub async fn registrant_lookup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<RegistrantLookupQuery>,
+) -> Response {
+    if !authorised(&state, &headers) {
+        return unauthorized();
+    }
+    let Some(aor) = query.aor.as_deref().filter(|aor| !aor.is_empty()) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Some(key) = state.master_key.as_deref() else {
+        tracing::error!(
+            "no master key is configured, so no registering trunk can be served to siphon-sip"
+        );
+        return unavailable();
+    };
+    match trunks::registering_by_aor(&state.database, key, aor).await {
+        Ok(Some(trunk)) => written_as_json(&registrant_row(trunk)),
+        Ok(None) => {
+            tracing::debug!(aor, "siphon-sip looked up a registrant no trunk has");
+            StatusCode::NOT_FOUND.into_response()
+        }
+        Err(error) => {
+            // The error names the trunk and why its password would not open, never the password.
+            tracing::error!(%error, "the registrant could not be read for siphon-sip");
+            unavailable()
+        }
+    }
+}
+
 /// A body serialised here rather than by `axum::Json`, because this one carries credentials.
 ///
 /// `Json`'s own failure path puts the serializer's error text into the response body; a body we do not
-/// control is not one to hand a password to. Every field of a [`RegistrantList`] is a string, a number
+/// control is not one to hand a password to. Every field of a [`RegistrantList`] or a [`RegistrantRow`] is a string, a number
 /// or a bool, so there is nothing serde can fail on — which is worth writing down once rather than
 /// relying on. The category of any failure is logged, never its message, since a message can quote the
 /// value it choked on.
 ///
 /// `no-store` because the answer holds a password: nothing between these two processes caches today,
 /// and a cache put between them later must not keep it.
-fn written_as_json(list: &RegistrantList) -> Response {
-    match serde_json::to_vec(list) {
+fn written_as_json(body: &impl Serialize) -> Response {
+    match serde_json::to_vec(body) {
         Ok(body) => (
             [
                 (
