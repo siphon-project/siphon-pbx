@@ -343,6 +343,11 @@ impl From<Error> for ApiError {
                     ..Self::new(StatusCode::CONFLICT, "flow_exists", error.to_string())
                 }
             }
+            error @ Error::NoticeUsedByDefaultFlowTemplate => Self::new(
+                StatusCode::CONFLICT,
+                "notice_used_by_default_flow_template",
+                error.to_string(),
+            ),
             // How the deployment is set up, not the request.
             error @ Error::NoDeploymentVoiceBot => Self::new(
                 StatusCode::CONFLICT,

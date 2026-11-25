@@ -64,6 +64,12 @@ pub enum Error {
         "new organisations cannot be set to record calls while no recording notice is uploaded: upload the notice first"
     )]
     RecordingNoticeMissing,
+    /// The operator tried to remove the recording notice while the default-flow template plays it: new
+    /// organisations would then fail to be created.
+    #[error(
+        "the default flow template plays the recording notice: clear the template, or choose one that does not, before removing the notice"
+    )]
+    NoticeUsedByDefaultFlowTemplate,
     /// A flow cannot be the deployment's default-flow template, each reason by a machine code and in words.
     #[error("this flow cannot be the default flow template: {}", crate::default_flow_template::summary(.0))]
     TemplateRefused(Vec<crate::default_flow_template::Refusal>),

@@ -24,7 +24,8 @@ All notable changes to siphon-pbx are documented here. The format follows
   a new version of the flow that holds the organisation's catch-all (so it can be rolled back), for organisations
   with no provenance that the update never touches; the flow keeps its name and the numbers it claimed, and its
   unpublished draft edits are discarded. Removing the operator's announcement endpoint is refused while the template
-  names it. Migration 0115.
+  names it, and removing the recording notice is refused (409 `notice_used_by_default_flow_template`) while it plays
+  the notice. Migration 0115.
 
 - **A voice bot on a call placed through the API can transfer it and place a call back.** Once the called party
   answers, the call is served by the same actor and executor as a call that rang in, so the bot's transfer by name

@@ -44211,3 +44211,61 @@ async fn the_consoles_template_is_given_to_a_new_organisation_with_its_name_and_
     ));
     test.finish().await.expect("cleanup");
 }
+
+#[tokio::test]
+async fn the_recording_notice_cannot_be_removed_while_the_template_plays_it() {
+    use siphon_pbx_core::default_flow_template as template;
+    use siphon_pbx_core::deployment_voice_bot;
+
+    let (test, _, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    // The source plays the notice (the recording default with the placeholder in what the bot is told).
+    let (source, flow) = template_source(&test, &operator, &key).await;
+    // Recording is switched off for new organisations, so only the template holds the notice.
+    set_recording_setting(database, &operator, &key, Some(false))
+        .await
+        .expect("record off");
+    template::set(database, &operator, &source, &flow)
+        .await
+        .expect("set");
+    let refused = deployment_voice_bot::clear_recording_notice(database, &operator).await;
+    assert!(
+        matches!(refused, Err(Error::NoticeUsedByDefaultFlowTemplate)),
+        "{refused:?}"
+    );
+    assert!(
+        deployment_voice_bot::get(database)
+            .await
+            .expect("read")
+            .expect("set")
+            .recording_notice
+            .is_some(),
+        "nothing was removed"
+    );
+    // The positive control: a template that does not play it leaves the removal alone. (Cleared first, so the
+    // organisation made next gets the built-in plain flow, which names no prompt.)
+    template::clear(database, &operator).await.expect("cleared");
+    let (plain, plain_flow) = {
+        let tenant = tenants::create(database, &operator, &amsterdam("Plain Source"), &a_plan())
+            .await
+            .expect("created");
+        let flow = flows::list(database, &tenant)
+            .await
+            .expect("flows")
+            .into_iter()
+            .next()
+            .expect("flow")
+            .id;
+        (tenant, flow)
+    };
+    tell_the_bot(&test, &operator, &plain, &plain_flow, TEMPLATE_TEXT).await;
+    template::set(database, &operator, &plain, &plain_flow)
+        .await
+        .expect("a template with no notice");
+    deployment_voice_bot::clear_recording_notice(database, &operator)
+        .await
+        .expect("removed");
+    test.finish().await.expect("cleanup");
+}

@@ -856,6 +856,12 @@ pub async fn clear_recording_notice(
                 .to_owned(),
         ));
     }
+    if crate::default_flow_template::fetch(&transaction)
+        .await?
+        .is_some_and(|template| crate::default_flow_template::uses_notice(&template.document))
+    {
+        return Err(Error::NoticeUsedByDefaultFlowTemplate);
+    }
     transaction
         .execute(
             "UPDATE deployment_voice_bot

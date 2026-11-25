@@ -7750,7 +7750,8 @@
                         "teams_not_enabled",
                         "organisation_bots_not_allowed",
                         "any_number_not_allowed",
-                        "geo_database_missing"
+                        "geo_database_missing",
+                        "notice_used_by_default_flow_template"
                       ]
                     },
                     "message": {
