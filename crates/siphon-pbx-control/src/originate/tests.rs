@@ -572,6 +572,8 @@ struct FakeControl {
     on_dial: Vec<Heard>,
     /// What each REFER sent is answered with, in order; one past the end is not answered.
     on_refer: Arc<Mutex<Vec<Vec<Heard>>>>,
+    /// Who each ring beside the bot showed the phones as the caller, in order.
+    presented: Arc<Mutex<Vec<Option<PresentedCaller>>>>,
 }
 
 impl FakeControl {
@@ -650,10 +652,14 @@ impl CallControl for FakeControl {
         targets: Vec<RingTarget>,
         _timeout_ms: u64,
         _headers: Vec<(String, String)>,
-        _presented: Option<PresentedCaller>,
+        presented: Option<PresentedCaller>,
         _when_answered: WhenAnswered,
         _caller: crate::control::CallerOrigin,
     ) -> VerbFuture<'_> {
+        self.presented
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(presented);
         self.did(Verb::Dial(
             targets
                 .into_iter()
@@ -756,6 +762,7 @@ struct FakePlacer {
     /// What a call placed from here says once phones are rung beside its bot, and once a REFER is sent.
     on_dial: Mutex<Vec<Heard>>,
     on_refer: Arc<Mutex<Vec<Vec<Heard>>>>,
+    presented: Arc<Mutex<Vec<Option<PresentedCaller>>>>,
 }
 
 impl FakePlacer {
@@ -771,6 +778,7 @@ impl FakePlacer {
             voice_sessions,
             on_dial: Mutex::new(Vec::new()),
             on_refer: Arc::default(),
+            presented: Arc::default(),
         }
     }
 
@@ -796,6 +804,14 @@ impl FakePlacer {
 
     fn verbs(&self) -> Vec<Verb> {
         self.verbs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Who each ring beside a bot on a call placed from here showed the phones as the caller.
+    fn presented(&self) -> Vec<Option<PresentedCaller>> {
+        self.presented
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -835,6 +851,7 @@ impl Placer for FakePlacer {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         let on_refer = Arc::clone(&self.on_refer);
+        let presented = Arc::clone(&self.presented);
         Box::pin(async move {
             match script {
                 Script::Refused(error) => Err(error),
@@ -846,6 +863,7 @@ impl Placer for FakePlacer {
                 } => {
                     let (sender, events) = mpsc::channel(EVENT_DEPTH);
                     let control = FakeControl {
+                        presented,
                         verbs,
                         events: sender,
                         on_hangup,
@@ -1674,6 +1692,7 @@ async fn a_call_whose_connection_drops_carries_on_when_it_is_handed_back() {
             let (sender, events) = mpsc::channel(EVENT_DEPTH);
             let channel = format!("{CHANNEL_PREFIX}{CALL_ID}-1");
             let control = FakeControl {
+                presented: Arc::default(),
                 verbs: Arc::clone(&hand_back_verbs),
                 events: sender.clone(),
                 on_hangup: vec![ended("bye", None)],
@@ -1741,6 +1760,7 @@ fn a_channel_this_process_does_not_own_is_refused_and_one_it_does_is_kept() {
         let (sender, events) = mpsc::channel(1);
         Placed {
             control: Box::new(FakeControl {
+                presented: Arc::default(),
                 verbs: Arc::default(),
                 events: sender,
                 on_hangup: Vec::new(),
@@ -1783,6 +1803,7 @@ async fn a_call_placed_before_a_restart_is_hung_up_when_handed_back_and_one_stil
         let (sender, events) = mpsc::channel(1);
         Placed {
             control: Box::new(FakeControl {
+                presented: Arc::default(),
                 verbs: Arc::clone(&verbs),
                 events: sender,
                 on_hangup: Vec::new(),
@@ -2346,6 +2367,22 @@ async fn a_bot_on_a_placed_call_transfers_it_cold_to_an_extension_by_name() {
         vec![Verb::Dial(vec!["sip:201@office.test:5061".to_owned()])],
         "the extension's registered address, rung on the call the bot holds"
     );
+    // The phone is shown who it is being handed: the party this PBX called, at the organisation's own domain,
+    // as a phone rung for a caller that rang in is shown that caller. Shown nothing, siphon-sip writes its own
+    // address in From and the phone keeps a number it cannot call back.
+    assert_eq!(
+        harness.placer.presented(),
+        vec![PresentedCaller::at(
+            &record.dialled_number,
+            "",
+            "office.test"
+        )],
+        "the called party, presented to the phone the call is transferred to"
+    );
+    assert!(
+        harness.placer.presented()[0].is_some(),
+        "the presentation names someone"
+    );
     // The call's record: how it ended, and the transfer on its path.
     assert_eq!(
         record.outcome,
@@ -2769,6 +2806,7 @@ async fn a_transfer_asked_after_the_call_was_handed_back_is_placed_on_its_new_ha
             let (sender, events) = mpsc::channel(EVENT_DEPTH);
             let channel = format!("{CHANNEL_PREFIX}{CALL_ID}-1");
             let control = FakeControl {
+                presented: Arc::default(),
                 verbs: Arc::clone(&handle_verbs),
                 events: sender,
                 on_hangup: vec![ended("bye", None)],

@@ -660,7 +660,10 @@ pub async fn run_adopted(
             request_uri,
             dialled_number: Some(number.clone()),
             dialled_domain: None,
-            caller_number: String::new(),
+            // The party on the other end of the call, in the place a caller that rang in has: it is who a
+            // transfer hands on, so it is who a phone rung for that transfer is shown, and a phone shown
+            // nobody keeps siphon-sip's own address in its call log instead of a number it can call back.
+            caller_number: number.clone(),
             caller_name: String::new(),
             caller_uri: String::new(),
             asserted_caller: None,
