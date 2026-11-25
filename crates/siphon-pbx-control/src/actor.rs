@@ -28,7 +28,7 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::clock::Clock;
-use siphon_pbx_flow::model::CallerId;
+use siphon_pbx_flow::model::{CallerId, Flow};
 
 use crate::announcements::AnnouncementSource;
 use crate::control::{
@@ -533,6 +533,184 @@ async fn forward_reports(
     }
 }
 
+/// The bot already holding a call this PBX placed: the session the engine dialled it on, and what the call
+/// goes on to need of it.
+pub struct AdoptedBot {
+    pub bot: VoiceBotId,
+    pub token: SessionToken,
+    /// What the bot reports, carried into the call's mailbox from the moment the call is adopted.
+    pub reports: mpsc::Receiver<VoiceReport>,
+    /// The address the engine dialled the bot at, which a warm transfer's consult gives the caller back to.
+    pub ws_uri: String,
+    pub media: BotMedia,
+    pub audio: siphon_pbx_core::voice_bot_audio::AudioSettings,
+    pub instructions: String,
+    /// How long the conversation may run before the flow stops waiting for the bot.
+    pub max_secs: u16,
+}
+
+/// A call this PBX placed to a number, answered and already in the hands of a voice bot: what its flow is made
+/// from. See [`run_adopted`].
+pub struct Adoption {
+    pub sip_call_id: String,
+    pub tenant: TenantId,
+    /// The number as the outbound flow wrote it for the carrier.
+    pub number: String,
+    /// The address the call was placed to.
+    pub request_uri: String,
+    pub caller_withheld: bool,
+    pub bot: AdoptedBot,
+}
+
+struct Adopted<'a> {
+    bot: AdoptedBot,
+    end: &'a mut Option<AdoptedEnd>,
+}
+
+/// How an adopted call's flow ended, for whatever placed it to record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdoptedEnd {
+    pub outcome: Outcome,
+    /// What the flow did, in order.
+    pub trace: Vec<siphon_pbx_flow::executor::TraceEntry>,
+    /// The legs the call placed since it was adopted: a transfer's, a consult's.
+    pub legs: Vec<siphon_pbx_core::calls::LegRecord>,
+    pub final_code: Option<u16>,
+    /// Why the bot could not serve the call, when that is how its conversation ended.
+    pub bot_failure: Option<String>,
+    /// The bot the call was handed to, with what it reported: what the call's record keeps of it, as a call
+    /// that rang in keeps it.
+    pub voice_bots: Vec<siphon_pbx_flow::executor::VoiceBotVisit>,
+}
+
+/// The flow a call this PBX placed runs once it is answered: a voice block on the bot that holds it, and a
+/// hang-up after it however the conversation ends.
+///
+/// **A flow rather than a second implementation.** What a bot may do to a call is the voice block's: transfer
+/// it cold, warm or by REFER, place a call back, report that it chose or finished or could not serve it. All
+/// of it is carried out by the one executor and this module's one adapter, so a call placed through the API
+/// and a call that rang in are served by the very same code. The block names no destinations, which is every
+/// one the organisation lists: a call placed through the API has no block of an editor's making to narrow
+/// them.
+fn adopted_flow(bot: &AdoptedBot) -> Flow {
+    use siphon_pbx_flow::ids::{NodeId, PortId};
+    use siphon_pbx_flow::model::{Block, Edge, Node, Position, VoiceBot, port};
+    let node = |id: &str, block: Block| Node {
+        id: NodeId::from(id),
+        position: Position::default(),
+        label: None,
+        block,
+    };
+    let edge = |from: &str, port: &str, to: &str| Edge {
+        from: NodeId::from(from),
+        port: PortId::from(port),
+        to: NodeId::from(to),
+    };
+    Flow {
+        name: "A call placed through the API".to_owned(),
+        nodes: vec![
+            node("start", Block::Outbound),
+            node(
+                "bot",
+                Block::VoiceBot(VoiceBot {
+                    bot: Some(bot.bot.clone()),
+                    instructions: bot.instructions.clone(),
+                    max_secs: bot.max_secs,
+                    destinations: None,
+                }),
+            ),
+            node("end", Block::HangUp),
+        ],
+        edges: vec![
+            edge("start", port::NEXT, "bot"),
+            edge("bot", port::COMPLETED, "end"),
+            edge("bot", port::UNAVAILABLE, "end"),
+        ],
+    }
+}
+
+/// Drive a call this PBX placed, from the moment its far end answered and a voice bot holds it, to its end.
+///
+/// **It is run by the same loop a call that rang in is** (`run_flow`), over `adopted_flow`, so a bot on it
+/// has every action a bot in a flow has and nothing is implemented twice. What differs is only what the loop is
+/// given: the bot's session already open and already attached by the engine (so the voice block takes it over
+/// rather than answering the call), and where its end goes, which is back to the caller, whose record this is.
+pub async fn run_adopted(
+    adoption: Adoption,
+    control: &dyn CallControl,
+    mailbox: mpsc::Receiver<CallInput>,
+    inputs: mpsc::Sender<CallInput>,
+    services: &Services,
+) -> AdoptedEnd {
+    let Adoption {
+        sip_call_id,
+        tenant,
+        number,
+        request_uri,
+        caller_withheld,
+        bot,
+    } = adoption;
+    let flow = Arc::new(adopted_flow(&bot));
+    // The one bot, named by the block, so it resolves to nothing else. Everything a bot's transfer is checked
+    // against is read from the organisation's own settings when it asks, never from this.
+    let directory = Arc::new(StaticDirectory::new().with_voice_bot(bot.bot.clone()));
+    let handover = Handover {
+        sip_call_id,
+        call: IncomingCall {
+            request_uri,
+            dialled_number: Some(number.clone()),
+            dialled_domain: None,
+            caller_number: String::new(),
+            caller_name: String::new(),
+            caller_uri: String::new(),
+            asserted_caller: None,
+            caller_withheld,
+            source: None,
+            source_address: None,
+            diverted: diversion::Received::default(),
+            isc: None,
+            cluster_hop: None,
+        },
+    };
+    let mut end = None;
+    let started_at = services.clock.now();
+    run_flow(
+        Flight {
+            handover,
+            number,
+            tenant,
+            flow_id: None,
+            version: 0,
+            flow,
+            directory,
+            // The far end of a call placed to a number is a carrier's, which takes no source hint.
+            caller_origin: CallerOrigin::Elsewhere,
+            caller_extension: None,
+            ims: None,
+            teams: None,
+            started_at,
+        },
+        control,
+        mailbox,
+        inputs,
+        services,
+        Some(Adopted { bot, end: &mut end }),
+    )
+    .await;
+    end.unwrap_or_else(|| AdoptedEnd {
+        outcome: Outcome::FlowError {
+            node: None,
+            message: "the flow of a call placed through the API finished without an outcome"
+                .to_owned(),
+        },
+        trace: Vec::new(),
+        legs: Vec::new(),
+        final_code: None,
+        bot_failure: None,
+        voice_bots: Vec::new(),
+    })
+}
+
 /// Drive one handed-over call to its end.
 ///
 /// `inputs` is the sending half of `mailbox`, for the one thing that does not arrive over the control
@@ -776,13 +954,88 @@ pub async fn run(
             }
         };
 
+    run_flow(
+        Flight {
+            handover,
+            number,
+            tenant,
+            flow_id,
+            version,
+            flow,
+            directory,
+            caller_origin,
+            caller_extension,
+            ims,
+            teams,
+            started_at,
+        },
+        control,
+        mailbox,
+        inputs,
+        services,
+        None,
+    )
+    .await
+}
+
+/// What a call has when its flow starts, however the call got one.
+struct Flight {
+    handover: Handover,
+    number: String,
+    tenant: TenantId,
+    flow_id: Option<siphon_pbx_core::FlowId>,
+    version: i32,
+    flow: Arc<Flow>,
+    directory: Arc<StaticDirectory>,
+    caller_origin: CallerOrigin,
+    caller_extension: Option<ExtensionId>,
+    ims: Option<ImsSession>,
+    teams: Option<crate::control::TeamsCaller>,
+    started_at: jiff::Timestamp,
+}
+
+/// Run a call's flow to its end and record it. **The one loop every call is driven by**, whether its flow
+/// was found for a number that rang in or made for a call this PBX placed ([`run_adopted`]).
+///
+/// `adopted` is the second kind: where its end is left, instead of a record this function writes.
+async fn run_flow(
+    flight: Flight,
+    control: &dyn CallControl,
+    mut mailbox: mpsc::Receiver<CallInput>,
+    inputs: mpsc::Sender<CallInput>,
+    services: &Services,
+    adopted: Option<Adopted<'_>>,
+) -> CallSummary {
+    let (adopted_bot, adopted_end) = match adopted {
+        Some(adopted) => (Some(adopted.bot), Some(adopted.end)),
+        None => (None, None),
+    };
+    let Flight {
+        handover,
+        number,
+        tenant,
+        flow_id,
+        version,
+        flow,
+        directory,
+        caller_origin,
+        caller_extension,
+        ims,
+        teams,
+        started_at,
+    } = flight;
+    let sip_call_id = handover.sip_call_id.as_str();
     // Claimed before the flow runs, so the capture of a call still in progress can already be read,
     // and so can that of a call whose record fails to be written at its end.
-    match services
-        .history
-        .claim(&tenant, sip_call_id, started_at)
-        .await
-    {
+    match if adopted_bot.is_none() {
+        services
+            .history
+            .claim(&tenant, sip_call_id, started_at)
+            .await
+    } else {
+        // A call this PBX placed has no capture to claim by its own Call-ID; the record names its legs.
+        Ok(true)
+    } {
         Ok(true) => {}
         Ok(false) => tracing::warn!(
             sip_call_id,
@@ -890,6 +1143,7 @@ pub async fn run(
         consult: None,
         remote_audio: None,
         ended_by_the_console: None,
+        adopted: adopted_bot,
     };
     // Registered from here to the end of this function, however it is left: the guard removes the call
     // from the registry when it drops. `end_requests` is where an administrator's request to end the call
@@ -1307,6 +1561,32 @@ pub async fn run(
         );
     }
     let legs = calling.legs.take();
+    // A call this PBX placed keeps its own record, written by whatever placed it (see [`run_adopted`]), so
+    // what the flow did is handed back instead.
+    if let Some(slot) = adopted_end {
+        let bot_failure = executor
+            .voice_bots()
+            .last()
+            .and_then(|visit| match &visit.report {
+                Some(siphon_pbx_flow::executor::BotReport::Failed { reason }) => {
+                    Some(reason.clone())
+                }
+                _ => None,
+            });
+        *slot = Some(AdoptedEnd {
+            outcome,
+            trace: executor.trace().to_vec(),
+            legs,
+            final_code,
+            bot_failure,
+            voice_bots: executor.voice_bots().to_vec(),
+        });
+        return CallSummary {
+            ending,
+            final_code,
+            unsupported: calling.unsupported,
+        };
+    }
     // Taken before the record is built, because building it moves fields out of `calling`. The open
     // part is closed off first so that the audio written up to the moment the call ended is imported
     // rather than left on the volume: the engine finalises the file as it tears the call down, and the
@@ -1494,6 +1774,9 @@ struct Calling<'a> {
     /// Who ended the call from the console, once a hang-up they asked for was carried out. The call's
     /// record says it was ended by them, and the path it took ends with their name.
     ended_by_the_console: Option<String>,
+    /// The bot already holding a call this PBX placed, until the flow's voice block takes it over. See
+    /// [`run_adopted`].
+    adopted: Option<AdoptedBot>,
 }
 
 /// What the live-calls view says about a call that never changes after it starts, and how to say the rest.
@@ -4969,6 +5252,35 @@ impl Calling<'_> {
         directory: &StaticDirectory,
         tenant: &TenantId,
     ) -> Step {
+        // A call this PBX placed is answered and its bot already attached by the engine, on the session the
+        // placing side opened: the block takes that over, and answers and attaches nothing.
+        if let Some(adopted) = self.adopted.take() {
+            let AdoptedBot {
+                bot,
+                token,
+                reports,
+                ws_uri,
+                media,
+                audio,
+                ..
+            } = adopted;
+            let forwarding = tokio::spawn(forward_reports(reports, self.inputs.clone()));
+            self.voice = Some(ActiveVoice {
+                token,
+                forwarding,
+                bot,
+                ws_uri,
+                media,
+                audio,
+                destinations,
+                transfer: None,
+            });
+            self.answered = true;
+            self.bot_attached = true;
+            self.anchored = false;
+            self.final_code = Some(200);
+            return Step::Next;
+        }
         // Whether this block takes over what an earlier Prepare bot block got ready. The executor says so
         // only for the same bot, and this checks it against what is held: a flow that says a bot was
         // prepared when none is held is an invariant broken, and the call is still served, with a session
@@ -8122,8 +8434,71 @@ fn command_arguments(command: &Command) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// The services an actor needs, with every one this PBX's placed calls do not touch answered by a fake
+    /// that does nothing. For the tests of the code that places a call and then hands it to an actor
+    /// ([`crate::originate`]).
+    pub(crate) fn services_for_a_placed_call(
+        resolver: Arc<dyn FlowResolver>,
+        history: Arc<dyn CallHistory>,
+        voice_sessions: Arc<VoiceSessions>,
+        clock: Arc<dyn Clock>,
+        placer: Arc<dyn crate::originate::Placer>,
+        originate: Arc<crate::originate::OriginateSlot>,
+        call_limits: Arc<siphon_pbx_core::originate::Limits>,
+    ) -> Services {
+        let (inputs, _unread) = mpsc::channel(1);
+        Services {
+            recordings: Arc::new(FakeRecordings {
+                fail: false,
+                no_audio: false,
+            }),
+            siprec: Arc::new(NoSiprec),
+            resolver,
+            history,
+            prompts: Arc::new(FakePrompts::default()),
+            announcements: Arc::new(FakeAnnouncements::default()),
+            clock: Arc::clone(&clock),
+            unroutable: Arc::new(UnroutableCalls::default()),
+            voice_sessions: Arc::clone(&voice_sessions),
+            overrides: Arc::new(FakeOverrides {
+                state: std::sync::Mutex::default(),
+                refuse: None,
+            }),
+            call_handling: Arc::new(FakeCallHandling {
+                changes: Mutex::new(Vec::new()),
+                refuse: None,
+            }),
+            presence: crate::presence::Presence::new(Arc::default(), None),
+            transcription: Arc::new(FakeTranscription {
+                endpoint: None,
+                fails: false,
+                opened: Mutex::new(Vec::new()),
+            }),
+            queues: Arc::new(crate::queues::Queues::new(
+                Arc::new(FakeQueueDirectory {
+                    directory: queue_directory(&[], false),
+                }),
+                clock,
+            )),
+            ringing: Arc::new(crate::ringing::RingingCalls::new()),
+            call_limits,
+            originate,
+            placer,
+            preparation: Arc::new(FakePreparation {
+                sessions: voice_sessions,
+                script: PrepareScript::default(),
+                inputs,
+                prepares: Mutex::new(Vec::new()),
+                cancels: Mutex::new(Vec::new()),
+            }),
+            live_calls: Arc::new(LiveCallRegistry::new(
+                siphon_pbx_core::instances::NodeId::default(),
+            )),
+        }
+    }
     use crate::control::OutboundLeg;
 
     /// A stereo Ogg Opus file written by `ffmpeg` (libopus), 1.5 s long: what a recorded call's part is on

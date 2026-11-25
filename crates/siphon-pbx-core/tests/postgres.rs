@@ -34003,6 +34003,237 @@ async fn a_call_a_voice_bot_asked_for_is_audited_under_the_bot_and_recorded_as_p
     test.finish().await.expect("cleanup");
 }
 
+/// **A call this PBX placed and its bot transferred is kept as the call a bot in a flow transferred is**: the
+/// outcome naming where it went and how, the transfer and the extension's leg on its path, the bot and what it
+/// reported, and filed under the token that asked and the id the API answered with; and the organisation's
+/// audit log holds the bot's transfers on that call, in the organisation the call belongs to and no other.
+#[tokio::test]
+async fn a_placed_call_its_bot_transferred_keeps_the_transfer_in_its_record_and_in_the_audit_log() {
+    use siphon_pbx_core::calls::{CallDetails, LegEnd, LegOutcome, LegRecord, Origination};
+    use siphon_pbx_core::voice_bots;
+    use siphon_pbx_flow::executor::{
+        BotReport, Outcome, Step, TraceEntry, TransferVerdict, VoiceBotVisit,
+    };
+    use siphon_pbx_flow::model::FlowDirection;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let operator = the_operator(&test).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
+        .await
+        .expect("second organisation");
+    let key = MasterKey::new([0x5a; 32]);
+    let bot = voice_bots::create(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        Some(&key),
+        true,
+        &voice_bots::PrivateNetworks::none(),
+        &endpoint_bot("Front desk", "wss://bot.example.com/stream", None),
+    )
+    .await
+    .expect("our bot");
+    let before_theirs = audit::list(database, audit::AuditScope::Tenant(&other), None, 100)
+        .await
+        .expect("their log")
+        .len();
+
+    let sip_call_id = "pbx-originate-transferred-1@siphon";
+    let at = now();
+    let mut call = placed_call(&tenant, sip_call_id);
+    call.outcome = Outcome::Transferred {
+        to: "support".to_owned(),
+        mode: "cold".to_owned(),
+    };
+    call.trace = vec![
+        TraceEntry {
+            at,
+            node: None,
+            step: Step::Transfer {
+                to: "billing".to_owned(),
+                mode: "cold".to_owned(),
+                verdict: TransferVerdict::Refused,
+                reason: Some(
+                    "billing is not a destination this call may be transferred to".to_owned(),
+                ),
+                consult: None,
+            },
+        },
+        TraceEntry {
+            at,
+            node: None,
+            step: Step::Transfer {
+                to: "support".to_owned(),
+                mode: "cold".to_owned(),
+                verdict: TransferVerdict::Completed,
+                reason: None,
+                consult: None,
+            },
+        },
+    ];
+    call.legs = vec![LegRecord {
+        leg_id: "branch-1".to_owned(),
+        sip_call_id: "branch-1@siphon".to_owned(),
+        target: "sip:201@office.test".to_owned(),
+        aor: Some("sip:201@office.test".to_owned()),
+        extension_number: Some("201".to_owned()),
+        started_at: at,
+        ended: Some(LegEnd {
+            outcome: LegOutcome::Answered,
+            code: Some(200),
+            reason: None,
+            at,
+        }),
+    }];
+    call.details = CallDetails {
+        direction: Some(FlowDirection::Outbound),
+        caller_withheld: Some(false),
+        voice_bots: vec![VoiceBotVisit {
+            bot: siphon_pbx_flow::ids::VoiceBotId::from(bot.id.as_str()),
+            report: Some(BotReport::Transferred {
+                to: "support".to_owned(),
+                mode: "cold".to_owned(),
+            }),
+        }],
+        ..CallDetails::default()
+    };
+    let id = siphon_pbx_core::originate::new_call_id().expect("id");
+    let token = api_tokens::issue(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        &new_token("Backend", vec![Scope::CallsOriginate], None),
+    )
+    .await
+    .expect("token")
+    .details;
+    calls::record_originated(
+        database,
+        &siphon_pbx_core::instances::NodeId::default(),
+        &call,
+        &Origination {
+            id: id.clone(),
+            token: Some(token.id.clone()),
+            token_name: "Backend".to_owned(),
+            trunk: None,
+        },
+    )
+    .await
+    .expect("recorded");
+    for (to, verdict, reason) in [
+        (
+            "billing",
+            "refused",
+            Some("billing is not a destination this call may be transferred to"),
+        ),
+        ("support", "completed", None),
+    ] {
+        audit::record_voice_bot_transfer(
+            database,
+            &tenant,
+            &audit::VoiceBotTransfer {
+                bot: &bot.id,
+                sip_call_id,
+                to,
+                mode: "cold",
+                verdict,
+                reason,
+            },
+        )
+        .await
+        .expect("audited");
+    }
+
+    let viewer = Viewer::Everything(tenant.clone());
+    let listed = calls::by_sip_call_id(database, &viewer, sip_call_id)
+        .await
+        .expect("listed");
+    let [read] = listed.as_slice() else {
+        panic!("one call: {listed:?}");
+    };
+    assert_eq!(read.id, id);
+    assert_eq!(read.origin, "api");
+    assert_eq!(
+        read.api_token.as_ref().map(|token| token.name.as_str()),
+        Some("Backend")
+    );
+    assert_eq!(
+        read.outcome,
+        json!({"outcome": "transferred", "to": "support", "mode": "cold"})
+    );
+    assert_eq!(
+        read.trace
+            .as_array()
+            .expect("a trace")
+            .iter()
+            .filter(|entry| entry["step"] == "transfer")
+            .map(|entry| (entry["to"].as_str(), entry["verdict"].as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            (Some("billing"), Some("refused")),
+            (Some("support"), Some("completed"))
+        ]
+    );
+    let [leg] = read.legs.as_slice() else {
+        panic!("the extension's leg: {:?}", read.legs);
+    };
+    assert_eq!(
+        (leg.extension_number.as_deref(), leg.outcome.as_str()),
+        (Some("201"), "answered")
+    );
+    assert_eq!(
+        read.voice_bots,
+        Some(vec![siphon_pbx_core::calls::CallVoiceBot {
+            id: bot.id.as_str().to_owned(),
+            name: Some("Front desk".to_owned()),
+            report: Some(BotReport::Transferred {
+                to: "support".to_owned(),
+                mode: "cold".to_owned()
+            }),
+        }])
+    );
+
+    let log = audit::list(database, audit::AuditScope::Tenant(&tenant), None, 2)
+        .await
+        .expect("our log");
+    assert_eq!(
+        log.iter()
+            .map(|entry| (entry.action.as_str(), entry.subject.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                "transfer.completed",
+                "support (cold) on call pbx-originate-transferred-1@siphon"
+            ),
+            (
+                "transfer.refused",
+                "billing (cold) on call pbx-originate-transferred-1@siphon: billing is not a \
+                 destination this call may be transferred to"
+            ),
+        ]
+    );
+    // The positive control for the isolation below: the organisation's own viewer saw the call above, and
+    // another organisation's sees neither it nor an entry of its log.
+    let theirs = Viewer::Everything(other.clone());
+    assert!(
+        calls::by_sip_call_id(database, &theirs, sip_call_id)
+            .await
+            .expect("their listing")
+            .is_empty()
+    );
+    assert_eq!(
+        audit::list(database, audit::AuditScope::Tenant(&other), None, 100)
+            .await
+            .expect("their log")
+            .len(),
+        before_theirs,
+        "nothing filed under another organisation"
+    );
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn an_audit_entry_by_a_voice_bot_is_refused_until_migration_83_widens_the_kinds() {
     // The release before 83 has no `voice_bot` kind, and its CHECK refuses one: that is what makes 83

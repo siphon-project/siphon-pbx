@@ -29,6 +29,7 @@ pub mod prepare;
 pub mod presence;
 pub mod prompts;
 pub mod queues;
+pub mod reattachable;
 pub mod recordings;
 pub mod registration_sync;
 pub mod resolve;

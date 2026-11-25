@@ -1150,7 +1150,7 @@ async fn serve(
                 live_calls: Arc::clone(&live_call_registry),
             };
             let originator = siphon_pbx_control::originate::Originator::new(
-                siphon_pbx_control::originate::Facilities::from(&services),
+                services.clone(),
                 Arc::new(siphon_pbx_control::originate::LivePlacer::new(Arc::clone(
                     &slot,
                 ))),

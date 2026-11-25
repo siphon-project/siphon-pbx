@@ -1572,8 +1572,17 @@ only while the call is at the voice block the session was opened for.
     an unknown kind as `Error::Corrupt`, failing the whole audit page on one such entry (the reason 0044 and
     0062 declined to add a kind). Rolling back below 83 is a dump restore. A bot is an `ActorKind`, never an
     `audit::Actor`: it changes no configuration, so it has no say in what an account may change.
-- **A call placed through the API** (`destination.voice_bot`) is driven without a flow, and its bot's
-  transfer is refused (`not_yet_supported_on_placed_calls`) rather than left unanswered.
+- **A call placed through the API** (`destination.voice_bot`) is driven by `originate.rs` until its far end
+  answers, and from then on by **the same actor and executor as a call that rang in**: `actor::run_adopted`
+  runs a flow made for it (an outbound entry, one voice block on the bot that holds the call, and a hang-up
+  after it), with the bot's session and its reports taken over rather than opened again, since the engine
+  already dialled the bot on the originate. A bot on it therefore transfers (cold, warm, REFER) and places a
+  call back by the one implementation, under the same checks, with the same rows in the call's record and the
+  audit log. The block names no destinations, which is every one the organisation lists (`None`, where an
+  empty subset is none); the control follows the call to its new handle if the control connection drops and
+  hands it back (`reattachable.rs`). `Chose`, `Finished` and a failed conversation hang the call up as before;
+  a conversation that reaches the longest a bot may hold a call is now a failure of the bot (the block's own
+  deadline) rather than an ordinary end.
 
 ### A voice bot places a call back
 
@@ -1595,8 +1604,8 @@ whichever way it is answered**: nothing is sent to it.
   (five at once and twenty a minute by default, shared with `POST /api/v1/calls` and with a bot's transfer to a
   number). The new call is a `destination.voice_bot` call of **the same bot**, with `instructions` as its brief's
   instructions and the organisation's destinations in its context as any API-placed bot call has them, on a
-  voice session of its own. A call placed through the API cannot itself ask for a call back or transfer yet
-  (`not_yet_supported_on_placed_calls`).
+  voice session of its own. A call placed through the API asks for a call back and for a transfer the same
+  way a call that rang in does.
 - **Answers**: `202 {placed: <call id>}`, the id the new call's record is written under. `403 {refused,
   message}` for what the organisation does not allow (`unknown_destination`, `mode_not_allowed`,
   `any_number_not_allowed`, `not_a_number`, `outbound_flow_refuses`, `no_outbound_flow`, `emergency_number`,

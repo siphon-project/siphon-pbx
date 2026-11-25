@@ -1,0 +1,298 @@
+//! A call's control that follows the call across a control-plane reconnect.
+//!
+//! A call this PBX placed is handed back, after its connection drops, as a new handle on the same channel
+//! ([`crate::originate::Reattachments`]). Whatever is driving the call holds its control for the whole call, so
+//! it holds this: every verb goes to whichever handle is current, and [`Reattachable::follow`] makes the new
+//! one current. The channel is the same, so [`CallControl::channel_id`] is fixed.
+
+use std::sync::{Arc, PoisonError, RwLock};
+
+use crate::control::{
+    BotLeg, CallControl, CallerOrigin, ImsLeg, OutboundLeg, PresentedCaller, RecordingFuture,
+    RecordingKind, RingTarget, TeamsCaller, VerbFuture, WhenAnswered,
+};
+
+/// A [`CallControl`] whose handle on the call can be replaced.
+pub struct Reattachable {
+    channel: String,
+    current: RwLock<Arc<dyn CallControl>>,
+}
+
+impl Reattachable {
+    pub fn new(control: Box<dyn CallControl>) -> Self {
+        Self {
+            channel: control.channel_id().to_owned(),
+            current: RwLock::new(Arc::from(control)),
+        }
+    }
+
+    /// Send every verb from now on to `control`, the call's new handle.
+    pub fn follow(&self, control: Box<dyn CallControl>) {
+        *self.current.write().unwrap_or_else(PoisonError::into_inner) = Arc::from(control);
+    }
+
+    fn handle(&self) -> Arc<dyn CallControl> {
+        Arc::clone(&self.current.read().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+impl CallControl for Reattachable {
+    fn channel_id(&self) -> &str {
+        &self.channel
+    }
+    fn bridge(&self, with: String) -> VerbFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move { handle.bridge(with).await })
+    }
+    fn record_start(
+        &self,
+        path: String,
+        max_secs: u32,
+        kind: RecordingKind,
+    ) -> RecordingFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move { handle.record_start(path, max_secs, kind).await })
+    }
+    fn record_stop(&self, recording_id: &str) -> VerbFuture<'_> {
+        let handle = self.handle();
+        let recording_id = recording_id.to_owned();
+        Box::pin(async move { handle.record_stop(&recording_id).await })
+    }
+    fn answer_anchored(&self, caller: CallerOrigin) -> VerbFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move { handle.answer_anchored(caller).await })
+    }
+    fn ring(&self) -> VerbFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move { handle.ring().await })
+    }
+    fn play(&self, path: String) -> VerbFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move { handle.play(path).await })
+    }
+    fn play_looping(&self, path: String) -> VerbFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move { handle.play_looping(path).await })
+    }
+    fn stop(&self) -> VerbFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move { handle.stop().await })
+    }
+    fn hangup(&self) -> VerbFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move { handle.hangup().await })
+    }
+    fn hangup_with_reason(&self, reason: &'static str) -> VerbFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move { handle.hangup_with_reason(reason).await })
+    }
+    fn reject(&self, code: u16, phrase: &'static str) -> VerbFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move { handle.reject(code, phrase).await })
+    }
+    fn drop_call(&self, reason: &'static str) -> VerbFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move { handle.drop_call(reason).await })
+    }
+    fn dial(
+        &self,
+        targets: Vec<RingTarget>,
+        timeout_ms: u64,
+        headers: Vec<(String, String)>,
+        presented: Option<PresentedCaller>,
+        when_answered: WhenAnswered,
+        caller: CallerOrigin,
+    ) -> VerbFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move {
+            handle
+                .dial(
+                    targets,
+                    timeout_ms,
+                    headers,
+                    presented,
+                    when_answered,
+                    caller,
+                )
+                .await
+        })
+    }
+    fn caller_through_teams(&self, caller: TeamsCaller) {
+        self.handle().caller_through_teams(caller);
+    }
+    fn caller_reaches_us_at(&self, host: String) {
+        self.handle().caller_reaches_us_at(host);
+    }
+    fn cancel_dial(&self, reason: &'static str) -> VerbFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move { handle.cancel_dial(reason).await })
+    }
+    fn dial_out(
+        &self,
+        legs: Vec<OutboundLeg>,
+        caller: CallerOrigin,
+        timeout_ms: u64,
+        when_answered: WhenAnswered,
+    ) -> VerbFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move {
+            handle
+                .dial_out(legs, caller, timeout_ms, when_answered)
+                .await
+        })
+    }
+    fn answer_with_bot(&self, caller: CallerOrigin, bot: BotLeg, ws_uri: String) -> VerbFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move { handle.answer_with_bot(caller, bot, ws_uri).await })
+    }
+    fn attach_bot(&self, caller: CallerOrigin, bot: BotLeg, ws_uri: String) -> VerbFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move { handle.attach_bot(caller, bot, ws_uri).await })
+    }
+    fn reject_refer(&self, code: u16, reason: &'static str) -> VerbFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move { handle.reject_refer(code, reason).await })
+    }
+    fn refer(&self, to: String) -> VerbFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move { handle.refer(to).await })
+    }
+    fn accept_refer_to_aor(
+        &self,
+        aor: String,
+        presented: Option<PresentedCaller>,
+    ) -> VerbFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move { handle.accept_refer_to_aor(aor, presented).await })
+    }
+    fn accept_refer_out(&self, leg: OutboundLeg, survivor: CallerOrigin) -> VerbFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move { handle.accept_refer_out(leg, survivor).await })
+    }
+    fn detach_bot(&self) -> VerbFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move { handle.detach_bot().await })
+    }
+    fn attach_tee(&self, ws_uri: String) -> VerbFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move { handle.attach_tee(ws_uri).await })
+    }
+    fn detach_tee(&self) -> VerbFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move { handle.detach_tee().await })
+    }
+    fn continue_session(&self, onward: ImsLeg) -> VerbFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move { handle.continue_session(onward).await })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    /// A control that says which handle a hang-up reached.
+    struct Named {
+        name: &'static str,
+        hung_up: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    macro_rules! unused {
+        ($($name:ident($($argument:ident: $type:ty),*) -> $output:ty;)*) => {
+            $(fn $name(&self, $($argument: $type),*) -> $output {
+                let _ = ($(&$argument),*);
+                Box::pin(async { Ok(()) })
+            })*
+        };
+    }
+
+    impl CallControl for Named {
+        fn channel_id(&self) -> &str {
+            "channel"
+        }
+        fn hangup(&self) -> VerbFuture<'_> {
+            self.hung_up
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(self.name);
+            Box::pin(async { Ok(()) })
+        }
+        fn record_start(&self, _: String, _: u32, _: RecordingKind) -> RecordingFuture<'_> {
+            Box::pin(async { Ok(String::new()) })
+        }
+        fn caller_through_teams(&self, _: TeamsCaller) {}
+        fn caller_reaches_us_at(&self, _: String) {}
+        fn dial(
+            &self,
+            _: Vec<RingTarget>,
+            _: u64,
+            _: Vec<(String, String)>,
+            _: Option<PresentedCaller>,
+            _: WhenAnswered,
+            _: CallerOrigin,
+        ) -> VerbFuture<'_> {
+            Box::pin(async { Ok(()) })
+        }
+        fn dial_out(
+            &self,
+            _: Vec<OutboundLeg>,
+            _: CallerOrigin,
+            _: u64,
+            _: WhenAnswered,
+        ) -> VerbFuture<'_> {
+            Box::pin(async { Ok(()) })
+        }
+        fn accept_refer_to_aor(&self, _: String, _: Option<PresentedCaller>) -> VerbFuture<'_> {
+            Box::pin(async { Ok(()) })
+        }
+        unused! {
+            bridge(with: String) -> VerbFuture<'_>;
+            record_stop(recording_id: &str) -> VerbFuture<'_>;
+            answer_anchored(caller: CallerOrigin) -> VerbFuture<'_>;
+            ring() -> VerbFuture<'_>;
+            play(path: String) -> VerbFuture<'_>;
+            play_looping(path: String) -> VerbFuture<'_>;
+            stop() -> VerbFuture<'_>;
+            hangup_with_reason(reason: &'static str) -> VerbFuture<'_>;
+            reject(code: u16, phrase: &'static str) -> VerbFuture<'_>;
+            drop_call(reason: &'static str) -> VerbFuture<'_>;
+            cancel_dial(reason: &'static str) -> VerbFuture<'_>;
+            answer_with_bot(caller: CallerOrigin, bot: BotLeg, ws_uri: String) -> VerbFuture<'_>;
+            attach_bot(caller: CallerOrigin, bot: BotLeg, ws_uri: String) -> VerbFuture<'_>;
+            reject_refer(code: u16, reason: &'static str) -> VerbFuture<'_>;
+            refer(to: String) -> VerbFuture<'_>;
+            accept_refer_out(leg: OutboundLeg, survivor: CallerOrigin) -> VerbFuture<'_>;
+            detach_bot() -> VerbFuture<'_>;
+            attach_tee(ws_uri: String) -> VerbFuture<'_>;
+            detach_tee() -> VerbFuture<'_>;
+            continue_session(onward: ImsLeg) -> VerbFuture<'_>;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_verb_goes_to_the_handle_the_call_was_handed_back_on() {
+        let hung_up = Arc::new(Mutex::new(Vec::new()));
+        let control = Reattachable::new(Box::new(Named {
+            name: "first",
+            hung_up: Arc::clone(&hung_up),
+        }));
+        control.hangup().await.expect("the first handle hangs up");
+        control.follow(Box::new(Named {
+            name: "second",
+            hung_up: Arc::clone(&hung_up),
+        }));
+        control.hangup().await.expect("the second handle hangs up");
+        assert_eq!(
+            *hung_up.lock().unwrap_or_else(PoisonError::into_inner),
+            vec!["first", "second"],
+            "before the call was handed back the first handle is used, after it the second"
+        );
+        assert_eq!(
+            control.channel_id(),
+            "channel",
+            "the channel is the same across a hand-back"
+        );
+    }
+}

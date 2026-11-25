@@ -8,6 +8,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A voice bot on a call placed through the API can transfer it and place a call back.** Once the called party
+  answers, the call is served by the same actor and executor as a call that rang in, so the bot's transfer by name
+  (cold, warm, REFER) and its `originate` work exactly as they do in a flow, against every destination the
+  organisation lists, with the same limits, the same rows in the call's record (the outcome, the transfer on its
+  path, the extension's leg, the bot's report) and in the audit log. Before this they were refused
+  `not_yet_supported_on_placed_calls`, which is no longer answered. A conversation that runs to the longest a
+  bot may hold a call is now recorded as the bot's failure. No migration.
+
 - **A voice bot can place a call back while it holds a call.** `POST /voice/sessions/{token}/originate
   {destination | number, instructions}` (the bot's secret, like a report) asks the PBX to call a destination or
   a number; it is allowed exactly as a transfer is, for the mode `cold`, and a number needs the organisation's

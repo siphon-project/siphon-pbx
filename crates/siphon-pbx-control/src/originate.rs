@@ -11,7 +11,9 @@
 //!   * **A voice bot**: the number is called first, through the trunks the flow names, each a fresh
 //!     `originate` with the media anchored at the engine and the bot's WebSocket named on it. The engine
 //!     dials the bot when the far end answers, so the bot is the far end's media peer from the first packet
-//!     and speaks first. The bot's own report ends the call: `finished` and `failed` alike hang up.
+//!     and speaks first. **Until the far end answers this module drives the call; from then on the call's
+//!     actor does** ([`crate::actor::run_adopted`]), so a bot on it has every action a bot in a flow has:
+//!     `finished` and `failed` hang up, and it can transfer the call or ask for another.
 //!   * **An extension**: its phones ring first (`originate {aor}`, so a phone registered over TLS behind NAT
 //!     is reached on the connection it holds), and once one answers the number is dialled and bridged onto
 //!     it, the way click-to-dial works. Ringing the number first and the person second would have the
@@ -44,19 +46,17 @@ use siphon_pbx_core::originate::{
     Destination, Limits, Originate, Permit, Refusal, Request, Requester,
 };
 use siphon_pbx_core::siphon_sip::{PHONE_ANCHOR_PROFILE, voice_bot_profile_name};
-use siphon_pbx_core::voice_sessions::{SessionBrief, SessionOwner, SessionToken, VoiceReport};
+use siphon_pbx_core::voice_sessions::{SessionBrief, SessionOwner, SessionToken};
 use siphon_pbx_flow::executor::{Outcome, Step, TraceEntry};
 use siphon_pbx_flow::ids::{ExtensionId, TrunkId};
 use siphon_pbx_flow::model::{CallerId, FlowDirection};
 use siphon_pbx_flow::numbers;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::actor::{CallInput, Services};
-use crate::clock::Clock;
+use crate::actor::{AdoptedBot, AdoptedEnd, Adoption, CallInput, Services};
 use crate::control::{CallControl, CallerOrigin, OutboundLeg, VerbError, WhenAnswered};
-use crate::history::CallHistory;
 use crate::live::{LiveCall, input_for, verb_error};
-use crate::resolve::FlowResolver;
+use crate::reattachable::Reattachable;
 
 /// What every channel this side places is named with, so a channel siphon-sip hands back after a reconnect
 /// can be told from a call that arrived over SIP.
@@ -435,30 +435,11 @@ pub struct Originator {
     in_progress: Arc<Mutex<HashMap<String, TenantId>>>,
 }
 
-/// The parts of a call's [`Services`] a placed call uses: where its routing comes from, where its record
-/// goes, the clock, and the voice sessions a bot reads its brief from.
-#[derive(Clone)]
-pub struct Facilities {
-    pub resolver: Arc<dyn FlowResolver>,
-    pub history: Arc<dyn CallHistory>,
-    pub clock: Arc<dyn Clock>,
-    pub voice_sessions: Arc<siphon_pbx_core::voice_sessions::VoiceSessions>,
-}
-
-impl From<&Services> for Facilities {
-    fn from(services: &Services) -> Self {
-        Self {
-            resolver: Arc::clone(&services.resolver),
-            history: Arc::clone(&services.history),
-            clock: Arc::clone(&services.clock),
-            voice_sessions: Arc::clone(&services.voice_sessions),
-        }
-    }
-}
-
 /// What a placed call's driver needs.
 pub struct Context {
-    pub services: Facilities,
+    /// What a call's actor needs, because a call placed here is handed to one once it is answered: see
+    /// [`crate::actor::run_adopted`].
+    pub services: Services,
     pub placer: Arc<dyn Placer>,
     pub reattachments: Arc<Reattachments>,
     /// How long a call whose connection dropped waits to be handed back.
@@ -467,7 +448,7 @@ pub struct Context {
 
 impl Originator {
     pub fn new(
-        services: Facilities,
+        services: Services,
         placer: Arc<dyn Placer>,
         reattachments: Arc<Reattachments>,
         limits: Arc<Limits>,
@@ -639,6 +620,8 @@ struct Run<'a> {
     caller_number: String,
     caller_extension: Option<ExtensionId>,
     attempt: u32,
+    /// The bot a call was handed to and what it reported, once the call is over.
+    voice_bots: Vec<siphon_pbx_flow::executor::VoiceBotVisit>,
 }
 
 /// Drive one call from its request to its record.
@@ -656,6 +639,7 @@ async fn drive(request: Request, context: &Context, permit: Permit) {
         caller_number: String::new(),
         caller_extension: None,
         attempt: 0,
+        voice_bots: Vec::new(),
     };
     let asked = match &request.requested_by {
         Requester::Token(grant) => format!(
@@ -911,7 +895,7 @@ impl Run<'_> {
                 kind: siphon_pbx_core::voice_sessions::SessionKind::Call,
                 summary: None,
             };
-            let mut reports = services.voice_sessions.open(token.clone(), &owner, brief);
+            let reports = services.voice_sessions.open(token.clone(), &owner, brief);
             let channel = self.next_channel();
             let placement = Placement {
                 channel: channel.clone(),
@@ -933,8 +917,26 @@ impl Run<'_> {
                 timeout_secs: routing.ring_secs,
                 contact_host: leg.relay.as_ref().map(|relay| relay.contact_host.clone()),
             };
+            let adoption = Adoption {
+                // Named once siphon-sip has placed the call and said what its Call-ID is.
+                sip_call_id: String::new(),
+                tenant: self.tenant().clone(),
+                number: routing.number.clone(),
+                request_uri: leg.uri.clone(),
+                caller_withheld: routing.caller_id == CallerId::Withheld,
+                bot: AdoptedBot {
+                    bot: siphon_pbx_flow::ids::VoiceBotId::from(bot.as_str()),
+                    token: token.clone(),
+                    reports,
+                    ws_uri: placement.ws_uri.clone().unwrap_or_default(),
+                    media: reached.media,
+                    audio: reached.audio,
+                    instructions: instructions.to_owned(),
+                    max_secs: u16::try_from(CONVERSATION_SECS).unwrap_or(u16::MAX),
+                },
+            };
             let attempt = self
-                .attempt_with_a_bot(placement, &token, &mut reports, &routing.number)
+                .attempt_with_a_bot(placement, &token, adoption, &routing.number)
                 .await;
             services.voice_sessions.close(&token);
             match attempt {
@@ -955,11 +957,15 @@ impl Run<'_> {
     }
 
     /// One `originate` through one trunk, with the bot named on it, followed to its end.
+    ///
+    /// **Until the far end answers this follows the call itself**: the ring, a refusal, a ring that runs out, a
+    /// connection that drops. Once it answers the bot holds the call and it is handed to the call's actor
+    /// ([`Self::serve_with_the_actor`]), which is what every other call a bot serves is driven by.
     async fn attempt_with_a_bot(
         &mut self,
         placement: Placement,
         token: &SessionToken,
-        reports: &mut mpsc::Receiver<VoiceReport>,
+        mut adoption: Adoption,
         number: &str,
     ) -> Attempt {
         let channel = placement.channel.clone();
@@ -984,171 +990,195 @@ impl Run<'_> {
             }
         };
         self.sip_call_id.clone_from(&placed.sip_call_id);
+        adoption.sip_call_id.clone_from(&placed.sip_call_id);
         self.context
             .services
             .voice_sessions
             .name_call(token, &placed.sip_call_id);
         let leg_started = self.now();
-        let mut answered = false;
-        let mut reports_open = true;
-        let deadline = tokio::time::sleep(Duration::from_secs(CONVERSATION_SECS));
-        tokio::pin!(deadline);
         let ending = loop {
-            tokio::select! {
-                heard = placed.events.recv() => match heard {
-                    Some(Heard::Input(CallInput::RingAnswered)) => {
-                        if !answered {
-                            answered = true;
-                            self.note(format!("{number} answered, and the voice bot has the call"));
-                        }
-                    }
-                    Some(Heard::Input(CallInput::VoiceBotAttached { sample_rate, .. })) => {
-                        tracing::info!(channel, sample_rate, "the media engine opened the voice bot's socket on a call placed through the API");
-                    }
-                    Some(Heard::Input(CallInput::VoiceBotGone { reason })) => {
-                        self.note(format!("the voice bot went away: {reason}"));
-                        hang_up(placed.control.as_ref(), &channel).await;
-                        break Ending::failed(format!("the voice bot went away: {reason}"));
-                    }
-                    Some(Heard::Input(_)) => {}
-                    Some(Heard::Ended { reason, code }) => {
-                        self.context.reattachments.release(&channel);
-                        if answered {
-                            self.leg_ended(&placed.sip_call_id, &channel, &target, leg_started, LegOutcome::Answered, Some(200));
-                            self.note(format!("the call ended ({reason})"));
-                            break Ending { outcome: Outcome::DialledOut { number: number.to_owned() }, final_code: Some(200) };
-                        }
-                        if reason == MEDIA_FAILED {
-                            // The far end answered and the engine could not take the call into the bot, so
-                            // siphon-sip released it: the bot was unavailable, and the number did not refuse.
-                            self.leg_ended(&placed.sip_call_id, &channel, &target, leg_started, LegOutcome::Answered, code);
-                            self.note(format!("{number} answered and the voice bot could not be given the call"));
-                            break Ending { outcome: Outcome::FlowError { node: None, message: "the call was answered and the voice bot could not be reached".to_owned() }, final_code: code };
-                        }
-                        if reason == RING_TIMEOUT {
-                            self.leg_ended(&placed.sip_call_id, &channel, &target, leg_started, LegOutcome::Timeout, code);
-                            self.note(format!("{number} did not answer"));
-                            // A phone's call out moves on at its ring timeout too: siphon-sip's sequential hunt
-                            // maps it to 408, which is one of its reroute causes.
-                            return Attempt::NextTrunk(Ending { outcome: Outcome::Relayed { number: number.to_owned(), code: NO_ANSWER }, final_code: Some(NO_ANSWER) });
-                        }
-                        self.leg_ended(&placed.sip_call_id, &channel, &target, leg_started, LegOutcome::Rejected, code);
-                        let ending = Ending {
-                            outcome: code.map_or_else(
-                                || Outcome::FlowError { node: None, message: format!("the call ended before it was answered ({reason})") },
-                                |code| Outcome::Relayed { number: number.to_owned(), code },
-                            ),
+            match placed.events.recv().await {
+                Some(Heard::Input(CallInput::RingAnswered)) => {
+                    self.note(format!("{number} answered, and the voice bot has the call"));
+                    break self
+                        .serve_with_the_actor(
+                            placed,
+                            adoption,
+                            &channel,
+                            &target,
+                            leg_started,
+                            number,
+                        )
+                        .await;
+                }
+                Some(Heard::Input(CallInput::VoiceBotAttached { sample_rate, .. })) => {
+                    tracing::info!(
+                        channel,
+                        sample_rate,
+                        "the media engine opened the voice bot's socket on a call placed through the API"
+                    );
+                }
+                Some(Heard::Input(CallInput::VoiceBotGone { reason })) => {
+                    self.note(format!("the voice bot went away: {reason}"));
+                    hang_up(placed.control.as_ref(), &channel).await;
+                    break Ending::failed(format!("the voice bot went away: {reason}"));
+                }
+                Some(Heard::Input(_)) => {}
+                Some(Heard::Ended { reason, code }) => {
+                    self.context.reattachments.release(&channel);
+                    if reason == MEDIA_FAILED {
+                        // The far end answered and the engine could not take the call into the bot, so
+                        // siphon-sip released it: the bot was unavailable, and the number did not refuse.
+                        self.leg_ended(
+                            &placed.sip_call_id,
+                            &channel,
+                            &target,
+                            leg_started,
+                            LegOutcome::Answered,
+                            code,
+                        );
+                        self.note(format!(
+                            "{number} answered and the voice bot could not be given the call"
+                        ));
+                        break Ending {
+                            outcome: Outcome::FlowError {
+                                node: None,
+                                message:
+                                    "the call was answered and the voice bot could not be reached"
+                                        .to_owned(),
+                            },
                             final_code: code,
                         };
-                        if worth_another_trunk(code) {
-                            return Attempt::NextTrunk(ending);
-                        }
-                        self.note(format!("{number} refused the call ({})", code.map_or_else(|| reason.clone(), |code| code.to_string())));
-                        break ending;
                     }
-                    Some(Heard::Lost) | None => match self.context.reattachments.wait(&channel, self.context.grace).await {
-                        Some(handed_back) => {
-                            self.note("the control connection dropped, and the call was handed back on the next one");
-                            placed = handed_back;
-                        }
-                        None => {
-                            self.context.reattachments.release(&channel);
-                            break Ending::failed("the control connection was lost and the call was not handed back");
-                        }
-                    },
-                },
-                report = reports.recv(), if reports_open => match report {
-                    Some(VoiceReport::Finished) => {
-                        self.note("the voice bot finished the conversation");
-                        hang_up(placed.control.as_ref(), &channel).await;
-                        break self.wait_for_the_end(&mut placed, &channel, &target, leg_started, number).await;
-                    }
-                    Some(VoiceReport::Chose { option }) => {
-                        // A call placed through the API offers the bot no options, so nothing can be routed on
-                        // one. Taken as the conversation being over, which is what a bot that chose has said.
-                        self.note(format!("the voice bot reported \u{201c}{option}\u{201d}, which a call placed through the API has nowhere to route; the conversation is over"));
-                        hang_up(placed.control.as_ref(), &channel).await;
-                        break self.wait_for_the_end(&mut placed, &channel, &target, leg_started, number).await;
-                    }
-                    Some(VoiceReport::Failed { reason }) => {
-                        self.note(format!("the voice bot could not serve the call: {reason}"));
-                        hang_up(placed.control.as_ref(), &channel).await;
-                        let _ = self.wait_for_the_end(&mut placed, &channel, &target, leg_started, number).await;
-                        break Ending { outcome: Outcome::FlowError { node: None, message: format!("the voice bot could not serve the call: {reason}") }, final_code: answered.then_some(200) };
-                    }
-                    // A call placed through the API is driven here rather than by a flow, and nothing here
-                    // places a transfer yet. Refused at once, so the bot keeps the call and is not left
-                    // holding a request; the call itself is untouched.
-                    Some(VoiceReport::Transfer(request)) => {
-                        self.note(format!("the voice bot asked to transfer the call to {}, which a call placed through the API cannot do yet", request.to.as_str()));
-                        request.reply.answer(siphon_pbx_core::voice_sessions::TransferAnswer::Refused {
-                            code: "not_yet_supported_on_placed_calls",
-                            message: "a call placed through the API cannot be transferred yet".to_owned(),
+                    if reason == RING_TIMEOUT {
+                        self.leg_ended(
+                            &placed.sip_call_id,
+                            &channel,
+                            &target,
+                            leg_started,
+                            LegOutcome::Timeout,
+                            code,
+                        );
+                        self.note(format!("{number} did not answer"));
+                        // A phone's call out moves on at its ring timeout too: siphon-sip's sequential hunt
+                        // maps it to 408, which is one of its reroute causes.
+                        return Attempt::NextTrunk(Ending {
+                            outcome: Outcome::Relayed {
+                                number: number.to_owned(),
+                                code: NO_ANSWER,
+                            },
+                            final_code: Some(NO_ANSWER),
                         });
                     }
-                    // The same, for a call back: the organisation's destinations and the bot's block subset
-                    // are a flow's, and a call placed through the API has neither, so nothing is placed.
-                    Some(VoiceReport::Originate(request)) => {
-                        self.note(format!("the voice bot asked for a call to {}, which a call placed through the API cannot do yet", request.to.as_str()));
-                        request.reply.answer(siphon_pbx_core::voice_sessions::OriginateAnswer::Refused {
-                            code: "not_yet_supported_on_placed_calls",
-                            message: "a call placed through the API cannot ask for another call yet".to_owned(),
-                            kind: siphon_pbx_core::voice_sessions::OriginateRefusal::NotAllowed,
-                        });
+                    self.leg_ended(
+                        &placed.sip_call_id,
+                        &channel,
+                        &target,
+                        leg_started,
+                        LegOutcome::Rejected,
+                        code,
+                    );
+                    let ending = Ending {
+                        outcome: code.map_or_else(
+                            || Outcome::FlowError {
+                                node: None,
+                                message: format!(
+                                    "the call ended before it was answered ({reason})"
+                                ),
+                            },
+                            |code| Outcome::Relayed {
+                                number: number.to_owned(),
+                                code,
+                            },
+                        ),
+                        final_code: code,
+                    };
+                    if worth_another_trunk(code) {
+                        return Attempt::NextTrunk(ending);
                     }
-                    // A verdict is a consult's to give, and the session refuses it on this one before it is
-                    // ever sent here.
-                    Some(VoiceReport::Accept | VoiceReport::Decline { .. }) => {}
-                    // Only a session being prepared takes a ready callback, and a call placed through the API
-                    // opens its session live.
-                    Some(VoiceReport::Ready { .. }) => {}
-                    // The session is closed only by this driver, so this does not happen. If it does, the bot
-                    // can no longer report and the call's own end, or the conversation's limit, ends it.
-                    None => reports_open = false,
-                },
-                () = &mut deadline => {
-                    self.note("the conversation reached the longest a bot may hold a call placed through the API");
-                    hang_up(placed.control.as_ref(), &channel).await;
-                    break self.wait_for_the_end(&mut placed, &channel, &target, leg_started, number).await;
+                    self.note(format!(
+                        "{number} refused the call ({})",
+                        code.map_or_else(|| reason.clone(), |code| code.to_string())
+                    ));
+                    break ending;
                 }
+                Some(Heard::Lost) | None => match self
+                    .context
+                    .reattachments
+                    .wait(&channel, self.context.grace)
+                    .await
+                {
+                    Some(handed_back) => {
+                        self.note("the control connection dropped, and the call was handed back on the next one");
+                        placed = handed_back;
+                    }
+                    None => {
+                        self.context.reattachments.release(&channel);
+                        break Ending::failed(
+                            "the control connection was lost and the call was not handed back",
+                        );
+                    }
+                },
             }
         };
         self.context.reattachments.release(&channel);
         Attempt::Over(ending)
     }
 
-    /// After hanging a call up, wait for siphon-sip to say it is over, so the record holds its end.
-    async fn wait_for_the_end(
+    /// A call whose far end answered and whose bot holds it, driven to its end by the call's actor.
+    ///
+    /// **The actor is the whole of what the bot may do to the call**: transfer it (cold, warm, by REFER), place
+    /// a call back, report that it finished, chose or could not serve it, and hit the longest a conversation may
+    /// run. This side only carries what siphon-sip says about the call into the actor's mailbox, follows the call
+    /// to its new handle if the connection drops and it is handed back, and writes the record from what the
+    /// flow did.
+    async fn serve_with_the_actor(
         &mut self,
-        placed: &mut Placed,
+        placed: Placed,
+        adoption: Adoption,
         channel: &str,
         target: &str,
         leg_started: jiff::Timestamp,
         number: &str,
     ) -> Ending {
-        let answered_ending = Ending {
-            outcome: Outcome::DialledOut {
-                number: number.to_owned(),
-            },
-            final_code: Some(200),
-        };
-        // Bounded: a hang-up is answered by the call's end within moments, and one that never comes must
-        // not hold the organisation's record back for ever.
-        let over = tokio::time::timeout(Duration::from_secs(10), async {
-            while let Some(heard) = placed.events.recv().await {
-                if matches!(heard, Heard::Ended { .. } | Heard::Lost) {
-                    return;
+        let Placed {
+            control,
+            events,
+            sip_call_id,
+        } = placed;
+        let control = Arc::new(Reattachable::new(control));
+        let (sender, mailbox) = mpsc::channel(EVENT_DEPTH);
+        let pump = tokio::spawn(carry_events(
+            events,
+            channel.to_owned(),
+            sender.clone(),
+            Arc::clone(&control),
+            Arc::clone(&self.context.reattachments),
+            self.context.grace,
+        ));
+        let end = crate::actor::run_adopted(
+            adoption,
+            control.as_ref(),
+            mailbox,
+            sender,
+            &self.context.services,
+        )
+        .await;
+        // The call's own end follows a hang-up within moments; waited for, bounded, so the record holds it. A
+        // call that is still up (a transfer joined the parties) has the pump's end when it ends, and is left
+        // to siphon-sip until then.
+        let mut pump = pump;
+        match tokio::time::timeout(Duration::from_secs(10), &mut pump).await {
+            Ok(Ok(noted)) => {
+                for text in noted {
+                    self.note(text);
                 }
             }
-        })
-        .await;
-        if over.is_err() {
-            tracing::warn!(
-                channel,
-                "a call placed through the API was hung up and its end never arrived"
-            );
+            Ok(Err(error)) => {
+                tracing::error!(channel, %error, "the task carrying a placed call's events ended abnormally");
+            }
+            Err(_) => pump.abort(),
         }
-        let sip_call_id = placed.sip_call_id.clone();
         self.leg_ended(
             &sip_call_id,
             channel,
@@ -1157,7 +1187,47 @@ impl Run<'_> {
             LegOutcome::Answered,
             Some(200),
         );
-        answered_ending
+        self.record_what_the_actor_did(end, number)
+    }
+
+    /// What the flow that served the call did, as this call's record keeps it.
+    fn record_what_the_actor_did(&mut self, end: AdoptedEnd, number: &str) -> Ending {
+        let AdoptedEnd {
+            outcome,
+            trace,
+            mut legs,
+            final_code,
+            bot_failure,
+            voice_bots,
+        } = end;
+        self.voice_bots = voice_bots;
+        self.trace.extend(trace);
+        self.legs.append(&mut legs);
+        // The far end answered, whatever the conversation then came to.
+        let final_code = final_code.or(Some(200));
+        match (outcome, bot_failure) {
+            (outcome @ Outcome::Transferred { .. }, _) => Ending {
+                outcome,
+                final_code,
+            },
+            (_, Some(reason)) => Ending {
+                outcome: Outcome::FlowError {
+                    node: None,
+                    message: format!("the voice bot could not serve the call: {reason}"),
+                },
+                final_code,
+            },
+            (outcome @ Outcome::FlowError { .. }, None) => Ending {
+                outcome,
+                final_code,
+            },
+            (_, None) => Ending {
+                outcome: Outcome::DialledOut {
+                    number: number.to_owned(),
+                },
+                final_code,
+            },
+        }
     }
 
     /// Ring the extension, and dial the number onto it once it answers.
@@ -1508,6 +1578,7 @@ impl Run<'_> {
             details: CallDetails {
                 direction: Some(siphon_pbx_flow::model::FlowDirection::Outbound),
                 caller_withheld: Some(false),
+                voice_bots: std::mem::take(&mut self.voice_bots),
                 ..CallDetails::default()
             },
         };
@@ -1552,6 +1623,62 @@ async fn hang_up(control: &dyn CallControl, channel: &str) {
         Ok(()) | Err(VerbError::Gone) => {}
         Err(error) => {
             tracing::warn!(channel, %error, "a call placed through the API could not be hung up")
+        }
+    }
+}
+
+/// Carry what siphon-sip says about a call the actor now drives into its mailbox, until the call ends.
+///
+/// A connection that drops is not the call's end: the call is waited for on its channel, and when it is handed
+/// back the actor's control follows it to the new handle and the events carry on from there. One that is not
+/// handed back within the grace ends the call for the actor as a failure, which it answers by hanging up.
+async fn carry_events(
+    mut events: mpsc::Receiver<Heard>,
+    channel: String,
+    mailbox: mpsc::Sender<CallInput>,
+    control: Arc<Reattachable>,
+    reattachments: Arc<Reattachments>,
+    grace: Duration,
+) -> Vec<&'static str> {
+    let mut noted = Vec::new();
+    loop {
+        match events.recv().await {
+            Some(Heard::Input(input)) => {
+                if mailbox.send(input).await.is_err() {
+                    return noted;
+                }
+            }
+            Some(Heard::Ended { reason, .. }) => {
+                let _ = mailbox.send(CallInput::Ended { reason }).await;
+                return noted;
+            }
+            Some(Heard::Lost) | None => match reattachments.wait(&channel, grace).await {
+                Some(handed_back) => {
+                    tracing::info!(
+                        channel,
+                        "the control connection dropped, and the call was handed back on the next one"
+                    );
+                    control.follow(handed_back.control);
+                    events = handed_back.events;
+                    noted.push(
+                        "the control connection dropped, and the call was handed back on the next one",
+                    );
+                }
+                None => {
+                    tracing::error!(
+                        channel,
+                        "the control connection was lost and the call was not handed back"
+                    );
+                    let _ = mailbox
+                        .send(CallInput::Ended {
+                            reason:
+                                "the control connection was lost and the call was not handed back"
+                                    .to_owned(),
+                        })
+                        .await;
+                    return noted;
+                }
+            },
         }
     }
 }

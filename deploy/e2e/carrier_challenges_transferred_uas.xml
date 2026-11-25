@@ -1,0 +1,173 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  A carrier that challenges a call before it takes it, answers it with plain RTP and talks, and then is
+  **moved onto another party**: the called party of a call this PBX placed, whose bot transferred it.
+
+  The same carrier as carrier_challenges_uas.xml up to the ACK. What follows is the side that stays on a
+  transferred call: a terminated transfer re-anchors the surviving pair, so siphon-sip re-INVITEs this party
+  onto the fresh engine session, and this answers it with its own media description unchanged and talks on.
+  The re-INVITE is **not optional**, for the reason invite_transferred_uac.xml gives: a transfer that did not
+  re-anchor the survivor did not happen to this party's media, and an optional `recv` would pass either way.
+  The call is then ended from the console, which is the BYE it waits for.
+
+  The far end of a call the PBX places itself because an API token asked it to. Two things about that call
+  make this scenario differ from carrier_uas.xml:
+
+  * The trunk authenticates by digest, so the first INVITE is challenged 401 and the call only goes through
+    on a second INVITE carrying credentials. `verifyauth` checks the digest against the password the trunk
+    was given, so a wrong or missing credential is answered 403, which the harness looks for.
+  * The INVITE carries no offer: the PBX anchors the leg on the media engine and lets the far end offer
+    (RFC 3261 §13.2.2.4, the delayed offer of RFC 3725). So the 200 carries the offer and the answer
+    arrives in the ACK, which is where SIPp learns where to send its audio.
+
+  The To-tag is this scenario's to add, as in carrier_uas.xml.
+-->
+<scenario name="Carrier challenges, answers a placed call with plain RTP, and is moved onto the party the bot transferred it to">
+
+  <recv request="INVITE" timeout="60000" />
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 401 Unauthorized
+[last_Via:]
+[last_From:]
+[last_To:];tag=challenge[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+WWW-Authenticate: Digest realm="carrier.example", nonce="placed-call-[call_number]-nonce", algorithm=MD5
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv request="ACK" />
+
+  <recv request="INVITE" timeout="10000">
+    <action>
+      <verifyauth assign_to="authorised" username="office-pbx" password="CARRIER_PASSWORD" />
+    </action>
+  </recv>
+
+  <nop test="authorised" next="take_it" />
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 403 Forbidden
+[last_Via:]
+[last_From:]
+[last_To:];tag=carrier[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv request="ACK" next="refused" />
+
+  <label id="take_it" />
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 100 Trying
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+
+  <send retrans="500">
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:];tag=carrier[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:carrier@[local_ip]:[local_port];transport=[transport]>
+User-Agent: siphon-pbx-e2e-carrier
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=carrier 7261 7261 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0
+a=rtpmap:0 PCMU/8000
+]]>
+  </send>
+
+  <recv request="ACK" rtd="true" />
+
+  <!-- The called party talks too, so the bot has someone to hear. -->
+  <nop><action><exec play_pcap_audio="/scenarios/voicemail.pcap" /></action></nop>
+
+  <!-- The transfer moving this party onto the one the bot handed the call to. -->
+  <recv request="INVITE" timeout="60000" crlf="true" />
+
+  <send retrans="500">
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:carrier@[local_ip]:[local_port];transport=[transport]>
+User-Agent: siphon-pbx-e2e-carrier
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=carrier 7261 7262 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0
+a=rtpmap:0 PCMU/8000
+]]>
+  </send>
+
+  <recv request="ACK" timeout="20000" />
+
+  <!-- More audio, now across the pair the transfer made. -->
+  <nop><action><exec play_pcap_audio="/scenarios/voicemail.pcap" /></action></nop>
+
+  <recv request="BYE" timeout="60000" />
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+
+  <!--
+    A call refused for its credential ends here, having sent the 403 the harness looks for. The exit status
+    is not what says so: siphon-sip health-probes a gateway with an OPTIONS on this port, which SIPp answers
+    by aborting that call instance, so the status of a carrier left listening means nothing (see
+    carrier_uas.xml). The messages it sent are what the harness reads.
+  -->
+  <label id="refused" />
+
+</scenario>

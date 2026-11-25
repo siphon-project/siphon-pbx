@@ -12,12 +12,16 @@ use siphon_pbx_flow::model::{Block, DialOut, Edge, Flow, Node, Position, port};
 use siphon_pbx_flow::numbers::{NumberForm, NumberPlan};
 
 use super::*;
+use crate::clock::Clock;
 use crate::control::{ImsLeg, PresentedCaller, RecordingFuture, RingTarget, VerbFuture};
+use crate::history::CallHistory;
+use crate::resolve::FlowResolver;
 use crate::resolve::{
     ContextSourcesFuture, ImsLineFuture, OutboundFlow, OutboundFlowFuture, PeerFuture, ReachedBot,
     RegisteredAorFuture, ResolveFuture, SipDomainFuture, TrunkRoute, TrunkRouteFuture,
     VoiceBotFuture,
 };
+use siphon_pbx_core::voice_sessions::VoiceReport;
 
 const TENANT: &str = "11111111-1111-4111-8111-111111111111";
 const OTHER_TENANT: &str = "22222222-2222-4222-8222-222222222222";
@@ -136,6 +140,9 @@ struct FakeResolver {
     /// that is not here.
     transfers:
         std::collections::HashMap<TenantId, siphon_pbx_core::transfer_destinations::TransferBrief>,
+    /// What each organisation lets a bot transfer a call to, by organisation. Nothing for one that is not here.
+    settings:
+        std::collections::HashMap<TenantId, siphon_pbx_core::transfer_destinations::ForATransfer>,
 }
 
 impl FakeResolver {
@@ -147,7 +154,18 @@ impl FakeResolver {
             context_asks: Mutex::new(Vec::new()),
             flow_asks: Mutex::new(Vec::new()),
             transfers: std::collections::HashMap::new(),
+            settings: std::collections::HashMap::new(),
         }
+    }
+
+    /// `tenant` lets a bot transfer a call as `settings` say.
+    fn with_settings(
+        mut self,
+        tenant: &str,
+        settings: siphon_pbx_core::transfer_destinations::ForATransfer,
+    ) -> Self {
+        self.settings.insert(TenantId::new(tenant), settings);
+        self
     }
 }
 
@@ -307,9 +325,10 @@ impl FlowResolver for FakeResolver {
 
     fn transfer_settings<'a>(
         &'a self,
-        _tenant: &'a TenantId,
+        tenant: &'a TenantId,
     ) -> crate::resolve::TransferSettingsFuture<'a> {
-        Box::pin(async { Ok(Default::default()) })
+        let settings = self.settings.get(tenant).cloned().unwrap_or_default();
+        Box::pin(async move { Ok(settings) })
     }
 
     fn context_sources<'a>(
@@ -341,26 +360,55 @@ impl FlowResolver for FakeResolver {
     }
 }
 
+/// One row of the organisation's audit log a bot's transfer wrote: organisation, the call it was asked from,
+/// what was asked for, how, and what came of it.
+type AuditedTransfer = (TenantId, String, String, String, String, Option<String>);
+
+/// One row a bot's request for a call wrote: organisation, the call it was asked from, what was asked for and why
+/// it was refused, when it was.
+type AuditedOriginate = (TenantId, String, String, Option<String>);
+
 #[derive(Default)]
 struct FakeHistory {
     records: Mutex<Vec<(CallRecord, Origination)>>,
+    transfers: Mutex<Vec<AuditedTransfer>>,
+    originates: Mutex<Vec<AuditedOriginate>>,
 }
 
 impl CallHistory for FakeHistory {
     fn record_transfer<'a>(
         &'a self,
-        _tenant: &'a TenantId,
-        _transfer: &'a siphon_pbx_core::audit::VoiceBotTransfer<'a>,
+        tenant: &'a TenantId,
+        transfer: &'a siphon_pbx_core::audit::VoiceBotTransfer<'a>,
     ) -> crate::history::AuditFuture<'a> {
-        // A placed call's flow is not given a voice bot in these tests, so nothing here asks to transfer.
+        self.transfers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((
+                tenant.clone(),
+                transfer.sip_call_id.to_owned(),
+                transfer.to.to_owned(),
+                transfer.mode.to_owned(),
+                transfer.verdict.to_owned(),
+                transfer.reason.map(str::to_owned),
+            ));
         Box::pin(async { Ok(()) })
     }
 
     fn record_originate<'a>(
         &'a self,
-        _tenant: &'a TenantId,
-        _originate: &'a siphon_pbx_core::audit::VoiceBotOriginate<'a>,
+        tenant: &'a TenantId,
+        originate: &'a siphon_pbx_core::audit::VoiceBotOriginate<'a>,
     ) -> crate::history::AuditFuture<'a> {
+        self.originates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((
+                tenant.clone(),
+                originate.sip_call_id.to_owned(),
+                originate.to.to_owned(),
+                originate.refused.map(str::to_owned),
+            ));
         Box::pin(async { Ok(()) })
     }
 
@@ -454,6 +502,10 @@ enum Verb {
         caller: CallerOrigin,
         when_answered: WhenAnswered,
     },
+    /// Phones rung, by address of record, beside the bot.
+    Dial(Vec<String>),
+    /// A REFER sent to the far end, naming this.
+    Refer(String),
     Other(&'static str),
 }
 
@@ -516,6 +568,10 @@ struct FakeControl {
     events: mpsc::Sender<Heard>,
     on_hangup: Vec<Heard>,
     on_dial_out: Vec<Heard>,
+    /// Said once phones are rung beside the bot, or the call is bridged to another.
+    on_dial: Vec<Heard>,
+    /// What each REFER sent is answered with, in order; one past the end is not answered.
+    on_refer: Arc<Mutex<Vec<Vec<Heard>>>>,
 }
 
 impl FakeControl {
@@ -543,7 +599,10 @@ impl CallControl for FakeControl {
         "ch-originated"
     }
     fn bridge(&self, _with: String) -> VerbFuture<'_> {
-        self.other("bridge")
+        self.did(Verb::Other("bridge"));
+        // Joined to another party, which then hangs up as the call's own far end does in the other tests.
+        self.say(self.on_dial.clone());
+        Box::pin(async { Ok(()) })
     }
     fn record_start(
         &self,
@@ -588,14 +647,24 @@ impl CallControl for FakeControl {
     }
     fn dial(
         &self,
-        _targets: Vec<RingTarget>,
+        targets: Vec<RingTarget>,
         _timeout_ms: u64,
         _headers: Vec<(String, String)>,
         _presented: Option<PresentedCaller>,
         _when_answered: WhenAnswered,
         _caller: crate::control::CallerOrigin,
     ) -> VerbFuture<'_> {
-        self.other("dial")
+        self.did(Verb::Dial(
+            targets
+                .into_iter()
+                .map(|target| match target {
+                    RingTarget::Aor(aor) => aor,
+                    other => format!("{other:?}"),
+                })
+                .collect(),
+        ));
+        self.say(self.on_dial.clone());
+        Box::pin(async { Ok(()) })
     }
     fn caller_through_teams(&self, _caller: crate::control::TeamsCaller) {
         // A placed call is never one that came in through Teams.
@@ -640,8 +709,18 @@ impl CallControl for FakeControl {
     fn reject_refer(&self, _code: u16, _reason: &'static str) -> VerbFuture<'_> {
         self.other("reject_refer")
     }
-    fn refer(&self, _to: String) -> VerbFuture<'_> {
-        self.other("refer")
+    fn refer(&self, to: String) -> VerbFuture<'_> {
+        self.did(Verb::Refer(to));
+        let answer = {
+            let mut answers = self.on_refer.lock().unwrap_or_else(PoisonError::into_inner);
+            if answers.is_empty() {
+                Vec::new()
+            } else {
+                answers.remove(0)
+            }
+        };
+        self.say(answer);
+        Box::pin(async { Ok(()) })
     }
     fn accept_refer_to_aor(
         &self,
@@ -674,6 +753,9 @@ struct FakePlacer {
     placements: Mutex<Vec<Placement>>,
     verbs: Arc<Mutex<Vec<Verb>>>,
     voice_sessions: Arc<siphon_pbx_core::voice_sessions::VoiceSessions>,
+    /// What a call placed from here says once phones are rung beside its bot, and once a REFER is sent.
+    on_dial: Mutex<Vec<Heard>>,
+    on_refer: Arc<Mutex<Vec<Vec<Heard>>>>,
 }
 
 impl FakePlacer {
@@ -687,7 +769,22 @@ impl FakePlacer {
             placements: Mutex::new(Vec::new()),
             verbs: Arc::default(),
             voice_sessions,
+            on_dial: Mutex::new(Vec::new()),
+            on_refer: Arc::default(),
         }
+    }
+
+    /// Calls placed from here say `heard` once phones are rung beside their bot.
+    fn when_phones_ring(&self, heard: Vec<Heard>) {
+        *self.on_dial.lock().unwrap_or_else(PoisonError::into_inner) = heard;
+    }
+
+    /// The next REFER sent on a call placed from here is answered with `heard`; each call of this is one REFER.
+    fn when_referred(&self, heard: Vec<Heard>) {
+        self.on_refer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(heard);
     }
 
     fn placements(&self) -> Vec<Placement> {
@@ -732,6 +829,12 @@ impl Placer for FakePlacer {
         };
         let verbs = Arc::clone(&self.verbs);
         let sessions = Arc::clone(&self.voice_sessions);
+        let on_dial = self
+            .on_dial
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let on_refer = Arc::clone(&self.on_refer);
         Box::pin(async move {
             match script {
                 Script::Refused(error) => Err(error),
@@ -747,6 +850,8 @@ impl Placer for FakePlacer {
                         events: sender,
                         on_hangup,
                         on_dial_out,
+                        on_dial,
+                        on_refer,
                     };
                     control.say(first);
                     if let (Some(report), Some(token)) = (report, session_of(&placement)) {
@@ -771,7 +876,41 @@ impl Placer for FakePlacer {
     }
 }
 
+/// What a bot's request for a call back reaches: it records what it is asked to place.
+#[derive(Default)]
+struct RecordingOriginator {
+    placed: Mutex<Vec<Request>>,
+}
+
+impl RecordingOriginator {
+    fn placed(&self) -> Vec<Request> {
+        self.placed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl siphon_pbx_core::originate::Originate for RecordingOriginator {
+    fn place(&self, request: Request) -> Result<(), Refusal> {
+        self.placed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(request);
+        Ok(())
+    }
+
+    fn in_progress(&self, _tenant: &TenantId, _call_id: &str) -> bool {
+        false
+    }
+
+    fn calls_in_progress(&self, _tenant: &TenantId) -> usize {
+        0
+    }
+}
+
 struct Harness {
+    originator: Arc<RecordingOriginator>,
     placer: Arc<FakePlacer>,
     history: Arc<FakeHistory>,
     resolver: Arc<FakeResolver>,
@@ -786,18 +925,25 @@ fn harness(resolver: FakeResolver, scripts: Vec<Script>) -> Harness {
     let history = Arc::new(FakeHistory::default());
     let resolver = Arc::new(resolver);
     let reattachments = Arc::new(Reattachments::default());
+    let originator = Arc::new(RecordingOriginator::default());
+    let slot = Arc::new(OriginateSlot::default());
+    slot.set(originator.clone());
     let context = Context {
-        services: Facilities {
-            resolver: resolver.clone(),
-            history: history.clone(),
-            clock: Arc::new(FrozenClock),
-            voice_sessions: Arc::clone(&voice_sessions),
-        },
+        services: crate::actor::tests::services_for_a_placed_call(
+            resolver.clone(),
+            history.clone(),
+            Arc::clone(&voice_sessions),
+            Arc::new(FrozenClock),
+            placer.clone(),
+            slot,
+            Limits::new(5, 100, Duration::from_secs(60)),
+        ),
         placer: placer.clone(),
         reattachments: Arc::clone(&reattachments),
         grace: Duration::from_millis(200),
     };
     Harness {
+        originator,
         placer,
         history,
         resolver,
@@ -1532,6 +1678,8 @@ async fn a_call_whose_connection_drops_carries_on_when_it_is_handed_back() {
                 events: sender.clone(),
                 on_hangup: vec![ended("bye", None)],
                 on_dial_out: Vec::new(),
+                on_dial: Vec::new(),
+                on_refer: Arc::default(),
             };
             let placed = Placed {
                 control: Box::new(control),
@@ -1597,6 +1745,8 @@ fn a_channel_this_process_does_not_own_is_refused_and_one_it_does_is_kept() {
                 events: sender,
                 on_hangup: Vec::new(),
                 on_dial_out: Vec::new(),
+                on_dial: Vec::new(),
+                on_refer: Arc::default(),
             }),
             events,
             sip_call_id: "x@siphon".to_owned(),
@@ -1637,6 +1787,8 @@ async fn a_call_placed_before_a_restart_is_hung_up_when_handed_back_and_one_stil
                 events: sender,
                 on_hangup: Vec::new(),
                 on_dial_out: Vec::new(),
+                on_dial: Vec::new(),
+                on_refer: Arc::default(),
             }),
             events,
             sip_call_id: "orphan@siphon".to_owned(),
@@ -1937,67 +2089,840 @@ async fn a_call_a_voice_bot_asked_for_names_the_call_that_asked_and_briefs_only_
     );
 }
 
-/// A call placed through the API cannot ask for another yet: it has no block to say which destinations its bot
-/// may use. The request is answered refused at once, so the bot is not left holding it, and the call goes on.
-#[tokio::test]
-async fn a_bot_on_a_call_placed_through_the_api_is_refused_a_call_back_and_its_call_goes_on() {
-    let harness = harness(
-        FakeResolver::new(Some(outbound(&[FIRST_TRUNK]))),
-        vec![Script::Placed {
-            first: vec![answered()],
-            on_hangup: vec![ended("bye", None)],
-            on_dial_out: Vec::new(),
-            report: None,
-        }],
-    );
-    let context = &harness.context;
-    let read = async {
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        let placement = harness.placer.placements().pop().expect("placed");
-        let token = session_of(&placement).expect("a session");
-        let owner = SessionOwner {
+// ── what a bot on a call placed through the API may do to it ────────────────────────────────────────────────
+
+use siphon_pbx_core::transfer_destinations::{
+    ForATransfer, TransferDestination, TransferMode, TransferTarget,
+};
+use siphon_pbx_core::voice_sessions::{
+    OriginateAnswer, OriginateRefusal, OriginateReply, OriginateRequest, TransferAnswer,
+    TransferAsked, TransferReply, TransferRequest,
+};
+use siphon_pbx_flow::executor::TransferVerdict;
+use siphon_pbx_flow::ids::{ExtensionId, TransferDestinationName};
+
+fn destination(name: &str, target: TransferTarget, modes: &[TransferMode]) -> TransferDestination {
+    TransferDestination {
+        name: TransferDestinationName::new(name),
+        description: "for the test".to_owned(),
+        target,
+        modes: modes.to_vec(),
+    }
+}
+
+/// What the organisation lets a bot do: its own people and a number, nothing else.
+fn settings(any_number: bool) -> ForATransfer {
+    ForATransfer {
+        destinations: vec![
+            destination(
+                "support",
+                TransferTarget::Extension(ExtensionId::from("201")),
+                &[TransferMode::Cold, TransferMode::Refer],
+            ),
+            destination(
+                "sales",
+                TransferTarget::Number("+15550199".to_owned()),
+                &[TransferMode::Cold],
+            ),
+        ],
+        any_number,
+        hold_prompt: None,
+    }
+}
+
+/// A bot of the organisation, on the call placed under `token`.
+struct Bot<'a> {
+    harness: &'a Harness,
+    token: SessionToken,
+}
+
+impl Bot<'_> {
+    fn owner() -> SessionOwner {
+        SessionOwner {
             tenant: tenant(),
             bot: siphon_pbx_core::VoiceBotId::new(BOT),
-        };
-        let (reply, answer) = siphon_pbx_core::voice_sessions::OriginateReply::new();
-        harness
+        }
+    }
+
+    /// Ask to transfer the call, and wait for the answer.
+    async fn transfers(&self, to: TransferAsked, mode: TransferMode) -> TransferAnswer {
+        let (reply, answer) = TransferReply::new();
+        self.harness
             .voice_sessions
             .report(
-                &token,
-                &owner,
-                VoiceReport::Originate(siphon_pbx_core::voice_sessions::OriginateRequest {
-                    to: siphon_pbx_core::voice_sessions::TransferAsked::Number(
-                        "+15550142".to_owned(),
-                    ),
+                &self.token,
+                &Self::owner(),
+                VoiceReport::Transfer(TransferRequest {
+                    to,
+                    mode,
+                    summary: "wants the support desk".to_owned(),
+                    reply,
+                }),
+            )
+            .expect("delivered");
+        answer.await.expect("answered")
+    }
+
+    /// Ask for a call back, and wait for the answer.
+    async fn asks_for_a_call(&self, to: TransferAsked) -> OriginateAnswer {
+        let (reply, answer) = OriginateReply::new();
+        self.harness
+            .voice_sessions
+            .report(
+                &self.token,
+                &Self::owner(),
+                VoiceReport::Originate(OriginateRequest {
+                    to,
                     instructions: "Call them back.".to_owned(),
                     reply,
                 }),
             )
             .expect("delivered");
-        let answered = answer.await.expect("answered");
-        // Still up: it is the bot's own finish that ends it.
-        assert!(
-            harness.placer.verbs().is_empty(),
-            "{:?}",
-            harness.placer.verbs()
-        );
-        harness
+        answer.await.expect("answered")
+    }
+
+    fn finishes(&self) {
+        self.harness
             .voice_sessions
-            .report(&token, &owner, VoiceReport::Finished)
+            .report(&self.token, &Self::owner(), VoiceReport::Finished)
             .expect("delivered");
-        answered
-    };
-    let limits = Limits::new(5, 100, Duration::from_secs(60));
-    let permit = limits.admit(&tenant(), Instant::now()).expect("admitted");
-    let ((), answered) = tokio::join!(drive(to_the_bot(), context, permit), read);
+    }
+}
+
+fn named(name: &str) -> TransferAsked {
+    TransferAsked::Destination(TransferDestinationName::new(name))
+}
+
+/// A call answered at once, whose far end says `on_hangup` when it is hung up and `on_dial_out` once a number is
+/// dialled onto it.
+fn answered_at_once(on_hangup: Vec<Heard>, on_dial_out: Vec<Heard>) -> Vec<Script> {
+    vec![Script::Placed {
+        first: vec![answered()],
+        on_hangup,
+        on_dial_out,
+        report: None,
+    }]
+}
+
+impl Harness {
+    /// Drive a call placed to the bot while `bot` asks for what it will, and answer its record.
+    async fn serves<'a, Output, Conversation>(
+        &'a self,
+        conversation: impl FnOnce(Bot<'a>) -> Conversation,
+    ) -> (CallRecord, Origination, Output)
+    where
+        Conversation: Future<Output = Output>,
+    {
+        let limits = Limits::new(5, 100, Duration::from_secs(60));
+        let permit = limits.admit(&tenant(), Instant::now()).expect("admitted");
+        let bot = async {
+            // Until the call is placed and its bot's session has a name.
+            let placement = loop {
+                if let Some(placement) = self.placer.placements().pop() {
+                    break placement;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
+            let token = session_of(&placement).expect("a session");
+            conversation(Bot {
+                harness: self,
+                token,
+            })
+            .await
+        };
+        let ((), output) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(drive(to_the_bot(), &self.context, permit), bot)
+        })
+        .await
+        .expect("the call is driven to its end rather than left hanging");
+        assert_eq!(limits.up(&tenant()), 0, "the permit was given back");
+        assert_eq!(
+            self.voice_sessions.live(),
+            0,
+            "the bot's session was closed"
+        );
+        assert_eq!(self.reattachments.live(), 0, "the channel was let go of");
+        let (record, origination) = self
+            .history
+            .records
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .remove(0);
+        (record, origination, output)
+    }
+
+    /// What the organisation's audit log was told of the bot's transfers, once the writes that are made on a
+    /// task of their own have landed.
+    async fn audited_transfers(&self) -> Vec<AuditedTransfer> {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        self.history
+            .transfers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    async fn audited_originates(&self) -> Vec<AuditedOriginate> {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        self.history
+            .originates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// The steps of a call's trace that are a bot's transfer, as (destination, mode, verdict).
+fn transfers_on_the_path(record: &CallRecord) -> Vec<(String, String, TransferVerdict)> {
+    record
+        .trace
+        .iter()
+        .filter_map(|entry| match &entry.step {
+            Step::Transfer {
+                to, mode, verdict, ..
+            } => Some((to.clone(), mode.clone(), *verdict)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// **Cold, to an extension, by name.** The phone is rung beside the bot, joined when it answers, and the call
+/// goes on as a transferred one. The refusal beside it is the control: a name the organisation does not list is
+/// turned away on the same call, the bot keeps the caller, and nothing rings.
+#[tokio::test]
+async fn a_bot_on_a_placed_call_transfers_it_cold_to_an_extension_by_name() {
+    let harness = harness(
+        FakeResolver::new(Some(outbound(&[FIRST_TRUNK])))
+            .with_settings(TENANT, settings(false))
+            .with_settings(
+                OTHER_TENANT,
+                ForATransfer {
+                    destinations: vec![destination(
+                        "billing",
+                        TransferTarget::Extension(ExtensionId::from("301")),
+                        &[TransferMode::Cold],
+                    )],
+                    ..settings(true)
+                },
+            ),
+        answered_at_once(vec![ended("bye", None)], Vec::new()),
+    );
+    harness
+        .placer
+        .when_phones_ring(vec![answered(), ended("bye", None)]);
+    let (record, origination, (turned_away, put_through, rung_before_the_second)) = harness
+        .serves(|bot| async move {
+            // Another organisation's destination, and the bot cannot name it.
+            let turned_away = bot.transfers(named("billing"), TransferMode::Cold).await;
+            let rung_before = bot.harness.placer.verbs();
+            let put_through = bot.transfers(named("support"), TransferMode::Cold).await;
+            (turned_away, put_through, rung_before)
+        })
+        .await;
     assert!(
         matches!(
-            answered,
-            siphon_pbx_core::voice_sessions::OriginateAnswer::Refused {
-                code: "not_yet_supported_on_placed_calls",
+            &turned_away,
+            TransferAnswer::Refused {
+                code: "unknown_destination",
                 ..
             }
         ),
-        "{answered:?}"
+        "{turned_away:?}"
+    );
+    assert!(
+        rung_before_the_second.is_empty(),
+        "a refused transfer rings nobody and leaves the call with the bot: {rung_before_the_second:?}"
+    );
+    assert_eq!(
+        put_through,
+        TransferAnswer::Settled {
+            verdict: TransferVerdict::Completed,
+            reason: None
+        }
+    );
+    assert_eq!(
+        harness.placer.verbs(),
+        vec![Verb::Dial(vec!["sip:201@office.test:5061".to_owned()])],
+        "the extension's registered address, rung on the call the bot holds"
+    );
+    // The call's record: how it ended, and the transfer on its path.
+    assert_eq!(
+        record.outcome,
+        Outcome::Transferred {
+            to: "support".to_owned(),
+            mode: "cold".to_owned()
+        }
+    );
+    assert_eq!(
+        transfers_on_the_path(&record),
+        vec![
+            (
+                "billing".to_owned(),
+                "cold".to_owned(),
+                TransferVerdict::Refused
+            ),
+            (
+                "support".to_owned(),
+                "cold".to_owned(),
+                TransferVerdict::Completed
+            ),
+        ],
+        "the refusal and the transfer, as a bot in a flow's are"
+    );
+    assert_eq!(record.final_code, Some(200));
+    assert_eq!(origination.token_name, "Backend");
+    // And the organisation's audit log: the refusal and the transfer, in the order they were asked, on the
+    // call's own Call-ID and in the organisation the call belongs to.
+    let audited = harness.audited_transfers().await;
+    assert_eq!(
+        audited
+            .iter()
+            .map(|(tenant, call, to, mode, verdict, _)| (
+                tenant.as_str(),
+                call.as_str(),
+                to.as_str(),
+                mode.as_str(),
+                verdict.as_str()
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                TENANT,
+                record.sip_call_id.as_str(),
+                "billing",
+                "cold",
+                "refused"
+            ),
+            (
+                TENANT,
+                record.sip_call_id.as_str(),
+                "support",
+                "cold",
+                "completed"
+            ),
+        ]
+    );
+}
+
+/// **Cold, to a number.** Through the organisation's outbound flow, as a phone's call out would go, and counted
+/// against the organisation's cap as a call this PBX places. A number the bot names itself is the refusal beside
+/// it: the organisation does not allow it, and the listed one on the same call goes out.
+#[tokio::test]
+async fn a_bot_on_a_placed_call_transfers_it_cold_to_a_number_through_the_outbound_flow() {
+    let harness = harness(
+        FakeResolver::new(Some(outbound(&[FIRST_TRUNK]))).with_settings(TENANT, settings(false)),
+        answered_at_once(
+            vec![ended("bye", None)],
+            vec![answered(), ended("bye", None)],
+        ),
+    );
+    let (record, _, (named_by_the_bot, listed)) = harness
+        .serves(|bot| async move {
+            let named_by_the_bot = bot
+                .transfers(
+                    TransferAsked::Number("+15550142".to_owned()),
+                    TransferMode::Cold,
+                )
+                .await;
+            let listed = bot.transfers(named("sales"), TransferMode::Cold).await;
+            (named_by_the_bot, listed)
+        })
+        .await;
+    assert!(
+        matches!(
+            &named_by_the_bot,
+            TransferAnswer::Refused {
+                code: "any_number_not_allowed",
+                ..
+            }
+        ),
+        "{named_by_the_bot:?}"
+    );
+    assert_eq!(
+        listed,
+        TransferAnswer::Settled {
+            verdict: TransferVerdict::Completed,
+            reason: None
+        }
+    );
+    assert_eq!(
+        harness.placer.verbs(),
+        vec![Verb::DialOut {
+            uris: vec!["sip:+15550199@first.carrier.test:5060".to_owned()],
+            caller: CallerOrigin::Elsewhere,
+            when_answered: WhenAnswered::BridgeWithoutARingback,
+        }],
+        "the listed number through the flow's trunk, bridged onto the call the bot holds"
+    );
+    assert_eq!(
+        record.outcome,
+        Outcome::Transferred {
+            to: "sales".to_owned(),
+            mode: "cold".to_owned()
+        }
+    );
+    let audited = harness.audited_transfers().await;
+    assert_eq!(
+        audited
+            .iter()
+            .map(|row| (row.2.as_str(), row.4.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("+15550142", "refused"), ("sales", "completed")]
+    );
+}
+
+/// **A destination that does not answer leaves the caller with the bot**, which then ends the call as it would
+/// have: the transfer is on the path and in the audit log as it went.
+#[tokio::test]
+async fn a_cold_transfer_nobody_answers_leaves_the_caller_with_the_bot_of_a_placed_call() {
+    let harness = harness(
+        FakeResolver::new(Some(outbound(&[FIRST_TRUNK]))).with_settings(TENANT, settings(false)),
+        answered_at_once(vec![ended("bye", None)], Vec::new()),
+    );
+    harness
+        .placer
+        .when_phones_ring(vec![Heard::Input(CallInput::RingNoAnswer)]);
+    let (record, _, answer) = harness
+        .serves(|bot| async move {
+            let answer = bot.transfers(named("support"), TransferMode::Cold).await;
+            bot.finishes();
+            answer
+        })
+        .await;
+    assert!(
+        matches!(
+            &answer,
+            TransferAnswer::Settled {
+                verdict: TransferVerdict::NoAnswer,
+                ..
+            }
+        ),
+        "{answer:?}"
+    );
+    assert_eq!(
+        harness.placer.verbs(),
+        vec![
+            Verb::Dial(vec!["sip:201@office.test:5061".to_owned()]),
+            Verb::Hangup
+        ],
+        "the bot still had the call, and its finish ended it"
+    );
+    assert_eq!(
+        record.outcome,
+        Outcome::DialledOut {
+            number: "+15550100".to_owned()
+        },
+        "an answered call that the bot ended"
+    );
+    assert_eq!(
+        transfers_on_the_path(&record),
+        vec![(
+            "support".to_owned(),
+            "cold".to_owned(),
+            TransferVerdict::NoAnswer
+        )]
+    );
+    let audited = harness.audited_transfers().await;
+    assert_eq!(
+        audited.iter().map(|row| row.4.as_str()).collect::<Vec<_>>(),
+        vec!["no_answer"]
+    );
+}
+
+/// **REFER, where the far end allows it**: the far end of the call places the call itself, and the call is then
+/// ended here. Where it does not allow it, the verdict is a failure and the caller is still with the bot.
+#[tokio::test]
+async fn a_bot_on_a_placed_call_refers_it_where_the_far_end_allows_and_keeps_it_where_it_does_not()
+{
+    let harness = harness(
+        FakeResolver::new(Some(outbound(&[FIRST_TRUNK]))).with_settings(TENANT, settings(false)),
+        answered_at_once(vec![ended("bye", None)], Vec::new()),
+    );
+    harness
+        .placer
+        .when_referred(vec![Heard::Input(CallInput::ReferSettled {
+            verdict: TransferVerdict::Failed,
+            reason: "the far end declined the REFER".to_owned(),
+        })]);
+    // The control, on the same call: the far end allows the second one.
+    harness
+        .placer
+        .when_referred(vec![Heard::Input(CallInput::ReferCompleted)]);
+    let (record, _, (declined, hold_on)) = harness
+        .serves(|bot| async move {
+            let declined = bot.transfers(named("support"), TransferMode::Refer).await;
+            let hold_on = bot.transfers(named("support"), TransferMode::Refer).await;
+            (declined, hold_on)
+        })
+        .await;
+    assert!(
+        matches!(
+            &declined,
+            TransferAnswer::Settled {
+                verdict: TransferVerdict::Failed,
+                ..
+            }
+        ),
+        "{declined:?}"
+    );
+    assert_eq!(
+        hold_on,
+        TransferAnswer::Settled {
+            verdict: TransferVerdict::Completed,
+            reason: None
+        }
+    );
+    assert_eq!(
+        harness.placer.verbs(),
+        vec![
+            Verb::Refer("sip:201@office.test".to_owned()),
+            Verb::Refer("sip:201@office.test".to_owned()),
+            Verb::Hangup
+        ],
+        "the extension at the organisation's domain, and the call ended once the far end placed it"
+    );
+    assert_eq!(
+        record.outcome,
+        Outcome::Transferred {
+            to: "support".to_owned(),
+            mode: "refer".to_owned()
+        }
+    );
+}
+
+/// A mode the destination does not list is refused on a placed call as it is on any other, and the same
+/// destination in a mode it does list goes through.
+#[tokio::test]
+async fn a_bot_on_a_placed_call_cannot_use_a_mode_the_destination_does_not_list() {
+    let harness = harness(
+        FakeResolver::new(Some(outbound(&[FIRST_TRUNK]))).with_settings(TENANT, settings(false)),
+        answered_at_once(vec![ended("bye", None)], Vec::new()),
+    );
+    harness
+        .placer
+        .when_phones_ring(vec![answered(), ended("bye", None)]);
+    let (_, _, (refused, allowed)) = harness
+        .serves(|bot| async move {
+            let refused = bot.transfers(named("sales"), TransferMode::Refer).await;
+            let allowed = bot.transfers(named("support"), TransferMode::Cold).await;
+            (refused, allowed)
+        })
+        .await;
+    assert!(
+        matches!(
+            &refused,
+            TransferAnswer::Refused {
+                code: "mode_not_allowed",
+                ..
+            }
+        ),
+        "{refused:?}"
+    );
+    assert!(matches!(
+        allowed,
+        TransferAnswer::Settled {
+            verdict: TransferVerdict::Completed,
+            ..
+        }
+    ));
+}
+
+/// **Another organisation's bot cannot reach this call**: its session does not open for it, so it cannot ask for
+/// a transfer however its own organisation is set up. The call's own bot, under the same token, can.
+#[tokio::test]
+async fn another_organisations_bot_cannot_transfer_a_placed_call() {
+    let harness = harness(
+        FakeResolver::new(Some(outbound(&[FIRST_TRUNK])))
+            .with_settings(TENANT, settings(false))
+            .with_settings(OTHER_TENANT, settings(true)),
+        answered_at_once(vec![ended("bye", None)], Vec::new()),
+    );
+    harness
+        .placer
+        .when_phones_ring(vec![answered(), ended("bye", None)]);
+    let (_, _, (stranger, owner)) = harness
+        .serves(|bot| async move {
+            let (reply, _answer) = TransferReply::new();
+            let stranger = bot.harness.voice_sessions.report(
+                &bot.token,
+                &SessionOwner {
+                    tenant: TenantId::new(OTHER_TENANT),
+                    bot: siphon_pbx_core::VoiceBotId::new(BOT),
+                },
+                VoiceReport::Transfer(TransferRequest {
+                    to: named("support"),
+                    mode: TransferMode::Cold,
+                    summary: String::new(),
+                    reply,
+                }),
+            );
+            let owner = bot.transfers(named("support"), TransferMode::Cold).await;
+            (stranger.is_err(), owner)
+        })
+        .await;
+    assert!(
+        stranger,
+        "the other organisation's bot was refused the session"
+    );
+    assert!(matches!(
+        owner,
+        TransferAnswer::Settled {
+            verdict: TransferVerdict::Completed,
+            ..
+        }
+    ));
+    assert_eq!(
+        harness.placer.verbs().len(),
+        1,
+        "one phone was rung, for the call's own organisation"
+    );
+}
+
+/// **A call back from a placed call**, under the same limits and audit as one from a call in a flow: a listed
+/// number is handed to the originator as a call to a bot of the same organisation naming the call that asked, and
+/// one the organisation does not list is refused, with the call going on either way.
+#[tokio::test]
+async fn a_bot_on_a_placed_call_can_ask_for_a_call_back_under_the_organisations_limits_and_audit() {
+    let harness = harness(
+        FakeResolver::new(Some(outbound(&[FIRST_TRUNK]))).with_settings(TENANT, settings(false)),
+        answered_at_once(vec![ended("bye", None)], Vec::new()),
+    );
+    let (record, _, (unlisted, listed)) = harness
+        .serves(|bot| async move {
+            let unlisted = bot.asks_for_a_call(named("billing")).await;
+            assert!(
+                bot.harness.originator.placed().is_empty(),
+                "a refused call back places nothing"
+            );
+            let listed = bot.asks_for_a_call(named("sales")).await;
+            // The call it was asked from is untouched: still up until the bot ends it.
+            assert!(bot.harness.placer.verbs().is_empty());
+            bot.finishes();
+            (unlisted, listed)
+        })
+        .await;
+    assert!(
+        matches!(
+            &unlisted,
+            OriginateAnswer::Refused {
+                code: "unknown_destination",
+                kind: OriginateRefusal::NotAllowed,
+                ..
+            }
+        ),
+        "{unlisted:?}"
+    );
+    let OriginateAnswer::Placed { call_id } = listed else {
+        panic!("a listed number is placed: {listed:?}");
+    };
+    let placed = harness.originator.placed();
+    assert_eq!(placed.len(), 1);
+    assert_eq!(placed[0].call_id, call_id);
+    assert_eq!(placed[0].tenant, tenant());
+    assert_eq!(placed[0].to, "+15550199");
+    assert!(
+        matches!(
+            &placed[0].requested_by,
+            siphon_pbx_core::originate::Requester::VoiceBot { sip_call_id, .. }
+                if *sip_call_id == record.sip_call_id
+        ),
+        "the new call names the call that asked: {:?}",
+        placed[0].requested_by
+    );
+    assert!(matches!(
+        &placed[0].destination,
+        Destination::VoiceBot { instructions, .. } if instructions == "Call them back."
+    ));
+    let audited = harness.audited_originates().await;
+    assert_eq!(
+        audited
+            .iter()
+            .map(|(tenant, call, to, refused)| (
+                tenant.as_str(),
+                call.as_str(),
+                to.as_str(),
+                refused.is_some()
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            (TENANT, record.sip_call_id.as_str(), "billing", true),
+            (TENANT, record.sip_call_id.as_str(), "sales", false),
+        ]
+    );
+}
+
+/// **A call that is handed back after its connection dropped is the same call to a bot asking for a transfer**:
+/// the phone is rung on the new handle, not on the one that went away.
+#[tokio::test]
+async fn a_transfer_asked_after_the_call_was_handed_back_is_placed_on_its_new_handle() {
+    let harness = harness(
+        FakeResolver::new(Some(outbound(&[FIRST_TRUNK]))).with_settings(TENANT, settings(false)),
+        vec![placed(vec![answered(), Heard::Lost])],
+    );
+    let reattachments = Arc::clone(&harness.reattachments);
+    let new_verbs = Arc::new(Mutex::new(Vec::new()));
+    let handle_verbs = Arc::clone(&new_verbs);
+    let hand_back = async move {
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let (sender, events) = mpsc::channel(EVENT_DEPTH);
+            let channel = format!("{CHANNEL_PREFIX}{CALL_ID}-1");
+            let control = FakeControl {
+                verbs: Arc::clone(&handle_verbs),
+                events: sender,
+                on_hangup: vec![ended("bye", None)],
+                on_dial_out: Vec::new(),
+                on_dial: vec![answered(), ended("bye", None)],
+                on_refer: Arc::default(),
+            };
+            let placed = Placed {
+                control: Box::new(control),
+                events,
+                sip_call_id: format!("{channel}@siphon"),
+            };
+            if reattachments.deliver(&channel, placed).is_ok() {
+                return true;
+            }
+        }
+        false
+    };
+    let (record, _, (handed_back, answer)) = harness
+        .serves(|bot| async move {
+            // Asked once the call is on its new handle.
+            let handed_back = hand_back.await;
+            let answer = bot.transfers(named("support"), TransferMode::Cold).await;
+            (handed_back, answer)
+        })
+        .await;
+    assert!(handed_back);
+    assert!(matches!(
+        answer,
+        TransferAnswer::Settled {
+            verdict: TransferVerdict::Completed,
+            ..
+        }
+    ));
+    assert_eq!(
+        *new_verbs.lock().unwrap_or_else(PoisonError::into_inner),
+        vec![Verb::Dial(vec!["sip:201@office.test:5061".to_owned()])],
+        "the phone was rung on the handle the call was handed back on"
+    );
+    assert!(
+        harness.placer.verbs().is_empty(),
+        "and nothing was sent on the handle that went away"
+    );
+    assert!(
+        notes(&record)
+            .iter()
+            .any(|note| note.contains("handed back"))
+    );
+}
+
+/// **Warm**: the same bot consults one person first, and the caller is joined only if they take the call. A
+/// consult that is declined leaves the caller with the bot again, on the verb that gives the call back to it, and
+/// the same destination consulted again and accepted is joined: the refusal and the success on one call.
+#[tokio::test]
+async fn a_bot_on_a_placed_call_consults_first_and_joins_the_caller_only_if_the_destination_accepts()
+ {
+    let mut resolver = FakeResolver::new(Some(outbound(&[FIRST_TRUNK])));
+    let mut for_the_manager = settings(false);
+    for_the_manager.destinations.push(destination(
+        "manager",
+        TransferTarget::Extension(ExtensionId::from("204")),
+        &[TransferMode::Warm],
+    ));
+    resolver = resolver.with_settings(TENANT, for_the_manager);
+    let mut scripts = answered_at_once(vec![ended("bye", None)], Vec::new());
+    // Two consults, each answered by the extension it rings.
+    scripts.push(placed(vec![answered()]));
+    scripts.push(placed(vec![answered()]));
+    let harness = harness(resolver, scripts);
+    harness.placer.when_phones_ring(vec![ended("bye", None)]);
+    let (record, _, (declined, accepted)) = harness
+        .serves(|bot| async move {
+            let verdict = |consult: usize, report: VoiceReport| {
+                let harness = bot.harness;
+                async move {
+                    let token = loop {
+                        // The call is placement 0; the consults are the ones after it.
+                        if let Some(placement) = harness.placer.placements().get(consult)
+                            && let Some(token) = session_of(placement)
+                        {
+                            break token;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    };
+                    // After the destination has answered the consult.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    harness
+                        .voice_sessions
+                        .report(&token, &Bot::owner(), report)
+                        .expect("delivered");
+                }
+            };
+            let (declined, ()) = tokio::join!(
+                bot.transfers(named("manager"), TransferMode::Warm),
+                verdict(
+                    1,
+                    VoiceReport::Decline {
+                        reason: "in a meeting".to_owned()
+                    }
+                )
+            );
+            let (accepted, ()) = tokio::join!(
+                bot.transfers(named("manager"), TransferMode::Warm),
+                verdict(2, VoiceReport::Accept)
+            );
+            (declined, accepted)
+        })
+        .await;
+    assert!(
+        matches!(
+            &declined,
+            TransferAnswer::Settled {
+                verdict: TransferVerdict::Declined,
+                ..
+            }
+        ),
+        "{declined:?}"
+    );
+    assert!(
+        matches!(
+            &accepted,
+            TransferAnswer::Settled {
+                verdict: TransferVerdict::Completed,
+                ..
+            }
+        ),
+        "{accepted:?}"
+    );
+    let verbs = harness.placer.verbs();
+    assert!(
+        verbs.contains(&Verb::Other("attach_bot")),
+        "the declined consult gave the caller back to the bot: {verbs:?}"
+    );
+    assert!(
+        verbs.contains(&Verb::Other("bridge")),
+        "the accepted one joined the two: {verbs:?}"
+    );
+    assert_eq!(
+        record.outcome,
+        Outcome::Transferred {
+            to: "manager".to_owned(),
+            mode: "warm".to_owned()
+        }
+    );
+    assert_eq!(
+        harness
+            .audited_transfers()
+            .await
+            .iter()
+            .map(|row| (row.2.as_str(), row.3.as_str(), row.4.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("manager", "warm", "declined"),
+            ("manager", "warm", "completed")
+        ]
     );
 }

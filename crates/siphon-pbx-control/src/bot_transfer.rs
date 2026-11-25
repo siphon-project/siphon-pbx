@@ -374,6 +374,33 @@ mod tests {
         );
     }
 
+    /// A call placed through the API has no voice block, so no subset: its bot is offered every destination the
+    /// organisation lists, which is what the brief it was given says. **No subset is every destination, and an
+    /// empty one is none**: the two are told apart by `None` against `Some(&[])`, never by an empty slice, so a
+    /// block that narrows its bot to nothing cannot be read as one that does not narrow it.
+    #[test]
+    fn no_subset_offers_every_listed_destination_and_an_empty_one_offers_none() {
+        for name in ["support", "desk", "sales", "manager"] {
+            assert!(
+                authorise(&named(name), TransferMode::Cold, &listed(), None, false).is_ok()
+                    || authorise(&named(name), TransferMode::Warm, &listed(), None, false).is_ok(),
+                "{name} is offered when the call has no subset"
+            );
+        }
+        // The control, on the same destinations: an empty subset offers none of them.
+        for name in ["support", "desk", "sales", "manager"] {
+            let refused = authorise(
+                &named(name),
+                TransferMode::Cold,
+                &listed(),
+                Some(&[]),
+                false,
+            )
+            .expect_err("refused");
+            assert_eq!(refused.code, "unknown_destination", "{name}");
+        }
+    }
+
     #[test]
     fn a_mode_the_destination_does_not_allow_is_refused() {
         let refused = authorise(&named("sales"), TransferMode::Refer, &listed(), None, false)
