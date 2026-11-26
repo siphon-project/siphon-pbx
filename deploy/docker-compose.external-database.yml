@@ -1,0 +1,87 @@
+# An external Postgres: a node that uses a database it does not run, such as a managed or highly
+# available one, and never starts the compose `postgres` service. Add it LAST, to whatever shape the node
+# deploys, and name the database:
+#
+#   export SIPHON_PBX_DATABASE_URL='postgresql://siphon_pbx@db.example.com:5432/siphon_pbx?sslmode=require'
+#   docker compose -f docker-compose.yml -f docker-compose.telephony.yml \
+#     -f docker-compose.external-database.yml -f docker-compose.external-database-telephony.yml up -d
+#
+# Three files, because a compose override cannot name a service it does not also define, so the part of
+# this layer for each service another layer adds is a file of its own, the way docker-compose.tls-host.yml
+# is: pair this file with docker-compose.external-database-telephony.yml whenever the telephony layer is
+# named, and with docker-compose.external-database-tls.yml whenever the TLS layer is. It stacks with the
+# host, tls-host, redis, voice, teams and geoip layers in any position after the layers it adjusts.
+#
+# What it does:
+#
+#   - Puts `postgres` behind the `bundled-database` profile, which nothing activates, so `up` never
+#     starts it and no volume is created for it.
+#   - Removes the `depends_on: postgres` of every service that had one (siphon-pbx, init-database and the
+#     six one-shots brand-apply, voice-bot-apply, announcement-endpoint-apply, recording-delivery-apply,
+#     retention-apply and operator-token), keeping each service's other dependencies: `init` still
+#     creates the secrets, and init-database still runs before siphon-pbx where its profile is active.
+#   - Makes SIPHON_PBX_DATABASE_URL required instead of defaulting it to the compose service. Every
+#     service reads that one variable, so they cannot disagree.
+#
+# Credentials. The URL names the role; its password is a file in the secrets volume
+# (SIPHON_PBX_DATABASE_PASSWORD_FILE, default /secrets/postgres_password), so put the external database's
+# password there, or leave it out of the file and in the URL where the database allows. A server whose
+# certificate a private CA signs takes SIPHON_PBX_DATABASE_CA_FILE. A role that cannot create roles needs
+# the init-database profile first (SIPHON_PBX_DATABASE_ADMIN_URL, see docker-compose.yml): the admin URL
+# defaults to blank, so it names no compose host and is not required here.
+#
+# What does NOT apply, because it assumes the `postgres` container:
+#
+#   - deploy/deploy-remote.sh takes its pre-deploy backup with `docker compose exec postgres pg_dump`.
+#   - deploy/e2e/{telephony,tls,teams}.sh read and seed the database with `compose exec postgres psql`.
+#
+# Neither is used on an external database. Back it up where it lives, with the provider's snapshots or
+# `pg_dump --format=custom "$SIPHON_PBX_DATABASE_URL"` run from a host that can reach it; keep the master key
+# (the `secrets` volume) with the dump, since nothing sealed can be read back without it.
+#
+# deploy/e2e/test_external_database_layer.py renders every combination and holds all of the above.
+
+services:
+  postgres:
+    profiles: ["bundled-database"]
+
+  siphon-pbx:
+    environment: &database
+      SIPHON_PBX_DATABASE_URL: ${SIPHON_PBX_DATABASE_URL:?set SIPHON_PBX_DATABASE_URL to the external database, such as postgresql://siphon_pbx@db.example.com:5432/siphon_pbx}
+    depends_on:
+      postgres: !reset null
+
+  init-database:
+    environment: *database
+    depends_on:
+      postgres: !reset null
+
+  brand-apply:
+    environment: *database
+    depends_on:
+      postgres: !reset null
+
+  voice-bot-apply:
+    environment: *database
+    depends_on:
+      postgres: !reset null
+
+  announcement-endpoint-apply:
+    environment: *database
+    depends_on:
+      postgres: !reset null
+
+  recording-delivery-apply:
+    environment: *database
+    depends_on:
+      postgres: !reset null
+
+  retention-apply:
+    environment: *database
+    depends_on:
+      postgres: !reset null
+
+  operator-token:
+    environment: *database
+    depends_on:
+      postgres: !reset null

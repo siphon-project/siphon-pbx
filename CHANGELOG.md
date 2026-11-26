@@ -8,6 +8,11 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A compose layer for an external Postgres.** `deploy/docker-compose.external-database.yml` (with a telephony
+  and a TLS half) runs a node against a database it does not host: `postgres` is behind a profile nothing
+  activates, no service depends on it, and `SIPHON_PBX_DATABASE_URL` (and, with telephony,
+  `SIPHON_PBX_SIP_CREDENTIALS_DATABASE`) must be set rather than defaulting to the compose service. Every
+  layer combination is rendered and checked in CI.
 - **The operator console can pick, clear and apply the default-flow template.** The operator's Voice bot page has a
   Default-flow template section: it shows the current template (source organisation and flow, version, short digest,
   who set it and when) or that none is set, lets the operator choose an organisation and use the flow that takes its

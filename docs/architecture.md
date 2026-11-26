@@ -1638,6 +1638,15 @@ whichever way it is answered**: nothing is sent to it.
 siphon-pbx runs on one Postgres server in the compose stack, and on a highly available one (a primary
 and hot standbys, failover by promotion, often a managed service) with nothing but configuration.
 
+**A node that never runs Postgres.** `deploy/docker-compose.external-database.yml` is the compose layer for
+it: added after the layers the node uses, it puts the `postgres` service behind a profile nothing activates,
+removes every `depends_on: postgres`, and requires `SIPHON_PBX_DATABASE_URL` instead of defaulting it to the
+compose service. Its telephony and TLS halves (`docker-compose.external-database-telephony.yml`,
+`docker-compose.external-database-tls.yml`) go with the layers they adjust; the telephony half also requires
+`SIPHON_PBX_SIP_CREDENTIALS_DATABASE`, where siphon-sip reads credentials. The compose-only backup in
+`deploy/deploy-remote.sh` and the `psql` steps in `deploy/e2e` assume the container and do not apply: back
+the database up where it lives, or with `pg_dump` against the URL, and keep the master key with the dump.
+
 **Who sets up the roles.** Two roles belong to the whole server rather than to siphon-pbx's database:
 `siphon_sip_auth`, which may read the `sip_credentials` view and nothing else, and `siphon_sip`, the login
 role siphon-sip's credential backend connects as, a member of it. Making or changing either takes

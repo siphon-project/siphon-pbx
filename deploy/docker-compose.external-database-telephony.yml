@@ -1,0 +1,17 @@
+# The telephony half of docker-compose.external-database.yml: add it after that file whenever
+# docker-compose.telephony.yml is in the stack. init-telephony reads the database too, so it loses its
+# `depends_on: postgres` and takes the same required SIPHON_PBX_DATABASE_URL.
+#
+# SIPHON_PBX_SIP_CREDENTIALS_DATABASE is required here as well: it is where siphon-sip itself reads the
+# SIP credentials it checks a REGISTER against, as host:port/database, and unset it renders the compose
+# service (postgres:5432/siphon_pbx), which does not run. Name the external database, or a read replica
+# of it, such as db.example.com:5432/siphon_pbx. That connection is plaintext (siphon-sip's credential
+# backend speaks nothing else), so it belongs on a network you trust.
+
+services:
+  init-telephony:
+    environment:
+      SIPHON_PBX_DATABASE_URL: ${SIPHON_PBX_DATABASE_URL:?set SIPHON_PBX_DATABASE_URL to the external database, such as postgresql://siphon_pbx@db.example.com:5432/siphon_pbx}
+      SIPHON_PBX_SIP_CREDENTIALS_DATABASE: ${SIPHON_PBX_SIP_CREDENTIALS_DATABASE:?set SIPHON_PBX_SIP_CREDENTIALS_DATABASE to where siphon-sip reads credentials, host:port/database, such as db.example.com:5432/siphon_pbx}
+    depends_on:
+      postgres: !reset null
