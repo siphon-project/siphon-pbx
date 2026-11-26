@@ -1267,6 +1267,11 @@ if [ "$registrar_mode" = valkey ]; then
     *"$advertised_sent_by"*) ;;
     *) fail "the binding record does not hold the advertised Contact $advertised_sent_by: $record_fields" ;;
   esac
+  # Exactly the Contact the carrier saw, parameters included: the restart clean-up claims a stored Contact by
+  # what it carries (siphon-sip marks each Contact it generates for a trunk with a per-node parameter), so a
+  # record that differs from the wire in any parameter is one the clean-up could not match.
+  grep -q -x -F -e "$observed_contact" -e "<$observed_contact>" <<<"$record_fields" ||
+    fail "the binding record does not hold the Contact the carrier saw ($observed_contact): $record_fields"
   [ "$(grep -c '0\.0\.0\.0' <<<"$record_fields" || true)" = 0 ] ||
     fail "the binding record holds the wildcard address: $record_fields"
   [ "$(carrier_wildcard_registers "$wildcard_mark" | awk -v id="$wildcard_call_id" '$1 == 0 && $3 == id' | wc -l)" = 0 ] ||
