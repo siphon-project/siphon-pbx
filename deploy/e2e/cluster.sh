@@ -53,6 +53,15 @@
 #                                        one), and the binding record leaves the Valkey. Last, because it
 #                                        switches a trunk off.
 #
+#   T2  (valkey only) the same, with   the second node's siphon-sip on the DEPLOYMENT's shape: bound to the wildcard
+#       the deployment's shape          (0.0.0.0:5060, which a stack on the host's namespace can hold only once, so
+#                                        the first node is killed first) and advertising an address that is on no
+#                                        interface of the machine. Before the kill the carrier must see that
+#                                        address, with the listener's port, in the REGISTER's Via and Contact, not
+#                                        the wildcard, and the binding record must hold it; then the same
+#                                        kill, unlist and restart as T1 must end in an accepted Expires 0.
+#                                        T1 stays as the control for a listener on a concrete address.
+#
 # SIPHON_PBX_E2E_REGISTRAR=valkey runs both nodes with siphon-sip's registrar in one Valkey over TLS, with a
 # password and a private CA (the managed-Valkey shape, through docker-compose.redis.yml); unset or `memory`
 # keeps it in memory. Everything above runs either way, and the "held by the node it registered on" check of
@@ -1167,4 +1176,151 @@ if [ "$registrar_mode" = valkey ]; then
     fail "the binding record is still in the Valkey after the clean-up"
 
   step "a killed siphon-sip's trunk binding is cleared on restart, its challenge answered from the lookup: passed"
+fi
+
+# ── T2: the same clean-up, from a siphon-sip bound to the wildcard and advertising an address that is not its own
+
+if [ "$registrar_mode" = valkey ]; then
+  step "T2: the second node's siphon-sip on the wildcard, advertising an address on no interface; killed outright and restarted"
+  # Every other node of this run binds an address of its own, so siphon-sip holds a concrete socket and knows
+  # which address its registrant binding was sent from. A deployment binds 0.0.0.0 and advertises an address
+  # (a 1:1 NAT's public one) that is on no interface at all. The restart clean-up decides whether a recorded
+  # binding is its own from the socket it was sent from, so this is the shape it has to work in.
+  # RFC 5737 documentation range: the carrier answers to the source of the REGISTER, never to the Contact.
+  advertised_address="203.0.113.50"
+  advertised_sent_by="$advertised_address:5060"
+  second_wildcard() {
+    env "${second_environment[@]}" "SIPHON_PBX_SIP_BIND=0.0.0.0" "SIPHON_PBX_SIP_ADDRESS=$advertised_address" \
+      docker compose --project-name "$second_project" "${layers[@]}" \
+      -f "$work/image-b.yml" -f "$work/second-node.yml" "$@"
+  }
+  # The second node's own console: the first node's is killed below, and the sessions are in the database.
+  second_call() { request "$second_address" office.test "$office_cookies" "$@"; }
+
+  # Two stacks cannot both hold 0.0.0.0:5060 on the host's namespace (the SIP port is not configurable), so
+  # the first node goes, as in A2: killed, its membership lapses, the second takes over the trunks.
+  first kill siphon-pbx siphon-sip >/dev/null 2>&1 || fail "the first node was not killed"
+  # The second node's siphon-sip and siphon-pbx again, with the wildcard bind and the advertised address
+  # rendered into its configuration; siphon-pbx too, so nothing re-renders the file the concrete way.
+  second stop siphon-sip siphon-pbx >/dev/null 2>&1 || fail "the second node's siphon-sip did not stop"
+  second_wildcard run --rm --no-deps init-telephony >/dev/null 2>&1 || fail "the wildcard configuration was not rendered"
+  second_wildcard up --detach --no-build --no-deps --force-recreate siphon-pbx siphon-sip >/dev/null 2>&1 ||
+    fail "the second node did not start on the wildcard"
+  wait_until_connected "$second_address"
+
+  wildcard_trunk="$trunk_id"
+  carrier="${registrar_containers[$((trunk_index - 1))]}"
+  # carrier_wildcard_registers <skip>: the REGISTERs this carrier was sent after its first <skip> log lines, from
+  # whichever address, as "<expires> <digest> <call-id> <cseq> <via sent-by> <contact URI>".
+  carrier_wildcard_registers() {
+    docker logs "$carrier" 2>&1 | tail -n "+$(($1 + 1))" | sed -n \
+      "s/^register .* expires=\([0-9]*\) digest=\([a-z]*\) .* call_id=\([^ ]*\) cseq=\([0-9]*\) REGISTER source=[^ ]* via=\([^ ]*\) contact=\([^ ]*\) user_agent=.*/\1 \2 \3 \4 \5 \6/p"
+  }
+  wildcard_mark="$(registrar_lines "$trunk_index")"
+  # The trunk is listed again, now for the node that holds it alone.
+  second_call PUT "/trunks/$wildcard_trunk" "$(jq -cn --arg host "$carrier_address" \
+    --argjson port "${registrar_ports[$((trunk_index - 1))]}" --arg index "$trunk_index" \
+    --argjson interval "$registration_interval" '{
+    name: ("Carrier " + $index), direction: "both", host: $host, port: $port, transport: "udp",
+    authentication: "digest", username: ("trunk-" + $index), realm: "carrier.example", registers: true,
+    registration_interval_secs: $interval, source_networks: []}')" |
+    jq -e '.registers == true' >/dev/null || fail "the trunk was not set to register again"
+
+  # The positive control and the first assertion: an accepted registration from the wildcard-bound node.
+  accepted_line=""
+  for _ in $(seq 150); do
+    accepted_line="$(carrier_wildcard_registers "$wildcard_mark" | awk '$1 > 0 && $2 == "ok"' | tail -n 1)"
+    [ -n "$accepted_line" ] && break
+    sleep 1
+  done
+  [ -n "$accepted_line" ] || {
+    docker logs "$carrier" 2>&1 | tail -n "+$((wildcard_mark + 1))" >&2
+    sip_log second | tail -n 30 >&2
+    fail "carrier $trunk_index never accepted a registration from the wildcard-bound node"
+  }
+  read -r _ _ wildcard_call_id wildcard_cseq observed_via observed_contact <<<"$accepted_line"
+  printf '   (the carrier saw Via sent-by %s, Contact %s)\n' "$observed_via" "$observed_contact"
+  # THE ASSERTION THAT GOES RED FIRST ON siphon-sip 1.18.0, which sends 0.0.0.0:5060 here: the advertised
+  # address is what a registrant must put in its Via and Contact (RFC 3261 sections 18.2.1 and 10.2), and a
+  # recorded binding that carries the wildcard cannot be told from another node's.
+  [ "$observed_via" = "$advertised_sent_by" ] || {
+    sip_log second | grep -i -E "left to expire|registrant" | tail -n 20 >&2
+    fail "the REGISTER's Via sent-by is $observed_via, not the advertised address with the listener's port ($advertised_sent_by)"
+  }
+  case "$observed_contact" in
+    *"@$advertised_sent_by"*) ;;
+    *)
+      sip_log second | grep -i -E "left to expire|registrant" | tail -n 20 >&2
+      fail "the REGISTER's Contact is $observed_contact, not at the advertised address with the listener's port ($advertised_sent_by)"
+      ;;
+  esac
+  # The record siphon-sip keeps for its restart holds that same Contact, so the clean-up has it to send.
+  wildcard_recorded=""
+  for _ in $(seq 60); do
+    wildcard_recorded="$(valkey_cli --scan --pattern "$record_pattern" | head -n 1)"
+    [ -n "$wildcard_recorded" ] && break
+    sleep 1
+  done
+  [ -n "$wildcard_recorded" ] || fail "no binding record under siphon:registrant:$second_node: for carrier $trunk_index: $(valkey_cli --scan --pattern 'siphon:registrant:*')"
+  record_fields="$(valkey_cli hgetall "$wildcard_recorded")"
+  case "$record_fields" in
+    *"$advertised_sent_by"*) ;;
+    *) fail "the binding record does not hold the advertised Contact $advertised_sent_by: $record_fields" ;;
+  esac
+  [ "$(grep -c '0\.0\.0\.0' <<<"$record_fields" || true)" = 0 ] ||
+    fail "the binding record holds the wildcard address: $record_fields"
+  [ "$(carrier_wildcard_registers "$wildcard_mark" | awk -v id="$wildcard_call_id" '$1 == 0 && $3 == id' | wc -l)" = 0 ] ||
+    fail "the trunk was de-registered before the kill, the clean-up proves nothing"
+
+  # The kill, the trunk unlisted, the restart: as T1, and now from the wildcard-bound socket.
+  kill_mark="$(registrar_lines "$trunk_index")"
+  second kill siphon-sip >/dev/null 2>&1 || fail "the second node's siphon-sip was not killed"
+  second_call PUT "/trunks/$wildcard_trunk" "$(jq -cn --arg host "$carrier_address" \
+    --argjson port "${registrar_ports[$((trunk_index - 1))]}" --arg index "$trunk_index" \
+    --argjson interval "$registration_interval" '{
+    name: ("Carrier " + $index), direction: "both", host: $host, port: $port, transport: "udp",
+    authentication: "digest", username: ("trunk-" + $index), realm: "carrier.example", registers: false,
+    registration_interval_secs: $interval, source_networks: []}')" |
+    jq -e '.registers == false' >/dev/null || fail "the trunk was not set to stop registering"
+  [ -n "$(valkey_cli --scan --pattern "$record_pattern" | head -n 1)" ] || fail "the record did not survive the kill"
+  second start siphon-sip >/dev/null 2>&1 || fail "the second node's siphon-sip did not start again"
+
+  wildcard_challenged="" wildcard_authorised=""
+  for _ in $(seq 120); do
+    wildcard_challenged="$(carrier_wildcard_registers "$kill_mark" | awk -v id="$wildcard_call_id" '$1 == 0 && $2 == "none" && $3 == id' | head -n 1)"
+    wildcard_authorised="$(carrier_wildcard_registers "$kill_mark" | awk -v id="$wildcard_call_id" '$1 == 0 && $2 == "ok" && $3 == id' | head -n 1)"
+    [ -n "$wildcard_challenged" ] && [ -n "$wildcard_authorised" ] && break
+    sleep 1
+  done
+  [ -n "$wildcard_challenged" ] || {
+    docker logs "$carrier" 2>&1 | tail -n "+$((kill_mark + 1))" >&2
+    sip_log second | grep -i -E "left to expire|restart clean-up|registrant" | tail -n 20 >&2
+    fail "the carrier never saw an Expires 0 REGISTER on Call-ID $wildcard_call_id from the restarted wildcard-bound node (Via $observed_via, Contact $observed_contact)"
+  }
+  [ -n "$wildcard_authorised" ] || {
+    docker logs "$carrier" 2>&1 | tail -n "+$((kill_mark + 1))" >&2
+    fail "the carrier's challenge to the de-REGISTER was not answered with a digest it accepts"
+  }
+  read -r _ _ _ wildcard_challenged_cseq _ <<<"$wildcard_challenged"
+  read -r _ _ _ wildcard_authorised_cseq _ <<<"$wildcard_authorised"
+  [ "$wildcard_challenged_cseq" -gt "$wildcard_cseq" ] ||
+    fail "the de-REGISTER's CSeq $wildcard_challenged_cseq does not outrank the registration's $wildcard_cseq"
+  [ "$wildcard_authorised_cseq" -gt "$wildcard_challenged_cseq" ] ||
+    fail "the authorised retry's CSeq $wildcard_authorised_cseq does not outrank $wildcard_challenged_cseq"
+  docker logs "$carrier" 2>&1 | tail -n "+$((kill_mark + 1))" | grep -q "^accepted .*expires=0 source=[^ ]*\$" ||
+    fail "the carrier did not accept the authorised de-REGISTER"
+  [ "$(docker logs "$carrier" 2>&1 | tail -n "+$((kill_mark + 1))" | grep -c 'digest=bad' || true)" = 0 ] ||
+    fail "the carrier was answered with a wrong credential"
+  printf '   (Expires: 0 on Call-ID %s: CSeq %s registered, %s challenged, %s accepted)\n' \
+    "$wildcard_call_id" "$wildcard_cseq" "$wildcard_challenged_cseq" "$wildcard_authorised_cseq"
+  for _ in $(seq 30); do
+    [ -z "$(valkey_cli --scan --pattern "$record_pattern" | head -n 1)" ] && break
+    sleep 1
+  done
+  [ -z "$(valkey_cli --scan --pattern "$record_pattern" | head -n 1)" ] || {
+    sip_log second | grep -i "left to expire" | tail -n 10 >&2
+    fail "the binding record is still in the Valkey after the clean-up"
+  }
+
+  step "a killed siphon-sip on the wildcard clears its trunk binding on restart too: passed"
 fi

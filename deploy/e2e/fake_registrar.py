@@ -165,6 +165,14 @@ def contact_uri(message: str) -> str:
     return (bracketed.group(1) if bracketed else contact.split(";", 1)[0]).strip()
 
 
+def top_via_sent_by(message: str) -> str:
+    """The sent-by (host and port) of the topmost Via: where the sender says responses should go, which is
+    what a registrant that advertises an address is judged on. Empty when there is no Via."""
+    via = header(message, "Via") or ""
+    found = re.match(r"SIP/2\.0/[A-Za-z]+\s+([^;\s,]+)", via)
+    return found.group(1) if found else ""
+
+
 class Bindings:
     """The contacts this registrar holds for its one address-of-record, each until it expires.
 
@@ -272,6 +280,9 @@ def serve(arguments: argparse.Namespace) -> None:
             f"cseq={header(message, 'CSeq') or ''}",
             # Which node sent it, in a cluster test.
             f"source={source[0]}",
+            # What the registrant says it is reachable at: its Via sent-by and its Contact URI.
+            f"via={top_via_sent_by(message)}",
+            f"contact={contact_uri(message)}",
             # Last, because it is the one value with spaces in it: what the PBX called itself, which
             # is the deployment's brand.
             f"user_agent={header(message, 'User-Agent') or ''}",

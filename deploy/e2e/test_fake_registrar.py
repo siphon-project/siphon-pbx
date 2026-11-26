@@ -141,6 +141,22 @@ class WhatItReadsOffTheWire(unittest.TestCase):
         self.assertEqual(fake_registrar.header(message, "Call-ID"), "registration-1@127.0.0.1")
 
 
+class WhatARegistrantSaysItIs(unittest.TestCase):
+    def test_the_via_sent_by_is_the_host_and_port_without_parameters(self):
+        self.assertEqual(fake_registrar.top_via_sent_by(register()), "127.0.0.1:5060")
+
+    def test_the_topmost_via_is_the_one_read_and_a_missing_via_is_empty(self):
+        message = register().replace(
+            "Via:", "Via: SIP/2.0/TCP 203.0.113.50:5060;branch=z9hG4bK0002\r\nVia:", 1
+        )
+        self.assertEqual(fake_registrar.top_via_sent_by(message), "203.0.113.50:5060")
+        self.assertEqual(fake_registrar.top_via_sent_by("REGISTER sip:x SIP/2.0\r\n\r\n"), "")
+
+    def test_a_wildcard_sent_by_is_reported_as_it_is_not_replaced(self):
+        message = register().replace("127.0.0.1:5060;branch", "0.0.0.0:5060;branch", 1)
+        self.assertEqual(fake_registrar.top_via_sent_by(message), "0.0.0.0:5060")
+
+
 class BindingsTest(unittest.TestCase):
     """The binding table the cluster test reads to say how many contacts a carrier holds for a trunk."""
 
