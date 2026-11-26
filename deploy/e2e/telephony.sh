@@ -1828,11 +1828,23 @@ json_log_report() {
 }
 log_shipping_dir="$work/cdr"
 mkdir -p "$log_shipping_dir"
+# engine_connections_expected <container id before the up> <count before the up>: how many "control connection
+# established" lines siphon-sip's logs must reach after the up. `compose logs` reads the current container only,
+# so a siphon-sip compose RECREATED (a layer that changes its mounts) starts its count over at one, while a
+# restarted one keeps its old lines and needs one more.
+engine_connections_expected() {
+  if [ "$(compose ps --quiet siphon-sip)" = "$1" ]; then
+    printf '%s\n' "$(($2 + 1))"
+  else
+    printf '1\n'
+  fi
+}
 # Two ups, because they take siphon-sip out of service differently and each is worth seeing. The log format
 # alone changes only the file: siphon-sip's reload does not apply `log` (nor `cdr`) live, so apply-telephony
 # has to restart it. The CDR layer then adds a mount to siphon-sip, which compose itself answers by recreating
 # the container, so by the time apply-telephony looks, siphon-sip has already read the file and is left alone.
 engine_connections="$(logged siphon-sip "siphon-rtp control connection established")"
+engine_container="$(compose ps --quiet siphon-sip)"
 export SIPHON_PBX_LOG_FORMAT=json
 upped="$(compose up --detach --no-build 2>&1)" || {
   printf '%s\n' "$upped" >&2
@@ -1848,12 +1860,14 @@ case "$applied" in
 *"restarted onto it"*) ;;
 *) fail "apply-telephony did not restart siphon-sip onto the log format, which its reload does not apply: $applied" ;;
 esac
-wait_for_logged siphon-sip "siphon-rtp control connection established" $((engine_connections + 1))
+wait_for_logged siphon-sip "siphon-rtp control connection established" \
+  "$(engine_connections_expected "$engine_container" "$engine_connections")"
 wait_until_connected
 log_shipping_started="$(docker inspect --format '{{.State.StartedAt}}' "$(compose ps --quiet siphon-sip)")"
 layers+=(-f "$deploy/docker-compose.cdr.yml")
 export SIPHON_PBX_CDR_DIR="$log_shipping_dir"
 engine_connections="$(logged siphon-sip "siphon-rtp control connection established")"
+engine_container="$(compose ps --quiet siphon-sip)"
 upped="$(compose up --detach --no-build 2>&1)" || {
   printf '%s\n' "$upped" >&2
   fail "docker compose up failed with the CDR layer"
@@ -1865,7 +1879,8 @@ case "$rendered" in
 esac
 [ "$(docker inspect --format '{{.State.StartedAt}}' "$(compose ps --quiet siphon-sip)")" != "$log_shipping_started" ] ||
   fail "siphon-sip was not restarted or recreated onto the CDR settings"
-wait_for_logged siphon-sip "siphon-rtp control connection established" $((engine_connections + 1))
+wait_for_logged siphon-sip "siphon-rtp control connection established" \
+  "$(engine_connections_expected "$engine_container" "$engine_connections")"
 wait_until_connected
 compose run --rm --no-deps telephony-ready || fail "the stack did not answer again with JSON logs and call records on"
 # The call whose record is asserted: answered, played to and hung up by the flow, so the CDR is written at its end.
@@ -1923,12 +1938,14 @@ printf 'siphon-rtp: %s lines, %s JSON (text, as documented)\n' "$rtp_lines" "$rt
 unset SIPHON_PBX_LOG_FORMAT SIPHON_PBX_CDR_DIR
 layers=("${layers[@]:0:$((${#layers[@]} - 2))}")
 engine_connections="$(logged siphon-sip "siphon-rtp control connection established")"
-log_shipping_started="$(docker inspect --format '{{.State.StartedAt}}' "$(compose ps --quiet siphon-sip)")"
+engine_container="$(compose ps --quiet siphon-sip)"
+log_shipping_started="$(docker inspect --format '{{.State.StartedAt}}' "$engine_container")"
 compose up --detach --no-build >/dev/null 2>&1 || fail "docker compose up failed putting the log format and the CDR layer back"
 # The mount goes with the layer, so compose recreates siphon-sip itself; either way it must be a new process.
 [ "$(docker inspect --format '{{.State.StartedAt}}' "$(compose ps --quiet siphon-sip)")" != "$log_shipping_started" ] ||
   fail "siphon-sip was not restarted or recreated back onto the settings without them"
-wait_for_logged siphon-sip "siphon-rtp control connection established" $((engine_connections + 1))
+wait_for_logged siphon-sip "siphon-rtp control connection established" \
+  "$(engine_connections_expected "$engine_container" "$engine_connections")"
 wait_until_connected
 compose run --rm --no-deps telephony-ready || fail "the stack did not answer again after JSON logs and call records went off"
 place_call +15550100 480 "e2e-480-after-log-shipping-$run@example.invalid"
