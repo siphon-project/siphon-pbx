@@ -1828,23 +1828,43 @@ json_log_report() {
 }
 log_shipping_dir="$work/cdr"
 mkdir -p "$log_shipping_dir"
-layers+=(-f "$deploy/docker-compose.cdr.yml")
-export SIPHON_PBX_LOG_FORMAT=json SIPHON_PBX_CDR_DIR="$log_shipping_dir"
+# Two ups, because they take siphon-sip out of service differently and each is worth seeing. The log format
+# alone changes only the file: siphon-sip's reload does not apply `log` (nor `cdr`) live, so apply-telephony
+# has to restart it. The CDR layer then adds a mount to siphon-sip, which compose itself answers by recreating
+# the container, so by the time apply-telephony looks, siphon-sip has already read the file and is left alone.
 engine_connections="$(logged siphon-sip "siphon-rtp control connection established")"
+export SIPHON_PBX_LOG_FORMAT=json
 upped="$(compose up --detach --no-build 2>&1)" || {
   printf '%s\n' "$upped" >&2
-  fail "docker compose up failed with SIPHON_PBX_LOG_FORMAT=json and the CDR layer"
+  fail "docker compose up failed with SIPHON_PBX_LOG_FORMAT=json"
 }
 rendered="$(compose logs --no-color --no-log-prefix init-telephony | tail -n 1)"
 case "$rendered" in
 *"replaced "*) ;;
-*) fail "the up with the log format and the CDR directory did not replace siphon-sip's configuration: $rendered" ;;
+*) fail "the up with the JSON log format did not replace siphon-sip's configuration: $rendered" ;;
 esac
 applied="$(compose logs --no-color --no-log-prefix apply-telephony | tail -n 1)"
 case "$applied" in
 *"restarted onto it"*) ;;
-*) fail "apply-telephony did not restart siphon-sip onto the log and CDR settings, which it applies only on a restart: $applied" ;;
+*) fail "apply-telephony did not restart siphon-sip onto the log format, which its reload does not apply: $applied" ;;
 esac
+wait_for_logged siphon-sip "siphon-rtp control connection established" $((engine_connections + 1))
+wait_until_connected
+log_shipping_started="$(docker inspect --format '{{.State.StartedAt}}' "$(compose ps --quiet siphon-sip)")"
+layers+=(-f "$deploy/docker-compose.cdr.yml")
+export SIPHON_PBX_CDR_DIR="$log_shipping_dir"
+engine_connections="$(logged siphon-sip "siphon-rtp control connection established")"
+upped="$(compose up --detach --no-build 2>&1)" || {
+  printf '%s\n' "$upped" >&2
+  fail "docker compose up failed with the CDR layer"
+}
+rendered="$(compose logs --no-color --no-log-prefix init-telephony | tail -n 1)"
+case "$rendered" in
+*"replaced "*) ;;
+*) fail "the up with the CDR directory did not replace siphon-sip's configuration: $rendered" ;;
+esac
+[ "$(docker inspect --format '{{.State.StartedAt}}' "$(compose ps --quiet siphon-sip)")" != "$log_shipping_started" ] ||
+  fail "siphon-sip was not restarted or recreated onto the CDR settings"
 wait_for_logged siphon-sip "siphon-rtp control connection established" $((engine_connections + 1))
 wait_until_connected
 compose run --rm --no-deps telephony-ready || fail "the stack did not answer again with JSON logs and call records on"
@@ -1903,12 +1923,11 @@ printf 'siphon-rtp: %s lines, %s JSON (text, as documented)\n' "$rtp_lines" "$rt
 unset SIPHON_PBX_LOG_FORMAT SIPHON_PBX_CDR_DIR
 layers=("${layers[@]:0:$((${#layers[@]} - 2))}")
 engine_connections="$(logged siphon-sip "siphon-rtp control connection established")"
+log_shipping_started="$(docker inspect --format '{{.State.StartedAt}}' "$(compose ps --quiet siphon-sip)")"
 compose up --detach --no-build >/dev/null 2>&1 || fail "docker compose up failed putting the log format and the CDR layer back"
-applied="$(compose logs --no-color --no-log-prefix apply-telephony | tail -n 1)"
-case "$applied" in
-*"restarted onto it"*) ;;
-*) fail "apply-telephony did not restart siphon-sip back onto the settings without them: $applied" ;;
-esac
+# The mount goes with the layer, so compose recreates siphon-sip itself; either way it must be a new process.
+[ "$(docker inspect --format '{{.State.StartedAt}}' "$(compose ps --quiet siphon-sip)")" != "$log_shipping_started" ] ||
+  fail "siphon-sip was not restarted or recreated back onto the settings without them"
 wait_for_logged siphon-sip "siphon-rtp control connection established" $((engine_connections + 1))
 wait_until_connected
 compose run --rm --no-deps telephony-ready || fail "the stack did not answer again after JSON logs and call records went off"

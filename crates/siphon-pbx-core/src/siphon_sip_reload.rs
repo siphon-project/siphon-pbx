@@ -354,6 +354,28 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_log_format_or_cdr_block_restarts_siphon_sip_and_a_changed_security_key_does_not() {
+        // siphon-sip's reloader (v1.18.0, `server/config_reload.rs`) lists the fields it applies live in
+        // `HOT_APPLIERS`: the server headers and `security.*`. `log` and `cdr` are in none, so a reload that
+        // sees either changed reports the whole section as `restart_required`, as below.
+        for section in ["log", "cdr"] {
+            let report = format!(
+                r#"{{"sections":{{"{section}":{{"status":"restart_required","applied":[],"restart_required":["{section}"]}}}},
+                "applied":[],"restart_required":["{section}"]}}"#
+            );
+            let verdict = verdict_of(200, &report);
+            assert!(
+                matches!(&verdict, Verdict::Restart { reason } if reason.contains(section)),
+                "{section}: {verdict:?}"
+            );
+        }
+        // The positive control: a reloadable key in the same kind of report is applied, no restart.
+        let security = r#"{"sections":{"security":{"status":"applied","applied":["security.trusted_cidrs"],"restart_required":[]}},
+            "applied":["security.trusted_cidrs"],"restart_required":[]}"#;
+        assert!(matches!(verdict_of(200, security), Verdict::Applied { .. }));
+    }
+
+    #[test]
     fn an_invalid_file_is_refused_and_never_a_restart() {
         let verdict = verdict_of(
             422,
