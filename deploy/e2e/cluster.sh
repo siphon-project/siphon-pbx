@@ -619,12 +619,15 @@ if [ "$registrar_mode" = valkey ]; then
     fail "202's binding is not under the second node's prefix: $keys"
   # Neither node wrote the other's phone, and nothing was written under a prefix no node owns (siphon-sip's
   # default `siphon:reg:` among them): the per-node keyspace is what keeps two nodes from one registrar.
+  # The trunk-binding records siphon-sip keeps for its restart cleanup share one prefix by design (each node
+  # must see the others' records) but carry the node as their first segment, so they are held to it too.
   [ "$(grep -c "^siphon:reg:$first_node:.*202@" <<<"$keys" || true)" = 0 ] ||
     fail "the first node wrote 202's binding: $keys"
   [ "$(grep -c "^siphon:reg:$second_node:.*201@" <<<"$keys" || true)" = 0 ] ||
     fail "the second node wrote 201's binding: $keys"
   stray="$(grep -v -e "^siphon:reg:$first_node:" -e "^siphon:reg:$second_node:" \
-    -e "^siphon:presence:$first_node:" -e "^siphon:presence:$second_node:" <<<"$keys" || true)"
+    -e "^siphon:presence:$first_node:" -e "^siphon:presence:$second_node:" \
+    -e "^siphon:registrant:$first_node:" -e "^siphon:registrant:$second_node:" <<<"$keys" || true)"
   [ -z "$stray" ] || fail "keys outside both nodes' prefixes: $stray"
 fi
 hops_before="$(metric second "$second_address" 'siphon_pbx_calls_ended_total{outcome="cluster_hop"}')"
