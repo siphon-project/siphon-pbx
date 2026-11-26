@@ -8,6 +8,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **SIP over WebSocket reaches siphon-sip through the TLS proxy.** A browser can open `wss://<organisation hostname>/sip`
+  (subprotocol `sip`, RFC 7118) on 443: the proxy sends an upgrade on that path to a new siphon-sip `listen.ws` listener
+  (`SIPHON_PBX_SIP_WS_LISTEN`, default `0.0.0.0:5080`, loopback on the host namespace, published by no layer), behind a
+  PROXY protocol v2 header taken from the proxy's networks alone, so a browser's registration carries its own address.
+  Every other request on that path is siphon-pbx's as before. `stream_close_delay 5m` keeps a connection open through
+  the reload each saved address rule causes. The TLS-proxy job registers two browsers from two addresses through it
+  and checks each binding's address and `ws` transport, a wrong password and a plain `GET /sip`. No call is placed over
+  it yet.
 - **A node killed without a shutdown no longer leaves its trunk registered at the carrier.** The telephony stack runs
   siphon-sip 1.18.0 (was 1.17.0), pinned by digest. With the registrar in Valkey the rendered `registrant.http` block
   gains `lookup_url: <internal url>/internal/registrants/lookup?aor={aor}`, so the restarted siphon-sip can answer a

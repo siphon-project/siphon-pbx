@@ -526,6 +526,28 @@ mod tests {
     const FROM: &str = "<sip:+15550142@example.com>;tag=1";
 
     #[test]
+    fn a_calls_source_names_a_websocket_transport_as_the_registrar_writes_it() {
+        // The transport is whatever siphon-sip reports, lower-cased, so a browser's call is matched to its
+        // binding (`...;transport=ws`) and an unknown name does not fail the parse.
+        for (reported, written) in [
+            ("WS", "ws"),
+            ("wss", "wss"),
+            ("udp", "udp"),
+            ("Quic", "quic"),
+        ] {
+            let mut payload = payload("sip:202@office.test", FROM);
+            payload["source_ip"] = json!("192.0.2.30");
+            payload["source_port"] = json!(51000);
+            payload["transport"] = json!(reported);
+            assert_eq!(
+                source_of(&payload),
+                Some(format!("sip:192.0.2.30:51000;transport={written}")),
+                "{reported}"
+            );
+        }
+    }
+
+    #[test]
     fn another_nodes_hop_header_is_read_whatever_its_case_and_absent_otherwise() {
         let plain = parse(&payload("sip:202@office.test", FROM)).expect("parse");
         assert_eq!(plain.cluster_hop, None);

@@ -96,6 +96,10 @@ services:
       # The proxy is this machine here, so the hop it re-encrypts onto has no business being reachable
       # from anywhere else — and 5061 is the proxy's, because that is the port a phone opens.
       SIPHON_PBX_SIP_TLS_LISTEN: ${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:5062
+      # The WebSocket hop for browsers is the same shape: the proxy is this machine, so it binds the
+      # internal address and is reachable from nowhere else. Its port needs no moving (the proxy holds
+      # none of it), which is why the proxy's upstream port is left alone in docker-compose.tls-host.yml.
+      SIPHON_PBX_SIP_WS_LISTEN: ${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:5080
       # And the proxy reaches it over loopback, so that is the only address to exempt from the abuse
       # controls. Said outright, because reading it off the routing table here would name the machine's
       # own LAN instead.

@@ -79,6 +79,21 @@ https:// {
 	tls {
 		on_demand
 	}
+	# SIP over WebSocket for browsers (RFC 7118): an upgrade on /sip is siphon-sip's, any other request is
+	# siphon-pbx's. The PROXY header names the browser's own address, which siphon-sip's listen.ws reads from
+	# this proxy alone, and stream_close_delay keeps a connection open through a configuration reload (one per
+	# saved address rule) for up to five minutes, the time siphon-sip closes an idle one after.
+	@sip_websocket {
+		path /sip
+		header Connection *Upgrade*
+		header Upgrade websocket
+	}
+	reverse_proxy @sip_websocket siphon-pbx:{$SIPHON_PBX_SIP_WS_UPSTREAM_PORT:5080} {
+		transport http {
+			proxy_protocol v2
+		}
+		stream_close_delay 5m
+	}
 	# The Host header goes through unchanged: it is how siphon-pbx tells its sites apart.
 	reverse_proxy siphon-pbx:8080
 	# The proxy does not name itself on a page: what a deployment is called is its brand's to say.

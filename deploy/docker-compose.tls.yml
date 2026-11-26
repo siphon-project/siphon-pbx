@@ -92,6 +92,9 @@ services:
     image: ghcr.io/siphon-project/caddy-siphon:0.3.0@sha256:6d805b2d7779286b195577e8409ff00521e763c3d4c59e7ec6a41dea322e8b9b
     environment:
       SIPHON_PBX_CERTIFICATE_ISSUER: ${SIPHON_PBX_CERTIFICATE_ISSUER:-acme}
+      # Where siphon-sip's WebSocket listener is (SIPHON_PBX_SIP_WS_LISTEN), which a browser's upgrade on
+      # /sip is proxied to over the bridge. Not published by any layer: only this proxy reaches it.
+      SIPHON_PBX_SIP_WS_UPSTREAM_PORT: ${SIPHON_PBX_SIP_WS_UPSTREAM_PORT:-5080}
       # Set, Caddy keeps its certificates, keys, ACME account and issuance locks in Postgres instead of the
       # caddy-data volume, so several nodes serving the same names share them. The render names it as
       # {env.CADDY_STORAGE_DSN}, resolved by Caddy at start, so it is never written into the rendered file

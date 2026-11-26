@@ -322,6 +322,17 @@ pub struct Telephony {
     /// loopback on a port of its own and the phone can reach it only by reusing the connection its ring
     /// arrived on; the proxy's upstream must be overridden to match.
     pub tls_listen: String,
+    /// Where siphon-sip serves SIP over WebSocket (RFC 7118) to a browser, for the TLS-terminating proxy
+    /// to reach: the proxy takes the browser's `wss://` on 443 and sends the upgrade here in the clear,
+    /// ahead of which it writes a PROXY header naming the browser. Plain `ws`, on a port of its own, because
+    /// it is only ever a hop inside the stack and is never published: the compose network's bridge on one
+    /// side, and loopback on the host's own namespace, where the proxy is the same machine. It takes the
+    /// PROXY header from the same networks as [`Self::tls_listen`] and from no one else.
+    ///
+    /// siphon-sip closes an inbound WebSocket after 300 s in which the browser sent nothing, so a web
+    /// phone will have to keep the connection alive (a keepalive, or a registration that refreshes inside
+    /// that time) once there is one. Nothing here does that.
+    pub ws_listen: String,
     /// Where siphon-sip polls for the carriers a call may go out through, served by siphon-pbx's
     /// internal gateway route. `None` renders no `gateway` block, and no call can be placed out.
     pub gateway_url: Option<String>,
@@ -1302,6 +1313,19 @@ struct Listen<'a> {
     /// SIP over TLS, for the re-encrypted hop from the TLS-terminating proxy. Its address is
     /// [`Telephony::tls_listen`]; see [`TlsListener`] for what else it carries.
     tls: Vec<TlsListener<'a>>,
+    /// SIP over WebSocket from a browser, through the proxy; see [`WebSocketListener`].
+    ws: Vec<WebSocketListener<'a>>,
+}
+
+/// siphon-sip's WebSocket listener, in the extended form for the same reason [`TlsListener`] is: it takes
+/// the PROXY protocol, from the same networks and for the same reasons, so a browser's SIP carries the
+/// browser's own address and not the proxy's. A connection from outside `proxy_protocol.from`, and one
+/// from inside it that does not begin with a header, is dropped at accept, so nothing reaches this
+/// listener except through the proxy that vouches for it.
+#[derive(Serialize)]
+struct WebSocketListener<'a> {
+    address: &'a str,
+    proxy_protocol: ProxyProtocol<'a>,
 }
 
 /// siphon-sip's TLS listener, in the extended form, because it takes the PROXY protocol.
@@ -2192,6 +2216,7 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
         ("admin API listen address", &telephony.admin_listen),
         ("admin API token", &telephony.admin_token),
         ("TLS listen address", &telephony.tls_listen),
+        ("WebSocket listen address", &telephony.ws_listen),
         ("SIP product", &telephony.sip_product),
     ];
     if let Some(listen) = &telephony.cluster_listen {
@@ -2460,6 +2485,12 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
             udp: vec![&telephony.sip_listen],
             tcp: tcp_listeners,
             tls: tls_listeners,
+            ws: vec![WebSocketListener {
+                address: &telephony.ws_listen,
+                proxy_protocol: ProxyProtocol {
+                    from: proxy_networks.clone(),
+                },
+            }],
         },
         tls,
         domain: Domain {
@@ -2656,6 +2687,7 @@ mod tests {
             admin_listen: "127.0.0.1:9093".to_owned(),
             admin_token: "9f8e7d6c5b4a".to_owned(),
             tls_listen: "0.0.0.0:5061".to_owned(),
+            ws_listen: "0.0.0.0:5080".to_owned(),
             gateway_url: Some("http://127.0.0.1:8080/internal/gateways".to_owned()),
             registrant_url: Some("http://127.0.0.1:8080/internal/registrants".to_owned()),
             registrant_lookup_url: Some(
@@ -4598,6 +4630,45 @@ mod tests {
                 "{transport} carries no PROXY protocol option"
             );
         }
+    }
+
+    #[test]
+    fn the_websocket_listener_takes_the_proxys_word_for_a_browsers_address_and_nobody_elses() {
+        let mut telephony = telephony_with_trunk_networks();
+        telephony.ws_listen = "127.0.0.1:5080".to_owned();
+        let yaml = render(&telephony).unwrap_or_else(|error| panic!("render: {error}"));
+        let config: Value =
+            serde_saphyr::from_str(&yaml).unwrap_or_else(|error| panic!("not YAML: {error}"));
+        let ws = config["listen"]["ws"]
+            .as_array()
+            .unwrap_or_else(|| panic!("listen.ws is not a sequence: {yaml}"));
+        assert_eq!(ws.len(), 1, "{yaml}");
+        assert_eq!(ws[0]["address"].as_str(), Some("127.0.0.1:5080"));
+        let from: Vec<&str> = ws[0]["proxy_protocol"]["from"]
+            .as_array()
+            .unwrap_or_else(|| panic!("listen.ws[0].proxy_protocol.from is not a sequence: {yaml}"))
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        // The positive control: the front, exactly as the TLS listener names it.
+        assert_eq!(from, proxy_protocol_from(&config));
+        assert_eq!(from, vec!["192.0.2.7/32"]);
+        // The negative: a carrier's network is exempt from the abuse controls but never speaks for a
+        // browser, and there is no secure WebSocket listener, which would terminate TLS here.
+        for carrier in ["198.51.100.0/24", "203.0.113.9/32"] {
+            assert!(!from.contains(&carrier), "{carrier}");
+        }
+        assert!(config["listen"].get("wss").is_none(), "{yaml}");
+    }
+
+    #[test]
+    fn the_websocket_listen_address_is_checked_like_the_other_listeners() {
+        let mut telephony = telephony();
+        telephony.ws_listen = "${WS}:5080".to_owned();
+        assert!(render(&telephony).is_err());
+        // The positive control: the same settings with a clean address render.
+        telephony.ws_listen = "0.0.0.0:5080".to_owned();
+        assert!(render(&telephony).is_ok());
     }
 
     #[test]

@@ -107,6 +107,13 @@ const INTERNAL_PORT: u16 = 8080;
 const TLS_LISTEN: &str = "0.0.0.0:5061";
 /// What overrides it.
 const TLS_LISTEN_VARIABLE: &str = "SIPHON_PBX_SIP_TLS_LISTEN";
+/// Where siphon-sip serves SIP over WebSocket to the proxy, which carries a browser's `wss://` on 443 to
+/// it. Every interface of the compose network, where the proxy reaches it across the bridge and nothing
+/// publishes it. Unlike the TLS hop it has a port of its own on both shapes: the proxy listens on none of
+/// it, so the host's own namespace has no clash to avoid, and only the bind address moves there.
+const WS_LISTEN: &str = "0.0.0.0:5080";
+/// What overrides it. The proxy's `SIPHON_PBX_SIP_WS_UPSTREAM_PORT` moves with it.
+const WS_LISTEN_VARIABLE: &str = "SIPHON_PBX_SIP_WS_LISTEN";
 /// Where the compose file mounts the minimal REGISTER script. Calls need no script (`control.inbound`).
 const SCRIPT_PATH: &str = "/etc/siphon/scripts/pbx_register.py";
 /// The login role siphon-sip's credential backend connects as: a member of `siphon_sip_auth`, which can
@@ -363,6 +370,11 @@ pub fn init(
             .map(|listen| listen.trim().to_owned())
             .filter(|listen| !listen.is_empty())
             .unwrap_or_else(|| TLS_LISTEN.to_owned()),
+        ws_listen: std::env::var(WS_LISTEN_VARIABLE)
+            .ok()
+            .map(|listen| listen.trim().to_owned())
+            .filter(|listen| !listen.is_empty())
+            .unwrap_or_else(|| WS_LISTEN.to_owned()),
         // siphon-sip reads both the carriers and the trunks it registers to from siphon-pbx over
         // loopback, with the same shared token the REGISTER script pushes registration state with.
         // Without the token there is no way to serve either safely, so neither block is rendered: no
@@ -1133,6 +1145,7 @@ mod tests {
             admin_listen: "127.0.0.1:9093".to_owned(),
             admin_token: "5c4b3a2f1e0d".to_owned(),
             tls_listen: "0.0.0.0:5061".to_owned(),
+            ws_listen: "0.0.0.0:5080".to_owned(),
             // This scratch writes no registration token, so neither the carriers nor the trunks to
             // register to are served, and neither block is rendered.
             gateway_url: None,

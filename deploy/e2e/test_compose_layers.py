@@ -305,6 +305,32 @@ class Layers(unittest.TestCase):
             "sbc.example.com",
         )
 
+    def test_the_websocket_hop_is_published_by_no_layer_and_bound_to_loopback_in_the_host_shape(self):
+        # Only the TLS proxy reaches siphon-sip's WebSocket listener: across the bridge, or on the
+        # machine's own loopback. The positive control is that the same layers do publish the phones' port,
+        # so the check can see a publication at all.
+        for label, files in {**PUBLISHED, **HOST_NAMESPACE}.items():
+            project = self.load(label, files)
+            published = [
+                (port.get("published"), port.get("target"))
+                for service in project["services"].values()
+                for port in service.get("ports") or []
+            ]
+            with self.subTest(layers=label):
+                self.assertNotIn("5080", [str(port[0]) for port in published])
+                self.assertNotIn(5080, [port[1] for port in published])
+                if label in PUBLISHED:
+                    self.assertIn(5060, [port[1] for port in published])
+        for label, files in HOST_NAMESPACE.items():
+            environment = self.load(label, files)["services"]["init-telephony"]["environment"]
+            with self.subTest(layers=label):
+                self.assertEqual(environment["SIPHON_PBX_SIP_WS_LISTEN"], "127.0.0.1:5080")
+        # The proxy's own side of it is the Caddyfile's default, which the host shape leaves alone, as the listener keeps its port there.
+        project = self.load("telephony+tls+host", BASE + TLS + HOST + TLS_HOST)
+        caddy_environment = project["services"]["caddy"]["environment"]
+        self.assertEqual(caddy_environment["SIPHON_PBX_SIP_WS_UPSTREAM_PORT"], "5080")
+        self.assertEqual(caddy_environment["SIPHON_PBX_SIP_TLS_UPSTREAM_PORT"], "5062")
+
 
 class Override(unittest.TestCase):
     def test_an_unknown_local_image_is_refused_rather_than_left_on_the_shared_tag(self):

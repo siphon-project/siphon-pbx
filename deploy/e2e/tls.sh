@@ -116,6 +116,9 @@ finish() {
   if [ -n "${phone_pid:-}" ]; then
     kill "$phone_pid" >/dev/null 2>&1 || true
   fi
+  for container in ${websocket_containers:-}; do
+    docker rm --force "$container" >/dev/null 2>&1 || true
+  done
   if [ -n "${stranger_container:-}" ]; then
     docker rm --force "$stranger_container" >/dev/null 2>&1 || true
   fi
@@ -562,11 +565,21 @@ esac
 rendered="$(docker run --rm --user 0:0 --entrypoint /bin/sh \
   --volume "${project}_siphon-sip-config:/rendered:ro" "$image" \
   -c 'cat /rendered/siphon.yaml')" || fail "could not read the rendered siphon.yaml"
-allowed="$(awk '/^      from:/ { in_from = 1; next }
-  in_from && /^      - / { print $2; next }
-  in_from { in_from = 0 }' <<<"$rendered")"
+# listen_from <transport>: the networks one transport's listeners take a PROXY header from. Each listener
+# names its own list, so they are read per transport rather than all at once.
+listen_from() {
+  awk -v transport="  $1:" '/^  [a-z]+:/ { in_transport = ($0 == transport) }
+    in_transport && /^      from:/ { in_from = 1; next }
+    in_from && /^      - / { print $2; next }
+    in_from { in_from = 0 }' <<<"$rendered"
+}
+allowed="$(listen_from tls)"
 [ "$allowed" = "$stack_subnet" ] ||
   fail "siphon-sip takes a PROXY header from \"$allowed\", not from the network the proxy is on ($stack_subnet)"
+# The WebSocket listener is the same hop and takes the header from the same network and no other.
+allowed_websocket="$(listen_from ws)"
+[ "$allowed_websocket" = "$stack_subnet" ] ||
+  fail "siphon-sip's WebSocket listener takes a PROXY header from \"$allowed_websocket\", not from the network the proxy is on ($stack_subnet)"
 exempt="$(awk '/^security:/ { in_security = 1; next }
   in_security && /^[^ ]/ { in_security = 0 }
   in_security && /^  - / { print $2 }' <<<"$rendered")"
@@ -648,6 +661,135 @@ if [ "$teams" != 1 ]; then
     fail "siphon-sip still warns that the internal TLS certificate does not carry the address it advertises"
   }
   printf 'siphon-sip raised no subjectAltName warning for the internal listener\n'
+fi
+
+step "SIP over WebSocket reaches siphon-sip through the proxy on 443, each browser under its own address"
+# RFC 7118, the transport a browser phone has: wss://<the organisation's hostname>/sip, on the port the
+# console is served on, with no port of its own. Caddy takes the upgrade on /sip and proxies it to siphon-sip's
+# WebSocket listener behind a PROXY header, the way it does a phone's TLS, so the binding carries the browser's
+# own address. Each client below is a container on the stack's network, so each reaches the proxy from an
+# address of its own that is neither the proxy's nor the run's; ws_phone.py is the browser's side
+# (standard library only, its framing checked against the RFC's own bytes in test_ws_phone.py).
+if [ "$host_network" = 1 ]; then
+  printf 'the WebSocket steps place clients on the stack network; skipped with HOST_NETWORK=1\n'
+else
+  websocket_image="python:3.13-alpine@sha256:79e7a9b9ff1cbceff819f856fb374477792a5967759d94df266de7b7b4120e6f"
+  # ws_phone <docker flags> <extension> <password> <seconds to hold the connection>: one browser phone, on the
+  # stack network, reaching the proxy by its own address with the organisation's name as SNI and Host.
+  ws_phone() {
+    # shellcheck disable=SC2086  # the flags are a word list on purpose
+    docker run $1 --network "$stack_network" --volume "$here:/e2e:ro" --volume "$root:/root.crt:ro" \
+      "$websocket_image" python3 -I /e2e/ws_phone.py --host "$caddy_address" --port 443 \
+      --server-name office.test --cacert /root.crt --user "$2" --realm sip.office.test \
+      --password "$3" --hold "$4"
+  }
+  fail_ws() { printf '%s\n' "$1" >&2; fail "$2"; }
+  # ws_value <output> <marker>: the first word after the marker's name on its line.
+  ws_value() { sed -n "s/^$2 \([^ ]*\).*/\1/p" <<<"$1" | head -n 1; }
+
+  # A plain GET on /sip is not an upgrade: it is siphon-pbx's like any other path, so it is answered exactly
+  # as a path that does not exist is, and never reaches siphon-sip, where a request that is not an upgrade
+  # on a WebSocket listener is scored as a scan.
+  plain_sip="$(curl --silent --show-error --include --cacert "$root" \
+    --resolve "office.test:$https_port:127.0.0.1" "https://office.test:$https_port/sip" | tr -d '\r')" ||
+    fail "a plain GET /sip got no answer"
+  plain_missing="$(curl --silent --show-error --include --cacert "$root" \
+    --resolve "office.test:$https_port:127.0.0.1" "https://office.test:$https_port/no-such-path" | tr -d '\r')" ||
+    fail "a plain GET on another path got no answer"
+  plain_status="$(sed -n '1s|^HTTP/[0-9.]* \([0-9]*\).*|\1|p' <<<"$plain_sip")"
+  [ -n "$plain_status" ] && [ "$plain_status" != 101 ] ||
+    fail "a GET /sip with no Upgrade was answered \"$plain_status\", not as an ordinary request"
+  [ "$plain_status" = "$(sed -n '1s|^HTTP/[0-9.]* \([0-9]*\).*|\1|p' <<<"$plain_missing")" ] &&
+    [ "$(sed -n '/^$/,$p' <<<"$plain_sip")" = "$(sed -n '/^$/,$p' <<<"$plain_missing")" ] ||
+    fail "a plain GET /sip is not answered as any other path is, so something other than siphon-pbx took it: $plain_sip"
+  printf 'a GET /sip with no Upgrade is answered %s, as any other path is\n' "$plain_status"
+
+  password_202="$(api_call POST /extensions/202/credential | jq -r .password)"
+  password_203="$(api_call POST /extensions/203/credential | jq -r .password)"
+  [ -n "$password_202" ] && [ "$password_202" != null ] && [ -n "$password_203" ] && [ "$password_203" != null ] ||
+    fail "no credential was issued for extensions 202 and 203"
+
+  # A wrong password is never registered: the answer to the authenticated REGISTER is 401 or 403, and the
+  # extension holds no binding. The right password on the same extension and the same path, just below, is the
+  # positive control: it gets 200.
+  wrong="$(ws_phone --rm 202 "not-the-password-$RANDOM" 0)" ||
+    fail_ws "$wrong" "the WebSocket phone with a wrong password did not run to its answer"
+  [ "$(ws_value "$wrong" UPGRADE)" = 101 ] || fail "the upgrade on /sip through the proxy was not 101: $wrong"
+  case "$(ws_value "$wrong" FINAL)" in
+    401 | 403) ;;
+    *) fail "a wrong password over WebSocket was not refused with 401 or 403: $wrong" ;;
+  esac
+  [ "$(api_call GET /extensions/registrations | jq -r 'any(.[]; .number == "202")')" = false ] ||
+    fail "extension 202 holds a binding after a REGISTER with a wrong password"
+
+  # Two browsers on two addresses, both holding their connection while the registrations are read.
+  websocket_containers=""
+  declare -A ws_container
+  for extension in 202 203; do
+    password="password_$extension"
+    ws_container[$extension]="$(ws_phone "--detach --rm" "$extension" "${!password}" 90)" ||
+      fail "could not start the WebSocket phone for extension $extension"
+    websocket_containers="$websocket_containers ${ws_container[$extension]}"
+  done
+  declare -A ws_output ws_address
+  for extension in 202 203; do
+    for _ in $(seq 60); do
+      ws_output[$extension]="$(docker logs "${ws_container[$extension]}" 2>&1)" || true
+      grep -q '^HOLDING' <<<"${ws_output[$extension]}" && break
+      grep -q '^\(FINAL\|ERROR\)' <<<"${ws_output[$extension]}" &&
+        ! grep -q '^FINAL 200' <<<"${ws_output[$extension]}" && break
+      sleep 0.5
+    done
+    [ "$(ws_value "${ws_output[$extension]}" UPGRADE)" = 101 ] ||
+      fail_ws "${ws_output[$extension]}" "the WebSocket upgrade through the proxy for $extension was not 101"
+    [ "$(ws_value "${ws_output[$extension]}" FINAL)" = 200 ] ||
+      fail_ws "${ws_output[$extension]}" "extension $extension did not get 200 OK to its REGISTER over WebSocket"
+    ws_address[$extension]="$(ws_value "${ws_output[$extension]}" LOCAL)"
+  done
+  [ -n "${ws_address[202]}" ] && [ -n "${ws_address[203]}" ] && [ "${ws_address[202]}" != "${ws_address[203]}" ] ||
+    fail "the two WebSocket phones do not have addresses of their own (${ws_address[202]}, ${ws_address[203]})"
+  [ "$(ws_value "${ws_output[202]}" UPGRADE)" = 101 ] &&
+    grep -q '^UPGRADE 101 sip$' <<<"${ws_output[202]}" ||
+    fail_ws "${ws_output[202]}" "the proxy did not carry the sip subprotocol back to the browser"
+
+  step "siphon-pbx lists each WebSocket binding under that browser's own address and a ws transport"
+  # The PROXY header on the WebSocket hop, shown the way the TLS one was above: the proxy opened the
+  # connection to siphon-sip, so without the header both bindings would carry the proxy's address. Two
+  # different addresses at once is also what a pooled upstream connection would get wrong, by sending the
+  # second browser's REGISTER down the first one's header.
+  for extension in 202 203; do
+    sources=""
+    for _ in $(seq 40); do
+      sources="$(api_call GET /extensions/registrations |
+        jq -r --arg number "$extension" '[.[] | select(.number == $number) | .contacts[].source // ""] | join(" ")')" || true
+      [ -n "$sources" ] && break
+      sleep 0.5
+    done
+    case "$sources" in
+      *"$caddy_address"*) fail "extension $extension's stored source is the proxy: $sources" ;;
+      *"sip:${ws_address[$extension]}:"*";transport=ws"*) ;;
+      *) fail "extension $extension's stored source is \"$sources\", not its WebSocket phone's address (${ws_address[$extension]}) over ws or wss" ;;
+    esac
+  done
+  # Neither binding carries the other's address.
+  other_sources="$(api_call GET /extensions/registrations |
+    jq -r '[.[] | select(.number == "202") | .contacts[].source // ""] | join(" ")')"
+  case "$other_sources" in
+    *"${ws_address[203]}"*) fail "extension 202's binding carries 203's address: $other_sources" ;;
+  esac
+  # And the registrar's own log of the same two REGISTERs, from siphon-sip's side.
+  sip_ws_log="$(compose logs --no-color siphon-sip 2>&1)"
+  for extension in 202 203; do
+    grep -F "REGISTER $extension@sip.office.test" <<<"$sip_ws_log" | grep -F ' accepted' |
+      grep -qE "from ${ws_address[$extension]//./\\.}:[0-9]+/wss? accepted" ||
+      fail "siphon-sip logged no accepted REGISTER for $extension from ${ws_address[$extension]} over ws"
+  done
+  printf 'two WebSocket phones registered through the proxy, from %s and %s, each listed under its own address\n' \
+    "${ws_address[202]}" "${ws_address[203]}"
+  for container in ${websocket_containers:-}; do
+    docker rm --force "$container" >/dev/null 2>&1 || true
+  done
+  websocket_containers=""
 fi
 
 # The deployment's address rules, which siphon-pbx renders into this proxy. Two addresses, both read from

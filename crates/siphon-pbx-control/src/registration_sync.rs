@@ -754,6 +754,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_browsers_websocket_binding_is_kept_as_the_registrar_recorded_it() {
+        // A browser binds a contact on a name that resolves nowhere (`.invalid`) and reaches the registrar
+        // over WebSocket, so the transport parameter on both the contact and its source names it. Nothing
+        // here reads the transport: the binding is stored verbatim beside a TLS phone's, and both stay.
+        const BROWSER_CONTACT: &str = "sip:k3j2h1g0@z9y8x7.invalid;transport=ws";
+        const BROWSER_SOURCE: &str = "sip:192.0.2.30:51000;transport=ws";
+        let rail = Arc::new(FakeRail::default());
+        rail.phones.lock().expect("replies").push(registrations(
+            3,
+            &[(PHONE, FIRST), ("sip:202@office.test:5061", BROWSER_SOURCE)],
+        ));
+        let store = Arc::new(FakeStore::default());
+        let mut sync = sync(&rail, &store);
+        sync.read_all().await;
+        assert_eq!(store.sources(PHONE), vec![Some(FIRST.to_owned())]);
+        assert_eq!(
+            store.sources("sip:202@office.test:5061"),
+            vec![Some(BROWSER_SOURCE.to_owned())]
+        );
+        sync.apply(changed(
+            4,
+            "sip:202@office.test:5061",
+            vec![contact(BROWSER_CONTACT, BROWSER_SOURCE)],
+        ))
+        .await;
+        assert_eq!(
+            store.sources("sip:202@office.test:5061"),
+            vec![Some(BROWSER_SOURCE.to_owned())]
+        );
+        assert_eq!(store.sources(PHONE), vec![Some(FIRST.to_owned())]);
+    }
+
+    #[tokio::test]
     async fn a_change_that_lands_after_a_newer_one_does_not_overwrite_it() {
         let rail = Arc::new(FakeRail::default());
         rail.phones

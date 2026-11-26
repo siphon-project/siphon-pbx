@@ -760,6 +760,29 @@ INVITE arrive as an ordinary unrelated call. Written up for upstream.
 Phones register through the credential view above; over TLS, they reach the stack through the TLS proxy
 covered below.
 
+**SIP over WebSocket (RFC 7118), for browsers.** `wss://<an organisation's hostname>/sip` reaches siphon-sip
+through the same Caddy, on 443: no port of its own is published. The proxy's HTTPS site proxies a request that
+is a WebSocket upgrade on `/sip` (`Connection: Upgrade`, `Upgrade: websocket`) to siphon-sip's `listen.ws`,
+after the address rules and the rate limit and ahead of the proxy to siphon-pbx, so every other request,
+`GET /sip` without an upgrade included, is siphon-pbx's as before. Like the TLS hop, the connection opens with
+a PROXY protocol v2 header (the http transport's own `proxy_protocol`, stock in Caddy), and siphon-sip takes
+the browser's address from it from the TLS proxy's networks alone (`listen.ws[].proxy_protocol.from`, the same
+list as `listen.tls`); the WebSocket listener is plain `ws`, bound on the compose bridge (loopback on the
+host's namespace) on its own port (`SIPHON_PBX_SIP_WS_LISTEN`, default 5080), and no layer publishes it.
+Registrations over it are ordinary bindings with `transport=ws` in their source; nothing in siphon-pbx reads the
+transport beyond writing it into the source it compares a call's against.
+
+- **A reload closes a WebSocket, unless told not to.** siphon-pbx loads a render into the running Caddy for every
+  saved address rule, and Caddy closes proxied WebSockets when a configuration is replaced. The route sets
+  `stream_close_delay 5m`, so a connection outlives a reload by up to five minutes (siphon-sip's own idle limit
+  is 300 s) and an address a new rule refuses keeps a connection it already has for no longer than that.
+- **siphon-sip closes an inbound WebSocket after 300 s without a byte from the browser.** The web phone to come
+  has to keep the connection alive (a keepalive, or a registration refreshed inside that time); nothing here does.
+- **A desk-phone password works over WSS.** The credential is the extension's, whatever the transport, until the
+  web phone has a credential of its own that works over WSS alone.
+- **No call is placed over WebSocket yet.** Browser media (ICE, DTLS-SRTP) is a media profile of its own and is
+  not part of this transport.
+
 ### Rolling upgrades
 
 Upgrading the PBX must not drop calls, so the old and the new release run side by side against one

@@ -396,6 +396,15 @@ Where siphon-sip's TLS listener for the proxy's re-encrypted hop binds, as `addr
   and init-sip-tls, which puts a concrete bind address in the hop's certificate. On change: siphon-sip
   re-render (a restart). Move `SIPHON_PBX_SIP_TLS_UPSTREAM_PORT` with it.
 
+### `SIPHON_PBX_SIP_WS_LISTEN`
+Where siphon-sip's SIP over WebSocket listener (RFC 7118) binds, as `address:port`. It is the hop for
+browsers: the proxy takes their `wss://` on 443 at `/sip` and sends the upgrade here with a PROXY header,
+from the networks in `SIPHON_PBX_SIP_TLS_PROXY_CIDR` and no others. It is never published. Moved only in
+`host`, to the internal address, so it is reachable from the machine alone. siphon-sip closes a WebSocket
+that has sent nothing for 300 seconds.
+- Default: `0.0.0.0:5080`; the internal address on 5080 in `host`. Layers: host. Read by: init-telephony.
+  On change: siphon-sip re-render (a restart). Move `SIPHON_PBX_SIP_WS_UPSTREAM_PORT` with it.
+
 ### `SIPHON_PBX_SIP_TLS_PROXY_CIDR`
 The networks the TLS proxy reaches siphon-sip's TLS listener from, comma-separated CIDRs. siphon-sip
 accepts a PROXY header from these alone and exempts them from its abuse controls. Unset, init-telephony
@@ -577,6 +586,11 @@ The port of siphon-sip's internal TLS listener Caddy re-encrypts phones' SIP ont
 in `SIPHON_PBX_SIP_TLS_LISTEN`.
 - Default: `5061`; `5062` in tls-host. Layers: tls-host. Read by: caddy (the rendered Caddyfile). On change:
   caddy restarts.
+
+### `SIPHON_PBX_SIP_WS_UPSTREAM_PORT`
+The port of siphon-sip's WebSocket listener Caddy proxies a browser's upgrade on `/sip` to. It must match
+the port in `SIPHON_PBX_SIP_WS_LISTEN`.
+- Default: `5080`. Layers: tls. Read by: caddy (the rendered Caddyfile), through compose. On change: caddy restarts.
 
 ## Voice runtime
 
