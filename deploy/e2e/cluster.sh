@@ -45,6 +45,14 @@
 #                                        is the control showing the store is what kept 202's binding. 202
 #                                        then registers again for A4.
 #
+#   T1  (valkey only) a siphon-sip     the second node's siphon-sip killed outright (SIGKILL) and restarted
+#       killed outright                  with its trunk no longer listed: the carrier is sent an Expires 0
+#                                        REGISTER on the trunk's own Call-ID with a higher CSeq, challenges it,
+#                                        and accepts the retry whose digest siphon-sip made from the lookup by
+#                                        AoR (the carrier verifies it against the password, nothing stores
+#                                        one), and the binding record leaves the Valkey. Last, because it
+#                                        switches a trunk off.
+#
 # SIPHON_PBX_E2E_REGISTRAR=valkey runs both nodes with siphon-sip's registrar in one Valkey over TLS, with a
 # password and a private CA (the managed-Valkey shape, through docker-compose.redis.yml); unset or `memory`
 # keeps it in memory. Everything above runs either way, and the "held by the node it registered on" check of
@@ -1049,3 +1057,111 @@ printf '   (the bot asked the second node; the call on the first left by %s)\n' 
   "$(jq -r '[.trace[] | select(.node == "ask" and .step == "left")][0].port' <<<"$record")"
 
 step "a voice bot is served whichever node it asks: passed"
+
+# ── T1: a siphon-sip killed outright clears the trunk binding it left, when it restarts ──────────────────
+
+if [ "$registrar_mode" = valkey ]; then
+  step "T1: the second node's siphon-sip killed outright and restarted; its trunk binding is cleared on the carrier"
+  # What siphon-sip 1.18.0 does: with the registrar in the Valkey each granted trunk binding is recorded
+  # (`siphon:registrant:<instance>:<aor>`, no credential). After a restart, once the trunk source has been
+  # read, every recorded binding no live entry owns gets an `Expires: 0` REGISTER on its Call-ID and Contact
+  # with a higher CSeq, and the carrier's challenge to it is answered from `registrant.http.lookup_url`.
+  trunk_index="$(estate | awk -v node="$second_node" '$2 == node { print $1 }' | head -n 1)"
+  [ -n "$trunk_index" ] || fail "the second node registers no trunk to leave behind"
+  trunk_id="$(api_call GET /trunks | jq -r --arg name "Carrier $trunk_index" '.[] | select(.name == $name) | .id')"
+  [ -n "$trunk_id" ] && [ "$trunk_id" != null ] || fail "carrier $trunk_index's trunk has no id"
+  carrier="${registrar_containers[$((trunk_index - 1))]}"
+  record_pattern="siphon:registrant:$second_node:*trunk-$trunk_index@*"
+  # carrier_registers <skip>: the REGISTERs the second node sent this carrier after its first <skip> log
+  # lines, one "<expires> <digest> <call-id> <cseq>" each.
+  carrier_registers() {
+    docker logs "$carrier" 2>&1 | tail -n "+$(($1 + 1))" | sed -n \
+      "s/^register .* expires=\([0-9]*\) digest=\([a-z]*\) .* call_id=\([^ ]*\) cseq=\([0-9]*\) REGISTER source=$second_address .*/\1 \2 \3 \4/p"
+  }
+
+  # The positive controls, before anything is killed: the carrier holds the trunk's contact from the second
+  # node, which last registered it on one Call-ID, and siphon-sip recorded that binding in the Valkey.
+  held_from=""
+  for _ in $(seq 60); do
+    held_from="$(jq -r '[.bindings[].source] | join(",")' "$work/registrars/$trunk_index.json" 2>/dev/null || true)"
+    [ "$held_from" = "$second_address" ] && break
+    sleep 1
+  done
+  [ "$held_from" = "$second_address" ] ||
+    fail "carrier $trunk_index does not hold the trunk from the second node alone (got: $held_from)"
+  recorded=""
+  for _ in $(seq 60); do
+    recorded="$(valkey_cli --scan --pattern "$record_pattern" | head -n 1)"
+    [ -n "$recorded" ] && break
+    sleep 1
+  done
+  [ -n "$recorded" ] || fail "no binding record under siphon:registrant:$second_node: for carrier $trunk_index: $(valkey_cli --scan --pattern 'siphon:registrant:*')"
+  printf '   (record: %s)\n' "$recorded"
+  [ "$(valkey_cli hexists "$recorded" password 2>/dev/null || true)" = 0 ] ||
+    fail "the binding record holds a password"
+  read -r _ _ registered_call_id registered_cseq < <(carrier_registers 0 | awk '$1 > 0 && $2 == "ok"' | tail -n 1)
+  [ -n "${registered_call_id:-}" ] || fail "carrier $trunk_index never accepted the second node's registration"
+  [ "$(carrier_registers 0 | awk -v id="$registered_call_id" '$1 == 0 && $3 == id' | wc -l)" = 0 ] ||
+    fail "the trunk was de-registered before the kill, the clean-up proves nothing"
+
+  # The kill: no shutdown, so no de-REGISTER. Then the trunk stops being listed for the node (its siphon-pbx
+  # keeps serving the list and the lookup), which is what a lease that moved looks like to the restart.
+  mark="$(registrar_lines "$trunk_index")"
+  second kill siphon-sip >/dev/null 2>&1 || fail "the second node's siphon-sip was not killed"
+  api_call PUT "/trunks/$trunk_id" "$(jq -cn --arg host "$carrier_address" \
+    --argjson port "${registrar_ports[$((trunk_index - 1))]}" --arg index "$trunk_index" \
+    --argjson interval "$registration_interval" '{
+    name: ("Carrier " + $index), direction: "both", host: $host, port: $port, transport: "udp",
+    authentication: "digest", username: ("trunk-" + $index), realm: "carrier.example", registers: false,
+    registration_interval_secs: $interval, source_networks: []}')" |
+    jq -e '.registers == false' >/dev/null || fail "the trunk was not set to stop registering"
+  [ "$(valkey_cli --scan --pattern "$record_pattern" | head -n 1)" = "$recorded" ] ||
+    fail "the record did not survive the kill"
+  [ "$(carrier_registers "$mark" | wc -l)" = 0 ] || fail "the carrier heard from the killed node: $(carrier_registers "$mark")"
+  second start siphon-sip >/dev/null 2>&1 || fail "the second node's siphon-sip did not start again"
+
+  # The carrier then sees, from the second node and on the trunk's own Call-ID: an Expires 0 REGISTER with a
+  # higher CSeq, challenged with 401, and the same again with a digest it accepts (200).
+  challenged="" authorised=""
+  for _ in $(seq 120); do
+    challenged="$(carrier_registers "$mark" | awk -v id="$registered_call_id" '$1 == 0 && $2 == "none" && $3 == id' | head -n 1)"
+    authorised="$(carrier_registers "$mark" | awk -v id="$registered_call_id" '$1 == 0 && $2 == "ok" && $3 == id' | head -n 1)"
+    [ -n "$challenged" ] && [ -n "$authorised" ] && break
+    sleep 1
+  done
+  [ -n "$challenged" ] || {
+    docker logs "$carrier" 2>&1 | tail -n "+$((mark + 1))" >&2
+    sip_log second | grep -i -E "restart clean-up|registrant" | tail -n 20 >&2
+    fail "the carrier never saw an Expires 0 REGISTER on Call-ID $registered_call_id from the restarted node"
+  }
+  [ -n "$authorised" ] || {
+    docker logs "$carrier" 2>&1 | tail -n "+$((mark + 1))" >&2
+    fail "the carrier's challenge to the de-REGISTER was not answered with a digest it accepts"
+  }
+  read -r _ _ _ challenged_cseq <<<"$challenged"
+  read -r _ _ _ authorised_cseq <<<"$authorised"
+  [ "$challenged_cseq" -gt "$registered_cseq" ] ||
+    fail "the de-REGISTER's CSeq $challenged_cseq does not outrank the registration's $registered_cseq"
+  [ "$authorised_cseq" -gt "$challenged_cseq" ] ||
+    fail "the authorised retry's CSeq $authorised_cseq does not outrank $challenged_cseq"
+  # The carrier answered that retry 200: its "accepted" line is the one written just before the 200 goes out.
+  docker logs "$carrier" 2>&1 | tail -n "+$((mark + 1))" |
+    grep -q "^accepted .*expires=0 source=$second_address\$" ||
+    fail "the carrier did not accept the authorised de-REGISTER"
+  # Nothing it was sent was wrong, and the first node, which does not own the trunk, took no part.
+  [ "$(docker logs "$carrier" 2>&1 | tail -n "+$((mark + 1))" | grep -c 'digest=bad' || true)" = 0 ] ||
+    fail "the carrier was answered with a wrong credential"
+  [ "$(docker logs "$carrier" 2>&1 | tail -n "+$((mark + 1))" | grep -c "^register .*source=$first_address " || true)" = 0 ] ||
+    fail "the first node sent the carrier a REGISTER for a trunk it never owned"
+  printf '   (Expires: 0 on Call-ID %s: CSeq %s registered, %s challenged, %s accepted)\n' \
+    "$registered_call_id" "$registered_cseq" "$challenged_cseq" "$authorised_cseq"
+  # The record is gone once the clean-up is done with it.
+  for _ in $(seq 30); do
+    [ -z "$(valkey_cli --scan --pattern "$record_pattern" | head -n 1)" ] && break
+    sleep 1
+  done
+  [ -z "$(valkey_cli --scan --pattern "$record_pattern" | head -n 1)" ] ||
+    fail "the binding record is still in the Valkey after the clean-up"
+
+  step "a killed siphon-sip's trunk binding is cleared on restart, its challenge answered from the lookup: passed"
+fi

@@ -217,6 +217,13 @@ contact per node for one account and fork calls between them.
   deployment's rendered file, and so its siphon-sip, are untouched by the upgrade. **Until a node's first
   beat has run it answers `503`**, never an empty list, which would de-register every trunk on every
   upgrade. The first beat runs before the HTTP listener opens.
+- **`/internal/registrants/lookup?aor=` answers any one trunk, from any node**, for siphon-sip's
+  `registrant.http.lookup_url` (`...lookup?aor={aor}`, no `?node=`). It is rendered only with the registrar
+  store, the one case siphon-sip records a binding to clear: a node killed outright and restarted sends an
+  `Expires: 0` for each binding no live entry of it owns (a trunk whose lease moved meanwhile), and the lookup
+  is where it gets the credential to answer the carrier's challenge, since none is stored. The records keep
+  siphon-sip's default `registrant_key_prefix`, shared by the nodes, because its check that another node has
+  not registered the contact since reads every node's records.
 - **`/internal/gateways` answers every carrier on every node, each with its own credential.** It used to
   name the outbound registration a destination borrows its credential from (`registers`), but siphon-sip
   looks that registration up in its own process, and on a node that does not register the trunk there is

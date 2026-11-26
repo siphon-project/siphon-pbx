@@ -135,6 +135,16 @@ fn registrant_url(internal_url: &str, node: &NodeId) -> String {
         format!("{internal_url}{REGISTRANT_PATH}?node={node}")
     }
 }
+/// The route siphon-sip reads one trunk from by its address-of-record. It is under [`REGISTRANT_PATH`].
+const REGISTRANT_LOOKUP_PATH: &str = "/internal/registrants/lookup";
+
+/// The template siphon-sip's `registrant.http.lookup_url` takes, on the siphon-pbx at `internal_url`:
+/// `{aor}` is left for siphon-sip to replace with the address-of-record, percent-encoded as a query
+/// component. It never carries `?node=`: the lookup answers for every trunk whatever node lists it.
+fn registrant_lookup_url(internal_url: &str) -> String {
+    format!("{internal_url}{REGISTRANT_LOOKUP_PATH}?aor={{aor}}")
+}
+
 /// Where an operator (or a compose layer that knows the shape) names the networks the TLS proxy reaches
 /// siphon-sip's TLS listener from, comma-separated CIDRs. Unset means: read them off this container's own
 /// routing table.
@@ -363,6 +373,9 @@ pub fn init(
         registrant_url: internal_token
             .is_some()
             .then(|| registrant_url(&namespace.internal_url, node_id)),
+        registrant_lookup_url: internal_token
+            .is_some()
+            .then(|| registrant_lookup_url(&namespace.internal_url)),
         internal_auth_header: internal_token
             .map(|token| format!("Bearer {token}"))
             .unwrap_or_default(),
@@ -982,6 +995,14 @@ mod tests {
     }
 
     #[test]
+    fn the_lookup_template_keeps_the_aor_placeholder_and_never_names_a_node() {
+        assert_eq!(
+            registrant_lookup_url("http://127.0.0.1:8080"),
+            "http://127.0.0.1:8080/internal/registrants/lookup?aor={aor}"
+        );
+    }
+
+    #[test]
     fn the_node_this_process_runs_as_is_the_identity_siphon_sip_is_rendered_with() {
         // The whole way, rather than at the renderer alone: the node id `init-telephony` is given is the
         // one in the file siphon-sip reads, which is what stops a second node claiming the first's calls.
@@ -1116,6 +1137,7 @@ mod tests {
             // register to are served, and neither block is rendered.
             gateway_url: None,
             registrant_url: None,
+            registrant_lookup_url: None,
             internal_auth_header: String::new(),
             sip_tls_proxy_cidrs: proxy_cidrs(),
             trunk_networks: Vec::new(),

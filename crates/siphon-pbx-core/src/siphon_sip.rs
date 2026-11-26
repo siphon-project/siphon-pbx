@@ -332,6 +332,15 @@ pub struct Telephony {
     /// trunk added, edited or deleted there needs the file re-rendered and siphon-sip restarted,
     /// which drops every phone's registration. Polled, the same change is followed in place.
     pub registrant_url: Option<String>,
+    /// Where siphon-sip reads one trunk by its address-of-record, for the challenge to the de-REGISTER it
+    /// sends after a restart that followed a kill (`registrant.http.lookup_url`, a template holding
+    /// `{aor}`), served by the same internal route family. It names no node: the lookup answers for every
+    /// trunk, listed on this node or not, enabled or not, because the trunk being cleared has usually
+    /// moved. `None` renders none.
+    ///
+    /// Rendered only beside `registrar.redis`: without a persistent registrar siphon-sip records no
+    /// binding to clear, so the lookup would be a route nothing calls.
+    pub registrant_lookup_url: Option<String>,
     /// What siphon-sip presents on either poll: the shared registration token as a bearer. One header
     /// for both, because it is one token — two fields holding the same secret is one edit away from
     /// disagreeing.
@@ -1056,6 +1065,10 @@ struct RegistrantSource<'a> {
     url: String,
     refresh_secs: u64,
     timeout_ms: u64,
+    /// One trunk by `{aor}`, for the challenge to a restart's de-REGISTER; see
+    /// [`Telephony::registrant_lookup_url`]. Absent without the registrar store.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lookup_url: Option<String>,
     /// The same shared token the registration ingest takes, so one secret serves every direction.
     auth_header: &'a str,
 }
@@ -1438,6 +1451,12 @@ struct RegistrarRedis {
     tls: Option<RegistrarRedisTls>,
     key_prefix: String,
     presence_key_prefix: String,
+    // `registrant_key_prefix` (siphon-sip 1.18.0) is deliberately NOT rendered. Its records are keyed
+    // `{prefix}{instance_id}:{aor}` and the restart clean-up scans `{prefix}*:{aor}` to see whether another
+    // node's record already holds a contact before it sends an `Expires: 0`. A per-node prefix would blind
+    // that check and let one node clear a binding a second node has since made. The instance id is the
+    // node id, so nodes on one store are already told apart, and the default `siphon:registrant:` sits
+    // apart from the per-node `siphon:reg:` prefix above, which siphon-sip requires.
     /// Zero: lookups read this node's memory only. See [`RegistrarStore`].
     read_through_ttl_ms: u64,
 }
@@ -2429,6 +2448,10 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
             url: url.clone(),
             refresh_secs: PROVISIONING_REFRESH_SECS,
             timeout_ms: PROVISIONING_TIMEOUT_MS,
+            lookup_url: redis
+                .is_some()
+                .then(|| telephony.registrant_lookup_url.clone())
+                .flatten(),
             auth_header: &telephony.internal_auth_header,
         },
     });
@@ -2635,6 +2658,9 @@ mod tests {
             tls_listen: "0.0.0.0:5061".to_owned(),
             gateway_url: Some("http://127.0.0.1:8080/internal/gateways".to_owned()),
             registrant_url: Some("http://127.0.0.1:8080/internal/registrants".to_owned()),
+            registrant_lookup_url: Some(
+                "http://127.0.0.1:8080/internal/registrants/lookup?aor={aor}".to_owned(),
+            ),
             internal_auth_header: "Bearer test-token".to_owned(),
             sip_tls_proxy_cidrs: vec!["192.0.2.7/32".to_owned()],
             trunk_networks: Vec::new(),
@@ -5173,6 +5199,60 @@ mod tests {
         assert_eq!(registrar.get("redis"), None);
         let text = render(&telephony()).expect("renders");
         assert!(!text.contains("redis"), "{text}");
+    }
+
+    fn registrant_http_of(telephony: &Telephony) -> (String, Value) {
+        let text = render(telephony).unwrap_or_else(|error| panic!("render: {error}"));
+        (
+            text.clone(),
+            yaml_value(&text)["registrant"]["http"].clone(),
+        )
+    }
+
+    #[test]
+    fn with_the_registrar_store_the_trunk_source_also_names_its_lookup_by_aor() {
+        let (text_of_file, http) =
+            registrant_http_of(&on_node("node-a", store("redis://198.51.100.20:6379")));
+        assert_eq!(
+            text(&http["lookup_url"]),
+            "http://127.0.0.1:8080/internal/registrants/lookup?aor={aor}"
+        );
+        // siphon-sip replaces the braces itself, so they must reach the file as written.
+        assert!(
+            text_of_file.contains("lookup?aor={aor}"),
+            "the placeholder was altered: {text_of_file}"
+        );
+        // The same token as the list, and the list is untouched.
+        assert_eq!(text(&http["auth_header"]), "Bearer test-token");
+        assert_eq!(
+            text(&http["url"]),
+            "http://127.0.0.1:8080/internal/registrants"
+        );
+    }
+
+    #[test]
+    fn without_the_registrar_store_there_is_no_lookup_to_render() {
+        // The positive control above renders it for the same telephony with a store.
+        let mut telephony = telephony();
+        assert!(telephony.registrant_lookup_url.is_some());
+        telephony.registrar_store = None;
+        let (_, http) = registrant_http_of(&telephony);
+        assert_eq!(http.get("lookup_url"), None);
+        assert!(http.get("url").is_some());
+    }
+
+    #[test]
+    fn a_store_without_a_lookup_route_renders_no_lookup() {
+        let mut telephony = on_node("node-a", store("redis://198.51.100.20:6379"));
+        telephony.registrant_lookup_url = None;
+        let (_, http) = registrant_http_of(&telephony);
+        assert_eq!(http.get("lookup_url"), None);
+    }
+
+    #[test]
+    fn the_registrant_record_prefix_is_left_to_siphon_sips_default_so_nodes_can_see_each_other() {
+        let registrar = registrar_of(&on_node("node-a", store("redis://198.51.100.20:6379")));
+        assert_eq!(registrar["redis"].get("registrant_key_prefix"), None);
     }
 
     #[test]

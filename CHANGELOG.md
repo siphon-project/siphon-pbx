@@ -8,6 +8,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A node killed without a shutdown no longer leaves its trunk registered at the carrier.** The telephony stack runs
+  siphon-sip 1.18.0 (was 1.17.0), pinned by digest. With the registrar in Valkey the rendered `registrant.http` block
+  gains `lookup_url: <internal url>/internal/registrants/lookup?aor={aor}`, so the restarted siphon-sip can answer a
+  carrier's digest challenge to the `Expires: 0` it sends for a binding no live entry owns (a trunk whose lease moved
+  to another node). Without the store nothing is recorded and no lookup is rendered. The binding records keep
+  siphon-sip's default prefix, shared by the nodes, because its check for another node's registration of the same
+  contact reads every node's records. The two-nodes-on-Valkey job kills a node's siphon-sip and asserts the
+  de-REGISTER, its challenge answered and the 200.
 - **A compose layer for an external Postgres.** `deploy/docker-compose.external-database.yml` (with a telephony
   and a TLS half) runs a node against a database it does not host: `postgres` is behind a profile nothing
   activates, no service depends on it, and `SIPHON_PBX_DATABASE_URL` (and, with telephony,
