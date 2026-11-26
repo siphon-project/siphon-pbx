@@ -1223,6 +1223,13 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A node bound to the wildcard clears its own trunk bindings after a crash.** The telephony stack runs siphon-sip
+  1.19.1 (was 1.18.0), pinned by digest. A trunk REGISTER now carries the advertised address in its Via and Contact
+  instead of `0.0.0.0`, and every trunk Contact carries an `rnode` parameter: a token derived from the node id and
+  the AoR, so a restarted node de-registers only the bindings that are its own. The Contact changes once on upgrade,
+  so each registering trunk leaves one stale binding at its carrier until it expires. The cluster run checks both
+  nodes' tokens, a carrier's call to the tokened Contact on the owning node and across a hop, and the clean-up from
+  a wildcard-bound node advertising an address on no interface.
 - **A number is claimed once, whichever way it is spelled.** Routing has always matched a DID with or without
   its leading `+`, but the claim index kept the two spellings apart, so within one organisation two flows could
   claim `15550123` and `+15550123`, and across organisations two could claim a number the organisation's list

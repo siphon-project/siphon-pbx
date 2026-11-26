@@ -18,7 +18,7 @@
 #   A3  the second node back            one trunk moves back to it, make before break: the carrier accepts the
 #                                        second node's registration BEFORE the first node sends its
 #                                        de-REGISTER (Expires 0) for its own contact, and the first node does
-#                                        send one
+#                                        send one. Each node's Contact carries its own rnode token.
 #   B1  201 on the first node calls     202, registered on the second node, is rung over its own registration
 #       202 on the second               by the second node's siphon-sip, and the caller's audio crosses both
 #                                        engines (each engine's own per-leg counters)
@@ -51,7 +51,12 @@
 #                                        and accepts the retry whose digest siphon-sip made from the lookup by
 #                                        AoR (the carrier verifies it against the password, nothing stores
 #                                        one), and the binding record leaves the Valkey. Last, because it
-#                                        switches a trunk off.
+#                                        switches a trunk off. Before the kill, each node's rnode token in
+#                                        A3's Contacts is held to FNV-1a of its node id and the AoR (so each
+#                                        siphon-sip runs as its own node), and the record holds the token.
+#   T1a (valkey only) the carrier      INVITEs to the tokened Contact the carrier holds, from the carrier's
+#       calls the tokened Contact       address: one rings 202 on the owning node, one rings 201 on the other
+#                                        node over a cluster hop; both answered.
 #
 #   T2  (valkey only) the same, with   the second node's siphon-sip on the DEPLOYMENT's shape: bound to the wildcard
 #       the deployment's shape          (0.0.0.0:5060, which a stack on the host's namespace can hold only once, so
@@ -60,6 +65,7 @@
 #                                        address, with the listener's port, in the REGISTER's Via and Contact, not
 #                                        the wildcard, and the binding record must hold it; then the same
 #                                        kill, unlist and restart as T1 must end in an accepted Expires 0.
+#                                        The Contact keeps T1's rnode: the token names the node, not its socket.
 #                                        T1 stays as the control for a listener on a concrete address.
 #
 # SIPHON_PBX_E2E_REGISTRAR=valkey runs both nodes with siphon-sip's registrar in one Valkey over TLS, with a
@@ -126,7 +132,7 @@ cp "$here/fake_registrar.py" "$work/scenarios/fake_registrar.py"
 for scenario in register_uac.xml invite_out_nat_uac.xml phone_answers_uas.xml \
   phone_rings_on_connecting_uas.xml invite_ring_answered_uac.xml invite_dropped_uac.xml voicemail.pcap \
   invite_ring_answered_held_uac.xml phone_answers_ended_uas.xml \
-  invite_final_uac.xml stub_bot.py invite_voice_bot_uac.xml; do
+  invite_final_uac.xml stub_bot.py invite_voice_bot_uac.xml invite_contact_answered_uac.xml; do
   cp "$here/$scenario" "$work/scenarios/$scenario"
 done
 sipp_image="ctaloi/sipp:latest@sha256:c459f2340443ddcc159227efc798217dbdaad0dbe88b76b78b1a876aa271986a"
@@ -342,6 +348,33 @@ settled() {
 # The lines a registrar has logged so far, for an assertion about what it saw after a moment.
 registrar_lines() { docker logs "${registrar_containers[$(($1 - 1))]}" 2>&1 | grep -c . || true; }
 
+# rnode_of <contact>: the per-node token siphon-sip (1.19.1) puts in every trunk Contact it generates, lower-cased;
+# empty for a Contact with none. The parameter name is case-insensitive (RFC 3261 section 19.1.4).
+rnode_of() { sed -n 's/.*;[Rr][Nn][Oo][Dd][Ee]=\([0-9A-Fa-f]*\).*/\1/p' <<<"$1" | head -n 1 | tr 'A-F' 'a-f'; }
+# expected_rnode <instance id> <aor>: that token computed here, independently of siphon-sip: 16 hex digits of
+# the 64-bit FNV-1a hash of the instance id, a zero byte and the AoR. The constants are FNV's published ones,
+# and the hash is first held to the published test vector for "a", so a wrong implementation here fails as
+# itself rather than as a mismatch with siphon-sip.
+expected_rnode() {
+  python3 -I -c '
+import sys
+def fnv1a_64(data):
+    value = 0xcbf29ce484222325
+    for byte in data:
+        value = ((value ^ byte) * 0x100000001b3) % (1 << 64)
+    return value
+assert fnv1a_64(b"") == 0xcbf29ce484222325 and fnv1a_64(b"a") == 0xaf63dc4c8601ec8c
+print(f"{fnv1a_64(sys.argv[1].encode() + bytes([0]) + sys.argv[2].encode()):016x}")
+' "$1" "$2"
+}
+# registered_contacts <carrier> <source address> [<skip>]: the Contact of every REGISTER with a non-zero expiry that
+# carrier was sent from that address, after its first <skip> log lines, oldest first.
+registered_contacts() {
+  docker logs "${registrar_containers[$(($1 - 1))]}" 2>&1 | tail -n "+$((${3:-0} + 1))" | sed -n \
+    "s/^register .* expires=[1-9][0-9]* .* REGISTER source=$(escaped "$2") .*contact=\([^ ]*\) .*/\1/p"
+}
+escaped() { printf '%s' "${1//./\\.}"; }
+
 # valkey_cli <args...>: the Valkey's own client, over TLS against the private authority, with the password.
 valkey_cli() {
   docker exec "$valkey_container" valkey-cli -h "$valkey_address" -p "$valkey_port" --tls \
@@ -543,6 +576,19 @@ printf '   (trunk %s: registered from the second node at line %s, let go by the 
 [ "$(docker logs "${registrar_containers[$((moved - 1))]}" 2>&1 |
   head -n "${before[$((moved - 1))]}" | grep -c "^accepted .*source=$first_address\$")" -ge 1 ] ||
   fail "the first node never registered the trunk it is said to have handed over"
+# The two nodes registered this one AoR, so each Contact carries its node's own token: two bindings at the
+# carrier, never one a node could take for its own when it is the other's. Held to their values in T1, where
+# the AoR is read off the binding record.
+moved_first_token="$(rnode_of "$(registered_contacts "$moved" "$first_address" | tail -n 1)")"
+moved_second_token="$(rnode_of "$(registered_contacts "$moved" "$second_address" "${before[$((moved - 1))]}" | tail -n 1)")"
+printf '   (trunk %s: the first node registered it with rnode=%s, the second with rnode=%s)\n' \
+  "$moved" "${moved_first_token:-none}" "${moved_second_token:-none}"
+[[ "$moved_first_token" =~ ^[0-9a-f]{16}$ ]] ||
+  fail "the first node's Contact for trunk $moved carries no 16-hex rnode: $(registered_contacts "$moved" "$first_address" | tail -n 1)"
+[[ "$moved_second_token" =~ ^[0-9a-f]{16}$ ]] ||
+  fail "the second node's Contact for trunk $moved carries no 16-hex rnode: $(registered_contacts "$moved" "$second_address" | tail -n 1)"
+[ "$moved_first_token" != "$moved_second_token" ] ||
+  fail "both nodes registered trunk $moved with the same rnode $moved_first_token"
 # Two and one again: the node that came back took its share and no more.
 [ "$(estate | awk -v node="$second_node" '$2 == node' | wc -l)" = 1 ] ||
   fail "the node that came back registers more than its share"
@@ -591,7 +637,6 @@ leg_counter() {
   { printf '%s\n' "$1" | grep -E 'leg="(near|far)"' | grep -E "$2" | grep -o "$3=[0-9]\+" | cut -d= -f2 |
     tail -n 1; } || true
 }
-escaped() { printf '%s' "${1//./\\.}"; }
 
 step "B: 201 registers on the first node, 202 on the second"
 password_201="$(api_call POST /extensions/201/credential | jq -r .password)"
@@ -1074,10 +1119,11 @@ step "a voice bot is served whichever node it asks: passed"
 
 if [ "$registrar_mode" = valkey ]; then
   step "T1: the second node's siphon-sip killed outright and restarted; its trunk binding is cleared on the carrier"
-  # What siphon-sip 1.18.0 does: with the registrar in the Valkey each granted trunk binding is recorded
-  # (`siphon:registrant:<instance>:<aor>`, no credential). After a restart, once the trunk source has been
-  # read, every recorded binding no live entry owns gets an `Expires: 0` REGISTER on its Call-ID and Contact
-  # with a higher CSeq, and the carrier's challenge to it is answered from `registrant.http.lookup_url`.
+  # What siphon-sip does (1.18.0, the token since 1.19.1): with the registrar in the Valkey each granted trunk
+  # binding is recorded (`siphon:registrant:<instance>:<aor>`, no credential), its Contact carrying the node's
+  # rnode token. After a restart, once the trunk source has been read, every recorded binding with its own
+  # token that no live entry owns gets an `Expires: 0` REGISTER on its Call-ID and Contact with a higher CSeq,
+  # and the carrier's challenge to it is answered from `registrant.http.lookup_url`.
   trunk_index="$(estate | awk -v node="$second_node" '$2 == node { print $1 }' | head -n 1)"
   [ -n "$trunk_index" ] || fail "the second node registers no trunk to leave behind"
   trunk_id="$(api_call GET /trunks | jq -r --arg name "Carrier $trunk_index" '.[] | select(.name == $name) | .id')"
@@ -1111,6 +1157,76 @@ if [ "$registrar_mode" = valkey ]; then
   printf '   (record: %s)\n' "$recorded"
   [ "$(valkey_cli hexists "$recorded" password 2>/dev/null || true)" = 0 ] ||
     fail "the binding record holds a password"
+  # The token is the node's, computed over the node id siphon-pbx rendered as siphon-sip's server.instance_id:
+  # a token that matches proves on the wire that each node's siphon-sip runs as its own node, which is what
+  # keeps the clean-up from claiming another node's binding. Both nodes, for the trunk that moved in A3.
+  record_aor="${recorded#"siphon:registrant:$second_node:"}"
+  [ "$trunk_index" = "$moved" ] || fail "T1's trunk $trunk_index is not the one that moved in A3 ($moved)"
+  for node in first second; do
+    node_id_var="${node}_node" token_var="moved_${node}_token"
+    want="$(expected_rnode "${!node_id_var}" "$record_aor")"
+    [ "${!token_var}" = "$want" ] ||
+      fail "the $node node's rnode ${!token_var} is not FNV-1a of its node id ${!node_id_var} and $record_aor ($want)"
+  done
+  printf '   (rnode for %s: %s on %s, %s on %s)\n' "$record_aor" "$moved_first_token" "$first_node" \
+    "$moved_second_token" "$second_node"
+  record_fields="$(valkey_cli hgetall "$recorded")"
+  [ "$(rnode_of "$(grep -i -m 1 'rnode=' <<<"$record_fields" || true)")" = "$moved_second_token" ] ||
+    fail "the binding record does not hold the second node's tokened Contact: $record_fields"
+  held_contact="$(jq -r '.bindings[0].contact' "$work/registrars/$trunk_index.json")"
+  [ "$(rnode_of "$held_contact")" = "$moved_second_token" ] ||
+    fail "carrier $trunk_index holds $held_contact, not the second node's tokened Contact"
+
+  step "T1a: the carrier calls the tokened Contact; the owning node rings its own phone, and the other node's over a hop"
+  # What a carrier does with a registration: it sends the trunk's calls to the Contact it holds, its rnode
+  # parameter included, with the called number as the user part. Once to a number ringing 202, on the node
+  # that owns the trunk; once to a number ringing 201, on the other node, so the call crosses a cluster hop.
+  register "$first_address" 201 "$password_201" 5071
+  register "$second_address" 202 "$password_202" 5081
+  contact_target="${held_contact#*@}"
+  contact_target="${contact_target%%;*}"
+  contact_call() { # <number> <extension> <phone address> <phone port> <phone media port> <what it proves>
+    api_call POST /trunks/numbers "$(jq -cn --arg number "$1" '{from: $number}')" >/dev/null ||
+      fail "$1 was not added to the organisation's numbers"
+    local flow_id call_id phone
+    flow_id="$(api_call POST /flows "$(jq -cn --arg number "$1" '{name: ("Contact " + $number)}')" | jq -r .id)"
+    api_call PUT "/flows/$flow_id/draft" "$(jq -cn --arg number "$1" --arg extension "$2" '{revision: 1, flow: {
+      name: ("Contact " + $number),
+      nodes: [
+        {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: [$number]}},
+        {id: "desk", position: {x: 200, y: 0}, block: {type: "ring_extension", extension: $extension, timeout_secs: 30}},
+        {id: "bye", position: {x: 400, y: 0}, block: {type: "hang_up"}}
+      ],
+      edges: [
+        {from: "inbound", port: "next", to: "desk"},
+        {from: "desk", port: "no_answer", to: "bye"},
+        {from: "desk", port: "busy", to: "bye"},
+        {from: "desk", port: "unavailable", to: "bye"}
+      ]}}')" | jq -e '.validation.issues == []' >/dev/null || fail "the flow for $1 does not validate"
+    api_call POST "/flows/$flow_id/publish" '{"revision": 2}' | jq -e '.result == "published"' >/dev/null ||
+      fail "the flow for $1 was not published"
+    phone="$(sipp_detached -sf /scenarios/phone_answers_uas.xml \
+      -i "$3" -p "$4" -mi "$3" -mp "$5" -m 1 -timeout 120s)"
+    call_id="cluster-contact-$1-$(date +%s%N)@example.invalid"
+    sipp -sf /scenarios/invite_contact_answered_uac.xml -i "$carrier_address" -p 5099 \
+      -mi "$carrier_address" -mp 6099 -s "$1" -key request_uri "sip:$1@${held_contact#*@}" \
+      -cid_str "$call_id" -m 1 -timeout 60s -timeout_error "$contact_target" >"$work/sipp-contact-$1.log" 2>&1 || {
+      tail -n 40 "$work/sipp-contact-$1.log" >&2
+      sip_log second | tail -n 30 >&2
+      fail "the carrier's call to the tokened Contact (sip:$1@${held_contact#*@}) was not answered"
+    }
+    phone_passed "$phone" "$6"
+  }
+  first_hops_before="$(metric first "$first_address" 'siphon_pbx_calls_ended_total{outcome="cluster_hop"}')"
+  [ -n "$first_hops_before" ] || fail "the first node serves no hop counter"
+  contact_call +15550115 202 "$second_address" 5081 6081 \
+    "202 answers a carrier call to the tokened Contact, on the node that owns the trunk"
+  contact_call +15550116 201 "$first_address" 5071 6071 \
+    "201 answers a carrier call to the tokened Contact, rung over a hop from the node that owns the trunk"
+  first_hops_after="$(metric first "$first_address" 'siphon_pbx_calls_ended_total{outcome="cluster_hop"}')"
+  [ "$((first_hops_after - first_hops_before))" -ge 1 ] ||
+    fail "the first node served no hop for the call to 201 (hops $first_hops_before -> $first_hops_after)"
+  step "a carrier's call to the tokened Contact is answered on the owning node and across a hop: passed"
   read -r _ _ registered_call_id registered_cseq < <(carrier_registers 0 | awk '$1 > 0 && $2 == "ok"' | tail -n 1)
   [ -n "${registered_call_id:-}" ] || fail "carrier $trunk_index never accepted the second node's registration"
   [ "$(carrier_registers 0 | awk -v id="$registered_call_id" '$1 == 0 && $3 == id' | wc -l)" = 0 ] ||
@@ -1240,7 +1356,7 @@ if [ "$registrar_mode" = valkey ]; then
   }
   read -r _ _ wildcard_call_id wildcard_cseq observed_via observed_contact <<<"$accepted_line"
   printf '   (the carrier saw Via sent-by %s, Contact %s)\n' "$observed_via" "$observed_contact"
-  # THE ASSERTION THAT GOES RED FIRST ON siphon-sip 1.18.0, which sends 0.0.0.0:5060 here: the advertised
+  # THE ASSERTION THAT WENT RED ON siphon-sip 1.18.0, which sent 0.0.0.0:5060 here (fixed in 1.19.1): the advertised
   # address is what a registrant must put in its Via and Contact (RFC 3261 sections 18.2.1 and 10.2), and a
   # recorded binding that carries the wildcard cannot be told from another node's.
   [ "$observed_via" = "$advertised_sent_by" ] || {
@@ -1254,6 +1370,10 @@ if [ "$registrar_mode" = valkey ]; then
       fail "the REGISTER's Contact is $observed_contact, not at the advertised address with the listener's port ($advertised_sent_by)"
       ;;
   esac
+  # The same node and AoR as in T1, after two restarts and on another address: the same token. It names the node,
+  # not the socket, so a binding stays recognisably its own whatever the node is bound to.
+  [ "$(rnode_of "$observed_contact")" = "$moved_second_token" ] ||
+    fail "the wildcard-bound node's Contact $observed_contact does not carry its rnode from T1 ($moved_second_token)"
   # The record siphon-sip keeps for its restart holds that same Contact, so the clean-up has it to send.
   wildcard_recorded=""
   for _ in $(seq 60); do

@@ -317,7 +317,8 @@ jobs:
   # The same two nodes with siphon-sip's registrar in one Valkey over TLS, with a password and a private CA
   # (docker-compose.redis.yml): each node's bindings under its own prefix, the cross-node ring unchanged, and
   # a restarted siphon-sip ringing a phone from the binding it restored, and a siphon-sip killed outright
-  # clearing its trunk's binding at the carrier when it restarts. The job above runs the same restart
+  # clearing its trunk's binding at the carrier when it restarts, wildcard-bound too, and a carrier calling the
+  # tokened Contact. The job above runs the same restart
   # with the registrar in memory, as the control.
   cluster-valkey:
     name: two nodes on one Valkey (registrar store)
