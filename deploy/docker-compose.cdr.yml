@@ -1,0 +1,41 @@
+# Call detail records: an opt-in layer that has siphon-sip write one JSON line per call to a directory on
+# the host, and optionally POST the same records to a collector.
+#
+# Add it to the telephony shape, in any position:
+#
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.telephony.yml:docker-compose.cdr.yml
+#
+#   SIPHON_PBX_CDR_DIR              an absolute path to a directory on the host. Required here. Mounted
+#                                   into siphon-sip at the same path, so the path given is the path
+#                                   written: siphon-sip appends to <dir>/cdr.jsonl.
+#   SIPHON_PBX_CDR_ROTATE_SIZE_MB   rename the file out of the way at this size in MB (<path>.<UTC
+#                                   timestamp>); siphon-sip never deletes one, so retention is yours (a
+#                                   shipper, or logrotate). 0 turns rotation off. Default 100.
+#   SIPHON_PBX_CDR_HTTP_URL         also POST every record to this http:// or https:// collector.
+#   SIPHON_PBX_CDR_HTTP_TOKEN_FILE  an absolute path to a file holding the collector's bearer token.
+#                                   Only with the URL.
+#
+# Only init-telephony reads any of it. It renders the cdr block, with the token spliced into
+# `auth_header` (siphon-sip takes a literal or an environment expansion there and nothing that reads a
+# file), into siphon-sip's configuration, which is written readable by its owner alone on a volume only
+# siphon-sip mounts. The token is never in an environment variable, a compose file or a command line.
+#
+# **Without this layer** no `cdr` block is rendered and siphon-sip writes no records, exactly as before.
+# docs/architecture.md ("Logs and call detail records") lists the fields and how a record joins the call
+# history.
+
+services:
+  init-telephony:
+    environment:
+      SIPHON_PBX_CDR_DIR: ${SIPHON_PBX_CDR_DIR:?set SIPHON_PBX_CDR_DIR to the host directory siphon-sip writes call detail records in}
+      SIPHON_PBX_CDR_ROTATE_SIZE_MB: ${SIPHON_PBX_CDR_ROTATE_SIZE_MB:-}
+      SIPHON_PBX_CDR_HTTP_URL: ${SIPHON_PBX_CDR_HTTP_URL:-}
+      # The container's path when a token file is named, so unset stays unset. See the mount below.
+      SIPHON_PBX_CDR_HTTP_TOKEN_FILE: ${SIPHON_PBX_CDR_HTTP_TOKEN_FILE:+/run/cdr_http_token}
+    volumes:
+      # Read-only, and /dev/null when no token file is named, which is an empty file the variable above
+      # never points at.
+      - ${SIPHON_PBX_CDR_HTTP_TOKEN_FILE:-/dev/null}:/run/cdr_http_token:ro
+  siphon-sip:
+    volumes:
+      - ${SIPHON_PBX_CDR_DIR:?set SIPHON_PBX_CDR_DIR to the host directory siphon-sip writes call detail records in}:${SIPHON_PBX_CDR_DIR}

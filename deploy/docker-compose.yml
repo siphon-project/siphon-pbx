@@ -137,6 +137,10 @@ services:
       # request from anywhere else is from the address that connected, whatever header it carries.
       SIPHON_PBX_TRUSTED_PROXIES: ${SIPHON_PBX_TRUSTED_PROXIES:-}
       RUST_LOG: ${RUST_LOG:-info}
+      # How siphon-pbx writes its log: `pretty` (the default, and what blank means) or `json`, one object
+      # per line with no colour codes, for a log shipper. The telephony layer's init-telephony reads the
+      # same variable and renders it as siphon-sip's log.format. Anything else stops the start.
+      SIPHON_PBX_LOG_FORMAT: ${SIPHON_PBX_LOG_FORMAT:-}
     ports:
       - "${SIPHON_PBX_PORT:-8080}:8080"
       - "${SIPHON_PBX_HEP_PORT:-9060}:9060/udp"

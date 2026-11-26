@@ -439,6 +439,65 @@ configuration and never connects to it.
   does not retry, and its readiness does not change, so that node has no durability until its siphon-sip
   is restarted with the server reachable.
 
+### Logs and call detail records for a log shipper
+
+One variable, `SIPHON_PBX_LOG_FORMAT`, chooses how the engines write their log: `pretty` (the default, and
+what unset or blank mean) or `json`, one object per line with no colour codes. Any other value stops the
+start with an error naming it, because a typo that fell back to `pretty` would be found when the shipper's
+parser failed.
+
+| Process | What `json` does | Where it is applied |
+| --- | --- | --- |
+| siphon-pbx | a JSON `fmt` layer on stdout: `timestamp`, `level`, `target`, `fields` (the message is `fields.message`), `span` and `spans` | the process, at start |
+| siphon-sip | `log.format: json` in the rendered `siphon.yaml`; `pretty` renders no `log` block, so the file of a deployment that never set the knob is byte for byte what it was | init-telephony; applied on a restart, which apply-telephony does |
+| siphon-rtp | nothing: **it has no JSON option** at the pinned version (0.23.0) or at 0.29.0, the newest tag. Its `init_tracing` installs the plain `fmt` subscriber and takes no flag, config key or variable for the format. Its lines stay text until that is added upstream | |
+
+The console's log view is unchanged either way: siphon-pbx's in-memory ring is a separate layer that sees
+the same events, and siphon-sip's retained log is read over its admin API, which does not depend on its
+console format. Of the other containers, only siphon-pbx's own image is covered: the voice runtime writes
+`asctime level name message` text, Postgres and Prometheus write their own text, and Caddy keeps its default.
+The one-shots (`init-*`, `apply-telephony`, the `apply` commands) print plain lines to stdout and stderr and are
+not log streams.
+
+**Call detail records** come from siphon-sip's own `cdr` block, enabled by the layer
+`deploy/docker-compose.cdr.yml` (without it no block is rendered and no record is written):
+
+- `SIPHON_PBX_CDR_DIR`, an absolute host directory, mounted into siphon-sip at the same path. siphon-sip
+  appends one JSON object per line to `<dir>/cdr.jsonl`.
+- `SIPHON_PBX_CDR_ROTATE_SIZE_MB` (default 100, siphon-sip's own): the file is renamed to
+  `cdr.jsonl.<UTC timestamp>` at that size, and siphon-sip never deletes a rotated file, so retention is the
+  shipper's or logrotate's. `0` turns rotation off.
+- `SIPHON_PBX_CDR_HTTP_URL` adds a second sink that POSTs every record to a collector, and
+  `SIPHON_PBX_CDR_HTTP_TOKEN_FILE` names a file holding its bearer token. The sinks are independent in
+  siphon-sip (each has its own channel), so a collector that is down does not cost the file copy a record.
+  A collector URL or token file without a directory, an unreadable or empty token file and a rotation size
+  that is no number all stop init-telephony rather than being skipped.
+
+The token cannot be kept out of the rendered file: siphon-sip's `auth_header` takes a literal or an
+environment expansion and nothing that reads a file. The least-bad choice is the literal, written into
+`siphon.yaml`, which init-telephony writes readable by its owner alone on a volume only siphon-sip mounts,
+exactly where the control token and the engine secret already are. The alternative, an environment variable
+on siphon-sip, would put it in `docker inspect` and in every process's environment. It is never in a compose
+file, an environment variable of any service or a command line.
+
+`auto_emit` is on, so every call siphon-sip takes through the control plane writes a record (answered, failed,
+cancelled and refused calls alike), and no script has to. REGISTER events are not recorded. The fields of a
+call's record, from siphon-sip's `Cdr` (v1.17.0): `timestamp`, `call_id`, `from_uri`, `to_uri`, `ruri`,
+`method`, `response_code`, `timestamp_start`, `timestamp_answer`, `timestamp_end`, `duration_secs` (answer to
+end, 0 if unanswered), `source_ip`, `destination_ip`, `transport`, `user_agent`, `auth_user`,
+`disconnect_initiator` (`caller`, `callee`, `timeout`, `error`) and `sip_reason`, plus `rf_session_id` and
+`rf_result_code` when Rf accounting is on (it is not here). A refused call adds `refusal_scope`,
+`refusal_reason` and, for a gateway group, `gateway_group`. When the media engine reports a call's summary a
+second record with `method: MEDIA` is written under the same `call_id`, carrying `media_reason`,
+`media_duration_ms` and per-leg `near_*` / `far_*` fields (tag, codec, addresses, payload type). Filter on
+`method` to count calls.
+
+**The join with siphon-pbx's call history is the SIP Call-ID.** A record's `call_id` is the Call-ID of the INVITE
+siphon-sip received, and that is what the call history keeps as `sip_call_id` (`GET /calls?call_id=` takes it).
+siphon-pbx's own row id is not in the record, and nothing needs it: a Call-ID names one call. A leg siphon-pbx
+places itself (a ring, a transfer, a call back) is its own dialog under a Call-ID siphon-sip generated, with
+its own record, and the call history lists it under the call as a leg with that Call-ID.
+
 ### The telephony stack
 
 siphon-sip, siphon-rtp and siphon-pbx share one network namespace and reach each other on loopback:

@@ -61,6 +61,7 @@ pub mod linphone;
 pub mod live_call_registry;
 pub mod live_calls;
 pub mod locale;
+pub mod logging;
 pub mod mail;
 pub mod mailboxes;
 pub mod message_waiting;

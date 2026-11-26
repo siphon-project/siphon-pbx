@@ -438,7 +438,60 @@ pub struct Telephony {
     /// `recording_dir`; each accepted SIPREC session is recorded into a directory of its own beneath it,
     /// which siphon-pbx names in its `accept`.
     pub recordings_dir: String,
+    /// How siphon-sip writes its log lines, from `SIPHON_PBX_LOG_FORMAT` (see [`crate::logging`]). `Json`
+    /// renders `log.format: json`; `Pretty` renders no `log` block at all, which is the file every release
+    /// before this one wrote, so a deployment that never set the knob is not restarted by upgrading.
+    pub log_format: crate::logging::LogFormat,
+    /// Where siphon-sip writes call detail records, when the deployment keeps them. `None` renders no
+    /// `cdr` block, and siphon-sip writes none. See [`CdrSettings`].
+    pub cdr: Option<CdrSettings>,
 }
+
+/// siphon-sip's call detail records: a JSON-lines file under a directory the deployment mounts into
+/// siphon-sip, and optionally the same records POSTed to a collector.
+///
+/// Rendered as `cdr.auto_emit: true` with both sinks in `cdr.backends`, so each record goes to the file
+/// and to the collector, and a collector that is down or slow costs the file copy nothing (each sink has
+/// its own channel in siphon-sip). The auto-emit path covers calls handed to siphon-pbx over the control
+/// plane, so no script has to write one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CdrSettings {
+    /// The absolute path of the directory siphon-sip writes [`CDR_FILE_NAME`] in, as siphon-sip sees it.
+    pub directory: String,
+    /// Rename the file out of the way once it reaches this size, in MB. siphon-sip never deletes a rotated
+    /// file (`<path>.<UTC timestamp>`): retention belongs to whatever ships them. `0` turns rotation off.
+    pub rotate_size_mb: u64,
+    /// A collector the records are also POSTed to, when the deployment has one.
+    pub http: Option<CdrCollector>,
+}
+
+/// An HTTP collector for call detail records.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CdrCollector {
+    /// `http://` or `https://`, the endpoint a record is POSTed to.
+    pub url: String,
+    /// The `Authorization` header value siphon-sip presents (`Bearer <token>`), when the collector wants
+    /// one. It reaches the rendered file in the clear, because siphon-sip's `auth_header` takes a literal
+    /// or an environment expansion and nothing that reads a file; that file is written readable by its
+    /// owner alone, on a volume only siphon-sip mounts, like the control token beside it.
+    pub auth_header: Option<String>,
+}
+
+impl std::fmt::Debug for CdrCollector {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CdrCollector")
+            .field("url", &self.url)
+            .field(
+                "auth_header",
+                &self.auth_header.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+/// The file siphon-sip writes call detail records to, inside [`CdrSettings::directory`].
+pub const CDR_FILE_NAME: &str = "cdr.jsonl";
 
 /// A Redis or Valkey siphon-sip keeps its registrar (and its presence subscriptions, which follow the
 /// registrar's target) in.
@@ -608,6 +661,18 @@ pub enum RenderError {
         "the cluster listener \"{value}\" is not an address and a port siphon-sip can bind; give the node's cluster address with the SIP port, such as 198.51.100.7:5060"
     )]
     ClusterListen { value: String },
+    #[error(
+        "the CDR directory {value:?} is not one siphon-sip can write call detail records in: {reason}. Name an absolute path, the directory the deployment mounts into siphon-sip"
+    )]
+    CdrDirectory { value: String, reason: &'static str },
+    #[error(
+        "the CDR collector URL {value:?} is not one siphon-sip can POST to: {reason}. Give an http:// or https:// URL"
+    )]
+    CdrCollectorUrl { value: String, reason: &'static str },
+    #[error(
+        "the CDR collector's token has a control character in it, so it cannot be a header value; the token is not repeated here"
+    )]
+    CdrCollectorToken,
     #[error(
         "the Teams signalling network \"{value}\" is not a usable CIDR: siphon-sip would drop it from its exemptions without a word, so Microsoft's proxies would be scored like strangers"
     )]
@@ -1045,6 +1110,12 @@ struct Document<'a> {
     session_timer: SessionTimer,
     tracing: Tracing<'a>,
     metrics: Metrics<'a>,
+    /// Absent unless the deployment asked for JSON lines. See [`Log`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    log: Option<Log>,
+    /// Absent unless the deployment keeps call detail records. See [`CdrSettings`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cdr: Option<Cdr<'a>>,
     admin: Admin<'a>,
     security: Security<'a>,
     extensions: Extensions,
@@ -2092,6 +2163,36 @@ struct Hep<'a> {
     transport: &'static str,
 }
 
+/// siphon-sip's `log:` block. Rendered only for `json`: `pretty` is siphon-sip's own default, and writing
+/// it out would change the file of every deployment that never set the knob.
+#[derive(Serialize)]
+struct Log {
+    format: &'static str,
+}
+
+/// siphon-sip's `cdr:` block: enabled, with the auto-emit path on so every call it takes through the
+/// control plane writes a record, and one entry in `backends` per sink.
+#[derive(Serialize)]
+struct Cdr<'a> {
+    enabled: bool,
+    auto_emit: bool,
+    backends: Vec<CdrSink<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum CdrSink<'a> {
+    File {
+        path: String,
+        rotate_size_mb: u64,
+    },
+    Http {
+        url: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        auth_header: Option<&'a str>,
+    },
+}
+
 #[derive(Serialize)]
 struct Metrics<'a> {
     prometheus: Prometheus<'a>,
@@ -2199,6 +2300,72 @@ struct AdminCapture {
     enabled: bool,
 }
 
+/// The `cdr:` block for `settings`, or why siphon-sip could not be given it.
+fn cdr_block(settings: &CdrSettings) -> Result<Cdr<'_>, RenderError> {
+    let directory = settings.directory.trim_end_matches('/');
+    let directory_fault = if !directory.starts_with('/') {
+        Some("it is not an absolute path")
+    } else if directory
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control())
+    {
+        Some("it has whitespace or a control character in it")
+    } else if directory.split('/').any(|part| part == "..") {
+        Some("it climbs out of its directory with \"..\"")
+    } else {
+        None
+    };
+    // "/" alone trims to nothing, which would write the file at the root of the container.
+    let directory_fault = directory_fault.or(directory.is_empty().then_some("it is the root"));
+    if let Some(reason) = directory_fault {
+        return Err(RenderError::CdrDirectory {
+            value: settings.directory.clone(),
+            reason,
+        });
+    }
+    let mut backends = vec![CdrSink::File {
+        path: format!("{directory}/{CDR_FILE_NAME}"),
+        rotate_size_mb: settings.rotate_size_mb,
+    }];
+    if let Some(collector) = &settings.http {
+        let url = collector.url.as_str();
+        let url_fault = if !(url.starts_with("http://") || url.starts_with("https://")) {
+            Some("it is not an http:// or https:// URL")
+        } else if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            Some("it has whitespace or a control character in it")
+        } else if url
+            .split_once("://")
+            .is_some_and(|(_, rest)| rest.is_empty())
+        {
+            Some("it names no host")
+        } else {
+            None
+        };
+        if let Some(reason) = url_fault {
+            return Err(RenderError::CdrCollectorUrl {
+                value: collector.url.clone(),
+                reason,
+            });
+        }
+        if collector
+            .auth_header
+            .as_deref()
+            .is_some_and(|header| header.chars().any(char::is_control))
+        {
+            return Err(RenderError::CdrCollectorToken);
+        }
+        backends.push(CdrSink::Http {
+            url,
+            auth_header: collector.auth_header.as_deref(),
+        });
+    }
+    Ok(Cdr {
+        enabled: true,
+        auto_emit: true,
+        backends,
+    })
+}
+
 /// Render siphon-sip's configuration.
 pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
     let mut fields: Vec<(&'static str, &str)> = vec![
@@ -2242,6 +2409,15 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
     if let Some(key) = apiban_api_key {
         fields.push(("APIBAN key", key));
     }
+    if let Some(cdr) = &telephony.cdr {
+        fields.push(("CDR directory", &cdr.directory));
+        if let Some(collector) = &cdr.http {
+            fields.push(("CDR collector URL", &collector.url));
+            if let Some(header) = &collector.auth_header {
+                fields.push(("CDR collector token", header));
+            }
+        }
+    }
     if let Some(teams) = &telephony.teams {
         fields.push(("Teams listen address", &teams.listen));
         fields.push(("Teams SBC FQDN", &teams.fqdn));
@@ -2280,6 +2456,7 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
     if telephony.admin_token.trim().is_empty() {
         return Err(RenderError::NoAdminToken);
     }
+    let cdr = telephony.cdr.as_ref().map(cdr_block).transpose()?;
     let redis = telephony
         .registrar_store
         .as_ref()
@@ -2616,6 +2793,9 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
                 path: "/metrics",
             },
         },
+        log: (telephony.log_format == crate::logging::LogFormat::Json)
+            .then_some(Log { format: "json" }),
+        cdr,
         admin: Admin {
             listen: &telephony.admin_listen,
             auth: AdminAuth {
@@ -2704,6 +2884,8 @@ mod tests {
             cluster_listen: None,
             registrar_store: None,
             recordings_dir: "/recordings".to_owned(),
+            log_format: crate::logging::LogFormat::Pretty,
+            cdr: None,
         }
     }
 
@@ -5593,5 +5775,167 @@ mod tests {
             check_redis_url("rediss+sentinel://198.51.100.20/primary/2"),
             Ok(RedisScheme::SentinelTls)
         );
+    }
+    fn keys(value: &Value) -> Vec<&str> {
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .expect("a mapping")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    fn with_cdr(http: Option<CdrCollector>) -> Telephony {
+        Telephony {
+            cdr: Some(CdrSettings {
+                directory: "/var/log/siphon-cdr".to_owned(),
+                rotate_size_mb: 250,
+                http,
+            }),
+            ..telephony()
+        }
+    }
+
+    #[test]
+    fn json_logs_render_exactly_log_format_json_and_nothing_else_in_that_block() {
+        let config = parse(&Telephony {
+            log_format: crate::logging::LogFormat::Json,
+            ..telephony()
+        });
+        assert_eq!(keys(&config["log"]), vec!["format"]);
+        assert_eq!(text(&config["log"]["format"]), "json");
+    }
+
+    #[test]
+    fn pretty_logs_render_no_log_block_so_an_upgrade_leaves_the_file_as_it_was() {
+        // Pretty is siphon-sip's own default. Rendering it would change the file of every deployment that
+        // never set the knob, and siphon-sip would be restarted onto it for nothing.
+        let pretty = render(&telephony()).expect("render");
+        assert!(!pretty.contains("\nlog:"), "{pretty}");
+        assert!(!pretty.contains("\ncdr:"), "{pretty}");
+        let json = render(&Telephony {
+            log_format: crate::logging::LogFormat::Json,
+            ..telephony()
+        })
+        .expect("render");
+        // The positive control: the block really is what the json setting adds.
+        assert!(json.contains("\nlog:"), "{json}");
+        let without_log = json.replacen("log:\n  format: json\n", "", 1);
+        assert_eq!(without_log, pretty);
+    }
+
+    #[test]
+    fn a_cdr_directory_renders_an_enabled_auto_emitting_file_sink_and_nothing_else() {
+        let config = parse(&with_cdr(None));
+        let cdr = &config["cdr"];
+        assert_eq!(keys(cdr), vec!["auto_emit", "backends", "enabled"]);
+        assert_eq!(cdr["enabled"].as_bool(), Some(true));
+        assert_eq!(cdr["auto_emit"].as_bool(), Some(true));
+        let sinks = cdr["backends"].as_array().expect("backends");
+        assert_eq!(sinks.len(), 1);
+        assert_eq!(keys(&sinks[0]), vec!["path", "rotate_size_mb", "type"]);
+        assert_eq!(text(&sinks[0]["type"]), "file");
+        assert_eq!(text(&sinks[0]["path"]), "/var/log/siphon-cdr/cdr.jsonl");
+        assert_eq!(sinks[0]["rotate_size_mb"].as_u64(), Some(250));
+    }
+
+    #[test]
+    fn a_collector_is_a_second_sink_and_a_trailing_slash_on_the_directory_is_harmless() {
+        let mut telephony = with_cdr(Some(CdrCollector {
+            url: "https://collector.example.com/v1/cdr".to_owned(),
+            auth_header: Some("Bearer fake-collector-token".to_owned()),
+        }));
+        if let Some(cdr) = telephony.cdr.as_mut() {
+            cdr.directory = "/var/log/siphon-cdr/".to_owned();
+        }
+        let config = parse(&telephony);
+        let sinks = config["cdr"]["backends"].as_array().expect("backends");
+        assert_eq!(sinks.len(), 2);
+        assert_eq!(text(&sinks[0]["path"]), "/var/log/siphon-cdr/cdr.jsonl");
+        assert_eq!(keys(&sinks[1]), vec!["auth_header", "type", "url"]);
+        assert_eq!(text(&sinks[1]["type"]), "http");
+        assert_eq!(
+            text(&sinks[1]["url"]),
+            "https://collector.example.com/v1/cdr"
+        );
+        assert_eq!(
+            text(&sinks[1]["auth_header"]),
+            "Bearer fake-collector-token"
+        );
+    }
+
+    #[test]
+    fn a_collector_with_no_token_renders_no_auth_header() {
+        let config = parse(&with_cdr(Some(CdrCollector {
+            url: "http://collector.example.com/cdr".to_owned(),
+            auth_header: None,
+        })));
+        let sink = &config["cdr"]["backends"][1];
+        assert_eq!(keys(sink), vec!["type", "url"]);
+    }
+
+    #[test]
+    fn a_cdr_setting_siphon_sip_could_not_use_stops_the_render() {
+        for directory in ["relative/dir", "", "/", "/var/../etc", "/a b", "/a\nb"] {
+            let result = render(&Telephony {
+                cdr: Some(CdrSettings {
+                    directory: directory.to_owned(),
+                    rotate_size_mb: 100,
+                    http: None,
+                }),
+                ..telephony()
+            });
+            assert!(
+                matches!(result, Err(RenderError::CdrDirectory { .. })),
+                "{directory:?}: {result:?}"
+            );
+        }
+        for url in [
+            "ftp://collector.example.com",
+            "collector.example.com",
+            "http://",
+            "https://a b/",
+        ] {
+            let result = render(&with_cdr(Some(CdrCollector {
+                url: url.to_owned(),
+                auth_header: None,
+            })));
+            assert!(
+                matches!(result, Err(RenderError::CdrCollectorUrl { .. })),
+                "{url:?}: {result:?}"
+            );
+        }
+        let result = render(&with_cdr(Some(CdrCollector {
+            url: "https://collector.example.com/cdr".to_owned(),
+            auth_header: Some("Bearer a\nb".to_owned()),
+        })));
+        assert_eq!(result, Err(RenderError::CdrCollectorToken));
+        // The positive control: the same settings, valid, render.
+        assert!(render(&with_cdr(None)).is_ok());
+    }
+
+    #[test]
+    fn a_cdr_value_that_siphon_sip_would_expand_from_its_environment_is_refused() {
+        let result = render(&with_cdr(Some(CdrCollector {
+            url: "https://collector.example.com/cdr".to_owned(),
+            auth_header: Some("Bearer ${HOME}".to_owned()),
+        })));
+        assert_eq!(
+            result,
+            Err(RenderError::Expansion {
+                field: "CDR collector token"
+            })
+        );
+    }
+
+    #[test]
+    fn the_collector_token_is_never_printed_by_debug() {
+        let collector = CdrCollector {
+            url: "https://collector.example.com/cdr".to_owned(),
+            auth_header: Some("Bearer fake-collector-token".to_owned()),
+        };
+        assert!(!format!("{collector:?}").contains("fake-collector-token"));
     }
 }

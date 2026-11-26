@@ -10,7 +10,7 @@ How to read an entry:
   different defaults, both are given: the compose one is what a `docker compose` deployment gets.
 - **Layers** are the files under `deploy/` that pass or use it. `base` is `docker-compose.yml`,
   `telephony` is `docker-compose.telephony.yml`, `tls` is `docker-compose.tls.yml`, `host` is
-  `docker-compose.host.yml`, `tls-host`, `teams`, `voice` and `geoip` likewise. "None" means no layer passes it:
+  `docker-compose.host.yml`, `tls-host`, `teams`, `voice`, `geoip`, `redis` and `cdr` likewise. "None" means no layer passes it:
   set it in a YAML file named by `SIPHON_PBX_CONFIG`, or in an override file of your own.
 - **Read by** is the service (and, inside it, the program) that acts on it.
 - **On change** is what has to happen before a new value takes effect. Run `docker compose up -d` in every
@@ -418,6 +418,39 @@ The APIBAN community blocklist's key. Set, siphon-sip polls the feed and refuses
 configured carriers are never refused by it. One key for the whole machine.
 - Default: unset (no `security.apiban` block). Layers: telephony. Read by: init-telephony. On change:
   siphon-sip re-render (a reload).
+
+### `SIPHON_PBX_LOG_FORMAT`
+How the engines write their log: `pretty` or `json` (one object per line, no colour codes, for a log shipper).
+Case does not matter. Blank is `pretty`; any other value stops the start. siphon-pbx installs the matching
+layer on stdout, and init-telephony renders `log.format: json` into siphon-sip's configuration (`pretty`
+renders no `log` block). siphon-rtp has no such option and stays text. docs/architecture.md, "Logs and call
+detail records for a log shipper".
+- Default: `pretty`. Layers: base, telephony. Read by: siphon-pbx and init-telephony. On change: siphon-pbx
+  restarts, and siphon-sip restarts.
+
+### `SIPHON_PBX_CDR_DIR`
+An absolute path to a directory on the host where siphon-sip writes call detail records (`cdr.jsonl`, JSON
+lines). The cdr layer mounts it into siphon-sip at the same path and requires it. Unset (no layer), siphon-sip
+keeps no records and no `cdr` block is rendered.
+- Default: unset. Layers: cdr. Read by: init-telephony, docker compose. On change: siphon-sip restarts.
+
+### `SIPHON_PBX_CDR_ROTATE_SIZE_MB`
+The size in megabytes at which siphon-sip renames the record file to `cdr.jsonl.<UTC timestamp>`. It never
+deletes a rotated file. `0` turns rotation off. Blank is the default. Only with `SIPHON_PBX_CDR_DIR`.
+- Default: `100` (siphon-sip's own). Layers: cdr. Read by: init-telephony. On change: siphon-sip restarts.
+
+### `SIPHON_PBX_CDR_HTTP_URL`
+An `http://` or `https://` collector every record is also POSTed to, beside the file. Blank is unset. Only
+with `SIPHON_PBX_CDR_DIR`.
+- Default: unset. Layers: cdr. Read by: init-telephony. On change: siphon-sip restarts.
+
+### `SIPHON_PBX_CDR_HTTP_TOKEN_FILE`
+A file on the host holding the collector's bearer token. The cdr layer mounts it read-only into init-telephony
+only, which writes `Bearer <token>` into siphon-sip's configuration (a file only siphon-sip reads, readable by
+its owner alone), because siphon-sip's `auth_header` takes no file. An empty or unreadable file stops
+startup. Blank is unset. Only with `SIPHON_PBX_CDR_HTTP_URL`.
+- Default: unset (no `Authorization` header). Layers: cdr. Read by: init-telephony. On change: siphon-sip
+  restarts.
 
 ### `SIPHON_PBX_CONTROL_URL`
 siphon-sip's control-plane WebSocket, `ws://` or `wss://`. Unset, the API, the UI and capture work and no

@@ -37,6 +37,7 @@ HOST = ["docker-compose.host.yml"]
 TLS_HOST = ["docker-compose.tls-host.yml"]
 VOICE_HOST = ["docker-compose.voice-host.yml"]
 TEAMS = ["docker-compose.teams.yml"]
+CDR = ["docker-compose.cdr.yml"]
 
 # Every combination the layers' own headers document, in the order they document.
 PUBLISHED = {
@@ -79,8 +80,10 @@ HAVE_DOCKER = shutil.which("docker") is not None
 IN_CI = os.environ.get("CI") == "true"
 
 
-def config(files):
-    """The project those layers resolve to, every profile included, or the error compose gave."""
+def config(files, extra=None):
+    """The project those layers resolve to, every profile included, or the error compose gave.
+
+    `extra` is more environment for the one call, for a layer that has settings of its own."""
     command = ["docker", "compose", "--project-directory", str(DEPLOY), "--profile", "*"]
     for name in files:
         command += ["-f", str(DEPLOY / name)]
@@ -90,6 +93,7 @@ def config(files):
     for name in TEAMS_VARIABLES:
         environment.pop(name, None)
     environment.update(LAYER_ENVIRONMENT)
+    environment.update(extra or {})
     # So the voice-runtime's build context is not resolved against a variable the caller happens to set.
     environment.pop("COMPOSE_FILE", None)
     result = subprocess.run(
@@ -122,8 +126,8 @@ def mapped_names(service):
 
 @unittest.skipUnless(HAVE_DOCKER or IN_CI, "docker is not on this machine")
 class Layers(unittest.TestCase):
-    def load(self, label, files):
-        status, stdout, stderr = config(files)
+    def load(self, label, files, extra=None):
+        status, stdout, stderr = config(files, extra)
         self.assertEqual(status, 0, f"{label} does not load: {stderr.strip()}")
         return json.loads(stdout)
 
@@ -330,6 +334,81 @@ class Layers(unittest.TestCase):
         caddy_environment = project["services"]["caddy"]["environment"]
         self.assertEqual(caddy_environment["SIPHON_PBX_SIP_WS_UPSTREAM_PORT"], "5080")
         self.assertEqual(caddy_environment["SIPHON_PBX_SIP_TLS_UPSTREAM_PORT"], "5062")
+
+    def test_the_log_format_reaches_siphon_pbx_and_init_telephony_in_every_shape(self):
+        # One knob, two readers: siphon-pbx installs the layer and init-telephony renders siphon-sip's
+        # log.format. A reader left out would log in a format of its own.
+        for label, files in {**PUBLISHED, **HOST_NAMESPACE}.items():
+            project = self.load(label, files, {"SIPHON_PBX_LOG_FORMAT": "json"})
+            for name in ["siphon-pbx", "init-telephony"]:
+                with self.subTest(layers=label, service=name):
+                    environment = project["services"][name]["environment"]
+                    self.assertEqual(environment["SIPHON_PBX_LOG_FORMAT"], "json")
+        project = self.load("telephony", BASE)
+        self.assertEqual(project["services"]["siphon-pbx"]["environment"]["SIPHON_PBX_LOG_FORMAT"], "")
+
+    def test_no_service_hears_of_call_records_without_the_cdr_layer(self):
+        extra = {"SIPHON_PBX_CDR_DIR": "/srv/cdr"}
+        for label, files in {**PUBLISHED, **HOST_NAMESPACE}.items():
+            project = self.load(label, files, extra)
+            for name, service in project["services"].items():
+                with self.subTest(layers=label, service=name):
+                    environment = service.get("environment") or {}
+                    self.assertFalse([v for v in environment if v.startswith("SIPHON_PBX_CDR_")])
+                    targets = [volume.get("target") for volume in service.get("volumes") or []]
+                    self.assertNotIn("/srv/cdr", targets)
+
+    def test_the_cdr_layer_needs_its_directory_and_mounts_it_into_siphon_sip_at_the_same_path(self):
+        status, _, stderr = config(BASE + CDR)
+        self.assertNotEqual(status, 0, "the layer loaded with no SIPHON_PBX_CDR_DIR")
+        self.assertIn("SIPHON_PBX_CDR_DIR", stderr)
+        # The positive control for the refusal above: named, it loads.
+        extra = {
+            "SIPHON_PBX_CDR_DIR": "/srv/cdr",
+            "SIPHON_PBX_CDR_ROTATE_SIZE_MB": "250",
+            "SIPHON_PBX_CDR_HTTP_URL": "https://collector.example.com/cdr",
+        }
+        project = self.load("telephony+cdr", BASE + CDR, extra)
+        services = project["services"]
+        mounts = [
+            (volume.get("source"), volume.get("target"), volume.get("read_only", False))
+            for volume in services["siphon-sip"].get("volumes") or []
+        ]
+        self.assertIn(("/srv/cdr", "/srv/cdr", False), mounts)
+        environment = services["init-telephony"]["environment"]
+        self.assertEqual(environment["SIPHON_PBX_CDR_DIR"], "/srv/cdr")
+        self.assertEqual(environment["SIPHON_PBX_CDR_ROTATE_SIZE_MB"], "250")
+        self.assertEqual(environment["SIPHON_PBX_CDR_HTTP_URL"], "https://collector.example.com/cdr")
+        # No token file named: the variable stays empty, so init-telephony asks for no token.
+        self.assertEqual(environment["SIPHON_PBX_CDR_HTTP_TOKEN_FILE"], "")
+
+    def test_a_named_token_file_is_mounted_read_only_into_init_telephony_and_nowhere_else(self):
+        extra = {
+            "SIPHON_PBX_CDR_DIR": "/srv/cdr",
+            "SIPHON_PBX_CDR_HTTP_URL": "https://collector.example.com/cdr",
+            "SIPHON_PBX_CDR_HTTP_TOKEN_FILE": "/srv/cdr-token",
+        }
+        project = self.load("telephony+cdr", BASE + CDR, extra)
+        services = project["services"]
+        self.assertEqual(
+            services["init-telephony"]["environment"]["SIPHON_PBX_CDR_HTTP_TOKEN_FILE"],
+            "/run/cdr_http_token",
+        )
+        for name, service in services.items():
+            sources = [volume.get("source") for volume in service.get("volumes") or []]
+            with self.subTest(service=name):
+                if name == "init-telephony":
+                    self.assertIn("/srv/cdr-token", sources)
+                else:
+                    self.assertNotIn("/srv/cdr-token", sources)
+                environment = service.get("environment") or {}
+                # The token's own text is in no environment: only the path of the file is ever passed.
+                self.assertEqual(
+                    [v for v in environment if v.startswith("SIPHON_PBX_CDR_") and v.endswith("_TOKEN")], []
+                )
+
+    def test_the_host_namespace_layer_still_loads_with_the_cdr_layer(self):
+        self.load("telephony+host+cdr", BASE + HOST + CDR, {"SIPHON_PBX_CDR_DIR": "/srv/cdr"})
 
 
 class Override(unittest.TestCase):

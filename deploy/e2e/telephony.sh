@@ -1798,6 +1798,123 @@ options_server() {
 }
 
 fi
+# Log shipping, both halves, on the stack that is already up: `up` again with SIPHON_PBX_LOG_FORMAT=json and the
+# CDR layer, which recreates siphon-pbx and restarts siphon-sip onto the file init-telephony renders, then back
+# to the stack this run started with. A step of its own rather than a stack of its own, because the knob and
+# the layer are exactly what `up` is for (the S-CSCF step does the same with its variable), and a second stack
+# would cost a cold start for what is two checks. It sits before every step that matches `name=value` fields in
+# a log, which JSON would break, and it puts the stack back as it found it, so none of them sees it.
+#
+# What it asserts is read from the containers' own stdout, not from the API: every line either process wrote
+# since it last started is one JSON object with a `level`, and the number of lines checked is printed and has to
+# be non-zero, so an empty log cannot pass. siphon-rtp is deliberately not asserted: it has no JSON option at
+# the version this stack pins (docs/architecture.md), so its lines stay text.
+if step 1 "log shipping: siphon-pbx and siphon-sip write JSON lines, and one placed call writes one CDR line that carries its Call-ID"; then
+# json_log_report <container id>: "<stdout lines> <of them JSON objects with a level>" since the process started.
+# Counted with jq over the whole text, never `grep -q`, which would SIGPIPE `docker logs` under pipefail.
+json_log_report() {
+  local container="$1" started text total valid
+  started="$(docker inspect --format '{{.State.StartedAt}}' "$container")"
+  text="$(docker logs --since "$started" "$container" 2>/dev/null)"
+  total="$(printf '%s\n' "$text" | jq -Rn '[inputs | select(. != "")] | length')"
+  valid="$(printf '%s\n' "$text" | jq -Rn \
+    '[inputs | select(. != "") | select(try (fromjson | type == "object" and has("level")) catch false)] | length')"
+  if [ "$total" != "$valid" ]; then
+    printf 'not JSON lines from %s (first five of %s):\n' "$container" "$((total - valid))" >&2
+    printf '%s\n' "$text" | jq -Rr 'select(. != "") | select((try (fromjson | type == "object" and has("level")) catch false) | not)' |
+      head -n 5 >&2 || true
+  fi
+  printf '%s %s' "$total" "$valid"
+}
+log_shipping_dir="$work/cdr"
+mkdir -p "$log_shipping_dir"
+layers+=(-f "$deploy/docker-compose.cdr.yml")
+export SIPHON_PBX_LOG_FORMAT=json SIPHON_PBX_CDR_DIR="$log_shipping_dir"
+engine_connections="$(logged siphon-sip "siphon-rtp control connection established")"
+upped="$(compose up --detach --no-build 2>&1)" || {
+  printf '%s\n' "$upped" >&2
+  fail "docker compose up failed with SIPHON_PBX_LOG_FORMAT=json and the CDR layer"
+}
+rendered="$(compose logs --no-color --no-log-prefix init-telephony | tail -n 1)"
+case "$rendered" in
+*"replaced "*) ;;
+*) fail "the up with the log format and the CDR directory did not replace siphon-sip's configuration: $rendered" ;;
+esac
+applied="$(compose logs --no-color --no-log-prefix apply-telephony | tail -n 1)"
+case "$applied" in
+*"restarted onto it"*) ;;
+*) fail "apply-telephony did not restart siphon-sip onto the log and CDR settings, which it applies only on a restart: $applied" ;;
+esac
+wait_for_logged siphon-sip "siphon-rtp control connection established" $((engine_connections + 1))
+wait_until_connected
+compose run --rm --no-deps telephony-ready || fail "the stack did not answer again with JSON logs and call records on"
+# The call whose record is asserted: answered, played to and hung up by the flow, so the CDR is written at its end.
+call_id="e2e-cdr-$run@example.invalid"
+place_answered_call +15550102 "$call_id"
+record="$(call_record "$call_id")"
+# The record the PBX keeps carries the Call-ID the CDR is keyed on: that is the join between the two.
+jq -e --arg id "$call_id" '.sip_call_id == $id' <<<"$record" >/dev/null ||
+  fail "the call history does not carry the SIP Call-ID the call was placed with: $record"
+cdr_file="$log_shipping_dir/cdr.jsonl"
+cdr_rows=""
+for _ in $(seq 40); do
+  if [ -r "$cdr_file" ]; then
+    cdr_rows="$(jq -c --arg id "$call_id" 'select(.call_id == $id and .method == "INVITE")' "$cdr_file" 2>/dev/null || true)"
+    [ -n "$cdr_rows" ] && break
+  fi
+  sleep 0.5
+done
+[ -n "$cdr_rows" ] || {
+  ls -l "$log_shipping_dir" >&2 || true
+  tail -n 5 "$cdr_file" >&2 || true
+  fail "siphon-sip wrote no call detail record for $call_id into $cdr_file"
+}
+[ "$(printf '%s\n' "$cdr_rows" | grep -c .)" = 1 ] ||
+  fail "the call $call_id has not exactly one INVITE call detail record: $cdr_rows"
+jq -e '.response_code == 200 and .timestamp_answer != null and .timestamp_end != null and (.to_uri | contains("15550102"))
+  and (.duration_secs >= 0) and (.source_ip | length > 0) and (.timestamp | length > 0)' <<<"$cdr_rows" >/dev/null ||
+  fail "the call detail record is not the answered call's: $cdr_rows"
+# Every line of the file is one JSON object with a Call-ID, and there is at least one: a file read as "all valid"
+# because it is empty would pass the comparison below by being nothing.
+cdr_lines="$(grep -c . "$cdr_file" || true)"
+cdr_valid="$(jq -c 'select(type == "object" and (.call_id | type == "string"))' "$cdr_file" | grep -c . || true)"
+[ "$cdr_lines" -ge 1 ] && [ "$cdr_lines" = "$cdr_valid" ] ||
+  fail "the call detail record file is not JSON lines: $cdr_lines lines, $cdr_valid of them records"
+printf 'call detail records: %s lines, %s of them records; the placed call is one\n' "$cdr_lines" "$cdr_valid"
+for container_service in siphon-pbx siphon-sip; do
+  report="$(json_log_report "$(compose ps --quiet "$container_service")")"
+  read -r lines valid <<<"$report"
+  printf 'JSON log lines from %s: %s checked, %s valid\n' "$container_service" "$lines" "$valid"
+  [ "$lines" -ge 1 ] || fail "$container_service wrote no stdout lines to check"
+  [ "$lines" = "$valid" ] || fail "$container_service wrote $((lines - valid)) stdout lines that are not JSON objects with a level (shown above)"
+done
+# The console's ring is a separate layer on the same events: its records are the same in either format.
+jq -e '.records | length >= 1 and any(.[]; .level == "INFO")' \
+  <<<"$(operator_call GET /operator/system/pbx/log)" >/dev/null ||
+  fail "siphon-pbx's log ring held no info record with JSON logs on"
+# The positive control for the JSON check above: siphon-rtp, which cannot write it, is seen not to be, so the
+# check is capable of failing against this stack's own output.
+rtp_lines="$(docker logs "$(compose ps --quiet siphon-rtp)" 2>&1 | grep -c . || true)"
+rtp_json="$(docker logs "$(compose ps --quiet siphon-rtp)" 2>&1 | jq -Rn \
+  '[inputs | select(try (fromjson | type == "object" and has("level")) catch false)] | length')"
+printf 'siphon-rtp: %s lines, %s JSON (text, as documented)\n' "$rtp_lines" "$rtp_json"
+[ "$rtp_lines" -gt "$rtp_json" ] || fail "siphon-rtp's lines all parse as JSON, so the check above could not have failed on text"
+# Back to the stack this run started with.
+unset SIPHON_PBX_LOG_FORMAT SIPHON_PBX_CDR_DIR
+layers=("${layers[@]:0:$((${#layers[@]} - 2))}")
+engine_connections="$(logged siphon-sip "siphon-rtp control connection established")"
+compose up --detach --no-build >/dev/null 2>&1 || fail "docker compose up failed putting the log format and the CDR layer back"
+applied="$(compose logs --no-color --no-log-prefix apply-telephony | tail -n 1)"
+case "$applied" in
+*"restarted onto it"*) ;;
+*) fail "apply-telephony did not restart siphon-sip back onto the settings without them: $applied" ;;
+esac
+wait_for_logged siphon-sip "siphon-rtp control connection established" $((engine_connections + 1))
+wait_until_connected
+compose run --rm --no-deps telephony-ready || fail "the stack did not answer again after JSON logs and call records went off"
+place_call +15550100 480 "e2e-480-after-log-shipping-$run@example.invalid"
+
+fi
 # siphon-sip reads what it calls itself from the file init-telephony renders, and since 1.15.0 it applies a
 # new value of it on `POST /admin/config/reload` without a restart. So the brand is saved through the
 # operator API the console uses and then `docker compose up` is run again, exactly as a deploy runs it:
@@ -1957,6 +2074,8 @@ fi
 if step 1 "the call log lists the calls flows took, newest first, and neither the refused nor the dropped one"; then
 expected="$(jq -cn --arg run "$run" '[
   ["e2e-480-after-rebrand-\($run)@example.invalid", "Closed line"],
+  ["e2e-480-after-log-shipping-\($run)@example.invalid", "Closed line"],
+  ["e2e-cdr-\($run)@example.invalid", "Welcome line"],
   ["e2e-480-after-sip-restart-\($run)@example.invalid", "Closed line"],
   ["e2e-480-again-\($run)@example.invalid", "Closed line"],
   ["e2e-voicemail-hangup-\($run)@example.invalid", "Voicemail line"],

@@ -52,6 +52,7 @@ mod capture;
 mod geo;
 mod init_database;
 mod log_ring;
+mod logging;
 mod one_shot;
 mod operator_token;
 mod probe;
@@ -99,7 +100,6 @@ use siphon_pbx_core::{
 };
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
-use tracing_subscriber::layer::SubscriberExt as _;
 
 const RELEASE: &str = env!("CARGO_PKG_VERSION");
 /// How long to keep trying to reach Postgres at start: a minute.
@@ -492,6 +492,13 @@ fn main() -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                 };
+            let log_shipping = match telephony::LogShipping::from_environment() {
+                Ok(log_shipping) => log_shipping,
+                Err(message) => {
+                    eprintln!("{message}");
+                    return ExitCode::FAILURE;
+                }
+            };
             match telephony::init(
                 &secrets,
                 &config,
@@ -506,6 +513,7 @@ fn main() -> ExitCode {
                 &teams,
                 cluster_address,
                 &redis,
+                &log_shipping,
             ) {
                 Ok(written) => {
                     let path = config.join(telephony::CONFIG_FILE);
@@ -629,10 +637,21 @@ fn main() -> ExitCode {
             // (the daemon chooses its path, under a root-owned directory, and `log_opt` takes no path),
             // while siphon-pbx runs as uid 10001. It sees only what the filter below admits.
             let log_ring = Arc::new(siphon_pbx_core::system::logs::LogRing::default());
-            let subscriber = tracing_subscriber::registry()
-                .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
-                .with(tracing_subscriber::fmt::layer())
-                .with(log_ring::LogRingLayer::new(Arc::clone(&log_ring)));
+            // Read before the subscriber exists, so a value that is no format stops the process here, on
+            // stderr, instead of falling back to a format the deployment did not ask for.
+            let log_format = match siphon_pbx_core::logging::LogFormat::from_environment() {
+                Ok(format) => format,
+                Err(error) => {
+                    eprintln!("{error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let subscriber = logging::subscriber(
+                log_format,
+                EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+                Arc::clone(&log_ring),
+                std::io::stdout,
+            );
             if let Err(error) = tracing::subscriber::set_global_default(subscriber) {
                 eprintln!("cannot install the log subscriber: {error}");
                 return ExitCode::FAILURE;

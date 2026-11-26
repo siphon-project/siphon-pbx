@@ -38,9 +38,10 @@ use std::path::Path;
 use siphon_pbx_core::branding::{DEFAULT_SIP_PRODUCT, check_sip_product};
 use siphon_pbx_core::config::{DEFAULT_CONTROL_APP, RedisConfig, TeamsConfig};
 use siphon_pbx_core::instances::NodeId;
+use siphon_pbx_core::logging::{LOG_FORMAT_VARIABLE, LogFormat};
 use siphon_pbx_core::siphon_sip::{
-    REDIS_CA_FILE_PREFIX, RegistrarStore, TEAMS_CERTIFICATE_FILE, TEAMS_PRIVATE_KEY_FILE, TeamsSbc,
-    Telephony, redis_ca_file_name, render,
+    CdrCollector, CdrSettings, REDIS_CA_FILE_PREFIX, RegistrarStore, TEAMS_CERTIFICATE_FILE,
+    TEAMS_PRIVATE_KEY_FILE, TeamsSbc, Telephony, redis_ca_file_name, render,
 };
 
 /// Where siphon-sip takes SIP, and serves the metrics the stack's Prometheus scrapes: every interface of
@@ -160,6 +161,118 @@ const PROXY_CIDR_VARIABLE: &str = "SIPHON_PBX_SIP_TLS_PROXY_CIDR";
 const ROUTE_TABLE: &str = "/proc/net/route";
 /// Where an operator puts the APIBAN key, when the deployment has one. See [`apiban_api_key`].
 const APIBAN_KEY_VARIABLE: &str = "SIPHON_PBX_APIBAN_KEY";
+
+/// The directory siphon-sip writes call detail records in, as siphon-sip sees it. The compose layer
+/// `docker-compose.cdr.yml` mounts the host's directory at this same path, so the path given is the path
+/// written. Unset, the deployment keeps no records and no `cdr` block is rendered.
+const CDR_DIRECTORY_VARIABLE: &str = "SIPHON_PBX_CDR_DIR";
+/// The size at which siphon-sip rotates the record file, in MB. Unset is siphon-sip's own default.
+const CDR_ROTATE_VARIABLE: &str = "SIPHON_PBX_CDR_ROTATE_SIZE_MB";
+/// A collector the records are also POSTed to.
+const CDR_HTTP_URL_VARIABLE: &str = "SIPHON_PBX_CDR_HTTP_URL";
+/// The file holding the collector's bearer token.
+const CDR_HTTP_TOKEN_FILE_VARIABLE: &str = "SIPHON_PBX_CDR_HTTP_TOKEN_FILE";
+/// siphon-sip's own default for `cdr.backends[].rotate_size_mb` (v1.17.0, `default_cdr_rotate_size`).
+const CDR_DEFAULT_ROTATE_SIZE_MB: u64 = 100;
+
+/// What this deployment ships to a log collector: how siphon-sip writes its log, and whether and where it
+/// writes call detail records. Both are deployment-wide and neither is an organisation's to set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LogShipping {
+    /// `SIPHON_PBX_LOG_FORMAT`, the same variable siphon-pbx's own log follows.
+    pub log_format: LogFormat,
+    /// Call detail records, when [`CDR_DIRECTORY_VARIABLE`] names a directory.
+    pub cdr: Option<CdrSettings>,
+}
+
+impl LogShipping {
+    /// From the process environment, reading the collector's token file from disk.
+    pub fn from_environment() -> Result<Self, String> {
+        Self::read(
+            |name| std::env::var(name).ok(),
+            |path| std::fs::read_to_string(path).map_err(|error| error.to_string()),
+        )
+    }
+
+    /// From `variable` and `read_file`, which are the environment and the disk in a run and a fixture in
+    /// a test.
+    ///
+    /// **A setting that cannot take effect is refused, not skipped.** A collector URL or token file with
+    /// no directory would otherwise be accepted and do nothing: the records go nowhere and nothing says
+    /// so. A bad rotation size, an unreadable or empty token file and a value that is no log format stop
+    /// the render for the same reason.
+    pub fn read(
+        variable: impl Fn(&str) -> Option<String>,
+        read_file: impl Fn(&str) -> Result<String, String>,
+    ) -> Result<Self, String> {
+        let set = |name: &str| {
+            variable(name)
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        };
+        let log_format = LogFormat::parse(variable(LOG_FORMAT_VARIABLE).as_deref())
+            .map_err(|error| error.to_string())?;
+        let Some(directory) = set(CDR_DIRECTORY_VARIABLE) else {
+            for name in [
+                CDR_ROTATE_VARIABLE,
+                CDR_HTTP_URL_VARIABLE,
+                CDR_HTTP_TOKEN_FILE_VARIABLE,
+            ] {
+                if set(name).is_some() {
+                    return Err(format!(
+                        "{name} is set but {CDR_DIRECTORY_VARIABLE} is not, so no call detail records are kept and it would do nothing; set the directory or unset {name}"
+                    ));
+                }
+            }
+            return Ok(Self {
+                log_format,
+                cdr: None,
+            });
+        };
+        let rotate_size_mb = match set(CDR_ROTATE_VARIABLE) {
+            None => CDR_DEFAULT_ROTATE_SIZE_MB,
+            Some(value) => value.parse::<u64>().map_err(|_| {
+                format!(
+                    "{CDR_ROTATE_VARIABLE} is \"{value}\", which is not a whole number of megabytes (0 turns rotation off)"
+                )
+            })?,
+        };
+        let http = match (
+            set(CDR_HTTP_URL_VARIABLE),
+            set(CDR_HTTP_TOKEN_FILE_VARIABLE),
+        ) {
+            (None, None) => None,
+            (None, Some(_)) => {
+                return Err(format!(
+                    "{CDR_HTTP_TOKEN_FILE_VARIABLE} is set but {CDR_HTTP_URL_VARIABLE} is not, so there is no collector to present the token to"
+                ));
+            }
+            (Some(url), token_file) => {
+                let auth_header = match token_file {
+                    None => None,
+                    Some(path) => {
+                        let token = read_file(&path)
+                            .map_err(|error| format!("cannot read {path}: {error}"))?;
+                        let token = token.trim();
+                        if token.is_empty() {
+                            return Err(format!("{path} is empty"));
+                        }
+                        Some(format!("Bearer {token}"))
+                    }
+                };
+                Some(CdrCollector { url, auth_header })
+            }
+        };
+        Ok(Self {
+            log_format,
+            cdr: Some(CdrSettings {
+                directory,
+                rotate_size_mb,
+                http,
+            }),
+        })
+    }
+}
 
 /// The file siphon-sip is started with, inside the configuration directory.
 pub const CONFIG_FILE: &str = "siphon.yaml";
@@ -309,7 +422,8 @@ pub enum Written {
 /// FQDN (see [`teams_sbc`]). `cluster_address` is where the other siphon-pbx nodes reach this one, when more
 /// than one runs; it adds a SIP listener there unless SIP already binds it (see [`cluster_listen`]).
 /// `redis` names the Redis or Valkey siphon-sip keeps its registrar in, when not in memory (see
-/// [`registrar_store`]).
+/// [`registrar_store`]). `log_shipping` is how siphon-sip writes its log and whether it keeps call detail
+/// records (see [`LogShipping`]).
 #[allow(clippy::too_many_arguments)]
 pub fn init(
     secrets: &Path,
@@ -325,6 +439,7 @@ pub fn init(
     teams: &TeamsConfig,
     cluster_address: Option<IpAddr>,
     redis: &RedisConfig,
+    log_shipping: &LogShipping,
 ) -> Result<Written, String> {
     // Best effort: an installation without the token serves no carriers and registers to no trunk.
     let internal_token = secret(secrets, "registration_token").ok();
@@ -404,6 +519,8 @@ pub fn init(
         // The one definition the call-taking half imports from, so siphon-sip records SIPREC sessions
         // where siphon-pbx looks for them.
         recordings_dir: crate::recordings_directory().display().to_string(),
+        log_format: log_shipping.log_format,
+        cdr: log_shipping.cdr.clone(),
     };
     let document = render(&telephony).map_err(|error| error.to_string())?;
     // Readable by its owner alone: it holds the control token, the engine secret and any Redis password
@@ -825,6 +942,7 @@ mod tests {
                 &TeamsConfig::default(),
                 None,
                 &RedisConfig::default(),
+                &LogShipping::default(),
             ),
             Ok(Written::Created)
         );
@@ -853,6 +971,7 @@ mod tests {
             &TeamsConfig::default(),
             None,
             redis,
+            &LogShipping::default(),
         )
     }
 
@@ -1034,6 +1153,7 @@ mod tests {
             &TeamsConfig::default(),
             None,
             &RedisConfig::default(),
+            &LogShipping::default(),
         )
         .expect("init");
         assert!(
@@ -1093,6 +1213,7 @@ mod tests {
                 &TeamsConfig::default(),
                 cluster,
                 &RedisConfig::default(),
+                &LogShipping::default(),
             )
             .expect("init");
             scratch.written()
@@ -1162,6 +1283,8 @@ mod tests {
             cluster_listen: None,
             registrar_store: None,
             recordings_dir: "/recordings".to_owned(),
+            log_format: siphon_pbx_core::logging::LogFormat::Pretty,
+            cdr: None,
         }
     }
 
@@ -1193,6 +1316,7 @@ mod tests {
             &teams_config(),
             None,
             &RedisConfig::default(),
+            &LogShipping::default(),
         )
         .expect("init");
         let written = scratch.written();
@@ -1262,6 +1386,7 @@ mod tests {
             },
             None,
             &RedisConfig::default(),
+            &LogShipping::default(),
         )
         .expect("init");
         let written = scratch.written();
@@ -1289,6 +1414,7 @@ mod tests {
             &TeamsConfig::default(),
             None,
             &RedisConfig::default(),
+            &LogShipping::default(),
         )
         .expect("init");
         let mode = std::fs::metadata(scratch.config().join(CONFIG_FILE))
@@ -1320,6 +1446,7 @@ mod tests {
             &TeamsConfig::default(),
             None,
             &RedisConfig::default(),
+            &LogShipping::default(),
         )
         .expect("init");
         assert!(
@@ -1359,6 +1486,7 @@ mod tests {
             &TeamsConfig::default(),
             None,
             &RedisConfig::default(),
+            &LogShipping::default(),
         )
         .expect("init");
         let written = scratch.written();
@@ -1397,11 +1525,255 @@ mod tests {
                 &TeamsConfig::default(),
                 None,
                 &RedisConfig::default(),
+                &LogShipping::default(),
             )
             .expect("init");
             let written = scratch.written();
             assert!(!written.contains("apiban"), "{key:?} rendered:\n{written}");
             assert_eq!(written, render(&rendered_telephony()).expect("render"));
+        }
+    }
+
+    /// `LogShipping::read` over a fixed environment and a fixed set of files.
+    fn shipping(
+        environment: &[(&str, &str)],
+        files: &[(&str, &str)],
+    ) -> Result<LogShipping, String> {
+        LogShipping::read(
+            |name| {
+                environment
+                    .iter()
+                    .find(|(variable, _)| *variable == name)
+                    .map(|(_, value)| (*value).to_owned())
+            },
+            |path| {
+                files
+                    .iter()
+                    .find(|(candidate, _)| *candidate == path)
+                    .map(|(_, contents)| (*contents).to_owned())
+                    .ok_or_else(|| "no such file".to_owned())
+            },
+        )
+    }
+
+    #[test]
+    fn an_environment_that_names_nothing_ships_nothing_and_logs_as_every_release_did() {
+        assert_eq!(shipping(&[], &[]), Ok(LogShipping::default()));
+        // An unset compose variable arrives as an empty string.
+        assert_eq!(
+            shipping(
+                &[
+                    ("SIPHON_PBX_LOG_FORMAT", ""),
+                    ("SIPHON_PBX_CDR_DIR", ""),
+                    ("SIPHON_PBX_CDR_HTTP_TOKEN_FILE", "")
+                ],
+                &[]
+            ),
+            Ok(LogShipping::default())
+        );
+    }
+
+    #[test]
+    fn a_log_format_that_is_no_format_is_refused_and_json_is_read() {
+        let error = shipping(&[("SIPHON_PBX_LOG_FORMAT", "jsn")], &[]).expect_err("refused");
+        assert!(
+            error.contains("SIPHON_PBX_LOG_FORMAT") && error.contains("jsn"),
+            "{error}"
+        );
+        // The positive control: the spelling it should have been is taken.
+        assert_eq!(
+            shipping(&[("SIPHON_PBX_LOG_FORMAT", "json")], &[]).map(|read| read.log_format),
+            Ok(LogFormat::Json)
+        );
+    }
+
+    #[test]
+    fn a_cdr_directory_alone_keeps_records_in_a_file_rotated_at_siphon_sips_own_default() {
+        let read = shipping(&[("SIPHON_PBX_CDR_DIR", "/srv/cdr")], &[]).expect("read");
+        assert_eq!(
+            read.cdr,
+            Some(CdrSettings {
+                directory: "/srv/cdr".to_owned(),
+                rotate_size_mb: 100,
+                http: None,
+            })
+        );
+    }
+
+    #[test]
+    fn a_collector_and_its_token_file_become_a_bearer_header_with_the_files_whitespace_trimmed() {
+        let read = shipping(
+            &[
+                ("SIPHON_PBX_CDR_DIR", "/srv/cdr"),
+                ("SIPHON_PBX_CDR_ROTATE_SIZE_MB", "0"),
+                (
+                    "SIPHON_PBX_CDR_HTTP_URL",
+                    "https://collector.example.com/cdr",
+                ),
+                ("SIPHON_PBX_CDR_HTTP_TOKEN_FILE", "/run/cdr_http_token"),
+            ],
+            &[("/run/cdr_http_token", "fake-collector-token\n")],
+        )
+        .expect("read");
+        let cdr = read.cdr.expect("cdr");
+        assert_eq!(cdr.rotate_size_mb, 0);
+        assert_eq!(
+            cdr.http,
+            Some(CdrCollector {
+                url: "https://collector.example.com/cdr".to_owned(),
+                auth_header: Some("Bearer fake-collector-token".to_owned()),
+            })
+        );
+    }
+
+    #[test]
+    fn a_cdr_setting_that_could_do_nothing_or_cannot_be_read_stops_the_render_and_names_itself() {
+        let directory = ("SIPHON_PBX_CDR_DIR", "/srv/cdr");
+        let url = (
+            "SIPHON_PBX_CDR_HTTP_URL",
+            "https://collector.example.com/cdr",
+        );
+        let token = ("SIPHON_PBX_CDR_HTTP_TOKEN_FILE", "/run/cdr_http_token");
+        // Each of these settings, with no directory, would be accepted and do nothing.
+        for (name, value) in [("SIPHON_PBX_CDR_ROTATE_SIZE_MB", "50"), url, token] {
+            let error = shipping(&[(name, value)], &[]).expect_err(name);
+            assert!(
+                error.contains(name) && error.contains("SIPHON_PBX_CDR_DIR"),
+                "{error}"
+            );
+        }
+        type Case<'a> = (Vec<(&'a str, &'a str)>, Vec<(&'a str, &'a str)>, &'a str);
+        let cases: [Case; 5] = [
+            (
+                vec![directory, ("SIPHON_PBX_CDR_ROTATE_SIZE_MB", "lots")],
+                vec![],
+                "lots",
+            ),
+            (
+                vec![directory, ("SIPHON_PBX_CDR_ROTATE_SIZE_MB", "-1")],
+                vec![],
+                "-1",
+            ),
+            (vec![directory, token], vec![], "SIPHON_PBX_CDR_HTTP_URL"),
+            (
+                vec![directory, url, token],
+                vec![],
+                "cannot read /run/cdr_http_token",
+            ),
+            (
+                vec![directory, url, token],
+                vec![("/run/cdr_http_token", " \n")],
+                "is empty",
+            ),
+        ];
+        for (environment, files, expected) in cases {
+            let error = shipping(&environment, &files).expect_err(expected);
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
+        // The positive control: the same settings, complete, are read.
+        assert!(
+            shipping(
+                &[directory, url, token],
+                &[("/run/cdr_http_token", "fake-collector-token")]
+            )
+            .is_ok()
+        );
+    }
+
+    /// `init` with `log_shipping`, and what it wrote.
+    fn written_shipping(name: &str, log_shipping: &LogShipping) -> String {
+        let scratch = Scratch::new(name).with_secrets();
+        init(
+            &scratch.secrets(),
+            &scratch.config(),
+            &Namespace::from_environment(),
+            "192.0.2.10",
+            proxy_cidrs(),
+            Vec::new(),
+            None,
+            None,
+            false,
+            &NodeId::default(),
+            &TeamsConfig::default(),
+            None,
+            &RedisConfig::default(),
+            log_shipping,
+        )
+        .expect("init");
+        scratch.written()
+    }
+
+    #[test]
+    fn the_log_format_and_the_cdr_settings_reach_the_file_siphon_sip_reads() {
+        // Wired end to end: the settings travel the whole way (this function, the renderer, the file), so
+        // this is what says they are applied and not merely accepted.
+        let log_shipping = LogShipping {
+            log_format: LogFormat::Json,
+            cdr: Some(CdrSettings {
+                directory: "/srv/cdr".to_owned(),
+                rotate_size_mb: 100,
+                http: Some(CdrCollector {
+                    url: "https://collector.example.com/cdr".to_owned(),
+                    auth_header: Some("Bearer fake-collector-token".to_owned()),
+                }),
+            }),
+        };
+        let written = written_shipping("shipping", &log_shipping);
+        assert!(written.contains("\nlog:\n  format: json\n"), "{written}");
+        assert!(
+            written.contains("\ncdr:\n  enabled: true\n  auto_emit: true\n"),
+            "{written}"
+        );
+        assert!(written.contains("path: /srv/cdr/cdr.jsonl"), "{written}");
+        assert!(
+            written.contains("auth_header: Bearer fake-collector-token"),
+            "{written}"
+        );
+        assert_eq!(
+            written,
+            render(&Telephony {
+                log_format: LogFormat::Json,
+                cdr: log_shipping.cdr.clone(),
+                ..rendered_telephony()
+            })
+            .expect("render")
+        );
+    }
+
+    #[test]
+    fn a_deployment_that_ships_nothing_renders_the_file_this_stack_always_rendered() {
+        let written = written_shipping("shipping-none", &LogShipping::default());
+        assert!(
+            !written.contains("\nlog:") && !written.contains("\ncdr:"),
+            "{written}"
+        );
+        assert_eq!(written, render(&rendered_telephony()).expect("render"));
+    }
+
+    #[test]
+    fn the_compose_stack_passes_every_variable_the_log_and_cdr_settings_are_read_from() {
+        // A variable spelled one way here and another in a compose file is a setting an operator sets and
+        // nothing ever reads. Each reader gets the log format; the CDR layer feeds init-telephony.
+        let deploy = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../deploy");
+        let read = |name: &str| std::fs::read_to_string(deploy.join(name)).expect(name);
+        let log_format = format!("{LOG_FORMAT_VARIABLE}: ${{{LOG_FORMAT_VARIABLE}:-}}");
+        for file in ["docker-compose.yml", "docker-compose.telephony.yml"] {
+            assert!(
+                read(file).contains(&log_format),
+                "{LOG_FORMAT_VARIABLE} is not passed in {file}"
+            );
+        }
+        let layer = read("docker-compose.cdr.yml");
+        for variable in [
+            CDR_DIRECTORY_VARIABLE,
+            CDR_ROTATE_VARIABLE,
+            CDR_HTTP_URL_VARIABLE,
+            CDR_HTTP_TOKEN_FILE_VARIABLE,
+        ] {
+            assert!(
+                layer.contains(&format!("{variable}: ${{{variable}")),
+                "{variable} is not passed by the layer"
+            );
         }
     }
 
@@ -1424,6 +1796,7 @@ mod tests {
             &TeamsConfig::default(),
             None,
             &RedisConfig::default(),
+            &LogShipping::default(),
         )
         .expect("init");
         let written = scratch.written();
@@ -1456,6 +1829,7 @@ mod tests {
             &TeamsConfig::default(),
             None,
             &RedisConfig::default(),
+            &LogShipping::default(),
         )
         .expect("init");
         let written = scratch.written();
@@ -1483,6 +1857,7 @@ mod tests {
             &TeamsConfig::default(),
             None,
             &RedisConfig::default(),
+            &LogShipping::default(),
         )
         .expect("init");
         scratch.written()
@@ -1609,6 +1984,7 @@ mod tests {
             &TeamsConfig::default(),
             None,
             &RedisConfig::default(),
+            &LogShipping::default(),
         )
         .expect("init");
         let written = scratch.written();
@@ -1689,6 +2065,7 @@ mod tests {
             &TeamsConfig::default(),
             None,
             &RedisConfig::default(),
+            &LogShipping::default(),
         )
         .expect("init");
         assert!(
@@ -1815,6 +2192,7 @@ mod tests {
                 &TeamsConfig::default(),
                 None,
                 &RedisConfig::default(),
+                &LogShipping::default(),
             ),
             Ok(Written::Created)
         );
@@ -1833,6 +2211,7 @@ mod tests {
                 &TeamsConfig::default(),
                 None,
                 &RedisConfig::default(),
+                &LogShipping::default(),
             ),
             Ok(Written::Unchanged)
         );
@@ -1853,6 +2232,7 @@ mod tests {
                 &TeamsConfig::default(),
                 None,
                 &RedisConfig::default(),
+                &LogShipping::default(),
             ),
             Ok(Written::Replaced)
         );
@@ -1872,6 +2252,7 @@ mod tests {
                 &TeamsConfig::default(),
                 None,
                 &RedisConfig::default(),
+                &LogShipping::default(),
             ),
             Ok(Written::Replaced)
         );
@@ -1902,6 +2283,7 @@ mod tests {
             &TeamsConfig::default(),
             None,
             &RedisConfig::default(),
+            &LogShipping::default(),
         )
         .expect_err("no secrets yet");
         assert!(error.contains("sip_auth_password"), "{error}");
@@ -1927,6 +2309,7 @@ mod tests {
                     &TeamsConfig::default(),
                     None,
                     &RedisConfig::default(),
+                    &LogShipping::default(),
                 )
                 .is_err(),
                 "{address:?}"
@@ -1952,6 +2335,7 @@ mod tests {
             &TeamsConfig::default(),
             None,
             &RedisConfig::default(),
+            &LogShipping::default(),
         )
         .expect_err("a bare address is not a CIDR");
         assert!(error.contains("192.0.2.7"), "{error}");

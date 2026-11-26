@@ -122,6 +122,10 @@ services:
       # security.trusted_cidrs, and that list is applied inside the poller at insert. It is one key for
       # the whole machine, so it belongs in this file's .env and not in any per-organisation setting.
       SIPHON_PBX_APIBAN_KEY: ${SIPHON_PBX_APIBAN_KEY:-}
+      # How siphon-sip writes its log: json renders log.format: json, so siphon-sip's lines are one JSON
+      # object each like siphon-pbx's (siphon-pbx reads the same variable). Unset or `pretty` renders no log
+      # block, the file every release wrote. siphon-rtp has no such option and stays text.
+      SIPHON_PBX_LOG_FORMAT: ${SIPHON_PBX_LOG_FORMAT:-}
       # Where siphon-sip reads the SIP credentials it checks a REGISTER against, as host:port/database.
       # Unset renders postgres:5432/siphon_pbx, this file's own database. Set it to point a node's
       # siphon-sip at a read replica or another database server; the role and its password stay this

@@ -24,6 +24,15 @@ All notable changes to siphon-pbx are documented here. The format follows
   siphon-sip's default prefix, shared by the nodes, because its check for another node's registration of the same
   contact reads every node's records. The two-nodes-on-Valkey job kills a node's siphon-sip and asserts the
   de-REGISTER, its challenge answered and the 200.
+- **JSON logs and call detail records for a log shipper.** `SIPHON_PBX_LOG_FORMAT=json` makes siphon-pbx write one
+  JSON object per line (timestamp, level, target, fields, spans, no colour codes) and renders `log.format: json`
+  into siphon-sip's configuration; the console's log view is unchanged. Unset or `pretty` is what every release
+  wrote, and any other value stops the start. siphon-rtp has no JSON option yet and stays text. The new
+  `docker-compose.cdr.yml` layer has siphon-sip write a JSON-lines call detail record per call to
+  `SIPHON_PBX_CDR_DIR` (rotated at `SIPHON_PBX_CDR_ROTATE_SIZE_MB`) and optionally POST each to
+  `SIPHON_PBX_CDR_HTTP_URL` with a bearer token read from `SIPHON_PBX_CDR_HTTP_TOKEN_FILE`. A record's `call_id` is the
+  SIP Call-ID the call history keeps, which is the join. Needs tracing-subscriber's `json` feature, which adds
+  `tracing-serde`.
 - **A compose layer for an external Postgres.** `deploy/docker-compose.external-database.yml` (with a telephony
   and a TLS half) runs a node against a database it does not host: `postgres` is behind a profile nothing
   activates, no service depends on it, and `SIPHON_PBX_DATABASE_URL` (and, with telephony,
