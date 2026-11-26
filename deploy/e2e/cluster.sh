@@ -1210,12 +1210,28 @@ if [ "$registrar_mode" = valkey ]; then
     call_id="cluster-contact-$1-$(date +%s%N)@example.invalid"
     sipp -sf /scenarios/invite_contact_answered_uac.xml -i "$carrier_address" -p 5099 \
       -mi "$carrier_address" -mp 6099 -s "$1" -key request_uri "sip:$1@${held_contact#*@}" \
+      -trace_msg -message_file /dev/stderr \
       -cid_str "$call_id" -m 1 -timeout 60s -timeout_error "$contact_target" >"$work/sipp-contact-$1.log" 2>&1 || {
       tail -n 40 "$work/sipp-contact-$1.log" >&2
       sip_log second | tail -n 30 >&2
       fail "the carrier's call to the tokened Contact (sip:$1@${held_contact#*@}) was not answered"
     }
-    phone_passed "$phone" "$6"
+    local status
+    status="$(timeout 60 docker wait "$phone" 2>/dev/null || echo "did not finish")"
+    [ "$status" = 0 ] || {
+      # Everything the ladder went through, from both ends and both nodes: the caller's own view, then each
+      # node's siphon-sip and siphon-pbx on this Call-ID.
+      printf -- '--- the carrier (caller):\n' >&2
+      cat "$work/sipp-contact-$1.log" >&2 || true
+      printf -- '--- the phone:\n' >&2
+      docker logs "$phone" 2>&1 | tail -n 40 >&2 || true
+      for node in first second; do
+        printf -- '--- the %s node, Call-ID %s:\n' "$node" "$call_id" >&2
+        sip_log "$node" | grep -F -e "$call_id" -e "$1" | tail -n 40 >&2 || true
+        "$node" logs --no-color siphon-pbx | grep -F -e "$call_id" -e "$1" | tail -n 40 >&2 || true
+      done
+      fail "a phone failed its own checks (exit: $status): $6"
+    }
   }
   first_hops_before="$(metric first "$first_address" 'siphon_pbx_calls_ended_total{outcome="cluster_hop"}')"
   [ -n "$first_hops_before" ] || fail "the first node serves no hop counter"
