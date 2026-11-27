@@ -104,6 +104,38 @@ class _Engine:
             pass
 
 
+class EngineControlMessages(unittest.TestCase):
+    """What the engine sends a bot as text, after `start`: counted by type, and a key press read for its digit."""
+
+    def _listen(self, *frames: tuple[int, bytes]) -> dict:
+        ours, theirs = socket.socketpair()
+        try:
+            for opcode, payload in frames:
+                ours.sendall(_Engine._masked(opcode, payload))
+            seen: dict = {"audio_frames_in": 0, "events": {}}
+            stub_bot.listen(theirs, 0.3, seen)
+            return seen
+        finally:
+            theirs.close()
+            ours.close()
+
+    def test_a_key_press_is_recorded_with_its_digit_and_the_audio_around_it_still_counts(self) -> None:
+        press = json.dumps(
+            {"type": "dtmf", "data": {"streamId": "s1", "digit": "1", "track": "inbound", "durationMs": 120}}
+        ).encode("utf-8")
+        seen = self._listen((0x2, b"\x00\x00" * 40), (0x1, press), (0x2, b"\x00\x00" * 40))
+        self.assertEqual(seen["digits"], ["1"])
+        self.assertEqual(seen["events"], {"dtmf": 1})
+        # The frames on either side of the press were still read as audio: a text frame did not end the read.
+        self.assertEqual(seen["audio_frames_in"], 2)
+
+    def test_a_control_message_that_is_not_a_key_press_records_no_digit(self) -> None:
+        # The control for the test above: the same read, a different message type, no digit.
+        seen = self._listen((0x1, json.dumps({"type": "speech_started", "data": {}}).encode("utf-8")))
+        self.assertNotIn("digits", seen)
+        self.assertEqual(seen["events"], {"speech_started": 1})
+
+
 class _ConsultPbx(BaseHTTPRequestHandler):
     """A PBX holding one consult session: its brief says so, and every report is kept."""
 

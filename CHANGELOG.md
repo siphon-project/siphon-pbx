@@ -14,6 +14,11 @@ All notable changes to siphon-pbx are documented here. The format follows
   list, an unknown name or a duplicate stops init-telephony naming the variable. siphon-sip applies it on a restart,
   which apply-telephony does. The compose job checks the default's two challenges and, with `MD5`, exactly one and a
   registration.
+- **The telephony stack runs siphon-rtp 0.30.0 (was 0.23.0), pinned by digest, and siphon-control-client 0.15.0.**
+  The engine now reports a key a caller presses on a bot's leg to the bot as a `dtmf` text message, once per press.
+  The spoken-menu e2e step has a call that presses "1" mid-conversation: the stub bot is told exactly that digit, the
+  same call with no press tells it none, and the flow still leaves by the port the bot reports. The control client
+  gains the split stream mode, which nothing uses yet.
 - **SIP over WebSocket reaches siphon-sip through the TLS proxy.** A browser can open `wss://<organisation hostname>/sip`
   (subprotocol `sip`, RFC 7118) on 443: the proxy sends an upgrade on that path to a new siphon-sip `listen.ws` listener
   (`SIPHON_PBX_SIP_WS_LISTEN`, default `0.0.0.0:5080`, loopback on the host namespace, published by no layer), behind a

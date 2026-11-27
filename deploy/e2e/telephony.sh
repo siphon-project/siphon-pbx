@@ -2434,6 +2434,27 @@ printf '   (the bot heard %s frames and spoke %s, at %s Hz; the call left by %s)
   "$(jq -r '.start.media.sampleRate' <<<"$seen")" \
   "$(jq -r '[.trace[] | select(.node == "ask" and .step == "left")][0].port' <<<"$record")"
 
+# 2. The caller presses "1" while talking to the bot. The engine reports a press on a bot's leg as a `dtmf`
+# text message on the bot's socket, once per press (siphon-rtp 0.30.0), so the bot is told exactly one digit,
+# and that message in the middle of the audio does not stop the call: the flow still leaves by the port the
+# bot reports. Case 1 is the control: the same bot and flow with no press, and no digit.
+cp "$here/invite_voice_bot_dtmf_uac.xml" "$work/scenarios/invite_voice_bot_dtmf_uac.xml"
+cp "$here/menu_digit_one.pcap" "$work/scenarios/menu_digit_one.pcap"
+jq -e '(.digits // []) == [] and (.events.dtmf // 0) == 0' <<<"$seen" >/dev/null ||
+  fail "a call with no key press told the bot about one, so the press below proves nothing: $seen"
+call_id="e2e-voice-dtmf-$run@example.invalid"
+pressed="$(serve_one_bot_call sales "$call_id" "" invite_voice_bot_dtmf_uac.xml)"
+[ -n "$pressed" ] || {
+  cat "$work/bot-$call_id.log" >&2
+  fail "the stub bot said nothing about the call with a key press"
+}
+jq -e '.digits == ["1"] and .events.dtmf == 1 and .audio_frames_in > 25 and .report_status == 204' \
+  <<<"$pressed" >/dev/null || fail "the bot was not told the one key the caller pressed: $pressed"
+record="$(call_record "$call_id")"
+jq -e '.final_code == 200 and .outcome.node == "chose-sales"' <<<"$record" >/dev/null ||
+  fail "the call with a key press to the bot was kept as $record"
+printf '   (the bot was told the digits %s and the call left by sales)\n' "$(jq -c '.digits' <<<"$pressed")"
+
 fi
 if step 2 "a bot set to run its own turns gets no speech events from the engine, and one the engine runs does"; then
 # Two calls with the same bot, the same flow and the same caller, who speaks: voiced audio the engine's

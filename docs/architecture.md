@@ -450,7 +450,7 @@ parser failed.
 | --- | --- | --- |
 | siphon-pbx | a JSON `fmt` layer on stdout: `timestamp`, `level`, `target`, `fields` (the message is `fields.message`), `span` and `spans` | the process, at start |
 | siphon-sip | `log.format: json` in the rendered `siphon.yaml`; `pretty` renders no `log` block, so the file of a deployment that never set the knob is byte for byte what it was | init-telephony; applied on a restart, which apply-telephony does |
-| siphon-rtp | nothing: **it has no JSON option** at the pinned version (0.23.0) or at 0.29.0, the newest tag. Its `init_tracing` installs the plain `fmt` subscriber and takes no flag, config key or variable for the format. Its lines stay text until that is added upstream | |
+| siphon-rtp | nothing: **it has no JSON option** at the pinned version (0.30.0). Its `init_tracing` installs the plain `fmt` subscriber and takes no flag, config key or variable for the format. Its lines stay text until that is added upstream | |
 
 The console's log view is unchanged either way: siphon-pbx's in-memory ring is a separate layer that sees
 the same events, and siphon-sip's retained log is read over its admin API, which does not depend on its

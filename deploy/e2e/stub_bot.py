@@ -27,7 +27,8 @@ harness can assert on what the bot actually saw rather than only on what the PBX
 
 `events` in the summary counts every text frame the engine sent after `start`, by its `type`, so a harness
 can tell a bot the engine runs the turns for (`speech_started` and `speech_stopped` arrive) from one left to
-run its own (they never do).
+run its own (they never do). A key the caller presses arrives the same way, as a `dtmf` message, and its
+digit is kept in order under `digits`.
 
 **A warm transfer is three connections, and they overlap**, so each connection is served on a thread of its
 own. The caller's: it asks for `{"mode": "warm"}` and the engine closes its socket as the caller is put on
@@ -309,10 +310,16 @@ def listen(connection: socket.socket, seconds: float, seen: dict) -> bool:
             # Every control message the engine sends after `start`, counted by its `type`: what tells a bot
             # left to run its own turns (no `speech_started`, no `speech_stopped`) from one the engine runs.
             try:
-                kind = str(json.loads(payload.decode("utf-8")).get("type", ""))
+                message = json.loads(payload.decode("utf-8"))
+                kind = str(message.get("type", ""))
             except (ValueError, AttributeError):
-                kind = "unreadable"
+                message, kind = None, "unreadable"
             seen["events"][kind] = seen["events"].get(kind, 0) + 1
+            # A key the caller pressed, which the engine reports once per press as a `dtmf` message rather than
+            # as audio (siphon-rtp 0.30.0). Kept by digit so the harness can say which key arrived, not only
+            # that something did.
+            if kind == "dtmf" and isinstance(message.get("data"), dict):
+                seen.setdefault("digits", []).append(str(message["data"].get("digit", "")))
         elif opcode == OPCODE_PING:
             write_frame(connection, OPCODE_PONG, payload)
         elif opcode == OPCODE_CLOSE:
