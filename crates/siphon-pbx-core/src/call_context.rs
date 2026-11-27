@@ -83,7 +83,7 @@ impl BotContext {
                 "The bot is also told which organisation the call belongs to: its id, name, time zone, language and external reference, and the names and descriptions of its transfer destinations (never where they lead). Nothing about the caller."
             }
             Self::Full => {
-                "The bot is also told the organisation and its transfer destinations' names and descriptions, the number called, the caller's number and name, which way the call is going and the trunk it came over. A caller who withheld their number is sent only as withheld."
+                "The bot is also told the organisation and its transfer destinations' names and descriptions, the number called, the caller's number and name (and, on a call a carrier's core handed over, the number it vouches for), which way the call is going and the trunk it came over. A caller who withheld their number is sent only as withheld."
             }
         }
     }
@@ -196,6 +196,14 @@ pub struct CallerContext {
     /// The From display name. Absent when the caller withheld their identity, and when none was sent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    /// The number the network vouches for, where it does: the first `P-Asserted-Identity` entry (RFC 3325
+    /// §9.1) of a call an S-CSCF handed over on ISC, read into E.164 exactly as `number` is. `number` is the
+    /// From, which the caller writes; this is what a bot admitting callers by identity is to go by. Absent on
+    /// every call that did not come from a configured S-CSCF with a `P-Served-User`, whatever headers it
+    /// carries, when there is no `P-Asserted-Identity`, and always for a withheld caller. Added within
+    /// version 1: optional, and `number` is unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asserted: Option<String>,
     pub privacy: CallerPrivacy,
 }
 
@@ -229,6 +237,10 @@ pub struct CallFacts {
     pub caller_name: String,
     /// Whether the caller withheld their identity; see [`withheld`].
     pub caller_withheld: bool,
+    /// The user part of the first `P-Asserted-Identity`, as delivered, for a call an S-CSCF handed over on
+    /// ISC and for no other: the network's word for who is calling, where [`Self::caller_number`] is the
+    /// caller's. `None` for every call that was not handed over by a configured S-CSCF.
+    pub asserted_number: Option<String>,
     /// The direction of the flow the call entered.
     pub direction: Option<FlowDirection>,
 }
@@ -301,6 +313,7 @@ pub fn build(level: BotContext, facts: &CallFacts, sources: ContextSources) -> O
                     number: None,
                     national: None,
                     display_name: None,
+                    asserted: None,
                     privacy: CallerPrivacy::Id,
                 }
             } else {
@@ -310,6 +323,7 @@ pub fn build(level: BotContext, facts: &CallFacts, sources: ContextSources) -> O
                     number,
                     national,
                     display_name: non_empty(&facts.caller_name),
+                    asserted: numbers::delivered_forms(plan, facts.asserted_number.as_deref()).0,
                     privacy: CallerPrivacy::None,
                 }
             };
@@ -466,6 +480,7 @@ mod tests {
             caller_number: "+15550142".to_owned(),
             caller_name: "Test Caller".to_owned(),
             caller_withheld: false,
+            asserted_number: None,
             direction: Some(FlowDirection::Inbound),
         }
     }
@@ -572,6 +587,7 @@ mod tests {
             caller_number: String::new(),
             caller_name: String::new(),
             caller_withheld: false,
+            asserted_number: None,
             direction: None,
         };
         let context = serde_json::to_value(build(
@@ -1006,5 +1022,56 @@ mod tests {
         let context = json(BotContext::Full, &open);
         assert_eq!(context["caller"]["number"], "+995550142");
         assert_eq!(context["caller"]["national"], "05550142");
+    }
+
+    #[test]
+    fn a_handed_over_call_tells_the_bot_the_asserted_number_beside_the_forged_from() {
+        let handed_over = CallFacts {
+            caller_number: "+15550199".to_owned(),
+            asserted_number: Some("+15550142".to_owned()),
+            ..facts()
+        };
+        let caller = json(BotContext::Full, &handed_over)["caller"].clone();
+        assert_eq!(caller["asserted"], "+15550142");
+        assert_eq!(caller["number"], "+15550199");
+        // The control: the same call with nothing asserted carries no key at all, not a null.
+        let plain = json(BotContext::Full, &facts())["caller"].clone();
+        assert!(plain.get("asserted").is_none(), "{plain}");
+        assert_eq!(plain["number"], "+15550142");
+    }
+
+    #[test]
+    fn the_asserted_number_is_read_into_e164_exactly_as_the_number_is() {
+        let handed_over = |asserted: &str| CallFacts {
+            asserted_number: Some(asserted.to_owned()),
+            ..facts()
+        };
+        let asserted = |delivered: &str| {
+            json(BotContext::Full, &handed_over(delivered))["caller"]["asserted"].clone()
+        };
+        assert_eq!(asserted("995550142"), caller("995550142")["number"]);
+        assert_eq!(asserted("05550142"), caller("05550142")["number"]);
+        assert_eq!(asserted("+15550142"), "+15550142");
+    }
+
+    #[test]
+    fn a_withheld_caller_stays_withheld_even_when_the_network_asserted_a_number() {
+        let withheld = CallFacts {
+            caller_withheld: true,
+            asserted_number: Some("+15550142".to_owned()),
+            ..facts()
+        };
+        let context = json(BotContext::Full, &withheld);
+        assert_eq!(context["caller"], serde_json::json!({ "privacy": "id" }));
+        assert!(!context.to_string().contains("5550142"), "{context}");
+        // The control: not withheld, the same facts tell the asserted number.
+        let open = CallFacts {
+            caller_withheld: false,
+            ..withheld
+        };
+        assert_eq!(
+            json(BotContext::Full, &open)["caller"]["asserted"],
+            "+15550142"
+        );
     }
 }

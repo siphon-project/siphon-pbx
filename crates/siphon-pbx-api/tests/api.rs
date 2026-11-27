@@ -13337,6 +13337,7 @@ fn a_full_context(
             number: Some("+15550142".to_owned()),
             national: Some("15550142".to_owned()),
             display_name: Some("Test Caller".to_owned()),
+            asserted: None,
             privacy: CallerPrivacy::None,
         }),
         direction: Some(siphon_pbx_flow::model::FlowDirection::Inbound),

@@ -1372,7 +1372,7 @@ below), and, depending on the bot's `context` setting, a `context` object saying
   "called": { "number": "+15550100", "national": "15550100",
               "uri": "sip:+15550100@pbx.example.com;user=phone" },
   "caller": { "number": "+15550142", "national": "15550142", "display_name": "Test Caller",
-              "privacy": "none" },
+              "asserted": "+15550142", "privacy": "none" },
   "direction": "inbound",
   "trunk": { "id": "<uuid>", "name": "Carrier" },
   "destinations": [ { "name": "support", "description": "Problems with something already bought",
@@ -1402,6 +1402,13 @@ below), and, depending on the bot's `context` setting, a `context` object saying
     when empty. `caller.number` is read into E.164 exactly as `called.number` is, by the same function, so a
     carrier that leaves the `+` off both delivers neither as bare digits; an extension caller stays as
     delivered. The stored call record keeps the number as it was delivered.
+  - `caller.asserted` is the number the network vouches for, where it does: the first `P-Asserted-Identity` entry
+    (RFC 3325 §9.1) of a call an S-CSCF handed over on ISC, read into E.164 by the same function as `number`.
+    `caller.number` stays the From, which the caller writes. It is sent only when the call's source is in
+    `isc.trusted_sources` **and** the INVITE carries a `P-Served-User` with a session case (the same decision that
+    runs the call as handed over), so the same headers from any other source tell the bot nothing. Absent too
+    when there is no `P-Asserted-Identity`, and for a withheld caller. Added within version 1: optional, and
+    `number` is unchanged. A bot that admits callers by identity goes by this and not by `number`.
   - `called.national` and `caller.national` are that `number` the way a caller in the organisation's own
     country says it: the national prefix of its dialling plan, then the national number (the national number
     alone where the plan has no national prefix). So a bot can read a domestic caller their own number back in
@@ -1418,9 +1425,9 @@ below), and, depending on the bot's `context` setting, a `context` object saying
   anonymous (`anonymous` user or `anonymous.invalid` host, RFC 3323). Then `caller` is `{ "privacy": "id" }`
   and holds no number and no name.
 - **Left out of version 1 on purpose, because nothing real fills them:** a label for the number called (a
-  flow claims numbers but names none of them), and whether the caller's identity is verified (no trunk is
+  flow claims numbers but names none of them), and whether the caller's identity is verified on a call from a trunk (no trunk is
   configured as part of a trust domain, so a P-Asserted-Identity from one is the carrier's word and nothing
-  more). Each can be added within the version when there is something true to send.
+  more; on a call an S-CSCF handed over, `caller.asserted` is that identity). Each can be added within the version when there is something true to send.
 - **A context that cannot be read takes the block's unavailable port** rather than handing the bot a brief
   without one, since a bot set to be told whose call it is was built to rely on it.
 

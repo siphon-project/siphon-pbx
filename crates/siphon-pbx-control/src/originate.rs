@@ -859,6 +859,7 @@ impl Run<'_> {
                         caller_number: presented_user(leg).unwrap_or_default(),
                         caller_name: String::new(),
                         caller_withheld: routing.caller_id == CallerId::Withheld,
+                        asserted_number: None,
                         direction: Some(FlowDirection::Outbound),
                     };
                     match services

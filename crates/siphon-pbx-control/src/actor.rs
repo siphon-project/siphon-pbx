@@ -1067,6 +1067,7 @@ async fn run_flow(
         caller_number: handover.call.caller_number.clone(),
         caller_name: handover.call.caller_name.clone(),
         caller_withheld: handover.call.caller_withheld,
+        asserted_number: asserted_number(ims.as_ref()),
         direction: flow.direction(),
     };
     // A call from Teams presents the organisation's derived trunk in every Contact the caller is shown, and
@@ -8434,6 +8435,16 @@ fn command_arguments(command: &Command) -> String {
         | Command::ReattachVoiceBot
         | Command::LeaveQueue => String::new(),
     }
+}
+
+/// The number the network vouches for, for a voice bot's brief: the user part of the first
+/// `P-Asserted-Identity` of a call an S-CSCF handed over on ISC. `ims` is set only by the resolver's ISC
+/// branch, which takes a call only from a configured S-CSCF and only with a `P-Served-User` and a session
+/// case, so a call from anywhere else, with the same headers, has none and tells the bot nothing here.
+fn asserted_number(ims: Option<&ImsSession>) -> Option<String> {
+    ims?.asserted_identity
+        .as_deref()
+        .and_then(|identity| crate::incoming::uri_user(identity).flatten())
 }
 
 #[cfg(test)]
@@ -19851,6 +19862,34 @@ pub(crate) mod tests {
             SERVED_IMPU.to_owned(),
             Some("ims.example.test".to_owned()),
         )
+    }
+
+    #[test]
+    fn a_handed_over_call_tells_a_bot_the_first_asserted_identitys_number() {
+        let session = ims_session(SessionCase::Terminating);
+        assert_eq!(
+            super::asserted_number(Some(&session)).as_deref(),
+            Some("+15550142")
+        );
+        // A `tel:` URI, with its parameters, names the same number.
+        let mut by_tel = ims_session(SessionCase::Terminating);
+        by_tel.asserted_identity = Some("tel:+15550142;phone-context=ims.example.test".to_owned());
+        assert_eq!(
+            super::asserted_number(Some(&by_tel)).as_deref(),
+            Some("+15550142")
+        );
+    }
+
+    #[test]
+    fn a_call_not_handed_over_and_a_handover_without_an_asserted_identity_tell_a_bot_nothing() {
+        // Not handed over: the resolver's ISC branch is the only thing that makes a session, and it makes
+        // none for a source that is not a configured S-CSCF, whatever the INVITE carries.
+        assert_eq!(super::asserted_number(None), None);
+        let mut anonymous = ims_session(SessionCase::Terminating);
+        anonymous.asserted_identity = None;
+        assert_eq!(super::asserted_number(Some(&anonymous)), None);
+        // The control beside both: the same handover with an identity asserted is told.
+        assert!(super::asserted_number(Some(&ims_session(SessionCase::Terminating))).is_some());
     }
 
     fn ims_leg(uri: &str, asserted: &str) -> crate::control::ImsLeg {

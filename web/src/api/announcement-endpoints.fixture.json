@@ -13,7 +13,7 @@
   "endpoints": [
     {
       "context": "full",
-      "context_sends": "The bot is also told the organisation and its transfer destinations' names and descriptions, the number called, the caller's number and name, which way the call is going and the trunk it came over. A caller who withheld their number is sent only as withheld.",
+      "context_sends": "The bot is also told the organisation and its transfer destinations' names and descriptions, the number called, the caller's number and name (and, on a call a carrier's core handed over, the number it vouches for), which way the call is going and the trunk it came over. A caller who withheld their number is sent only as withheld.",
       "created_at": "2026-01-02T03:04:05Z",
       "has_signing_secret": true,
       "id": "00000000-0000-4000-8000-0000000000a1",
