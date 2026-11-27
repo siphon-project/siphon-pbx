@@ -998,6 +998,28 @@ any case. Every media intent (play a prompt, collect digits, record, bridge, str
 is a control-plane verb to siphon-sip, which drives the engine. Gaps in what the engine can do are
 fixed in siphon-rtp, not worked around here.
 
+**A browser is a property of one leg, and every other leg stays what it was.** A WebRTC client (JsSIP in a
+browser) registers over WSS, so the binding siphon-sip records for it carries `transport=ws` or `wss`
+(`registrations::is_browser_source`, the one place that says what a browser is). A call from one has
+`CallerOrigin::RegisteredBrowser`: everything true of one of the organisation's own registered clients is true
+of it (`CallerOrigin::is_registered`), and only its media differs. A ring toward an extension whose every
+binding is a browser's is a `RingTarget::Browser`. Both choose among media profiles rendered for the purpose
+(`siphon_sip::media_profiles`), where each half of a profile faces one party (see `MediaProfile`):
+
+- **Toward the browser:** `UDP/TLS/RTP/SAVPF`, `ice: force` (siphon-rtp's ICE-lite), no DTLS role imposed (the
+  engine takes `active` answering a browser's `actpass` and offers `actpass` itself, RFC 5763 §5), `rtcp_mux:
+  require` (RFC 9429 §4.1.1) and `codec.offer: [opus]`, with `codec.transcode: [opus]` added to an offer so a
+  desk phone's G.711 has an Opus to be transcoded to.
+- **Away from it:** the plain profile's own half, with `codec.offer: [G722, PCMA, PCMU]` when the browser is the
+  caller, so the far side is never offered Opus and the engine holds the browser leg on it. The caller's
+  source hint is dropped for a browser: ICE verifies its address, which a hint only guesses.
+- **Not done:** one extension with a browser and a desk phone registered together. siphon-sip 1.19.1 applies a
+  dial's one media profile to every contact of an address-of-record, so the ring offers that extension what the
+  phone takes and its browser does not ring. A per-contact profile is the upstream change that closes it.
+
+A browser holds its registration inside siphon-sip's 300 second idle close of a WebSocket by refreshing it:
+the browser phone registers for 120 seconds, which JsSIP refreshes at most 88 seconds after the last request.
+
 **Prompt audio travels over a filesystem, not the control connection.** The `play` verb names a path,
 and siphon-pbx writes each prompt once onto a private volume the engine also mounts, under the SHA-256
 of its audio. The control plane's other source for a prompt is an inline blob, and a blob cannot carry

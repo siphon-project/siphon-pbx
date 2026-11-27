@@ -24,6 +24,24 @@ All notable changes to siphon-pbx are documented here. The format follows
   The spoken-menu e2e step has a call that presses "1" mid-conversation: the stub bot is told exactly that digit, the
   same call with no press tells it none, and the flow still leaves by the port the bot reports. The control client
   gains the split stream mode, which nothing uses yet.
+- **A browser can call and be called, over WebRTC on its own leg and plain media on the other.** A caller or
+  a rung extension whose contact is a WebSocket one (`transport=ws`/`wss`) gets ICE-lite, DTLS-SRTP over
+  `UDP/TLS/RTP/SAVPF`, multiplexed RTCP and Opus toward it; the leg across from it keeps what its own party
+  takes (a desk phone's SDES-SRTP, a carrier's RTP) with G.722, PCMA and PCMU only, so siphon-rtp terminates
+  the DTLS and transcodes. Ten new media profiles are rendered (`browser_anchor`, `browser_to_phone`,
+  `browser_to_trunk`, `browser_to_trunk_srtp`, `browser_to_browser`, `to_browser`, `phone_to_browser` and
+  three `browser_voice_bot*`, with `browser_to_teams` on a Teams SBC), so a browser also reaches prompts, voicemail
+  and a voice bot, a trunk, a transfer and a pickup. A browser's registration over WSS accepts the extension's
+  password, as a desk phone's does. **Not yet:** an extension with a browser and a desk phone registered
+  together is rung as a phone, so its browser is offered what the phone is and does not ring (siphon-sip
+  applies one media profile to all of an address-of-record's contacts); and a browser registered on another
+  node is rung through that node as a phone is. The new browser phone job (`deploy/e2e/browser.sh`) drives
+  headless Chromium running the pinned JsSIP, no browser driver, and asserts on the SDP the browser negotiated, the
+  statistics it keeps, what a desk phone, a SIP caller and a voice bot each heard, and what Wireshark reads out
+  of a capture taken in the stack: the DTLS handshake, the ICE checks and the RTP of each leg.
+- **JsSIP 3.13.9, exactly pinned, in the web packages.** Installed everywhere with `npm ci --ignore-scripts`; its
+  `debug` and `events` dependencies are replaced by files of our own (`web/shims`), so `sdp-transform` is the one
+  package it adds to a bundle. `docs/supply-chain.md` has the publisher, owners and tree.
 - **SIP over WebSocket reaches siphon-sip through the TLS proxy.** A browser can open `wss://<organisation hostname>/sip`
   (subprotocol `sip`, RFC 7118) on 443: the proxy sends an upgrade on that path to a new siphon-sip `listen.ws` listener
   (`SIPHON_PBX_SIP_WS_LISTEN`, default `0.0.0.0:5080`, loopback on the host namespace, published by no layer), behind a

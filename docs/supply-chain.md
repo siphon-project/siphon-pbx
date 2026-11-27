@@ -30,7 +30,7 @@ cargo sbom --output-format spdx_json_2_3 > siphon-pbx.spdx.json
 cargo sbom --output-format cyclone_dx_json_1_4 > siphon-pbx.cdx.json
 
 cd web
-npm ci
+npm ci --ignore-scripts
 npm sbom --sbom-format cyclonedx --omit dev > ../siphon-pbx-web.cdx.json
 ```
 
@@ -64,6 +64,34 @@ One package is used in CI only: `@modelcontextprotocol/client`, the official MCP
 `mcp-client` job drives the MCP endpoint with (`deploy/e2e/mcp-client`). It is pinned by a committed
 lockfile and installed with `npm ci --ignore-scripts`, so no install script of it or of what it pulls
 in runs. It is never shipped, so it is not in the bill of materials.
+
+## The browser phone
+
+`jssip` 3.13.9, the SIP-over-WebSocket library behind the in-browser phone. The headless end-to-end
+test drives a page built from it today (`web/browser-phone.html`, `deploy/e2e/browser.sh`), and the
+console's own phone will use the same pin.
+
+- **Publisher.** The JsSIP project (`versatica/JsSIP`), MIT. Two npm maintainers, both of that
+  project. 3.13.9 was published on 2026-10-20 and the pin is exact, with the registry's integrity
+  hash in `web/package-lock.json`.
+- **Install scripts.** None, in JsSIP or in anything it pulls in. Every path that installs the web
+  packages runs `npm ci --ignore-scripts` anyway (the web job, the SBOM job, `Dockerfile`, the browser
+  test image), so a script a later version adds is not run.
+- **Native code.** None: plain JavaScript, no `.node`, no WebAssembly, no `binding.gyp`.
+- **Its three dependencies, and what is done about two of them.** `debug` and `events` are a few lines
+  of use each, so `web/vite.config.ts` aliases them to files of our own (`web/shims/debug.cjs`,
+  `web/shims/events.cjs`, tested in `web/src/browser-phone/shims.test.ts`) and neither is bundled.
+  `debug` is the package hijacked in the September 2025 npm compromise (4.4.2); the lockfile holds
+  4.4.3 and, aliased, it is installed but never part of the page or of the binary. That leaves
+  **`sdp-transform` 2.15.0** (one maintainer, MIT, no dependencies, no scripts) as the only
+  transitive package in the bundle. `ms`, which `debug` pulls in, is installed and not bundled.
+- **What the SBOM says.** The web bill of materials lists these packages as runtime dependencies,
+  because the lockfile does. The bundle holds JsSIP and `sdp-transform` only.
+- **Not covered.** No signature or provenance check of the tarball beyond npm's integrity hash.
+
+The browser test image (`deploy/e2e/browser.Dockerfile`) is a test fixture: Debian's `chromium` and
+`tshark`, built by the script, never published, holding no secret. The test needs no browser driver and
+no npm package beyond the console's own.
 
 ## The DNS resolver
 
