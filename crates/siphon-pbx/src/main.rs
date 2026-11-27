@@ -1301,6 +1301,27 @@ async fn serve(
             None
         }
     };
+    // Single-organisation mode: the one organisation exists before the first request is served. Created when
+    // no organisation has the reference, found when one does (as when another node started first); a
+    // failure stops the start, since a deployment that serves nothing is better stopped than half-served.
+    let single_organisation = match &config.single_organisation {
+        Some(reference) => {
+            let (tenant, created) = siphon_pbx_core::tenants::ensure_single_organisation(
+                &database,
+                public_address.host(),
+                reference,
+            )
+            .await
+            .map_err(|error| format!("cannot set up the organisation {reference:?}: {error}"))?;
+            if created {
+                tracing::info!(organisation = %tenant, reference, "created the organisation this deployment serves");
+            } else {
+                tracing::info!(organisation = %tenant, reference, "serving the existing organisation, whatever the host");
+            }
+            Some(Arc::<str>::from(reference.as_str()))
+        }
+        None => None,
+    };
     let state = AppState {
         database: database.clone(),
         setup: Arc::new(setup_gate),
@@ -1351,6 +1372,7 @@ async fn serve(
             recording_days: config.recording_retention_days,
             capture_days: config.capture_retention_days,
         },
+        single_organisation,
     };
     let metrics = match config.metrics_listen {
         Some(address) => Some(serve_metrics(address, state.clone()).await?),

@@ -564,11 +564,19 @@ async fn healthy() -> &'static str {
 /// The internal listener: `/metrics` for Prometheus, `/healthz` for a container check, and
 /// `/tls/allowed` for the TLS proxy to ask before it issues a certificate (`certificates.rs`). None of
 /// it is published or proxied.
+///
+/// In single-organisation mode there is no proxy to ask and no hostname to allow, so `/tls/allowed` is not
+/// mounted and answers 404 as any unknown route does.
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/metrics", get(serve))
-        .route("/healthz", get(healthy))
-        .route("/tls/allowed", get(crate::certificates::allowed))
+        .route("/healthz", get(healthy));
+    let router = if state.single_organisation.is_some() {
+        router
+    } else {
+        router.route("/tls/allowed", get(crate::certificates::allowed))
+    };
+    router
         .fallback(|| async { StatusCode::NOT_FOUND })
         .with_state(state)
 }

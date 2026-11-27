@@ -26,6 +26,7 @@ mod section;
 mod session;
 mod sign_in_throttle;
 mod simulation;
+mod single_organisation;
 mod site;
 mod ui;
 
@@ -244,6 +245,10 @@ pub struct AppState {
     /// The windows recorded audio and captured SIP are kept for with no retention policy, which the
     /// retention views report as what a kind falls back to.
     pub retention_fallbacks: siphon_pbx_core::retention::Fallbacks,
+    /// The external reference of the one organisation this deployment serves, in single-organisation mode:
+    /// every request is that organisation's whatever its host, and what needs hostnames is not served (see
+    /// `single_organisation`). `None`, as it is by default, hosts decide the site.
+    pub single_organisation: Option<Arc<str>>,
 }
 
 /// The voice session routes a bot fetches its brief from and reports to. See the comment where
@@ -1323,8 +1328,15 @@ pub fn router(state: AppState) -> Router {
         .route("/simulate", post(simulation::simulate))
         .fallback(api_not_found)
         .layer(DefaultBodyLimit::max(MAX_JSON_BYTES))
-        .layer(middleware::from_fn_with_state(state.clone(), site::resolve))
-        .layer(middleware::from_fn(require_requested_with));
+        .layer(middleware::from_fn_with_state(state.clone(), site::resolve));
+    // Only in single-organisation mode: what needs hostnames, and the operator's console, answer as a route
+    // that does not exist. Not added otherwise, so a deployment that sets nothing is routed as it always was.
+    let api = if state.single_organisation.is_some() {
+        api.layer(middleware::from_fn(single_organisation::gate))
+    } else {
+        api
+    }
+    .layer(middleware::from_fn(require_requested_with));
 
     // The MCP endpoint serves programs with an API token, not browsers: it is resolved to its site
     // like the API, but it needs no X-Requested-With (it refuses any request carrying an Origin).

@@ -44269,3 +44269,79 @@ async fn the_recording_notice_cannot_be_removed_while_the_template_plays_it() {
         .expect("removed");
     test.finish().await.expect("cleanup");
 }
+
+#[tokio::test]
+async fn starting_in_single_organisation_mode_creates_the_organisation_once() {
+    let (test, _tenant, _user) = set_up().await;
+    let database = &test.database;
+    let operator_host = Hostname::parse("pbx.test").unwrap();
+    let before = tenants::list(database).await.expect("list").len();
+
+    let (first, created) =
+        tenants::ensure_single_organisation(database, &operator_host, "install-0042")
+            .await
+            .expect("first start");
+    assert!(created, "the first start creates it");
+    // A second start, and a third from another node, find it and write nothing.
+    for _ in 0..2 {
+        let (again, created) =
+            tenants::ensure_single_organisation(database, &operator_host, "install-0042")
+                .await
+                .expect("later start");
+        assert_eq!(again, first);
+        assert!(!created, "a later start does not create another");
+    }
+    let listed = tenants::list(database).await.expect("list");
+    assert_eq!(listed.len(), before + 1);
+    let organisation = tenants::get(database, &first).await.expect("get");
+    assert_eq!(organisation.external_ref.as_deref(), Some("install-0042"));
+    assert!(organisation.hostnames.is_empty());
+
+    // Its settings stay the operator's: a change is not undone by the next start.
+    let operator = the_operator(&test).await;
+    organisation::set_dialling_plan(
+        database,
+        Actor::Operator(&operator),
+        &first,
+        &siphon_pbx_flow::countries::COUNTRIES
+            .iter()
+            .find(|country| country.code == "NL")
+            .expect("a country")
+            .plan(),
+    )
+    .await
+    .expect("changed");
+    tenants::ensure_single_organisation(database, &operator_host, "install-0042")
+        .await
+        .expect("restart");
+    assert_eq!(
+        organisation::dialling_plan(database, &first)
+            .await
+            .expect("plan")
+            .map(|plan| plan.country_code),
+        Some("31".to_owned())
+    );
+
+    // The per-request lookup finds it by reference, and finds nothing for a reference nobody has: the
+    // positive control beside the negative.
+    assert_eq!(
+        tenants::id_and_state_with_external_ref(database, "install-0042")
+            .await
+            .expect("lookup"),
+        Some((first.clone(), false))
+    );
+    assert_eq!(
+        tenants::id_and_state_with_external_ref(database, "install-9999")
+            .await
+            .expect("lookup"),
+        None
+    );
+    // A different reference is a different organisation.
+    let (other, created) =
+        tenants::ensure_single_organisation(database, &operator_host, "install-0043")
+            .await
+            .expect("another reference");
+    assert!(created);
+    assert_ne!(other, first);
+    test.finish().await.expect("cleanup");
+}

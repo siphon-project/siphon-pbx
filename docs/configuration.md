@@ -106,6 +106,32 @@ address where the HTTP port is reachable from a private network that is not the 
 - Default: `127.0.0.0/8, ::1/128, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, fc00::/7`. Layers: base.
   Read by: siphon-pbx. On change: siphon-pbx restarts.
 
+### `SIPHON_PBX_SINGLE_ORGANISATION`
+Serve exactly one organisation, the one whose external reference this is, whatever host a request names. For a
+deployment embedded in another product's interface behind that product's own reverse proxy, where each install is
+one organisation and the Host header is whatever the proxy sends. At start the organisation is created when no
+organisation has the reference (the operator API's create-by-reference, so two nodes starting together make one),
+with the reference as its name, UTC as its time zone and the United States' dialling plan; none of it is rewritten
+on a later start, and the operator API changes each (`PUT /api/v1/operator/organisations/{id}`,
+`.../dialling-plan`). Every request on the HTTP listener is then that organisation's, looked up by reference on
+each one, so an organisation deleted while running leaves a host that is nobody's.
+
+Not served, each answering 404 as an unknown route does: the operator console (its UI paths, session, sign-in,
+setup, invites, passkeys and every operator route a token may not use, so an operator token is the only way in);
+an organisation's hostnames (`POST` and `DELETE` of one through the operator API); invites, `/join`, `/view` and the
+organisation setup page, in the API and the UI; Teams routes of the operator API; and `/tls/allowed`, the
+certificate gate the TLS proxy asks. Still served: the operator API under `/api/v1/operator/*` to a bearer token on a
+route tokens may use, `/api/v1/openapi.json`, `/internal/*`, voice sessions, provisioning links, metrics and the
+organisation's own console and `/api/v1` routes. An operator account must exist before the mode is turned on to issue
+the token (`siphon-pbx operator-token issue`).
+
+Refused at start, naming both the YAML key and the variable: `teams.sbc_fqdn` (`SIPHON_PBX_TEAMS_SBC_FQDN`, a
+certificate per organisation hostname), `proxy_dir` (`SIPHON_PBX_PROXY_DIR`), `caddy_storage`
+(`SIPHON_PBX_CADDY_STORAGE`) and `certificate_issuer` set to `internal` (`SIPHON_PBX_CERTIFICATE_ISSUER`), which are
+the TLS proxy layer's. A reference an organisation cannot carry (printable ASCII, bounded length) is refused too.
+Blank counts as unset, and unset leaves every host deciding its site as before.
+- Default: unset. Layers: base. Read by: siphon-pbx. On change: siphon-pbx restarts.
+
 ### `SIPHON_PBX_ORIGINATE_CONCURRENT_CALLS`
 How many calls placed through the API one organisation may have up at once. At least 1.
 - Default: `5`. Layers: none. Read by: siphon-pbx. On change: siphon-pbx restarts.

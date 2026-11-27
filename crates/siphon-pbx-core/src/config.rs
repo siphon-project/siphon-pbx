@@ -312,6 +312,14 @@ pub struct Config {
     /// reachable from a private network that is not its own proxy narrows it to the proxy's address.
     #[serde(default = "default_trusted_proxies")]
     pub trusted_proxies: Vec<String>,
+    /// Serve exactly one organisation, the one with this external reference (`SIPHON_PBX_SINGLE_ORGANISATION`),
+    /// whatever host a request names. For a deployment embedded in another product's interface behind that
+    /// product's own reverse proxy, where each install is one organisation and the Host header is whatever
+    /// the proxy sends. The organisation is created at start when no organisation has the reference. Unset, as
+    /// it is by default, hosts decide the site as they always have. Refused together with anything that needs
+    /// an organisation to have hostnames of its own: Teams and the TLS proxy's settings.
+    #[serde(default)]
+    pub single_organisation: Option<String>,
 }
 
 /// The proxies trusted to name the client, unless the deployment says otherwise: loopback, the RFC 1918
@@ -988,6 +996,7 @@ impl Default for Config {
             remote_announcements: RemoteAnnouncementsConfig::default(),
             identity_providers: IdentityProvidersConfig::default(),
             trusted_proxies: default_trusted_proxies(),
+            single_organisation: None,
         }
     }
 }
@@ -1120,6 +1129,9 @@ pub mod environment {
     /// Comma-separated networks of the proxies whose `X-Forwarded-For` is believed. Blank keeps the
     /// default. See `Config::trusted_proxies`.
     pub const TRUSTED_PROXIES: &str = "SIPHON_PBX_TRUSTED_PROXIES";
+    /// The external reference of the one organisation this deployment serves. Blank is unset. See
+    /// `Config::single_organisation`.
+    pub const SINGLE_ORGANISATION: &str = "SIPHON_PBX_SINGLE_ORGANISATION";
 }
 
 /// The non-blank entries of a comma-separated list, or `None` when there are none, so an unset compose
@@ -1407,6 +1419,12 @@ impl Config {
         {
             config.trusted_proxies = proxies;
         }
+        if let Some(reference) = lookup(environment::SINGLE_ORGANISATION)
+            .map(|reference| reference.trim().to_owned())
+            .filter(|reference| !reference.is_empty())
+        {
+            config.single_organisation = Some(reference);
+        }
         config.control = control_from(
             config.control.take(),
             lookup(environment::CONTROL_URL),
@@ -1501,6 +1519,7 @@ impl Config {
             }
         }
         self.teams.check()?;
+        self.check_single_organisation()?;
         self.redis.check()?;
         // Refused rather than dropped, like a trusted source: a public range named by mistake must stop
         // the process, not quietly let a caller's voice cross the internet in clear text, and a typo must
@@ -1565,6 +1584,53 @@ impl Config {
                     "{variable} must start with http:// or https://, not {url:?}"
                 )));
             }
+        }
+        Ok(())
+    }
+
+    /// Single-organisation mode: the reference is one an organisation can carry, and nothing is set that
+    /// needs an organisation to have hostnames of its own. Each refusal names the key that is set and the
+    /// mode, so the one to remove is plain.
+    fn check_single_organisation(&self) -> Result<(), ConfigError> {
+        let Some(reference) = &self.single_organisation else {
+            return Ok(());
+        };
+        crate::tenants::check_external_ref(reference).map_err(|error| {
+            ConfigError::Invalid(format!("{}: {error}", environment::SINGLE_ORGANISATION))
+        })?;
+        let refuse = |file_key: &str, variable: &str, why: &str| {
+            Err(ConfigError::Invalid(format!(
+                "single_organisation ({}) cannot be combined with {file_key} ({variable}): {why}",
+                environment::SINGLE_ORGANISATION
+            )))
+        };
+        if self.teams.is_enabled() {
+            return refuse(
+                "teams.sbc_fqdn",
+                environment::TEAMS_SBC_FQDN,
+                "Microsoft Teams Direct Routing needs a certificate and a subdomain for each organisation's hostname, and this mode gives the organisation none",
+            );
+        }
+        if self.proxy_dir.is_some() {
+            return refuse(
+                "proxy_dir",
+                environment::PROXY_DIR,
+                "the TLS proxy issues a certificate for each hostname an organisation has, and this mode gives it none",
+            );
+        }
+        if self.caddy_storage != crate::caddy::CertificateStorage::FileSystem {
+            return refuse(
+                "caddy_storage",
+                environment::CADDY_STORAGE,
+                "it is the TLS proxy's certificate storage, and this mode runs without that proxy layer",
+            );
+        }
+        if self.certificate_issuer != crate::caddy::CertificateIssuer::Acme {
+            return refuse(
+                "certificate_issuer",
+                environment::CERTIFICATE_ISSUER,
+                "it is the TLS proxy's issuer, and this mode runs without that proxy layer",
+            );
         }
         Ok(())
     }
@@ -2556,6 +2622,89 @@ mod tests {
             ..TeamsConfig::default()
         };
         assert!(!not_an_sbc.verifies_microsoft());
+    }
+
+    #[test]
+    fn single_organisation_mode_is_off_unless_a_reference_is_named() {
+        let unset = Config::load(None, environment(&[])).expect("defaults");
+        assert_eq!(unset.single_organisation, None);
+        // Compose passes an unset variable through as an empty string.
+        let blank = Config::load(
+            None,
+            environment(&[(environment::SINGLE_ORGANISATION, "  ")]),
+        )
+        .expect("blank");
+        assert_eq!(blank.single_organisation, None);
+        let named = Config::load(
+            None,
+            environment(&[(environment::SINGLE_ORGANISATION, " install-0042 ")]),
+        )
+        .expect("named");
+        assert_eq!(named.single_organisation.as_deref(), Some("install-0042"));
+    }
+
+    #[test]
+    fn a_single_organisation_reference_that_is_not_one_is_refused_naming_its_variable() {
+        for refused in ["a\u{e9}b", &"x".repeat(200)] {
+            let message = Config::load(
+                None,
+                environment(&[(environment::SINGLE_ORGANISATION, refused)]),
+            )
+            .expect_err("refused")
+            .to_string();
+            assert!(
+                message.contains(environment::SINGLE_ORGANISATION),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn single_organisation_mode_refuses_what_needs_hostnames_naming_the_key() {
+        let mode = (environment::SINGLE_ORGANISATION, "install-0042");
+        // The positive control: the mode alone starts, and so does each refused setting without it.
+        assert!(Config::load(None, environment(&[mode])).is_ok());
+        let teams = [
+            (environment::TEAMS_SBC_FQDN, "sbc.example.com"),
+            (environment::TEAMS_CERTIFICATE_DIR, "/etc/siphon/teams"),
+        ];
+        assert!(Config::load(None, environment(&teams)).is_ok());
+        let proxy = [(environment::PROXY_DIR, "/proxy")];
+        assert!(Config::load(None, environment(&proxy)).is_ok());
+        let storage = [(environment::CADDY_STORAGE, "postgresql")];
+        assert!(Config::load(None, environment(&storage)).is_ok());
+        let issuer = [(environment::CERTIFICATE_ISSUER, "internal")];
+        assert!(Config::load(None, environment(&issuer)).is_ok());
+
+        for (variable, settings) in [
+            (environment::TEAMS_SBC_FQDN, &teams[..]),
+            (environment::PROXY_DIR, &proxy[..]),
+            (environment::CADDY_STORAGE, &storage[..]),
+            (environment::CERTIFICATE_ISSUER, &issuer[..]),
+        ] {
+            let mut variables = settings.to_vec();
+            variables.push(mode);
+            let message = Config::load(None, environment(&variables))
+                .expect_err(variable)
+                .to_string();
+            assert!(message.contains(variable), "{variable}: {message}");
+            assert!(
+                message.contains(environment::SINGLE_ORGANISATION),
+                "{variable}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn single_organisation_mode_refuses_a_proxy_directory_from_the_file_naming_the_key() {
+        let with_proxy: Config =
+            from_yaml("single_organisation: install-0042\nproxy_dir: /proxy\n").expect("parses");
+        let message = with_proxy.check().expect_err("refused").to_string();
+        assert!(message.contains("proxy_dir"), "{message}");
+        assert!(message.contains("single_organisation"), "{message}");
+        // The positive control: the same file without the proxy directory is fine.
+        let alone: Config = from_yaml("single_organisation: install-0042\n").expect("parses");
+        assert!(alone.check().is_ok());
     }
 
     #[test]

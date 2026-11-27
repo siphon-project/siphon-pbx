@@ -13,6 +13,11 @@ All notable changes to siphon-pbx are documented here. The format follows
   from a configured S-CSCF with a `P-Served-User` and a session case. `number` still reads the From. Absent from any
   other source with the same headers, without a `P-Asserted-Identity`, and for a withheld caller. Within context
   version 1.
+- **`SIPHON_PBX_SINGLE_ORGANISATION=<external reference>` serves exactly one organisation whatever the host.** For an
+  install embedded behind another product's reverse proxy: the organisation is created at start if no organisation has
+  the reference, every request is its own, and the operator console, hostnames, invites, `/join`, `/view`, the setup
+  page and the TLS proxy's certificate gate answer 404. The operator API still works with a token. Start-up refuses it
+  with Teams or the TLS proxy settings, naming the key.
 - **`SIPHON_PBX_SIP_DIGEST_ALGORITHMS` chooses the digest challenges a REGISTER gets.** A comma-separated list of `MD5`
   and `SHA-256`, most preferred first, default `MD5,SHA-256` as before, rendered as siphon-sip's `auth.algorithms`.
   Some softphones never answer a 401 that carries two challenges and register when only `MD5` is offered. An empty

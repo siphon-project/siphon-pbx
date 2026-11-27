@@ -373,6 +373,10 @@ pub async fn serve(State(state): State<AppState>, request: Request) -> Response 
     let (parts, _body) = request.into_parts();
     let request = Head::from_parts(parts, ());
     let path = request.uri().path().trim_start_matches('/').to_owned();
+    // Single-organisation mode has no operator console and no page a link opens: they are not there.
+    if state.single_organisation.is_some() && !crate::single_organisation::ui_is_served(&path) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     if (path == FAVICON || path == FAVICON_ICO)
         && let Some(brand) = brand_for(&state, &request).await
     {

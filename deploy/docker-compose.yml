@@ -136,6 +136,7 @@ services:
       # default (loopback and the private ranges), which covers the TLS layer's proxy on this network. A
       # request from anywhere else is from the address that connected, whatever header it carries.
       SIPHON_PBX_TRUSTED_PROXIES: ${SIPHON_PBX_TRUSTED_PROXIES:-}
+      SIPHON_PBX_SINGLE_ORGANISATION: ${SIPHON_PBX_SINGLE_ORGANISATION:-}
       RUST_LOG: ${RUST_LOG:-info}
       # How siphon-pbx writes its log: `pretty` (the default, and what blank means) or `json`, one object
       # per line with no colour codes, for a log shipper. The telephony layer's init-telephony reads the

@@ -15,10 +15,12 @@ use siphon_pbx_core::TenantId;
 use siphon_pbx_core::access_rules::Decision;
 use siphon_pbx_core::geo::Verdict;
 use siphon_pbx_core::hostnames::{self, Hostname};
+use siphon_pbx_core::tenants;
 
 use crate::AppState;
 use crate::client_address::ClientAddress;
 use crate::error::ApiError;
+use crate::single_organisation;
 
 /// The one path a host that is no site is answered on: the UI asks it what to show.
 const STATUS_PATH: &str = "/status";
@@ -39,9 +41,18 @@ pub enum Site {
 /// host that is no site gets 404 on everything but the status.
 pub async fn resolve(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
     let host = request_host(&request);
-    let (site, disabled) = match lookup(&state, host.as_ref()).await {
-        Ok(found) => found,
-        Err(error) => return ApiError::from(error).into_response(),
+    // In single-organisation mode the host decides nothing: the request is the organisation's, or the
+    // operator's when it presents a token to the operator's API (which the gate has already refused
+    // anywhere a token may not go). Not the operator address, so a session cookie is no way in.
+    let operators = state.single_organisation.is_some()
+        && single_organisation::is_the_operators(request.uri().path(), request.headers());
+    let (site, disabled) = if operators {
+        (Site::Operator, false)
+    } else {
+        match lookup(&state, host.as_ref()).await {
+            Ok(found) => found,
+            Err(error) => return ApiError::from(error).into_response(),
+        }
     };
     // **The one gate for everything on a disabled organisation's hostnames.** Signing in, a session, a
     // passkey, an API token, `/mcp`, a provisioning link, an operator's way in and every page's data all
@@ -139,6 +150,16 @@ async fn lookup(
     state: &AppState,
     host: Option<&Hostname>,
 ) -> Result<(Site, bool), siphon_pbx_core::Error> {
+    // Single-organisation mode: whatever the host, the organisation with the configured reference, which is
+    // looked up on every request as a hostname is, so one deleted while the deployment runs is no site.
+    if let Some(reference) = &state.single_organisation {
+        return Ok(
+            match tenants::id_and_state_with_external_ref(&state.database, reference).await? {
+                Some((tenant, disabled)) => (Site::Tenant(tenant), disabled),
+                None => (Site::Unknown, false),
+            },
+        );
+    }
     Ok(match host {
         Some(host) if host == state.public_address.host() => (Site::Operator, false),
         Some(host) => match hostnames::tenant_and_state_for(&state.database, host).await? {

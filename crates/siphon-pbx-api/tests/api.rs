@@ -164,6 +164,8 @@ impl App {
                 recording_days: 30,
                 capture_days: 7,
             },
+            // Hosts decide the site, as they do unless a test serves one organisation (`serving_one`).
+            single_organisation: None,
         };
         Self {
             router: router(state.clone()),
@@ -418,6 +420,28 @@ impl App {
             access_rules: Arc::new(siphon_pbx_core::access_rules::AccessRules::with_lifetime(
                 std::time::Duration::ZERO,
             )),
+            ..self.state.clone()
+        };
+        Self {
+            router: router(state.clone()),
+            state,
+            host: self.host.clone(),
+            cookie: self.cookie.clone(),
+        }
+    }
+
+    /// This browser, at a server that serves exactly one organisation, the one with external reference
+    /// `reference` (made now when none has it, as the binary does at start), whatever host a request names.
+    async fn serving_one(&self, reference: &str) -> Self {
+        siphon_pbx_core::tenants::ensure_single_organisation(
+            &self.state.database,
+            self.state.public_address.host(),
+            reference,
+        )
+        .await
+        .expect("the organisation");
+        let state = AppState {
+            single_organisation: Some(Arc::from(reference)),
             ..self.state.clone()
         };
         Self {
@@ -38016,5 +38040,324 @@ async fn the_default_flow_template_routes_need_the_voice_bot_scope_and_replacing
         .as_a_program("POST", &replace, &flow_writer, Some(json!({})))
         .await;
     assert!(vague.status.is_client_error(), "{}", vague.body);
+    test.finish().await.expect("cleanup");
+}
+
+// ── single-organisation mode ─────────────────────────────────────────────────────────────────────────────
+
+/// Whether a reply is the API's answer for a route that does not exist.
+fn is_no_such_endpoint(reply: &Reply) -> bool {
+    reply.status == StatusCode::NOT_FOUND && error_code(reply) == "not_found"
+}
+
+#[tokio::test]
+async fn in_single_organisation_mode_every_host_is_the_organisation() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let mut operator = App::new(&test);
+    let created = operator
+        .json("POST", "/api/v1/operator/setup", operator_setup(CODE))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let one = operator.serving_one("install-0042").await;
+
+    // The organisation's would-be hostname, a host nobody has, and the operator console's.
+    for host in ["office.test", "unknown.test", "pbx.test"] {
+        let mut browser = one.at(host);
+        let status = browser.get("/api/v1/status").await;
+        assert_eq!(status.status, StatusCode::OK, "{host}: {}", status.body);
+        assert_eq!(status.body["site"], json!("organisation"), "{host}");
+        assert_eq!(status.body["disabled"], json!(false), "{host}");
+        // The organisation's session route answers as one: no session yet, not "no such endpoint".
+        let session = browser.get("/api/v1/session").await;
+        assert_eq!(
+            session.status,
+            StatusCode::UNAUTHORIZED,
+            "{host}: {}",
+            session.body
+        );
+    }
+
+    // The positive control: the same hosts of the same database with the mode unset are the three
+    // different sites they always were, so what is asserted above is the mode's doing.
+    let mut sites = Vec::new();
+    for host in ["office.test", "unknown.test", "pbx.test"] {
+        let status = operator.at(host).get("/api/v1/status").await;
+        sites.push(status.body["site"].clone());
+    }
+    assert_eq!(
+        sites,
+        [json!("unknown"), json!("unknown"), json!("operator")]
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn in_single_organisation_mode_what_needs_hostnames_or_a_link_is_not_there_and_is_today_otherwise()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    let (token, _id) = operator_token(&mut operator, "provisioning", &EVERY_OPERATOR_SCOPE).await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let one = operator.serving_one("install-0042").await;
+
+    let hostnames = format!(
+        "/api/v1/operator/organisations/{}/hostnames",
+        tenant.as_str()
+    );
+    let hostname = format!("{hostnames}/second.test");
+    let invite = format!("/api/v1/operator/organisations/{}/invite", tenant.as_str());
+    let body =
+        json!({ "invite": "0f3a", "setup": {}, "email": "a@example.com", "hostname": "x.test" });
+    // (method, path, whether the request carries the operator's token)
+    let organisation_routes: [(&str, &str); 7] = [
+        ("POST", "/api/v1/setup/invite"),
+        ("POST", "/api/v1/setup"),
+        ("POST", "/api/v1/join/invite"),
+        ("POST", "/api/v1/join"),
+        ("POST", "/api/v1/view"),
+        ("POST", "/api/v1/users/invites"),
+        ("DELETE", "/api/v1/users/invites/0f3a"),
+    ];
+    // Today, on the organisation's own hostname, each is a route that exists: it answers something other than
+    // "no such endpoint" (a refused body, or no session). This is the control for the 404s below.
+    let mut today = operator.at("office.test");
+    for (method, path) in organisation_routes {
+        let reply = today.json(method, path, body.clone()).await;
+        assert!(
+            !is_no_such_endpoint(&reply),
+            "{method} {path} today: {} {}",
+            reply.status,
+            reply.body
+        );
+    }
+    // In the mode, on any host, each is as a route that does not exist.
+    for host in ["office.test", "unknown.test", "pbx.test"] {
+        let mut browser = one.at(host);
+        for (method, path) in organisation_routes {
+            let reply = browser.json(method, path, body.clone()).await;
+            assert!(
+                is_no_such_endpoint(&reply),
+                "{host} {method} {path}: {} {}",
+                reply.status,
+                reply.body
+            );
+        }
+    }
+
+    // The operator's routes that give an organisation hostnames or an invite, with a token that holds every
+    // scope: served today, not there in the mode.
+    let as_token = |one: &App, method: &str, path: &str, body: Value| {
+        let request = Request::builder()
+            .method(method)
+            .uri(path.to_owned())
+            .header(header::HOST, "unknown.test")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        (one.router.clone(), request)
+    };
+    for (method, path, request_body) in [
+        (
+            "POST",
+            hostnames.clone(),
+            json!({ "hostname": "second.test" }),
+        ),
+        ("DELETE", hostname.clone(), Value::Null),
+        ("POST", invite.clone(), json!({ "email": "b@example.com" })),
+    ] {
+        let (router, request) = as_token(&one, method, &path, request_body.clone());
+        let response = router.oneshot(connected(request)).await.expect("response");
+        assert_eq!(
+            response.status(),
+            StatusCode::NOT_FOUND,
+            "{method} {path} in the mode"
+        );
+        // Today the same request, to the operator address, is served.
+        let reply = operator.json(method, &path, request_body).await;
+        assert!(
+            !is_no_such_endpoint(&reply),
+            "{method} {path} today: {} {}",
+            reply.status,
+            reply.body
+        );
+    }
+
+    // The console and its session routes: with the operator's own cookie, today signed in; in the mode, not there.
+    let console = [
+        ("GET", "/api/v1/operator/session"),
+        ("GET", "/api/v1/operator/tokens"),
+        ("GET", "/api/v1/operator/organisations"),
+    ];
+    for (method, path) in console {
+        let reply = operator.json(method, path, Value::Null).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::OK,
+            "{method} {path} today: {}",
+            reply.body
+        );
+    }
+    let mut cookie_holder = one.at("pbx.test");
+    cookie_holder.cookie = operator.cookie.clone();
+    for host in ["pbx.test", "unknown.test"] {
+        cookie_holder.host = host.to_owned();
+        for (method, path) in console.into_iter().chain([
+            ("POST", "/api/v1/operator/session"),
+            ("POST", "/api/v1/operator/setup"),
+        ]) {
+            let reply = cookie_holder.json(method, path, json!({})).await;
+            assert!(
+                is_no_such_endpoint(&reply),
+                "{host} {method} {path}: {} {}",
+                reply.status,
+                reply.body
+            );
+        }
+    }
+
+    // The certificate gate the TLS proxy asks: answered today, and not mounted in the mode, for the names it
+    // would have allowed.
+    assert_eq!(
+        certificate_allowed(&operator, "?domain=office.test").await,
+        StatusCode::OK
+    );
+    for domain in ["office.test", "pbx.test", "unknown.test"] {
+        assert_eq!(
+            certificate_allowed(&one, &format!("?domain={domain}")).await,
+            StatusCode::NOT_FOUND,
+            "{domain}"
+        );
+    }
+
+    // The UI: the console's and the link pages' paths are not there in the mode, and are today (the app, or the
+    // page saying the UI is not built into this binary), as is the organisation's own app in both.
+    for path in [
+        "/operator",
+        "/operator/organisations",
+        "/setup",
+        "/join",
+        "/view",
+    ] {
+        let today = operator.at("office.test").get(path).await;
+        assert_ne!(today.status, StatusCode::NOT_FOUND, "{path} today");
+        let reply = one.at("office.test").get(path).await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{path} in the mode");
+    }
+    for path in ["/", "/flows", "/sign-in"] {
+        let reply = one.at("unknown.test").get(path).await;
+        assert_ne!(reply.status, StatusCode::NOT_FOUND, "{path} in the mode");
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn in_single_organisation_mode_the_operators_api_still_works_with_a_token_and_only_with_one()
+{
+    let test = TestDatabase::migrated().await.expect("test database");
+    let mut operator = App::new(&test);
+    let created = operator
+        .json("POST", "/api/v1/operator/setup", operator_setup(CODE))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let (token, _id) = operator_token(&mut operator, "provisioning", &EVERY_OPERATOR_SCOPE).await;
+    let mut one = operator.serving_one("install-0042").await;
+    one.cookie = None;
+
+    // On a host that is nobody's, with the token: the organisation list holds the one the mode made.
+    let mut elsewhere = one.at("unknown.test");
+    let listed = elsewhere
+        .as_a_program("GET", "/api/v1/operator/organisations", &token, None)
+        .await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert!(
+        listed
+            .body
+            .as_array()
+            .expect("organisations")
+            .iter()
+            .any(|organisation| organisation["external_ref"] == json!("install-0042")),
+        "{}",
+        listed.body
+    );
+    // Provisioning another organisation by reference is the operator API's own, and is idempotent.
+    let body =
+        json!({ "name": "Second", "time_zone": "Europe/Amsterdam", "dialling_plan": a_plan() });
+    let first = elsewhere
+        .as_a_program(
+            "PUT",
+            "/api/v1/operator/organisations/by-ref/second-0001",
+            &token,
+            Some(body.clone()),
+        )
+        .await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.body);
+    let again = elsewhere
+        .as_a_program(
+            "PUT",
+            "/api/v1/operator/organisations/by-ref/second-0001",
+            &token,
+            Some(body),
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    // The operator API's change to the organisation the mode made is the operator's to make.
+    let mine = listed
+        .body
+        .as_array()
+        .expect("organisations")
+        .iter()
+        .find(|organisation| organisation["external_ref"] == json!("install-0042"))
+        .expect("the organisation")["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    let renamed = elsewhere
+        .as_a_program(
+            "PUT",
+            &format!("/api/v1/operator/organisations/{mine}"),
+            &token,
+            Some(json!({ "name": "Renamed", "time_zone": "Europe/Amsterdam" })),
+        )
+        .await;
+    assert_eq!(renamed.status, StatusCode::OK, "{}", renamed.body);
+    let status = elsewhere.get("/api/v1/session").await;
+    assert_eq!(status.status, StatusCode::UNAUTHORIZED);
+
+    // No token, no operator API; and a made-up one is refused as any is.
+    let bare = elsewhere.get("/api/v1/operator/organisations").await;
+    assert!(is_no_such_endpoint(&bare), "{} {}", bare.status, bare.body);
+    let forged = elsewhere
+        .as_a_program(
+            "GET",
+            "/api/v1/operator/organisations",
+            "spo_not-a-token",
+            None,
+        )
+        .await;
+    assert_eq!(forged.status, StatusCode::UNAUTHORIZED, "{}", forged.body);
+    // A token does not open the console's own routes.
+    let tokens = elsewhere
+        .as_a_program("GET", "/api/v1/operator/tokens", &token, None)
+        .await;
+    assert!(
+        is_no_such_endpoint(&tokens),
+        "{} {}",
+        tokens.status,
+        tokens.body
+    );
+    // The reference's organisation is gone: the host is no site again rather than a stale one.
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "DELETE FROM tenants WHERE external_ref = 'install-0042'",
+            &[],
+        )
+        .await
+        .expect("deleted");
+    let gone = elsewhere.get("/api/v1/status").await;
+    assert_eq!(gone.body["site"], json!("unknown"), "{}", gone.body);
     test.finish().await.expect("cleanup");
 }
