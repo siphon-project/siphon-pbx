@@ -982,6 +982,9 @@ export interface Extension {
   /** Withhold its caller ID by default (originating identification restriction): a call it places is anonymous
    *  to whoever it reaches unless that call asks to present, and an emergency call always presents. */
   withhold_caller_id: boolean;
+  /** Reject calls from anonymous callers (anonymous communication rejection): a call placed to this extension
+   *  whose caller withheld their identity is refused 433 before its forwards apply. */
+  reject_anonymous: boolean;
   /** Where it sends its calls on. */
   forwarding: CallForwarding;
 }
@@ -2455,6 +2458,8 @@ export interface SimulateRequest {
   time_zone?: string;
   caller_number: string;
   caller_name?: string;
+  /** The caller withheld their identity; an extension that rejects anonymous callers refuses the call. */
+  caller_withheld?: boolean;
   dialled_number?: string;
   keys: KeyPress[];
   phones: Record<string, Phone>;
@@ -2470,6 +2475,8 @@ export type Outcome =
   | { outcome: "no_message_left"; mailbox: string }
   | { outcome: "hung_up"; node: string }
   | { outcome: "rejected"; node: string; cause: RejectCause }
+  /** The caller withheld their identity and the extension called rejects anonymous callers (433). */
+  | { outcome: "anonymous_rejected"; node: string; extension: string }
   | { outcome: "dialled_out"; number: string }
   | { outcome: "caller_hung_up"; node?: string }
   | { outcome: "flow_error"; node?: string; message: string }

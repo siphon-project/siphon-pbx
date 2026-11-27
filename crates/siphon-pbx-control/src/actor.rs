@@ -436,6 +436,7 @@ impl FlowEnding {
             Outcome::VoicemailLeft { .. } => Self::VoicemailLeft,
             Outcome::NoMessageLeft { .. } => Self::NoMessageLeft,
             Outcome::Rejected { .. } => Self::Rejected,
+            Outcome::AnonymousRejected { .. } => Self::Rejected,
             Outcome::DialledOut { .. } => Self::DialledOut,
             // The far end refused it and the flow passed that on: a refusal either way.
             Outcome::Relayed { .. } => Self::Rejected,
@@ -1613,6 +1614,18 @@ async fn run_flow(
     match &outcome {
         Outcome::FlowError { node, message } => {
             tracing::error!(sip_call_id, %number, flow = ?flow_id, version, ?node, message, "the call ended as a flow error");
+        }
+        Outcome::AnonymousRejected { node, extension } => {
+            tracing::info!(
+                sip_call_id,
+                %number,
+                flow = ?flow_id,
+                version,
+                %extension,
+                %node,
+                caller_withheld = true,
+                "the call was refused 433 Anonymity Disallowed: its caller withheld their identity and the extension rejects anonymous callers"
+            );
         }
         other => {
             tracing::info!(sip_call_id, %number, flow = ?flow_id, version, outcome = ?other, "the call ended");
@@ -10779,6 +10792,8 @@ pub(crate) mod tests {
         outbound_caller_ids: Vec<(&'static str, &'static str)>,
         /// The extensions that withhold their caller ID by default, in the directory the call runs against.
         withholding: Vec<&'static str>,
+        /// The extensions that reject anonymous callers, in the directory the call runs against.
+        rejecting_anonymous: Vec<&'static str>,
         /// The extension each read of the outbound flow was made for, in order.
         flow_asks: Arc<Mutex<Vec<Option<String>>>>,
     }
@@ -10819,6 +10834,7 @@ pub(crate) mod tests {
                 transfer_settings: Some(Default::default()),
                 outbound_caller_ids: Vec::new(),
                 withholding: Vec::new(),
+                rejecting_anonymous: Vec::new(),
                 flow_asks: Arc::default(),
             }
         }
@@ -10849,6 +10865,12 @@ pub(crate) mod tests {
         /// This extension withholds its caller ID by default.
         fn withholding_caller_id(mut self, extension: &'static str) -> Self {
             self.withholding.push(extension);
+            self
+        }
+
+        /// This extension rejects calls from anonymous callers.
+        fn rejecting_anonymous_callers(mut self, extension: &'static str) -> Self {
+            self.rejecting_anonymous.push(extension);
             self
         }
 
@@ -10926,6 +10948,12 @@ pub(crate) mod tests {
                 .iter()
                 .fold(directory, |directory, extension| {
                     directory.with_withhold_caller_id(*extension)
+                });
+            let directory = self
+                .rejecting_anonymous
+                .iter()
+                .fold(directory, |directory, extension| {
+                    directory.with_reject_anonymous(*extension)
                 });
             self.outbound_caller_ids
                 .iter()
@@ -20947,6 +20975,140 @@ pub(crate) mod tests {
         .await;
         assert_eq!(forwarding_notices(&finished).len(), 1);
         assert_eq!(finished.dials, vec![vec!["sip:204@office.test".to_owned()]]);
+    }
+
+    /// A terminating call for 201, an IMS line, whose caller may have withheld their identity: what it did.
+    async fn terminating_call_to_201(
+        resolver: FakeResolver,
+        anonymous: bool,
+        ring: RingResult,
+    ) -> Finished {
+        let mut call = handover(Some("+15550101"));
+        call.call.caller_withheld = anonymous;
+        run_call_with(
+            resolver
+                .handed_over_by_the_s_cscf(ims_session(SessionCase::Terminating))
+                .with_ims_lines(&[("201", SERVED_IMPU)]),
+            call,
+            Plan {
+                ring: Some(ring),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn an_anonymous_terminating_call_to_an_ims_line_that_rejects_anonymous_callers_is_refused_433()
+     {
+        let rejecting = || {
+            FakeResolver::new(Lookup::Synthesised(auto_ring_flow_for("201")))
+                .rejecting_anonymous_callers("201")
+        };
+        let refused = terminating_call_to_201(rejecting(), true, RingResult::NoAnswer).await;
+        assert_eq!(refused.rejects, vec![(433, "Anonymity Disallowed")]);
+        assert!(refused.dials.is_empty(), "{:?}", refused.dials);
+        assert!(ims_legs(&refused).is_empty(), "the line must not be rung");
+        assert!(matches!(
+            refused.summary.ending,
+            Ending::Flow(FlowEnding::Rejected)
+        ));
+        // Control 1: an identified caller to the same line rings it through the S-CSCF.
+        let identified = terminating_call_to_201(rejecting(), false, RingResult::NoAnswer).await;
+        assert!(identified.rejects.is_empty(), "{:?}", identified.rejects);
+        assert_eq!(
+            ims_legs(&identified).first().map(|leg| leg.uri.as_str()),
+            Some(SERVED_IMPU)
+        );
+        // Control 2: an anonymous caller to a line that does not reject them rings it too.
+        let accepting = terminating_call_to_201(
+            FakeResolver::new(Lookup::Synthesised(auto_ring_flow_for("201"))),
+            true,
+            RingResult::NoAnswer,
+        )
+        .await;
+        assert!(accepting.rejects.is_empty(), "{:?}", accepting.rejects);
+        assert_eq!(
+            ims_legs(&accepting).first().map(|leg| leg.uri.as_str()),
+            Some(SERVED_IMPU)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_anonymous_call_to_a_forward_always_ims_line_that_rejects_them_is_refused_and_not_forwarded()
+     {
+        let resolver = || {
+            FakeResolver::new(Lookup::Synthesised(auto_ring_flow_for("201")))
+                .rejecting_anonymous_callers("201")
+        };
+        let mut anonymous_call = handover(Some("+15550101"));
+        anonymous_call.call.caller_withheld = true;
+        let run = |resolver: FakeResolver, call: Handover| {
+            run_call_with(
+                resolver
+                    .handed_over_by_the_s_cscf(ims_session(SessionCase::Terminating))
+                    .with_ims_lines(&[("201", SERVED_IMPU)])
+                    .with_forwarding("201", forwarding(Some(OUTSIDE_NUMBER), None, None)),
+                call,
+                Plan {
+                    ring: Some(RingResult::NoAnswer),
+                    ..Plan::default()
+                },
+                FakeHistory::default(),
+            )
+        };
+        let refused = run(resolver(), anonymous_call.clone()).await;
+        assert_eq!(refused.rejects, vec![(433, "Anonymity Disallowed")]);
+        assert!(
+            ims_legs(&refused).is_empty(),
+            "an anonymous call is not forwarded: {:?}",
+            refused.verbs
+        );
+        assert!(refused.dials_out.is_empty());
+        // Control: an identified caller to the same line is forwarded as before.
+        let identified = run(resolver(), handover(Some("+15550101"))).await;
+        assert!(identified.rejects.is_empty(), "{:?}", identified.rejects);
+        let leg = outside_leg(&identified);
+        assert!(leg.uri.contains(OUTSIDE_NUMBER));
+    }
+
+    #[tokio::test]
+    async fn an_internal_call_from_an_extension_that_withholds_by_default_is_anonymous_to_one_that_rejects_them()
+     {
+        let call = |withholding: bool, rejecting: bool| async move {
+            let mut resolver = FakeResolver::new(Lookup::Live(ring_flow())).placed_by("202");
+            if withholding {
+                resolver = resolver.withholding_caller_id("202");
+            }
+            if rejecting {
+                resolver = resolver.rejecting_anonymous_callers("201");
+            }
+            run_call_with(
+                resolver,
+                handover(Some(NUMBER)),
+                Plan {
+                    ring: Some(RingResult::NoAnswer),
+                    ..Plan::default()
+                },
+                FakeHistory::default(),
+            )
+            .await
+        };
+        let refused = call(true, true).await;
+        assert_eq!(refused.rejects, vec![(433, "Anonymity Disallowed")]);
+        assert!(refused.dials.is_empty(), "{:?}", refused.dials);
+        // Controls: the same caller to an extension that does not reject, and a caller who presents to one that does.
+        // (The unanswered ring ends in the flow's own hang-up, a 480, so what is asserted is the 433 and the ring.)
+        for (withholding, rejecting) in [(true, false), (false, true)] {
+            let rung = call(withholding, rejecting).await;
+            assert!(
+                !rung.rejects.iter().any(|(code, _)| *code == 433),
+                "{withholding} {rejecting}: {:?}",
+                rung.rejects
+            );
+            assert!(!rung.dials.is_empty(), "{withholding} {rejecting}");
+        }
     }
 
     #[tokio::test]

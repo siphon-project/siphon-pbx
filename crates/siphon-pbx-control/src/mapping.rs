@@ -303,6 +303,15 @@ pub fn translate(command: &Command) -> Action {
             unanswered_code: cause.status_code(),
             unanswered_phrase: cause.reason_phrase(),
         },
+        // An anonymous caller to an extension that rejects them (TS 24.611): 433 Anonymity Disallowed, RFC 5079.
+        // A 4xx, so an upstream trunk may still try elsewhere. Past the answer there is nothing to refuse with
+        // and the adapter sends a BYE, as for any other ending.
+        Command::Hangup {
+            cause: HangupCause::AnonymityDisallowed,
+        } => Action::End {
+            unanswered_code: 433,
+            unanswered_phrase: "Anonymity Disallowed",
+        },
         // The far end's own answer, passed on unchanged: the flow caught nothing, and a carrier's
         // refusal is final, so the caller is better served by what it said than by a code of ours.
         Command::Hangup {
@@ -532,6 +541,28 @@ mod tests {
                 "refusing with {cause}"
             );
         }
+    }
+
+    #[test]
+    fn an_anonymous_caller_refused_by_an_extension_is_answered_433_and_a_hang_up_is_not() {
+        assert_eq!(
+            translate(&Command::Hangup {
+                cause: HangupCause::AnonymityDisallowed
+            }),
+            Action::End {
+                unanswered_code: 433,
+                unanswered_phrase: "Anonymity Disallowed"
+            }
+        );
+        // The control: a plain hang-up stays 480.
+        assert_ne!(
+            translate(&Command::Hangup {
+                cause: HangupCause::Normal
+            }),
+            translate(&Command::Hangup {
+                cause: HangupCause::AnonymityDisallowed
+            })
+        );
     }
 
     #[test]

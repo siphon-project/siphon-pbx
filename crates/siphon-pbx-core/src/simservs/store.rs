@@ -28,8 +28,8 @@ use tokio_postgres::GenericClient;
 
 use super::error::XcapError;
 use super::model::{
-    CommunicationDiversion, DiversionCondition, DiversionRule, IdentityRestriction,
-    PresentationBehaviour, Simservs,
+    AnonymousRule, CommunicationDiversion, DiversionCondition, DiversionRule, IdentityRestriction,
+    IncomingBarring, PresentationBehaviour, Simservs,
 };
 use super::render;
 use super::selector::{DeleteError, PutOutcome, SelectError, Selected, Selector};
@@ -499,6 +499,77 @@ pub(crate) fn assemble(
                 PresentationBehaviour::NotRestricted
             },
         },
+        // Set by the caller, which has the barring row: it needs the diversion rule ids this has just chosen.
+        incoming_barring: IncomingBarring::default(),
+    }
+}
+
+/// What an XCAP client wrote for the anonymous communication rejection rule that the extension's
+/// `reject_anonymous` column cannot say (`simservs_barring`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BarringRow {
+    /// The rule's id, `None` for a service written with no rule.
+    pub rule_id: Option<String>,
+    /// The rule is switched off.
+    pub deactivated: bool,
+    /// The service is switched on.
+    pub service_active: bool,
+}
+
+impl BarringRow {
+    /// Whether what this row says is a rule that rejects anonymous callers, which the column then agrees
+    /// with only while it is on.
+    fn rejects(&self) -> bool {
+        self.service_active && self.rule_id.is_some() && !self.deactivated
+    }
+}
+
+/// The rule id the PBX gives its own rendering of the rejection rule.
+const DEFAULT_REJECTION_RULE_ID: &str = "acr";
+
+/// Render the stored rejection: the column is the truth. A row is used only while it agrees with it. A
+/// column that is on renders the rule on, with the id the client wrote when the row says the same, and
+/// `acr` (made unique among `taken`) otherwise. A column that is off renders nothing, unless the row is a
+/// rule or a service that is switched off, which is kept to be switched on again.
+pub(crate) fn assemble_barring(
+    reject_anonymous: bool,
+    row: Option<&BarringRow>,
+    taken: &[&str],
+) -> IncomingBarring {
+    let unique = |preferred: &str| {
+        let mut identifier = preferred.to_owned();
+        let mut suffix = 2;
+        while taken.contains(&identifier.as_str()) {
+            identifier = format!("{preferred}-{suffix}");
+            suffix += 1;
+        }
+        identifier
+    };
+    if reject_anonymous {
+        let identifier = match row
+            .filter(|row| row.rejects())
+            .and_then(|row| row.rule_id.as_deref())
+        {
+            Some(written) if !taken.contains(&written) => written.to_owned(),
+            _ => unique(DEFAULT_REJECTION_RULE_ID),
+        };
+        return IncomingBarring {
+            active: true,
+            reject_anonymous: Some(AnonymousRule {
+                identifier,
+                deactivated: false,
+            }),
+        };
+    }
+    match row.filter(|row| !row.rejects()) {
+        Some(row) => IncomingBarring {
+            active: row.service_active,
+            reject_anonymous: row.rule_id.as_deref().map(|written| AnonymousRule {
+                identifier: unique(written),
+                deactivated: row.deactivated,
+            }),
+        },
+        None => IncomingBarring::default(),
     }
 }
 
@@ -534,12 +605,28 @@ async fn read_model(
         .await?
         .get(0);
     let withhold_caller_id = extensions::withhold_caller_id_of(client, tenant, extension).await?;
-    Ok(assemble(
-        &forwarding,
-        &rows,
-        switched_off,
-        withhold_caller_id,
-    ))
+    let mut model = assemble(&forwarding, &rows, switched_off, withhold_caller_id);
+    let reject_anonymous = extensions::reject_anonymous_of(client, tenant, extension).await?;
+    let barring = client
+        .query_opt(
+            "SELECT rule_id, deactivated, service_active FROM simservs_barring
+             WHERE tenant_id = $1::text::uuid AND extension_number = $2",
+            &[&tenant.as_str(), &extension.as_str()],
+        )
+        .await?
+        .map(|row| BarringRow {
+            rule_id: row.get(0),
+            deactivated: row.get(1),
+            service_active: row.get(2),
+        });
+    let taken: Vec<&str> = model
+        .communication_diversion
+        .rules
+        .iter()
+        .map(|rule| rule.identifier.as_str())
+        .collect();
+    model.incoming_barring = assemble_barring(reject_anonymous, barring.as_ref(), &taken);
+    Ok(model)
 }
 
 fn kind_of(condition: DiversionCondition) -> &'static str {
@@ -666,6 +753,48 @@ async fn apply(
             withhold_caller_id = after,
             "an XCAP client changed the line's default caller ID restriction"
         );
+    }
+    let barring = &model.incoming_barring;
+    let (before, after) = extensions::write_reject_anonymous(
+        transaction,
+        tenant,
+        extension,
+        barring.rejects_anonymous(),
+    )
+    .await
+    .map_err(judged)?;
+    if before != after {
+        tracing::info!(
+            organisation = %tenant,
+            extension = extension.as_str(),
+            reject_anonymous = after,
+            "an XCAP client changed whether the line rejects anonymous callers"
+        );
+    }
+    transaction
+        .execute(
+            "DELETE FROM simservs_barring WHERE tenant_id = $1::text::uuid AND extension_number = $2",
+            &[&tenant.as_str(), &extension.as_str()],
+        )
+        .await
+        .map_err(Error::from)?;
+    if barring.reject_anonymous.is_some() || !barring.active {
+        let rule = barring.reject_anonymous.as_ref();
+        transaction
+            .execute(
+                "INSERT INTO simservs_barring
+                   (tenant_id, extension_number, rule_id, deactivated, service_active)
+                 VALUES ($1::text::uuid, $2, $3, $4, $5)",
+                &[
+                    &tenant.as_str(),
+                    &extension.as_str(),
+                    &rule.map(|rule| rule.identifier.as_str()),
+                    &rule.is_some_and(|rule| rule.deactivated),
+                    &barring.active,
+                ],
+            )
+            .await
+            .map_err(Error::from)?;
     }
     Ok(())
 }
@@ -1083,5 +1212,74 @@ mod tests {
         );
         let tree = model.to_tree();
         assert_eq!(Simservs::from_tree(&tree).expect("maps"), model);
+    }
+
+    fn barring_row(rule_id: Option<&str>, deactivated: bool, service_active: bool) -> BarringRow {
+        BarringRow {
+            rule_id: rule_id.map(str::to_owned),
+            deactivated,
+            service_active,
+        }
+    }
+
+    #[test]
+    fn the_rejection_column_renders_the_rule_with_the_id_the_client_wrote_while_the_row_agrees() {
+        let written = barring_row(Some("rule1"), false, true);
+        let on = assemble_barring(true, Some(&written), &[]);
+        assert!(on.rejects_anonymous());
+        assert_eq!(
+            on.reject_anonymous.map(|rule| rule.identifier),
+            Some("rule1".to_owned())
+        );
+        // The column on with no row, or with a row that says the rule is switched off: the default id.
+        for row in [None, Some(barring_row(Some("rule1"), true, true))] {
+            let on = assemble_barring(true, row.as_ref(), &[]);
+            assert_eq!(
+                on.reject_anonymous.map(|rule| rule.identifier),
+                Some("acr".to_owned())
+            );
+            assert!(on.active);
+        }
+        // The control: the column off, with a row of a rule that is on, is a row gone stale: nothing is rendered.
+        let off = assemble_barring(false, Some(&written), &[]);
+        assert_eq!(off, IncomingBarring::default());
+    }
+
+    #[test]
+    fn a_switched_off_rule_or_service_is_kept_to_be_switched_on_again() {
+        let deactivated = assemble_barring(false, Some(&barring_row(Some("r"), true, true)), &[]);
+        assert!(deactivated.active && !deactivated.rejects_anonymous());
+        assert!(
+            deactivated
+                .reject_anonymous
+                .is_some_and(|rule| rule.deactivated)
+        );
+        let service_off = assemble_barring(false, Some(&barring_row(None, false, false)), &[]);
+        assert!(!service_off.active && service_off.reject_anonymous.is_none());
+        // And the document that renders it reads back as the same model.
+        let model = Simservs {
+            incoming_barring: assemble_barring(
+                false,
+                Some(&barring_row(Some("r"), true, false)),
+                &[],
+            ),
+            ..Simservs::default()
+        };
+        assert_eq!(Simservs::from_tree(&model.to_tree()).expect("maps"), model);
+    }
+
+    #[test]
+    fn the_rejection_rule_never_takes_the_id_of_a_diversion_rule() {
+        let on = assemble_barring(true, None, &["acr", "acr-2"]);
+        assert_eq!(
+            on.reject_anonymous.map(|rule| rule.identifier),
+            Some("acr-3".to_owned())
+        );
+        let written = barring_row(Some("cfu"), false, true);
+        let on = assemble_barring(true, Some(&written), &["cfu"]);
+        assert_eq!(
+            on.reject_anonymous.map(|rule| rule.identifier),
+            Some("acr".to_owned())
+        );
     }
 }

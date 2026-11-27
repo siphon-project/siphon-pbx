@@ -89,6 +89,17 @@ fn fill_defaults(root: &mut Element) {
     let behaviour = ensure(restriction, simservs("default-behaviour"));
     default_text(behaviour, PresentationBehaviour::NotRestricted.as_str());
 
+    let barring = ensure(root, simservs("incoming-communication-barring"));
+    default_attribute(barring, "active", "true");
+    let barring_rules = ensure(barring, policy("ruleset"));
+    for rule in barring_rules
+        .children
+        .iter_mut()
+        .filter(|child| child.name == policy("rule"))
+    {
+        ensure(rule, policy("conditions"));
+    }
+
     let diversion = ensure(root, simservs("communication-diversion"));
     default_attribute(diversion, "active", "true");
     let timer = ensure(diversion, simservs("NoReplyTimer"));
@@ -154,6 +165,8 @@ fn normalise(element: &mut Element) {
             element.text = canonical_boolean(&element.text);
         } else if local == "NoReplyTimer" {
             element.text = canonical_integer(&element.text);
+        } else if local == "allow" {
+            element.text = canonical_boolean(&element.text);
         }
     }
     for attribute in &mut element.attributes {
@@ -184,7 +197,8 @@ pub fn equivalent(left: &Element, right: &Element) -> bool {
 #[cfg(test)]
 mod tests {
     use super::super::model::{
-        CommunicationDiversion, DiversionCondition, DiversionRule, IdentityRestriction,
+        AnonymousRule, CommunicationDiversion, DiversionCondition, DiversionRule,
+        IdentityRestriction, IncomingBarring,
     };
     use super::*;
 
@@ -213,6 +227,13 @@ mod tests {
             identity_restriction: IdentityRestriction {
                 active: true,
                 default_behaviour: PresentationBehaviour::Restricted,
+            },
+            incoming_barring: IncomingBarring {
+                active: true,
+                reject_anonymous: Some(AnonymousRule {
+                    identifier: "acr".to_owned(),
+                    deactivated: false,
+                }),
             },
         }
     }
@@ -253,7 +274,19 @@ mod tests {
 </cp:actions>\n      \
 </cp:rule>\n    \
 </cp:ruleset>\n  \
-</communication-diversion>\n\
+</communication-diversion>\n  \
+<incoming-communication-barring active=\"true\">\n    \
+<cp:ruleset>\n      \
+<cp:rule id=\"acr\">\n        \
+<cp:conditions>\n          \
+<anonymous/>\n        \
+</cp:conditions>\n        \
+<cp:actions>\n          \
+<allow>false</allow>\n        \
+</cp:actions>\n      \
+</cp:rule>\n    \
+</cp:ruleset>\n  \
+</incoming-communication-barring>\n\
 </simservs>\n"
         );
     }
@@ -298,6 +331,12 @@ mod tests {
   <s:originating-identity-presentation-restriction>
     <s:default-behaviour>presentation-restricted</s:default-behaviour>
   </s:originating-identity-presentation-restriction>
+  <s:incoming-communication-barring active="1">
+    <ruleset xmlns="urn:ietf:params:xml:ns:common-policy">
+      <rule id="acr"><conditions><s:anonymous/></conditions>
+        <actions><s:allow>0</s:allow></actions></rule>
+    </ruleset>
+  </s:incoming-communication-barring>
 </s:simservs>"#;
         let tree = Element::parse(respelled.as_bytes()).unwrap();
         let model = Simservs::from_tree(&tree).unwrap();
@@ -357,6 +396,18 @@ mod tests {
             (
                 "restriction flipped",
                 base.replace("presentation-restricted", "presentation-not-restricted"),
+            ),
+            (
+                "barring rule id",
+                base.replace("<cp:rule id=\"acr\">", "<cp:rule id=\"other\">"),
+            ),
+            (
+                "barring allow flipped",
+                base.replace("<allow>false</allow>", "<allow>true</allow>"),
+            ),
+            (
+                "barring rule deactivated",
+                base.replacen("<anonymous/>", "<anonymous/><rule-deactivated/>", 1),
             ),
         ] {
             let tree = Element::parse(changed.as_bytes()).unwrap();

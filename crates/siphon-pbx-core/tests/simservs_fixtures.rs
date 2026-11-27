@@ -108,6 +108,7 @@ fn the_cdiv_fixtures_map_and_render_back_as_the_same_document() {
         "ts24607_oip.xml",
         "ts24607_oir_restricted.xml",
         "ts24607_oir_not_restricted.xml",
+        "ts24611_acr_rule.xml",
     ] {
         assert_renders_back(name);
     }
@@ -135,6 +136,18 @@ fn the_whole_document_fixture_carries_all_three_services() {
     let model = mapped("ts24623_simservs_document.xml");
     assert_eq!(model.communication_diversion.rules.len(), 3);
     assert_eq!(model.communication_diversion.no_reply_timer_seconds, 25);
+}
+
+#[test]
+fn the_anonymous_communication_rejection_fixture_maps_and_the_barring_one_beside_it_does_not() {
+    let barring = mapped("ts24611_acr_rule.xml").incoming_barring;
+    assert!(barring.rejects_anonymous());
+    assert_eq!(
+        barring.reject_anonymous.map(|rule| rule.identifier),
+        Some("rule-acr".to_owned())
+    );
+    // The control: incoming barring of an identity, in the same element, is still refused.
+    assert!(read("ts24611_icb.xml").is_err());
 }
 
 #[test]

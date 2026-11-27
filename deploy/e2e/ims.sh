@@ -68,6 +68,12 @@
 #                                          S-CSCF anonymous in From with Privacy: id and the identity still
 #                                          asserted, and is kept as withheld; the same call carrying Privacy:
 #                                          none presents; cleared over XCAP, the call with no header presents
+#   XCAP, anonymous communication       a front-end stand-in writes the rejection rule for a line; a call
+#     rejection (TS 24.611 ACR)           handed over for it with Privacy: id is answered 433 and kept as
+#                                          withheld, while the same call carrying Privacy: none, the same
+#                                          anonymous call to the other line, and (once the rule is cleared
+#                                          over XCAP) the same call to this line are rung through the S-CSCF;
+#                                          barring by identity is a 409 that says why
 #   siphon-pbx away                      the S-CSCF's INVITE is answered at once
 #                                          rather than left to hang, and once siphon-pbx is back the same
 #                                          call is served again
@@ -985,6 +991,76 @@ scenario_source="$work/templated" hand_over isc_invite_no_privacy_uac.xml 200 +1
   e2eoirshown sip:+15550109@ims.example.test "ims-oir-shown-$run@example.invalid" ||
   fail "an originating call out from a line that presents was not answered through the S-CSCF"
 leg_arrived "an originating call out from a line that presents by default"
+
+step "XCAP: anonymous communication rejection (TS 24.611) set on a line, and a terminating call carrying Privacy: id is refused 433"
+# The front-end writes an incoming-communication-barring rule with the anonymous condition and allow false; the PBX
+# answers an anonymous call for that line 433 Anonymity Disallowed itself, before the S-CSCF stand-in is sent
+# anything. Controls beside it: the same call carrying Privacy: none rings the line, the same anonymous call to the
+# other line (nobody set it there) rings it, any other barring is a 409 that says why, and cleared over XCAP the
+# anonymous call rings again. isc_refused_uac.xml carries no Privacy header, so its copy here gets one.
+printf '%s' '<simservs xmlns="http://uri.etsi.org/ngn/params/xml/simservs/xcap" xmlns:cp="urn:ietf:params:xml:ns:common-policy"><incoming-communication-barring active="true"><cp:ruleset><cp:rule id="rule1"><cp:conditions><anonymous/></cp:conditions><cp:actions><allow>false</allow></cp:actions></cp:rule></cp:ruleset></incoming-communication-barring></simservs>' \
+  >"$work/scenarios/xcap-acr-on.xml"
+printf '%s' '<simservs xmlns="http://uri.etsi.org/ngn/params/xml/simservs/xcap" xmlns:cp="urn:ietf:params:xml:ns:common-policy"><incoming-communication-barring active="true"><cp:ruleset><cp:rule id="rule1"><cp:conditions><cp:identity><cp:one id="sip:+15550123@example.test"/></cp:identity></cp:conditions><cp:actions><allow>false</allow></cp:actions></cp:rule></cp:ruleset></incoming-communication-barring></simservs>' \
+  >"$work/scenarios/xcap-icb-identity.xml"
+printf '%s' '<simservs xmlns="http://uri.etsi.org/ngn/params/xml/simservs/xcap" xmlns:cp="urn:ietf:params:xml:ns:common-policy"><incoming-communication-barring active="true"><cp:ruleset/></incoming-communication-barring></simservs>' \
+  >"$work/scenarios/xcap-acr-off.xml"
+mkdir -p "$work/templated"
+sed -e 's|^P-Asserted-Identity: <\[asserted\]>$|&\nPrivacy: [privacy]|' "$here/isc_refused_uac.xml" >"$work/templated/isc_refused_private_uac.xml"
+grep -q '^Privacy: \[privacy\]$' "$work/templated/isc_refused_private_uac.xml" ||
+  fail "the scenario for a refused call carrying Privacy did not get its header"
+api_call GET /extensions | jq -e '.[] | select(.number == "209") | .reject_anonymous == false' >/dev/null ||
+  fail "a line nobody set rejects anonymous callers"
+xcap_expect 200 "the anonymous communication rejection rule written" "${front_end[@]}" --content-type "$simservs_type" \
+  --body-file /scenarios/xcap-acr-on.xml PUT "$(xcap_uri "$xui_209")"
+api_call GET /extensions | jq -e '.[] | select(.number == "209") | .reject_anonymous == true' >/dev/null ||
+  fail "the organisation's API does not show the rejection the front-end wrote"
+api_call GET /extensions | jq -e '.[] | select(.number == "210") | .reject_anonymous == false' >/dev/null ||
+  fail "writing one line's rejection changed the other line's"
+xcap_expect 200 "the document read back" "${front_end[@]}" GET "$(xcap_uri "$xui_209")"
+jq -e '.body | contains("<anonymous/>") and contains("<allow>false</allow>")' <<<"$xcap_result" >/dev/null ||
+  fail "a GET does not show the rule the line holds: $(jq -r .body <<<"$xcap_result")"
+
+scenario_source="$work/templated" hand_over isc_refused_private_uac.xml 433 +15550109 sip:+15550109@ims.example.test term e2eacr \
+  sip:+15550142@ims.example.test "ims-acr-$run@example.invalid" "$stack_address" id ||
+  fail "an anonymous terminating call to a line that rejects anonymous callers was not refused 433"
+call_record "ims-acr-$run@example.invalid" | jq -e '.final_code == 433 and .caller_withheld == true' >/dev/null ||
+  fail "the refused anonymous call was not kept as a 433 from a withheld caller: $(call_record "ims-acr-$run@example.invalid")"
+
+step "the control: the same call carrying Privacy: none rings the line that rejects anonymous callers"
+expect_leg 'INVITE sip:\+15550109@ims\.example\.test SIP/2\.0' e2eacrnone 'sip:\+15550142@ims\.example\.test' \
+  icid-e2eacrnone 'sip:\+15550142@ims\.example\.test' isc_scscf_uas.xml absent
+hand_over isc_invite_uac.xml 200 +15550109 sip:+15550109@ims.example.test term e2eacrnone \
+  sip:+15550142@ims.example.test "ims-acr-none-$run@example.invalid" "$stack_address" none ||
+  fail "a call carrying Privacy: none was not rung through to a line that rejects anonymous callers"
+leg_arrived "a call that is not anonymous to a line that rejects anonymous callers"
+
+step "the control: the same anonymous call to the line nobody set rings it"
+expect_leg 'INVITE sip:\+15550110@ims\.example\.test SIP/2\.0' e2eacrother 'sip:\+15550142@ims\.example\.test' \
+  icid-e2eacrother 'sip:anonymous@anonymous\.invalid' isc_scscf_uas.xml asked
+hand_over isc_invite_uac.xml 200 +15550110 sip:+15550110@ims.example.test term e2eacrother \
+  sip:+15550142@ims.example.test "ims-acr-other-$run@example.invalid" "$stack_address" id ||
+  fail "an anonymous call to a line that does not reject anonymous callers was not rung through"
+leg_arrived "an anonymous call to a line that does not reject anonymous callers"
+
+step "XCAP: any other incoming barring is a 409 that says why, and the rejection stays"
+xcap_expect 409 "barring a caller by identity" "${front_end[@]}" --content-type "$simservs_type" \
+  --body-file /scenarios/xcap-icb-identity.xml PUT "$(xcap_uri "$xui_209")"
+jq -e '.body | contains("incoming communication barring is not supported")' <<<"$xcap_result" >/dev/null ||
+  fail "the refusal does not say why: $(jq -r .body <<<"$xcap_result")"
+api_call GET /extensions | jq -e '.[] | select(.number == "209") | .reject_anonymous == true' >/dev/null ||
+  fail "a refused write changed the rejection"
+
+step "the control: the rule cleared over XCAP, the same anonymous call rings the line"
+xcap_expect 200 "the service written with no rule" "${front_end[@]}" --content-type "$simservs_type" \
+  --body-file /scenarios/xcap-acr-off.xml PUT "$(xcap_uri "$xui_209")"
+api_call GET /extensions | jq -e '.[] | select(.number == "209") | .reject_anonymous == false' >/dev/null ||
+  fail "the organisation's API still shows the rejection the front-end cleared"
+expect_leg 'INVITE sip:\+15550109@ims\.example\.test SIP/2\.0' e2eacrcleared 'sip:\+15550142@ims\.example\.test' \
+  icid-e2eacrcleared 'sip:anonymous@anonymous\.invalid' isc_scscf_uas.xml asked
+hand_over isc_invite_uac.xml 200 +15550109 sip:+15550109@ims.example.test term e2eacrcleared \
+  sip:+15550142@ims.example.test "ims-acr-cleared-$run@example.invalid" "$stack_address" id ||
+  fail "an anonymous call to a line whose rejection was cleared was not rung through"
+leg_arrived "an anonymous call to a line whose rejection was cleared"
 
 step "a served user nobody has bound, under reject: 404"
 hand_over isc_refused_uac.xml 404 +15550177 sip:+15550177@ims.example.test term e2eunknown \

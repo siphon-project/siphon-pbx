@@ -119,6 +119,16 @@ export function Extensions() {
     }
   };
 
+  const setRejectAnonymous = async (extension: Extension, on: boolean) => {
+    try {
+      await api.extensions.setRejectAnonymous(extension.number, on);
+      await refresh("extensions");
+      toast(on ? `Extension ${extension.number} rejects anonymous callers` : `Extension ${extension.number} takes anonymous callers`);
+    } catch (error) {
+      toastError(error);
+    }
+  };
+
   const setForwarding = async (extension: Extension, forwarding: CallForwarding) => {
     try {
       await api.extensions.setForwarding(extension.number, forwarding);
@@ -418,6 +428,7 @@ export function Extensions() {
           extension={directory.extensions.find((extension) => extension.number === detail.number) ?? detail}
           onDoNotDisturb={(on) => void setDoNotDisturb(detail, on)}
           onWithholdCallerId={(on) => void setWithholdCallerId(detail, on)}
+          onRejectAnonymous={(on) => void setRejectAnonymous(detail, on)}
           onForwarding={(forwarding) => void setForwarding(detail, forwarding)}
           onOutboundCallerId={(number) => void setOutboundCallerId(detail, number)}
           onOutboundFlow={(flowId) => void setOutboundFlow(detail, flowId)}
@@ -494,6 +505,7 @@ function ExtensionDetail({
   onRemoveMailbox,
   onDoNotDisturb,
   onWithholdCallerId,
+  onRejectAnonymous,
   onForwarding,
   onOutboundCallerId,
   onOutboundFlow,
@@ -504,6 +516,7 @@ function ExtensionDetail({
   /** Put it on do-not-disturb, or take it off. */
   onDoNotDisturb: (on: boolean) => void;
   onWithholdCallerId: (on: boolean) => void;
+  onRejectAnonymous: (on: boolean) => void;
   /** Save where it forwards its calls. */
   onForwarding: (forwarding: CallForwarding) => void;
   /** Switch registration off or on. */
@@ -554,6 +567,7 @@ function ExtensionDetail({
           extension={extension}
           onDoNotDisturb={onDoNotDisturb}
           onWithholdCallerId={onWithholdCallerId}
+          onRejectAnonymous={onRejectAnonymous}
           onForwarding={onForwarding}
         />
 

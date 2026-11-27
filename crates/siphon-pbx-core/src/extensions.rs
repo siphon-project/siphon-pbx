@@ -66,6 +66,13 @@ pub struct Extension {
     /// XCAP for an IMS line.
     #[serde(default)]
     pub withhold_caller_id: bool,
+    /// Reject calls from anonymous callers (TS 24.611 anonymous communication rejection): a call placed to
+    /// this extension itself whose caller withheld their identity is refused `433 Anonymity Disallowed`
+    /// before its forwards and do-not-disturb are read. A ring group or queue it is a member of is not the
+    /// extension itself: the group skips it for such a caller. Settable from the console and the API, and
+    /// from the handset over XCAP for an IMS line.
+    #[serde(default)]
+    pub reject_anonymous: bool,
     /// Where it sends its calls on.
     #[serde(default)]
     pub forwarding: CallForwarding,
@@ -167,6 +174,7 @@ struct CallHandling {
     do_not_disturb: bool,
     forwarding: CallForwarding,
     withhold_caller_id: bool,
+    reject_anonymous: bool,
 }
 
 async fn call_handling(
@@ -177,7 +185,7 @@ async fn call_handling(
     let row = client
         .query_opt(
             "SELECT do_not_disturb, forward_always, forward_busy, forward_no_answer,
-                    forward_no_answer_seconds, withhold_caller_id
+                    forward_no_answer_seconds, withhold_caller_id, reject_anonymous
              FROM extensions WHERE tenant_id = $1::text::uuid AND number = $2",
             &[&tenant.as_str(), &number.as_str()],
         )
@@ -186,7 +194,7 @@ async fn call_handling(
     call_handling_of(&row, 0)
 }
 
-/// The six call-handling columns of `row`, starting at column `first`.
+/// The seven call-handling columns of `row`, starting at column `first`.
 fn call_handling_of(row: &tokio_postgres::Row, first: usize) -> Result<CallHandling> {
     let seconds: i32 = row.get(first + 4);
     Ok(CallHandling {
@@ -201,6 +209,7 @@ fn call_handling_of(row: &tokio_postgres::Row, first: usize) -> Result<CallHandl
             })?,
         },
         withhold_caller_id: row.get(first + 5),
+        reject_anonymous: row.get(first + 6),
     })
 }
 
@@ -354,7 +363,8 @@ async fn list_for(
                     extensions.outbound_caller_id, extensions.outbound_flow_id::text,
                     extensions.registration_allowed, extensions.do_not_disturb,
                     extensions.forward_always, extensions.forward_busy, extensions.forward_no_answer,
-                    extensions.forward_no_answer_seconds, extensions.withhold_caller_id
+                    extensions.forward_no_answer_seconds, extensions.withhold_caller_id,
+                    extensions.reject_anonymous
              FROM extensions LEFT JOIN mailboxes
                ON mailboxes.tenant_id = extensions.tenant_id
               AND mailboxes.extension_number = extensions.number
@@ -377,6 +387,7 @@ async fn list_for(
                 registration_allowed: row.get(6),
                 do_not_disturb: handling.do_not_disturb,
                 withhold_caller_id: handling.withhold_caller_id,
+                reject_anonymous: handling.reject_anonymous,
                 forwarding: handling.forwarding,
             })
         })
@@ -472,6 +483,7 @@ pub async fn create(
         registration_allowed: true,
         do_not_disturb: false,
         withhold_caller_id: false,
+        reject_anonymous: false,
         forwarding: CallForwarding::default(),
     })
 }
@@ -623,6 +635,7 @@ async fn rename(
         registration_allowed: updated.get(3),
         do_not_disturb: handling.do_not_disturb,
         withhold_caller_id: handling.withhold_caller_id,
+        reject_anonymous: handling.reject_anonymous,
         forwarding: handling.forwarding,
     })
 }
@@ -698,6 +711,7 @@ pub async fn set_holder(
         registration_allowed: row.get(3),
         do_not_disturb: handling.do_not_disturb,
         withhold_caller_id: handling.withhold_caller_id,
+        reject_anonymous: handling.reject_anonymous,
         forwarding: handling.forwarding,
     })
 }
@@ -770,6 +784,7 @@ pub async fn set_outbound_caller_id(
         registration_allowed: row.get(3),
         do_not_disturb: handling.do_not_disturb,
         withhold_caller_id: handling.withhold_caller_id,
+        reject_anonymous: handling.reject_anonymous,
         forwarding: handling.forwarding,
     })
 }
@@ -842,6 +857,7 @@ pub async fn set_outbound_flow(
         registration_allowed: row.get(3),
         do_not_disturb: handling.do_not_disturb,
         withhold_caller_id: handling.withhold_caller_id,
+        reject_anonymous: handling.reject_anonymous,
         forwarding: handling.forwarding,
     })
 }
@@ -925,6 +941,7 @@ pub async fn set_registration_allowed(
         registration_allowed: allowed,
         do_not_disturb: handling.do_not_disturb,
         withhold_caller_id: handling.withhold_caller_id,
+        reject_anonymous: handling.reject_anonymous,
         forwarding: handling.forwarding,
     })
 }
@@ -941,7 +958,8 @@ async fn read_one(
                     extensions.outbound_caller_id, extensions.outbound_flow_id::text,
                     extensions.registration_allowed, extensions.do_not_disturb,
                     extensions.forward_always, extensions.forward_busy, extensions.forward_no_answer,
-                    extensions.forward_no_answer_seconds, extensions.withhold_caller_id
+                    extensions.forward_no_answer_seconds, extensions.withhold_caller_id,
+                    extensions.reject_anonymous
              FROM extensions LEFT JOIN mailboxes
                ON mailboxes.tenant_id = extensions.tenant_id
               AND mailboxes.extension_number = extensions.number
@@ -961,6 +979,7 @@ async fn read_one(
         registration_allowed: row.get(5),
         do_not_disturb: handling.do_not_disturb,
         withhold_caller_id: handling.withhold_caller_id,
+        reject_anonymous: handling.reject_anonymous,
         forwarding: handling.forwarding,
     })
 }
@@ -1067,6 +1086,75 @@ pub(crate) async fn withhold_caller_id_of(
     Ok(call_handling(client, tenant, number)
         .await?
         .withhold_caller_id)
+}
+
+/// Make `number` reject calls from anonymous callers, or take them (TS 24.611 anonymous communication
+/// rejection). With it on, a call placed to the extension itself whose caller withheld their identity is
+/// refused `433 Anonymity Disallowed` before the extension's forwards are read. Setting what it already is
+/// records nothing.
+pub async fn set_reject_anonymous(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    number: &ExtensionId,
+    on: bool,
+) -> Result<Extension> {
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let (before, after) = write_reject_anonymous(&transaction, tenant, number, on).await?;
+    if before != after {
+        audit::record(
+            &transaction,
+            Some(tenant),
+            by,
+            "extension.reject_anonymous_set",
+            &format!("{number} {}", if after { "on" } else { "off" }),
+        )
+        .await?;
+    }
+    let extension = read_one(&transaction, tenant, number).await?;
+    transaction.commit().await?;
+    Ok(extension)
+}
+
+/// Write the setting into `transaction`, answering with what it was and what it is now. Locks the row, so the
+/// answer is true of the write. The one writer, whoever sets it: the console, the API and an XCAP client.
+pub(crate) async fn write_reject_anonymous(
+    transaction: &impl GenericClient,
+    tenant: &TenantId,
+    number: &ExtensionId,
+    on: bool,
+) -> Result<(bool, bool)> {
+    let before: bool = transaction
+        .query_opt(
+            "SELECT reject_anonymous FROM extensions
+             WHERE tenant_id = $1::text::uuid AND number = $2 FOR UPDATE",
+            &[&tenant.as_str(), &number.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("extension"))?
+        .get(0);
+    if before != on {
+        transaction
+            .execute(
+                "UPDATE extensions SET reject_anonymous = $3
+                 WHERE tenant_id = $1::text::uuid AND number = $2",
+                &[&tenant.as_str(), &number.as_str(), &on],
+            )
+            .await?;
+    }
+    Ok((before, on))
+}
+
+/// Whether `number` rejects anonymous callers, as stored, read with `client`'s own view of the row.
+pub(crate) async fn reject_anonymous_of(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+    number: &ExtensionId,
+) -> Result<bool> {
+    Ok(call_handling(client, tenant, number)
+        .await?
+        .reject_anonymous)
 }
 
 /// Put do-not-disturb in `state`, answering with what it was and what it is now. Locks the row, so a flip

@@ -8,7 +8,7 @@ import type { Flow } from "./flow/model";
 
 const directory: Directory = {
   loaded: true,
-  extensions: [{ number: "201", name: "Alex Morgan", mailbox: "vm-201", holder: null, outbound_caller_id: null, outbound_flow_id: null, registration_allowed: true, do_not_disturb: false, withhold_caller_id: false, forwarding: { always: null, busy: null, no_answer: null, no_answer_seconds: 20 } }],
+  extensions: [{ number: "201", name: "Alex Morgan", mailbox: "vm-201", holder: null, outbound_caller_id: null, outbound_flow_id: null, registration_allowed: true, do_not_disturb: false, withhold_caller_id: false, reject_anonymous: false, forwarding: { always: null, busy: null, no_answer: null, no_answer_seconds: 20 } }],
   prompts: [
     { id: "welcome", name: "Welcome", duration_ms: 4800, sample_rate: 8000, channels: 1, size_bytes: 38_444, created_at: "2026-09-01T09:00:00Z" },
   ],
@@ -118,6 +118,9 @@ describe("the call log", () => {
     expect(outcomeView({ outcome: "caller_hung_up", node: "menu" })).toEqual({ label: "caller hung up", tone: "warn" });
     expect(outcomeView({ outcome: "flow_error", node: "desk", message: "no phone" })).toEqual({ label: "flow error", tone: "crit" });
     expect(outcomeView({ outcome: "rejected", node: "no", cause: "not_allowed" })).toEqual({ label: "rejected", tone: "warn" });
+    const anonymous = { outcome: "anonymous_rejected", node: "desk", extension: "201" } as const;
+    expect(outcomeView(anonymous)).toEqual({ label: "rejected", tone: "warn" });
+    expect(outcomeSentence(anonymous, directory)).toBe("Extension 201 rejects anonymous callers, and the caller withheld their number.");
   });
 
   it("keeps an outcome it does not know readable instead of failing", () => {

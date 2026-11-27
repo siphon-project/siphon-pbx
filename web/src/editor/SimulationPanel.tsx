@@ -285,6 +285,9 @@ function Outcome({ simulation }: { simulation: Simulation }) {
     case "rejected":
       text = `Refused as ${REJECT_CAUSE_LABELS[outcome.cause].toLowerCase()} at ${offset(simulation.duration_ms)}`;
       break;
+    case "anonymous_rejected":
+      text = `Refused 433: extension ${outcome.extension} rejects anonymous callers, at ${offset(simulation.duration_ms)}`;
+      break;
     case "dialled_out":
       text = `Placed out to ${outcome.number} at ${offset(simulation.duration_ms)}`;
       break;

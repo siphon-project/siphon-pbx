@@ -29,6 +29,7 @@ export function outcomeView(outcome: CallOutcome): { label: string; tone: Tone }
     case "hung_up":
       return { label: "hung up", tone: "idle" };
     case "rejected":
+    case "anonymous_rejected":
       return { label: "rejected", tone: "warn" };
     case "dialled_out":
       return { label: "dialled out", tone: "ok" };
@@ -63,6 +64,8 @@ export function outcomeSentence(outcome: CallOutcome, directory: Directory): str
       return "The flow hung up.";
     case "rejected":
       return `The flow refused the call: ${REJECT_CAUSE_LABELS[outcome.cause].toLowerCase()}.`;
+    case "anonymous_rejected":
+      return `Extension ${outcome.extension} rejects anonymous callers, and the caller withheld their number.`;
     case "dialled_out":
       return `Placed out to ${outcome.number}, and answered.`;
     case "caller_hung_up":

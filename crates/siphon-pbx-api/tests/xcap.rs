@@ -153,6 +153,17 @@ impl Server {
         .withhold_caller_id
     }
 
+    async fn rejects_anonymous(&self, number: &str) -> bool {
+        extensions::get(
+            &self.test.database,
+            &self.tenant,
+            &ExtensionId::from(number),
+        )
+        .await
+        .expect("extension")
+        .reject_anonymous
+    }
+
     async fn send(&self, call: Call) -> Reply {
         let mut builder = Request::builder().method(call.method).uri(call.uri);
         if let Some(token) = &call.token {
@@ -638,14 +649,71 @@ async fn a_restricted_default_is_a_200_that_sets_the_line_and_a_get_shows_it() {
     server.finish().await;
 }
 
+/// Incoming barring of one identity, which the PBX does not have.
+const BARRING_BY_IDENTITY: &str = r#"<simservs xmlns="http://uri.etsi.org/ngn/params/xml/simservs/xcap" xmlns:cp="urn:ietf:params:xml:ns:common-policy"><incoming-communication-barring active="true"><cp:ruleset><cp:rule id="by-identity"><cp:conditions><cp:identity><cp:one id="sip:+15550123@example.test"/></cp:identity></cp:conditions><cp:actions><allow>false</allow></cp:actions></cp:rule></cp:ruleset></incoming-communication-barring></simservs>"#;
+
+/// The anonymous communication rejection rule of TS 24.611, with `conditions` beside `<anonymous/>`.
+fn rejecting_anonymous(conditions: &str) -> String {
+    format!(
+        r#"<simservs xmlns="http://uri.etsi.org/ngn/params/xml/simservs/xcap" xmlns:cp="urn:ietf:params:xml:ns:common-policy"><incoming-communication-barring active="true"><cp:ruleset><cp:rule id="rule1"><cp:conditions><anonymous/>{conditions}</cp:conditions><cp:actions><allow>false</allow></cp:actions></cp:rule></cp:ruleset></incoming-communication-barring></simservs>"#
+    )
+}
+
+#[tokio::test]
+async fn an_anonymous_rejection_rule_is_a_200_that_sets_the_line_and_a_get_shows_it() {
+    let server = set_up().await;
+    assert!(!server.rejects_anonymous("201").await);
+    let accepted = server.send(Call::put(&rejecting_anonymous(""))).await;
+    assert_eq!(accepted.status, StatusCode::OK, "{}", accepted.body);
+    assert!(server.rejects_anonymous("201").await);
+    // The neighbour is untouched.
+    assert!(!server.rejects_anonymous("202").await);
+    let shown = server.send(Call::get()).await;
+    assert!(
+        shown.body.contains("<cp:rule id=\"rule1\">") && shown.body.contains("<anonymous/>"),
+        "{}",
+        shown.body
+    );
+    // Barring anything else is a 409 that says why, and the setting stays: the rule above is its control.
+    let by_identity = server.send(Call::put(BARRING_BY_IDENTITY)).await;
+    assert_eq!(
+        by_identity.status,
+        StatusCode::CONFLICT,
+        "{}",
+        by_identity.body
+    );
+    assert!(
+        by_identity
+            .body
+            .contains("incoming communication barring is not supported"),
+        "{}",
+        by_identity.body
+    );
+    let with_roaming = server
+        .send(Call::put(&rejecting_anonymous("<roaming/>")))
+        .await;
+    assert_eq!(
+        with_roaming.status,
+        StatusCode::CONFLICT,
+        "{}",
+        with_roaming.body
+    );
+    assert!(server.rejects_anonymous("201").await);
+    // DELETE of the rule clears it.
+    let rule_uri = node_uri(
+        IMPU_201,
+        r#"simservs/incoming-communication-barring/cp:ruleset/cp:rule[@id="rule1"]"#,
+    );
+    let deleted = server.send(Call::to("DELETE", rule_uri)).await;
+    assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.body);
+    assert!(!server.rejects_anonymous("201").await);
+    server.finish().await;
+}
+
 #[tokio::test]
 async fn barring_is_a_409_that_says_why_and_the_document_without_it_is_written() {
     let server = set_up().await;
-    let barring = server
-        .send(Call::put(
-            r#"<simservs xmlns="http://uri.etsi.org/ngn/params/xml/simservs/xcap"><incoming-communication-barring/></simservs>"#,
-        ))
-        .await;
+    let barring = server.send(Call::put(BARRING_BY_IDENTITY)).await;
     assert_eq!(barring.status, StatusCode::CONFLICT);
     assert_eq!(
         barring.header(header::CONTENT_TYPE),

@@ -85,6 +85,10 @@ pub struct Scenario {
     pub caller_number: String,
     #[serde(default)]
     pub caller_name: String,
+    /// The caller withheld their identity (`Privacy: id`, an anonymous From), which an extension that rejects
+    /// anonymous callers answers with `433 Anonymity Disallowed`.
+    #[serde(default)]
+    pub caller_withheld: bool,
     pub dialled_number: String,
     #[serde(default)]
     pub keys: Vec<KeyPress>,
@@ -1581,6 +1585,10 @@ impl Directory for ScenarioDirectory<'_> {
         self.inner.extension_do_not_disturb(extension)
     }
 
+    fn extension_rejects_anonymous(&self, extension: &ExtensionId) -> bool {
+        self.inner.extension_rejects_anonymous(extension)
+    }
+
     fn extension_forwarding(
         &self,
         extension: &ExtensionId,
@@ -1654,7 +1662,7 @@ pub fn simulate(
         // What the person simulating types is read as a carrier or phone would deliver it, so a scenario
         // reaches the same `caller.number` a live call with that From would.
         caller_number: scenario.caller_number.clone(),
-        caller_withheld: false,
+        caller_withheld: scenario.caller_withheld,
         caller_name: scenario.caller_name.clone(),
         dialled_number: scenario.dialled_number.clone(),
     };

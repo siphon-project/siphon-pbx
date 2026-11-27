@@ -61,7 +61,8 @@ pub async fn load(
     for row in connection
         .query(
             "SELECT number, outbound_caller_id, do_not_disturb, forward_always, forward_busy,
-                    forward_no_answer, forward_no_answer_seconds, withhold_caller_id
+                    forward_no_answer, forward_no_answer_seconds, withhold_caller_id,
+                    reject_anonymous
              FROM extensions WHERE tenant_id = $1::text::uuid",
             &[&tenant_param],
         )
@@ -94,6 +95,11 @@ pub async fn load(
         // has, as the call's own setup applies it (`siphon_pbx_control::actor`).
         if row.get::<_, bool>(7) {
             directory = directory.with_withhold_caller_id(extension.clone());
+        }
+        // Read by the flow when a call is placed to the extension itself, so an anonymous caller is refused
+        // there and not rung through.
+        if row.get::<_, bool>(8) {
+            directory = directory.with_reject_anonymous(extension.clone());
         }
         let seconds: i32 = row.get(6);
         let forwarding = CallForwarding {

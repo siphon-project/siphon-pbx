@@ -129,6 +129,7 @@ export function fromChoices(choices: Choices): Omit<Directory, "loaded"> {
       registration_allowed: true,
       do_not_disturb: false,
       withhold_caller_id: false,
+      reject_anonymous: false,
       forwarding: { always: null, busy: null, no_answer: null, no_answer_seconds: 20 },
     })),
     prompts: choices.prompts.map((prompt) => ({ ...prompt, sample_rate: 0, channels: 0, size_bytes: 0, created_at: stamp })),

@@ -8,6 +8,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **Anonymous communication rejection per extension (TS 24.611 ACR).** An extension that rejects anonymous callers
+  answers a call placed to it whose caller withheld their identity (`Privacy: id`, `user` or `header`, or an
+  anonymous From) with `433 Anonymity Disallowed`, before its forwards and do-not-disturb apply. It covers a direct
+  dial, a terminating call for its IMS line, a number it claims and a flow's Ring extension block; a ring group
+  skips that member and rings the others. Set from the extension's page and the You page, over the API
+  (`PUT /extensions/{number}/reject-anonymous`, an audit row when it changes), and from an IMS handset over XCAP as an
+  `incoming-communication-barring` rule with the `anonymous` condition and `<allow>false</allow>`; every other
+  incoming or outgoing barring is still a 409 that says why. The simulator takes `caller_withheld`. Migration 0120.
 - **A per-extension "withhold my number" default (TS 24.607 originating identification restriction).** Set from the
   extension's page and the You page, over the API (`PUT /extensions/{number}/withhold-caller-id`, an audit row when it
   changes), and from an IMS handset over XCAP (`default-behaviour` `presentation-restricted` or

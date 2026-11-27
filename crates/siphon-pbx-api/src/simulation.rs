@@ -51,6 +51,10 @@ pub struct SimulateRequest {
     caller_number: String,
     #[serde(default)]
     caller_name: String,
+    /// The caller withheld their identity (`Privacy: id`, an anonymous From). An extension that rejects
+    /// anonymous callers refuses such a call with `433 Anonymity Disallowed`.
+    #[serde(default)]
+    caller_withheld: bool,
     /// Defaults to the flow's first inbound number.
     #[serde(default)]
     dialled_number: Option<String>,
@@ -228,6 +232,7 @@ pub(crate) async fn run(
         start,
         caller_number: request.caller_number,
         caller_name: request.caller_name,
+        caller_withheld: request.caller_withheld,
         dialled_number: dialled_number.clone(),
         keys: request.keys,
         phones: request.phones,

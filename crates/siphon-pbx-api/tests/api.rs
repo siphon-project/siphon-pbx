@@ -15624,6 +15624,7 @@ fn member_route(method: &str, path: &str) -> bool {
             path == "/api/v1/extensions/299/forwarding"
                 || path == "/api/v1/extensions/299/do-not-disturb"
                 || path == "/api/v1/extensions/299/withhold-caller-id"
+                || path == "/api/v1/extensions/299/reject-anonymous"
         }
         _ => false,
     }
@@ -17354,6 +17355,101 @@ async fn a_member_sets_the_default_caller_id_restriction_for_the_extension_they_
         .json(
             "PUT",
             "/api/v1/extensions/202/withhold-caller-id",
+            json!({ "on": true }),
+        )
+        .await;
+    assert_eq!(admin.status, StatusCode::OK, "{}", admin.body);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_administrator_sets_rejection_of_anonymous_callers_and_the_extension_carries_it() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+
+    let before = office.get("/api/v1/extensions").await.body;
+    assert_eq!(extension_in(&before, "201")["reject_anonymous"], false);
+
+    let on = office
+        .json(
+            "PUT",
+            "/api/v1/extensions/201/reject-anonymous",
+            json!({ "on": true }),
+        )
+        .await;
+    assert_eq!(on.status, StatusCode::OK, "{}", on.body);
+    assert_eq!(on.body["reject_anonymous"], true);
+    // Setting it does not touch the neighbour, nor do-not-disturb.
+    let after = office.get("/api/v1/extensions").await.body;
+    assert_eq!(extension_in(&after, "201")["reject_anonymous"], true);
+    assert_eq!(extension_in(&after, "201")["do_not_disturb"], false);
+    assert_eq!(extension_in(&after, "201")["withhold_caller_id"], false);
+    assert_eq!(extension_in(&after, "202")["reject_anonymous"], false);
+
+    let off = office
+        .json(
+            "PUT",
+            "/api/v1/extensions/201/reject-anonymous",
+            json!({ "on": false }),
+        )
+        .await;
+    assert_eq!(off.body["reject_anonymous"], false);
+    let log = office.get("/api/v1/audit").await.body.to_string();
+    assert!(log.contains("extension.reject_anonymous_set"), "{log}");
+    let missing = office
+        .json(
+            "PUT",
+            "/api/v1/extensions/999/reject-anonymous",
+            json!({ "on": true }),
+        )
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND, "{}", missing.body);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_member_sets_rejection_of_anonymous_callers_for_the_extension_they_hold_and_no_other() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let mut sam = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+    let sam_id = user_id(&mut office, "sam@example.com").await;
+    let held = office
+        .json(
+            "PUT",
+            "/api/v1/extensions/201/holder",
+            json!({ "holder": sam_id }),
+        )
+        .await;
+    assert_eq!(held.status, StatusCode::OK, "{}", held.body);
+
+    // The holder's own: it takes.
+    let own = sam
+        .json(
+            "PUT",
+            "/api/v1/extensions/201/reject-anonymous",
+            json!({ "on": true }),
+        )
+        .await;
+    assert_eq!(own.status, StatusCode::OK, "{}", own.body);
+    assert_eq!(own.body["reject_anonymous"], true);
+
+    // Somebody else's: not found (as do-not-disturb answers, so a member learns nothing of an extension
+    // they do not hold), and nothing changed.
+    let other = sam
+        .json(
+            "PUT",
+            "/api/v1/extensions/202/reject-anonymous",
+            json!({ "on": true }),
+        )
+        .await;
+    assert_eq!(other.status, StatusCode::NOT_FOUND, "{}", other.body);
+    let after = office.get("/api/v1/extensions").await.body;
+    assert_eq!(extension_in(&after, "202")["reject_anonymous"], false);
+    // The control: the administrator may set the very same thing on it.
+    let admin = office
+        .json(
+            "PUT",
+            "/api/v1/extensions/202/reject-anonymous",
             json!({ "on": true }),
         )
         .await;

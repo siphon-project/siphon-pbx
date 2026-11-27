@@ -787,6 +787,9 @@ export const api = {
     /** Withhold the extension's caller ID by default, or present it. A member may for an extension they hold. */
     setWithholdCallerId: (number: string, on: boolean) =>
       put<Extension>(`/extensions/${segment(number)}/withhold-caller-id`, { on }),
+    /** Reject calls from anonymous callers, or take them. A member may for an extension they hold. */
+    setRejectAnonymous: (number: string, on: boolean) =>
+      put<Extension>(`/extensions/${segment(number)}/reject-anonymous`, { on }),
     /** Say where the extension forwards its calls. A member may for an extension they hold. */
     setForwarding: (number: string, forwarding: CallForwarding) =>
       put<Extension>(`/extensions/${segment(number)}/forwarding`, forwarding),

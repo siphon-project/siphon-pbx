@@ -19,9 +19,13 @@
 //! - **OIP** read-only: always on, a document may say so but not switch it off.
 //! - **OIR** `default-behaviour`, both values, and its `active` switch (the store keeps the default as the
 //!   extension's `withhold_caller_id` and refuses a service switched off, which no column holds).
+//! - **Anonymous communication rejection** (TS 24.611), written as `incoming-communication-barring` with one
+//!   rule whose only condition is `<anonymous/>` (and optionally `<rule-deactivated/>`) and whose only action
+//!   is `<allow>false</allow>`. Nothing else is accepted inside incoming barring, which is refused with the
+//!   same phrase as before.
 //!
-//! Everything else is refused: incoming and outgoing communication barring, anonymous communication
-//! rejection, any other service, the identity, anonymous, validity, presence and roaming conditions, more
+//! Everything else is refused: any other incoming communication barring, outgoing communication barring,
+//! the `anonymous-communication-rejection` service element, any other service, the identity, anonymous, validity, presence and roaming conditions, more
 //! than one rule for one condition, rules that combine conditions, and any element or attribute not
 //! listed above.
 
@@ -70,6 +74,7 @@ const MAXIMUM_IDENTIFIER_LENGTH: usize = 64;
 const SERVICE_PRESENTATION: &str = "originating-identity-presentation";
 const SERVICE_RESTRICTION: &str = "originating-identity-presentation-restriction";
 const SERVICE_DIVERSION: &str = "communication-diversion";
+const SERVICE_INCOMING_BARRING: &str = "incoming-communication-barring";
 
 /// When a diversion applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -201,6 +206,45 @@ impl Default for IdentityRestriction {
     }
 }
 
+/// The one incoming barring rule the PBX has: reject a call from an anonymous caller (TS 24.611).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnonymousRule {
+    /// The rule's `id` attribute, unique in the document.
+    pub identifier: String,
+    /// Whether `<rule-deactivated/>` is set: the rule is kept but does nothing.
+    pub deactivated: bool,
+}
+
+/// Incoming communication barring, as far as the PBX has it: anonymous communication rejection, and nothing
+/// else (TS 24.611).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingBarring {
+    /// The service's `active` switch.
+    pub active: bool,
+    /// The rule rejecting anonymous callers, when the document has it.
+    pub reject_anonymous: Option<AnonymousRule>,
+}
+
+impl Default for IncomingBarring {
+    fn default() -> Self {
+        Self {
+            active: true,
+            reject_anonymous: None,
+        }
+    }
+}
+
+impl IncomingBarring {
+    /// Whether anonymous callers are rejected: the rule is there, switched on, in a service that is on.
+    pub fn rejects_anonymous(&self) -> bool {
+        self.active
+            && self
+                .reject_anonymous
+                .as_ref()
+                .is_some_and(|rule| !rule.deactivated)
+    }
+}
+
 /// The supported subset of a simservs document. Originating identity presentation is not a field: it is
 /// always on, always written, and a document cannot change it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -209,12 +253,14 @@ pub struct Simservs {
     pub communication_diversion: CommunicationDiversion,
     /// Originating identity presentation restriction.
     pub identity_restriction: IdentityRestriction,
+    /// Incoming communication barring: anonymous communication rejection.
+    pub incoming_barring: IncomingBarring,
 }
 
 /// What the PBX cannot do, with the human phrase for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unsupported {
-    /// TS 24.611 incoming communication barring.
+    /// TS 24.611 incoming communication barring other than the one rule rejecting anonymous callers.
     IncomingBarring,
     /// TS 24.611 outgoing communication barring.
     OutgoingBarring,
@@ -796,6 +842,116 @@ fn read_restriction(element: &Element) -> Result<IdentityRestriction, MapError> 
     })
 }
 
+/// The rule that rejects anonymous callers: conditions `<anonymous/>` and optionally `<rule-deactivated/>`,
+/// action `<allow>false</allow>`. Anything else in it is incoming barring the PBX does not have.
+fn read_anonymous_rule(element: &Element) -> Result<AnonymousRule, MapError> {
+    let unsupported = || MapError::Unsupported(Unsupported::IncomingBarring);
+    only_attributes(element, "rule", &["id"])?;
+    no_text(element, "rule")?;
+    let identifier = element
+        .plain_attribute("id")
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| constraint("a rule needs an id"))?;
+    if identifier.len() > MAXIMUM_IDENTIFIER_LENGTH {
+        return Err(constraint(format!(
+            "a rule id is at most {MAXIMUM_IDENTIFIER_LENGTH} characters"
+        )));
+    }
+    let mut conditions = None;
+    let mut actions = None;
+    for child in &element.children {
+        let slot = if child.name == policy_name("conditions") {
+            &mut conditions
+        } else if child.name == policy_name("actions") {
+            &mut actions
+        } else {
+            return Err(unsupported());
+        };
+        if slot.replace(child).is_some() {
+            return Err(constraint(format!(
+                "a rule has more than one {}",
+                child.name.local
+            )));
+        }
+    }
+    let conditions = conditions.ok_or_else(unsupported)?;
+    only_attributes(conditions, "conditions", &[])?;
+    no_text(conditions, "conditions")?;
+    let mut anonymous = false;
+    let mut deactivated = false;
+    for child in &conditions.children {
+        if child.name == simservs_name("anonymous") {
+            empty_element(child, "anonymous")?;
+            if std::mem::replace(&mut anonymous, true) {
+                return Err(constraint("anonymous appears more than once"));
+            }
+        } else if child.name == simservs_name("rule-deactivated") {
+            empty_element(child, "rule-deactivated")?;
+            if std::mem::replace(&mut deactivated, true) {
+                return Err(constraint("rule-deactivated appears more than once"));
+            }
+        } else {
+            return Err(unsupported());
+        }
+    }
+    if !anonymous {
+        return Err(unsupported());
+    }
+    let actions = actions.ok_or_else(unsupported)?;
+    only_attributes(actions, "actions", &[])?;
+    no_text(actions, "actions")?;
+    let mut allow = None;
+    for child in &actions.children {
+        if child.name != simservs_name("allow") || allow.is_some() {
+            return Err(unsupported());
+        }
+        empty_children(child, "allow")?;
+        allow = Some(
+            parse_boolean(&child.text).ok_or_else(|| constraint("allow must be true or false"))?,
+        );
+    }
+    // Allowing anonymous callers is what every line does without a rule, and the document would not read
+    // back as the same rule; only the barring one is kept.
+    if allow != Some(false) {
+        return Err(unsupported());
+    }
+    Ok(AnonymousRule {
+        identifier: identifier.to_owned(),
+        deactivated,
+    })
+}
+
+fn read_incoming_barring(element: &Element) -> Result<IncomingBarring, MapError> {
+    let unsupported = || MapError::Unsupported(Unsupported::IncomingBarring);
+    let active = active_attribute(element, SERVICE_INCOMING_BARRING)?;
+    no_text(element, SERVICE_INCOMING_BARRING)?;
+    let mut ruleset = None;
+    for child in &element.children {
+        if child.name != policy_name("ruleset") {
+            return Err(unsupported());
+        }
+        if ruleset.replace(child).is_some() {
+            return Err(constraint("ruleset appears more than once"));
+        }
+    }
+    let mut rule = None;
+    if let Some(ruleset) = ruleset {
+        only_attributes(ruleset, "ruleset", &[])?;
+        no_text(ruleset, "ruleset")?;
+        for child in &ruleset.children {
+            // A second rule, of any kind, is barring the PBX does not have.
+            if child.name != policy_name("rule") || rule.is_some() {
+                return Err(unsupported());
+            }
+            rule = Some(read_anonymous_rule(child)?);
+        }
+    }
+    Ok(IncomingBarring {
+        active,
+        reject_anonymous: rule,
+    })
+}
+
 impl Simservs {
     /// Map a parsed document. Anything the PBX cannot honour is a [`MapError`]; nothing is dropped.
     pub fn from_tree(root: &Element) -> Result<Self, MapError> {
@@ -815,7 +971,12 @@ impl Simservs {
                 )));
             }
             let service = child.name.local.as_str();
-            let known = [SERVICE_PRESENTATION, SERVICE_RESTRICTION, SERVICE_DIVERSION];
+            let known = [
+                SERVICE_PRESENTATION,
+                SERVICE_RESTRICTION,
+                SERVICE_DIVERSION,
+                SERVICE_INCOMING_BARRING,
+            ];
             if known.contains(&service) && seen.contains(&service) {
                 return Err(constraint(format!("{service} appears more than once")));
             }
@@ -823,9 +984,7 @@ impl Simservs {
                 SERVICE_PRESENTATION => read_presentation(child)?,
                 SERVICE_RESTRICTION => model.identity_restriction = read_restriction(child)?,
                 SERVICE_DIVERSION => model.communication_diversion = read_diversion(child)?,
-                "incoming-communication-barring" => {
-                    return Err(MapError::Unsupported(Unsupported::IncomingBarring));
-                }
+                SERVICE_INCOMING_BARRING => model.incoming_barring = read_incoming_barring(child)?,
                 "outgoing-communication-barring" => {
                     return Err(MapError::Unsupported(Unsupported::OutgoingBarring));
                 }
@@ -839,6 +998,24 @@ impl Simservs {
                 }
             }
             seen.push(service);
+        }
+        // Rule ids are XML IDs, unique in the whole document: across services, not only within one.
+        if let Some(rule) = &model.incoming_barring.reject_anonymous
+            && !is_identifier(&rule.identifier)
+        {
+            return Err(constraint(
+                "a rule id must start with a letter or underscore and use only letters, digits, \
+                 dots, hyphens and underscores",
+            ));
+        }
+        if let Some(rule) = &model.incoming_barring.reject_anonymous
+            && model
+                .communication_diversion
+                .rules
+                .iter()
+                .any(|other| other.identifier == rule.identifier)
+        {
+            return Err(constraint("rule ids must be unique"));
         }
         Ok(model)
     }
@@ -874,6 +1051,24 @@ impl Simservs {
             );
         }
         let restriction = &self.identity_restriction;
+        let mut barring_rules = Element::new(COMMON_POLICY_NAMESPACE, "ruleset");
+        if let Some(rule) = &self.incoming_barring.reject_anonymous {
+            let mut conditions = Element::new(COMMON_POLICY_NAMESPACE, "conditions")
+                .with_child(Element::new(DEFAULT_NAMESPACE, "anonymous"));
+            if rule.deactivated {
+                conditions =
+                    conditions.with_child(Element::new(DEFAULT_NAMESPACE, "rule-deactivated"));
+            }
+            barring_rules =
+                barring_rules.with_child(
+                    Element::new(COMMON_POLICY_NAMESPACE, "rule")
+                        .with_attribute("id", &rule.identifier)
+                        .with_child(conditions)
+                        .with_child(Element::new(COMMON_POLICY_NAMESPACE, "actions").with_child(
+                            Element::new(DEFAULT_NAMESPACE, "allow").with_text("false"),
+                        )),
+                );
+        }
         Element::new(DEFAULT_NAMESPACE, "simservs")
             .with_child(
                 Element::new(DEFAULT_NAMESPACE, SERVICE_PRESENTATION)
@@ -895,6 +1090,11 @@ impl Simservs {
                             .with_text(&diversion.no_reply_timer_seconds.to_string()),
                     )
                     .with_child(ruleset),
+            )
+            .with_child(
+                Element::new(DEFAULT_NAMESPACE, SERVICE_INCOMING_BARRING)
+                    .with_attribute("active", boolean_text(self.incoming_barring.active))
+                    .with_child(barring_rules),
             )
     }
 }
@@ -1137,6 +1337,136 @@ mod tests {
         )
     }
 
+    fn barring(rule: &str) -> String {
+        format!(
+            r#"<incoming-communication-barring active="true"><cp:ruleset>{rule}</cp:ruleset></incoming-communication-barring>"#
+        )
+    }
+
+    fn acr_rule(identifier: &str, conditions: &str, actions: &str) -> String {
+        format!(
+            r#"<cp:rule id="{identifier}"><cp:conditions>{conditions}</cp:conditions><cp:actions>{actions}</cp:actions></cp:rule>"#
+        )
+    }
+
+    #[test]
+    fn the_anonymous_communication_rejection_rule_maps_and_every_other_barring_is_refused_with_its_phrase()
+     {
+        let accepted = map(&barring(&acr_rule(
+            "rule1",
+            "<anonymous/>",
+            "<allow>false</allow>",
+        )))
+        .unwrap()
+        .incoming_barring;
+        assert!(accepted.rejects_anonymous());
+        assert_eq!(
+            accepted
+                .reject_anonymous
+                .as_ref()
+                .map(|rule| rule.identifier.as_str()),
+            Some("rule1")
+        );
+        // No rule, and an empty element, are the service with nothing barred.
+        for body in [barring(""), "<incoming-communication-barring/>".to_owned()] {
+            let empty = map(&body).unwrap().incoming_barring;
+            assert!(!empty.rejects_anonymous(), "{body}");
+            assert!(empty.reject_anonymous.is_none());
+        }
+        // A deactivated rule, and a switched-off service, are kept and do not reject.
+        let deactivated = map(&barring(&acr_rule(
+            "r",
+            "<anonymous/><rule-deactivated/>",
+            "<allow>false</allow>",
+        )))
+        .unwrap()
+        .incoming_barring;
+        assert!(!deactivated.rejects_anonymous() && deactivated.reject_anonymous.is_some());
+        let off = map(&format!(
+            r#"<incoming-communication-barring active="false"><cp:ruleset>{}</cp:ruleset></incoming-communication-barring>"#,
+            acr_rule("r", "<anonymous/>", "<allow>false</allow>")
+        ))
+        .unwrap()
+        .incoming_barring;
+        assert!(!off.active && !off.rejects_anonymous());
+        // Every other barring keeps the refusal and its phrase, whatever it is.
+        let phrase = "incoming communication barring is not supported";
+        for (case, body) in [
+            (
+                "identity",
+                barring(&acr_rule(
+                    "r",
+                    "<cp:identity><cp:one id=\"sip:+15550123@example.test\"/></cp:identity>",
+                    "<allow>false</allow>",
+                )),
+            ),
+            (
+                "anonymous and another condition",
+                barring(&acr_rule(
+                    "r",
+                    "<anonymous/><roaming/>",
+                    "<allow>false</allow>",
+                )),
+            ),
+            (
+                "no condition",
+                barring(&acr_rule("r", "", "<allow>false</allow>")),
+            ),
+            (
+                "allow true",
+                barring(&acr_rule("r", "<anonymous/>", "<allow>true</allow>")),
+            ),
+            (
+                "another action",
+                barring(&acr_rule(
+                    "r",
+                    "<anonymous/>",
+                    "<allow>false</allow><forward-to><target>tel:+15550100</target></forward-to>",
+                )),
+            ),
+            (
+                "two rules",
+                barring(&format!(
+                    "{}{}",
+                    acr_rule("a", "<anonymous/>", "<allow>false</allow>"),
+                    acr_rule("b", "<busy/>", "<allow>false</allow>")
+                )),
+            ),
+            (
+                "other element",
+                "<incoming-communication-barring><x/></incoming-communication-barring>".to_owned(),
+            ),
+        ] {
+            assert_eq!(refused(&body).phrase(), phrase, "{case}");
+        }
+        // The other barring service and the service element for ACR stay refused too.
+        assert_eq!(
+            refused("<outgoing-communication-barring/>").phrase(),
+            "outgoing communication barring is not supported"
+        );
+        assert_eq!(
+            refused("<anonymous-communication-rejection active=\"true\"/>").phrase(),
+            "anonymous communication rejection is not supported"
+        );
+    }
+
+    #[test]
+    fn a_barring_rule_may_not_share_an_id_with_a_diversion_rule() {
+        let body = format!(
+            "{}{}",
+            diversion(&rule("same", "", "tel:+15550100")),
+            barring(&acr_rule("same", "<anonymous/>", "<allow>false</allow>"))
+        );
+        assert_eq!(constraint_phrase(&body), "rule ids must be unique");
+        // The control: the same two rules with their own ids are accepted.
+        let body = format!(
+            "{}{}",
+            diversion(&rule("one", "", "tel:+15550100")),
+            barring(&acr_rule("two", "<anonymous/>", "<allow>false</allow>"))
+        );
+        assert!(map(&body).is_ok());
+    }
+
     #[test]
     fn oip_is_read_only_and_always_on() {
         assert!(map("<originating-identity-presentation/>").is_ok());
@@ -1180,11 +1510,6 @@ mod tests {
     fn barring_and_rejection_are_refused_with_their_own_phrase() {
         for (element, expected, words) in [
             (
-                "incoming-communication-barring",
-                Unsupported::IncomingBarring,
-                "incoming communication barring",
-            ),
-            (
                 "outgoing-communication-barring",
                 Unsupported::OutgoingBarring,
                 "outgoing communication barring",
@@ -1200,8 +1525,22 @@ mod tests {
             assert_eq!(unsupported, expected);
             assert_eq!(unsupported.phrase(), format!("{words} is not supported"));
         }
+        // Incoming barring is refused for any rule but the one rejecting anonymous callers: a rule barring one
+        // identity, with the same shape otherwise.
+        let by_identity = barring(&acr_rule(
+            "r",
+            "<cp:identity><cp:one id=\"sip:+15550123@example.test\"/></cp:identity>",
+            "<allow>false</allow>",
+        ));
+        let unsupported = refused(&by_identity);
+        assert_eq!(unsupported, Unsupported::IncomingBarring);
+        assert_eq!(
+            unsupported.phrase(),
+            "incoming communication barring is not supported"
+        );
         // Positive control: a supported service in the same position is accepted.
         assert!(map("<communication-diversion/>").is_ok());
+        assert!(map(&barring("")).is_ok());
     }
 
     #[test]
@@ -1480,6 +1819,13 @@ mod tests {
             identity_restriction: IdentityRestriction {
                 active: true,
                 default_behaviour: PresentationBehaviour::Restricted,
+            },
+            incoming_barring: IncomingBarring {
+                active: false,
+                reject_anonymous: Some(AnonymousRule {
+                    identifier: "acr".into(),
+                    deactivated: true,
+                }),
             },
         };
         let back = Simservs::from_tree(&model.to_tree()).unwrap();

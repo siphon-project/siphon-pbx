@@ -361,6 +361,38 @@ pub async fn set_withhold_caller_id(
     ))
 }
 
+/// Whether an extension rejects calls from anonymous callers, as set.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RejectAnonymousBody {
+    on: bool,
+}
+
+/// Make an extension reject calls from anonymous callers, or take them (TS 24.611 anonymous communication
+/// rejection). On, a call placed to the extension itself whose caller withheld their identity is refused
+/// `433 Anonymity Disallowed`, before its forwards and do-not-disturb apply; a ring group it belongs to rings
+/// the others. An administrator may for any extension; a member only for one they hold, and any other is not
+/// found.
+pub async fn set_reject_anonymous(
+    State(state): State<AppState>,
+    MembersToo(acting): MembersToo<Acting<section::Extensions>>,
+    Path(number): Path<String>,
+    ApiJson(body): ApiJson<RejectAnonymousBody>,
+) -> ApiResult<Json<Extension>> {
+    let number = ExtensionId::from(number);
+    extensions::ensure_visible(&state.database, &acting.viewer(), &number).await?;
+    Ok(Json(
+        extensions::set_reject_anonymous(
+            &state.database,
+            acting.audit_actor(),
+            acting.organisation(),
+            &number,
+            body.on,
+        )
+        .await?,
+    ))
+}
+
 /// Say where an extension forwards its calls: every call, a call that finds it busy, and a call it rings for
 /// the no-answer time without an answer. An extension of the organisation, or a number outside written with a
 /// `+`; a number the organisation's plan names as an emergency number is refused. An administrator may for any

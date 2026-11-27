@@ -1,5 +1,5 @@
 // How an extension takes the calls placed to it: do-not-disturb, and where it forwards them. Beside them, whether
-// the calls it places withhold its number. Used on the
+// the calls it places withhold its number, and whether it refuses anonymous callers. Used on the
 // extension's page by an administrator and on the You page by whoever holds the extension, so there is one form.
 
 import { useEffect, useState } from "react";
@@ -27,11 +27,13 @@ export function CallsIn({
   extension,
   onDoNotDisturb,
   onWithholdCallerId,
+  onRejectAnonymous,
   onForwarding,
 }: {
   extension: Extension;
   onDoNotDisturb: (on: boolean) => void;
   onWithholdCallerId: (on: boolean) => void;
+  onRejectAnonymous: (on: boolean) => void;
   onForwarding: (forwarding: CallForwarding) => void;
 }) {
   const [form, setForm] = useState<Form>(formOf(extension.forwarding));
@@ -57,6 +59,12 @@ export function CallsIn({
         onChange={onWithholdCallerId}
       />
       <span className="section-title">Calls in</span>
+      <SwitchRow
+        label="Reject anonymous callers"
+        hint="A caller who withholds their number is refused (433) before anything rings or forwards. Calls through a ring group still reach the others in it."
+        on={extension.reject_anonymous}
+        onChange={onRejectAnonymous}
+      />
       <SwitchRow
         label="Do not disturb"
         hint="Its phone is not rung. A caller who dials it goes to its mailbox. Forwards below are kept for when it is off."

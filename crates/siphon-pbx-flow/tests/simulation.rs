@@ -336,6 +336,7 @@ fn scenario(start: &str) -> Scenario {
         start: at(start),
         caller_number: "+15550142".to_owned(),
         caller_name: "Test Caller".to_owned(),
+        caller_withheld: false,
         dialled_number: "+15550100".to_owned(),
         keys: Vec::new(),
         phones: BTreeMap::new(),
@@ -9760,6 +9761,200 @@ fn do_not_disturb_takes_a_member_out_of_a_ring_group_and_forwards_are_ignored_th
         vec![(vec!["201".to_owned(), "202".to_owned()], 30_000)]
     );
     assert!(diverts_commanded(&simulation).is_empty());
+}
+
+/// The scenario of an anonymous caller: the same call, with the identity withheld.
+fn anonymous(mut scenario: Scenario) -> Scenario {
+    scenario.caller_withheld = true;
+    scenario
+}
+
+fn hung_up_with(simulation: &Simulation, cause: HangupCause) -> bool {
+    simulation
+        .commands
+        .iter()
+        .any(|timed| matches!(&timed.command, Command::Hangup { cause: ended } if *ended == cause))
+}
+
+#[test]
+fn an_anonymous_call_to_an_extension_that_rejects_anonymous_callers_is_refused_433_and_not_rung() {
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Available, Some(2_000)))],
+    );
+    let directory = forwarding_directory().with_reject_anonymous("201");
+    let simulation = run_with(ringing_201(), &directory, &anonymous(scenario.clone()));
+    assert!(
+        matches!(&simulation.outcome, Outcome::AnonymousRejected { extension, .. } if extension.as_str() == "201"),
+        "{:?}",
+        simulation.outcome
+    );
+    assert!(hung_up_with(&simulation, HangupCause::AnonymityDisallowed));
+    assert!(
+        rings_commanded(&simulation).is_empty(),
+        "{:?}",
+        simulation.commands
+    );
+    assert!(noted(&simulation, "rejects anonymous callers"));
+    // Control 1: the same anonymous call to an extension that does not reject them rings and is answered.
+    let off = run_with(
+        ringing_201(),
+        &forwarding_directory(),
+        &anonymous(scenario.clone()),
+    );
+    assert_eq!(
+        off.outcome,
+        Outcome::Answered {
+            by: ExtensionId::from("201")
+        }
+    );
+    assert!(!hung_up_with(&off, HangupCause::AnonymityDisallowed));
+    // Control 2: an identified caller to the extension that rejects anonymous ones rings and is answered.
+    let identified = run_with(ringing_201(), &directory, &scenario);
+    assert_eq!(
+        identified.outcome,
+        Outcome::Answered {
+            by: ExtensionId::from("201")
+        }
+    );
+    assert_eq!(rings_commanded(&identified).len(), 1);
+}
+
+#[test]
+fn rejecting_anonymous_callers_comes_before_do_not_disturb_and_the_mailbox_the_flow_draws() {
+    let mut build = Build::new();
+    build
+        .node("desk", ring_block("203", 30))
+        .node(
+            "mail",
+            Block::Voicemail(Voicemail {
+                mailbox: VoicemailTarget::Own(siphon_pbx_flow::model::OwnMailbox {
+                    of: siphon_pbx_flow::model::MailboxOwner::RingingExtension,
+                }),
+            }),
+        )
+        .wire("in", port::NEXT, "desk")
+        .wire("desk", port::UNAVAILABLE, "mail");
+    let flow = build.finish();
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("203", phone(PhoneState::Available, Some(2_000)))],
+    );
+    let directory = forwarding_directory()
+        .with_do_not_disturb("203")
+        .with_reject_anonymous("203");
+    // An anonymous caller is refused: the mailbox would take the very call the extension does not want.
+    let simulation = run_with(flow.clone(), &directory, &anonymous(scenario.clone()));
+    assert!(
+        matches!(simulation.outcome, Outcome::AnonymousRejected { .. }),
+        "{:?}",
+        simulation.outcome
+    );
+    // Control: an identified caller to the same extension goes on to the mailbox as do-not-disturb says.
+    let identified = run_with(flow, &directory, &scenario);
+    assert!(
+        matches!(
+            identified.outcome,
+            Outcome::VoicemailLeft { .. } | Outcome::NoMessageLeft { .. }
+        ),
+        "{:?}",
+        identified.outcome
+    );
+}
+
+#[test]
+fn an_anonymous_call_to_a_forward_always_extension_that_rejects_them_is_refused_and_not_forwarded()
+{
+    let directory = forwarding_directory()
+        .with_forwarding("201", forwards(to_extension("204"), None, None, 20))
+        .with_reject_anonymous("201");
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[
+            ("201", phone(PhoneState::Available, Some(1_000))),
+            ("204", phone(PhoneState::Available, Some(3_000))),
+        ],
+    );
+    let simulation = run_with(ringing_201(), &directory, &anonymous(scenario.clone()));
+    assert!(
+        matches!(simulation.outcome, Outcome::AnonymousRejected { .. }),
+        "{:?}",
+        simulation.outcome
+    );
+    assert!(diverts_commanded(&simulation).is_empty());
+    assert!(rings_commanded(&simulation).is_empty());
+    // Control 1: an identified caller to the same extension is forwarded as before.
+    let identified = run_with(ringing_201(), &directory, &scenario);
+    assert_eq!(diverts_commanded(&identified).len(), 1);
+    assert_eq!(
+        identified.outcome,
+        Outcome::Answered {
+            by: ExtensionId::from("204")
+        }
+    );
+    // Control 2: an anonymous caller to a forward-always extension that does not reject them is forwarded.
+    let accepting = forwarding_directory()
+        .with_forwarding("201", forwards(to_extension("204"), None, None, 20));
+    let forwarded = run_with(ringing_201(), &accepting, &anonymous(scenario));
+    assert_eq!(diverts_commanded(&forwarded).len(), 1);
+}
+
+#[test]
+fn an_anonymous_call_forwarded_to_an_extension_that_rejects_them_is_refused_there() {
+    let directory = forwarding_directory()
+        .with_forwarding("201", forwards(to_extension("204"), None, None, 20))
+        .with_reject_anonymous("204");
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("204", phone(PhoneState::Available, Some(1_000)))],
+    );
+    let simulation = run_with(ringing_201(), &directory, &anonymous(scenario.clone()));
+    match &simulation.outcome {
+        Outcome::AnonymousRejected { extension, .. } => assert_eq!(extension.as_str(), "204"),
+        other => panic!("{other:?}"),
+    }
+    assert!(diverts_commanded(&simulation).is_empty());
+    // Control: an identified caller is forwarded to the same extension and rung there.
+    let identified = run_with(ringing_201(), &directory, &scenario);
+    assert_eq!(diverts_commanded(&identified).len(), 1);
+}
+
+#[test]
+fn a_ring_group_skips_a_member_that_rejects_anonymous_callers_and_rings_the_others() {
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[
+            ("201", phone(PhoneState::Available, Some(1_000))),
+            ("202", phone(PhoneState::Available, Some(2_000))),
+        ],
+    );
+    let directory = forwarding_directory().with_reject_anonymous("201");
+    let simulation = run_with(
+        group_of_201_and_202(),
+        &directory,
+        &anonymous(scenario.clone()),
+    );
+    assert_eq!(
+        rings_commanded(&simulation),
+        vec![(vec!["202".to_owned()], 30_000)]
+    );
+    assert_eq!(
+        simulation.outcome,
+        Outcome::Answered {
+            by: ExtensionId::from("202")
+        }
+    );
+    // Control: an identified caller rings both members.
+    let identified = run_with(group_of_201_and_202(), &directory, &scenario);
+    assert_eq!(
+        rings_commanded(&identified),
+        vec![(vec!["201".to_owned(), "202".to_owned()], 30_000)]
+    );
+    // Every member rejecting leaves the group unavailable: the group's own port, not a 433.
+    let directory = directory.with_reject_anonymous("202");
+    let none_left = run_with(group_of_201_and_202(), &directory, &anonymous(scenario));
+    assert_eq!(ended_at_node(&none_left), "end:team:unavailable");
+    assert!(rings_commanded(&none_left).is_empty());
 }
 
 #[test]

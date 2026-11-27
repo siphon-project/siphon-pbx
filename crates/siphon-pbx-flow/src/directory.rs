@@ -302,6 +302,14 @@ pub trait Directory {
     /// Required rather than defaulted, for the reason [`Directory::number_plan`] is: a wrapper that forwarded
     /// the rest and forgot this would answer "never", and every call would ring a phone its owner switched off.
     fn extension_do_not_disturb(&self, extension: &ExtensionId) -> bool;
+    /// Whether the extension rejects calls from anonymous callers (TS 24.611 anonymous communication
+    /// rejection): a call placed to it whose caller withheld their identity is refused `433 Anonymity
+    /// Disallowed`, before its forwards and do-not-disturb are read.
+    ///
+    /// Required rather than defaulted, for the reason [`Directory::number_plan`] is: a wrapper that forwarded
+    /// the rest and forgot this would answer "never", and an extension that rejects anonymous callers would
+    /// ring for them while its page says otherwise.
+    fn extension_rejects_anonymous(&self, extension: &ExtensionId) -> bool;
     /// What the extension forwards its calls to, when it forwards any.
     ///
     /// Required rather than defaulted, for the reason [`Directory::number_plan`] is: a wrapper that forwarded
@@ -449,6 +457,7 @@ pub struct StaticDirectory {
     extension_outbound_caller_ids: BTreeMap<ExtensionId, String>,
     do_not_disturb: BTreeSet<ExtensionId>,
     withhold_caller_id: BTreeSet<ExtensionId>,
+    reject_anonymous: BTreeSet<ExtensionId>,
     forwarding: BTreeMap<ExtensionId, Forwarding>,
     forwarding_trunks: Vec<TrunkId>,
     flows: BTreeMap<FlowId, FlowListing>,
@@ -636,6 +645,12 @@ impl StaticDirectory {
         self.withhold_caller_id.contains(extension)
     }
 
+    /// Make an extension reject calls from anonymous callers (TS 24.611 anonymous communication rejection).
+    pub fn with_reject_anonymous(mut self, extension: impl Into<ExtensionId>) -> Self {
+        self.reject_anonymous.insert(extension.into());
+        self
+    }
+
     /// Put an extension on do-not-disturb.
     pub fn with_do_not_disturb(mut self, extension: impl Into<ExtensionId>) -> Self {
         self.do_not_disturb.insert(extension.into());
@@ -796,6 +811,10 @@ impl Directory for StaticDirectory {
 
     fn extension_do_not_disturb(&self, extension: &ExtensionId) -> bool {
         self.do_not_disturb.contains(extension)
+    }
+
+    fn extension_rejects_anonymous(&self, extension: &ExtensionId) -> bool {
+        self.reject_anonymous.contains(extension)
     }
 
     fn extension_forwarding(&self, extension: &ExtensionId) -> Option<&Forwarding> {

@@ -1021,6 +1021,10 @@ pub fn router(state: AppState) -> Router {
             put(routes::extensions::set_withhold_caller_id),
         )
         .route(
+            "/extensions/{number}/reject-anonymous",
+            put(routes::extensions::set_reject_anonymous),
+        )
+        .route(
             "/extensions/{number}/mailbox",
             post(routes::extensions::create_mailbox),
         )

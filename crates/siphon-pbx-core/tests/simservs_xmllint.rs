@@ -25,8 +25,8 @@ use std::process::{Command, Stdio};
 
 use siphon_pbx_core::simservs::error::XcapError;
 use siphon_pbx_core::simservs::model::{
-    CommunicationDiversion, DiversionCondition, DiversionRule, IdentityRestriction,
-    PresentationBehaviour, Simservs,
+    AnonymousRule, CommunicationDiversion, DiversionCondition, DiversionRule, IdentityRestriction,
+    IncomingBarring, PresentationBehaviour, Simservs,
 };
 use siphon_pbx_core::simservs::render;
 
@@ -145,6 +145,13 @@ fn models() -> Vec<Simservs> {
         identity_restriction: IdentityRestriction {
             active: true,
             default_behaviour: PresentationBehaviour::Restricted,
+        },
+        incoming_barring: IncomingBarring {
+            active: true,
+            reject_anonymous: Some(AnonymousRule {
+                identifier: "acr".to_owned(),
+                deactivated: true,
+            }),
         },
     };
     let hostile = Simservs {

@@ -286,6 +286,11 @@ pub enum HangupCause {
     FlowError,
     /// The flow refused the call, and the caller is told why.
     Rejected(RejectCause),
+    /// The call was placed to an extension that rejects anonymous callers (TS 24.611), and the caller
+    /// withheld their identity: refused `433 Anonymity Disallowed` (RFC 5079). Not a [`RejectCause`], which a
+    /// flow's author chooses for a Reject block: the extension's own setting decides this, whatever the flow
+    /// says, and no flow may be drawn to send such a caller to a mailbox instead.
+    AnonymityDisallowed,
     /// The call went out and the far end refused it, and the flow does not catch that: the caller
     /// hears what the carrier said rather than something this PBX made up in its place. A carrier's
     /// answer is final — there is nowhere else for the call to go — so relaying it is more use to the
@@ -916,6 +921,12 @@ pub enum Outcome {
     HungUp { node: NodeId },
     /// The flow refused the call.
     Rejected { node: NodeId, cause: RejectCause },
+    /// The call was placed to `extension`, which rejects anonymous callers, by a caller who withheld their
+    /// identity: refused `433 Anonymity Disallowed`, at `node`, before anything was rung.
+    AnonymousRejected {
+        node: NodeId,
+        extension: ExtensionId,
+    },
     /// The call went out, the far end refused it, and the flow left that port unconnected: the
     /// caller was told what the far end said.
     Relayed { number: String, code: u16 },
@@ -1372,6 +1383,8 @@ pub struct CallExecutor {
     /// call: by the time a second prompt plays, the media path has already carried one and there is
     /// nothing left to wait for. See [`MEDIA_SETTLE_MS`].
     media_settled: bool,
+    /// Whether the caller withheld their identity, for an extension that rejects anonymous callers to read.
+    caller_withheld: bool,
     phase: Phase,
     next_timer: u64,
     instant_steps: u32,
@@ -1465,6 +1478,7 @@ impl CallExecutor {
             answered: false,
             bot_holds_the_audio: false,
             media_settled: false,
+            caller_withheld: call.caller_withheld,
             phase: Phase::Finished,
             next_timer: 0,
             instant_steps: 0,
@@ -2057,17 +2071,24 @@ impl CallExecutor {
                     // forward is the extension's answer to a call placed to it, and a group's call is placed
                     // to the group. Sending a member's share of it elsewhere would ring a phone nobody
                     // dialled and could take the call somewhere the group was never meant to reach.
+                    // A member that rejects anonymous callers is skipped for one, and only that member: the
+                    // call is the group's, so the others are rung. The refusal belongs to a call placed to
+                    // the extension itself.
                     let members: Vec<ExtensionId> = block
                         .extensions
                         .iter()
                         .filter(|member| !directory.extension_do_not_disturb(member))
+                        .filter(|member| {
+                            !(self.caller_withheld && directory.extension_rejects_anonymous(member))
+                        })
                         .cloned()
                         .collect();
                     if members.is_empty() && !block.extensions.is_empty() {
                         self.exit(
                             &node.id,
                             port::UNAVAILABLE,
-                            "every member is on do not disturb".to_owned(),
+                            "every member is on do not disturb or rejects anonymous callers"
+                                .to_owned(),
                             now,
                             directory,
                             out,
@@ -3173,6 +3194,38 @@ impl CallExecutor {
 
     // ── ringing ─────────────────────────────────────────────────────────────────────────────────
 
+    /// End the call because it was placed to `extension`, which rejects anonymous callers, by a caller who
+    /// withheld their identity: `433 Anonymity Disallowed`, whatever the flow draws for an unavailable
+    /// extension. Nothing has been rung, and nothing is forwarded or sent to a mailbox: a mailbox would take
+    /// the very call the extension said it does not want.
+    fn reject_anonymous_caller(
+        &mut self,
+        node: &NodeId,
+        extension: &ExtensionId,
+        now: Timestamp,
+        out: &mut Vec<Command>,
+    ) {
+        self.record(
+            now,
+            Some(node),
+            Step::Note {
+                text: format!(
+                    "extension {extension} rejects anonymous callers, and this caller withheld their identity"
+                ),
+            },
+        );
+        out.push(Command::Hangup {
+            cause: HangupCause::AnonymityDisallowed,
+        });
+        self.finish(
+            Outcome::AnonymousRejected {
+                node: node.clone(),
+                extension: extension.clone(),
+            },
+            now,
+        );
+    }
+
     /// Ring one extension, as its own settings say: not at all on do-not-disturb, somewhere else when it
     /// forwards every call, and otherwise its phone, with the forward it has for a busy or an unanswered
     /// call kept ready.
@@ -3188,6 +3241,10 @@ impl CallExecutor {
         directory: &dyn Directory,
         out: &mut Vec<Command>,
     ) {
+        if self.caller_withheld && directory.extension_rejects_anonymous(extension) {
+            self.reject_anonymous_caller(&node, extension, now, out);
+            return;
+        }
         if directory.extension_do_not_disturb(extension) {
             self.exit(
                 &node,
@@ -3304,6 +3361,10 @@ impl CallExecutor {
                         directory,
                         out,
                     );
+                    return;
+                }
+                if self.caller_withheld && directory.extension_rejects_anonymous(next) {
+                    self.reject_anonymous_caller(&node, next, now, out);
                     return;
                 }
                 if directory.extension_do_not_disturb(next) {
@@ -4905,7 +4966,9 @@ impl CallExecutor {
 
     fn finish(&mut self, outcome: Outcome, now: Timestamp) {
         let node = match &outcome {
-            Outcome::HungUp { node } | Outcome::Rejected { node, .. } => Some(node.clone()),
+            Outcome::HungUp { node }
+            | Outcome::Rejected { node, .. }
+            | Outcome::AnonymousRejected { node, .. } => Some(node.clone()),
             Outcome::CallerHungUp { node } | Outcome::FlowError { node, .. } => node.clone(),
             Outcome::Answered { .. }
             | Outcome::VoicemailLeft { .. }

@@ -1773,7 +1773,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
             89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
-            108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119,
+            108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120,
         ]
     );
     drop(connection);
@@ -3844,7 +3844,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
                 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
                 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
-                108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119,
+                108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120,
             ]
         );
     }
@@ -4307,18 +4307,23 @@ async fn publish_claiming(
     claim: Inbound,
 ) -> Result<FlowId, siphon_pbx_core::Error> {
     let database = &test.database;
-    // Some callers stand at schema 104, before the column the directory now reads (migration 0119, which adds it
-    // only if it is not there), so the column is given first and the migration later finds it.
-    database
-        .get()
-        .await
-        .expect("connection")
-        .execute(
-            "ALTER TABLE extensions ADD COLUMN IF NOT EXISTS withhold_caller_id boolean NOT NULL DEFAULT false",
-            &[],
-        )
-        .await
-        .expect("the column the directory reads");
+    // Some callers stand at schema 104, before the columns the directory now reads (migrations 0119 and 0120,
+    // which add them only if they are not there), so the columns are given first and the migrations later find
+    // them.
+    for column in ["withhold_caller_id", "reject_anonymous"] {
+        database
+            .get()
+            .await
+            .expect("connection")
+            .execute(
+                &format!(
+                    "ALTER TABLE extensions ADD COLUMN IF NOT EXISTS {column} boolean NOT NULL DEFAULT false"
+                ),
+                &[],
+            )
+            .await
+            .expect("the column the directory reads");
+    }
     let seen = directory::load(database, tenant, now())
         .await
         .expect("directory");
@@ -41560,7 +41565,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
     assert_eq!(
         report.applied,
         vec![
-            105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119,
+            105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120,
         ]
     );
     drop(connection);
@@ -41961,7 +41966,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
     assert_eq!(
         report.applied,
         vec![
-            106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119
+            106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120
         ]
     );
     assert_eq!(report.schema_version, latest_version());
@@ -41983,6 +41988,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
     expected.insert("deployment_translator".to_owned(), 0);
     expected.insert("simservs_rules".to_owned(), 0);
     expected.insert("simservs_services".to_owned(), 0);
+    expected.insert("simservs_barring".to_owned(), 0);
     assert_eq!(row_counts(&*connection, "siphon_pbx").await, expected);
     let partitions: i64 = connection
         .query_one(
@@ -46359,7 +46365,7 @@ mod simservs_store {
         );
         // Barring and switching the restriction service off, which no column can hold, are refused alike.
         for body in [
-            r#"<simservs xmlns="http://uri.etsi.org/ngn/params/xml/simservs/xcap"><incoming-communication-barring/></simservs>"#,
+            BARRING_BY_IDENTITY,
             r#"<simservs xmlns="http://uri.etsi.org/ngn/params/xml/simservs/xcap"><originating-identity-presentation-restriction active="false"/></simservs>"#,
         ] {
             let error = put(&test, &served, body).await.expect_err(body);
@@ -46378,6 +46384,252 @@ mod simservs_store {
             forwarding(&test, &tenant, "201").await.always.as_deref(),
             Some("+15550188")
         );
+        test.finish().await.expect("cleanup");
+    }
+
+    /// Incoming barring of one identity, which the PBX does not have.
+    const BARRING_BY_IDENTITY: &str = r#"<simservs xmlns="http://uri.etsi.org/ngn/params/xml/simservs/xcap" xmlns:cp="urn:ietf:params:xml:ns:common-policy"><incoming-communication-barring active="true"><cp:ruleset><cp:rule id="by-identity"><cp:conditions><cp:identity><cp:one id="sip:+15550123@example.test"/></cp:identity></cp:conditions><cp:actions><allow>false</allow></cp:actions></cp:rule></cp:ruleset></incoming-communication-barring></simservs>"#;
+
+    const BARRING_PATH: &str = "simservs/incoming-communication-barring/cp:ruleset";
+
+    /// The document of an anonymous communication rejection rule, `extra` being more conditions of it.
+    fn rejection(identifier: &str, extra: &str) -> String {
+        format!(
+            r#"<simservs xmlns="http://uri.etsi.org/ngn/params/xml/simservs/xcap" xmlns:cp="urn:ietf:params:xml:ns:common-policy"><incoming-communication-barring active="true"><cp:ruleset><cp:rule id="{identifier}"><cp:conditions><anonymous/>{extra}</cp:conditions><cp:actions><allow>false</allow></cp:actions></cp:rule></cp:ruleset></incoming-communication-barring></simservs>"#
+        )
+    }
+
+    async fn rejects_anonymous(test: &TestDatabase, tenant: &TenantId, number: &str) -> bool {
+        extensions::get(&test.database, tenant, &ExtensionId::from(number))
+            .await
+            .expect("extension")
+            .reject_anonymous
+    }
+
+    #[tokio::test]
+    async fn an_anonymous_rejection_rule_is_stored_on_the_extension_and_read_back() {
+        let (test, tenant, _) = set_up().await;
+        let operator = the_operator(&test).await;
+        let served = line(&test, &operator, &tenant, "201", "+15550101").await;
+        // Nothing set: the document carries the service with no rule.
+        assert!(!rejects_anonymous(&test, &tenant, "201").await);
+        let (_, shown) = get(&test, &served).await;
+        assert!(
+            shown.contains("<incoming-communication-barring active=\"true\">")
+                && !shown.contains("<anonymous/>"),
+            "{shown}"
+        );
+
+        let reply = put(&test, &served, &rejection("rule1", ""))
+            .await
+            .expect("rejection");
+        let Reply::Written {
+            document: written, ..
+        } = reply
+        else {
+            panic!("{reply:?}");
+        };
+        assert!(
+            written.contains("<cp:rule id=\"rule1\">") && written.contains("<anonymous/>"),
+            "{written}"
+        );
+        assert!(rejects_anonymous(&test, &tenant, "201").await);
+        // The neighbour is untouched.
+        assert!(!rejects_anonymous(&test, &tenant, "202").await);
+
+        // What the console writes the handset reads.
+        extensions::set_reject_anonymous(
+            &test.database,
+            Actor::Operator(&operator),
+            &tenant,
+            &ExtensionId::from("201"),
+            false,
+        )
+        .await
+        .expect("console off");
+        assert!(!get(&test, &served).await.1.contains("<anonymous/>"));
+        extensions::set_reject_anonymous(
+            &test.database,
+            Actor::Operator(&operator),
+            &tenant,
+            &ExtensionId::from("201"),
+            true,
+        )
+        .await
+        .expect("console on");
+        // Still the id the handset wrote, which what the row says and the column agree on.
+        let (_, shown) = get(&test, &served).await;
+        assert!(
+            shown.contains("<cp:rule id=\"rule1\">") && shown.contains("<anonymous/>"),
+            "{shown}"
+        );
+        // A line nobody wrote a rule for reads the one the PBX names.
+        let other = line(&test, &operator, &tenant, "202", "+15550102").await;
+        extensions::set_reject_anonymous(
+            &test.database,
+            Actor::Operator(&operator),
+            &tenant,
+            &ExtensionId::from("202"),
+            true,
+        )
+        .await
+        .expect("console on for the neighbour");
+        let (_, shown) = get(&test, &other).await;
+        assert!(
+            shown.contains("<cp:rule id=\"acr\">") && shown.contains("<anonymous/>"),
+            "{shown}"
+        );
+
+        // Any other barring is refused by name and leaves the setting where it was.
+        let (etag, shown) = get(&test, &served).await;
+        let refused = put(&test, &served, BARRING_BY_IDENTITY)
+            .await
+            .expect_err("by identity");
+        let (name, phrase) = phrase_of(refused);
+        assert_eq!(name, "cannot-insert");
+        assert_eq!(phrase, "incoming communication barring is not supported");
+        assert!(rejects_anonymous(&test, &tenant, "201").await);
+        assert_eq!(get(&test, &served).await, (etag, shown));
+        let both = put(&test, &served, &rejection("rule1", "<roaming/>"))
+            .await
+            .expect_err("anonymous and roaming");
+        assert_eq!(phrase_of(both).0, "cannot-insert");
+
+        // A rule that is switched off is kept and does not reject; the control above was the rule on.
+        put(&test, &served, &rejection("rule1", "<rule-deactivated/>"))
+            .await
+            .expect("deactivated");
+        assert!(!rejects_anonymous(&test, &tenant, "201").await);
+        let (_, shown) = get(&test, &served).await;
+        assert!(
+            shown.contains("<cp:rule id=\"rule1\">") && shown.contains("<rule-deactivated/>"),
+            "{shown}"
+        );
+        // Deleting that condition switches it on again, with the id the client wrote.
+        let selector = Selector::parse(
+            &format!(r#"{BARRING_PATH}/cp:rule[@id="rule1"]/cp:conditions/rule-deactivated"#),
+            None,
+        )
+        .expect("selector");
+        run(
+            &test,
+            &served,
+            Operation::DeleteNode(&selector),
+            Preconditions::default(),
+        )
+        .await
+        .expect("reactivate");
+        assert!(rejects_anonymous(&test, &tenant, "201").await);
+        assert!(
+            get(&test, &served)
+                .await
+                .1
+                .contains("<cp:rule id=\"rule1\">")
+        );
+
+        // Deleting the rule clears the setting, and a second delete finds nothing.
+        let rule_selector =
+            Selector::parse(&format!(r#"{BARRING_PATH}/cp:rule[@id="rule1"]"#), None)
+                .expect("selector");
+        let reply = run(
+            &test,
+            &served,
+            Operation::DeleteNode(&rule_selector),
+            Preconditions::default(),
+        )
+        .await
+        .expect("delete");
+        assert!(matches!(reply, Reply::Deleted { .. }));
+        assert!(!rejects_anonymous(&test, &tenant, "201").await);
+        let again = run(
+            &test,
+            &served,
+            Operation::DeleteNode(&rule_selector),
+            Preconditions::default(),
+        )
+        .await;
+        assert!(matches!(again, Err(StoreError::NotFound(_))), "{again:?}");
+
+        // A whole document without the service says nothing is barred, and the setting follows.
+        put(&test, &served, &rejection("rule1", ""))
+            .await
+            .expect("on again");
+        assert!(rejects_anonymous(&test, &tenant, "201").await);
+        put(&test, &served, &document(20, ""))
+            .await
+            .expect("a document with no barring");
+        assert!(!rejects_anonymous(&test, &tenant, "201").await);
+        // The service switched off keeps the rule and rejects nobody.
+        let off = rejection("rule1", "").replacen("active=\"true\"", "active=\"false\"", 1);
+        put(&test, &served, &off).await.expect("service off");
+        assert!(!rejects_anonymous(&test, &tenant, "201").await);
+        assert!(
+            get(&test, &served)
+                .await
+                .1
+                .contains("<incoming-communication-barring active=\"false\">")
+        );
+        test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn setting_rejection_from_the_console_records_a_change_once_and_the_directory_reads_it() {
+        let (test, tenant, _) = set_up().await;
+        let operator = the_operator(&test).await;
+        let number = ExtensionId::from("201");
+        for on in [true, true, false] {
+            let extension = extensions::set_reject_anonymous(
+                &test.database,
+                Actor::Operator(&operator),
+                &tenant,
+                &number,
+                on,
+            )
+            .await
+            .expect("set");
+            assert_eq!(extension.reject_anonymous, on);
+        }
+        extensions::set_reject_anonymous(
+            &test.database,
+            Actor::Operator(&operator),
+            &tenant,
+            &number,
+            true,
+        )
+        .await
+        .expect("on");
+        let directory = directory::load(&test.database, &tenant, now())
+            .await
+            .expect("directory");
+        assert!(Directory::extension_rejects_anonymous(&directory, &number));
+        assert!(!Directory::extension_rejects_anonymous(
+            &directory,
+            &ExtensionId::from("202")
+        ));
+        let entries: i64 = test
+            .database
+            .get()
+            .await
+            .expect("connection")
+            .query_one(
+                "SELECT count(*) FROM audit_log WHERE tenant_id = $1::text::uuid
+                   AND action = 'extension.reject_anonymous_set'",
+                &[&tenant.as_str()],
+            )
+            .await
+            .expect("count")
+            .get(0);
+        // On, on again (nothing changed, nothing recorded), off, on.
+        assert_eq!(entries, 3);
+        let missing = extensions::set_reject_anonymous(
+            &test.database,
+            Actor::Operator(&operator),
+            &tenant,
+            &ExtensionId::from("999"),
+            true,
+        )
+        .await;
+        assert!(matches!(missing, Err(Error::NotFound(_))), "{missing:?}");
         test.finish().await.expect("cleanup");
     }
 

@@ -1084,6 +1084,15 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 106,
         sql: include_str!("../migrations/0119_extension_withhold_caller_id.sql"),
     },
+    // Expanding: whether an extension rejects anonymous callers (TS 24.611 ACR), a new boolean column of
+    // `extensions` defaulting to false, and a table of what an XCAP client wrote for its rule that nothing older
+    // reads. `compatible_from` stays at 106.
+    Migration {
+        version: 120,
+        name: "extension reject anonymous",
+        compatible_from: 106,
+        sql: include_str!("../migrations/0120_extension_reject_anonymous.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

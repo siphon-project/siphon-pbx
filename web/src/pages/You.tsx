@@ -158,6 +158,14 @@ function YourCalls({ numbers }: { numbers: string[] }) {
       toastError(error);
     }
   };
+  const rejectAnonymous = async (extension: Extension, on: boolean) => {
+    try {
+      replace(await api.extensions.setRejectAnonymous(extension.number, on));
+      toast(on ? `Extension ${extension.number} rejects anonymous callers` : `Extension ${extension.number} takes anonymous callers`);
+    } catch (error) {
+      toastError(error);
+    }
+  };
   const forwarding = async (extension: Extension, forwards: CallForwarding) => {
     try {
       replace(await api.extensions.setForwarding(extension.number, forwards));
@@ -177,6 +185,7 @@ function YourCalls({ numbers }: { numbers: string[] }) {
             extension={extension}
             onDoNotDisturb={(on) => void doNotDisturb(extension, on)}
             onWithholdCallerId={(on) => void withholdCallerId(extension, on)}
+            onRejectAnonymous={(on) => void rejectAnonymous(extension, on)}
             onForwarding={(forwards) => void forwarding(extension, forwards)}
           />
         </div>

@@ -294,6 +294,10 @@ fn scenario_schema() -> Value {
             },
             "caller_number": { "type": "string", "description": "The number the call comes from." },
             "caller_name": { "type": "string", "description": "The name the caller sends, if any." },
+            "caller_withheld": {
+                "type": "boolean",
+                "description": "The caller withheld their identity (Privacy: id, an anonymous From). An extension that rejects anonymous callers refuses such a call with 433."
+            },
             "dialled_number": {
                 "type": "string",
                 "description": "The number dialled. The flow's first inbound number when left out."
@@ -678,6 +682,7 @@ mod tests {
             "time_zone": "Europe/Amsterdam",
             "caller_number": "+15550142",
             "caller_name": "Test Caller",
+            "caller_withheld": true,
             "dialled_number": "+15550100",
             "keys": [ { "at_ms": 800, "key": "1" } ],
             "phones": { "203": { "state": "available", "answer_after_ms": 4000 } },

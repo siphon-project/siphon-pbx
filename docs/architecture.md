@@ -2114,6 +2114,27 @@ and its own hostnames.
   record says `caller_withheld`. A caller who asked per call (`Privacy: id`, an anonymous From) stays withheld
   whatever the default, and an emergency call that asks to be withheld is the caller's own request and is left as
   asked. The setting reaches the call through the directory snapshot (`withholds_caller_id`), beside do-not-disturb.
+- **Anonymous communication rejection, per extension (TS 24.611 ACR, migration 0120).** `extensions.reject_anonymous`,
+  set by `extensions::set_reject_anonymous` (console and API, `PUT /extensions/{number}/reject-anonymous`, an audit
+  row when it changes; an administrator for any extension, a member for the ones they hold) and by an XCAP client
+  as an `incoming-communication-barring` rule with the one condition `<anonymous/>` (and optionally
+  `<rule-deactivated/>`) and the one action `<allow>false</allow>`, both ways. Any other incoming barring rule, and
+  all outgoing barring, stays a 409 `cannot-insert` with its phrase. The rule id, a deactivated rule and the service
+  switched off (`active="false"`) are kept in `simservs_barring` and believed only while the column agrees; a
+  column changed from the console renders the rule with the id `acr`. The canonical compare of every write is
+  unchanged, so nothing is accepted and then ignored. **The refusal is the flow executor's, so the simulator and a
+  live call cannot differ.** A call whose caller withheld their identity (`call_context::withheld`, after the
+  calling extension's own default is folded in) that would ring an extension which rejects anonymous callers ends
+  `Command::Hangup { AnonymityDisallowed }` with `Outcome::AnonymousRejected`, answered `433 Anonymity Disallowed`
+  (RFC 5079) before anything is rung, a mailbox taken or a forward read, so an anonymous call to a forward-always or
+  do-not-disturb extension is refused and not forwarded or sent to voicemail. It is read in `ring_one_extension`
+  (the one place a call placed to an extension is read: a direct dial, a terminating IMS call, a claimed number, a
+  Ring extension block) and where a forward lands on an extension, so a forward chain ending at one is refused
+  there. A ring group skips that member only and rings the rest (all of them rejecting takes the group's
+  `unavailable` port); a queue is not read. No exemption applies on the terminating side (an emergency callback that
+  withholds its number is refused like any other anonymous call; the setting is the extension's own). A call a flow
+  already answered (an announcement or menu first) has no response left to refuse with and is ended with a BYE as
+  any other ending is. The setting reaches the call through the directory snapshot (`extension_rejects_anonymous`).
 - **Do-not-disturb and forwards, per extension.** `extensions.do_not_disturb` and `forward_always`,
   `forward_busy`, `forward_no_answer` with `forward_no_answer_seconds` (5 to 180, default 20; migration 0096, widened by 0118). A
   forward's target is one text value, an extension number of the same organisation or a number outside in
