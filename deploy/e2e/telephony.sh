@@ -670,6 +670,14 @@ finish() {
   if [ "$status" -ne 0 ]; then
     compose logs --no-color >"$work/stack.log" 2>&1 || true
     printf 'logs of the stack and of each SIPp run are in %s\n' "$work" >&2
+    # On a CI runner that directory is gone with the job, so the tail of each log goes into the job log.
+    if [ -n "${CI:-}" ]; then
+      for log in "$work"/*.log; do
+        [ -f "$log" ] || continue
+        printf '\n===== %s (last 150 lines)\n' "${log##*/}" >&2
+        tail -n 150 "$log" >&2 || true
+      done
+    fi
   fi
   if [ "${KEEP:-0}" != 1 ]; then
     compose down --volumes --remove-orphans >/dev/null 2>&1 || true
