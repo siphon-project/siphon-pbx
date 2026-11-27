@@ -73,6 +73,12 @@
 #                                        trunk from its own address. On restart the fetch is answered with that
 #                                        other Contact alone, so no Expires 0 goes out and the other binding is
 #                                        still held; T1 and T2 are the control where the own Contact is listed.
+#   T4  (valkey only) a siphon-sip     the second node's siphon-sip stopped gracefully. First the control: the
+#       stopped gracefully               carrier keeps several bindings, the shutdown fetch lists the node's own
+#                                        Contact, and an Expires 0 for it is accepted. Then the carrier keeps one
+#                                        binding per AoR and another node registers the trunk before the stop:
+#                                        the shutdown fetch is answered with that other Contact alone, no
+#                                        Expires 0 goes out, and the other binding is still held.
 #
 # SIPHON_PBX_E2E_REGISTRAR=valkey runs both nodes with siphon-sip's registrar in one Valkey over TLS, with a
 # password and a private CA (the managed-Valkey shape, through docker-compose.redis.yml); unset or `memory`
@@ -585,6 +591,17 @@ made="$(lines_since "$moved" |
   fail "the first node let go (line $cleared) before the second registered (line $made)"
 printf '   (trunk %s: registered from the second node at line %s, let go by the first at line %s)\n' \
   "$moved" "$made" "$cleared"
+# Since siphon-sip 1.20.1 the node letting go asks first: a fetch (no Contact) from the first node, answered
+# with the contacts the carrier holds, before its Expires 0. This carrier keeps several bindings, so the
+# first node's own Contact is listed and the Expires 0 above still goes out; T4 has the carrier that does not.
+asked="$(lines_since "$moved" |
+  grep -n "^fetch .* source=$first_address listed=[^-]" | head -n 1 | cut -d: -f1)" || true
+[ -n "$asked" ] || {
+  lines_since "$moved" >&2
+  fail "the first node let go of the trunk that moved without fetching its bindings first"
+}
+[ "$asked" -lt "$cleared" ] ||
+  fail "the first node's fetch (line $asked) came after its de-REGISTER (line $cleared)"
 # The positive control for that ordering: the first node had been registering this very trunk until then,
 # so its de-REGISTER is a node letting go of something it held, not one that never had it.
 [ "$(docker logs "${registrar_containers[$((moved - 1))]}" 2>&1 |
@@ -1615,4 +1632,118 @@ if [ "$registrar_mode" = valkey ]; then
   rm -f "$semantics_file"
 
   step "a restart leaves alone the binding another node made at a carrier keeping one per AoR: passed"
+fi
+
+# ── T4: a siphon-sip stopped gracefully; its shutdown de-REGISTER fetches first ──────────────────────────────
+
+if [ "$registrar_mode" = valkey ]; then
+  step "T4: the second node's siphon-sip stopped gracefully; the shutdown de-REGISTER fetches first"
+  # siphon-sip 1.20.1: a graceful shutdown de-registers every live trunk registration the way the restart
+  # clean-up of T1 does: a fetch on the registration's Call-ID, and an Expires 0 only when the answer lists
+  # the node's own Contact. The carrier keeps several bindings for the control, then one per AoR.
+  trunk_body() { # <registers>
+    jq -cn --arg host "$carrier_address" --argjson port "${registrar_ports[$((trunk_index - 1))]}" \
+      --arg index "$trunk_index" --argjson interval "$registration_interval" --argjson registers "$1" '{
+      name: ("Carrier " + $index), direction: "both", host: $host, port: $port, transport: "udp",
+      authentication: "digest", username: ("trunk-" + $index), realm: "carrier.example", registers: $registers,
+      registration_interval_secs: $interval, source_networks: []}'
+  }
+  # registered_again <skip>: waits for the carrier to accept a registration of the trunk after <skip> log
+  # lines and prints "<call-id> <contact URI>" of it.
+  registered_again() {
+    local line=""
+    for _ in $(seq 150); do
+      line="$(carrier_wildcard_registers "$1" | awk '$1 > 0 && $2 == "ok"' | tail -n 1)"
+      [ -n "$line" ] && break
+      sleep 1
+    done
+    [ -n "$line" ] || return 1
+    awk '{ print $3, $6 }' <<<"$line"
+  }
+  # stop_fetch <skip> <call-id>: waits for the fetch the stopping node sent on <call-id> after <skip> log lines
+  # to be answered, and prints it as carrier_fetches does. A stop returns once siphon-sip has exited; the
+  # carrier's log can still be a moment behind.
+  stop_fetch() {
+    local line=""
+    for _ in $(seq 15); do
+      line="$(carrier_fetches "$trunk_index" "$1" | awk -v id="$2" '$1 == "ok" && $2 == id' | head -n 1)"
+      [ -n "$line" ] && break
+      sleep 1
+    done
+    printf '%s' "$line"
+  }
+
+  second start siphon-sip >/dev/null 2>&1 || true
+  rm -f "$semantics_file"
+  # The control: the carrier keeps several bindings, so the shutdown fetch lists the node's own Contact.
+  stop_mark="$(registrar_lines "$trunk_index")"
+  second_call PUT "/trunks/$wildcard_trunk" "$(trunk_body true)" |
+    jq -e '.registers == true' >/dev/null || fail "the trunk was not set to register for T4"
+  read -r stop_call_id stop_contact <<<"$(registered_again "$stop_mark")" ||
+    fail "carrier $trunk_index never accepted the node's registration for T4"
+  [ -n "$stop_call_id" ] || fail "carrier $trunk_index never accepted the node's registration for T4"
+  stop_mark="$(registrar_lines "$trunk_index")"
+  second stop siphon-sip >/dev/null 2>&1 || fail "the second node's siphon-sip did not stop"
+  stop_fetched="$(stop_fetch "$stop_mark" "$stop_call_id")"
+  [ -n "$stop_fetched" ] || {
+    docker logs "$carrier" 2>&1 | tail -n "+$((stop_mark + 1))" >&2
+    fail "the stopped node sent no fetch on Call-ID $stop_call_id before it went"
+  }
+  read -r _ _ _ _ stop_listed <<<"$stop_fetched"
+  [[ ",$stop_listed," == *",$stop_contact,"* ]] ||
+    fail "the shutdown fetch was answered with $stop_listed, without the node's own Contact $stop_contact"
+  for _ in $(seq 15); do
+    docker logs "$carrier" 2>&1 | tail -n "+$((stop_mark + 1))" | grep -q "^accepted .*expires=0 source=[^ ]*\$" && break
+    sleep 1
+  done
+  docker logs "$carrier" 2>&1 | tail -n "+$((stop_mark + 1))" | grep -q "^accepted .*expires=0 source=[^ ]*\$" || {
+    docker logs "$carrier" 2>&1 | tail -n "+$((stop_mark + 1))" >&2
+    fail "the stopped node's Expires 0 was not accepted although the carrier listed its own Contact"
+  }
+  printf '   (control: fetch on Call-ID %s listed %s; Expires 0 accepted)\n' "$stop_call_id" "$stop_listed"
+
+  # The case: one binding per AoR, and another node registered the trunk before this one stopped.
+  second start siphon-sip >/dev/null 2>&1 || fail "the second node's siphon-sip did not start again"
+  second run --rm --no-deps telephony-ready >/dev/null 2>&1 || fail "the second node's siphon-sip did not come back"
+  owned_mark="$(registrar_lines "$trunk_index")"
+  read -r owned_call_id owned_contact <<<"$(registered_again "$owned_mark")" ||
+    fail "carrier $trunk_index never accepted the node's registration after its restart"
+  [ -n "$owned_call_id" ] || fail "carrier $trunk_index never accepted the node's registration after its restart"
+  printf 'replace\n' >"$semantics_file"
+  printf 'SEQUENTIAL\ncarrier.example;trunk-%s;s%s\n' "$trunk_index" "$(date +%s%N)" >"$work/scenarios/register-owner.csv"
+  sipp -sf /scenarios/register_uac.xml -inf /scenarios/register-owner.csv -au "trunk-$trunk_index" \
+    -ap "the secret of trunk $trunk_index" -m 1 -timeout 30s -i "$carrier_address" -p 5098 \
+    "$carrier_address:${registrar_ports[$((trunk_index - 1))]}" >"$work/sipp-register-owner.log" 2>&1 || {
+    tail -n 40 "$work/sipp-register-owner.log" >&2
+    fail "the owning node's REGISTER for trunk $trunk_index was not accepted"
+  }
+  owner_held="$(jq -c '[.bindings[] | {contact, source}]' "$work/registrars/$trunk_index.json" 2>/dev/null || true)"
+  [ "$(jq -r 'length' <<<"$owner_held")" = 1 ] && [ "$(jq -r '.[0].source' <<<"$owner_held")" = "$carrier_address" ] ||
+    fail "carrier $trunk_index does not hold the owning node's binding alone: $owner_held"
+  owner_contact="$(jq -r '.[0].contact' <<<"$owner_held")"
+  shutdown_mark="$(registrar_lines "$trunk_index")"
+  second stop siphon-sip >/dev/null 2>&1 || fail "the second node's siphon-sip did not stop"
+  shutdown_fetched="$(stop_fetch "$shutdown_mark" "$owned_call_id")"
+  [ -n "$shutdown_fetched" ] || {
+    docker logs "$carrier" 2>&1 | tail -n "+$((shutdown_mark + 1))" >&2
+    fail "the stopped node sent no fetch on Call-ID $owned_call_id before it went"
+  }
+  read -r _ _ _ _ shutdown_listed <<<"$shutdown_fetched"
+  [ "$shutdown_listed" = "$owner_contact" ] ||
+    fail "the shutdown fetch was answered with $shutdown_listed, not the owning node's binding alone ($owner_contact)"
+  sleep 2 # an Expires 0 would follow the fetch at once; give the carrier's log that moment
+  # THE ASSERTION 1.20.0 FAILS (its shutdown de-REGISTER went out blind; inferred from the release notes, not
+  # run here): no Expires 0 at all, and the owning node's binding still held.
+  [ "$(docker logs "$carrier" 2>&1 | tail -n "+$((shutdown_mark + 1))" | grep -c '^register .* expires=0 ' || true)" = 0 ] || {
+    docker logs "$carrier" 2>&1 | tail -n "+$((shutdown_mark + 1))" >&2
+    fail "the stopped node sent an Expires 0 although the carrier listed only the owning node's Contact"
+  }
+  shutdown_held="$(jq -c '[.bindings[] | {contact, source}]' "$work/registrars/$trunk_index.json")"
+  [ "$shutdown_held" = "$owner_held" ] ||
+    fail "the owning node's binding did not survive the stop: $shutdown_held (was $owner_held)"
+  printf '   (fetch on Call-ID %s answered with %s; no Expires 0; still held: %s)\n' \
+    "$owned_call_id" "$shutdown_listed" "$shutdown_held"
+  rm -f "$semantics_file"
+
+  step "a graceful stop leaves alone the binding the owning node holds at a carrier keeping one per AoR: passed"
 fi

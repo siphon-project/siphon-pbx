@@ -1253,6 +1253,13 @@ All notable changes to siphon-pbx are documented here. The format follows
   upgrade needs no action), or pinned in `SIPHON_PBX_SIP_TLS_PROXY_CIDR`.
   A subnet, a gateway, an unresolvable proxy or an empty list stops init-telephony instead of rendering a wider list.
   The TLS layer's Caddy no longer waits for siphon-pbx, and init-telephony waits for Caddy's address.
+- **A node that stops, or hands a trunk to another node, no longer clears the binding the owning node holds.** The
+  telephony stack runs siphon-sip 1.20.1 (was 1.19.2), pinned by digest: every trunk de-REGISTER, on a graceful stop
+  and on a lease move as on a restart, first fetches the carrier's bindings and sends Expires 0 only when they list
+  the node's own Contact. The cluster e2e checks the fetch before a lease move's de-REGISTER, and a graceful stop
+  against a carrier keeping several bindings (Expires 0 sent) and one keeping one per AoR (none sent, the owner's
+  binding still held).
+
 - **A restarted node no longer clears the trunk binding another node holds.** The telephony stack runs siphon-sip
   1.19.2 (was 1.19.1), pinned by digest. At a carrier that keeps one binding per AoR, a node restarting after a
   crash used to send `Expires: 0` for the binding it had left, which cleared the binding the node now owning the
