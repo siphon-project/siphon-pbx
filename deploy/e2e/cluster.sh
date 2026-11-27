@@ -46,11 +46,12 @@
 #                                        then registers again for A4.
 #
 #   T1  (valkey only) a siphon-sip     the second node's siphon-sip killed outright (SIGKILL) and restarted
-#       killed outright                  with its trunk no longer listed: the carrier is sent an Expires 0
-#                                        REGISTER on the trunk's own Call-ID with a higher CSeq, challenges it,
-#                                        and accepts the retry whose digest siphon-sip made from the lookup by
+#       killed outright                  with its trunk no longer listed: the carrier is sent a fetch (no
+#                                        Contact) on the trunk's own Call-ID with a higher CSeq, challenges it,
+#                                        and answers the retry whose digest siphon-sip made from the lookup by
 #                                        AoR (the carrier verifies it against the password, nothing stores
-#                                        one), and the binding record leaves the Valkey. Last, because it
+#                                        one) with the node's own Contact; then an Expires 0 on that Call-ID,
+#                                        which it accepts, and the binding record leaves the Valkey. Last, because it
 #                                        switches a trunk off. Before the kill, each node's rnode token in
 #                                        A3's Contacts is held to FNV-1a of its node id and the AoR (so each
 #                                        siphon-sip runs as its own node), and the record holds the token.
@@ -67,6 +68,11 @@
 #                                        kill, unlist and restart as T1 must end in an accepted Expires 0.
 #                                        The Contact keeps T1's rnode: the token names the node, not its socket.
 #                                        T1 stays as the control for a listener on a concrete address.
+#   T3  (valkey only) a carrier        the carrier switched to one binding per AoR (a REGISTER replaces it, any
+#       keeping one binding per AoR      Expires 0 clears it); the node killed, and another node registers the
+#                                        trunk from its own address. On restart the fetch is answered with that
+#                                        other Contact alone, so no Expires 0 goes out and the other binding is
+#                                        still held; T1 and T2 are the control where the own Contact is listed.
 #
 # SIPHON_PBX_E2E_REGISTRAR=valkey runs both nodes with siphon-sip's registrar in one Valkey over TLS, with a
 # password and a private CA (the managed-Valkey shape, through docker-compose.redis.yml); unset or `memory`
@@ -348,7 +354,14 @@ settled() {
 # The lines a registrar has logged so far, for an assertion about what it saw after a moment.
 registrar_lines() { docker logs "${registrar_containers[$(($1 - 1))]}" 2>&1 | grep -c . || true; }
 
-# rnode_of <contact>: the per-node token siphon-sip (1.19.1) puts in every trunk Contact it generates, lower-cased;
+# carrier_fetches <carrier index> <skip>: the fetches (REGISTERs with no Contact, RFC 3261 section 10.2.3) that carrier
+# was sent after its first <skip> log lines, as "<digest> <call-id> <cseq> <source> <listed contacts>", the last
+# being what a fetch it accepted was answered with (comma-separated, `-` for none or when it was challenged).
+carrier_fetches() {
+  docker logs "${registrar_containers[$(($1 - 1))]}" 2>&1 | tail -n "+$(($2 + 1))" | sed -n \
+    "s/^fetch .* digest=\([a-z]*\) .* call_id=\([^ ]*\) cseq=\([0-9]*\) REGISTER source=\([^ ]*\) listed=\([^ ]*\)\$/\1 \2 \3 \4 \5/p"
+}
+# rnode_of <contact>: the per-node token siphon-sip (since 1.19.1) puts in every trunk Contact it generates, lower-cased;
 # empty for a Contact with none. The parameter name is case-insensitive (RFC 3261 section 19.1.4).
 rnode_of() { sed -n 's/.*;[Rr][Nn][Oo][Dd][Ee]=\([0-9A-Fa-f]*\).*/\1/p' <<<"$1" | head -n 1 | tr 'A-F' 'a-f'; }
 # expected_rnode <instance id> <aor>: that token computed here, independently of siphon-sip: 16 hex digits of
@@ -463,7 +476,8 @@ for index in 1 2 3; do
     --volume "$work/scenarios:/scenarios:ro" --volume "$work/registrars:/state" "$python_image" \
     python /scenarios/fake_registrar.py --host "$carrier_address" \
     --port "${registrar_ports[$((index - 1))]}" --realm carrier.example --username "trunk-$index" \
-    --password "the secret of trunk $index" --state "/state/$index.json" --seconds 1200)"
+    --password "the secret of trunk $index" --state "/state/$index.json" \
+    --semantics "/state/$index.semantics" --seconds 1800)"
   registrar_containers+=("$container")
 done
 for index in 1 2 3; do
@@ -1264,30 +1278,47 @@ if [ "$registrar_mode" = valkey ]; then
   [ "$(carrier_registers "$mark" | wc -l)" = 0 ] || fail "the carrier heard from the killed node: $(carrier_registers "$mark")"
   second start siphon-sip >/dev/null 2>&1 || fail "the second node's siphon-sip did not start again"
 
-  # The carrier then sees, from the second node and on the trunk's own Call-ID: an Expires 0 REGISTER with a
-  # higher CSeq, challenged with 401, and the same again with a digest it accepts (200).
-  challenged="" authorised=""
+  # The carrier then sees, from the second node and on the trunk's own Call-ID (siphon-sip 1.19.2): first a
+  # fetch (no Contact, no Expires, RFC 3261 section 10.2.3) with a higher CSeq, challenged with 401 and retried
+  # with a digest made from the lookup, whose 200 lists this node's own tokened Contact; only then an Expires 0
+  # REGISTER with a higher CSeq still, which it accepts (200). T3 below is the other half: a 200 that lists only
+  # another node's Contact gets no Expires 0 at all.
+  fetch_challenged="" fetched="" authorised=""
   for _ in $(seq 120); do
-    challenged="$(carrier_registers "$mark" | awk -v id="$registered_call_id" '$1 == 0 && $2 == "none" && $3 == id' | head -n 1)"
+    fetch_challenged="$(carrier_fetches "$trunk_index" "$mark" | awk -v id="$registered_call_id" '$1 == "none" && $2 == id' | head -n 1)"
+    fetched="$(carrier_fetches "$trunk_index" "$mark" | awk -v id="$registered_call_id" '$1 == "ok" && $2 == id' | head -n 1)"
     authorised="$(carrier_registers "$mark" | awk -v id="$registered_call_id" '$1 == 0 && $2 == "ok" && $3 == id' | head -n 1)"
-    [ -n "$challenged" ] && [ -n "$authorised" ] && break
+    [ -n "$fetched" ] && [ -n "$authorised" ] && break
     sleep 1
   done
-  [ -n "$challenged" ] || {
+  [ -n "$fetched" ] || {
     docker logs "$carrier" 2>&1 | tail -n "+$((mark + 1))" >&2
     sip_log second | grep -i -E "restart clean-up|registrant" | tail -n 20 >&2
-    fail "the carrier never saw an Expires 0 REGISTER on Call-ID $registered_call_id from the restarted node"
+    fail "the carrier never answered a fetch on Call-ID $registered_call_id from the restarted node"
   }
+  [ -n "$fetch_challenged" ] || fail "the restarted node's fetch was never challenged, so the lookup answered nothing"
+  read -r _ _ fetch_cseq _ fetch_listed <<<"$fetched"
+  [ "$(rnode_of "$fetch_listed")" = "$moved_second_token" ] ||
+    fail "the fetch was answered with $fetch_listed, not the second node's tokened Contact"
   [ -n "$authorised" ] || {
     docker logs "$carrier" 2>&1 | tail -n "+$((mark + 1))" >&2
-    fail "the carrier's challenge to the de-REGISTER was not answered with a digest it accepts"
+    sip_log second | grep -i -E "restart clean-up|registrant" | tail -n 20 >&2
+    fail "the fetch listed the node's own Contact and the carrier never accepted an Expires 0 on Call-ID $registered_call_id"
   }
-  read -r _ _ _ challenged_cseq <<<"$challenged"
   read -r _ _ _ authorised_cseq <<<"$authorised"
-  [ "$challenged_cseq" -gt "$registered_cseq" ] ||
-    fail "the de-REGISTER's CSeq $challenged_cseq does not outrank the registration's $registered_cseq"
-  [ "$authorised_cseq" -gt "$challenged_cseq" ] ||
-    fail "the authorised retry's CSeq $authorised_cseq does not outrank $challenged_cseq"
+  [ "$fetch_cseq" -gt "$registered_cseq" ] ||
+    fail "the fetch's CSeq $fetch_cseq does not outrank the registration's $registered_cseq"
+  [ "$authorised_cseq" -gt "$fetch_cseq" ] ||
+    fail "the accepted de-REGISTER's CSeq $authorised_cseq does not outrank the fetch's $fetch_cseq"
+  # Whether the de-REGISTER itself was challenged first is the carrier's nonce and siphon-sip's business; when it
+  # was, that challenge sits between the fetch and the accepted retry.
+  challenged="$(carrier_registers "$mark" | awk -v id="$registered_call_id" '$1 == 0 && $2 == "none" && $3 == id' | head -n 1)"
+  challenged_cseq="none"
+  if [ -n "$challenged" ]; then
+    read -r _ _ _ challenged_cseq <<<"$challenged"
+    [ "$challenged_cseq" -gt "$fetch_cseq" ] && [ "$authorised_cseq" -gt "$challenged_cseq" ] ||
+      fail "the de-REGISTER's challenge (CSeq $challenged_cseq) is not between the fetch ($fetch_cseq) and the retry ($authorised_cseq)"
+  fi
   # The carrier answered that retry 200: its "accepted" line is the one written just before the 200 goes out.
   docker logs "$carrier" 2>&1 | tail -n "+$((mark + 1))" |
     grep -q "^accepted .*expires=0 source=$second_address\$" ||
@@ -1297,8 +1328,8 @@ if [ "$registrar_mode" = valkey ]; then
     fail "the carrier was answered with a wrong credential"
   [ "$(docker logs "$carrier" 2>&1 | tail -n "+$((mark + 1))" | grep -c "^register .*source=$first_address " || true)" = 0 ] ||
     fail "the first node sent the carrier a REGISTER for a trunk it never owned"
-  printf '   (Expires: 0 on Call-ID %s: CSeq %s registered, %s challenged, %s accepted)\n' \
-    "$registered_call_id" "$registered_cseq" "$challenged_cseq" "$authorised_cseq"
+  printf '   (fetch then Expires: 0 on Call-ID %s: CSeq %s registered, %s fetched, %s challenged, %s accepted)\n' \
+    "$registered_call_id" "$registered_cseq" "$fetch_cseq" "$challenged_cseq" "$authorised_cseq"
   # The record is gone once the clean-up is done with it.
   for _ in $(seq 30); do
     [ -z "$(valkey_cli --scan --pattern "$record_pattern" | head -n 1)" ] && break
@@ -1426,34 +1457,48 @@ if [ "$registrar_mode" = valkey ]; then
   [ -n "$(valkey_cli --scan --pattern "$record_pattern" | head -n 1)" ] || fail "the record did not survive the kill"
   second start siphon-sip >/dev/null 2>&1 || fail "the second node's siphon-sip did not start again"
 
-  wildcard_challenged="" wildcard_authorised=""
+  # As T1: a fetch on the Call-ID, challenged and retried, answered with this node's own Contact (advertised
+  # address, T1's token); then the Expires 0 the carrier accepts.
+  wildcard_fetch_challenged="" wildcard_fetched="" wildcard_authorised=""
   for _ in $(seq 120); do
-    wildcard_challenged="$(carrier_wildcard_registers "$kill_mark" | awk -v id="$wildcard_call_id" '$1 == 0 && $2 == "none" && $3 == id' | head -n 1)"
+    wildcard_fetch_challenged="$(carrier_fetches "$trunk_index" "$kill_mark" | awk -v id="$wildcard_call_id" '$1 == "none" && $2 == id' | head -n 1)"
+    wildcard_fetched="$(carrier_fetches "$trunk_index" "$kill_mark" | awk -v id="$wildcard_call_id" '$1 == "ok" && $2 == id' | head -n 1)"
     wildcard_authorised="$(carrier_wildcard_registers "$kill_mark" | awk -v id="$wildcard_call_id" '$1 == 0 && $2 == "ok" && $3 == id' | head -n 1)"
-    [ -n "$wildcard_challenged" ] && [ -n "$wildcard_authorised" ] && break
+    [ -n "$wildcard_fetched" ] && [ -n "$wildcard_authorised" ] && break
     sleep 1
   done
-  [ -n "$wildcard_challenged" ] || {
+  [ -n "$wildcard_fetched" ] || {
     docker logs "$carrier" 2>&1 | tail -n "+$((kill_mark + 1))" >&2
     sip_log second | grep -i -E "left to expire|restart clean-up|registrant" | tail -n 20 >&2
-    fail "the carrier never saw an Expires 0 REGISTER on Call-ID $wildcard_call_id from the restarted wildcard-bound node (Via $observed_via, Contact $observed_contact)"
+    fail "the carrier never answered a fetch on Call-ID $wildcard_call_id from the restarted wildcard-bound node (Via $observed_via, Contact $observed_contact)"
   }
+  [ -n "$wildcard_fetch_challenged" ] || fail "the wildcard-bound node's fetch was never challenged, so the lookup answered nothing"
+  read -r _ _ wildcard_fetch_cseq _ wildcard_listed <<<"$wildcard_fetched"
+  [ "$wildcard_listed" = "$observed_contact" ] ||
+    fail "the fetch was answered with $wildcard_listed, not the Contact the node registered ($observed_contact)"
   [ -n "$wildcard_authorised" ] || {
     docker logs "$carrier" 2>&1 | tail -n "+$((kill_mark + 1))" >&2
-    fail "the carrier's challenge to the de-REGISTER was not answered with a digest it accepts"
+    sip_log second | grep -i -E "left to expire|restart clean-up|registrant" | tail -n 20 >&2
+    fail "the fetch listed the node's own Contact and the carrier never accepted an Expires 0 on Call-ID $wildcard_call_id"
   }
-  read -r _ _ _ wildcard_challenged_cseq _ <<<"$wildcard_challenged"
   read -r _ _ _ wildcard_authorised_cseq _ <<<"$wildcard_authorised"
-  [ "$wildcard_challenged_cseq" -gt "$wildcard_cseq" ] ||
-    fail "the de-REGISTER's CSeq $wildcard_challenged_cseq does not outrank the registration's $wildcard_cseq"
-  [ "$wildcard_authorised_cseq" -gt "$wildcard_challenged_cseq" ] ||
-    fail "the authorised retry's CSeq $wildcard_authorised_cseq does not outrank $wildcard_challenged_cseq"
+  [ "$wildcard_fetch_cseq" -gt "$wildcard_cseq" ] ||
+    fail "the fetch's CSeq $wildcard_fetch_cseq does not outrank the registration's $wildcard_cseq"
+  [ "$wildcard_authorised_cseq" -gt "$wildcard_fetch_cseq" ] ||
+    fail "the accepted de-REGISTER's CSeq $wildcard_authorised_cseq does not outrank the fetch's $wildcard_fetch_cseq"
+  wildcard_challenged="$(carrier_wildcard_registers "$kill_mark" | awk -v id="$wildcard_call_id" '$1 == 0 && $2 == "none" && $3 == id' | head -n 1)"
+  wildcard_challenged_cseq="none"
+  if [ -n "$wildcard_challenged" ]; then
+    read -r _ _ _ wildcard_challenged_cseq _ <<<"$wildcard_challenged"
+    [ "$wildcard_challenged_cseq" -gt "$wildcard_fetch_cseq" ] && [ "$wildcard_authorised_cseq" -gt "$wildcard_challenged_cseq" ] ||
+      fail "the de-REGISTER's challenge (CSeq $wildcard_challenged_cseq) is not between the fetch ($wildcard_fetch_cseq) and the retry ($wildcard_authorised_cseq)"
+  fi
   docker logs "$carrier" 2>&1 | tail -n "+$((kill_mark + 1))" | grep -q "^accepted .*expires=0 source=[^ ]*\$" ||
     fail "the carrier did not accept the authorised de-REGISTER"
   [ "$(docker logs "$carrier" 2>&1 | tail -n "+$((kill_mark + 1))" | grep -c 'digest=bad' || true)" = 0 ] ||
     fail "the carrier was answered with a wrong credential"
-  printf '   (Expires: 0 on Call-ID %s: CSeq %s registered, %s challenged, %s accepted)\n' \
-    "$wildcard_call_id" "$wildcard_cseq" "$wildcard_challenged_cseq" "$wildcard_authorised_cseq"
+  printf '   (fetch then Expires: 0 on Call-ID %s: CSeq %s registered, %s fetched, %s challenged, %s accepted)\n' \
+    "$wildcard_call_id" "$wildcard_cseq" "$wildcard_fetch_cseq" "$wildcard_challenged_cseq" "$wildcard_authorised_cseq"
   for _ in $(seq 30); do
     [ -z "$(valkey_cli --scan --pattern "$record_pattern" | head -n 1)" ] && break
     sleep 1
@@ -1464,4 +1509,110 @@ if [ "$registrar_mode" = valkey ]; then
   }
 
   step "a killed siphon-sip on the wildcard clears its trunk binding on restart too: passed"
+fi
+
+# ── T3: a carrier that keeps one binding per AoR; the restart leaves the binding another node made alone ─────
+
+if [ "$registrar_mode" = valkey ]; then
+  step "T3: a carrier keeping one binding per AoR, re-registered by another node while this one was down"
+  # A carrier that keeps one binding per address-of-record replaces it on every REGISTER and clears it on any
+  # Expires 0, whichever Contact that names. A restarted ex-owner that de-registered blind (siphon-sip 1.19.1)
+  # cleared the live owner's binding, leaving the trunk unreachable until that owner's next refresh. 1.19.2
+  # fetches first and sends no Expires 0 when the answer lists only another Contact. T1 and T2 above are the
+  # positive control: the same restart, its own Contact listed, does send it.
+  semantics_file="$work/registrars/$trunk_index.semantics"
+  replace_mark="$(registrar_lines "$trunk_index")"
+  second_call PUT "/trunks/$wildcard_trunk" "$(jq -cn --arg host "$carrier_address" \
+    --argjson port "${registrar_ports[$((trunk_index - 1))]}" --arg index "$trunk_index" \
+    --argjson interval "$registration_interval" '{
+    name: ("Carrier " + $index), direction: "both", host: $host, port: $port, transport: "udp",
+    authentication: "digest", username: ("trunk-" + $index), realm: "carrier.example", registers: true,
+    registration_interval_secs: $interval, source_networks: []}')" |
+    jq -e '.registers == true' >/dev/null || fail "the trunk was not set to register again"
+  replace_line=""
+  for _ in $(seq 150); do
+    replace_line="$(carrier_wildcard_registers "$replace_mark" | awk '$1 > 0 && $2 == "ok"' | tail -n 1)"
+    [ -n "$replace_line" ] && break
+    sleep 1
+  done
+  [ -n "$replace_line" ] || fail "carrier $trunk_index never accepted the node's registration again"
+  read -r _ _ replace_call_id _ _ replace_contact <<<"$replace_line"
+  replace_recorded=""
+  for _ in $(seq 60); do
+    replace_recorded="$(valkey_cli --scan --pattern "$record_pattern" | head -n 1)"
+    [ -n "$replace_recorded" ] && break
+    sleep 1
+  done
+  [ -n "$replace_recorded" ] || fail "no binding record for the node's registration to clean up"
+  printf 'replace\n' >"$semantics_file"
+
+  replace_kill_mark="$(registrar_lines "$trunk_index")"
+  second kill siphon-sip >/dev/null 2>&1 || fail "the second node's siphon-sip was not killed"
+  second_call PUT "/trunks/$wildcard_trunk" "$(jq -cn --arg host "$carrier_address" \
+    --argjson port "${registrar_ports[$((trunk_index - 1))]}" --arg index "$trunk_index" \
+    --argjson interval "$registration_interval" '{
+    name: ("Carrier " + $index), direction: "both", host: $host, port: $port, transport: "udp",
+    authentication: "digest", username: ("trunk-" + $index), realm: "carrier.example", registers: false,
+    registration_interval_secs: $interval, source_networks: []}')" |
+    jq -e '.registers == false' >/dev/null || fail "the trunk was not set to stop registering"
+  [ -n "$(valkey_cli --scan --pattern "$record_pattern" | head -n 1)" ] || fail "the record did not survive the kill"
+
+  # The node that took the trunk over registers it from its own address, with the trunk's own credentials;
+  # the carrier now holds that binding alone, the killed node's replaced.
+  printf 'SEQUENTIAL\ncarrier.example;trunk-%s;r%s\n' "$trunk_index" "$(date +%s%N)" >"$work/scenarios/register-other-node.csv"
+  sipp -sf /scenarios/register_uac.xml -inf /scenarios/register-other-node.csv -au "trunk-$trunk_index" \
+    -ap "the secret of trunk $trunk_index" -m 1 -timeout 30s -i "$carrier_address" -p 5098 \
+    "$carrier_address:${registrar_ports[$((trunk_index - 1))]}" >"$work/sipp-register-other-node.log" 2>&1 || {
+    tail -n 40 "$work/sipp-register-other-node.log" >&2
+    fail "the other node's REGISTER for trunk $trunk_index was not accepted"
+  }
+  other_held=""
+  for _ in $(seq 20); do
+    other_held="$(jq -c '[.bindings[] | {contact, source}]' "$work/registrars/$trunk_index.json" 2>/dev/null || true)"
+    [ "$(jq -r 'length' <<<"$other_held" 2>/dev/null || true)" = 1 ] &&
+      [ "$(jq -r '.[0].source' <<<"$other_held")" = "$carrier_address" ] && break
+    sleep 0.5
+  done
+  [ "$(jq -r 'length' <<<"$other_held")" = 1 ] && [ "$(jq -r '.[0].source' <<<"$other_held")" = "$carrier_address" ] ||
+    fail "carrier $trunk_index does not hold the other node's binding alone: $other_held"
+  other_contact="$(jq -r '.[0].contact' <<<"$other_held")"
+  [ "$other_contact" != "$replace_contact" ] || fail "the other node registered the killed node's own Contact"
+
+  second start siphon-sip >/dev/null 2>&1 || fail "the second node's siphon-sip did not start again"
+  replace_fetched=""
+  for _ in $(seq 120); do
+    replace_fetched="$(carrier_fetches "$trunk_index" "$replace_kill_mark" | awk -v id="$replace_call_id" '$1 == "ok" && $2 == id' | head -n 1)"
+    [ -n "$replace_fetched" ] && break
+    sleep 1
+  done
+  [ -n "$replace_fetched" ] || {
+    docker logs "$carrier" 2>&1 | tail -n "+$((replace_kill_mark + 1))" >&2
+    sip_log second | grep -i -E "left to expire|restart clean-up|registrant" | tail -n 20 >&2
+    fail "the carrier never answered a fetch on Call-ID $replace_call_id from the restarted node"
+  }
+  read -r _ _ _ _ replace_listed <<<"$replace_fetched"
+  [ "$replace_listed" = "$other_contact" ] ||
+    fail "the fetch was answered with $replace_listed, not the other node's binding alone ($other_contact)"
+  # The record goes once the clean-up has decided, whichever way: from here on nothing more is coming.
+  for _ in $(seq 30); do
+    [ -z "$(valkey_cli --scan --pattern "$record_pattern" | head -n 1)" ] && break
+    sleep 1
+  done
+  [ -z "$(valkey_cli --scan --pattern "$record_pattern" | head -n 1)" ] || {
+    sip_log second | grep -i -E "left to expire|restart clean-up" | tail -n 10 >&2
+    fail "the binding record is still in the Valkey after the clean-up"
+  }
+  # THE ASSERTION 1.19.1 FAILS (its de-REGISTER went out blind; inferred from that, not run here): no Expires 0
+  # at all, and the other node's binding still held.
+  [ "$(docker logs "$carrier" 2>&1 | tail -n "+$((replace_kill_mark + 1))" | grep -c '^register .* expires=0 ' || true)" = 0 ] || {
+    docker logs "$carrier" 2>&1 | tail -n "+$((replace_kill_mark + 1))" >&2
+    fail "the restarted node sent an Expires 0 although the carrier listed only the other node's Contact"
+  }
+  still_held="$(jq -c '[.bindings[] | {contact, source}]' "$work/registrars/$trunk_index.json")"
+  [ "$still_held" = "$other_held" ] || fail "the other node's binding did not survive the restart: $still_held (was $other_held)"
+  printf '   (fetch on Call-ID %s answered with %s; no Expires 0; still held: %s)\n' \
+    "$replace_call_id" "$replace_listed" "$still_held"
+  rm -f "$semantics_file"
+
+  step "a restart leaves alone the binding another node made at a carrier keeping one per AoR: passed"
 fi

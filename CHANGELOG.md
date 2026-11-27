@@ -1223,6 +1223,12 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A restarted node no longer clears the trunk binding another node holds.** The telephony stack runs siphon-sip
+  1.19.2 (was 1.19.1), pinned by digest. At a carrier that keeps one binding per AoR, a node restarting after a
+  crash used to send `Expires: 0` for the binding it had left, which cleared the binding the node now owning the
+  trunk had made, and the trunk took no calls until that node's next refresh. siphon-sip now fetches the bindings
+  first and de-registers only when the carrier lists the node's own Contact. The cluster run covers both kinds of
+  carrier, and its test registrar now lists every binding in a 200 and answers a fetch.
 - **A node bound to the wildcard clears its own trunk bindings after a crash.** The telephony stack runs siphon-sip
   1.19.1 (was 1.18.0), pinned by digest. A trunk REGISTER now carries the advertised address in its Via and Contact
   instead of `0.0.0.0`, and every trunk Contact carries an `rnode` parameter: a token derived from the node id and

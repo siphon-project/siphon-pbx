@@ -17,6 +17,12 @@ prove the feature rather than the plumbing: the password reaches siphon-sip only
 forever and the trunk never registers. A registrar that answered 200 to anything would pass with the
 provisioning endpoint serving nonsense.
 
+**It answers as RFC 3261 section 10.3 has a registrar answer:** a 200 lists every binding the AoR holds,
+and a REGISTER with no Contact is a fetch, answered with them and changing none. A restarting siphon-sip
+(1.19.2) fetches before it clears a binding its last process left, and de-registers only when the answer
+lists its own Contact, so a registrar that echoed one Contact would hide exactly the decision under test.
+``--semantics`` switches it to the registrar that keeps one binding per AoR.
+
 **It is the carrier's INVITE side too, for a cluster test that asks where a call out came from.** An
 INVITE is challenged, its digest verified like a REGISTER's, and one this carrier accepts the credentials of
 is answered with a final refusal (``486 Busy Here``): what such a test asserts is the address the INVITE
@@ -137,8 +143,20 @@ def granted_expires(message: str) -> int:
     return int(found.group(1)) if found else 3600
 
 
-def response(message: str, status: str, extra: list[str], expires: int | None) -> bytes:
-    """A response echoing the request's own dialog headers, as a registrar must."""
+def response(
+    message: str,
+    status: str,
+    extra: list[str],
+    expires: int | None,
+    held: list[dict[str, object]] | None = None,
+) -> bytes:
+    """A response echoing the request's own dialog headers, as a registrar must.
+
+    `held` is every binding the address-of-record has once the request is applied, each listed as a Contact
+    with its own remaining lifetime (RFC 3261 section 10.3 step 8): a 200 enumerates them all, not only the
+    one the request named, and that list is what a registrant reads to tell whether its own Contact is still
+    bound. `expires` is the top-level Expires a REGISTER is granted; a fetch is answered without one.
+    """
     lines = [f"SIP/2.0 {status}"]
     lines += [f"Via: {value}" for value in every_header(message, "Via")]
     lines.append(f"From: {header(message, 'From') or ''}")
@@ -146,16 +164,38 @@ def response(message: str, status: str, extra: list[str], expires: int | None) -
     lines.append(f"To: {to}" if ";tag=" in to else f"To: {to};tag={LOCAL_TAG}")
     lines.append(f"Call-ID: {header(message, 'Call-ID') or ''}")
     lines.append(f"CSeq: {header(message, 'CSeq') or ''}")
-    contact = header(message, "Contact")
-    if contact and expires is not None:
-        # The binding as granted, with the lifetime on the Contact where a registrant reads it back.
-        lines.append(f"Contact: {re.sub(r';\\s*expires\\s*=\\s*\\d+', '', contact)};expires={expires}")
+    for binding in held or []:
+        lines.append(f"Contact: <{binding['contact']}>;expires={binding['expires_in']}")
     if expires is not None:
         lines.append(f"Expires: {expires}")
     lines += extra
     lines.append("Server: siphon-pbx-e2e-registrar")
     lines.append("Content-Length: 0")
     return ("\r\n".join(lines) + "\r\n\r\n").encode()
+
+
+def is_fetch(message: str) -> bool:
+    """Whether a REGISTER is the query of RFC 3261 section 10.2.3: no Contact, so it changes no binding and
+    is answered with the bindings held."""
+    return header(message, "Contact") is None
+
+
+def listed(held: list[dict[str, object]]) -> str:
+    """The Contacts a fetch was answered with, for the log line: comma-separated, or ``-`` for none."""
+    return ",".join(str(binding["contact"]) for binding in held) or "-"
+
+
+def replaces(path: str | None) -> bool:
+    """Whether this registrar keeps one binding per address-of-record right now, read from `path` on every
+    REGISTER so a test can switch it mid-run: ``replace`` in the file for one, anything else or no file for
+    the RFC 3261 behaviour of keeping every Contact."""
+    if not path:
+        return False
+    try:
+        with open(path, encoding="utf-8") as semantics:
+            return semantics.read().strip() == "replace"
+    except FileNotFoundError:
+        return False
 
 
 def contact_uri(message: str) -> str:
@@ -180,12 +220,19 @@ class Bindings:
     contact here, and a trunk registered from two has two. A binding that nobody refreshes lapses, as a
     real registrar's does, so a node that died without de-registering stops counting once its lifetime
     is over instead of for ever.
+
+    With `replace`, the registrar that keeps one binding per address-of-record: a REGISTER from any Contact
+    takes the place of the one held, and an ``Expires: 0`` clears the AoR's binding whichever Contact it
+    names. That second half is the hazard a restarting node's clean-up must not walk into: a blind
+    de-REGISTER from an ex-owner clears the live owner.
     """
 
     def __init__(self) -> None:
         self.held: dict[str, tuple[float, str]] = {}
 
-    def apply(self, contact: str, expires: int, source: str, now: float) -> None:
+    def apply(self, contact: str, expires: int, source: str, now: float, replace: bool = False) -> None:
+        if replace:
+            self.held.clear()
         if expires == 0:
             self.held.pop(contact, None)
         else:
@@ -266,10 +313,37 @@ def serve(arguments: argparse.Namespace) -> None:
             listener.sendto(response(message, "405 Method Not Allowed", [], None), source)
             continue
 
-        expires = granted_expires(message)
         state, parameters = verdict(
             message, method, arguments.username, arguments.password, arguments.realm
         )
+        challenge = (
+            f'WWW-Authenticate: Digest realm="{arguments.realm}", nonce="{NONCE}", '
+            'algorithm=MD5, qop="auth"'
+        )
+        if is_fetch(message):
+            # A query (RFC 3261 section 10.2.3): authenticated like any REGISTER, answered with every binding
+            # held and changing none. Its own line, never a `register` one, so nothing counting registrations
+            # or de-registrations counts it; `listed` is what it was answered with, `-` when challenged.
+            held = bindings.live(time.monotonic()) if state == "ok" else []
+            say(
+                "fetch",
+                f"aor={header(message, 'To') or ''}",
+                f"digest={state}",
+                f"username={parameters.get('username', '')}",
+                f"call_id={header(message, 'Call-ID') or ''}",
+                f"cseq={header(message, 'CSeq') or ''}",
+                f"source={source[0]}",
+                f"listed={listed(held) if state == 'ok' else '-'}",
+            )
+            if state == "ok":
+                listener.sendto(response(message, "200 OK", [], None, held), source)
+                continue
+            if state in {"bad", "unsupported"}:
+                say("refused", f"reason={state}")
+            listener.sendto(response(message, "401 Unauthorized", [challenge], None), source)
+            continue
+
+        expires = granted_expires(message)
         say(
             "register",
             f"aor={header(message, 'To') or ''}",
@@ -297,15 +371,14 @@ def serve(arguments: argparse.Namespace) -> None:
                 f"expires={expires}",
                 f"source={source[0]}",
             )
-            bindings.apply(contact_uri(message), expires, source[0], time.monotonic())
-            listener.sendto(response(message, "200 OK", [], expires), source)
+            now = time.monotonic()
+            bindings.apply(
+                contact_uri(message), expires, source[0], now, replace=replaces(arguments.semantics)
+            )
+            listener.sendto(response(message, "200 OK", [], expires, bindings.live(now)), source)
             continue
         if state in {"bad", "unsupported"}:
             say("refused", f"reason={state}")
-        challenge = (
-            f'WWW-Authenticate: Digest realm="{arguments.realm}", nonce="{NONCE}", '
-            'algorithm=MD5, qop="auth"'
-        )
         listener.sendto(response(message, "401 Unauthorized", [challenge], None), source)
     say("the registrar is done")
 
@@ -320,6 +393,12 @@ def main() -> int:
     parser.add_argument(
         "--state",
         help="keep the live bindings, as JSON, in this file: which contacts the carrier holds right now",
+    )
+    parser.add_argument(
+        "--semantics",
+        help="a file read on every REGISTER: `replace` in it keeps one binding per address-of-record (a "
+        "REGISTER replaces it, an Expires 0 clears it whatever Contact it names); absent or anything else "
+        "keeps every Contact, as RFC 3261 section 10.3 does",
     )
     parser.add_argument(
         "--seconds",

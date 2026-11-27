@@ -126,15 +126,60 @@ class WhatItReadsOffTheWire(unittest.TestCase):
         self.assertEqual(fake_registrar.granted_expires(on_contact), 120)
 
     def test_a_response_echoes_the_dialog_headers_a_registrant_matches_on(self):
-        answer = fake_registrar.response(register(), "200 OK", [], 600).decode()
+        held = [{"contact": "sip:office-pbx@127.0.0.1:5060", "source": "127.0.0.1", "expires_in": 600}]
+        answer = fake_registrar.response(register(), "200 OK", [], 600, held).decode()
         self.assertTrue(answer.startswith("SIP/2.0 200 OK\r\n"))
         self.assertIn("Via: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bK0001", answer)
         self.assertIn("Call-ID: registration-1@127.0.0.1", answer)
         self.assertIn("CSeq: 1 REGISTER", answer)
         self.assertIn("Expires: 600", answer)
-        self.assertIn(";expires=600", answer, "the granted lifetime on the Contact")
+        self.assertIn(
+            "Contact: <sip:office-pbx@127.0.0.1:5060>;expires=600", answer,
+            "the granted lifetime on the Contact",
+        )
         # A UAS adds its own tag to a final response (RFC 3261 section 8.2.6.2).
         self.assertRegex(answer, r"To: <sip:office-pbx@carrier\.example>;tag=[0-9a-f]+")
+
+    def test_a_200_lists_every_binding_the_aor_holds_each_with_its_own_lifetime(self):
+        # RFC 3261 section 10.3 step 8: the 200 enumerates all current bindings, not only the one the
+        # request named. That is what a registrant reads to tell whether its own Contact is still bound.
+        held = [
+            {"contact": "sip:trunk@127.0.1.1:5060;rnode=b2e45f9359b95ae3", "source": "127.0.1.1", "expires_in": 40},
+            {"contact": "sip:trunk@127.0.2.1:5060;rnode=866ac152f2ad37fa", "source": "127.0.2.1", "expires_in": 600},
+        ]
+        answer = fake_registrar.response(register(), "200 OK", [], 600, held).decode()
+        self.assertIn("Contact: <sip:trunk@127.0.1.1:5060;rnode=b2e45f9359b95ae3>;expires=40\r\n", answer)
+        self.assertIn("Contact: <sip:trunk@127.0.2.1:5060;rnode=866ac152f2ad37fa>;expires=600\r\n", answer)
+        self.assertNotIn("office-pbx@127.0.0.1", answer, "the request's Contact is not echoed")
+
+    def test_the_answer_to_a_fetch_lists_the_bindings_and_carries_no_expires_header(self):
+        fetch = register().replace("Contact: <sip:office-pbx@127.0.0.1:5060>\r\n", "").replace(
+            "Expires: 3600\r\n", ""
+        )
+        held = [{"contact": "sip:trunk@127.0.2.1:5060", "source": "127.0.2.1", "expires_in": 300}]
+        answer = fake_registrar.response(fetch, "200 OK", [], None, held).decode()
+        self.assertIn("Contact: <sip:trunk@127.0.2.1:5060>;expires=300\r\n", answer)
+        self.assertNotIn("\r\nExpires:", answer)
+        nothing = fake_registrar.response(fetch, "200 OK", [], None, []).decode()
+        self.assertNotIn("Contact:", nothing, "no bindings, no Contact")
+
+    def test_a_register_without_a_contact_is_a_fetch(self):
+        # RFC 3261 section 10.2.3: a query of the bindings, which changes none.
+        self.assertFalse(fake_registrar.is_fetch(register()))
+        fetch = register().replace("Contact: <sip:office-pbx@127.0.0.1:5060>\r\n", "")
+        self.assertTrue(fake_registrar.is_fetch(fetch))
+
+    def test_the_listed_contacts_are_logged_comma_separated_or_as_a_dash(self):
+        self.assertEqual(fake_registrar.listed([]), "-")
+        self.assertEqual(
+            fake_registrar.listed(
+                [
+                    {"contact": "sip:a@127.0.1.1", "source": "127.0.1.1", "expires_in": 1},
+                    {"contact": "sip:b@127.0.2.1", "source": "127.0.2.1", "expires_in": 2},
+                ]
+            ),
+            "sip:a@127.0.1.1,sip:b@127.0.2.1",
+        )
 
     def test_a_header_name_is_matched_whatever_its_case(self):
         message = register().replace("Call-ID:", "call-id:")
@@ -178,6 +223,40 @@ class BindingsTest(unittest.TestCase):
         bindings.apply("sip:trunk@127.0.1.1:5060", 60, "127.0.1.1", now=0.0)
         bindings.apply("sip:trunk@127.0.1.1:5060", 60, "127.0.1.1", now=30.0)
         self.assertEqual(len(bindings.live(now=70.0)), 1)
+
+    def test_a_replacing_registrar_keeps_one_binding_and_a_de_register_clears_it_whoever_sends_it(self):
+        # The registrar that keeps one binding per address-of-record: a REGISTER from another Contact takes
+        # the place of the one held, and an Expires 0 clears the AoR's binding whatever Contact it names.
+        # The second half is what made a blind de-REGISTER from a restarted ex-owner clear the live owner.
+        bindings = fake_registrar.Bindings()
+        bindings.apply("sip:trunk@127.0.1.1:5060", 600, "127.0.1.1", now=0.0, replace=True)
+        bindings.apply("sip:trunk@127.0.2.1:5060", 600, "127.0.2.1", now=1.0, replace=True)
+        self.assertEqual([entry["source"] for entry in bindings.live(now=2.0)], ["127.0.2.1"])
+        bindings.apply("sip:trunk@127.0.1.1:5060", 0, "127.0.1.1", now=3.0, replace=True)
+        self.assertEqual(bindings.live(now=3.0), [])
+
+    def test_a_keeping_registrar_clears_only_the_contact_a_de_register_names(self):
+        # The positive control beside the replacing one: the same sequence keeps the other binding.
+        bindings = fake_registrar.Bindings()
+        bindings.apply("sip:trunk@127.0.1.1:5060", 600, "127.0.1.1", now=0.0)
+        bindings.apply("sip:trunk@127.0.2.1:5060", 600, "127.0.2.1", now=1.0)
+        bindings.apply("sip:trunk@127.0.1.1:5060", 0, "127.0.1.1", now=3.0)
+        self.assertEqual([entry["source"] for entry in bindings.live(now=3.0)], ["127.0.2.1"])
+
+    def test_the_semantics_are_read_from_their_file_and_default_to_keeping_every_binding(self):
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "semantics")
+            self.assertFalse(fake_registrar.replaces(path), "no file: keep every binding")
+            self.assertFalse(fake_registrar.replaces(None), "no file given at all")
+            with open(path, "w", encoding="utf-8") as semantics:
+                semantics.write("replace\n")
+            self.assertTrue(fake_registrar.replaces(path))
+            with open(path, "w", encoding="utf-8") as semantics:
+                semantics.write("multiple\n")
+            self.assertFalse(fake_registrar.replaces(path))
 
     def test_the_contact_is_named_by_its_uri_without_parameters(self):
         self.assertEqual(
