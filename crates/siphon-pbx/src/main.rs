@@ -34,6 +34,8 @@
 //! siphon-pbx retention apply <dir> --as <operator email> [--check]
 //!                                            set how long each kind of data is kept from
 //!                                            <dir>/retention.yaml, the whole policy
+//! siphon-pbx operator create --email <address> [--name <name>]
+//!                                            create an operator with no password, to own tokens
 //! siphon-pbx operator-token issue --as <operator email> --scope <scope> [--scope ...]
 //!                                 [--expires <days>] [--name <name>] --out <file>
 //!                                            issue an operator token, written to <file> only
@@ -54,6 +56,7 @@ mod init_database;
 mod log_ring;
 mod logging;
 mod one_shot;
+mod operator_create;
 mod operator_token;
 mod probe;
 mod proxy;
@@ -180,6 +183,13 @@ usage:
                                              does not list has its rule removed; recorded against that
                                              operator; --check writes nothing and says what would
                                              change; reads the server's configuration
+  siphon-pbx operator create --email <address> [--name <name>]
+                                             create an operator with no password, for a deployment
+                                             without a console (SIPHON_PBX_SINGLE_ORGANISATION) or one
+                                             a playbook provisions; it owns operator tokens and cannot
+                                             sign in until reset-password gives it a password; one that
+                                             exists is left as it is; recorded in the audit log; reads
+                                             the server's configuration
   siphon-pbx operator-token issue --as <operator email> --scope <scope> [--scope ...]
                                   [--expires <days>] [--name <name>] --out <file>
                                              issue an operator token acting as that operator, with
@@ -221,6 +231,7 @@ enum Command {
     AnnouncementEndpointApply(announcement_endpoint::Apply),
     RecordingDeliveryApply(recording_delivery::Apply),
     RetentionApply(retention::Apply),
+    OperatorCreate(operator_create::Create),
     OperatorTokenIssue(operator_token::Issue),
     GeoClear { operator: String },
     Version,
@@ -343,6 +354,9 @@ fn parse(arguments: &[String]) -> Result<Command, String> {
                 operator: geo::parse_clear(rest)?,
             })
         }
+        [command, subcommand, rest @ ..] if command == "operator" && subcommand == "create" => Ok(
+            Command::OperatorCreate(operator_create::parse_create(rest)?),
+        ),
         [command, subcommand, rest @ ..]
             if command == "operator-token" && subcommand == "issue" =>
         {
@@ -632,6 +646,7 @@ fn main() -> ExitCode {
         }
         Command::RecordingDeliveryApply(apply) => print_lines(recording_delivery::run(&apply)),
         Command::RetentionApply(apply) => print_lines(retention::run(&apply)),
+        Command::OperatorCreate(create) => print_lines(operator_create::run(&create)),
         Command::OperatorTokenIssue(issue) => print_lines(operator_token::run(&issue)),
         Command::GeoClear { operator } => print_lines(geo::run_clear(&operator)),
         Command::Serve { config } => {
@@ -1301,23 +1316,16 @@ async fn serve(
             None
         }
     };
-    // Single-organisation mode: the one organisation exists before the first request is served. Created when
-    // no organisation has the reference, found when one does (as when another node started first); a
-    // failure stops the start, since a deployment that serves nothing is better stopped than half-served.
+    // Single-organisation mode serves the organisation with this reference, whatever the host. It is not made
+    // here: an organisation needs a real dialling plan, which only the operator API's create-by-reference
+    // takes (`PUT /api/v1/operator/organisations/by-ref/{reference}`). Until it exists every request answers as
+    // a host that is no site does.
     let single_organisation = match &config.single_organisation {
         Some(reference) => {
-            let (tenant, created) = siphon_pbx_core::tenants::ensure_single_organisation(
-                &database,
-                public_address.host(),
+            tracing::info!(
                 reference,
-            )
-            .await
-            .map_err(|error| format!("cannot set up the organisation {reference:?}: {error}"))?;
-            if created {
-                tracing::info!(organisation = %tenant, reference, "created the organisation this deployment serves");
-            } else {
-                tracing::info!(organisation = %tenant, reference, "serving the existing organisation, whatever the host");
-            }
+                "single-organisation mode: every host is the organisation with this external reference; until the operator API creates it, nothing is served"
+            );
             Some(Arc::<str>::from(reference.as_str()))
         }
         None => None,
@@ -2033,6 +2041,26 @@ mod tests {
             "{without_operator:?}"
         );
         for refused in [&["retention"][..], &["retention", "show", "/r"]] {
+            assert!(parse(&arguments(refused)).is_err(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn operator_create_is_its_own_command() {
+        match parse(&arguments(&[
+            "operator",
+            "create",
+            "--email",
+            "ops@example.com",
+        ])) {
+            Ok(Command::OperatorCreate(create)) => assert_eq!(create.email, "ops@example.com"),
+            other => panic!("expected operator create, got {other:?}"),
+        }
+        for refused in [
+            &["operator"][..],
+            &["operator", "create"],
+            &["operator", "list"],
+        ] {
             assert!(parse(&arguments(refused)).is_err(), "{refused:?}");
         }
     }

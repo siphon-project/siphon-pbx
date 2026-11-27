@@ -115,7 +115,7 @@ class ExternalDatabaseLayer(unittest.TestCase):
         for name in [
             "siphon-pbx", "init-database", "init-telephony", "brand-apply", "voice-bot-apply",
             "announcement-endpoint-apply", "recording-delivery-apply", "retention-apply",
-            "operator-token",
+            "operator-create", "operator-token",
         ]:
             self.assertIn(name, dependants)
 
@@ -147,7 +147,7 @@ class ExternalDatabaseLayer(unittest.TestCase):
                 if "SIPHON_PBX_DATABASE_URL" in (service.get("environment") or {})
             }
             with self.subTest(shape=label):
-                for name in ["siphon-pbx", "init-database", "brand-apply", "operator-token"]:
+                for name in ["siphon-pbx", "init-database", "brand-apply", "operator-create", "operator-token"]:
                     self.assertIn(name, readers)
                 if TELEPHONY in shape:
                     self.assertIn("init-telephony", readers)

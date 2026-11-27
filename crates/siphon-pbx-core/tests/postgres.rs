@@ -44271,64 +44271,49 @@ async fn the_recording_notice_cannot_be_removed_while_the_template_plays_it() {
 }
 
 #[tokio::test]
-async fn starting_in_single_organisation_mode_creates_the_organisation_once() {
+async fn the_organisation_a_single_organisation_deployment_serves_is_found_by_its_reference() {
     let (test, _tenant, _user) = set_up().await;
     let database = &test.database;
-    let operator_host = Hostname::parse("pbx.test").unwrap();
-    let before = tenants::list(database).await.expect("list").len();
-
-    let (first, created) =
-        tenants::ensure_single_organisation(database, &operator_host, "install-0042")
-            .await
-            .expect("first start");
-    assert!(created, "the first start creates it");
-    // A second start, and a third from another node, find it and write nothing.
-    for _ in 0..2 {
-        let (again, created) =
-            tenants::ensure_single_organisation(database, &operator_host, "install-0042")
-                .await
-                .expect("later start");
-        assert_eq!(again, first);
-        assert!(!created, "a later start does not create another");
-    }
-    let listed = tenants::list(database).await.expect("list");
-    assert_eq!(listed.len(), before + 1);
-    let organisation = tenants::get(database, &first).await.expect("get");
-    assert_eq!(organisation.external_ref.as_deref(), Some("install-0042"));
-    assert!(organisation.hostnames.is_empty());
-
-    // Its settings stay the operator's: a change is not undone by the next start.
-    let operator = the_operator(&test).await;
-    organisation::set_dialling_plan(
-        database,
-        Actor::Operator(&operator),
-        &first,
-        &siphon_pbx_flow::countries::COUNTRIES
-            .iter()
-            .find(|country| country.code == "NL")
-            .expect("a country")
-            .plan(),
-    )
-    .await
-    .expect("changed");
-    tenants::ensure_single_organisation(database, &operator_host, "install-0042")
-        .await
-        .expect("restart");
-    assert_eq!(
-        organisation::dialling_plan(database, &first)
-            .await
-            .expect("plan")
-            .map(|plan| plan.country_code),
-        Some("31".to_owned())
-    );
-
-    // The per-request lookup finds it by reference, and finds nothing for a reference nobody has: the
-    // positive control beside the negative.
+    // Nothing has the reference yet: no organisation is served, and none is made by asking.
     assert_eq!(
         tenants::id_and_state_with_external_ref(database, "install-0042")
             .await
             .expect("lookup"),
-        Some((first.clone(), false))
+        None
+    );
+    let operator = the_operator(&test).await;
+    let provisioned = tenants::provision(
+        database,
+        &operator,
+        &Hostname::parse("pbx.test").unwrap(),
+        &tenants::Provision {
+            organisation: Organisation {
+                name: "Install".to_owned(),
+                time_zone: siphon_pbx_flow::schedule::ZoneName::new("Europe/Amsterdam").unwrap(),
+            },
+            dialling_plan: siphon_pbx_flow::countries::COUNTRIES
+                .iter()
+                .find(|country| country.code == "NL")
+                .expect("a country")
+                .plan(),
+            external_ref: Some("install-0042".to_owned()),
+            hostname: None,
+            sip_domain: None,
+            ims_domain: None,
+            invite: None,
+        },
+    )
+    .await
+    .expect("provisioned");
+    let tenants::Provisioned::Created { tenant, .. } = provisioned else {
+        panic!("the first provisioning creates it");
+    };
+    // The positive control beside the miss above.
+    assert_eq!(
+        tenants::id_and_state_with_external_ref(database, "install-0042")
+            .await
+            .expect("lookup"),
+        Some((tenant, false))
     );
     assert_eq!(
         tenants::id_and_state_with_external_ref(database, "install-9999")
@@ -44336,12 +44321,75 @@ async fn starting_in_single_organisation_mode_creates_the_organisation_once() {
             .expect("lookup"),
         None
     );
-    // A different reference is a different organisation.
-    let (other, created) =
-        tenants::ensure_single_organisation(database, &operator_host, "install-0043")
-            .await
-            .expect("another reference");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_created_with_no_password_is_idempotent_audited_and_cannot_sign_in() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let database = &test.database;
+    operators::create_first(
+        database,
+        &operator("Robin Hale", "robin@example.com", PASSWORD),
+    )
+    .await
+    .expect("a console operator");
+    let (id, created) = operators::ensure(database, "Provisioning", " Ops@Example.com ")
+        .await
+        .expect("first");
     assert!(created);
-    assert_ne!(other, first);
+    // Again, in another case: the same account, and nothing written.
+    let (again, created) = operators::ensure(database, "Someone else", "ops@example.com")
+        .await
+        .expect("again");
+    assert_eq!(again, id);
+    assert!(!created);
+    let found = operators::by_email(database, "OPS@example.com")
+        .await
+        .expect("lookup")
+        .expect("an operator");
+    assert_eq!(found.name, "Provisioning");
+    assert_eq!(found.email, "Ops@Example.com");
+    let entries = audit::list(database, AuditScope::Everything, None, 50)
+        .await
+        .expect("audit");
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry.action == "operator.created"
+                && entry.subject.eq_ignore_ascii_case("ops@example.com"))
+            .count(),
+        1
+    );
+    // No password verifies, not an empty one, not the stored form itself. The control: an operator the
+    // console created with a password signs in.
+    assert!(
+        operators::sign_in(database, "robin@example.com", PASSWORD, now())
+            .await
+            .expect("sign in")
+            .is_some()
+    );
+    for attempt in ["", "!", "correct horse battery staple"] {
+        assert!(
+            operators::sign_in(database, "ops@example.com", attempt, now())
+                .await
+                .expect("sign in")
+                .is_none(),
+            "{attempt:?}"
+        );
+    }
+    // It can own a token: the chain the one-shot exists for.
+    let issued = siphon_pbx_core::operator_tokens::issue(
+        database,
+        &found,
+        &siphon_pbx_core::operator_tokens::NewOperatorToken {
+            name: "provisioning".to_owned(),
+            scopes: vec![siphon_pbx_core::operator_tokens::Scope::OrganisationsWrite],
+            expires_in_days: None,
+        },
+    )
+    .await
+    .expect("a token");
+    assert!(!issued.token.is_empty());
     test.finish().await.expect("cleanup");
 }

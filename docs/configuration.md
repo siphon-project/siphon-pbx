@@ -109,12 +109,20 @@ address where the HTTP port is reachable from a private network that is not the 
 ### `SIPHON_PBX_SINGLE_ORGANISATION`
 Serve exactly one organisation, the one whose external reference this is, whatever host a request names. For a
 deployment embedded in another product's interface behind that product's own reverse proxy, where each install is
-one organisation and the Host header is whatever the proxy sends. At start the organisation is created when no
-organisation has the reference (the operator API's create-by-reference, so two nodes starting together make one),
-with the reference as its name, UTC as its time zone and the United States' dialling plan; none of it is rewritten
-on a later start, and the operator API changes each (`PUT /api/v1/operator/organisations/{id}`,
-`.../dialling-plan`). Every request on the HTTP listener is then that organisation's, looked up by reference on
-each one, so an organisation deleted while running leaves a host that is nobody's.
+one organisation and the Host header is whatever the proxy sends. Every request on the HTTP listener is that
+organisation's, looked up by reference on each one, so an organisation deleted while running leaves a host that is
+nobody's.
+
+The organisation is not made at start, since it needs a real dialling plan: it is created the normal way, by the
+operator API's `PUT /api/v1/operator/organisations/by-ref/{reference}` (idempotent). Until it exists every request
+answers as a host that is no site does.
+
+Bootstrap order, with no console to do any of it in:
+1. Create an operator: `SIPHON_PBX_OPERATOR_CREATE_EMAIL=operator@example.com docker compose run --rm operator-create`.
+   It has no password and cannot sign in; it exists to own tokens.
+2. Issue it a token: `operator-token` with `SIPHON_PBX_OPERATOR_TOKEN_OPERATOR` set to that address and the scopes
+   `organisations:read,organisations:write`.
+3. Provision the organisation by reference with that token, giving its name, time zone and dialling plan.
 
 Not served, each answering 404 as an unknown route does: the operator console (its UI paths, session, sign-in,
 setup, invites, passkeys and every operator route a token may not use, so an operator token is the only way in);
@@ -122,8 +130,7 @@ an organisation's hostnames (`POST` and `DELETE` of one through the operator API
 organisation setup page, in the API and the UI; Teams routes of the operator API; and `/tls/allowed`, the
 certificate gate the TLS proxy asks. Still served: the operator API under `/api/v1/operator/*` to a bearer token on a
 route tokens may use, `/api/v1/openapi.json`, `/internal/*`, voice sessions, provisioning links, metrics and the
-organisation's own console and `/api/v1` routes. An operator account must exist before the mode is turned on to issue
-the token (`siphon-pbx operator-token issue`).
+organisation's own console and `/api/v1` routes.
 
 Refused at start, naming both the YAML key and the variable: `teams.sbc_fqdn` (`SIPHON_PBX_TEAMS_SBC_FQDN`, a
 certificate per organisation hostname), `proxy_dir` (`SIPHON_PBX_PROXY_DIR`), `caddy_storage`
@@ -260,7 +267,7 @@ connection then finds the primary, and siphon-pbx retries what a failover interr
 - Default: `postgresql://siphon_pbx@localhost:5432/siphon_pbx` in the binary;
   `postgresql://siphon_pbx@postgres:5432/siphon_pbx` in compose, one variable for every compose service
   that reads the database. Layers: base, telephony, tls. Read by: siphon-pbx, init-telephony, init-proxy,
-  init-database and the one-shots (brand-apply, voice-bot-apply, operator-token). On change: siphon-pbx
+  init-database and the one-shots (brand-apply, voice-bot-apply, operator-create, operator-token). On change: siphon-pbx
   restarts.
 
 ### `SIPHON_PBX_DATABASE_PASSWORD_FILE`
@@ -826,6 +833,17 @@ The host directory holding `retention.yaml`, mounted read-only into retention-ap
 ### `SIPHON_PBX_RETENTION_OPERATOR`
 The email of the operator the retention change is recorded against. Must already exist.
 - Default: none, required. Layers: base. Read by: retention-apply.
+
+### `SIPHON_PBX_OPERATOR_CREATE_EMAIL`
+The address of an operator to create without the console, with no password: it cannot sign in (until
+`reset-password --operator` gives it one) and exists to own operator tokens. Idempotent by address, so it can run
+every time; recorded in the audit log. Works with or without `SIPHON_PBX_SINGLE_ORGANISATION`, which has no console to
+create one in.
+- Default: none, required. Layers: base. Read by: operator-create (`docker compose run --rm operator-create`).
+
+### `SIPHON_PBX_OPERATOR_CREATE_NAME`
+The name of that account.
+- Default: `operator`. Layers: base. Read by: operator-create.
 
 ### `SIPHON_PBX_OPERATOR_TOKEN_OPERATOR`
 The email of the operator an issued token acts as.

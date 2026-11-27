@@ -714,55 +714,6 @@ pub async fn provision(
     Ok(Provisioned::Created { tenant, invite })
 }
 
-/// The organisation a deployment in single-organisation mode serves, and whether it was created by this call:
-/// the one with external reference `reference`, made if no organisation has it. It is [`provision`]'s own
-/// create-unless-exists, so two nodes starting together make one organisation, and an organisation that is
-/// there is left exactly as it is: its settings are the operator API's to change.
-///
-/// Made with the organisation's reference as its name, UTC as its time zone and the United States' dialling
-/// plan from the built-in table, which are only what it starts with; none of it is told apart from what an
-/// operator would have set, and each is changed through the route that changes it. The change is recorded
-/// against the system's own start-up rather than an operator, since none is signed in.
-pub async fn ensure_single_organisation(
-    database: &Database,
-    operator_host: &Hostname,
-    reference: &str,
-) -> Result<(TenantId, bool)> {
-    let starting = SessionOperator {
-        operator_id: crate::OperatorId::new("00000000-0000-0000-0000-000000000000".to_owned()),
-        name: "single-organisation start-up".to_owned(),
-        email: String::new(),
-        via_token: None,
-    };
-    let time_zone = siphon_pbx_flow::schedule::ZoneName::new("UTC")
-        .map_err(|error| Error::Invalid(format!("time_zone: {error}")))?;
-    let dialling_plan = siphon_pbx_flow::countries::COUNTRIES
-        .iter()
-        .find(|country| country.code == "US")
-        .map(siphon_pbx_flow::countries::Country::plan)
-        .ok_or_else(|| {
-            Error::Invalid("dialling_plan: the built-in table has no US entry".to_owned())
-        })?;
-    let wanted = Provision {
-        organisation: Organisation {
-            name: reference.to_owned(),
-            time_zone,
-        },
-        dialling_plan,
-        external_ref: Some(reference.to_owned()),
-        hostname: None,
-        sip_domain: None,
-        ims_domain: None,
-        invite: None,
-    };
-    Ok(
-        match provision(database, &starting, operator_host, &wanted).await? {
-            Provisioned::Created { tenant, .. } => (tenant, true),
-            Provisioned::Existing(tenant) => (tenant, false),
-        },
-    )
-}
-
 /// The organisation with external reference `reference` (read as [`check_external_ref`] reads it) and whether
 /// it is disabled, in one lookup: what every request to a deployment in single-organisation mode needs to know
 /// before it is served. `None` once the organisation is gone.

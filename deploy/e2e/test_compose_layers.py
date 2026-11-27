@@ -206,6 +206,7 @@ class Layers(unittest.TestCase):
             self.assertIn("recording-delivery-apply", clients, label)
             self.assertIn("announcement-endpoint-apply", clients, label)
             self.assertIn("retention-apply", clients, label)
+            self.assertIn("operator-create", clients, label)
             self.assertIn("operator-token", clients, label)
             for name in clients:
                 service = project["services"][name]
@@ -234,6 +235,8 @@ class Layers(unittest.TestCase):
         self.assertNotEqual(
             project["services"]["announcement-endpoint-apply"].get("network_mode"), "host"
         )
+        self.assertNotIn("postgres", mapped_names(project["services"]["operator-create"]))
+        self.assertNotEqual(project["services"]["operator-create"].get("network_mode"), "host")
         self.assertNotIn("postgres", mapped_names(project["services"]["operator-token"]))
         self.assertNotEqual(project["services"]["operator-token"].get("network_mode"), "host")
 

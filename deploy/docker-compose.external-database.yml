@@ -17,8 +17,8 @@
 #   - Puts `postgres` behind the `bundled-database` profile, which nothing activates, so `up` never
 #     starts it and no volume is created for it.
 #   - Removes the `depends_on: postgres` of every service that had one (siphon-pbx, init-database and the
-#     six one-shots brand-apply, voice-bot-apply, announcement-endpoint-apply, recording-delivery-apply,
-#     retention-apply and operator-token), keeping each service's other dependencies: `init` still
+#     seven one-shots brand-apply, voice-bot-apply, announcement-endpoint-apply, recording-delivery-apply,
+#     retention-apply, operator-create and operator-token), keeping each service's other dependencies: `init` still
 #     creates the secrets, and init-database still runs before siphon-pbx where its profile is active.
 #   - Makes SIPHON_PBX_DATABASE_URL required instead of defaulting it to the compose service. Every
 #     service reads that one variable, so they cannot disagree.
@@ -77,6 +77,11 @@ services:
       postgres: !reset null
 
   retention-apply:
+    environment: *database
+    depends_on:
+      postgres: !reset null
+
+  operator-create:
     environment: *database
     depends_on:
       postgres: !reset null

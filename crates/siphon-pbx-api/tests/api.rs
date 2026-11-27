@@ -431,15 +431,9 @@ impl App {
     }
 
     /// This browser, at a server that serves exactly one organisation, the one with external reference
-    /// `reference` (made now when none has it, as the binary does at start), whatever host a request names.
-    async fn serving_one(&self, reference: &str) -> Self {
-        siphon_pbx_core::tenants::ensure_single_organisation(
-            &self.state.database,
-            self.state.public_address.host(),
-            reference,
-        )
-        .await
-        .expect("the organisation");
+    /// `reference`, whatever host a request names. Nothing makes the organisation: it is the operator API's
+    /// create-by-reference that does, as on a deployment.
+    fn serving_one(&self, reference: &str) -> Self {
         let state = AppState {
             single_organisation: Some(Arc::from(reference)),
             ..self.state.clone()
@@ -450,6 +444,23 @@ impl App {
             host: self.host.clone(),
             cookie: self.cookie.clone(),
         }
+    }
+
+    /// Create the organisation with external reference `reference` through the operator API with `token`,
+    /// as a provisioning system does, and return its id.
+    async fn provision_by_reference(&self, token: &str, reference: &str) -> String {
+        let body = json!({ "name": "Install", "time_zone": "Europe/Amsterdam", "dialling_plan": a_plan() });
+        let created = self
+            .at("provisioner.test")
+            .as_a_program(
+                "PUT",
+                &format!("/api/v1/operator/organisations/by-ref/{reference}"),
+                token,
+                Some(body),
+            )
+            .await;
+        assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+        created.body["id"].as_str().expect("id").to_owned()
     }
 
     /// Another browser, holding no cookie, at `host` of the same server.
@@ -38058,7 +38069,25 @@ async fn in_single_organisation_mode_every_host_is_the_organisation() {
         .json("POST", "/api/v1/operator/setup", operator_setup(CODE))
         .await;
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
-    let one = operator.serving_one("install-0042").await;
+    let (token, _id) = operator_token(&mut operator, "provisioning", &EVERY_OPERATOR_SCOPE).await;
+    let one = operator.serving_one("install-0042");
+
+    // Until the organisation exists, nothing is served: every host answers as a host that is no site does, and
+    // the console's session route is refused for it.
+    for host in ["office.test", "unknown.test", "pbx.test"] {
+        let mut browser = one.at(host);
+        let status = browser.get("/api/v1/status").await;
+        assert_eq!(
+            status.body["site"],
+            json!("unknown"),
+            "{host}: {}",
+            status.body
+        );
+        let session = browser.get("/api/v1/session").await;
+        assert_eq!(session.status, StatusCode::NOT_FOUND, "{host}");
+        assert_eq!(error_code(&session), "unknown_site", "{host}");
+    }
+    one.provision_by_reference(&token, "install-0042").await;
 
     // The organisation's would-be hostname, a host nobody has, and the operator console's.
     for host in ["office.test", "unknown.test", "pbx.test"] {
@@ -38098,7 +38127,8 @@ async fn in_single_organisation_mode_what_needs_hostnames_or_a_link_is_not_there
     let (mut operator, _office) = onboard(&test).await;
     let (token, _id) = operator_token(&mut operator, "provisioning", &EVERY_OPERATOR_SCOPE).await;
     let tenant = tenant_of(&test, "office.test").await;
-    let one = operator.serving_one("install-0042").await;
+    let one = operator.serving_one("install-0042");
+    one.provision_by_reference(&token, "install-0042").await;
 
     let hostnames = format!(
         "/api/v1/operator/organisations/{}/hostnames",
@@ -38261,8 +38291,9 @@ async fn in_single_organisation_mode_the_operators_api_still_works_with_a_token_
         .await;
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
     let (token, _id) = operator_token(&mut operator, "provisioning", &EVERY_OPERATOR_SCOPE).await;
-    let mut one = operator.serving_one("install-0042").await;
+    let mut one = operator.serving_one("install-0042");
     one.cookie = None;
+    one.provision_by_reference(&token, "install-0042").await;
 
     // On a host that is nobody's, with the token: the organisation list holds the one the mode made.
     let mut elsewhere = one.at("unknown.test");

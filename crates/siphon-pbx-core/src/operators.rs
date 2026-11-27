@@ -74,6 +74,68 @@ pub async fn exist(database: &Database) -> Result<bool> {
     Ok(row.get(0))
 }
 
+/// Insert the operator row every way of becoming an operator ends in, and return its id. The caller holds the
+/// operators lock where the rule it enforces needs it, and writes its own audit entry.
+async fn insert_operator(
+    client: &impl tokio_postgres::GenericClient,
+    email: &str,
+    name: &str,
+    password_hash: &str,
+) -> std::result::Result<String, tokio_postgres::Error> {
+    Ok(client
+        .query_one(
+            "INSERT INTO operators (email, name, password_hash) VALUES ($1, $2, $3) RETURNING id::text",
+            &[&email, &name, &password_hash],
+        )
+        .await?
+        .get(0))
+}
+
+/// What is stored as the password of an operator created with none: not a hash of anything, so no password
+/// verifies against it ([`password::verify`] refuses what is not in its own form). The account cannot sign in
+/// until one is set (`siphon-pbx reset-password --operator`); it exists to own tokens.
+const NO_PASSWORD: &str = "!";
+
+/// Create the operator with `email` unless one has it, with no password, and say whether this call made it. For
+/// the one-shot that gives a deployment without a console its first operator: idempotent by address, so a
+/// playbook can run it every time. The change is recorded as the console records the first operator's, against
+/// the account itself.
+pub async fn ensure(database: &Database, name: &str, email: &str) -> Result<(OperatorId, bool)> {
+    let name = clean_name("operator", name)?;
+    let email = clean_email(email)?;
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    transaction
+        .execute("SELECT pg_advisory_xact_lock($1)", &[&OPERATORS_LOCK])
+        .await?;
+    if let Some(row) = transaction
+        .query_opt(
+            "SELECT id::text FROM operators WHERE lower(email) = lower($1)",
+            &[&email],
+        )
+        .await?
+    {
+        return Ok((OperatorId::new(row.get::<_, String>(0)), false));
+    }
+    let id = insert_operator(&transaction, &email, &name, NO_PASSWORD).await?;
+    let created = SessionOperator {
+        operator_id: OperatorId::new(id),
+        name,
+        email,
+        via_token: None,
+    };
+    audit::record(
+        &transaction,
+        None,
+        Actor::Operator(&created),
+        "operator.created",
+        &created.email,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok((created.operator_id, true))
+}
+
 /// Create the first operator. Refused once any operator exists, including one another request
 /// created a moment earlier.
 pub async fn create_first(database: &Database, operator: &NewOperator) -> Result<OperatorId> {
@@ -96,13 +158,7 @@ pub async fn create_first(database: &Database, operator: &NewOperator) -> Result
             "the first operator has already been created".to_owned(),
         ));
     }
-    let id: String = transaction
-        .query_one(
-            "INSERT INTO operators (email, name, password_hash) VALUES ($1, $2, $3) RETURNING id::text",
-            &[&email, &name, &password_hash],
-        )
-        .await?
-        .get(0);
+    let id = insert_operator(&transaction, &email, &name, &password_hash).await?;
     // The first operator creates themselves.
     let created = SessionOperator {
         operator_id: OperatorId::new(id),
@@ -387,16 +443,11 @@ pub async fn accept_invite(
         .await?
         .ok_or(Error::NotFound("invitation"))?
         .get(0);
-    let id: String = transaction
-        .query_one(
-            "INSERT INTO operators (email, name, password_hash) VALUES ($1, $2, $3) RETURNING id::text",
-            &[&email, &name, &password_hash],
-        )
+    let id = insert_operator(&transaction, &email, &name, &password_hash)
         .await
         .map_err(conflict_on_duplicate(|| {
             format!("{email} already has an operator account")
-        }))?
-        .get(0);
+        }))?;
     transaction
         .execute(
             "UPDATE operator_invites SET accepted_at = now() WHERE token_hash = $1",

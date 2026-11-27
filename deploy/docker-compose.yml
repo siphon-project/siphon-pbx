@@ -378,6 +378,41 @@ services:
         condition: service_healthy
     restart: "no"
 
+  # One-shot, and never part of `up` (its profile is never activated): creates an operator account with no
+  # password, for a deployment that has no console to create one in (SIPHON_PBX_SINGLE_ORGANISATION) or that
+  # a playbook provisions. The account owns operator tokens, which is all it is for; it cannot sign in until
+  # `reset-password --operator` gives it a password. Idempotent by address, so it can run every time. Run it
+  # by name, then issue a token for it with operator-token:
+  #
+  #   SIPHON_PBX_OPERATOR_CREATE_EMAIL=operator@example.com \
+  #     docker compose run --rm operator-create
+  #
+  # SIPHON_PBX_OPERATOR_CREATE_NAME names the account (default: the address). The creation is recorded in the
+  # audit log against the account itself, as the console records the first operator's.
+  operator-create:
+    logging: *logging
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: siphon-pbx:local
+    user: "0:0"
+    profiles: ["operator-create"]
+    command:
+      - operator
+      - create
+      - --email
+      - ${SIPHON_PBX_OPERATOR_CREATE_EMAIL:-}
+      - --name
+      - ${SIPHON_PBX_OPERATOR_CREATE_NAME:-operator}
+    environment:
+      <<: *database
+    volumes:
+      - secrets:/secrets:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
   # One-shot, and never part of `up` (its profile is never activated): issues an operator token, which a
   # program presents as `Authorization: Bearer ...` to act as that operator at the operator address, within
   # its scopes. For configuration management that provisions organisations through the API. Run it by name:
