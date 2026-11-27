@@ -873,6 +873,23 @@ direct_dial_carrier() {
   printf '%s' "$trunk"
 }
 
+# wait_for_binding_from <extension> <port>: until the extension's binding from that port has reached siphon-pbx
+# with a source, which is what ties a call from that port to the extension. Defined here, with the other
+# helpers, because steps in different shards use it.
+wait_for_binding_from() {
+  local source=""
+  for _ in $(seq 40); do
+    source="$(api_call GET /extensions/registrations |
+      jq -r --arg number "$1" --arg port ":$2;" '[.[] | select(.number == $number) | .contacts[] |
+        .source // empty | select(contains($port))] | first // empty')"
+    if [ -n "$source" ]; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  fail "extension $1's binding from port $2 never reached siphon-pbx with a source"
+}
+
 # metric <sample>: one Prometheus sample's value from siphon-pbx's own metrics listener. Nothing
 # publishes that port on purpose (docker-compose.yml says so), so it is read from inside the container —
 # with bash's own TCP redirection, since the runtime image carries no HTTP client.
@@ -6925,21 +6942,6 @@ call_out_from() {
   grep -qF "INVITE sip:$number@" <<<"$invite" && grep -qE '^From: ' <<<"$invite" ||
     fail "the carrier's log holds no INVITE for $number from $extension ($name): ${invite:-nothing}"
 }
-# wait_for_binding_from <extension> <port>: until the extension's binding from that port has reached siphon-pbx
-# with a source, which is what ties a call from that port to the extension.
-wait_for_binding_from() {
-  local source=""
-  for _ in $(seq 40); do
-    source="$(api_call GET /extensions/registrations |
-      jq -r --arg number "$1" --arg port ":$2;" '[.[] | select(.number == $number) | .contacts[] |
-        .source // empty | select(contains($port))] | first // empty')"
-    if [ -n "$source" ]; then
-      return 0
-    fi
-    sleep 0.5
-  done
-  fail "extension $1's binding from port $2 never reached siphon-pbx with a source"
-}
 call_out_from_201() { call_out_from 201 "$password_201" 5079 "$1" +15550188; }
 # Neither the extension's own number nor a number of the organisation's may be taken for granted on the first
 # call: 201 has no outbound caller ID yet, and the number the second call will show is not on this INVITE.
@@ -12539,8 +12541,11 @@ head -n -1 <<<"$busy_delete" | jq -e '.error.message | test("1 call in progress"
   fail "the refused delete did not name the call in progress: $busy_delete"
 phone_passed "$held_phone" "a call held open across the delete was torn down or failed"
 docker rm --force "$held_phone" >/dev/null 2>&1 || true
-# A trunk is something the organisation has to be rid of before it can be deleted.
+# A trunk is something the organisation has to be rid of before it can be deleted. A disabled organisation's
+# console is closed to its own administrator, so it is enabled for the delete and disabled again after.
+token_call POST "$branch_path/enable" >/dev/null
 branch_call DELETE "/trunks/$branch_trunk" >/dev/null || fail "the branch's administrator could not delete its trunk"
+token_call POST "$branch_path/disable" >/dev/null
 # Once the call has ended and been recorded, the same delete goes through.
 deleted=""
 for _ in $(seq 20); do
