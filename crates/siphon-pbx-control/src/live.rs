@@ -1538,6 +1538,14 @@ fn teams_target(
         target["from_display"] = serde_json::json!(caller.display);
         target["p_asserted_identity"] = serde_json::json!(caller.uri);
     }
+    // Direct Routing takes an anonymous call the standard way: the From anonymous, the real number kept in
+    // P-Asserted-Identity, and `Privacy: id` (RFC 3323, RFC 3325 §9.3).
+    if leg.caller_withheld() {
+        let anonymous = PresentedCaller::withheld();
+        target["from"] = serde_json::json!(anonymous.uri);
+        target["from_display"] = serde_json::json!(anonymous.display);
+        target["headers"] = serde_json::json!({ "Privacy": "id" });
+    }
     if when_answered != WhenAnswered::ConnectTheWaitingCaller {
         target["offer"] = serde_json::json!("early");
     }
@@ -3787,6 +3795,37 @@ mod tests {
             "profile": siphon_pbx_core::siphon_sip::TEAMS_PROFILE,
             "reroute_after_progress": false,
         })
+    }
+
+    /// A caller who withheld is anonymous in From with `Privacy: id` on a Teams leg, the real number kept in
+    /// `P-Asserted-Identity`; the same leg for a caller who did not is the control.
+    #[test]
+    fn a_teams_leg_for_a_caller_who_withheld_is_anonymous_in_from_and_asserts_the_real_number() {
+        let leg = |withheld: bool| {
+            let RingTarget::Teams(leg) = teams_user("+15550101") else {
+                panic!("a Teams leg")
+            };
+            let RingTarget::Teams(leg) = RingTarget::Teams(leg.withholding_the_caller(withheld))
+            else {
+                panic!("a Teams leg")
+            };
+            teams_target(
+                &leg,
+                leg.first_hop(),
+                WhenAnswered::ConnectTheWaitingCaller,
+                CallerOrigin::Elsewhere,
+            )
+        };
+        let withheld = leg(true);
+        assert_eq!(withheld["from"], "sip:anonymous@anonymous.invalid");
+        assert_eq!(
+            withheld["p_asserted_identity"],
+            "sip:+15550142@office.sbc.example.test"
+        );
+        assert_eq!(withheld["headers"], serde_json::json!({ "Privacy": "id" }));
+        let shown = leg(false);
+        assert_eq!(shown["from"], "sip:+15550142@office.sbc.example.test");
+        assert_eq!(shown["headers"], serde_json::Value::Null);
     }
 
     /// **A Teams user rung alone is hunted down Microsoft's proxies in order, and never rung twice**: one

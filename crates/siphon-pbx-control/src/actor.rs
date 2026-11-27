@@ -3747,8 +3747,6 @@ impl Calling<'_> {
                 .await
             {
                 Ok(TeamsReach::Reach(destination)) => {
-                    // Not anonymised here: a Teams leg asserts the presented caller as well as showing it, and
-                    // asserting an anonymous identity to Direct Routing is not something proven to be taken.
                     let presented = PresentedCaller::at(
                         &self.caller_number,
                         &self.caller_name,
@@ -3760,7 +3758,9 @@ impl Calling<'_> {
                         &destination.contact_host,
                         presented,
                         destination.verify_server,
-                    ) {
+                    )
+                    .map(|leg| leg.withholding_the_caller(self.call_facts.caller_withheld))
+                    {
                         Some(leg) => rung.push((RingTarget::Teams(leg), extension.clone())),
                         None => tracing::error!(
                             sip_call_id = self.sip_call_id,

@@ -1321,7 +1321,8 @@ All notable changes to siphon-pbx are documented here. The format follows
   and `Privacy: id` (RFC 3323, RFC 3325, TS 24.607) with the identity kept in `P-Asserted-Identity` inside the trust
   domain: an IMS line's ring, a call out and a divert, whatever caller ID the flow presents. A phone registered here
   that is rung for a caller who withheld is shown the same anonymous caller, and a call out that would present the
-  caller presents none and asks the carrier for privacy. A Microsoft Teams leg is not changed.
+  caller presents none and asks the carrier for privacy. A Microsoft Teams leg is anonymous in From with `Privacy: id` and keeps the real number in
+  `P-Asserted-Identity`, as Direct Routing takes an anonymous call.
 - **A restarted node no longer clears the trunk binding another node holds.** The telephony stack runs siphon-sip
   1.19.2 (was 1.19.1), pinned by digest. At a carrier that keeps one binding per AoR, a node restarting after a
   crash used to send `Expires: 0` for the binding it had left, which cleared the binding the node now owning the
