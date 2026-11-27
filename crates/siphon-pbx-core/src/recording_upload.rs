@@ -1013,7 +1013,7 @@ mod tests {
                 locale: None,
             },
             plan: Some(NumberPlan {
-                country_code: "31".to_owned(),
+                country_code: "44".to_owned(),
                 international_prefix: "00".to_owned(),
                 national_prefix: "0".to_owned(),
                 emergency_numbers: Vec::new(),
@@ -1021,10 +1021,10 @@ mod tests {
                 extension_digits: 6,
             }),
             direction: Some("inbound".to_owned()),
-            caller_number: "0201234567".to_owned(),
+            caller_number: "02079460123".to_owned(),
             caller_name: "Ann Example".to_owned(),
             caller_withheld: Some(false),
-            dialled_number: "+31205550100".to_owned(),
+            dialled_number: "+442079460100".to_owned(),
             trunk: Some(("t-1".to_owned(), Some("Carrier".to_owned()))),
             started_at: "2026-11-10T10:00:00Z".parse().expect("time"),
             answered_at: Some("2026-11-10T10:00:02Z".parse().expect("time")),
@@ -1126,11 +1126,11 @@ mod tests {
         let document = metadata(&facts(), &[part(1), part(2)], 2);
         assert_eq!(document["version"], 1);
         assert_eq!(document["organisation"]["external_ref"], "CUST-0042");
-        assert_eq!(document["caller"]["number"], "+31201234567");
-        assert_eq!(document["caller"]["national"], "0201234567");
+        assert_eq!(document["caller"]["number"], "+442079460123");
+        assert_eq!(document["caller"]["national"], "02079460123");
         assert_eq!(document["caller"]["name"], "Ann Example");
         assert_eq!(document["caller"]["withheld"], false);
-        assert_eq!(document["called"]["number"], "+31205550100");
+        assert_eq!(document["called"]["number"], "+442079460100");
         assert_eq!(document["trunk"]["name"], "Carrier");
         assert_eq!(document["started_at"], "2026-11-10T10:00:00Z");
         assert_eq!(document["answered_at"], "2026-11-10T10:00:02Z");
@@ -1167,7 +1167,7 @@ mod tests {
         assert_eq!(hidden["caller"]["withheld"], true);
         // Positive control: the same call with the caller not withholding does carry them.
         let shown = metadata(&facts(), &[part(1)], 1);
-        assert_eq!(shown["caller"]["number"], "+31201234567");
+        assert_eq!(shown["caller"]["number"], "+442079460123");
     }
 
     #[test]

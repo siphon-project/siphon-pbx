@@ -1730,7 +1730,7 @@ async fn a_number_nothing_claims_is_owed_a_response_only_where_the_source_is_kno
             realm: None,
             registers: false,
             registration_interval_secs: None,
-            source_networks: vec!["198.51.100.0/24".to_owned()],
+            source_networks: vec!["198.51.100.0/25".to_owned()],
         },
     )
     .await
@@ -1850,7 +1850,7 @@ async fn a_number_nothing_claims_is_owed_a_response_only_where_the_source_is_kno
     for stranger in [
         "sip:203.0.113.9:5060;transport=udp",
         // One address outside the declared network, to prove the network is read as a network.
-        "sip:198.51.101.7:5060;transport=udp",
+        "sip:198.51.100.200:5060;transport=udp",
     ] {
         unknown_to_a_stranger(
             &resolver

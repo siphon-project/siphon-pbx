@@ -2604,7 +2604,7 @@ mod tests {
 
     fn plan() -> siphon_pbx_flow::numbers::NumberPlan {
         siphon_pbx_flow::numbers::NumberPlan {
-            country_code: "31".to_owned(),
+            country_code: "44".to_owned(),
             national_prefix: "0".to_owned(),
             international_prefix: "00".to_owned(),
             emergency_numbers: vec!["112".to_owned()],
@@ -2628,14 +2628,14 @@ mod tests {
     fn a_colleagues_number_is_read_in_every_form_the_organisation_dials_it() {
         let plan = plan();
         for dialled in [
-            "+31201234567",
-            "0201234567",
-            "0031201234567",
-            "020 123 4567",
+            "+442079460123",
+            "02079460123",
+            "00442079460123",
+            "020 7946 0123",
         ] {
             assert_eq!(
                 dialled_e164(Some(&plan), dialled).as_deref(),
-                Some("+31201234567"),
+                Some("+442079460123"),
                 "{dialled}"
             );
         }
@@ -2644,11 +2644,11 @@ mod tests {
     #[test]
     fn without_a_dialling_plan_only_a_global_number_is_one() {
         assert_eq!(
-            dialled_e164(None, "+31201234567").as_deref(),
-            Some("+31201234567")
+            dialled_e164(None, "+442079460123").as_deref(),
+            Some("+442079460123")
         );
         // A national form means nothing without the country it is national to.
-        assert_eq!(dialled_e164(None, "0201234567"), None);
+        assert_eq!(dialled_e164(None, "02079460123"), None);
     }
 
     #[test]
