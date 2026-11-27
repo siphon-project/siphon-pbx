@@ -120,11 +120,14 @@ services:
     # Binding ports 80 and 443 is the one privilege it needs.
     cap_drop: [ALL]
     cap_add: [NET_BIND_SERVICE]
+    # No dependency on siphon-pbx, so the proxy starts without waiting for the telephony stack: init-telephony
+    # resolves this service's address (SIPHON_PBX_SIP_TLS_PROXY_HOST) to tell siphon-sip whom to trust, and
+    # waits for it to be running, which it could not if the proxy waited on siphon-pbx behind it. Nothing is
+    # lost: the one thing this asks of siphon-pbx, the `ask` endpoint, is read when a certificate is first
+    # wanted for a name, not when Caddy starts, and an unanswered ask is retried.
     depends_on:
       init-proxy:
         condition: service_completed_successfully
-      siphon-pbx:
-        condition: service_started
     restart: unless-stopped
 
   siphon-pbx:

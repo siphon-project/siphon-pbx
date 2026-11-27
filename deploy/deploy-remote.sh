@@ -24,6 +24,7 @@
 #   COMPOSE_FILE=docker-compose.yml:docker-compose.telephony.yml:docker-compose.tls.yml
 #   SIPHON_PBX_PUBLIC_URL=https://pbx-admin.example.com
 #   SIPHON_PBX_SIP_ADDRESS=198.51.100.7          # the host's PUBLIC address, advertised in SDP
+#   SIPHON_PBX_SIP_TLS_PROXY_HOST=caddy          # with the TLS layer: siphon-sip trusts that proxy's address alone
 #
 # The .env holds secrets, lives only on the server, and is never in the repo or in this archive.
 # This script does not touch it.

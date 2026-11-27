@@ -153,10 +153,15 @@ fn registrant_lookup_url(internal_url: &str) -> String {
     format!("{internal_url}{REGISTRANT_LOOKUP_PATH}?aor={{aor}}")
 }
 
-/// Where an operator (or a compose layer that knows the shape) names the networks the TLS proxy reaches
-/// siphon-sip's TLS listener from, comma-separated CIDRs. Unset means: read them off this container's own
-/// routing table.
+/// Where an operator (or a compose layer that knows the shape) names the TLS proxy's own address, as
+/// comma-separated single-host CIDRs (`/32`, `/128`). Never a subnet: see [`sip_tls_proxy_cidrs`].
 const PROXY_CIDR_VARIABLE: &str = "SIPHON_PBX_SIP_TLS_PROXY_CIDR";
+/// The name the TLS proxy is reached at on the stack's network (the compose service name), which is
+/// resolved to the proxy's own address. Set by the TLS layer; unset means this deployment has no proxy.
+const PROXY_HOST_VARIABLE: &str = "SIPHON_PBX_SIP_TLS_PROXY_HOST";
+/// How many seconds the proxy's name is waited for. Nothing orders this one-shot after the proxy (the proxy
+/// cannot wait on the stack this renders), so on a first `compose up` the two start side by side.
+const PROXY_RESOLVE_ATTEMPTS: u32 = 120;
 /// The routing table this reads the container's own networks from. Linux only, which the container is.
 const ROUTE_TABLE: &str = "/proc/net/route";
 /// Where an operator puts the APIBAN key, when the deployment has one. See [`apiban_api_key`].
@@ -718,40 +723,182 @@ fn socket_address(host: &str, port: u16) -> String {
     format!("{host}:{port}")
 }
 
-/// The networks the TLS proxy reaches siphon-sip from, which are the ones its abuse controls exempt.
+/// The TLS proxy's own address, as the single-host CIDR the PROXY-protocol allowlist and the abuse
+/// controls' exemption are rendered from.
 ///
-/// `SIPHON_PBX_SIP_TLS_PROXY_CIDR` wins when it is set: a compose layer that knows the topology says it
-/// outright (loopback, on the host network namespace), and so does an operator who pinned the proxy's
-/// address. Otherwise it is the networks this container is attached to, which in the compose stack is the
-/// project's own bridge — the proxy's network, and the only one from which anything reaches siphon-sip's
-/// TLS listener, since nothing publishes it.
+/// **Only the proxy, never a network.** This list says whose PROXY header siphon-sip believes about a
+/// phone's source, and the same list is exempt from its rate limit, scanner block and auto-ban. It used
+/// to be the bridge subnet this container is attached to, and that contains the bridge's gateway: every
+/// connection docker-proxy relays arrives from it (on Docker Desktop that is all traffic, on Linux it is
+/// every host-local connection), so that traffic skipped the abuse controls, and a process on the host
+/// could open siphon-sip's unpublished internal listener from the gateway and send a PROXY header naming
+/// a registered phone's source, becoming that extension.
 ///
-/// Discovering it beats naming an address family it is probably in: Docker picks the subnet, and the
-/// alternative was exempting all of `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16` to be sure of
-/// covering one container. It also re-derives itself, because this runs on every `compose up` and the
-/// file is rewritten when what it says has changed.
+/// **Where it comes from, in order.**
+/// 1. `SIPHON_PBX_SIP_TLS_PROXY_CIDR`, which a compose layer that knows the topology sets (the host
+///    layer: the internal address, `/32`) or an operator who pinned the proxy's address.
+/// 2. `SIPHON_PBX_SIP_TLS_PROXY_HOST`, the proxy's service name, resolved here (waiting for the proxy to be
+///    running, since the two start side by side). It is resolved again on every `compose up`, which is
+///    what recreates a proxy at a new address; the file is rewritten when what it says changed and
+///    applied. A proxy that moves without a `compose up` (a host restart that hands out addresses in
+///    another order) is refused by siphon-sip until the next one: fail closed, not trusted by subnet.
+/// 3. Neither: this deployment has no TLS proxy, and the only thing that may speak PROXY to the internal
+///    listener is the shared network namespace's own loopback, which nothing outside the stack reaches.
+///
+/// **It fails closed.** A name that does not resolve, an answer that is the gateway, an entry that is not
+/// a single host: each is an error and the one-shot stops, so the old file stays. The subnet is never a
+/// fallback.
 pub fn sip_tls_proxy_cidrs() -> Result<Vec<String>, String> {
-    if let Some(configured) = std::env::var(PROXY_CIDR_VARIABLE).ok().and_then(|value| {
-        let cidrs: Vec<String> = value
-            .split(',')
-            .map(str::trim)
-            .filter(|entry| !entry.is_empty())
-            .map(str::to_owned)
-            .collect();
-        (!cidrs.is_empty()).then_some(cidrs)
-    }) {
-        return Ok(configured);
+    let table = std::fs::read_to_string(ROUTE_TABLE).unwrap_or_default();
+    let gateways = gateway_addresses(&table);
+    let host = std::env::var(PROXY_HOST_VARIABLE).ok();
+    trusted_proxy_cidrs(
+        std::env::var(PROXY_CIDR_VARIABLE).ok(),
+        host.as_deref(),
+        &gateways,
+        |name| {
+            let mut last = String::new();
+            for attempt in 0..PROXY_RESOLVE_ATTEMPTS {
+                match std::net::ToSocketAddrs::to_socket_addrs(&(name, 0)) {
+                    Ok(addresses) => {
+                        let found: Vec<IpAddr> = addresses.map(|address| address.ip()).collect();
+                        if !found.is_empty() {
+                            return Ok(found);
+                        }
+                        last = "it resolves to no address".to_owned();
+                    }
+                    Err(error) => last = error.to_string(),
+                }
+                if attempt + 1 < PROXY_RESOLVE_ATTEMPTS {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+            }
+            Err(last)
+        },
+    )
+}
+
+/// [`sip_tls_proxy_cidrs`] with its inputs passed in, so every branch is testable.
+fn trusted_proxy_cidrs(
+    configured: Option<String>,
+    host: Option<&str>,
+    gateways: &[IpAddr],
+    resolve: impl Fn(&str) -> Result<Vec<IpAddr>, String>,
+) -> Result<Vec<String>, String> {
+    let host_cidr = |address: IpAddr| match address {
+        IpAddr::V4(_) => format!("{address}/32"),
+        IpAddr::V6(_) => format!("{address}/128"),
+    };
+    let check = |address: IpAddr, origin: &str| {
+        if address.is_unspecified() || address.is_multicast() {
+            return Err(format!(
+                "the TLS proxy's address from {origin} is {address}, which is not a host"
+            ));
+        }
+        if gateways.contains(&address) {
+            return Err(format!(
+                "the TLS proxy's address from {origin} is {address}, which is this network's gateway:                  everything docker-proxy relays and everything on the host arrives from it, and it must                  never be trusted to name a phone's source"
+            ));
+        }
+        Ok(())
+    };
+    let entries: Vec<String> = configured
+        .iter()
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if !entries.is_empty() {
+        let mut cidrs: Vec<String> = Vec::new();
+        for entry in entries {
+            let address = match entry.split_once('/') {
+                Some((address, prefix)) => {
+                    match (address.parse::<IpAddr>(), prefix.parse::<u8>()) {
+                        (Ok(address @ IpAddr::V4(_)), Ok(32))
+                        | (Ok(address @ IpAddr::V6(_)), Ok(128)) => address,
+                        _ => {
+                            return Err(format!(
+                                "{PROXY_CIDR_VARIABLE} holds {entry:?}, which is not a single host: name the                              proxy's own address as /32 (or /128), never a subnet, which contains the                              gateway and every other container and would let any of them claim to be a                              phone"
+                            ));
+                        }
+                    }
+                }
+                None => {
+                    return Err(format!(
+                        "{PROXY_CIDR_VARIABLE} holds {entry:?}, which is not a CIDR: write the proxy's                          own address as /32 (or /128)"
+                    ));
+                }
+            };
+            check(address, PROXY_CIDR_VARIABLE)?;
+            let cidr = host_cidr(address);
+            if !cidrs.contains(&cidr) {
+                cidrs.push(cidr);
+            }
+        }
+        return Ok(cidrs);
     }
-    let table = std::fs::read_to_string(ROUTE_TABLE)
-        .map_err(|error| format!("cannot read {ROUTE_TABLE}: {error}"))?;
-    let networks = attached_networks(&table);
-    if networks.is_empty() {
+    let Some(name) = host.map(str::trim).filter(|name| !name.is_empty()) else {
+        // No proxy in this deployment. The listener still needs a non-empty allowlist, and the loopback
+        // of the namespace it shares with siphon-pbx and the engine is the one source nothing outside the
+        // stack can use.
+        return Ok(vec!["127.0.0.1/32".to_owned()]);
+    };
+    let found = resolve(name).map_err(|error| {
+        format!(
+            "cannot resolve the TLS proxy {name:?} ({PROXY_HOST_VARIABLE}): {error}. Without its address              siphon-sip cannot be told whom to believe about a phone's source, and the bridge's subnet              is never used instead; start the proxy first or set {PROXY_CIDR_VARIABLE} to its /32"
+        )
+    })?;
+    let mut cidrs: Vec<String> = Vec::new();
+    for address in found {
+        check(address, name)?;
+        let cidr = host_cidr(address);
+        if !cidrs.contains(&cidr) {
+            cidrs.push(cidr);
+        }
+    }
+    if cidrs.is_empty() {
         return Err(format!(
-            "cannot tell which network the TLS proxy reaches siphon-sip from: {ROUTE_TABLE} names no \
-             attached network. Set {PROXY_CIDR_VARIABLE} to the proxy's CIDR"
+            "the TLS proxy {name:?} resolves to no address, so there is nothing to trust"
         ));
     }
-    Ok(networks)
+    cidrs.sort();
+    Ok(cidrs)
+}
+
+/// The addresses of this container's gateways: every default route's, and the first address of every
+/// attached network, which is where Docker puts a bridge's gateway.
+fn gateway_addresses(table: &str) -> Vec<IpAddr> {
+    let mut gateways: Vec<IpAddr> = Vec::new();
+    for line in table.lines().skip(1) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let (Some(destination), Some(gateway), Some(mask)) =
+            (fields.get(1), fields.get(2), fields.get(7))
+        else {
+            continue;
+        };
+        if let (Ok(destination), Ok(gateway), Ok(mask)) = (
+            u32::from_str_radix(destination, 16),
+            u32::from_str_radix(gateway, 16),
+            u32::from_str_radix(mask, 16),
+        ) && destination == 0
+            && mask == 0
+            && gateway != 0
+        {
+            gateways.push(IpAddr::V4(Ipv4Addr::from(gateway.to_le_bytes())));
+        }
+    }
+    for network in attached_networks(table) {
+        if let Some((address, _)) = network.split_once('/')
+            && let Ok(address) = address.parse::<Ipv4Addr>()
+        {
+            let first = IpAddr::V4(Ipv4Addr::from(u32::from(address).saturating_add(1)));
+            if !gateways.contains(&first) {
+                gateways.push(first);
+            }
+        }
+    }
+    gateways
 }
 
 /// The APIBAN key this deployment runs the community blocklist with, or `None` to run without it.
@@ -2215,7 +2362,7 @@ mod tests {
             ),
             Ok(Written::Unchanged)
         );
-        // A network Docker moved the stack onto is a change like any other, so the file follows it and
+        // A proxy recreated at another address is a change like any other, so the file follows it and
         // siphon-sip is restarted onto it rather than refusing the proxy's connections.
         assert_eq!(
             init(
@@ -2223,7 +2370,7 @@ mod tests {
                 &scratch.config(),
                 &Namespace::from_environment(),
                 "192.0.2.10",
-                vec!["198.51.100.0/24".to_owned()],
+                vec!["198.51.100.9/32".to_owned()],
                 Vec::new(),
                 None,
                 None,
@@ -2236,7 +2383,7 @@ mod tests {
             ),
             Ok(Written::Replaced)
         );
-        assert!(scratch.written().contains("198.51.100.0/24"));
+        assert!(scratch.written().contains("198.51.100.9/32"));
         assert_eq!(
             init(
                 &scratch.secrets(),
@@ -2381,6 +2528,136 @@ mod tests {
         assert_eq!(
             attached_networks(&table),
             vec!["192.0.2.0/24", "198.51.100.0/24"]
+        );
+    }
+
+    fn address(text: &str) -> IpAddr {
+        text.parse().expect("an address")
+    }
+
+    fn never_resolves(_: &str) -> Result<Vec<IpAddr>, String> {
+        Err("no such host".to_owned())
+    }
+
+    /// The bridge fixture: gateway 192.0.2.1 on 192.0.2.0/24, the proxy at 192.0.2.7.
+    fn bridge_gateways() -> Vec<IpAddr> {
+        let table = format!(
+            "{ROUTE_HEADER}\
+             eth0\t00000000\t010200C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n\
+             eth0\t000200C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n"
+        );
+        gateway_addresses(&table)
+    }
+
+    #[test]
+    fn the_gateway_is_the_default_route_and_the_first_address_of_each_attached_network() {
+        assert_eq!(bridge_gateways(), vec![address("192.0.2.1")]);
+    }
+
+    #[test]
+    fn the_proxy_is_trusted_as_its_own_address_and_the_gateway_beside_it_is_not() {
+        let gateways = bridge_gateways();
+        let resolved = trusted_proxy_cidrs(None, Some("caddy"), &gateways, |name| {
+            assert_eq!(name, "caddy");
+            Ok(vec![address("192.0.2.7")])
+        });
+        assert_eq!(resolved, Ok(vec!["192.0.2.7/32".to_owned()]));
+        // The subnet and the gateway are in no answer: the list is the proxy and only the proxy.
+        let list = resolved.unwrap_or_default();
+        assert!(!list.iter().any(|cidr| cidr.contains("192.0.2.1/")));
+        assert!(!list.iter().any(|cidr| cidr.ends_with("/24")));
+    }
+
+    #[test]
+    fn a_proxy_that_resolves_to_the_gateway_is_refused() {
+        let error = trusted_proxy_cidrs(None, Some("caddy"), &bridge_gateways(), |_| {
+            Ok(vec![address("192.0.2.1")])
+        })
+        .expect_err("the gateway is not the proxy");
+        assert!(error.contains("gateway"), "{error}");
+        let error = trusted_proxy_cidrs(
+            Some("192.0.2.1/32".to_owned()),
+            None,
+            &bridge_gateways(),
+            never_resolves,
+        )
+        .expect_err("a pinned gateway is not the proxy either");
+        assert!(error.contains("gateway"), "{error}");
+    }
+
+    #[test]
+    fn a_proxy_name_that_does_not_resolve_stops_the_render_and_never_falls_back_to_the_subnet() {
+        let error = trusted_proxy_cidrs(None, Some("caddy"), &bridge_gateways(), never_resolves)
+            .expect_err("an unresolvable proxy");
+        assert!(
+            error.contains("caddy") && error.contains("never used instead"),
+            "{error}"
+        );
+        let error =
+            trusted_proxy_cidrs(None, Some("caddy"), &bridge_gateways(), |_| Ok(Vec::new()))
+                .expect_err("a name with no address");
+        assert!(error.contains("no address"), "{error}");
+    }
+
+    #[test]
+    fn a_pinned_list_holds_single_hosts_and_nothing_wider() {
+        let pinned = |value: &str| {
+            trusted_proxy_cidrs(
+                Some(value.to_owned()),
+                Some("caddy"),
+                &bridge_gateways(),
+                never_resolves,
+            )
+        };
+        // The positive control: single hosts, both families, pass through (and win over the name).
+        assert_eq!(
+            pinned("192.0.2.7/32, 2001:db8::7/128"),
+            Ok(vec![
+                "192.0.2.7/32".to_owned(),
+                "2001:db8::7/128".to_owned()
+            ])
+        );
+        for subnet in [
+            "192.0.2.0/24",
+            "10.0.0.0/8",
+            "0.0.0.0/0",
+            "2001:db8::/64",
+            "192.0.2.7/31",
+        ] {
+            let error = pinned(subnet).expect_err("a subnet is not the proxy");
+            assert!(error.contains("not a single host"), "{subnet}: {error}");
+        }
+        let error = pinned("192.0.2.7").expect_err("a bare address");
+        assert!(error.contains("not a CIDR"), "{error}");
+        let error = pinned("0.0.0.0/32").expect_err("the unspecified address");
+        assert!(error.contains("not a host"), "{error}");
+    }
+
+    #[test]
+    fn a_deployment_without_a_proxy_trusts_only_its_own_loopback() {
+        assert_eq!(
+            trusted_proxy_cidrs(None, None, &bridge_gateways(), never_resolves),
+            Ok(vec!["127.0.0.1/32".to_owned()])
+        );
+        // Blank is unset, as for every variable here.
+        assert_eq!(
+            trusted_proxy_cidrs(Some("  ".to_owned()), Some(" "), &[], never_resolves),
+            Ok(vec!["127.0.0.1/32".to_owned()])
+        );
+    }
+
+    #[test]
+    fn a_proxy_with_two_addresses_is_trusted_at_each_and_a_repeat_once() {
+        let resolved = trusted_proxy_cidrs(None, Some("caddy"), &[], |_| {
+            Ok(vec![
+                address("192.0.2.9"),
+                address("192.0.2.7"),
+                address("192.0.2.7"),
+            ])
+        });
+        assert_eq!(
+            resolved,
+            Ok(vec!["192.0.2.7/32".to_owned(), "192.0.2.9/32".to_owned()])
         );
     }
 

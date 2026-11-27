@@ -405,13 +405,24 @@ that has sent nothing for 300 seconds.
 - Default: `0.0.0.0:5080`; the internal address on 5080 in `host`. Layers: host. Read by: init-telephony.
   On change: siphon-sip re-render (a restart). Move `SIPHON_PBX_SIP_WS_UPSTREAM_PORT` with it.
 
+### `SIPHON_PBX_SIP_TLS_PROXY_HOST`
+The compose service name of the TLS proxy (`caddy`), resolved by init-telephony to the proxy's own address on
+every `compose up`. Set it whenever `docker-compose.tls.yml` is in the stack. That address, as a `/32` (or
+`/128`), is the only thing siphon-sip believes a PROXY header from and the only thing it exempts from its rate
+limit, scanner block and auto-ban on that hop. It is never the bridge's subnet, which contains the gateway
+(every docker-proxy relayed connection and every host-local one arrives from it) and every other container.
+A name that does not resolve within two minutes, or that resolves to the gateway, stops init-telephony with
+the reason and leaves siphon-sip's file as it was. Recreating the proxy through `compose up` re-resolves it; a
+host restart that hands the proxy another address is refused by siphon-sip until the next `compose up`.
+- Default: unset (no proxy: only the stack's own loopback may speak PROXY). Layers: telephony. Read by:
+  init-telephony. On change: siphon-sip re-render (a restart).
+
 ### `SIPHON_PBX_SIP_TLS_PROXY_CIDR`
-The networks the TLS proxy reaches siphon-sip's TLS listener from, comma-separated CIDRs. siphon-sip
-accepts a PROXY header from these alone and exempts them from its abuse controls. Unset, init-telephony
-reads the networks its own container is attached to (the project's bridge). Set it to narrow to the
-proxy's own address.
-- Default: unset (read from the routing table); the internal address `/32` in `host`. Layers: telephony,
-  host. Read by: init-telephony. On change: siphon-sip re-render.
+The TLS proxy's own address, pinned: single hosts only (`/32`, `/128`), comma-separated, one per proxy. A
+subnet or a gateway is refused and stops init-telephony. Wins over `SIPHON_PBX_SIP_TLS_PROXY_HOST` where both
+are set. siphon-sip accepts a PROXY header from these alone and exempts them from its abuse controls.
+- Default: unset; the internal address `/32` in `host`. Layers: telephony, host. Read by: init-telephony. On
+  change: siphon-sip re-render.
 
 ### `SIPHON_PBX_APIBAN_KEY`
 The APIBAN community blocklist's key. Set, siphon-sip polls the feed and refuses the addresses on it;

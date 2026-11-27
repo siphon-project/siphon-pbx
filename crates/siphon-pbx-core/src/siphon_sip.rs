@@ -636,7 +636,7 @@ pub enum RenderError {
     )]
     NoProxyNetworks,
     #[error(
-        "the TLS proxy network \"{value}\" is not a usable CIDR: write a single host as \"198.51.100.7/32\", and never a whole address family (\"0.0.0.0/0\"), which would let anyone claim to be any phone"
+        "the TLS proxy network \"{value}\" is not a single host: write the proxy's own address as \"198.51.100.7/32\" (or /128), never a subnet, which contains the bridge's gateway and every other container and would let any of them claim to be any phone and skip the rate limit"
     )]
     ProxyNetwork { value: String },
     #[error(
@@ -879,6 +879,24 @@ fn admin_listen_fault(value: &str) -> Option<&'static str> {
 ///
 /// A prefix of zero is refused on top of that: siphon-sip would take it, and it would exempt every
 /// caller on the internet from the abuse controls.
+/// Whether `value` names exactly one host: `address/32` or `address/128`.
+///
+/// What the TLS proxy's allowlist may hold, and nothing wider. The allowlist says whose PROXY header
+/// siphon-sip believes about a phone's source, and the same list is exempt from its rate limit, scanner
+/// block and auto-ban. A subnet there contains the bridge's gateway (every connection docker-proxy relays,
+/// and every host-local one, arrives from it) and every other container on the bridge, so any of them could
+/// claim to be a registered phone and none of them would ever be rate limited. Only the proxy itself is the
+/// proxy.
+fn is_host_cidr(value: &str) -> bool {
+    let Some((address, prefix)) = value.split_once('/') else {
+        return false;
+    };
+    matches!(
+        (address.parse::<std::net::IpAddr>(), prefix.parse::<u8>()),
+        (Ok(std::net::IpAddr::V4(_)), Ok(32)) | (Ok(std::net::IpAddr::V6(_)), Ok(128))
+    )
+}
+
 fn is_usable_cidr(value: &str) -> bool {
     let Some((address, prefix)) = value.split_once('/') else {
         return false;
@@ -2476,7 +2494,7 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
     if let Some(value) = telephony
         .sip_tls_proxy_cidrs
         .iter()
-        .find(|cidr| !is_usable_cidr(cidr))
+        .find(|cidr| !is_host_cidr(cidr))
     {
         return Err(RenderError::ProxyNetwork {
             value: value.clone(),
@@ -4891,6 +4909,11 @@ mod tests {
             "198.51.100.7",
             "0.0.0.0/0",
             "::/0",
+            "192.0.2.0/24",
+            "192.0.2.7/31",
+            "10.0.0.0/8",
+            "2001:db8::/64",
+            "2001:db8::7/127",
             "192.0.2.0/33",
             "not a cidr",
             "192.0.2.0/",

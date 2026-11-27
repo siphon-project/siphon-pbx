@@ -1223,6 +1223,19 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **Only an organisation's own registered phones and its own trunks can ring an extension directly.** A call to
+  `sip:<extension>@<organisation SIP domain>` from any other source used to ring the extension as an outside caller,
+  and siphon-pbx never challenges an INVITE, so anyone on the internet could make a desk phone ring with any From. Such
+  a call now resolves as an unidentified caller's does: a stranger is dropped, a configured peer is refused, and a
+  source whose trunk ownership cannot be settled (an unresolved DNS-named host, or an address two organisations'
+  trunks share) is refused too. Numbers a flow claims, Teams, ISC and the hops between cluster nodes are unchanged.
+- **siphon-sip trusts the TLS proxy's own address, not the Docker bridge's subnet.** The subnet contains the gateway,
+  so docker-proxy and host-local traffic skipped siphon-sip's rate limit, scanner block and auto-ban, and a process on
+  the host could open the unpublished internal TLS/WebSocket listener and send a PROXY header naming a registered
+  phone. `security.trusted_cidrs` and each listener's `proxy_protocol.from` now hold the proxy's `/32` (`/128`),
+  resolved from `SIPHON_PBX_SIP_TLS_PROXY_HOST` on every `compose up`, or pinned in `SIPHON_PBX_SIP_TLS_PROXY_CIDR`.
+  A subnet, a gateway, an unresolvable proxy or an empty list stops init-telephony instead of rendering a wider list.
+  The TLS layer's Caddy no longer waits for siphon-pbx, and init-telephony waits for Caddy's address.
 - **A restarted node no longer clears the trunk binding another node holds.** The telephony stack runs siphon-sip
   1.19.2 (was 1.19.1), pinned by digest. At a carrier that keeps one binding per AoR, a node restarting after a
   crash used to send `Expires: 0` for the binding it had left, which cleared the binding the node now owning the
