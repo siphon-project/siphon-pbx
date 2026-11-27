@@ -1773,7 +1773,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
             89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
-            108, 109, 110, 111, 112, 113, 114, 115,
+            108, 109, 110, 111, 112, 113, 114, 115, 116,
         ]
     );
     drop(connection);
@@ -3844,7 +3844,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
                 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
                 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
-                108, 109, 110, 111, 112, 113, 114, 115,
+                108, 109, 110, 111, 112, 113, 114, 115, 116,
             ]
         );
     }
@@ -41282,7 +41282,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
     let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
     assert_eq!(
         report.applied,
-        vec![105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115]
+        vec![105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116]
     );
     drop(connection);
 
@@ -41681,7 +41681,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
     };
     assert_eq!(
         report.applied,
-        vec![106, 107, 108, 109, 110, 111, 112, 113, 114, 115]
+        vec![106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116]
     );
     assert_eq!(report.schema_version, latest_version());
 
@@ -41698,6 +41698,8 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
     expected.insert("tenant_retention".to_owned(), 0);
     expected.insert("storage_measurements".to_owned(), 0);
     expected.insert("deployment_default_flow_template".to_owned(), 0);
+    expected.insert("translators".to_owned(), 0);
+    expected.insert("deployment_translator".to_owned(), 0);
     assert_eq!(row_counts(&*connection, "siphon_pbx").await, expected);
     let partitions: i64 = connection
         .query_one(
@@ -44439,5 +44441,1070 @@ async fn an_operator_created_with_no_password_is_idempotent_audited_and_cannot_s
     .await
     .expect("a token");
     assert!(!issued.token.is_empty());
+    test.finish().await.expect("cleanup");
+}
+
+// ── translators and spoken languages (migration 116) ─────────────────────────────────────────────────
+//
+// Nothing translates a call yet: these are the configuration a later flow step reads, and the language each
+// person speaks. Every refusal below sits beside the accepted twin that proves the path can succeed.
+
+fn organisation_translator(
+    endpoint: &str,
+    secret: Option<&str>,
+    sample_rate: Option<u32>,
+) -> siphon_pbx_core::translators::TranslatorSettings {
+    siphon_pbx_core::translators::TranslatorSettings {
+        endpoint: endpoint.to_owned(),
+        secret: secret.map(siphon_pbx_core::voice_bots::BotSecret::new),
+        sample_rate,
+    }
+}
+
+fn deployment_translator_settings(
+    endpoint: &str,
+    secret: Option<&str>,
+    organisations_may_add_translators: Option<bool>,
+) -> siphon_pbx_core::translators::DeploymentTranslatorSettings {
+    siphon_pbx_core::translators::DeploymentTranslatorSettings {
+        endpoint: endpoint.to_owned(),
+        secret: secret.map(siphon_pbx_core::voice_bots::BotSecret::new),
+        sample_rate: None,
+        organisations_may_add_translators,
+    }
+}
+
+const TRANSLATOR_SECRET: &str = "the-translators-own-secret";
+const DEPLOYMENT_TRANSLATOR_SECRET: &str = "the-operators-translator-secret";
+
+#[tokio::test]
+async fn a_translator_is_set_read_back_without_its_secret_and_sealed_in_the_table() {
+    use siphon_pbx_core::translators;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([0x5a; 32]);
+
+    assert!(
+        translators::get(database, &tenant)
+            .await
+            .expect("read")
+            .is_none(),
+        "an organisation starts with no translator"
+    );
+    let stored = translators::set(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &organisation_translator(
+            "wss://translate.example.com/calls",
+            Some(TRANSLATOR_SECRET),
+            None,
+        ),
+    )
+    .await
+    .expect("set");
+    assert_eq!(stored.endpoint, "wss://translate.example.com/calls");
+    assert_eq!(stored.host, "translate.example.com");
+    assert!(stored.protected && stored.has_secret);
+    assert_eq!(stored.sample_rate, 16_000, "the default rate");
+    assert_eq!(
+        translators::get(database, &tenant).await.expect("read"),
+        Some(stored.clone())
+    );
+    // The answer has nowhere to put the secret, and the table holds it sealed, not as it was typed.
+    let serialised = serde_json::to_string(&stored).expect("json");
+    assert!(
+        !serialised.contains(TRANSLATOR_SECRET) && serialised.contains("\"has_secret\":true"),
+        "{serialised}"
+    );
+    let sealed: Vec<u8> = database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(
+            "SELECT secret FROM translators WHERE tenant_id = $1::text::uuid",
+            &[&tenant.as_str()],
+        )
+        .await
+        .expect("row")
+        .get(0);
+    assert!(!sealed.is_empty());
+    assert!(
+        !sealed
+            .windows(TRANSLATOR_SECRET.len())
+            .any(|window| window == TRANSLATOR_SECRET.as_bytes()),
+        "the secret is stored in clear"
+    );
+
+    // A change with no secret keeps the one stored, and with no rate keeps the rate.
+    let moved = translators::set(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &organisation_translator("wss://translate.example.com/v2", None, Some(48_000)),
+    )
+    .await
+    .expect("moved");
+    assert_eq!(moved.endpoint, "wss://translate.example.com/v2");
+    assert!(moved.has_secret, "the stored secret was kept");
+    assert_eq!(moved.sample_rate, 48_000);
+    assert_eq!(moved.created_at, stored.created_at);
+    let kept = translators::set(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &organisation_translator("wss://translate.example.com/v2", Some("   "), None),
+    )
+    .await
+    .expect("an empty secret keeps it too");
+    assert!(kept.has_secret);
+    assert_eq!(
+        kept.sample_rate, 48_000,
+        "an absent rate keeps the stored one"
+    );
+
+    let log = audit::list(database, AuditScope::Tenant(&tenant), None, 100)
+        .await
+        .expect("log");
+    let actions: Vec<&str> = log
+        .iter()
+        .filter(|entry| entry.action.starts_with("translator."))
+        .map(|entry| entry.action.as_str())
+        .collect();
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|a| **a == "translator.configured")
+            .count(),
+        1,
+        "{actions:?}"
+    );
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|a| **a == "translator.changed")
+            .count(),
+        2,
+        "{actions:?}"
+    );
+    assert!(
+        log.iter()
+            .filter(|entry| entry.action.starts_with("translator."))
+            .all(|entry| entry.subject == "translate.example.com"
+                && !entry.subject.contains(TRANSLATOR_SECRET)),
+        "the log names the host and nothing else: {log:#?}"
+    );
+
+    translators::remove(database, by, &tenant)
+        .await
+        .expect("removed");
+    assert!(
+        translators::get(database, &tenant)
+            .await
+            .expect("read")
+            .is_none()
+    );
+    assert!(matches!(
+        translators::remove(database, by, &tenant).await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(
+        audit::list(database, AuditScope::Tenant(&tenant), None, 100)
+            .await
+            .expect("log")
+            .iter()
+            .any(|entry| entry.action == "translator.removed")
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_translator_takes_only_the_four_sample_rates_and_says_which_in_its_refusal() {
+    use siphon_pbx_core::translators;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([0x5a; 32]);
+    let at = |rate| organisation_translator("wss://translate.example.com/calls", None, Some(rate));
+
+    for refused in [0, 11_025, 12_000, 44_100, 96_000] {
+        match translators::set(database, by, &tenant, Some(&key), &at(refused)).await {
+            Err(Error::Invalid(message)) => assert!(
+                message.contains("8000, 16000, 24000, 48000"),
+                "the refusal of {refused} has to list the allowed rates: {message}"
+            ),
+            other => panic!("{refused} should be refused, got {other:?}"),
+        }
+    }
+    assert!(
+        translators::get(database, &tenant)
+            .await
+            .expect("read")
+            .is_none(),
+        "a refused rate stored nothing"
+    );
+    // THE POSITIVE CONTROL: each of the four, on the same row.
+    for accepted in translators::SAMPLE_RATES {
+        let stored = translators::set(database, by, &tenant, Some(&key), &at(accepted))
+            .await
+            .unwrap_or_else(|error| panic!("{accepted} should be accepted: {error}"));
+        assert_eq!(stored.sample_rate, accepted);
+    }
+
+    // The table says the same, for a row written by anything but this code path.
+    let connection = database.get().await.expect("connection");
+    let insert = |rate: i32| {
+        let tenant = tenant.clone();
+        let connection = &connection;
+        async move {
+            connection
+                .execute(
+                    "UPDATE translators SET sample_rate = $2 WHERE tenant_id = $1::text::uuid",
+                    &[&tenant.as_str(), &rate],
+                )
+                .await
+        }
+    };
+    assert!(insert(44_100).await.is_err(), "the table took 44100");
+    assert!(insert(8_000).await.is_ok(), "the table refused 8000");
+    drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_translator_on_plain_ws_to_anywhere_but_loopback_is_refused_by_the_code_and_the_table() {
+    use siphon_pbx_core::translators;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([0x5a; 32]);
+    let at = |endpoint: &str| organisation_translator(endpoint, None, None);
+
+    for refused in [
+        "ws://translate.example.com/calls",
+        "ws://localhost:9100/calls",
+        "https://translate.example.com/calls",
+        "translate.example.com",
+        "wss://user:pass@translate.example.com/calls",
+        "wss://translate.example.com/calls?key=1",
+    ] {
+        match translators::set(database, by, &tenant, Some(&key), &at(refused)).await {
+            Err(Error::Invalid(message)) => assert!(
+                !message.is_empty(),
+                "the refusal of {refused} has to say something"
+            ),
+            other => panic!("{refused} should be refused, got {other:?}"),
+        }
+    }
+    assert!(
+        translators::get(database, &tenant)
+            .await
+            .expect("read")
+            .is_none()
+    );
+    // THE POSITIVE CONTROL: both accepted shapes, on the same row.
+    for accepted in [
+        "wss://translate.example.com/calls",
+        "ws://127.0.0.1:9100/calls",
+        "ws://[::1]:9100/calls",
+    ] {
+        let stored = translators::set(database, by, &tenant, Some(&key), &at(accepted))
+            .await
+            .unwrap_or_else(|error| panic!("{accepted} should be accepted: {error}"));
+        assert_eq!(stored.endpoint, accepted);
+        assert!(stored.protected);
+    }
+
+    // The table's own check is the coarse half, and is exercised separately: a row written past the code.
+    let connection = database.get().await.expect("connection");
+    let write = |endpoint: &'static str| {
+        let connection = &connection;
+        let tenant = tenant.clone();
+        async move {
+            connection
+                .execute(
+                    "UPDATE translators SET endpoint = $2 WHERE tenant_id = $1::text::uuid",
+                    &[&tenant.as_str(), &endpoint],
+                )
+                .await
+        }
+    };
+    assert!(write("ws://translate.example.com/calls").await.is_err());
+    assert!(write("wss://translate.example.com/calls").await.is_ok());
+    assert!(write("ws://127.0.0.1:9100/calls").await.is_ok());
+    drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_translators_secret_is_checked_and_needs_a_master_key_to_be_stored() {
+    use siphon_pbx_core::translators;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([0x5a; 32]);
+    let endpoint = "wss://translate.example.com/calls";
+
+    for short in ["short", "has a space in it but is long"] {
+        assert!(
+            matches!(
+                translators::set(
+                    database,
+                    by,
+                    &tenant,
+                    Some(&key),
+                    &organisation_translator(endpoint, Some(short), None)
+                )
+                .await,
+                Err(Error::Invalid(_))
+            ),
+            "{short:?}"
+        );
+    }
+    // Without the key to seal under, a secret is refused by name rather than stored in clear...
+    assert!(matches!(
+        translators::set(
+            database,
+            by,
+            &tenant,
+            None,
+            &organisation_translator(endpoint, Some(TRANSLATOR_SECRET), None)
+        )
+        .await,
+        Err(Error::Conflict(message)) if message.contains("master key")
+    ));
+    assert!(
+        translators::get(database, &tenant)
+            .await
+            .expect("read")
+            .is_none(),
+        "a refused secret stored nothing"
+    );
+    // ... THE POSITIVE CONTROL: the same address with no secret, and the same secret with a key, are both taken.
+    let without = translators::set(
+        database,
+        by,
+        &tenant,
+        None,
+        &organisation_translator(endpoint, None, None),
+    )
+    .await
+    .expect("a translator on loopback still being set up has no secret");
+    assert!(!without.has_secret);
+    let with = translators::set(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &organisation_translator(endpoint, Some(TRANSLATOR_SECRET), None),
+    )
+    .await
+    .expect("with a key");
+    assert!(with.has_secret);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_acting_as_an_organisation_may_not_move_a_translator_that_holds_a_secret() {
+    use siphon_pbx_core::translators;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    let endpoint = "wss://translate.example.com/calls";
+    let moved = organisation_translator("wss://elsewhere.example.com/calls", None, None);
+
+    // One with no secret stays an operator's to fix.
+    translators::set(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        Some(&key),
+        &organisation_translator(endpoint, None, None),
+    )
+    .await
+    .expect("set without a secret");
+    translators::set(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        Some(&key),
+        &moved,
+    )
+    .await
+    .expect("an operator fixes a translator that holds no secret");
+    // Once it holds one, the operator may not move it, and the organisation's own administrator still can.
+    translators::set(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        Some(&key),
+        &organisation_translator(endpoint, Some(TRANSLATOR_SECRET), None),
+    )
+    .await
+    .expect("secret stored");
+    assert!(matches!(
+        translators::set(
+            database,
+            Actor::Operator(&operator),
+            &tenant,
+            Some(&key),
+            &moved
+        )
+        .await,
+        Err(Error::HoldsASecret(_))
+    ));
+    assert_eq!(
+        translators::get(database, &tenant)
+            .await
+            .expect("read")
+            .expect("set")
+            .endpoint,
+        endpoint,
+        "the refused change moved nothing"
+    );
+    translators::set(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        Some(&key),
+        &moved,
+    )
+    .await
+    .expect("the administrator moves it");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_operators_translator_needs_a_secret_once_keeps_it_and_is_recorded_as_the_machines_own()
+{
+    use siphon_pbx_core::translators;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    let endpoint = "wss://operators-translate.example.com/calls";
+
+    // The first time, a secret is required: it serves every organisation's calls.
+    match translators::set_deployment(
+        database,
+        &operator,
+        Some(&key),
+        &deployment_translator_settings(endpoint, None, None),
+    )
+    .await
+    {
+        Err(Error::Invalid(message)) => assert!(message.contains("needs a secret"), "{message}"),
+        other => {
+            panic!("a translator every organisation reaches was stored without a secret: {other:?}")
+        }
+    }
+    assert_eq!(
+        translators::get_deployment(database).await.expect("read"),
+        None
+    );
+    assert!(matches!(
+        translators::set_deployment(
+            database,
+            &operator,
+            None,
+            &deployment_translator_settings(endpoint, Some(DEPLOYMENT_TRANSLATOR_SECRET), None),
+        )
+        .await,
+        Err(Error::Conflict(message)) if message.contains("master key")
+    ));
+    // THE POSITIVE CONTROL: with a secret and a key it is stored, with the defaults a new row has.
+    let stored = translators::set_deployment(
+        database,
+        &operator,
+        Some(&key),
+        &deployment_translator_settings(endpoint, Some(DEPLOYMENT_TRANSLATOR_SECRET), None),
+    )
+    .await
+    .expect("set");
+    assert_eq!(stored.endpoint, endpoint);
+    assert_eq!(stored.host, "operators-translate.example.com");
+    assert!(stored.has_secret && stored.protected);
+    assert_eq!(stored.sample_rate, 16_000);
+    assert!(
+        stored.organisations_may_add_translators,
+        "on, as every deployment had it"
+    );
+    assert!(
+        !serde_json::to_string(&stored)
+            .expect("json")
+            .contains(DEPLOYMENT_TRANSLATOR_SECRET)
+    );
+
+    // A change with no secret keeps it, and with no setting keeps the setting.
+    let changed = translators::set_deployment(
+        database,
+        &operator,
+        Some(&key),
+        &deployment_translator_settings(
+            "wss://operators-translate.example.com/v2",
+            None,
+            Some(false),
+        ),
+    )
+    .await
+    .expect("changed");
+    assert_eq!(changed.endpoint, "wss://operators-translate.example.com/v2");
+    assert!(!changed.organisations_may_add_translators);
+    let kept = translators::set_deployment(
+        database,
+        &operator,
+        Some(&key),
+        &deployment_translator_settings("wss://operators-translate.example.com/v2", None, None),
+    )
+    .await
+    .expect("kept");
+    assert!(!kept.organisations_may_add_translators, "absent keeps it");
+    assert_eq!(kept.created_at, stored.created_at);
+    // Held to the transcriber's rule as well.
+    assert!(matches!(
+        translators::set_deployment(
+            database,
+            &operator,
+            Some(&key),
+            &deployment_translator_settings("ws://translate.example.com/calls", None, None),
+        )
+        .await,
+        Err(Error::Invalid(_))
+    ));
+
+    // It is recorded in the machine's own log, under the operator, and in no organisation's.
+    let machine = audit_entries(database).await;
+    assert!(
+        machine
+            .iter()
+            .any(|entry| entry.action == "deployment_translator.set"
+                && entry.subject == "operators-translate.example.com")
+    );
+    assert!(machine.iter().any(|entry| entry.action
+        == "deployment_translator.organisations_may_add_translators"
+        && entry.subject == "off"));
+    assert!(
+        machine
+            .iter()
+            .all(|entry| !entry.subject.contains(DEPLOYMENT_TRANSLATOR_SECRET))
+    );
+    let theirs = audit::list(database, AuditScope::Tenant(&tenant), None, 500)
+        .await
+        .expect("the organisation's log");
+    assert!(
+        !theirs
+            .iter()
+            .any(|entry| entry.action.starts_with("deployment_translator")),
+        "an organisation's log carries the operator's translator: {theirs:#?}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_operators_translator_cannot_be_removed_while_it_is_the_only_one_organisations_may_use()
+{
+    use siphon_pbx_core::translators;
+
+    let (test, _tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    let endpoint = "wss://operators-translate.example.com/calls";
+
+    assert!(matches!(
+        translators::delete_deployment(database, &operator).await,
+        Err(Error::NotFound(_))
+    ));
+    translators::set_deployment(
+        database,
+        &operator,
+        Some(&key),
+        &deployment_translator_settings(endpoint, Some(DEPLOYMENT_TRANSLATOR_SECRET), Some(false)),
+    )
+    .await
+    .expect("set");
+    assert!(matches!(
+        translators::delete_deployment(database, &operator).await,
+        Err(Error::Conflict(message)) if message.contains("organisations may add their own translator")
+    ));
+    assert!(
+        translators::get_deployment(database)
+            .await
+            .expect("read")
+            .is_some(),
+        "the refused removal removed nothing"
+    );
+    // THE POSITIVE CONTROL: with the setting on, the same removal goes through.
+    translators::set_deployment(
+        database,
+        &operator,
+        Some(&key),
+        &deployment_translator_settings(endpoint, None, Some(true)),
+    )
+    .await
+    .expect("on again");
+    translators::delete_deployment(database, &operator)
+        .await
+        .expect("removed");
+    assert_eq!(
+        translators::get_deployment(database).await.expect("read"),
+        None
+    );
+    assert!(
+        audit_entries(database)
+            .await
+            .iter()
+            .any(|entry| entry.action == "deployment_translator.removed")
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_organisation_may_set_a_translator_only_while_the_operator_lets_it() {
+    use siphon_pbx_core::translators;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    let own = organisation_translator("wss://own.example.com/calls", Some(TRANSLATOR_SECRET), None);
+
+    translators::set_deployment(
+        database,
+        &operator,
+        Some(&key),
+        &deployment_translator_settings(
+            "wss://operators-translate.example.com/calls",
+            Some(DEPLOYMENT_TRANSLATOR_SECRET),
+            Some(false),
+        ),
+    )
+    .await
+    .expect("the operator limits organisations to its own");
+    assert!(matches!(
+        translators::set(database, by, &tenant, Some(&key), &own).await,
+        Err(Error::OrganisationTranslatorsNotAllowed)
+    ));
+    assert!(
+        translators::get(database, &tenant)
+            .await
+            .expect("read")
+            .is_none(),
+        "the refusal stored nothing"
+    );
+    // THE POSITIVE CONTROL: the same request, the same organisation, once the operator allows it.
+    translators::set_deployment(
+        database,
+        &operator,
+        Some(&key),
+        &deployment_translator_settings(
+            "wss://operators-translate.example.com/calls",
+            None,
+            Some(true),
+        ),
+    )
+    .await
+    .expect("allowed again");
+    translators::set(database, by, &tenant, Some(&key), &own)
+        .await
+        .expect("the same request is taken");
+
+    // Clearing what it has is never refused: limited again, the organisation still reads and removes its row.
+    translators::set_deployment(
+        database,
+        &operator,
+        Some(&key),
+        &deployment_translator_settings(
+            "wss://operators-translate.example.com/calls",
+            None,
+            Some(false),
+        ),
+    )
+    .await
+    .expect("limited again");
+    assert!(
+        translators::get(database, &tenant)
+            .await
+            .expect("read")
+            .is_some(),
+        "the organisation still reads the row it has"
+    );
+    assert!(matches!(
+        translators::set(database, by, &tenant, Some(&key), &own).await,
+        Err(Error::OrganisationTranslatorsNotAllowed)
+    ));
+    translators::remove(database, by, &tenant)
+        .await
+        .expect("removing is not refused");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_translator_a_call_reaches_is_the_organisations_own_else_the_operators_else_none() {
+    use siphon_pbx_core::translators::{self, ProvidedBy};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
+        .await
+        .expect("second organisation");
+    let own_address = "wss://own.example.com/calls";
+    let operators_address = "wss://operators-translate.example.com/calls";
+    let reach_of = |tenant: &TenantId| {
+        let tenant = tenant.clone();
+        async move {
+            translators::reach(database, &tenant)
+                .await
+                .expect("reach")
+                .map(|reach| {
+                    (
+                        reach.endpoint.as_str().to_owned(),
+                        reach.sample_rate,
+                        reach.provided_by,
+                    )
+                })
+        }
+    };
+
+    // Neither: the ordinary state.
+    assert_eq!(reach_of(&tenant).await, None);
+
+    // Only the organisation's own.
+    translators::set(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &organisation_translator(own_address, None, Some(24_000)),
+    )
+    .await
+    .expect("own");
+    assert_eq!(
+        reach_of(&tenant).await,
+        Some((own_address.to_owned(), 24_000, ProvidedBy::Organisation))
+    );
+    assert_eq!(
+        reach_of(&other).await,
+        None,
+        "another organisation reaches nothing of it"
+    );
+
+    // Both, with organisations allowed their own: theirs comes first, and another organisation gets the
+    // operator's.
+    translators::set_deployment(
+        database,
+        &operator,
+        Some(&key),
+        &DeploymentTranslatorSettingsWithRate::at(operators_address, 8_000),
+    )
+    .await
+    .expect("operator's");
+    assert_eq!(
+        reach_of(&tenant).await,
+        Some((own_address.to_owned(), 24_000, ProvidedBy::Organisation))
+    );
+    assert_eq!(
+        reach_of(&other).await,
+        Some((operators_address.to_owned(), 8_000, ProvidedBy::Deployment))
+    );
+
+    // Both, with organisations limited to the operator's: the organisation's row is ignored, not deleted.
+    translators::set_deployment(
+        database,
+        &operator,
+        Some(&key),
+        &deployment_translator_settings(operators_address, None, Some(false)),
+    )
+    .await
+    .expect("limited");
+    assert_eq!(
+        reach_of(&tenant).await,
+        Some((operators_address.to_owned(), 8_000, ProvidedBy::Deployment))
+    );
+    assert!(
+        translators::get(database, &tenant)
+            .await
+            .expect("read")
+            .is_some()
+    );
+    // THE POSITIVE CONTROL for the ignoring: allowed again, the same row counts again.
+    translators::set_deployment(
+        database,
+        &operator,
+        Some(&key),
+        &deployment_translator_settings(operators_address, None, Some(true)),
+    )
+    .await
+    .expect("allowed");
+    assert_eq!(
+        reach_of(&tenant).await,
+        Some((own_address.to_owned(), 24_000, ProvidedBy::Organisation))
+    );
+
+    // Only the operator's: the organisation removes its own.
+    translators::remove(database, by, &tenant)
+        .await
+        .expect("removed");
+    assert_eq!(
+        reach_of(&tenant).await,
+        Some((operators_address.to_owned(), 8_000, ProvidedBy::Deployment))
+    );
+    // Neither again: the operator removes its.
+    translators::delete_deployment(database, &operator)
+        .await
+        .expect("operator's removed");
+    assert_eq!(reach_of(&tenant).await, None);
+    assert_eq!(reach_of(&other).await, None);
+    test.finish().await.expect("cleanup");
+}
+
+/// Deployment translator settings that also name a sample rate.
+struct DeploymentTranslatorSettingsWithRate;
+
+impl DeploymentTranslatorSettingsWithRate {
+    fn at(
+        endpoint: &str,
+        sample_rate: u32,
+    ) -> siphon_pbx_core::translators::DeploymentTranslatorSettings {
+        siphon_pbx_core::translators::DeploymentTranslatorSettings {
+            sample_rate: Some(sample_rate),
+            ..deployment_translator_settings(endpoint, Some(DEPLOYMENT_TRANSLATOR_SECRET), None)
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_organisation_sees_of_the_operators_translator_only_whether_it_may_add_its_own() {
+    use siphon_pbx_core::translators;
+
+    let (test, _tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+
+    assert_eq!(translators::provided(database).await.expect("read"), None);
+    translators::set_deployment(
+        database,
+        &operator,
+        Some(&key),
+        &deployment_translator_settings(
+            "wss://operators-translate.example.com/calls",
+            Some(DEPLOYMENT_TRANSLATOR_SECRET),
+            Some(false),
+        ),
+    )
+    .await
+    .expect("set");
+    let provided = translators::provided(database)
+        .await
+        .expect("read")
+        .expect("provided");
+    assert!(!provided.organisations_may_add_translators);
+    let shown = serde_json::to_string(&provided).expect("json");
+    assert!(
+        !shown.contains("operators-translate") && !shown.contains("endpoint"),
+        "where it is, is the operator's business: {shown}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// The language the person with `email` speaks, as the organisation's list of people shows it.
+async fn spoken_language_of(
+    database: &siphon_pbx_core::db::Database,
+    tenant: &TenantId,
+    email: &str,
+) -> Option<siphon_pbx_flow::ids::LanguageTag> {
+    users::list(database, tenant)
+        .await
+        .expect("people")
+        .users
+        .into_iter()
+        .find(|user| user.email == email)
+        .expect("user")
+        .spoken_language
+}
+
+#[tokio::test]
+async fn a_person_speaks_a_language_an_administrator_or_they_themselves_set_apart_from_the_console_language()
+ {
+    use siphon_pbx_flow::ids::LanguageTag;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let sam = joined(
+        &test,
+        &tenant,
+        &administrator,
+        "sam@example.com",
+        users::Role::Member,
+    )
+    .await;
+    let kim = joined(
+        &test,
+        &tenant,
+        &administrator,
+        "kim@example.com",
+        users::Role::Member,
+    )
+    .await;
+    let tag = |text: &str| LanguageTag::parse(text).expect("tag");
+
+    assert_eq!(
+        spoken_language_of(database, &tenant, "sam@example.com").await,
+        None,
+        "nobody has said"
+    );
+    assert_eq!(
+        users::spoken_language(database, &sam).await.expect("read"),
+        None
+    );
+    // An administrator sets a member's; the member sets their own.
+    let set = users::set_spoken_language(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        &sam.user_id,
+        Some(&tag("nl-nl")),
+    )
+    .await
+    .expect("administrator sets");
+    assert_eq!(set.spoken_language, Some(tag("nl-NL")));
+    assert_eq!(
+        spoken_language_of(database, &tenant, "sam@example.com").await,
+        Some(tag("nl-NL"))
+    );
+    assert_eq!(
+        users::spoken_language(database, &sam).await.expect("read"),
+        Some(tag("nl-NL"))
+    );
+    users::set_spoken_language(
+        database,
+        Actor::User(&sam),
+        &tenant,
+        &sam.user_id,
+        Some(&tag("zh-hant")),
+    )
+    .await
+    .expect("self");
+    assert_eq!(
+        spoken_language_of(database, &tenant, "sam@example.com").await,
+        Some(tag("zh-Hant"))
+    );
+    assert_eq!(
+        spoken_language_of(database, &tenant, "kim@example.com").await,
+        None,
+        "nobody else's moved"
+    );
+
+    // It is not the console's language: that stays as it was.
+    siphon_pbx_core::locale::set_user(database, &sam, Some(siphon_pbx_core::locale::Locale::En))
+        .await
+        .expect("locale");
+    assert_eq!(
+        siphon_pbx_core::locale::user(database, &sam)
+            .await
+            .expect("locale"),
+        Some(siphon_pbx_core::locale::Locale::En)
+    );
+    assert_eq!(
+        spoken_language_of(database, &tenant, "sam@example.com").await,
+        Some(tag("zh-Hant"))
+    );
+
+    // A member setting somebody else's is not an administrator under the lock: refused, nothing changed.
+    let refused = users::set_spoken_language(
+        database,
+        Actor::User(&sam),
+        &tenant,
+        &kim.user_id,
+        Some(&tag("fr")),
+    )
+    .await;
+    assert!(matches!(refused, Err(Error::Conflict(_))), "{refused:?}");
+    assert_eq!(
+        spoken_language_of(database, &tenant, "kim@example.com").await,
+        None
+    );
+    // THE POSITIVE CONTROL: the same change by the administrator is taken.
+    users::set_spoken_language(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        &kim.user_id,
+        Some(&tag("fr")),
+    )
+    .await
+    .expect("administrator sets");
+    assert_eq!(
+        spoken_language_of(database, &tenant, "kim@example.com").await,
+        Some(tag("fr"))
+    );
+
+    // Cleared with none.
+    users::set_spoken_language(database, Actor::User(&sam), &tenant, &sam.user_id, None)
+        .await
+        .expect("cleared");
+    assert_eq!(
+        spoken_language_of(database, &tenant, "sam@example.com").await,
+        None
+    );
+
+    // The table checks the shape too, for a row written past the code.
+    let connection = database.get().await.expect("connection");
+    let write = |value: &'static str| {
+        let connection = &connection;
+        let user = sam.user_id.clone();
+        let tenant = tenant.clone();
+        async move {
+            connection
+                .execute(
+                    "UPDATE users SET spoken_language = $3
+                     WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
+                    &[&tenant.as_str(), &user.as_str(), &value],
+                )
+                .await
+        }
+    };
+    for bad in ["english", "EN", "en_GB", "en-gb", "en-GB-oxendict", ""] {
+        assert!(write(bad).await.is_err(), "the table took {bad:?}");
+    }
+    for good in ["en", "zh-Hant", "en-GB", "es-419", "sr-Latn-RS"] {
+        assert!(write(good).await.is_ok(), "the table refused {good:?}");
+    }
+    drop(connection);
+
+    let log = audit::list(database, AuditScope::Tenant(&tenant), None, 100)
+        .await
+        .expect("log");
+    assert_eq!(
+        log.iter()
+            .filter(|entry| entry.action == "user.spoken_language_changed")
+            .count(),
+        4,
+        "{log:#?}"
+    );
     test.finish().await.expect("cleanup");
 }

@@ -13,7 +13,7 @@
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
-use siphon_pbx_flow::ids::ExtensionId;
+use siphon_pbx_flow::ids::{ExtensionId, LanguageTag};
 use tokio_postgres::GenericClient;
 
 use crate::audit::{self, Actor};
@@ -82,6 +82,9 @@ pub struct User {
     /// The names of the permission groups the identity provider put them in, which the next sign-in takes
     /// back the same way. A group an administrator put them in by hand is not listed and is never taken back.
     pub identity_provider_groups: Vec<String>,
+    /// The language they speak on a call, as a BCP 47 tag, or none while nobody has said. Not the language
+    /// the console speaks to them (`locale`): this is what a call is translated from and into.
+    pub spoken_language: Option<LanguageTag>,
 }
 
 /// An invite that has not been used yet and has not expired. The link itself is never kept.
@@ -159,7 +162,8 @@ const USER_COLUMNS: &str = "users.id::text, users.name, users.email, users.role,
                FROM permission_group_members
                JOIN permission_groups ON permission_groups.id = permission_group_members.group_id
                WHERE permission_group_members.user_id = users.id
-                 AND permission_group_members.from_identity_provider), '{}')";
+                 AND permission_group_members.from_identity_provider), '{}'),
+     users.spoken_language";
 
 const USER_FROM: &str = "users LEFT JOIN extensions
        ON extensions.tenant_id = users.tenant_id AND extensions.user_id = users.id";
@@ -179,7 +183,21 @@ fn user_from_row(row: &tokio_postgres::Row) -> Result<User> {
         identity_provider: row.get(6),
         admin_from_identity_provider: row.get(7),
         identity_provider_groups: row.get(8),
+        spoken_language: stored_spoken_language(row.get(9))?,
     })
+}
+
+/// A spoken language read from the database, which only [`set_spoken_language`] writes and the table checks
+/// the shape of, so a value that does not parse is corrupt rather than invalid.
+fn stored_spoken_language(stored: Option<String>) -> Result<Option<LanguageTag>> {
+    stored
+        .map(|tag| {
+            LanguageTag::parse(&tag).map_err(|error| Error::Corrupt {
+                what: "spoken language",
+                reason: error.to_string(),
+            })
+        })
+        .transpose()
 }
 
 async fn user_in(client: &impl GenericClient, tenant: &TenantId, id: &UserId) -> Result<User> {
@@ -613,6 +631,77 @@ pub async fn rename(
     let renamed = user_in(&transaction, tenant, user).await?;
     transaction.commit().await?;
     Ok(renamed)
+}
+
+/// The language `user` speaks on a call, or `None` while they have not said.
+pub async fn spoken_language(
+    database: &Database,
+    user: &crate::sessions::SessionUser,
+) -> Result<Option<LanguageTag>> {
+    if !is_uuid(user.user_id.as_str()) {
+        return Err(Error::NotFound("user"));
+    }
+    let connection = database.get().await?;
+    let row = connection
+        .query_opt(
+            "SELECT spoken_language FROM users
+             WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
+            &[&user.tenant_id.as_str(), &user.user_id.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("user"))?;
+    stored_spoken_language(row.get(0))
+}
+
+/// Set the language `user` speaks on a call, or clear it with `None`, by themselves or by an administrator.
+///
+/// Not [`crate::locale`]'s language, which is what the console speaks to them: this is what a call between
+/// them and somebody who speaks another language is translated from and into. Recorded in the audit log, as a
+/// rename is, because an administrator may set it for somebody else.
+pub async fn set_spoken_language(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    user: &UserId,
+    language: Option<&LanguageTag>,
+) -> Result<User> {
+    if !is_uuid(user.as_str()) {
+        return Err(Error::NotFound("user"));
+    }
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    // Somebody setting another person's is an administrator, still, under the lock.
+    if !matches!(by, Actor::User(actor) if &actor.user_id == user) {
+        lock_administrators(&transaction, tenant).await?;
+        still_an_administrator(&transaction, tenant, by).await?;
+    }
+    let current = user_in(&transaction, tenant, user).await?;
+    transaction
+        .execute(
+            "UPDATE users SET spoken_language = $3
+             WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
+            &[
+                &tenant.as_str(),
+                &user.as_str(),
+                &language.map(LanguageTag::as_str),
+            ],
+        )
+        .await?;
+    audit::record(
+        &transaction,
+        Some(tenant),
+        by,
+        "user.spoken_language_changed",
+        &format!(
+            "{}: {}",
+            current.email,
+            language.map_or("none", LanguageTag::as_str)
+        ),
+    )
+    .await?;
+    let changed = user_in(&transaction, tenant, user).await?;
+    transaction.commit().await?;
+    Ok(changed)
 }
 
 /// Remove `user` from the organisation. Their sessions, second factor and passkeys go with the account,

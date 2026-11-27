@@ -11,6 +11,7 @@ use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::invite_email::{self, Emailed, Invited};
 use siphon_pbx_core::users::{self, Joining, People, Role, User, UserInviteDetails};
 use siphon_pbx_core::{Error, UserId, hostnames, sessions};
+use siphon_pbx_flow::ids::LanguageTag;
 
 use crate::AppState;
 use crate::error::ApiResult;
@@ -212,6 +213,34 @@ pub async fn join(
 #[serde(deny_unknown_fields)]
 pub struct NameBody {
     pub name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpokenLanguageBody {
+    /// A BCP 47 tag such as `en`, `zh-Hant`, `en-GB` or `es-419`, or null to clear it.
+    pub spoken_language: Option<LanguageTag>,
+}
+
+/// Set, or clear with a null, the language somebody speaks on a call. Not the language the console speaks to
+/// them. An administrator's, for any user of the organisation; each user sets their own at
+/// `/session/spoken-language`.
+pub async fn set_spoken_language(
+    State(state): State<AppState>,
+    acting: Acting<section::AdminOnly>,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<SpokenLanguageBody>,
+) -> ApiResult<Json<User>> {
+    let changed = users::set_spoken_language(
+        &state.database,
+        acting.audit_actor(),
+        acting.organisation(),
+        &UserId::new(id),
+        body.spoken_language.as_ref(),
+    )
+    .await?;
+    tracing::info!(organisation = %acting.organisation(), user = %changed.id, "spoken language set");
+    Ok(Json(changed))
 }
 
 /// Change somebody's display name. Trimmed, not empty, at most 80 characters.

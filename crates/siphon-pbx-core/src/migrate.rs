@@ -1050,6 +1050,15 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 106,
         sql: include_str!("../migrations/0115_default_flow_template.sql"),
     },
+    // Expanding: an organisation's translator, the one the operator provides and whether organisations may add
+    // their own, as two new tables, and a person's spoken language as a nullable column of `users`. Nothing
+    // translates a call yet. `compatible_from` stays at 106.
+    Migration {
+        version: 116,
+        name: "translators",
+        compatible_from: 106,
+        sql: include_str!("../migrations/0116_translators.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

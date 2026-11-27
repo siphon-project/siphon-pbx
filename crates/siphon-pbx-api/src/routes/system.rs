@@ -23,7 +23,7 @@ use siphon_pbx_core::users::{self, Role};
 use siphon_pbx_core::views::{self, VIEW_SESSION_LIFETIME};
 use siphon_pbx_core::{Error, FlowId, TenantId, operators};
 use siphon_pbx_flow::countries::{COUNTRIES, Country};
-use siphon_pbx_flow::ids::ExtensionId;
+use siphon_pbx_flow::ids::{ExtensionId, LanguageTag};
 use siphon_pbx_flow::numbers::NumberPlan;
 
 use crate::error::{ApiError, ApiResult};
@@ -141,6 +141,9 @@ pub struct Me {
     locale: Option<Locale>,
     /// The language the organisation's people see until they choose one, or null when it has not said.
     default_locale: Option<Locale>,
+    /// The language the signed-in user speaks on a call, or null when they have not said (and always for an
+    /// operator acting as the organisation). Not `locale`, which is the language the app speaks to them.
+    spoken_language: Option<LanguageTag>,
 }
 
 /// The signed-in user as the app sees them: who they are, their role, and the extensions they hold, which
@@ -198,6 +201,7 @@ async fn me(state: &AppState, tenant: &TenantId, token: &str) -> ApiResult<Me> {
     };
     let locale = locale::user(&state.database, &user).await?;
     let default_locale = locale::organisation_default(&state.database, &user.tenant_id).await?;
+    let spoken_language = users::spoken_language(&state.database, &user).await?;
     Ok(Me {
         user: Some(MeUser {
             user,
@@ -208,6 +212,7 @@ async fn me(state: &AppState, tenant: &TenantId, token: &str) -> ApiResult<Me> {
         view: None,
         locale,
         default_locale,
+        spoken_language,
     })
 }
 
@@ -330,6 +335,7 @@ pub async fn session(
             }),
             locale: None,
             default_locale: locale::organisation_default(&state.database, &tenant).await?,
+            spoken_language: None,
         }));
     }
     Err(ApiError::unauthorized())
@@ -376,6 +382,7 @@ pub async fn exchange_view(
             }),
             locale: None,
             default_locale,
+            spoken_language: None,
         }),
     )
         .into_response())
@@ -417,6 +424,25 @@ pub async fn set_own_locale(
 ) -> ApiResult<Json<LocaleChoice>> {
     let locale = locale::set_user(&state.database, &user, body.locale).await?;
     Ok(Json(LocaleChoice { locale }))
+}
+
+/// Set the language the signed-in user speaks on a call, or clear it with a null. A user of either role sets
+/// their own; an administrator sets somebody else's at `/users/{id}/spoken-language`.
+pub async fn set_own_spoken_language(
+    State(state): State<AppState>,
+    SignedIn(user): SignedIn,
+    ApiJson(body): ApiJson<crate::routes::users::SpokenLanguageBody>,
+) -> ApiResult<Json<users::User>> {
+    Ok(Json(
+        users::set_spoken_language(
+            &state.database,
+            siphon_pbx_core::audit::Actor::User(&user),
+            &user.tenant_id,
+            &user.user_id,
+            body.spoken_language.as_ref(),
+        )
+        .await?,
+    ))
 }
 
 /// Change the signed-in user's own display name. A user of either role changes their own.

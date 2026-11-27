@@ -288,6 +288,11 @@ impl From<Error> for ApiError {
                 "organisation_bots_not_allowed",
                 error.to_string(),
             ),
+            error @ Error::OrganisationTranslatorsNotAllowed => Self::new(
+                StatusCode::CONFLICT,
+                "translators_provided_by_deployment",
+                error.to_string(),
+            ),
             error @ Error::OrganisationEndpointsNotAllowed => Self::new(
                 StatusCode::CONFLICT,
                 "organisation_endpoints_not_allowed",

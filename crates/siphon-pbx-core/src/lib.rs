@@ -118,6 +118,7 @@ pub mod totp;
 pub mod transcribers;
 pub mod transcripts;
 pub mod transfer_destinations;
+pub mod translators;
 pub mod trunk_hosts;
 pub mod trunk_ownership;
 pub mod trunks;

@@ -86,6 +86,12 @@ pub enum Error {
         "the operator lets organisations use only the voice bot it provides (the operator setting \u{201c}organisations may add their own voice bot\u{201d} is off), so this organisation cannot add one"
     )]
     OrganisationBotsNotAllowed,
+    /// An organisation tried to set a translator of its own while the deployment's operator lets organisations
+    /// use only the translator it provides.
+    #[error(
+        "the operator lets organisations use only the translator it provides (the operator setting \u{201c}organisations may add their own translator\u{201d} is off), so this organisation cannot set one"
+    )]
+    OrganisationTranslatorsNotAllowed,
     /// An organisation tried to add an announcement endpoint of its own (or move one it has) while the
     /// deployment's operator lets organisations use only the endpoint it provides.
     #[error(

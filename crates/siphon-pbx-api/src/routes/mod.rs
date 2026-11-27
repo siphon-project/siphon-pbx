@@ -40,6 +40,7 @@ pub mod toggles;
 pub mod tokens;
 pub mod transcription;
 pub mod transfer;
+pub mod translators;
 pub mod trunks;
 pub mod users;
 pub mod voice;

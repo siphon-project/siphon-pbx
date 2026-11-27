@@ -281,6 +281,7 @@ mod tests {
         use siphon_pbx_core::organisation::Organisation;
         use siphon_pbx_core::siprec::OrganisationSettings;
         use siphon_pbx_core::transfer_destinations::TransferSettings;
+        use siphon_pbx_core::translators::DeploymentTranslatorSettings;
         use siphon_pbx_core::trunks::TrunkSettings;
         let read: Reader = match (method, path) {
             ("POST", "/operator/organisations")
@@ -335,6 +336,7 @@ mod tests {
             }
             ("POST", "/operator/organisations/{id}/owned-numbers") => reads_as::<NumberEntry>,
             ("PUT", "/operator/voice-bot") => reads_as::<DeploymentVoiceBotSettings>,
+            ("PUT", "/operator/translator") => reads_as::<DeploymentTranslatorSettings>,
             ("POST", "/operator/voice-bot/default-flow") => {
                 reads_as::<crate::routes::voice::DefaultFlowRequest>
             }

@@ -21,6 +21,18 @@ All notable changes to siphon-pbx are documented here. The format follows
 - **`siphon-pbx operator create` and the `operator-create` one-shot make an operator without the console.** It has no
   password and cannot sign in; it exists to own operator tokens (`SIPHON_PBX_OPERATOR_CREATE_EMAIL`). Idempotent by
   address and audited.
+- **A translator can be configured per organisation, and each person has a spoken language. Nothing uses either yet.**
+  A translator is a WebSocket service the media engine will dial with both parties of a connected call. An organisation
+  sets one at `/translator` (address, secret, sample rate of 8, 16, 24 or 48 kHz, default 16 kHz); the address is held to
+  the transcriber's rule (`wss://`, or `ws://` to a loopback address written out), and the secret is sealed and never
+  read back. The operator may provide one for every organisation at `/operator/translator` (also for a token with the
+  `voice-bot:write` scope, and in the OpenAPI document), and may turn off organisations adding their own: an
+  organisation's save is then a 409 `translators_provided_by_deployment`, and the row it already has is kept but ignored.
+  Resolution is the organisation's own, else the operator's, else none. A user's `spoken_language` (a BCP 47 tag such as
+  `en`, `zh-Hant`, `en-GB` or `es-419`, normalised in case, migration 0116) is set by the user at
+  `/session/spoken-language` or by an administrator at `/users/{id}/spoken-language`, and is separate from the console
+  language. The console gains a Translator page beside Transcription, an operator Translator page beside the voice bot,
+  and the field on the You and Users pages. No flow step starts a translator and no call is translated.
 - **`SIPHON_PBX_SIP_DIGEST_ALGORITHMS` chooses the digest challenges a REGISTER gets.** A comma-separated list of `MD5`
   and `SHA-256`, most preferred first, default `MD5,SHA-256` as before, rendered as siphon-sip's `auth.algorithms`.
   Some softphones never answer a 401 that carries two challenges and register when only `MD5` is offered. An empty

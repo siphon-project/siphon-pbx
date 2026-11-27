@@ -4294,6 +4294,144 @@
         }
       }
     },
+    "/operator/translator": {
+      "get": {
+        "summary": "The translator the deployment provides",
+        "tags": [
+          "operator"
+        ],
+        "operationId": "get_operator_translator",
+        "security": [
+          {
+            "operatorToken": [
+              "voice-bot:write"
+            ]
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The translator, or `null` while none is set. Never its secret. Nothing translates a call yet: this is the configuration a later flow step will read. Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "type": "null"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Translator"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "put": {
+        "summary": "Set the translator the deployment provides, or change it",
+        "tags": [
+          "operator"
+        ],
+        "operationId": "put_operator_translator",
+        "security": [
+          {
+            "operatorToken": [
+              "voice-bot:write"
+            ]
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TranslatorSettings"
+              },
+              "example": {
+                "endpoint": "wss://translate.example.com/calls",
+                "secret": "a-long-shared-secret",
+                "sample_rate": 16000,
+                "organisations_may_add_translators": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Translator"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Remove the translator the deployment provides",
+        "tags": [
+          "operator"
+        ],
+        "operationId": "delete_operator_translator",
+        "security": [
+          {
+            "operatorToken": [
+              "voice-bot:write"
+            ]
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done; no body."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
     "/operator/voice-bot": {
       "get": {
         "summary": "The voice bot the deployment provides",
@@ -7673,6 +7811,92 @@
           "version"
         ],
         "additionalProperties": false
+      },
+      "Translator": {
+        "type": "object",
+        "description": "The translator the deployment provides for every organisation: a WebSocket service the media engine will dial with both parties of a connected call. Nothing translates a call yet.",
+        "properties": {
+          "endpoint": {
+            "type": "string"
+          },
+          "host": {
+            "type": "string",
+            "description": "The host of endpoint: where every organisation's voices will go."
+          },
+          "protected": {
+            "type": "boolean",
+            "description": "Whether voices may cross the address: over TLS, or to a loopback address written out."
+          },
+          "has_secret": {
+            "type": "boolean",
+            "description": "Always true: one is required to store it."
+          },
+          "sample_rate": {
+            "type": "integer",
+            "enum": [
+              8000,
+              16000,
+              24000,
+              48000
+            ]
+          },
+          "organisations_may_add_translators": {
+            "type": "boolean",
+            "description": "Off, this translator is the only one any organisation uses and an organisation cannot set its own (409, translators_provided_by_deployment)."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "endpoint",
+          "host",
+          "protected",
+          "has_secret",
+          "sample_rate",
+          "organisations_may_add_translators",
+          "created_at",
+          "updated_at"
+        ],
+        "additionalProperties": false
+      },
+      "TranslatorSettings": {
+        "type": "object",
+        "properties": {
+          "endpoint": {
+            "type": "string",
+            "description": "wss://, or ws:// to a loopback address written out. Anything else is refused (422)."
+          },
+          "secret": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Required the first time; none or empty keeps the stored one."
+          },
+          "sample_rate": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Hertz: 8000, 16000, 24000 or 48000. Left out keeps the stored rate, and is 16000 the first time. Any other value is refused (422)."
+          },
+          "organisations_may_add_translators": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Left out keeps the stored value, and is on the first time."
+          }
+        },
+        "required": [
+          "endpoint"
+        ]
       }
     },
     "responses": {

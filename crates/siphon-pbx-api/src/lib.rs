@@ -322,6 +322,10 @@ pub fn router(state: AppState) -> Router {
         .route("/session/locale", put(routes::system::set_own_locale))
         .route("/session/name", put(routes::system::rename_self))
         .route(
+            "/session/spoken-language",
+            put(routes::system::set_own_spoken_language),
+        )
+        .route(
             "/session/identity-provider",
             get(routes::identity_providers::link_status)
                 .delete(routes::identity_providers::unlink_own),
@@ -733,6 +737,14 @@ pub fn router(state: AppState) -> Router {
                 .put(routes::voice::operator_set)
                 .delete(routes::voice::operator_delete),
         )
+        // The translator the deployment provides for every organisation. Its secret goes in and never comes
+        // back out.
+        .route(
+            "/operator/translator",
+            get(routes::translators::operator_get)
+                .put(routes::translators::operator_set)
+                .delete(routes::translators::operator_delete),
+        )
         // Bringing the organisations that exist up to the current default flow, or listing what that would do.
         .route(
             "/operator/voice-bot/default-flow",
@@ -935,6 +947,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/users/{id}/role", put(routes::users::set_role))
         .route("/users/{id}/name", put(routes::users::rename))
+        .route(
+            "/users/{id}/spoken-language",
+            put(routes::users::set_spoken_language),
+        )
         .route(
             "/users/{id}/identity-provider",
             delete(routes::identity_providers::unlink_user),
@@ -1260,6 +1276,14 @@ pub fn router(state: AppState) -> Router {
             get(routes::transcription::get)
                 .put(routes::transcription::set)
                 .delete(routes::transcription::remove),
+        )
+        // The organisation's translator: one per organisation, because a flow step will name none. Its
+        // secret goes in and never comes back out. Nothing translates a call yet.
+        .route(
+            "/translator",
+            get(routes::translators::get)
+                .put(routes::translators::set)
+                .delete(routes::translators::remove),
         )
         // Whether the organisation takes SIPREC recording sessions, and from which networks. Written here only
         // while the operator lets organisations manage their own.

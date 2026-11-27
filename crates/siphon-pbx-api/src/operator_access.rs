@@ -360,6 +360,12 @@ pub const ROUTES: &[Route] = &[
     route("GET", "/operator/voice-bot", VOICE_BOT),
     route("PUT", "/operator/voice-bot", VOICE_BOT),
     route("DELETE", "/operator/voice-bot", VOICE_BOT),
+    // The translator the deployment provides, beside the bot: the same kind of service, reached by the same
+    // engine, and the same scope. A token that may point every organisation's voice bot somewhere may point its
+    // translator there too, so this widens nothing.
+    route("GET", "/operator/translator", VOICE_BOT),
+    route("PUT", "/operator/translator", VOICE_BOT),
+    route("DELETE", "/operator/translator", VOICE_BOT),
     // Bringing the organisations that exist up to the current default flow (or listing what it would do): the
     // operator's, beside the bot it is a default of, and a request nothing else makes.
     route("POST", "/operator/voice-bot/default-flow", VOICE_BOT),

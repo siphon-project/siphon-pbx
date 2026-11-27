@@ -43,7 +43,7 @@ pub enum Scope {
     /// domain, external reference, IMS domain, P-CSCF and lines, and the invite for the first administrator.
     #[serde(rename = "organisations:write")]
     OrganisationsWrite,
-    /// Set, read and remove the voice bot the deployment provides for every organisation.
+    /// Set, read and remove the voice bot and the translator the deployment provides for every organisation.
     #[serde(rename = "voice-bot:write")]
     VoiceBotWrite,
     /// Read an organisation's trunks: the list and one trunk, never a password.

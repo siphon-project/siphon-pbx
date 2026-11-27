@@ -15682,6 +15682,7 @@ fn route_section(path: &str) -> &'static str {
                 "/provided-announcement-endpoint",
                 "/announcement-endpoints",
                 "/transcriber",
+                "/translator",
                 "/recording-delivery",
                 "/recording-deliveries",
                 "/siprec",
@@ -36747,6 +36748,57 @@ async fn every_answer_of_an_operator_route_fits_the_schema_the_document_gives_it
     .await;
     api.call(&mut operator, "GET", "/operator/voice-bot", &[], None, 200)
         .await;
+    // The translator the deployment provides, beside the bot.
+    let translator = "/operator/translator";
+    let none = api
+        .call(&mut operator, "GET", translator, &[], None, 200)
+        .await;
+    assert_eq!(none.body, Value::Null);
+    let refused = api
+        .call(
+            &mut operator,
+            "PUT",
+            translator,
+            &[],
+            Some(json!({ "endpoint": "wss://translate.example.com/calls", "secret": "a-long-shared-secret", "sample_rate": 44100 })),
+            422,
+        )
+        .await;
+    assert!(
+        refused
+            .body
+            .to_string()
+            .contains("8000, 16000, 24000, 48000"),
+        "{}",
+        refused.body
+    );
+    let stored = api
+        .call(
+            &mut operator,
+            "PUT",
+            translator,
+            &[],
+            Some(json!({ "endpoint": "wss://translate.example.com/calls", "secret": "a-long-shared-secret", "sample_rate": 24000, "organisations_may_add_translators": false })),
+            200,
+        )
+        .await;
+    assert_eq!(stored.body["sample_rate"], 24000);
+    api.call(&mut operator, "GET", translator, &[], None, 200)
+        .await;
+    // Removing it is refused while it is the only translator organisations may use, and taken once they may.
+    api.call(&mut operator, "DELETE", translator, &[], None, 409)
+        .await;
+    api.call(
+        &mut operator,
+        "PUT",
+        translator,
+        &[],
+        Some(json!({ "endpoint": "wss://translate.example.com/calls", "organisations_may_add_translators": true })),
+        200,
+    )
+    .await;
+    api.call(&mut operator, "DELETE", translator, &[], None, 204)
+        .await;
     api.call(
         &mut operator,
         "GET",
@@ -38390,5 +38442,547 @@ async fn in_single_organisation_mode_the_operators_api_still_works_with_a_token_
         .expect("deleted");
     let gone = elsewhere.get("/api/v1/status").await;
     assert_eq!(gone.body["site"], json!("unknown"), "{}", gone.body);
+    test.finish().await.expect("cleanup");
+}
+
+// ── translators and spoken languages ─────────────────────────────────────────────────────────────────
+//
+// Nothing translates a call yet: these routes configure the service a later flow step will use, and the
+// language each person speaks. Every refusal sits beside the accepted twin that proves the path can succeed.
+
+#[tokio::test]
+async fn an_administrator_sets_a_translator_and_it_never_shows_the_secret_and_stays_the_organisations_own()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut app) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let secret = "a-translator-secret-value";
+
+    let empty = app.get("/api/v1/translator").await;
+    assert_eq!(empty.status, StatusCode::OK, "{}", empty.body);
+    assert_eq!(empty.cache_control.as_deref(), Some("no-store"));
+    assert!(empty.body.get("translator").is_none(), "{}", empty.body);
+    assert!(empty.body.get("provided").is_none(), "{}", empty.body);
+    assert_eq!(
+        empty.body["sample_rates"],
+        json!([8000, 16000, 24000, 48000])
+    );
+
+    let stored = app
+        .json(
+            "PUT",
+            "/api/v1/translator",
+            json!({ "endpoint": "wss://translate.example.com/calls", "secret": secret }),
+        )
+        .await;
+    assert_eq!(stored.status, StatusCode::OK, "{}", stored.body);
+    assert_eq!(stored.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(
+        stored.body["translator"]["endpoint"],
+        "wss://translate.example.com/calls"
+    );
+    assert_eq!(stored.body["translator"]["host"], "translate.example.com");
+    assert_eq!(stored.body["translator"]["protected"], true);
+    assert_eq!(stored.body["translator"]["has_secret"], true);
+    assert_eq!(stored.body["translator"]["sample_rate"], 16000);
+    assert!(
+        !stored.body.to_string().contains(secret),
+        "a secret goes in and never comes back out: {}",
+        stored.body
+    );
+    let read = app.get("/api/v1/translator").await;
+    assert_eq!(read.body["translator"], stored.body["translator"]);
+    assert!(!read.body.to_string().contains(secret));
+
+    // A rate the engine does not take is refused with the allowed ones listed; its accepted twin is taken.
+    let rate = app
+        .json(
+            "PUT",
+            "/api/v1/translator",
+            json!({ "endpoint": "wss://translate.example.com/calls", "sample_rate": 44100 }),
+        )
+        .await;
+    assert_eq!(
+        rate.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        rate.body
+    );
+    assert_eq!(error_code(&rate), "invalid");
+    assert!(
+        rate.body.to_string().contains("8000, 16000, 24000, 48000"),
+        "{}",
+        rate.body
+    );
+    let rate = app
+        .json(
+            "PUT",
+            "/api/v1/translator",
+            json!({ "endpoint": "wss://translate.example.com/calls", "sample_rate": 48000 }),
+        )
+        .await;
+    assert_eq!(rate.status, StatusCode::OK, "{}", rate.body);
+    assert_eq!(rate.body["translator"]["sample_rate"], 48000);
+    assert_eq!(
+        rate.body["translator"]["has_secret"], true,
+        "a change with no secret keeps the one stored"
+    );
+
+    // Plain ws:// to a host that is not loopback is refused with the reason; loopback is its accepted twin.
+    let plain = app
+        .json(
+            "PUT",
+            "/api/v1/translator",
+            json!({ "endpoint": "ws://translate.example.com/calls" }),
+        )
+        .await;
+    assert_eq!(
+        plain.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        plain.body
+    );
+    assert!(
+        plain.body.to_string().contains("clear text"),
+        "{}",
+        plain.body
+    );
+    let loopback = app
+        .json(
+            "PUT",
+            "/api/v1/translator",
+            json!({ "endpoint": "ws://127.0.0.1:9100/calls" }),
+        )
+        .await;
+    assert_eq!(loopback.status, StatusCode::OK, "{}", loopback.body);
+    // A field the settings do not name is refused rather than ignored.
+    let stray = app
+        .json(
+            "PUT",
+            "/api/v1/translator",
+            json!({ "endpoint": "wss://translate.example.com/calls", "kind": "hosted" }),
+        )
+        .await;
+    assert_eq!(
+        stray.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        stray.body
+    );
+
+    // It is the organisation's own.
+    let theirs = other.get("/api/v1/translator").await;
+    assert_eq!(theirs.status, StatusCode::OK, "{}", theirs.body);
+    assert!(theirs.body.get("translator").is_none(), "{}", theirs.body);
+
+    assert_eq!(
+        app.delete("/api/v1/translator").await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert!(
+        app.get("/api/v1/translator")
+            .await
+            .body
+            .get("translator")
+            .is_none()
+    );
+    assert_eq!(
+        app.delete("/api/v1/translator").await.status,
+        StatusCode::NOT_FOUND,
+        "removing nothing says so rather than reporting success"
+    );
+    let audit = app.get("/api/v1/audit").await.body.to_string();
+    assert!(audit.contains("translator.configured"), "{audit}");
+    assert!(audit.contains("translator.removed"), "{audit}");
+    assert!(!audit.contains(secret));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_member_is_refused_the_translator_and_an_administrator_is_not() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let mut member = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+    let body = json!({ "endpoint": "wss://translate.example.com/calls" });
+
+    let replies = [
+        ("GET", member.get("/api/v1/translator").await),
+        (
+            "PUT",
+            member.json("PUT", "/api/v1/translator", body.clone()).await,
+        ),
+        ("DELETE", member.delete("/api/v1/translator").await),
+    ];
+    for (method, reply) in replies {
+        assert_eq!(
+            reply.status,
+            StatusCode::FORBIDDEN,
+            "{method}: {}",
+            reply.body
+        );
+        assert_eq!(error_code(&reply), "section_required", "{method}");
+    }
+    // THE POSITIVE CONTROL: the same requests, by the administrator.
+    assert_eq!(
+        office.get("/api/v1/translator").await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        office.json("PUT", "/api/v1/translator", body).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        office.delete("/api/v1/translator").await.status,
+        StatusCode::NO_CONTENT
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_operator_provides_a_translator_and_may_leave_organisations_none_of_their_own() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let secret = "the-operators-translator-secret";
+    let own = json!({ "endpoint": "wss://own.example.com/calls" });
+
+    assert_eq!(
+        operator.get("/api/v1/operator/translator").await.body,
+        Value::Null
+    );
+    // The first time a secret is required.
+    let unsecured = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/translator",
+            json!({ "endpoint": "wss://translate.example.com/calls" }),
+        )
+        .await;
+    assert_eq!(
+        unsecured.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        unsecured.body
+    );
+    let stored = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/translator",
+            json!({ "endpoint": "wss://translate.example.com/calls", "secret": secret, "sample_rate": 8000 }),
+        )
+        .await;
+    assert_eq!(stored.status, StatusCode::OK, "{}", stored.body);
+    assert_eq!(stored.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(stored.body["has_secret"], true);
+    assert_eq!(stored.body["host"], "translate.example.com");
+    assert_eq!(stored.body["sample_rate"], 8000);
+    assert_eq!(stored.body["organisations_may_add_translators"], true);
+    assert!(!stored.body.to_string().contains(secret));
+
+    // The organisation sees only whether it may add its own: not where the operator's is.
+    let seen = office.get("/api/v1/translator").await;
+    assert_eq!(
+        seen.body["provided"],
+        json!({ "organisations_may_add_translators": true })
+    );
+    assert!(!seen.body.to_string().contains("translate.example.com"));
+    // Allowed, so it may set its own: the accepted twin of the refusal below.
+    let allowed = office.json("PUT", "/api/v1/translator", own.clone()).await;
+    assert_eq!(allowed.status, StatusCode::OK, "{}", allowed.body);
+
+    // The operator limits organisations to its own: the same request is refused with its own code.
+    let limited = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/translator",
+            json!({ "endpoint": "wss://translate.example.com/calls", "organisations_may_add_translators": false }),
+        )
+        .await;
+    assert_eq!(limited.status, StatusCode::OK, "{}", limited.body);
+    let refused = office.json("PUT", "/api/v1/translator", own.clone()).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    assert_eq!(error_code(&refused), "translators_provided_by_deployment");
+    assert_eq!(
+        office.get("/api/v1/translator").await.body["provided"],
+        json!({ "organisations_may_add_translators": false })
+    );
+    // Removing the one it has is never refused, and the operator's cannot go while it is the only one.
+    assert_eq!(
+        operator.delete("/api/v1/operator/translator").await.status,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        office.delete("/api/v1/translator").await.status,
+        StatusCode::NO_CONTENT
+    );
+
+    // The operator's routes are the operator's alone: an organisation's hostname has none.
+    assert_eq!(
+        office.get("/api/v1/operator/translator").await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        office.delete("/api/v1/operator/translator").await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        operator.get("/api/v1/operator/translator").await.body["endpoint"],
+        "wss://translate.example.com/calls",
+        "the positive control: the operator's own read answers"
+    );
+
+    let allowed = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/translator",
+            json!({ "endpoint": "wss://translate.example.com/calls", "organisations_may_add_translators": true }),
+        )
+        .await;
+    assert_eq!(allowed.status, StatusCode::OK, "{}", allowed.body);
+    assert_eq!(
+        operator.delete("/api/v1/operator/translator").await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert!(
+        office
+            .get("/api/v1/translator")
+            .await
+            .body
+            .get("provided")
+            .is_none()
+    );
+    let audit = operator
+        .get("/api/v1/operator/audit")
+        .await
+        .body
+        .to_string();
+    assert!(audit.contains("deployment_translator.set"), "{audit}");
+    assert!(audit.contains("deployment_translator.removed"), "{audit}");
+    assert!(!audit.contains(secret));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_person_and_an_administrator_set_the_language_spoken_on_a_call_apart_from_the_console_language()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let mut member = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+    let mut other = invite_and_join(&mut office, "kim@example.com", "Kim Doe", "member").await;
+    let people = office.get("/api/v1/users").await;
+    let id_of = |email: &str| -> String {
+        people.body["users"]
+            .as_array()
+            .expect("users")
+            .iter()
+            .find(|user| user["email"] == email)
+            .unwrap_or_else(|| panic!("no {email}: {}", people.body))["id"]
+            .as_str()
+            .expect("id")
+            .to_owned()
+    };
+    let sam = id_of("sam@example.com");
+    let kim = id_of("kim@example.com");
+
+    assert_eq!(
+        member.get("/api/v1/session").await.body["spoken_language"],
+        Value::Null
+    );
+    // The person sets their own, normalised, and it is shown beside (not instead of) the console language.
+    let chosen = member
+        .json(
+            "PUT",
+            "/api/v1/session/spoken-language",
+            json!({ "spoken_language": "nl-nl" }),
+        )
+        .await;
+    assert_eq!(chosen.status, StatusCode::OK, "{}", chosen.body);
+    assert_eq!(chosen.body["spoken_language"], "nl-NL");
+    let session = member.get("/api/v1/session").await;
+    assert_eq!(session.body["spoken_language"], "nl-NL");
+    assert_eq!(
+        session.body["locale"],
+        Value::Null,
+        "the console language is untouched"
+    );
+    let console = member
+        .json("PUT", "/api/v1/session/locale", json!({ "locale": "en" }))
+        .await;
+    assert_eq!(console.status, StatusCode::OK, "{}", console.body);
+    assert_eq!(
+        member.get("/api/v1/session").await.body["spoken_language"],
+        "nl-NL",
+        "choosing the console language leaves the spoken one alone"
+    );
+
+    // A tag outside the accepted subset is refused; a well-formed one is its accepted twin.
+    for bad in ["english", "en_GB", "en-GB-oxendict", "x-private", ""] {
+        let refused = member
+            .json(
+                "PUT",
+                "/api/v1/session/spoken-language",
+                json!({ "spoken_language": bad }),
+            )
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{bad:?}: {}",
+            refused.body
+        );
+    }
+    let good = member
+        .json(
+            "PUT",
+            "/api/v1/session/spoken-language",
+            json!({ "spoken_language": "zh-hant" }),
+        )
+        .await;
+    assert_eq!(good.body["spoken_language"], "zh-Hant");
+
+    // An administrator sets somebody else's; a member may not, and the same request by the administrator is
+    // its accepted twin.
+    let path = format!("/api/v1/users/{kim}/spoken-language");
+    let refused = member
+        .json("PUT", &path, json!({ "spoken_language": "fr" }))
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(error_code(&refused), "admin_only");
+    let by_administrator = office
+        .json("PUT", &path, json!({ "spoken_language": "fr" }))
+        .await;
+    assert_eq!(
+        by_administrator.status,
+        StatusCode::OK,
+        "{}",
+        by_administrator.body
+    );
+    assert_eq!(by_administrator.body["spoken_language"], "fr");
+    assert_eq!(
+        other.get("/api/v1/session").await.body["spoken_language"],
+        "fr"
+    );
+    let listed = office.get("/api/v1/users").await;
+    let language_of = |id: &str| {
+        listed.body["users"]
+            .as_array()
+            .expect("users")
+            .iter()
+            .find(|user| user["id"] == id)
+            .expect("user")["spoken_language"]
+            .clone()
+    };
+    assert_eq!(language_of(&sam), "zh-Hant");
+    assert_eq!(language_of(&kim), "fr");
+
+    // Cleared with null.
+    let cleared = office
+        .json(
+            "PUT",
+            &format!("/api/v1/users/{sam}/spoken-language"),
+            json!({ "spoken_language": null }),
+        )
+        .await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
+    assert_eq!(cleared.body["spoken_language"], Value::Null);
+    assert_eq!(
+        member.get("/api/v1/session").await.body["spoken_language"],
+        Value::Null
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// What the console reads of translators and spoken languages, pinned to `web/src/api/translators.fixture.json`:
+/// the console's tests read that same file, so the shape it is written against is the one this server emits.
+/// The two moments that differ from run to run are fixed. Regenerate with SIPHON_PBX_WRITE_FIXTURES=1.
+#[tokio::test]
+async fn the_translators_and_spoken_languages_are_the_shape_the_web_app_reads() {
+    fn fix(value: &mut Value) {
+        match value {
+            Value::Object(map) => {
+                for (key, inner) in map.iter_mut() {
+                    if key == "created_at" || key == "updated_at" {
+                        *inner = json!("2026-11-27T10:00:00Z");
+                    } else {
+                        fix(inner);
+                    }
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(fix),
+            _ => {}
+        }
+    }
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let mut member = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+    let sam = user_id(&mut office, "sam@example.com").await;
+
+    let nothing = office.get("/api/v1/translator").await.body;
+    let operators_nothing = operator.get("/api/v1/operator/translator").await.body;
+    let operators = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/translator",
+            json!({ "endpoint": "wss://operators-translate.example.com/calls", "secret": "the-operators-translator-secret", "sample_rate": 24000, "organisations_may_add_translators": false }),
+        )
+        .await
+        .body;
+    let limited = office.get("/api/v1/translator").await.body;
+    let refused = office
+        .json(
+            "PUT",
+            "/api/v1/translator",
+            json!({ "endpoint": "wss://own.example.com/calls" }),
+        )
+        .await
+        .body;
+    let allowed = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/translator",
+            json!({ "endpoint": "wss://operators-translate.example.com/calls", "organisations_may_add_translators": true }),
+        )
+        .await
+        .body;
+    let own = office
+        .json(
+            "PUT",
+            "/api/v1/translator",
+            json!({ "endpoint": "wss://own.example.com/calls", "secret": "the-organisations-translator-secret", "sample_rate": 48000 }),
+        )
+        .await
+        .body;
+    let set = office
+        .json(
+            "PUT",
+            &format!("/api/v1/users/{sam}/spoken-language"),
+            json!({ "spoken_language": "nl-nl" }),
+        )
+        .await
+        .body;
+    let session = member.get("/api/v1/session").await.body;
+    let mut served = json!({
+        "organisation_with_none": nothing,
+        "operator_with_none": operators_nothing,
+        "operator_translator": operators,
+        "organisation_limited_to_the_operators": limited,
+        "organisation_refused": refused,
+        "operator_allows_organisations": allowed,
+        "organisation_translator": own,
+        "user_with_a_spoken_language": set,
+        "member_session_spoken_language": session["spoken_language"],
+    });
+    fix(&mut served);
+    served["user_with_a_spoken_language"]["id"] = json!("00000000-0000-4000-8000-00000000000a");
+    let expected = format!("{}\n", serde_json::to_string_pretty(&served).expect("json"));
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api/translators.fixture.json");
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "web/src/api/translators.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+    );
     test.finish().await.expect("cleanup");
 }
