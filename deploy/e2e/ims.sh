@@ -25,6 +25,10 @@
 #   an originating call out              it leaves through the S-CSCF, not the flow's trunk, with the number
 #                                          in the IMS domain and the company number asserted (the outbound
 #                                          flow's caller-ID policy)
+#   a voice bot answering a handed-    its brief says `caller.asserted` is the P-Asserted-Identity number and
+#     over call                          `caller.number` the From's, which the caller wrote and which names
+#                                          someone else here; with no P-Asserted-Identity, or the identical
+#                                          INVITE from a source that is not the S-CSCF, the key is absent
 #   a served user nobody has bound       404 under `reject`; under `continue`, the INVITE goes back to the
 #                                          S-CSCF unchanged and the answer comes through
 #   third-party REGISTERs (5.4.1.7)      the S-CSCF's report of the user's mobile and desk phone shows in the
@@ -120,6 +124,9 @@ finish() {
   local status=$?
   if [ -n "${scscf_container:-}" ]; then
     docker rm --force "$scscf_container" >/dev/null 2>&1 || true
+  fi
+  if [ -n "${brief_bot_container:-}" ]; then
+    docker rm --force "$brief_bot_container" >/dev/null 2>&1 || true
   fi
   if [ -n "${pickup_caller_container:-}" ]; then
     docker rm --force "$pickup_caller_container" >/dev/null 2>&1 || true
@@ -415,6 +422,114 @@ hand_over isc_invite_uac.xml 200 +15550199 sip:+15550101@ims.example.test orig e
   sip:+15550101@ims.example.test "ims-out-$run@example.invalid" ||
   fail "the call out was not answered through the S-CSCF"
 leg_arrived "originating call out"
+
+step "a voice bot's brief on a handed-over call: the asserted caller, from the S-CSCF alone"
+# A terminating call for the colleague's IMS line reaches a flow that claims the line's number and hands the
+# call to a bot (an endpoint bot told whose call it is, `context: full`), which reads its brief the way
+# telephony.sh's stub does. The same call three ways, in this order, one bot connection each:
+#
+#   1. from the S-CSCF with a P-Asserted-Identity and a From the caller wrote that names someone else:
+#      `caller.asserted` is the asserted number and `caller.number` is still the From's. The positive control
+#      for the other two.
+#   2. from the S-CSCF with no P-Asserted-Identity: no `asserted` key at all.
+#   3. the identical INVITE as 1, headers and all, from a carrier's address that is not the S-CSCF: the
+#      P-Served-User counts for nothing, so no `asserted` key, while `caller.number` is still the From's.
+python_image="python:3.13-alpine@sha256:79e7a9b9ff1cbceff819f856fb374477792a5967759d94df266de7b7b4120e6f"
+bot_port=9101
+bot_secret="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+bot_id="$(api_call POST /voice-bots "$(jq -cn --arg endpoint "ws://$stack_address:$bot_port/stream" \
+  --arg secret "$bot_secret" '{name: "Assistant", endpoint: $endpoint, secret: $secret, context: "full"}')" |
+  jq -r .id)"
+[ -n "$bot_id" ] && [ "$bot_id" != null ] || fail "the voice bot was not configured"
+carrier_trunk="$(api_call POST /trunks "$(jq -cn --arg host "$stranger_address" '{
+  name: "Carrier that is not the S-CSCF",
+  direction: "outbound",
+  host: $host,
+  port: 5090,
+  transport: "udp",
+  authentication: "ip",
+  source_networks: [$host]
+}')" | jq -r .id)"
+[ -n "$carrier_trunk" ] && [ "$carrier_trunk" != null ] || fail "the carrier trunk was not created"
+publish_flow "$(jq -cn --arg bot "$bot_id" '{
+  name: "The colleague line, answered by a bot",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550102"]}},
+    {id: "ask", position: {x: 200, y: 0}, block: {type: "voice_bot", bot: $bot,
+      instructions: "Admit the caller by the identity the network asserted.", max_secs: 30}},
+    {id: "done", position: {x: 400, y: 0}, block: {type: "hang_up"}},
+    {id: "no-bot", position: {x: 400, y: 100}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "ask"},
+    {from: "ask", port: "completed", to: "done"},
+    {from: "ask", port: "unavailable", to: "no-bot"}
+  ]
+}')" >/dev/null
+cp "$here/stub_bot.py" "$work/scenarios/stub_bot.py"
+cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
+forged_from="sip:+15550199@ims.example.test"
+asserted_identity="sip:+15550142@ims.example.test"
+# brief_call <label> <source address> <media port> <P-Asserted-Identity line, or empty>
+brief_call() {
+  local label="$1" source="$2" media="$3" line="$4" log="$work/sipp-brief-$1.log"
+  if [ -n "$line" ]; then
+    sed -e 's|AS_ENTRY|<sip:[remote_ip]:[remote_port];lr>, |' -e "s|PAI_LINE|$line|" \
+      "$here/isc_invite_bot_uac.xml" >"$work/scenarios/brief-$label.xml"
+  else
+    sed -e 's|AS_ENTRY|<sip:[remote_ip]:[remote_port];lr>, |' -e '/PAI_LINE/d' \
+      "$here/isc_invite_bot_uac.xml" >"$work/scenarios/brief-$label.xml"
+  fi
+  docker run --rm $(sipp_network) --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf "/scenarios/brief-$label.xml" -i "$source" -p 5097 -mi "$source" -mp "$media" -s +15550102 \
+    -cid_str "ims-brief-$label-$run@example.invalid" -key from "$forged_from" \
+    -key served sip:+15550102@ims.example.test -key odi "e2ebrief$label" -key icid "icid-brief-$label" \
+    -key scscf "$scscf_address" -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$log" 2>&1
+}
+brief_bot_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" --volume "$work:/out" "$python_image" \
+  python /scenarios/stub_bot.py --host "$stack_address" --port "$bot_port" \
+  --pbx "http://$stack_address:8080" --secret "$bot_secret" \
+  --finish --listen-secs 4 --linger-secs 1 --calls 3 --result /out/bot-brief.json)"
+listening=""
+for _ in $(seq 40); do
+  if docker logs "$brief_bot_container" 2>&1 | grep "is listening on" >/dev/null; then
+    listening=1
+    break
+  fi
+  sleep 0.25
+done
+[ -n "$listening" ] || {
+  docker logs "$brief_bot_container" 2>&1 | tail -n 20 >&2
+  fail "the stub bot did not start listening"
+}
+brief_call asserted "$stack_address" 6097 "P-Asserted-Identity: <$asserted_identity>" || {
+  tail -n 40 "$work/sipp-brief-asserted.log" >&2
+  fail "the handed-over call was not served by the voice bot"
+}
+brief_call unasserted "$stack_address" 6098 "" || {
+  tail -n 40 "$work/sipp-brief-unasserted.log" >&2
+  fail "the handed-over call without a P-Asserted-Identity was not served by the voice bot"
+}
+brief_call untrusted "$stranger_address" 6099 "P-Asserted-Identity: <$asserted_identity>" || {
+  tail -n 40 "$work/sipp-brief-untrusted.log" >&2
+  fail "the same INVITE from a source that is not the S-CSCF was not served by the voice bot"
+}
+timeout 30 docker wait "$brief_bot_container" >/dev/null 2>&1 || true
+docker logs "$brief_bot_container" >"$work/bot-brief.log" 2>&1 || true
+docker rm --force "$brief_bot_container" >/dev/null 2>&1 || true
+[ -s "$work/bot-brief.json" ] || fail "the stub standing in for the bot wrote no summary"
+jq -e 'length == 3 and all(.brief.context.version == 1)' <"$work/bot-brief.json" >/dev/null ||
+  fail "the bot was not served three calls with a context: $(cat "$work/bot-brief.json")"
+jq -e --arg asserted "+15550142" --arg from "+15550199" '.[0].brief.context.caller
+  | .asserted == $asserted and .number == $from and .privacy == "none"' <"$work/bot-brief.json" >/dev/null ||
+  fail "a handed-over call's brief did not carry the asserted caller beside the From's: $(jq -c '.[0].brief.context.caller' <"$work/bot-brief.json")"
+jq -e '.[1].brief.context.caller | (has("asserted") | not) and .number == "+15550199"' \
+  <"$work/bot-brief.json" >/dev/null ||
+  fail "a handed-over call with no P-Asserted-Identity was told an asserted caller: $(jq -c '.[1].brief.context.caller' <"$work/bot-brief.json")"
+jq -e '.[2].brief.context.caller | (has("asserted") | not) and .number == "+15550199"' \
+  <"$work/bot-brief.json" >/dev/null ||
+  fail "a call from a source that is not the S-CSCF was told an asserted caller: $(jq -c '.[2].brief.context.caller' <"$work/bot-brief.json")"
 
 step "a served user nobody has bound, under reject: 404"
 hand_over isc_refused_uac.xml 404 +15550177 sip:+15550177@ims.example.test term e2eunknown \
