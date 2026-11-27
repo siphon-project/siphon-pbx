@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@xyflow/react": "12.11.6",
+    "jssip": "3.13.9",
     "react": "19.3.0",
     "react-dom": "19.3.0"
   },

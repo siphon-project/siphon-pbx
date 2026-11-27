@@ -7,6 +7,8 @@
 # the binary at compile time and is never committed.
 /web/node_modules
 /web/dist
+# The browser phone page the headless end-to-end test drives, built by deploy/e2e/browser.Dockerfile.
+/web/dist-browser-phone
 # Test-run reports the runner writes beside the sources.
 /web/.vitest
 # The MCP client the end-to-end check installs from its lockfile; CI only, never committed.
