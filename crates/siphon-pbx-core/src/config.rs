@@ -320,6 +320,10 @@ pub struct Config {
     /// an organisation to have hostnames of its own: Teams and the TLS proxy's settings.
     #[serde(default)]
     pub single_organisation: Option<String>,
+    /// The XCAP server for an IMS line's supplementary services (TS 24.623); see [`XcapConfig`]. Unset, as it
+    /// is by default, nothing is served.
+    #[serde(default)]
+    pub xcap: XcapConfig,
 }
 
 /// The proxies trusted to name the client, unless the deployment says otherwise: loopback, the RFC 1918
@@ -620,6 +624,111 @@ pub struct IscConfig {
     /// shape can be read: guessing would send every leg back to this server or drop the S-CSCF's entry.
     #[serde(default)]
     pub sip_address: Option<String>,
+}
+
+/// The XCAP server (RFC 4825, with the simservs document of TS 24.623) an IMS front-end reaches an IMS
+/// line's supplementary services through, on a listener of its own.
+///
+/// **Enabled exactly when [`XcapConfig::listen`] is set**, and then both of the others are required: a
+/// listener that trusts nobody, or one that authenticates nothing, would be one nobody could use or one
+/// anybody could. The listener is never the main one, so nothing here is reachable from the internet-facing
+/// side. See `docs/architecture.md` for the front-end's side of the contract.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct XcapConfig {
+    /// Where the XCAP server listens (`SIPHON_PBX_XCAP_LISTEN`). Every node serves it.
+    #[serde(default)]
+    pub listen: Option<SocketAddr>,
+    /// The addresses or networks the front-end connects from (`SIPHON_PBX_XCAP_TRUSTED_SOURCES`), as
+    /// `192.0.2.10` or `198.51.100.0/24`. A connection from anywhere else is refused before anything is
+    /// read. Required once `listen` is set.
+    #[serde(default)]
+    pub trusted_sources: Vec<String>,
+    /// A file holding the bearer token the front-end presents (`SIPHON_PBX_XCAP_TOKEN_FILE`). Required once
+    /// `listen` is set.
+    #[serde(default)]
+    pub token_file: Option<PathBuf>,
+}
+
+impl XcapConfig {
+    fn check(&self) -> Result<(), ConfigError> {
+        // Refused rather than dropped, like the cluster network: a source that did not parse and was
+        // dropped would leave the front-end refused, which reads as the server being broken, and a prefix
+        // of zero would trust the whole internet to assert identities.
+        for source in &self.trusted_sources {
+            if let Err(error) = crate::trunks::SourceNetwork::parse_deployment_network(source) {
+                return Err(ConfigError::Invalid(format!(
+                    "{}: {error}",
+                    environment::XCAP_TRUSTED_SOURCES
+                )));
+            }
+        }
+        if self.listen.is_none() {
+            // A setting that nothing reads is the shape a renamed variable takes: refuse it.
+            if !self.trusted_sources.is_empty() {
+                return Err(ConfigError::Invalid(format!(
+                    "{} is set but {} is not: nothing would be served",
+                    environment::XCAP_TRUSTED_SOURCES,
+                    environment::XCAP_LISTEN
+                )));
+            }
+            if self.token_file.is_some() {
+                return Err(ConfigError::Invalid(format!(
+                    "{} is set but {} is not: nothing would be served",
+                    environment::XCAP_TOKEN_FILE,
+                    environment::XCAP_LISTEN
+                )));
+            }
+            return Ok(());
+        }
+        if self.trusted_sources.is_empty() {
+            return Err(ConfigError::Invalid(format!(
+                "{} must name the networks the front-end connects from once {} is set",
+                environment::XCAP_TRUSTED_SOURCES,
+                environment::XCAP_LISTEN
+            )));
+        }
+        if self.token_file.is_none() {
+            return Err(ConfigError::Invalid(format!(
+                "{} must name the file holding the front-end's bearer token once {} is set",
+                environment::XCAP_TOKEN_FILE,
+                environment::XCAP_LISTEN
+            )));
+        }
+        Ok(())
+    }
+
+    /// The networks the front-end connects from, checked when the configuration was loaded. One that somehow
+    /// did not parse would trust nobody rather than somebody nobody named.
+    pub fn networks(&self) -> Vec<crate::trunks::SourceNetwork> {
+        self.trusted_sources
+            .iter()
+            .filter_map(|source| {
+                crate::trunks::SourceNetwork::parse_deployment_network(source).ok()
+            })
+            .collect()
+    }
+
+    /// The bearer token, read from `token_file` without surrounding whitespace; `None` when no file is
+    /// configured. Refused when empty or when it holds whitespace or anything that cannot be in a header.
+    pub fn token(&self) -> Result<Option<String>, ConfigError> {
+        let Some(path) = &self.token_file else {
+            return Ok(None);
+        };
+        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+            path: path.clone(),
+            source,
+        })?;
+        let token = text.trim();
+        if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Err(ConfigError::Invalid(format!(
+                "{}: {} does not hold a token: it must be one word of printable characters",
+                environment::XCAP_TOKEN_FILE,
+                path.display()
+            )));
+        }
+        Ok(Some(token.to_owned()))
+    }
 }
 
 /// Which destinations a remote announcement's endpoint may be at. See
@@ -997,6 +1106,7 @@ impl Default for Config {
             identity_providers: IdentityProvidersConfig::default(),
             trusted_proxies: default_trusted_proxies(),
             single_organisation: None,
+            xcap: XcapConfig::default(),
         }
     }
 }
@@ -1099,6 +1209,13 @@ pub mod environment {
     /// The TLS proxy's issuer, as Caddy reads it: `internal` is Caddy's own authority, anything else an ACME
     /// one. See `Config::certificate_issuer`.
     pub const CERTIFICATE_ISSUER: &str = "SIPHON_PBX_CERTIFICATE_ISSUER";
+    /// Where the XCAP server listens. Blank is unset. See `XcapConfig::listen`.
+    pub const XCAP_LISTEN: &str = "SIPHON_PBX_XCAP_LISTEN";
+    /// Comma-separated addresses or networks the XCAP front-end connects from. Blank is unset. See
+    /// `XcapConfig::trusted_sources`.
+    pub const XCAP_TRUSTED_SOURCES: &str = "SIPHON_PBX_XCAP_TRUSTED_SOURCES";
+    /// The file holding the XCAP front-end's bearer token. Blank is unset. See `XcapConfig::token_file`.
+    pub const XCAP_TOKEN_FILE: &str = "SIPHON_PBX_XCAP_TOKEN_FILE";
     /// Comma-separated addresses or networks the S-CSCFs send from. See `IscConfig::trusted_sources`.
     pub const ISC_TRUSTED_SOURCES: &str = "SIPHON_PBX_ISC_TRUSTED_SOURCES";
     /// `reject` or `continue`. See `IscConfig::unknown_served_user`.
@@ -1375,6 +1492,31 @@ impl Config {
                 .map(str::to_owned)
                 .collect();
         }
+        if let Some(listen) =
+            lookup(environment::XCAP_LISTEN).filter(|listen| !listen.trim().is_empty())
+        {
+            config.xcap.listen =
+                Some(
+                    listen
+                        .trim()
+                        .parse()
+                        .map_err(|error| ConfigError::Environment {
+                            variable: environment::XCAP_LISTEN,
+                            reason: format!("{error}"),
+                        })?,
+                );
+        }
+        if let Some(sources) = lookup(environment::XCAP_TRUSTED_SOURCES)
+            .as_deref()
+            .and_then(listed)
+        {
+            config.xcap.trusted_sources = sources;
+        }
+        if let Some(path) =
+            lookup(environment::XCAP_TOKEN_FILE).filter(|path| !path.trim().is_empty())
+        {
+            config.xcap.token_file = Some(PathBuf::from(path.trim()));
+        }
         // Blank is unset throughout: the compose layer passes each variable through, and an unset one
         // arrives as "". So a deployment without Teams, whose variables are all blank, keeps the defaults.
         if let Some(fqdn) =
@@ -1519,6 +1661,7 @@ impl Config {
             }
         }
         self.teams.check()?;
+        self.xcap.check()?;
         self.check_single_organisation()?;
         self.redis.check()?;
         // Refused rather than dropped, like a trusted source: a public range named by mistake must stop
@@ -1992,6 +2135,170 @@ mod tests {
                 other => panic!("{bad:?} should be refused, got {other:?}"),
             }
         }
+    }
+
+    fn xcap_environment(
+        listen: &str,
+        sources: &str,
+        token_file: &str,
+    ) -> impl Fn(&str) -> Option<String> + use<> {
+        let map: HashMap<String, String> = [
+            (environment::XCAP_LISTEN, listen),
+            (environment::XCAP_TRUSTED_SOURCES, sources),
+            (environment::XCAP_TOKEN_FILE, token_file),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect();
+        move |key| map.get(key).cloned()
+    }
+
+    fn refused_naming(result: Result<Config, ConfigError>, variable: &str) {
+        match result {
+            Err(error) => assert!(error.to_string().contains(variable), "{variable}: {error}"),
+            Ok(config) => panic!("should be refused naming {variable}, loaded {config:?}"),
+        }
+    }
+
+    #[test]
+    fn xcap_is_off_unless_a_listener_is_named_and_blank_variables_leave_it_off() {
+        let unset = Config::load(None, environment(&[])).expect("defaults");
+        assert_eq!(unset.xcap, XcapConfig::default());
+        // The compose layer passes every variable through, so an unset one arrives blank.
+        let blank = Config::load(None, xcap_environment("", "", "")).expect("blank");
+        assert_eq!(blank.xcap.listen, None);
+        // The positive control: all three, and it is on.
+        let on = Config::load(
+            None,
+            xcap_environment(
+                "0.0.0.0:8091",
+                " 198.51.100.0/24 , 203.0.113.7 ,",
+                "/run/secrets/xcap",
+            ),
+        )
+        .expect("xcap");
+        assert_eq!(on.xcap.listen, "0.0.0.0:8091".parse().ok());
+        assert_eq!(
+            on.xcap
+                .networks()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            vec!["198.51.100.0/24".to_owned(), "203.0.113.7/32".to_owned()]
+        );
+        assert_eq!(on.xcap.token_file, Some(PathBuf::from("/run/secrets/xcap")));
+    }
+
+    #[test]
+    fn a_listener_with_no_trusted_sources_or_no_token_file_is_refused_naming_the_variable() {
+        refused_naming(
+            Config::load(
+                None,
+                xcap_environment("0.0.0.0:8091", "", "/run/secrets/xcap"),
+            ),
+            environment::XCAP_TRUSTED_SOURCES,
+        );
+        refused_naming(
+            Config::load(
+                None,
+                xcap_environment("0.0.0.0:8091", " , ", "/run/secrets/xcap"),
+            ),
+            environment::XCAP_TRUSTED_SOURCES,
+        );
+        refused_naming(
+            Config::load(
+                None,
+                xcap_environment("0.0.0.0:8091", "198.51.100.0/24", ""),
+            ),
+            environment::XCAP_TOKEN_FILE,
+        );
+    }
+
+    #[test]
+    fn a_trusted_source_that_does_not_parse_or_holds_every_address_is_refused_naming_the_variable()
+    {
+        for bad in [
+            "not-a-network",
+            "0.0.0.0/0",
+            "::/0",
+            "198.51.100.1/24",
+            "198.51.100.0/24,not-a-network",
+        ] {
+            refused_naming(
+                Config::load(
+                    None,
+                    xcap_environment("0.0.0.0:8091", bad, "/run/secrets/xcap"),
+                ),
+                environment::XCAP_TRUSTED_SOURCES,
+            );
+        }
+    }
+
+    #[test]
+    fn a_listen_address_that_is_not_one_is_refused_naming_the_variable() {
+        refused_naming(
+            Config::load(
+                None,
+                xcap_environment("not-an-address", "198.51.100.0/24", "/run/secrets/xcap"),
+            ),
+            environment::XCAP_LISTEN,
+        );
+    }
+
+    #[test]
+    fn trusted_sources_or_a_token_file_without_a_listener_are_refused_rather_than_ignored() {
+        refused_naming(
+            Config::load(None, xcap_environment("", "198.51.100.0/24", "")),
+            environment::XCAP_TRUSTED_SOURCES,
+        );
+        refused_naming(
+            Config::load(None, xcap_environment("", "", "/run/secrets/xcap")),
+            environment::XCAP_TOKEN_FILE,
+        );
+    }
+
+    #[test]
+    fn xcap_settings_in_the_file_are_read_and_checked_like_the_environment() {
+        let on: Config = from_yaml(
+            "xcap:\n  listen: 0.0.0.0:8091\n  trusted_sources: [198.51.100.0/24]\n  token_file: /run/secrets/xcap\n",
+        )
+        .expect("parses");
+        assert!(on.check().is_ok());
+        let half: Config = from_yaml("xcap:\n  listen: 0.0.0.0:8091\n").expect("parses");
+        refused_naming(
+            half.check().map(|()| half.clone()),
+            environment::XCAP_TRUSTED_SOURCES,
+        );
+        assert!(from_yaml::<Config>("xcap:\n  unknown: 1\n").is_err());
+    }
+
+    #[test]
+    fn the_xcap_token_is_read_trimmed_and_an_empty_or_spaced_one_is_refused() {
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/xcap-token-test")
+            .join(std::process::id().to_string());
+        std::fs::create_dir_all(&directory).expect("directory");
+        let configured = |name: &str, text: &str| {
+            let path = directory.join(name);
+            std::fs::write(&path, text).expect("write");
+            XcapConfig {
+                token_file: Some(path),
+                ..XcapConfig::default()
+            }
+        };
+        assert_eq!(
+            configured("good", "3f9a0c5e7b1d\n").token().expect("token"),
+            Some("3f9a0c5e7b1d".to_owned())
+        );
+        assert!(configured("empty", "\n").token().is_err());
+        assert!(configured("spaced", "two words").token().is_err());
+        assert_eq!(XcapConfig::default().token().expect("none"), None);
+        let missing = XcapConfig {
+            token_file: Some(directory.join("missing")),
+            ..XcapConfig::default()
+        };
+        assert!(matches!(missing.token(), Err(ConfigError::Read { .. })));
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[test]

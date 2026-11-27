@@ -52,6 +52,17 @@
 #                                          the control, a re-INVITE that holds nothing, shows none at either end.
 #                                          On a call a flow answered (an IVR menu: one leg) the hold is answered
 #                                          200 recvonly by siphon-sip itself, the resume with no held direction
+#   XCAP (TS 24.623) on a listener of    a front-end stand-in sets a forward-always on an IMS line through the
+#     its own                             simservs document (GET, then PUT with If-Match), and the next call
+#                                          handed over for the line is diverted through the S-CSCF to that
+#                                          number (Diversion and History-Info, cause 302) and the organisation's
+#                                          API shows the forward; a stranger's asserted identity is 403 and an
+#                                          unsupported condition 409 with the ETag unmoved, and the next call
+#                                          still diverts; deleting the rule rings the line again. The same
+#                                          request from an untrusted source, without the token, or with an
+#                                          Origin header, beside the one that is served. The no-answer forward
+#                                          is not run here: it needs a stand-in that rings, is cancelled and
+#                                          then takes the diverted leg on the same port.
 #   siphon-pbx away                      the S-CSCF's INVITE is answered at once
 #                                          rather than left to hang, and once siphon-pbx is back the same
 #                                          call is served again
@@ -102,14 +113,34 @@ export SIPHON_PBX_MEDIA_PORT_MAX=$((media_base + 15))
 export PROMETHEUS_PORT="$stack_address:"
 export SIPHON_PBX_PUBLIC_URL=http://pbx.test:8080
 port=""
+# The XCAP listener is bound in the stack's namespace and published nowhere: a front-end stand-in reaches it from
+# its own source address, the only one the stack is told to trust, and 127.0.0.2 is a stranger to it too.
+xcap_port=8091
+xcap_source=127.0.0.5
 
 work="$(mktemp -d)"
 mkdir "$work/scenarios"
 operator_cookies="$work/operator-cookies"
 office_cookies="$work/office-cookies"
 
+# The XCAP listener is off unless asked for, so this run asks for it in a layer of its own, written here because
+# it names a token file of this run: the token is made now and mounted read-only into siphon-pbx.
+xcap_token="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+printf '%s\n' "$xcap_token" >"$work/xcap-token"
+chmod 644 "$work/xcap-token"
+cat >"$work/xcap.yml" <<LAYER
+services:
+  siphon-pbx:
+    environment:
+      SIPHON_PBX_XCAP_LISTEN: 127.0.0.1:$xcap_port
+      SIPHON_PBX_XCAP_TRUSTED_SOURCES: $xcap_source
+      SIPHON_PBX_XCAP_TOKEN_FILE: /xcap-token
+    volumes:
+      - $work/xcap-token:/xcap-token:ro
+LAYER
+
 layers=(-f "$deploy/docker-compose.yml" -f "$deploy/docker-compose.telephony.yml"
-  -f "$deploy/docker-compose.build.yml" -f "$deploy/docker-compose.telephony.build.yml")
+  -f "$deploy/docker-compose.build.yml" -f "$deploy/docker-compose.telephony.build.yml" -f "$work/xcap.yml")
 # The image goes by the project's name, for every service built here: image_override.py reads which those
 # are from the layers (see telephony.sh), so a service added to them cannot be left on the shared tag.
 image="siphon-pbx:$project"
@@ -720,29 +751,151 @@ step "a forward-always from an IMS line to an outside number: the diverted INVIT
 # The organisation has an outbound trunk (the unused carrier above), so a divert that left through a trunk
 # would never reach the S-CSCF stand-in and the step would fail; the diverted leg has to arrive there, with the
 # S-CSCF's Route, the caller the core asserted, the session's charging identifier, and the served user as the
-# diverting party (TS 24.604) with the cause an unconditional forward carries.
-api_call POST /extensions '{"number":"205","name":"Dock office","voicemail":false}' >/dev/null
-api_call POST /extensions '{"number":"206","name":"Stockroom","voicemail":false}' >/dev/null
-operator_call PUT "/operator/organisations/$organisation/ims-lines/205" \
-  '{"impu": "sip:+15550105@ims.example.test"}' >/dev/null
-operator_call PUT "/operator/organisations/$organisation/ims-lines/206" \
-  '{"impu": "sip:+15550106@ims.example.test"}' >/dev/null
-api_call PUT /extensions/205/forwarding '{"always":"+15550188"}' |
-  jq -e '.forwarding.always == "+15550188"' >/dev/null || fail "extension 205 would not forward to a number outside"
+# diverting party (TS 24.604) with the cause an unconditional forward carries. It uses extensions 207 and 208:
+# 205 is the menu line the hold step above created and claimed a flow for.
+api_call POST /extensions '{"number":"207","name":"Dock office","voicemail":false}' >/dev/null
+api_call POST /extensions '{"number":"208","name":"Stockroom","voicemail":false}' >/dev/null
+operator_call PUT "/operator/organisations/$organisation/ims-lines/207" \
+  '{"impu": "sip:+15550107@ims.example.test"}' >/dev/null
+operator_call PUT "/operator/organisations/$organisation/ims-lines/208" \
+  '{"impu": "sip:+15550108@ims.example.test"}' >/dev/null
+api_call PUT /extensions/207/forwarding '{"always":"+15550188"}' |
+  jq -e '.forwarding.always == "+15550188"' >/dev/null || fail "extension 207 would not forward to a number outside"
 expect_leg 'INVITE sip:\+15550188@ims\.example\.test;user=phone SIP/2\.0' e2efwd 'sip:\+15550142@ims\.example\.test' \
-  icid-e2efwd 'sip:\+15550142@ims\.example\.test' isc_scscf_uas.xml "" 'unconditional:302:\+15550105'
-hand_over isc_invite_uac.xml 200 +15550105 sip:+15550105@ims.example.test term e2efwd \
+  icid-e2efwd 'sip:\+15550142@ims\.example\.test' isc_scscf_uas.xml "" 'unconditional:302:\+15550107'
+hand_over isc_invite_uac.xml 200 +15550107 sip:+15550107@ims.example.test term e2efwd \
   sip:+15550142@ims.example.test "ims-forward-$run@example.invalid" ||
   fail "the forwarded call was not answered through the S-CSCF"
 leg_arrived "an IMS line's forward to a number outside"
 
 step "the control: an IMS line that forwards nothing is rung at its own identity, with no diversion"
-expect_leg 'INVITE sip:\+15550106@ims\.example\.test SIP/2\.0' e2enoforward 'sip:\+15550142@ims\.example\.test' \
+expect_leg 'INVITE sip:\+15550108@ims\.example\.test SIP/2\.0' e2enoforward 'sip:\+15550142@ims\.example\.test' \
   icid-e2enoforward 'sip:\+15550142@ims\.example\.test' isc_scscf_uas.xml "" none
-hand_over isc_invite_uac.xml 200 +15550106 sip:+15550106@ims.example.test term e2enoforward \
+hand_over isc_invite_uac.xml 200 +15550108 sip:+15550108@ims.example.test term e2enoforward \
   sip:+15550142@ims.example.test "ims-noforward-$run@example.invalid" ||
   fail "the call to a line that forwards nothing was not answered through the S-CSCF"
 leg_arrived "an IMS line that forwards nothing"
+
+step "XCAP: a front-end sets forward-always on an IMS line, and the next call is diverted through the S-CSCF"
+# The IMS front-end reaches the simservs document (TS 24.623) on the XCAP listener, from the one source the stack
+# trusts, with the shared token and the identities it asserts for the handset. Lines 209 and 210 are new, so no
+# flow or earlier step has a claim on them. xcap_request.py runs in the stack's namespace because the listener
+# is published nowhere.
+api_call POST /extensions '{"number":"209","name":"Front desk","voicemail":false}' >/dev/null
+api_call POST /extensions '{"number":"210","name":"Back office","voicemail":false}' >/dev/null
+operator_call PUT "/operator/organisations/$organisation/ims-lines/209" \
+  '{"impu": "sip:+15550109@ims.example.test"}' >/dev/null
+operator_call PUT "/operator/organisations/$organisation/ims-lines/210" \
+  '{"impu": "sip:+15550110@ims.example.test"}' >/dev/null
+cp "$here/xcap_request.py" "$work/scenarios/xcap_request.py"
+
+# xcap <xcap_request.py arguments>: one request from the front-end's address, printed as JSON.
+xcap() {
+  docker run --rm $(sipp_network) --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+    python -I /scenarios/xcap_request.py --port "$xcap_port" "$@"
+}
+# xcap_expect <status> <what it is> <xcap_request.py arguments>: the answer's status must be the one named;
+# the answer stays in $xcap_result for the checks that follow.
+xcap_expect() {
+  local expected="$1" label="$2"
+  shift 2
+  xcap_result="$(xcap "$@")" || fail "the XCAP client could not send: $label"
+  jq -e --argjson expected "$expected" '.status == $expected' <<<"$xcap_result" >/dev/null ||
+    fail "$label: expected $expected, got $(jq -c '{status, body}' <<<"$xcap_result")"
+}
+# xcap_uri <xui> [selector]: the document's URI, or a node's, each part percent-encoded once.
+xcap_uri() {
+  printf '/simservs.ngn.etsi.org/users/%s/simservs.xml' "$(jq -rn --arg value "$1" '$value | @uri')"
+  if [ -n "${2:-}" ]; then
+    printf '/~~/%s' "$(jq -rn --arg value "$2" '$value | @uri')"
+  fi
+}
+xui_209="sip:+15550109@ims.example.test"
+xui_210="sip:+15550110@ims.example.test"
+asserted_209='"sip:+15550109@ims.example.test", "tel:+15550109"'
+asserted_210='"sip:+15550110@ims.example.test", "tel:+15550110"'
+simservs_type="application/vnd.etsi.simservs+xml"
+rule_selector='simservs/communication-diversion/cp:ruleset/cp:rule[@id="always"]'
+# As the front-end sends it on every request: the source, the token and the asserted identities.
+front_end=(--source "$xcap_source" --token "$xcap_token" --asserted "$asserted_209")
+
+# The refusals first, each beside the request that is the same but for what is refused, the last of them.
+xcap_expect 403 "a request from a source the stack does not trust" \
+  --source "$stranger_address" --token "$xcap_token" --asserted "$asserted_209" GET "$(xcap_uri "$xui_209")"
+xcap_expect 401 "a request with no token" \
+  --source "$xcap_source" --asserted "$asserted_209" GET "$(xcap_uri "$xui_209")"
+jq -e '.headers["www-authenticate"] == "Bearer realm=\"xcap\""' <<<"$xcap_result" >/dev/null ||
+  fail "the 401 carries no challenge: $(jq -c .headers <<<"$xcap_result")"
+xcap_expect 403 "a request carrying an Origin header" "${front_end[@]}" \
+  --header "Origin: https://example.com" GET "$(xcap_uri "$xui_209")"
+xcap_expect 403 "another line's identity asserted on this line's document" \
+  --source "$xcap_source" --token "$xcap_token" --asserted "$asserted_210" GET "$(xcap_uri "$xui_209")"
+xcap_expect 404 "a path outside the users tree" "${front_end[@]}" GET /xcap-caps/global/index
+
+xcap_expect 200 "the document of the line the asserted identities name" "${front_end[@]}" \
+  GET "$(xcap_uri "$xui_209")"
+jq -e --arg type "$simservs_type" '.headers["content-type"] == $type and (.headers.etag | test("^\"[0-9a-f]{64}\"$"))' \
+  <<<"$xcap_result" >/dev/null || fail "the document came back with the wrong type or ETag: $(jq -c .headers <<<"$xcap_result")"
+etag_before="$(jq -r .headers.etag <<<"$xcap_result")"
+jq -e '.body | contains("<cp:rule ") | not' <<<"$xcap_result" >/dev/null ||
+  fail "a line that forwards nothing came with a rule: $(jq -r .body <<<"$xcap_result")"
+xcap_expect 200 "the control: the line's own document, on the second line's identities" \
+  --source "$xcap_source" --token "$xcap_token" --asserted "$asserted_210" GET "$(xcap_uri "$xui_210")"
+
+step "XCAP: forward-always written with If-Match, then a call handed over for the line is diverted"
+printf '%s' '<simservs xmlns="http://uri.etsi.org/ngn/params/xml/simservs/xcap" xmlns:cp="urn:ietf:params:xml:ns:common-policy"><communication-diversion active="true"><NoReplyTimer>20</NoReplyTimer><cp:ruleset><cp:rule id="always"><cp:conditions></cp:conditions><cp:actions><forward-to><target>tel:+15550166</target></forward-to></cp:actions></cp:rule></cp:ruleset></communication-diversion></simservs>' \
+  >"$work/scenarios/xcap-forward-always.xml"
+xcap_expect 412 "a write with a stale If-Match" "${front_end[@]}" --content-type "$simservs_type" \
+  --header 'If-Match: "0000"' --body-file /scenarios/xcap-forward-always.xml PUT "$(xcap_uri "$xui_209")"
+api_call GET /extensions | jq -e '.[] | select(.number == "209") | .forwarding.always == null' >/dev/null ||
+  fail "a write refused 412 still changed the line's forward"
+xcap_expect 200 "the write with the ETag the document had" "${front_end[@]}" --content-type "$simservs_type" \
+  --header "If-Match: $etag_before" --body-file /scenarios/xcap-forward-always.xml PUT "$(xcap_uri "$xui_209")"
+etag_after="$(jq -r .headers.etag <<<"$xcap_result")"
+[ "$etag_after" != "$etag_before" ] || fail "the write left the document's ETag where it was"
+api_call GET /extensions | jq -e '.[] | select(.number == "209") | .forwarding.always == "+15550166"' >/dev/null ||
+  fail "the organisation's API does not show the forward the front-end wrote"
+
+expect_leg 'INVITE sip:\+15550166@ims\.example\.test;user=phone SIP/2\.0' e2exfwd 'sip:\+15550142@ims\.example\.test' \
+  icid-e2exfwd 'sip:\+15550142@ims\.example\.test' isc_scscf_uas.xml "" 'unconditional:302:\+15550109'
+hand_over isc_invite_uac.xml 200 +15550109 sip:+15550109@ims.example.test term e2exfwd \
+  sip:+15550142@ims.example.test "ims-xcap-forward-$run@example.invalid" ||
+  fail "the call for the line the front-end set to forward was not diverted through the S-CSCF"
+leg_arrived "a forward the front-end wrote over XCAP"
+
+step "XCAP: a stranger's identity and an unsupported condition change nothing, and the next call still diverts"
+xcap_expect 403 "a stranger's asserted identity writing the line's document" \
+  --source "$xcap_source" --token "$xcap_token" --asserted "$asserted_210" --content-type "$simservs_type" \
+  --body-file /scenarios/xcap-forward-always.xml PUT "$(xcap_uri "$xui_209")"
+printf '%s' '<simservs xmlns="http://uri.etsi.org/ngn/params/xml/simservs/xcap" xmlns:cp="urn:ietf:params:xml:ns:common-policy"><communication-diversion active="true"><NoReplyTimer>20</NoReplyTimer><cp:ruleset><cp:rule id="roaming"><cp:conditions><roaming/></cp:conditions><cp:actions><forward-to><target>tel:+15550177</target></forward-to></cp:actions></cp:rule></cp:ruleset></communication-diversion></simservs>' \
+  >"$work/scenarios/xcap-unsupported.xml"
+xcap_expect 409 "a rule with a condition this server cannot keep" "${front_end[@]}" --content-type "$simservs_type" \
+  --body-file /scenarios/xcap-unsupported.xml PUT "$(xcap_uri "$xui_209")"
+jq -e '.headers["content-type"] == "application/xcap-error+xml" and (.body | contains("<cannot-insert phrase="))' \
+  <<<"$xcap_result" >/dev/null || fail "the 409 is not an xcap-error saying why: $(jq -c . <<<"$xcap_result")"
+xcap_expect 200 "the document after the refusals" "${front_end[@]}" GET "$(xcap_uri "$xui_209")"
+[ "$(jq -r .headers.etag <<<"$xcap_result")" = "$etag_after" ] ||
+  fail "a refused write moved the document's ETag"
+api_call GET /extensions | jq -e '.[] | select(.number == "209") | .forwarding.always == "+15550166"' >/dev/null ||
+  fail "a refused write changed the line's forward"
+expect_leg 'INVITE sip:\+15550166@ims\.example\.test;user=phone SIP/2\.0' e2exfwdagain 'sip:\+15550142@ims\.example\.test' \
+  icid-e2exfwdagain 'sip:\+15550142@ims\.example\.test' isc_scscf_uas.xml "" 'unconditional:302:\+15550109'
+hand_over isc_invite_uac.xml 200 +15550109 sip:+15550109@ims.example.test term e2exfwdagain \
+  sip:+15550142@ims.example.test "ims-xcap-forward-again-$run@example.invalid" ||
+  fail "after the refused writes the call was no longer diverted through the S-CSCF"
+leg_arrived "a forward that refused writes left alone"
+
+step "XCAP: the rule deleted, and the line rings itself again (the control for the diverted calls above)"
+xcap_expect 200 "the rule deleted" "${front_end[@]}" DELETE "$(xcap_uri "$xui_209" "$rule_selector")"
+api_call GET /extensions | jq -e '.[] | select(.number == "209") | .forwarding.always == null' >/dev/null ||
+  fail "deleting the rule left the line's forward in place"
+xcap_expect 404 "the rule deleted a second time" "${front_end[@]}" DELETE "$(xcap_uri "$xui_209" "$rule_selector")"
+expect_leg 'INVITE sip:\+15550109@ims\.example\.test SIP/2\.0' e2exfwdgone 'sip:\+15550142@ims\.example\.test' \
+  icid-e2exfwdgone 'sip:\+15550142@ims\.example\.test' isc_scscf_uas.xml "" none
+hand_over isc_invite_uac.xml 200 +15550109 sip:+15550109@ims.example.test term e2exfwdgone \
+  sip:+15550142@ims.example.test "ims-xcap-forward-gone-$run@example.invalid" ||
+  fail "with the rule deleted the call for the line was not rung at its own identity"
+leg_arrived "a line whose forward the front-end deleted"
 
 step "a served user nobody has bound, under reject: 404"
 hand_over isc_refused_uac.xml 404 +15550177 sip:+15550177@ims.example.test term e2eunknown \

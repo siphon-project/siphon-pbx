@@ -616,6 +616,30 @@ organisation's flows for them as a routing B2BUA (TS 24.229 §5.7.5).
   the flow diverts for the served user, with no extension in play); a colleague's extension with no IMS
   line still leaves by the flow's trunks, and a divert to a colleague is rung as it always was.
 
+- **Call forwarding over XCAP (TS 24.623).** An IMS front-end (an application server's Ut interface, in front
+  of the handsets) reads and writes the line's `simservs` document on a listener of its own,
+  `SIPHON_PBX_XCAP_LISTEN`, which every node serves and which is never the web listener (no host-site
+  resolution, no `X-Forwarded-For`, no UI). It serves
+  `/simservs.ngn.etsi.org/users/<XUI>/simservs.xml`, whole or by node selector (`/~~/`), and nothing else (the
+  `xcap-caps` and `global` trees are 404; deleting the whole document is 405). A request is checked in this order:
+  the connected address is in `SIPHON_PBX_XCAP_TRUSTED_SOURCES` (403), there is no `Origin` header (403), one
+  `Authorization: Bearer` carries the token of `SIPHON_PBX_XCAP_TOKEN_FILE` (401), exactly one
+  `X-3GPP-Asserted-Identity` parses as a comma-separated list of quoted SIP and tel URIs (403), and the XUI is one
+  of those identities and the identities bound to an IMS line name exactly one line (403 for none, or for two).
+  That line alone gives the organisation and the extension: a handset without an ISIM has a temporary public
+  identity as its XUI, bound to no line, and the set the front-end asserts carries the one that is.
+  `X-3GPP-Intended-Identity` is never read. The document is rendered from the extension's forward columns (see
+  `simservs::store`); a write the PBX cannot keep exactly as written is a 409 with `application/xcap-error+xml`
+  and a `phrase` saying why, and every write is logged (organisation, extension, change) with no audit row, as a
+  feature code's is not. Strong ETags are honoured with `If-Match` and `If-None-Match` (412, 304); bodies are
+  limited to 64 KiB.
+
+  What the front-end has to do, for this to be safe: authenticate the handset (GBA or an equivalent) and terminate
+  TLS itself; strip every 3GPP identity header the client sent and add exactly one `X-3GPP-Asserted-Identity`
+  carrying the whole implicit registration set; send the bearer token and no `Origin`; forward the method, path,
+  query, body and conditional headers unchanged; connect only from the agreed addresses, over a protected network;
+  and pass the statuses through unchanged, retrying no 409 or 412 and caching nothing.
+
 Not served on ISC yet: an extension with an IMS line is rung through the IMS only on a call an S-CSCF
 handed over (a call in over a trunk rings its phones registered here, and a forward from it to an outside
 number leaves by a trunk, there being no S-CSCF route to send it back through), and transfers, queues,

@@ -29,6 +29,7 @@ mod simulation;
 mod single_organisation;
 mod site;
 mod ui;
+mod xcap;
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -55,6 +56,9 @@ pub use routes::placed_calls::{ROUTES as ORGANISATION_TOKEN_ROUTES, TokenRoute};
 pub use session::{OPERATOR_COOKIE, SESSION_COOKIE};
 pub use sign_in_throttle::{SIGN_IN_FAILURES, SIGN_IN_WINDOW, SignInThrottle, TRACKED_ADDRESSES};
 pub use ui::ui_is_built;
+pub use xcap::{
+    ASSERTED_IDENTITY, MAX_BODY_BYTES as XCAP_MAX_BODY_BYTES, XcapState, router as xcap_router,
+};
 
 /// The header a changing request must carry, and its value.
 pub const REQUESTED_WITH: &str = "x-requested-with";

@@ -114,6 +114,14 @@ services:
       # The networks the other nodes send their SIP from, comma-separated CIDRs. Another node's signed hop
       # (ringing a phone registered here for a call that node owns) is acted on only from inside them.
       SIPHON_PBX_CLUSTER_NETWORK: ${SIPHON_PBX_CLUSTER_NETWORK:-}
+      # The XCAP server an IMS front-end changes an IMS line's call forwarding through (TS 24.623), on a
+      # listener of its own and never the web one. Unset (the default) nothing is served. Set the address, the
+      # networks the front-end connects from (comma-separated CIDRs) and the file holding its bearer token
+      # together: a listener without the other two is refused at start. Nothing here publishes the port; a
+      # deployment that sets it adds the port to the network the front-end reaches, and nowhere else.
+      SIPHON_PBX_XCAP_LISTEN: ${SIPHON_PBX_XCAP_LISTEN:-}
+      SIPHON_PBX_XCAP_TRUSTED_SOURCES: ${SIPHON_PBX_XCAP_TRUSTED_SOURCES:-}
+      SIPHON_PBX_XCAP_TOKEN_FILE: ${SIPHON_PBX_XCAP_TOKEN_FILE:-}
       # Private networks a voice bot may be reached on over plain ws://, comma-separated CIDRs inside
       # 10/8, 172.16/12, 192.168/16, 100.64/10 or fc00::/7. Unset (the default) a bot needs wss://, or
       # ws:// to loopback. A bot's address must then be an IP written out inside one of them, never a name.

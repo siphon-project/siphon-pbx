@@ -1393,6 +1393,26 @@ async fn serve(
         Some(address) => Some(serve_cluster(address, state.clone()).await?),
         None => None,
     };
+    // Every node serves the XCAP listener, so a front-end may reach any of them. A token file that is
+    // unreadable or malformed stops the process now, not at the first request.
+    let serving_xcap = match config.xcap.listen {
+        Some(address) => {
+            let token = config
+                .xcap
+                .token()
+                .map_err(|error| format!("cannot load the XCAP token: {error}"))?
+                .ok_or_else(|| {
+                    format!(
+                        "{} must name the file holding the XCAP token",
+                        siphon_pbx_core::config::environment::XCAP_TOKEN_FILE
+                    )
+                })?;
+            let state =
+                siphon_pbx_api::XcapState::new(database.clone(), &token, config.xcap.networks());
+            Some(serve_xcap(address, state).await?)
+        }
+        None => None,
+    };
     let collecting = match config.hep_listen {
         Some(address) => {
             capture::collect(
@@ -1453,6 +1473,9 @@ async fn serve(
     if let Some(serving_the_cluster) = serving_the_cluster {
         serving_the_cluster.abort();
     }
+    if let Some(serving_xcap) = serving_xcap {
+        serving_xcap.abort();
+    }
     heartbeat.abort();
     if let Some(owning_trunks) = owning_trunks {
         owning_trunks.abort();
@@ -1505,6 +1528,29 @@ async fn serve_cluster(
     Ok(tokio::spawn(async move {
         if let Err(error) = axum::serve(listener, siphon_pbx_api::cluster_router(state)).await {
             tracing::error!(%error, "the server for the other nodes failed");
+        }
+    }))
+}
+
+/// Serve the XCAP server for IMS lines' supplementary services, and nothing else, on its own address. It
+/// needs the connecting address, which is what the trusted sources are checked against.
+async fn serve_xcap(
+    address: std::net::SocketAddr,
+    state: siphon_pbx_api::XcapState,
+) -> Result<tokio::task::JoinHandle<()>, String> {
+    let listener = tokio::net::TcpListener::bind(address)
+        .await
+        .map_err(|error| format!("cannot listen for XCAP on {address}: {error}"))?;
+    tracing::info!("XCAP on {address}");
+    Ok(tokio::spawn(async move {
+        if let Err(error) = axum::serve(
+            listener,
+            siphon_pbx_api::xcap_router(state)
+                .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        {
+            tracing::error!(%error, "the XCAP server failed");
         }
     }))
 }

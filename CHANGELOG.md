@@ -8,6 +8,13 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **An XCAP server for an IMS line's call forwarding, on a listener of its own** (`SIPHON_PBX_XCAP_LISTEN`, with
+  `SIPHON_PBX_XCAP_TRUSTED_SOURCES` and `SIPHON_PBX_XCAP_TOKEN_FILE`, all required once it is set; unset serves
+  nothing). An IMS front-end reads and writes the line's `simservs` document (TS 24.623) at
+  `/simservs.ngn.etsi.org/users/<XUI>/simservs.xml`, whole or by node selector, with strong ETags, `If-Match` and
+  `If-None-Match`. A request is served only from a trusted network, with the bearer token and no `Origin`, and the
+  line is the one the asserted identities (`X-3GPP-Asserted-Identity`) name, which must include the XUI; a handset's
+  temporary identity works as the XUI. Anything the PBX cannot keep is a 409 with the reason in the error body.
 - **The no-answer time of a forward is 5 to 180 seconds, up from 120.** In the console, the API and the call itself;
   stored values are unchanged (migration 0118).
 - **A voice bot is told the caller the network asserted on a handed-over call.** The brief's `caller` gains an optional

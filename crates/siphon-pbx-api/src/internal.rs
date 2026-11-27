@@ -653,7 +653,7 @@ fn authorised(state: &AppState, headers: &HeaderMap) -> bool {
 }
 
 /// The token in the request's one `Authorization: Bearer` header.
-fn bearer(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
     let mut values = headers.get_all(header::AUTHORIZATION).iter();
     let value = values.next()?;
     if values.next().is_some() {

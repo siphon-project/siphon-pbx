@@ -34,6 +34,11 @@ variables only.
 - Default: none. Layers: none. Read by: siphon-pbx (the server and every one-shot command). On change:
   siphon-pbx restarts.
 
+### `SIPHON_PBX_IMAGE`
+The siphon-pbx image every compose service that runs it uses. Add `docker-compose.build.yml` to build it from the
+checkout instead.
+- Default: the published release the compose file names. Layers: base, telephony. Read by: Docker Compose.
+
 ### `SIPHON_PBX_LISTEN`
 The address and port of the HTTP server (the API and the web UI).
 - Default: `127.0.0.1:8080` in the binary; `0.0.0.0:8080` in `base`, and the internal address on port
@@ -773,6 +778,31 @@ What a call an S-CSCF hands over for a served user no organisation has bound bec
 `continue` (sent back to the S-CSCF unchanged).
 - Default: `reject`. Layers: telephony. Read by: siphon-pbx. On change: siphon-pbx restarts.
 
+## IMS (XCAP)
+
+The XCAP server an IMS front-end changes an IMS line's call forwarding through (RFC 4825, with the `simservs`
+document of TS 24.623). It is a listener of its own, never the web one, so nothing here is on the internet-facing
+side, and every node serves it. Unset, nothing is served. Setting the listener requires the other two settings:
+each of the three is refused, naming its variable, when the others are missing.
+
+### `SIPHON_PBX_XCAP_LISTEN`
+The address and port the XCAP server listens on. Nothing in the compose layers publishes it: a deployment that
+sets it publishes the port on the network its front-end reaches, and on no other.
+- Default: unset. Layers: base. Read by: siphon-pbx. On change: siphon-pbx restarts.
+
+### `SIPHON_PBX_XCAP_TRUSTED_SOURCES`
+The addresses or networks the front-end connects from, comma-separated. A connection from anywhere else is
+answered 403 before anything is read. Required once `SIPHON_PBX_XCAP_LISTEN` is set; an empty list, a network
+that does not parse, or one holding every address stops siphon-pbx at start. Set without the listener, it is
+refused rather than ignored.
+- Default: unset. Layers: base. Read by: siphon-pbx. On change: siphon-pbx restarts.
+
+### `SIPHON_PBX_XCAP_TOKEN_FILE`
+A file holding the bearer token the front-end presents on every request (one word of printable characters),
+compared in constant time. Required once `SIPHON_PBX_XCAP_LISTEN` is set. An unreadable or empty file stops
+siphon-pbx at start.
+- Default: unset. Layers: base. Read by: siphon-pbx. On change: siphon-pbx restarts.
+
 ## Branding, voice bot and operator tokens (one-shots)
 
 These are read by compose services that never start with `up`; each is run by name with
@@ -877,6 +907,11 @@ A Postgres URL for a role allowed to create databases, for the tests behind the 
 ### `SIPHON_PBX_WRITE_FIXTURES`
 Set, the contract tests rewrite the generated fixtures they compare against instead of failing.
 - Default: unset. Read by: `cargo test` (siphon-pbx-flow and siphon-pbx-api contract tests).
+
+### `SIPHON_PBX_SIMSERVS_XSD_DIR`
+The directory holding the ETSI simservs schema `simservs_xmllint` validates the rendered document against with
+`xmllint`. The schemas are not in the repository; without them the checks that need one print `NOT RUN` and pass.
+- Default: `tests/fixtures/simservs/xsd/` in the core crate. Read by: the core crate's tests.
 
 ### `SIPHON_PBX_E2E_PROJECT`
 The compose project name, and image tag, an end-to-end script uses, so runs can share a Docker host.
