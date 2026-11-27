@@ -264,6 +264,15 @@ pub trait Directory {
     /// the rest and forgot this would answer "no Teams user anywhere", and a call would then ring a desk
     /// address nobody registers at instead of the Teams user the extension belongs to.
     fn rings_teams(&self, extension: &ExtensionId) -> bool;
+    /// Whether the extension has an IMS line: its calls are carried by an IMS core, which also owns the
+    /// breakout for a call forwarded to a number outside. Such an extension's forward to a number needs no
+    /// trunk of the organisation's own, so the executor places it without one and the backend decides where
+    /// it leaves.
+    ///
+    /// Required rather than defaulted, for the reason [`Directory::number_plan`] is: a wrapper that forwarded
+    /// the rest and forgot this would answer "no IMS line anywhere", and every forward from one on a
+    /// deployment with no trunk would fail as unreachable.
+    fn extension_has_ims_line(&self, extension: &ExtensionId) -> bool;
     /// Whether the organisation lists this transfer destination. A voice block that narrows its bot to a
     /// name the organisation does not list is refused at publish.
     ///
@@ -434,6 +443,7 @@ pub struct StaticDirectory {
     /// Inverted so the derived default is the setting's own default: organisations may add bots.
     operator_bot_only: bool,
     teams_lines: BTreeSet<ExtensionId>,
+    ims_lines: BTreeSet<ExtensionId>,
     transfer_destinations: BTreeSet<TransferDestinationName>,
     announcement_endpoints: BTreeSet<AnnouncementEndpointId>,
     extension_outbound_caller_ids: BTreeMap<ExtensionId, String>,
@@ -583,6 +593,12 @@ impl StaticDirectory {
     /// Bind an extension to a Microsoft Teams user, so ringing it rings Teams.
     pub fn with_teams_line(mut self, extension: impl Into<ExtensionId>) -> Self {
         self.teams_lines.insert(extension.into());
+        self
+    }
+
+    /// Give an extension an IMS line.
+    pub fn with_ims_line(mut self, extension: impl Into<ExtensionId>) -> Self {
+        self.ims_lines.insert(extension.into());
         self
     }
 
@@ -744,6 +760,10 @@ impl Directory for StaticDirectory {
 
     fn rings_teams(&self, extension: &ExtensionId) -> bool {
         self.teams_lines.contains(extension)
+    }
+
+    fn extension_has_ims_line(&self, extension: &ExtensionId) -> bool {
+        self.ims_lines.contains(extension)
     }
 
     fn has_transfer_destination(&self, name: &TransferDestinationName) -> bool {

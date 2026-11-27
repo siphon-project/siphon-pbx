@@ -69,7 +69,7 @@ impl ImsSession {
     }
 
     /// The domain an IMS URI the PBX builds is written in.
-    fn domain(&self) -> &str {
+    pub fn domain(&self) -> &str {
         self.ims_domain
             .as_deref()
             .or_else(|| self.served_impu.split_once('@').map(|(_, host)| host))
@@ -170,6 +170,23 @@ impl ImsSession {
             p_asserted_identity: Some(presented),
             from: Some(from),
             headers,
+        }
+    }
+}
+
+impl ImsSession {
+    /// The leg that diverts the session to a number outside (TS 24.604, the PBX acting as the served
+    /// user's communication-diversion application server): `number` as a telephone-number URI in the IMS
+    /// domain, sent back through the S-CSCF, which with the BGCF owns the breakout.
+    ///
+    /// Who the far end is shown is the caller, not the diverting user. On a terminating session that is
+    /// the party the core asserted, exactly as [`ImsSession::ring_leg`] shows them (the diversion headers
+    /// the caller of this adds say whose call it was); on an originating one the caller is the served
+    /// user and the leg is a call out by them, [`ImsSession::outbound_leg`].
+    pub fn divert_leg(&self, number: &str, caller_id: &CallerId) -> ImsLeg {
+        match self.session_case {
+            SessionCase::Originating => self.outbound_leg(number, caller_id),
+            SessionCase::Terminating => self.ring_leg(&phone_uri(number, self.domain())),
         }
     }
 }
@@ -297,6 +314,42 @@ mod tests {
             Some("sip:anonymous@anonymous.invalid")
         );
         assert!(withheld.p_asserted_identity.is_some());
+    }
+
+    #[test]
+    fn a_terminating_divert_to_a_number_goes_back_through_the_s_cscf_showing_the_original_caller() {
+        let leg = session(SessionCase::Terminating, Some("ims.example.test"))
+            .divert_leg("+15550199", &CallerId::Caller);
+        assert_eq!(
+            leg,
+            ImsLeg {
+                uri: "sip:+15550199@ims.example.test;user=phone".to_owned(),
+                route: vec![ROUTE.to_owned()],
+                p_asserted_identity: Some("sip:+15550142@ims.example.test".to_owned()),
+                from: Some("sip:+15550142@ims.example.test".to_owned()),
+                headers: vec![charging()],
+            }
+        );
+    }
+
+    #[test]
+    fn an_originating_divert_to_a_number_is_the_served_users_call_out() {
+        let session = session(SessionCase::Originating, Some("ims.example.test"));
+        assert_eq!(
+            session.divert_leg("+15550199", &CallerId::Caller),
+            session.outbound_leg("+15550199", &CallerId::Caller)
+        );
+    }
+
+    #[test]
+    fn a_divert_for_a_caller_who_withheld_stays_withheld() {
+        let leg = withholding(SessionCase::Terminating).divert_leg("+15550199", &CallerId::Caller);
+        assert_eq!(leg.from.as_deref(), Some("sip:anonymous@anonymous.invalid"));
+        assert!(leg.headers.contains(&privacy_header()));
+        // The control: a caller who did not withhold is named.
+        let shown =
+            session(SessionCase::Terminating, None).divert_leg("+15550199", &CallerId::Caller);
+        assert!(!shown.headers.contains(&privacy_header()));
     }
 
     fn withholding(session_case: SessionCase) -> ImsSession {

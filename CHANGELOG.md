@@ -1293,6 +1293,12 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A forward from an IMS line to an outside number leaves through the S-CSCF, not a trunk.** On a call an S-CSCF handed
+  over, a divert to a number (the extension's forward always, busy or no answer, the feature codes that set them, or a
+  flow's Divert block) was refused when the organisation had no trunk, and otherwise left through one. It is now an IMS
+  leg: the number in the IMS domain with `user=phone`, the S-CSCF's Route, the asserted caller and the charging vector,
+  with `History-Info` and `Diversion` naming the served user as the diverting party (TS 24.604). A colleague's extension
+  with no IMS line still leaves by its trunk.
 - **A call to an IMS organisation's conference factory is continued unchanged instead of being run through its
   outbound flow.** A handset merging a three-way call INVITEs the network's conference factory URI, and with an outbound
   flow published the PBX rewrote its Request-URI into a dialled number, so the REFERs that followed to the focus were

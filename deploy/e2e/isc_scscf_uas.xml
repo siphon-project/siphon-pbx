@@ -19,6 +19,9 @@
     EXPECT_ICID            the charging identifier, so the session is charged once across its legs
     PRIVACY_CHECK          written by ims.sh: nothing, or a check that Privacy: id arrived (a caller who
                            asked to be withheld) or that no Privacy header did (one who did not)
+    DIVERSION_CHECK        written by ims.sh: nothing, or a check that the leg carries the diversion of a
+                           forward (Diversion with its reason, History-Info with its cause) or, for the
+                           control, that it carries neither
 
   A check that fails fails this SIPp's exit status, which the harness reads (phone_passed).
 -->
@@ -36,6 +39,7 @@
       <ereg regexp="icid-value=EXPECT_ICID" search_in="hdr" header="P-Charging-Vector:" check_it="true"
             assign_to="icid" />
       <!-- PRIVACY_CHECK -->
+      <!-- DIVERSION_CHECK -->
       <log message="leg back into the IMS: [$request_line] route [$route] asserted [$asserted] from [$from] [$icid]" />
     </action>
   </recv>

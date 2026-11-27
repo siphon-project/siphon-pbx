@@ -605,10 +605,21 @@ organisation's flows for them as a routing B2BUA (TS 24.229 §5.7.5).
   is connected, so the S-CSCF's default handling (`SESSION_CONTINUED`) reaches the user directly. Releases
   before siphon-sip 1.14.0 never answered it.
 
+- **Diverting to an outside number.** On a call an S-CSCF handed over, a divert to a number outside
+  leaves as an IMS leg too, never through a trunk: the number as `sip:<number>@<IMS domain>;user=phone`
+  through the S-CSCF's Route, the caller the core asserted, the session's charging vector, and the
+  diversion as the served user's application server (TS 24.604): `History-Info` with the cause (302
+  unconditional, 486 busy, 408 no answer) and `Diversion` with the served user as the diverting party.
+  It applies to the extension's forward always, busy and no answer, to the feature codes that set them
+  and to a flow's Divert block alike, and it needs no trunk, so an organisation that is IMS only can
+  forward to a mobile. The divert leaves through the IMS when the diverting extension has an IMS line (or
+  the flow diverts for the served user, with no extension in play); a colleague's extension with no IMS
+  line still leaves by the flow's trunks, and a divert to a colleague is rung as it always was.
+
 Not served on ISC yet: an extension with an IMS line is rung through the IMS only on a call an S-CSCF
-handed over (a call in over a trunk rings its phones registered here), a divert to an outside number
-still leaves through the flow's trunks, and transfers, queues, presence and voice AI are not wired for
-IMS lines. It needs siphon-sip with a route set on a `dial` and a `route` target.
+handed over (a call in over a trunk rings its phones registered here, and a forward from it to an outside
+number leaves by a trunk, there being no S-CSCF route to send it back through), and transfers, queues,
+presence and voice AI are not wired for IMS lines. It needs siphon-sip with a route set on a `dial` and a `route` target.
 
 ### With Microsoft Teams
 

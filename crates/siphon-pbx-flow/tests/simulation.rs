@@ -9636,6 +9636,80 @@ fn a_forward_to_a_number_with_no_trunk_to_go_out_through_is_not_placed() {
     assert!(diverts_commanded(&simulation).is_empty());
 }
 
+/// An IMS line's forward to a number leaves through the core, which owns the breakout, so an
+/// organisation with no trunk of its own still places it. The command carries no trunk: the backend
+/// settles the egress.
+#[test]
+fn an_ims_lines_forward_to_a_number_is_placed_although_the_organisation_has_no_trunk() {
+    for (reason, always, busy, no_answer, state) in [
+        (
+            DivertReason::Unconditional,
+            to_number("+15550188"),
+            None,
+            None,
+            PhoneState::Available,
+        ),
+        (
+            DivertReason::UserBusy,
+            None,
+            to_number("+15550188"),
+            None,
+            PhoneState::Busy,
+        ),
+        (
+            DivertReason::NoAnswer,
+            None,
+            None,
+            to_number("+15550188"),
+            PhoneState::Available,
+        ),
+    ] {
+        let directory = with_trunk()
+            .with_ims_line("201")
+            .with_forwarding("201", forwards(always, busy, no_answer, 20));
+        let scenario = Scenario {
+            outside: Some(OutsideAnswer::Answers { after_ms: 2_000 }),
+            ..with_phones(scenario(WEDNESDAY_1728), &[("201", phone(state, None))])
+        };
+        let simulation = run_with(ringing_201(), &directory, &scenario);
+        match commanded_divert(&simulation) {
+            Command::Divert {
+                diverting_number,
+                reason: seen,
+                target,
+                ..
+            } => {
+                assert_eq!(diverting_number, "201", "{reason:?}");
+                assert_eq!(seen, reason);
+                assert_eq!(
+                    target,
+                    DivertTo::Number {
+                        number: "+15550188".to_owned(),
+                        trunks: Vec::new(),
+                        caller_id: CallerId::Caller,
+                    },
+                    "{reason:?}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_forward_from_an_extension_with_no_ims_line_and_no_trunk_is_still_not_placed() {
+    let directory =
+        with_trunk().with_forwarding("201", forwards(to_number("+15550188"), None, None, 20));
+    let simulation = run_with(ringing_201(), &directory, &scenario(WEDNESDAY_1728));
+    assert!(diverts_commanded(&simulation).is_empty());
+    // And an IMS line on a different extension does not make 201 one.
+    let other = with_trunk()
+        .with_ims_line("202")
+        .with_forwarding("201", forwards(to_number("+15550188"), None, None, 20));
+    let simulation = run_with(ringing_201(), &other, &scenario(WEDNESDAY_1728));
+    assert!(diverts_commanded(&simulation).is_empty());
+}
+
 fn group_of_201_and_202() -> Arc<Flow> {
     let mut build = Build::new();
     build

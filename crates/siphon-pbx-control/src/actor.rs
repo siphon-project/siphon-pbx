@@ -3650,6 +3650,41 @@ impl Calling<'_> {
         }
     }
 
+    /// The session a divert to a number outside leaves through, and the identity it names as the diverting
+    /// party, when it leaves through the IMS: the call was handed over by an S-CSCF and the diverting party
+    /// is the user of an IMS line, or no extension at all (a flow's own divert, which acts for the served
+    /// user). A colleague's extension with no IMS line, or a call that did not come through the core,
+    /// leaves by a trunk as it always did. `Err` is an IMS line that could not be read, already logged.
+    async fn ims_divert_session(
+        &self,
+        diverting_number: &str,
+        services: &Services,
+        tenant: &TenantId,
+        directory: &StaticDirectory,
+    ) -> Result<Option<(ImsSession, String)>, ()> {
+        let Some(session) = self.ims.as_ref() else {
+            return Ok(None);
+        };
+        match services.resolver.ims_line(tenant, diverting_number).await {
+            Ok(Some(line)) => Ok(Some((session.clone(), line.impu))),
+            Ok(None) if directory.has_extension(&ExtensionId::from(diverting_number)) => Ok(None),
+            Ok(None) => Ok(Some((
+                session.clone(),
+                format!("sip:{diverting_number}@{}", session.domain()),
+            ))),
+            Err(error) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    %error,
+                    diverting_number,
+                    "an extension's IMS line could not be read to divert its call; taking the \
+                     divert's unreachable port rather than leaving through a trunk"
+                );
+                Err(())
+            }
+        }
+    }
+
     /// What to ring for each extension on a call an S-CSCF handed over: the extension's IMS line, back
     /// through the S-CSCF, where it has one, and its phone registered here otherwise — which needs the
     /// organisation's SIP domain, so an extension with neither is left out and said so.
@@ -4831,6 +4866,60 @@ impl Calling<'_> {
                     trunks,
                     caller_id,
                 } => {
+                    // A divert on a call an S-CSCF handed over, from the served user's IMS line, leaves
+                    // through the S-CSCF as an IMS leg (TS 24.604): the core and its BGCF own the breakout,
+                    // so the trunks of the organisation, which an IMS-only deployment may not have, are not
+                    // used. Anything else keeps leaving by a trunk.
+                    match self
+                        .ims_divert_session(&diverting_number, services, tenant, directory)
+                        .await
+                    {
+                        Ok(Some((session, diverting))) => {
+                            let domain = session.domain().to_owned();
+                            let mut leg = session.divert_leg(&number, &caller_id);
+                            let original = format!("sip:{original_number}@{domain}");
+                            leg.headers.extend(diversion::headers(
+                                &self.diverted,
+                                &diversion::Hop {
+                                    original: &original,
+                                    diverting: &diverting,
+                                    target: &leg.uri,
+                                    reason,
+                                    own_host: &domain,
+                                },
+                                // The core reads History-Info (RFC 7044) and a phone behind it may read
+                                // Diversion; there is no trunk with a setting of its own to follow.
+                                DiversionHeaders::Both,
+                            ));
+                            self.placing_a_dial(Dialling::Divert);
+                            let when_answered = self.when_answered();
+                            return match self
+                                .control
+                                .dial(
+                                    vec![RingTarget::Ims(leg)],
+                                    timeout_ms,
+                                    Vec::new(),
+                                    None,
+                                    when_answered,
+                                    self.caller_origin,
+                                )
+                                .await
+                            {
+                                Ok(()) => Step::Next,
+                                Err(error) => self
+                                    .divert_failed(command, error, executor, services, directory),
+                            };
+                        }
+                        Ok(None) => {}
+                        // Not a reason to send the call out of a trunk the IMS line is not meant to use.
+                        Err(()) => {
+                            return Step::Restart(executor.handle(
+                                services.clock.now(),
+                                Event::DivertUnavailable,
+                                directory,
+                            ));
+                        }
+                    }
                     // Unknown, each branch names our parties at the carrier instead, which is what the
                     // presented number already falls back to. Better than naming them nowhere.
                     let local_domain = match services.resolver.sip_domain(tenant).await {
@@ -10552,6 +10641,10 @@ pub(crate) mod tests {
         ims: Option<ImsSession>,
         /// Which extensions have an IMS line, and its public identity.
         ims_lines: Vec<(&'static str, &'static str)>,
+        /// What each of these extensions forwards its calls to, in the directory the call runs against.
+        forwardings: Vec<(&'static str, siphon_pbx_flow::directory::Forwarding)>,
+        /// The trunks a forward to a number outside may leave through. Empty is an organisation with none.
+        forwarding_trunks: Vec<&'static str>,
         /// What the call came through Microsoft Teams as, when the resolution says it did.
         teams: Option<crate::control::TeamsCaller>,
         /// Which extensions ring a Teams user, and that user's number. Both the directory snapshot the
@@ -10601,6 +10694,8 @@ pub(crate) mod tests {
                 live_flow_fails: false,
                 ims: None,
                 ims_lines: Vec::new(),
+                forwardings: Vec::new(),
+                forwarding_trunks: Vec::new(),
                 teams: None,
                 teams_lines: Vec::new(),
                 bot_context: BotContext::None,
@@ -10638,6 +10733,22 @@ pub(crate) mod tests {
             self
         }
 
+        /// This extension forwards its calls like this.
+        fn with_forwarding(
+            mut self,
+            extension: &'static str,
+            forwarding: siphon_pbx_flow::directory::Forwarding,
+        ) -> Self {
+            self.forwardings.push((extension, forwarding));
+            self
+        }
+
+        /// A forward to a number outside may leave through this trunk.
+        fn with_forwarding_trunk(mut self, trunk: &'static str) -> Self {
+            self.forwarding_trunks.push(trunk);
+            self
+        }
+
         /// The call came in from Microsoft Teams, for the organisation whose derived trunk this is.
         fn calling_from_teams(mut self) -> Self {
             self.caller = CallerOrigin::Elsewhere;
@@ -10672,6 +10783,24 @@ pub(crate) mod tests {
                 .iter()
                 .fold(directory(), |directory, (extension, _)| {
                     directory.with_teams_line(*extension)
+                });
+            let directory = self
+                .ims_lines
+                .iter()
+                .fold(directory, |directory, (extension, _)| {
+                    directory.with_ims_line(*extension)
+                });
+            let directory =
+                self.forwardings
+                    .iter()
+                    .fold(directory, |directory, (extension, forwarding)| {
+                        directory.with_forwarding(*extension, forwarding.clone())
+                    });
+            let directory = self
+                .forwarding_trunks
+                .iter()
+                .fold(directory, |directory, trunk| {
+                    directory.with_forwarding_trunk(*trunk)
                 });
             self.outbound_caller_ids
                 .iter()
@@ -20181,6 +20310,277 @@ pub(crate) mod tests {
                 "sip:202@office.test".to_owned()
             ]]
         );
+    }
+
+    // ── a divert from an IMS line to a number outside ───────────────────────────────────────────────
+
+    const OUTSIDE_NUMBER: &str = "+15550188";
+
+    fn forwarding(
+        always: Option<&str>,
+        busy: Option<&str>,
+        no_answer: Option<&str>,
+    ) -> siphon_pbx_flow::directory::Forwarding {
+        let to = |number: &str| siphon_pbx_flow::directory::ForwardTarget::Number {
+            number: number.to_owned(),
+        };
+        siphon_pbx_flow::directory::Forwarding {
+            always: always.map(to),
+            busy: busy.map(to),
+            no_answer: no_answer.map(to),
+            no_answer_seconds: 20,
+        }
+    }
+
+    /// Every `dial` the call made, as the targets it rang.
+    fn dials(finished: &Finished) -> Vec<Vec<RingTarget>> {
+        finished
+            .verbs
+            .iter()
+            .filter_map(|verb| match verb {
+                Verb::Dial(targets, ..) => Some(targets.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The IMS legs among every target rung, in order.
+    fn ims_legs(finished: &Finished) -> Vec<crate::control::ImsLeg> {
+        dials(finished)
+            .into_iter()
+            .flatten()
+            .filter_map(|target| match target {
+                RingTarget::Ims(leg) => Some(leg),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn header<'a>(leg: &'a crate::control::ImsLeg, name: &str) -> Option<&'a str> {
+        leg.headers
+            .iter()
+            .find(|(header, _)| header == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// A terminating call for 201, an IMS line, whose forwarding is `forwarding`: what it did.
+    async fn forwarded_from_an_ims_line(
+        resolver: FakeResolver,
+        forwarding: siphon_pbx_flow::directory::Forwarding,
+        ring: RingResult,
+    ) -> Finished {
+        run_call_with(
+            resolver
+                .handed_over_by_the_s_cscf(ims_session(SessionCase::Terminating))
+                .with_ims_lines(&[("201", SERVED_IMPU)])
+                .with_forwarding("201", forwarding),
+            handover(Some("+15550101")),
+            Plan {
+                ring: Some(ring),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await
+    }
+
+    fn outside_leg(finished: &Finished) -> crate::control::ImsLeg {
+        ims_legs(finished)
+            .into_iter()
+            .find(|leg| leg.uri.contains(OUTSIDE_NUMBER))
+            .unwrap_or_else(|| panic!("no leg to the outside number: {:?}", finished.verbs))
+    }
+
+    #[tokio::test]
+    async fn an_ims_lines_forward_always_to_a_number_leaves_through_the_s_cscf_not_a_trunk() {
+        // With a trunk available, so that the refusal to use it is a decision and not the absence of one;
+        // and with none, which is the IMS-only deployment this exists for.
+        for trunk in [Some("carrier"), None] {
+            let resolver = trunk.iter().fold(
+                FakeResolver::new(Lookup::Synthesised(auto_ring_flow_for("201"))),
+                |resolver, trunk| resolver.with_forwarding_trunk(trunk),
+            );
+            let finished = forwarded_from_an_ims_line(
+                resolver,
+                forwarding(Some(OUTSIDE_NUMBER), None, None),
+                RingResult::NoAnswer,
+            )
+            .await;
+            assert!(
+                finished.dials_out.is_empty(),
+                "{trunk:?}: the forward must not use a trunk: {:?}",
+                finished.dials_out
+            );
+            let leg = outside_leg(&finished);
+            assert_eq!(
+                leg.uri, "sip:+15550188@ims.example.test;user=phone",
+                "{trunk:?}"
+            );
+            assert_eq!(leg.route, vec![ISC_ROUTE.to_owned()], "{trunk:?}");
+            // The caller is the one the core asserted, and the charging vector is kept.
+            assert_eq!(leg.from.as_deref(), Some(CALLER_IMPU), "{trunk:?}");
+            assert_eq!(
+                leg.p_asserted_identity.as_deref(),
+                Some(CALLER_IMPU),
+                "{trunk:?}"
+            );
+            assert_eq!(header(&leg, "P-Charging-Vector"), Some("icid-value=abc123"));
+            // The served user is the diverting party, with the cause TS 24.604 gives an unconditional one.
+            assert_eq!(
+                header(&leg, "Diversion"),
+                Some("<sip:+15550101@ims.example.test>;reason=unconditional;counter=1"),
+                "{trunk:?}"
+            );
+            let history = header(&leg, "History-Info").expect("a History-Info");
+            assert!(history.contains("cause%3D302"), "{history}");
+            assert!(
+                history.contains("<sip:+15550101@ims.example.test"),
+                "{history}"
+            );
+            assert!(
+                history.ends_with("<sip:+15550188@ims.example.test;user=phone>;index=2"),
+                "{history}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ims_lines_busy_and_no_answer_forwards_leave_through_the_s_cscf_with_their_cause() {
+        let busy = forwarded_from_an_ims_line(
+            FakeResolver::new(Lookup::Synthesised(auto_ring_flow_for("201"))),
+            forwarding(None, Some(OUTSIDE_NUMBER), None),
+            RingResult::Busy,
+        )
+        .await;
+        let leg = outside_leg(&busy);
+        assert_eq!(
+            header(&leg, "Diversion"),
+            Some("<sip:+15550101@ims.example.test>;reason=user-busy;counter=1")
+        );
+        assert!(header(&leg, "History-Info").is_some_and(|h| h.contains("cause%3D486")));
+        assert!(busy.dials_out.is_empty(), "{:?}", busy.dials_out);
+
+        let unanswered = forwarded_from_an_ims_line(
+            FakeResolver::new(Lookup::Synthesised(auto_ring_flow_for("201"))),
+            forwarding(None, None, Some(OUTSIDE_NUMBER)),
+            RingResult::NoAnswer,
+        )
+        .await;
+        // The line was rung through the S-CSCF first, then the divert left the same way.
+        let legs = ims_legs(&unanswered);
+        assert_eq!(legs.first().map(|leg| leg.uri.as_str()), Some(SERVED_IMPU));
+        let leg = outside_leg(&unanswered);
+        assert_eq!(
+            header(&leg, "Diversion"),
+            Some("<sip:+15550101@ims.example.test>;reason=no-answer;counter=1")
+        );
+        assert!(header(&leg, "History-Info").is_some_and(|h| h.contains("cause%3D408")));
+        assert!(
+            unanswered.dials_out.is_empty(),
+            "{:?}",
+            unanswered.dials_out
+        );
+    }
+
+    #[tokio::test]
+    async fn a_flow_diverting_an_ims_call_to_a_number_leaves_through_the_s_cscf_too() {
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(divert_out_flow(
+                siphon_pbx_flow::model::DivertReason::Unconditional,
+            )))
+            .handed_over_by_the_s_cscf(ims_session(SessionCase::Terminating)),
+            handover(Some("+15550101")),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(finished.dials_out.is_empty(), "{:?}", finished.dials_out);
+        let leg = outside_leg(&finished);
+        assert_eq!(leg.route, vec![ISC_ROUTE.to_owned()]);
+        assert!(header(&leg, "History-Info").is_some());
+    }
+
+    /// The controls: nothing but an IMS line on a call the core handed over changes where a forward goes.
+    #[tokio::test]
+    async fn a_forward_from_an_extension_with_no_ims_line_still_leaves_by_its_trunk() {
+        // On a call the core handed over, for a colleague who is not on the IMS.
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Synthesised(auto_ring_flow_for("202")))
+                .handed_over_by_the_s_cscf(ims_session(SessionCase::Terminating))
+                .with_ims_lines(&[("201", SERVED_IMPU)])
+                .with_forwarding_trunk("carrier")
+                .with_forwarding("202", forwarding(Some(OUTSIDE_NUMBER), None, None)),
+            handover(Some("+15550101")),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.dials_out.len(), 1, "{:?}", finished.verbs);
+        assert!(
+            ims_legs(&finished)
+                .iter()
+                .all(|leg| !leg.uri.contains(OUTSIDE_NUMBER)),
+            "{:?}",
+            finished.verbs
+        );
+        // And an IMS line's own call that the core did NOT hand over (a phone registered here placed it)
+        // has no S-CSCF route to leave through, so it leaves by the trunk as before.
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Synthesised(auto_ring_flow_for("201")))
+                .with_ims_lines(&[("201", SERVED_IMPU)])
+                .with_forwarding_trunk("carrier")
+                .with_forwarding("201", forwarding(Some(OUTSIDE_NUMBER), None, None)),
+            handover(Some("201")),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.dials_out.len(), 1, "{:?}", finished.verbs);
+        assert!(ims_legs(&finished).is_empty(), "{:?}", finished.verbs);
+    }
+
+    #[tokio::test]
+    async fn an_ims_lines_forward_to_a_colleagues_ims_line_rings_that_line_as_before() {
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Synthesised(auto_ring_flow_for("201")))
+                .handed_over_by_the_s_cscf(ims_session(SessionCase::Terminating))
+                .with_ims_lines(&[("201", SERVED_IMPU), ("202", COLLEAGUE_IMPU)])
+                .with_forwarding(
+                    "201",
+                    siphon_pbx_flow::directory::Forwarding {
+                        always: Some(siphon_pbx_flow::directory::ForwardTarget::Extension {
+                            extension: ExtensionId::from("202"),
+                        }),
+                        busy: None,
+                        no_answer: None,
+                        no_answer_seconds: 20,
+                    },
+                ),
+            handover(Some("+15550101")),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let legs = ims_legs(&finished);
+        assert_eq!(
+            legs.iter().map(|leg| leg.uri.as_str()).collect::<Vec<_>>(),
+            [COLLEAGUE_IMPU],
+            "{:?}",
+            finished.verbs
+        );
+        assert!(finished.dials_out.is_empty());
     }
 
     #[tokio::test]

@@ -201,6 +201,18 @@ wait_until_connected() {
 expect_leg() {
   local template="${6:-isc_scscf_uas.xml}" scenario="$work/scenarios/isc_scscf_uas-$2.xml" from="${5:-$3}"
   local privacy_check=""
+  # An eighth argument says what the leg must carry for a diversion (a forward from an IMS line): `none` (neither
+  # Diversion nor History-Info arrived) or `<reason token>:<cause>:<diverting number, regex-escaped>`, the
+  # diverting party being the served user in the IMS domain.
+  local diversion_check=""
+  case "${8:-}" in
+    none) diversion_check='<ereg regexp="." search_in="hdr" header="Diversion:" check_it_inverse="true" assign_to="diversion" /> <ereg regexp="." search_in="hdr" header="History-Info:" check_it_inverse="true" assign_to="history" />' ;;
+    ?*:?*:?*)
+      local reason cause diverting
+      IFS=: read -r reason cause diverting <<<"$8"
+      diversion_check="<ereg regexp=\"sip:$diverting@ims\\.example\\.test>;reason=$reason\" search_in=\"hdr\" header=\"Diversion:\" check_it=\"true\" assign_to=\"diversion\" /> <ereg regexp=\"sip:$diverting@ims\\.example\\.test[^>]*cause%3D$cause\" search_in=\"hdr\" header=\"History-Info:\" check_it=\"true\" assign_to=\"history\" />"
+      ;;
+  esac
   case "${7:-}" in
     asked) privacy_check='<ereg regexp="^id" search_in="hdr" header="Privacy:" check_it="true" assign_to="privacy" />' ;;
     absent) privacy_check='<ereg regexp="." search_in="hdr" header="Privacy:" check_it_inverse="true" assign_to="privacy" />' ;;
@@ -210,6 +222,7 @@ expect_leg() {
   sed -e "s|EXPECT_REQUEST_LINE|${1//\\/\\\\}|" -e "s|EXPECT_ODI|$2|" \
     -e "s|EXPECT_ASSERTED|${3//\\/\\\\}|" -e "s|EXPECT_ICID|$4|" -e "s|EXPECT_FROM|${from//\\/\\\\}|" \
     -e "s|<!-- PRIVACY_CHECK -->|${privacy_check//|/\\|}|" \
+    -e "s|<!-- DIVERSION_CHECK -->|${diversion_check//\\/\\\\}|" \
     -e "s|REFUSAL_STATUS|${refusal:-486}|" \
     "$here/$template" >"$scenario"
   scscf_container="$(docker run --detach $(sipp_network) \
@@ -702,6 +715,34 @@ hand_over isc_refused_uac.xml 480 +15550104 sip:+15550104@ims.example.test term 
   sip:+15550142@ims.example.test "ims-unreach-$run@example.invalid" ||
   fail "an unreachable line's call did not end 480"
 leg_arrived "terminating ring refused unreachable"
+
+step "a forward-always from an IMS line to an outside number: the diverted INVITE goes through the S-CSCF"
+# The organisation has an outbound trunk (the unused carrier above), so a divert that left through a trunk
+# would never reach the S-CSCF stand-in and the step would fail; the diverted leg has to arrive there, with the
+# S-CSCF's Route, the caller the core asserted, the session's charging identifier, and the served user as the
+# diverting party (TS 24.604) with the cause an unconditional forward carries.
+api_call POST /extensions '{"number":"205","name":"Dock office","voicemail":false}' >/dev/null
+api_call POST /extensions '{"number":"206","name":"Stockroom","voicemail":false}' >/dev/null
+operator_call PUT "/operator/organisations/$organisation/ims-lines/205" \
+  '{"impu": "sip:+15550105@ims.example.test"}' >/dev/null
+operator_call PUT "/operator/organisations/$organisation/ims-lines/206" \
+  '{"impu": "sip:+15550106@ims.example.test"}' >/dev/null
+api_call PUT /extensions/205/forwarding '{"always":"+15550188"}' |
+  jq -e '.forwarding.always == "+15550188"' >/dev/null || fail "extension 205 would not forward to a number outside"
+expect_leg 'INVITE sip:\+15550188@ims\.example\.test;user=phone SIP/2\.0' e2efwd 'sip:\+15550142@ims\.example\.test' \
+  icid-e2efwd 'sip:\+15550142@ims\.example\.test' isc_scscf_uas.xml "" 'unconditional:302:\+15550105'
+hand_over isc_invite_uac.xml 200 +15550105 sip:+15550105@ims.example.test term e2efwd \
+  sip:+15550142@ims.example.test "ims-forward-$run@example.invalid" ||
+  fail "the forwarded call was not answered through the S-CSCF"
+leg_arrived "an IMS line's forward to a number outside"
+
+step "the control: an IMS line that forwards nothing is rung at its own identity, with no diversion"
+expect_leg 'INVITE sip:\+15550106@ims\.example\.test SIP/2\.0' e2enoforward 'sip:\+15550142@ims\.example\.test' \
+  icid-e2enoforward 'sip:\+15550142@ims\.example\.test' isc_scscf_uas.xml "" none
+hand_over isc_invite_uac.xml 200 +15550106 sip:+15550106@ims.example.test term e2enoforward \
+  sip:+15550142@ims.example.test "ims-noforward-$run@example.invalid" ||
+  fail "the call to a line that forwards nothing was not answered through the S-CSCF"
+leg_arrived "an IMS line that forwards nothing"
 
 step "a served user nobody has bound, under reject: 404"
 hand_over isc_refused_uac.xml 404 +15550177 sip:+15550177@ims.example.test term e2eunknown \

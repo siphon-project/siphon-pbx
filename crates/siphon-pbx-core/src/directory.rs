@@ -245,6 +245,11 @@ pub async fn load(
     for line in teams::list(database, tenant).await? {
         directory = directory.with_teams_line(line.extension);
     }
+    // Which extensions have an IMS line: a forward from one to a number outside leaves through the core,
+    // so it needs no trunk of the organisation's own.
+    for line in crate::ims_lines::list(database, tenant).await? {
+        directory = directory.with_ims_line(line.extension);
+    }
     // The names of the organisation's transfer destinations, never where they lead: a voice block narrows its
     // bot to some of them, and the validator checks it names only what the organisation lists.
     let connection = database.get().await?;

@@ -3364,7 +3364,10 @@ impl CallExecutor {
             }
             ForwardTarget::Number { number } => {
                 let trunks = directory.forwarding_trunks().to_vec();
-                if trunks.is_empty() {
+                // An IMS line's forward leaves through the core, whose BGCF owns the breakout, so it needs
+                // no trunk of the organisation's own. The command still carries the trunks there are: a
+                // call that did not come through the core (a phone registered here) leaves by them.
+                if trunks.is_empty() && !directory.extension_has_ims_line(from) {
                     self.exit(
                         &node,
                         refused_port,

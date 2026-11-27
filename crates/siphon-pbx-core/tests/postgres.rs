@@ -31448,6 +31448,63 @@ async fn the_directory_says_which_extensions_ring_a_teams_user() {
     test.finish().await.expect("cleanup");
 }
 
+/// **The directory a flow runs against knows which extensions have an IMS line**, from the organisation's
+/// own lines and nobody else's: a forward from one leaves through the core and needs no trunk.
+#[tokio::test]
+async fn the_directory_says_which_extensions_have_an_ims_line() {
+    use siphon_pbx_core::ims_lines::{self, NewImsLine};
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
+        .await
+        .expect("second organisation");
+    for (organisation, number) in [(&tenant, "251"), (&tenant, "252"), (&other, "252")] {
+        extensions::create(
+            database,
+            Actor::Operator(&operator),
+            organisation,
+            &NewExtension {
+                number: ExtensionId::from(number),
+                name: "Sam Carter".to_owned(),
+                voicemail: false,
+            },
+        )
+        .await
+        .expect("extension");
+    }
+    for (organisation, number, impu) in [
+        (&tenant, "251", "sip:+15550102@ims.example.test"),
+        (&other, "252", "sip:+15550103@ims.example.test"),
+    ] {
+        ims_lines::bind(
+            database,
+            &operator,
+            organisation,
+            number,
+            &NewImsLine {
+                impu: impu.to_owned(),
+                msisdn: None,
+                desk_impi: None,
+            },
+        )
+        .await
+        .expect("bind");
+    }
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    assert!(seen.extension_has_ims_line(&ExtensionId::from("251")));
+    // The controls: an extension of the same organisation with no line, and the other organisation's line.
+    assert!(!seen.extension_has_ims_line(&ExtensionId::from("252")));
+    let theirs = directory::load(database, &other, now())
+        .await
+        .expect("directory");
+    assert!(theirs.extension_has_ims_line(&ExtensionId::from("252")));
+    assert!(!theirs.extension_has_ims_line(&ExtensionId::from("251")));
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn an_organisation_is_created_with_its_dialling_plan_and_never_without_a_usable_one() {
     let (test, _tenant, _user) = set_up().await;

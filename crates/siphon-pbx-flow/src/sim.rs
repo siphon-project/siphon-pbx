@@ -1561,6 +1561,10 @@ impl Directory for ScenarioDirectory<'_> {
         self.inner.rings_teams(extension)
     }
 
+    fn extension_has_ims_line(&self, extension: &ExtensionId) -> bool {
+        self.inner.extension_has_ims_line(extension)
+    }
+
     fn has_transfer_destination(&self, name: &crate::ids::TransferDestinationName) -> bool {
         self.inner.has_transfer_destination(name)
     }
