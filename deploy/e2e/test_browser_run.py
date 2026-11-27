@@ -190,7 +190,7 @@ class Command(unittest.TestCase):
             url="http://127.0.0.1:1/",
             profile="/tmp/profile",
             tone="/tmp/tone.wav",
-            mappings=[("office.test", "172.18.0.5")],
+            mappings=[("office.test", "192.0.2.5")],
             spki="AAAA",
         )
         arguments.update(overrides)
@@ -216,8 +216,8 @@ class Command(unittest.TestCase):
         self.assertFalse([flag for flag in self.command(spki="") if "certificate" in flag])
 
     def test_it_resolves_the_organisations_name_to_the_proxy_and_no_other_name(self):
-        command = self.command(mappings=[("office.test", "172.18.0.5"), ("pbx.test", "172.18.0.5")])
-        self.assertIn("--host-resolver-rules=MAP office.test 172.18.0.5,MAP pbx.test 172.18.0.5", command)
+        command = self.command(mappings=[("office.test", "192.0.2.5"), ("pbx.test", "192.0.2.5")])
+        self.assertIn("--host-resolver-rules=MAP office.test 192.0.2.5,MAP pbx.test 192.0.2.5", command)
         self.assertFalse([flag for flag in self.command(mappings=[]) if "host-resolver" in flag])
 
 
