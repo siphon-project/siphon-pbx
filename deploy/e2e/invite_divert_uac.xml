@@ -41,6 +41,17 @@ a=rtpmap:0 PCMU/8000
   </send>
 
   <recv response="100" optional="true" />
+  <!--
+    The flow's divert block forwards a caller nobody has answered, so TS 24.604 has it told with 181 Call Is
+    Being Forwarded before the forwarded-to party's own ringing: required, and bare. The 181 names nobody, so
+    it carries neither History-Info nor Diversion, which belong to the leg that goes to the new party.
+  -->
+  <recv response="181">
+    <action>
+      <ereg regexp="." search_in="hdr" header="History-Info:" check_it_inverse="true" assign_to="history" />
+      <ereg regexp="." search_in="hdr" header="Diversion:" check_it_inverse="true" assign_to="diversion" />
+    </action>
+  </recv>
   <recv response="183" optional="true" />
   <recv response="180" optional="true" />
 

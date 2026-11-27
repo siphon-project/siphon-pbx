@@ -41,6 +41,14 @@ a=rtpmap:0 PCMU/8000
 
   <recv response="100" optional="true" />
   <recv response="180" optional="true" />
+  <!-- A forwarded call is told so with a bare 181 (TS 24.604); a call that is not never is. -->
+  <recv response="181" optional="true">
+    <action>
+      <ereg regexp="." search_in="hdr" header="History-Info:" check_it_inverse="true" assign_to="history" />
+      <ereg regexp="." search_in="hdr" header="Diversion:" check_it_inverse="true" assign_to="diversion" />
+    </action>
+  </recv>
+  <recv response="180" optional="true" />
   <recv response="180" optional="true" />
 
   <recv response="200" rtd="true" />

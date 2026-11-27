@@ -62,6 +62,10 @@ impl CallControl for Reattachable {
         let handle = self.handle();
         Box::pin(async move { handle.answer_anchored(caller).await })
     }
+    fn call_is_being_forwarded(&self) -> VerbFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move { handle.call_is_being_forwarded().await })
+    }
     fn ring(&self) -> VerbFuture<'_> {
         let handle = self.handle();
         Box::pin(async move { handle.ring().await })
@@ -252,6 +256,7 @@ mod tests {
             record_stop(recording_id: &str) -> VerbFuture<'_>;
             answer_anchored(caller: CallerOrigin) -> VerbFuture<'_>;
             ring() -> VerbFuture<'_>;
+            call_is_being_forwarded() -> VerbFuture<'_>;
             play(path: String) -> VerbFuture<'_>;
             play_looping(path: String) -> VerbFuture<'_>;
             stop() -> VerbFuture<'_>;

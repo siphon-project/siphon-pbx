@@ -211,6 +211,15 @@ pub trait CallControl: Send + Sync + 'static {
     /// leg behind is the ring-then-voicemail scenario in the telephony e2e, where the ring builds one,
     /// nobody answers, and the mailbox then answers the caller anchored.
     fn answer_anchored(&self, caller: CallerOrigin) -> VerbFuture<'_>;
+    /// Send `181 Call Is Being Forwarded` to the unanswered caller (RFC 3261 section 21.1.2, TS 24.604
+    /// section 4.5.2.6.1): the call it is ringing has been aimed at another party.
+    ///
+    /// siphon-sip's `progress` verb with `code: 181`, carrying no body and no header: what the caller is
+    /// told is that the call moved, never to whom, so a served user who withholds their identity cannot be
+    /// leaked by it. Sent only while the call is unanswered, and once per diversion, before the diverted
+    /// leg is placed so that no ringing of the new leg can overtake it. A refusal is logged by the caller
+    /// of this and does not stop the divert: the notification is informational and the call still moves.
+    fn call_is_being_forwarded(&self) -> VerbFuture<'_>;
     /// Send `180 Ringing` to the unanswered caller and nothing else: alerting, no early media, no answer.
     ///
     /// For a Prepare bot block, which keeps the caller ringing while a voice bot gets ready and answers

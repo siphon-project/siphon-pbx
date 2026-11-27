@@ -4896,6 +4896,7 @@ impl Calling<'_> {
                     let presented = self.presented_caller(&domain);
                     let mut headers = headers;
                     headers.extend(self.privacy_headers());
+                    self.tell_the_caller_it_is_being_forwarded().await;
                     match self
                         .control
                         .dial(
@@ -4957,6 +4958,7 @@ impl Calling<'_> {
                             ));
                             self.placing_a_dial(Dialling::Divert);
                             let when_answered = self.when_answered();
+                            self.tell_the_caller_it_is_being_forwarded().await;
                             return match self
                                 .control
                                 .dial(
@@ -5073,6 +5075,7 @@ impl Calling<'_> {
                     }
                     self.placing_a_dial(Dialling::Divert);
                     let when_answered = self.when_answered();
+                    self.tell_the_caller_it_is_being_forwarded().await;
                     match self
                         .control
                         .dial_out(legs, self.caller_origin, timeout_ms, when_answered)
@@ -7716,6 +7719,38 @@ impl Calling<'_> {
         }
     }
 
+    /// Tell the unanswered caller its call is being forwarded: `181 Call Is Being Forwarded` (RFC 3261
+    /// section 21.1.2, TS 24.604 section 4.5.2.6.1), sent once per diversion just before the diverted leg is
+    /// placed so that no ringing of that leg can reach the caller first.
+    ///
+    /// **Always sent, with no body and no header.** The served user's notify-caller setting is not
+    /// consulted: the PBX has no per-extension switch for it, and one that was accepted and ignored would
+    /// be a stub, so the simservs document may only say true. The 181 names nobody, so a served user who
+    /// withholds their identity cannot be revealed to the caller by it; History-Info and Diversion go
+    /// toward the diverted-to party only, never back.
+    ///
+    /// **A caller that is already answered cannot be sent one.** A flow that answered first (a prompt, an
+    /// IVR) has sent its 200, and a provisional response after a final one is not a response at all, so
+    /// nothing is sent and the divert goes on, which is what the validator's refusal of that flow shape
+    /// already expects. A refused 181 is logged and the divert goes on: the notice is informational and
+    /// the caller must still be connected to where the call is going.
+    async fn tell_the_caller_it_is_being_forwarded(&self) {
+        if self.answered {
+            tracing::debug!(
+                sip_call_id = self.sip_call_id,
+                "the caller is already answered, so a forward cannot be announced to it with a 181"
+            );
+            return;
+        }
+        if let Err(error) = self.control.call_is_being_forwarded().await {
+            tracing::error!(
+                sip_call_id = self.sip_call_id,
+                %error,
+                "the caller could not be sent 181 Call Is Being Forwarded; forwarding the call anyway"
+            );
+        }
+    }
+
     /// What a refused divert means for the call.
     ///
     /// Only a destination that is not there takes the unreachable port. Anything else the signalling
@@ -9067,6 +9102,8 @@ pub(crate) mod tests {
     enum Verb {
         /// A bare 180 Ringing to the unanswered caller.
         Ring,
+        /// A 181 Call Is Being Forwarded to the unanswered caller.
+        CallIsBeingForwarded,
         Record,
         /// Which recording was stopped. The id is carried because a call's recording has several parts
         /// and stopping the wrong one is the fault that would leave two running at once.
@@ -9212,6 +9249,8 @@ pub(crate) mod tests {
         answer: Option<VerbError>,
         /// How the `ring` verb (a bare 180) answers. `None` accepts it.
         ring_verb: Option<VerbError>,
+        /// How the `progress` verb carrying a 181 answers. `None` accepts it.
+        forwarding_notice: Option<VerbError>,
         /// What a voice bot does when a Prepare bot block tells it about the call.
         prepare: PrepareScript,
         play: Option<VerbError>,
@@ -9421,6 +9460,7 @@ pub(crate) mod tests {
 
     struct FakeControl {
         ring_verb: Result<(), VerbError>,
+        forwarding_notice: Result<(), VerbError>,
         record_start: Result<(), VerbError>,
         record_start_again: Option<VerbError>,
         /// How many recordings have been started on this call, so each gets an id of its own. Two parts
@@ -9505,6 +9545,7 @@ pub(crate) mod tests {
         fn new(events: mpsc::Sender<CallInput>, plan: &Plan) -> Self {
             Self {
                 ring_verb: plan.ring_verb.clone().map_or(Ok(()), Err),
+                forwarding_notice: plan.forwarding_notice.clone().map_or(Ok(()), Err),
                 record_start: plan.record_start.clone().map_or(Ok(()), Err),
                 record_start_again: plan.record_start_again.clone(),
                 record_starts: Mutex::new(0),
@@ -9779,6 +9820,11 @@ pub(crate) mod tests {
         fn answer_anchored(&self, caller: CallerOrigin) -> VerbFuture<'_> {
             self.record(Verb::Answer(caller));
             self.settle(self.answer.clone())
+        }
+
+        fn call_is_being_forwarded(&self) -> VerbFuture<'_> {
+            self.record(Verb::CallIsBeingForwarded);
+            self.settle(self.forwarding_notice.clone())
         }
 
         fn ring(&self) -> VerbFuture<'_> {
@@ -13848,6 +13894,9 @@ pub(crate) mod tests {
         }
         fn answer_anchored(&self, _caller: CallerOrigin) -> VerbFuture<'_> {
             self.did("answer")
+        }
+        fn call_is_being_forwarded(&self) -> VerbFuture<'_> {
+            self.did("call_is_being_forwarded")
         }
         fn ring(&self) -> VerbFuture<'_> {
             self.did("ring")
@@ -20672,6 +20721,232 @@ pub(crate) mod tests {
                 "{history}"
             );
         }
+    }
+
+    // ── 181 Call Is Being Forwarded ─────────────────────────────────────────────────────────────────
+
+    fn forwarding_notices(finished: &Finished) -> Vec<usize> {
+        finished
+            .verbs
+            .iter()
+            .enumerate()
+            .filter(|(_, verb)| matches!(verb, Verb::CallIsBeingForwarded))
+            .map(|(position, _)| position)
+            .collect()
+    }
+
+    fn dial_positions(finished: &Finished) -> Vec<usize> {
+        finished
+            .verbs
+            .iter()
+            .enumerate()
+            .filter(|(_, verb)| matches!(verb, Verb::Dial(..)))
+            .map(|(position, _)| position)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn forward_always_busy_and_no_answer_each_send_one_181_before_the_diverted_leg_is_placed()
+    {
+        for (forwarding, ring) in [
+            (
+                forwarding(Some(OUTSIDE_NUMBER), None, None),
+                RingResult::NoAnswer,
+            ),
+            (
+                forwarding(None, Some(OUTSIDE_NUMBER), None),
+                RingResult::Busy,
+            ),
+            (
+                forwarding(None, None, Some(OUTSIDE_NUMBER)),
+                RingResult::NoAnswer,
+            ),
+        ] {
+            let finished = forwarded_from_an_ims_line(
+                FakeResolver::new(Lookup::Synthesised(auto_ring_flow_for("201"))),
+                forwarding.clone(),
+                ring,
+            )
+            .await;
+            let notices = forwarding_notices(&finished);
+            assert_eq!(notices.len(), 1, "{forwarding:?}: {:?}", finished.verbs);
+            let diverted_leg = *dial_positions(&finished)
+                .last()
+                .unwrap_or_else(|| panic!("no leg placed: {:?}", finished.verbs));
+            assert!(
+                notices[0] < diverted_leg,
+                "{forwarding:?}: the 181 must precede the diverted leg: {:?}",
+                finished.verbs
+            );
+            // The busy and no-answer forwards ring the served user first; the 181 is not sent for that
+            // ring, only for the diversion that follows it.
+            if forwarding.always.is_none() {
+                assert!(
+                    dial_positions(&finished)[0] < notices[0],
+                    "{forwarding:?}: {:?}",
+                    finished.verbs
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_forward_to_a_colleague_sends_one_181_before_ringing_them() {
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Synthesised(auto_ring_flow_for("201"))).with_forwarding(
+                "201",
+                siphon_pbx_flow::directory::Forwarding {
+                    always: Some(siphon_pbx_flow::directory::ForwardTarget::Extension {
+                        extension: ExtensionId::from("202"),
+                    }),
+                    busy: None,
+                    no_answer: None,
+                    no_answer_seconds: 20,
+                },
+            ),
+            handover(Some("201")),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let notices = forwarding_notices(&finished);
+        assert_eq!(notices.len(), 1, "{:?}", finished.verbs);
+        assert!(
+            dial_positions(&finished)
+                .iter()
+                .all(|dial| notices[0] < *dial),
+            "{:?}",
+            finished.verbs
+        );
+    }
+
+    #[tokio::test]
+    async fn a_flow_divert_sends_one_181_before_the_diverted_leg() {
+        for flow in [
+            divert_to_extension_flow(),
+            divert_out_flow(siphon_pbx_flow::model::DivertReason::Unconditional),
+        ] {
+            let finished = run_call_with(
+                FakeResolver::new(Lookup::Live(flow)),
+                handover(Some("+15550100")),
+                Plan {
+                    ring: Some(RingResult::NoAnswer),
+                    ..Plan::default()
+                },
+                FakeHistory::default(),
+            )
+            .await;
+            let notices = forwarding_notices(&finished);
+            assert_eq!(notices.len(), 1, "{:?}", finished.verbs);
+            let placed = finished
+                .verbs
+                .iter()
+                .position(|verb| matches!(verb, Verb::Dial(..) | Verb::DialOut(..)))
+                .unwrap_or_else(|| panic!("no leg placed: {:?}", finished.verbs));
+            assert!(notices[0] < placed, "{:?}", finished.verbs);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_plain_ring_sends_no_181() {
+        // The positive control: the same dial verb and the same unanswered caller, with no diversion.
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(ring_flow())),
+            handover(Some(NUMBER)),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(
+            !dial_positions(&finished).is_empty(),
+            "{:?}",
+            finished.verbs
+        );
+        assert_eq!(forwarding_notices(&finished), Vec::<usize>::new());
+    }
+
+    #[tokio::test]
+    async fn a_caller_a_flow_already_answered_is_not_sent_a_181_and_the_divert_goes_on() {
+        let answered_first = flow(
+            vec![
+                node(
+                    "welcome",
+                    Block::Announcement(Announcement {
+                        prompt: PromptId::from("welcome"),
+                    }),
+                ),
+                node(
+                    "fwd",
+                    Block::Divert(siphon_pbx_flow::model::Divert {
+                        target: siphon_pbx_flow::model::DivertTarget::Extension(
+                            siphon_pbx_flow::model::DivertToExtension {
+                                extension: ExtensionId::from("204"),
+                            },
+                        ),
+                        reason: siphon_pbx_flow::model::DivertReason::Unconditional,
+                        ring_secs: 25,
+                    }),
+                ),
+                node("bye", Block::HangUp),
+            ],
+            vec![
+                edge("inbound", port::NEXT, "welcome"),
+                edge("welcome", port::NEXT, "fwd"),
+                edge("fwd", port::NO_ANSWER, "bye"),
+                edge("fwd", port::BUSY, "bye"),
+                edge("fwd", port::UNAVAILABLE, "bye"),
+            ],
+        );
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(answered_first)),
+            handover(Some("+15550100")),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(
+            finished
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::Answer(_))),
+            "the caller was answered first: {:?}",
+            finished.verbs
+        );
+        assert_eq!(forwarding_notices(&finished), Vec::<usize>::new());
+        assert!(
+            !dial_positions(&finished).is_empty(),
+            "{:?}",
+            finished.verbs
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_181_does_not_stop_the_divert() {
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(divert_to_extension_flow())),
+            handover(Some("+15550100")),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                forwarding_notice: Some(VerbError::Refused {
+                    code: "InvalidState".to_owned(),
+                    message: "no longer unanswered".to_owned(),
+                }),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(forwarding_notices(&finished).len(), 1);
+        assert_eq!(finished.dials, vec![vec!["sip:204@office.test".to_owned()]]);
     }
 
     #[tokio::test]

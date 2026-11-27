@@ -11,7 +11,7 @@
         <cp:actions>
           <forward-to>
             <target>0102</target>
-            <notify-caller>false</notify-caller>
+            <notify-caller>true</notify-caller>
             <reveal-identity-to-caller>false</reveal-identity-to-caller>
             <reveal-identity-to-target>true</reveal-identity-to-target>
             <notify-served-user>false</notify-served-user>

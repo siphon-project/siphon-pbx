@@ -14,6 +14,12 @@ All notable changes to siphon-pbx are documented here. The format follows
   `presentation-not-restricted`, which was refused with a 409 before). A call the extension places is anonymous (an
   anonymous From and `Privacy: id`, the real identity kept asserted for the trust domain) unless the call carries
   `Privacy: none`; an emergency call always presents. Migration 0119.
+- **A caller whose call is forwarded while it still rings is sent `181 Call Is Being Forwarded`** (RFC 3261 21.1.2,
+  TS 24.604), once per diversion and before the diverted leg is placed, for an extension's forward always, busy and
+  no-answer and for a flow's divert block. It is bare: no History-Info and no Diversion go back to the caller, so a
+  served user who withholds their identity is not named. A caller a flow already answered cannot be sent a provisional
+  response and gets none. It is not a per-user setting, so the XCAP `notify-caller` is now accepted as true (also the
+  default when absent) and refused as false; a handset's document that says true is no longer a 409.
 - **An XCAP server for an IMS line's call forwarding, on a listener of its own** (`SIPHON_PBX_XCAP_LISTEN`, with
   `SIPHON_PBX_XCAP_TRUSTED_SOURCES` and `SIPHON_PBX_XCAP_TOKEN_FILE`, all required once it is set; unset serves
   nothing). An IMS front-end reads and writes the line's `simservs` document (TS 24.623) at

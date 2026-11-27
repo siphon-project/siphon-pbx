@@ -321,6 +321,21 @@ hold_call() {
   scenario_source="$work/templated" hand_over "hold-$label.xml" 200 "$@"
 }
 
+# forwarded_call <label> <hand_over arguments after the scenario and the status>: a handed-over call whose caller
+# must be sent 181 Call Is Being Forwarded (TS 24.604) before the final response. isc_invite_uac.xml takes the 181
+# as optional, so every other step stays what it was; here it is required, and its bare shape (no History-Info,
+# no Diversion) is checked by the scenario either way.
+forwarded_call() {
+  local label="$1"
+  shift
+  mkdir -p "$work/templated"
+  sed -e 's|<recv response="181" optional="true">|<recv response="181">|' "$here/isc_invite_uac.xml" \
+    >"$work/templated/forwarded-$label.xml"
+  grep -q '<recv response="181">' "$work/templated/forwarded-$label.xml" ||
+    fail "the scenario for a forwarded call does not require the 181"
+  scenario_source="$work/templated" hand_over "forwarded-$label.xml" 200 "$@"
+}
+
 # upload_prompt <name> <wav file>: uploads a prompt as the organisation's administrator; prints its id.
 upload_prompt() {
   curl --silent --show-error --fail-with-body --cookie "$office_cookies" --cookie-jar "$office_cookies" \
@@ -768,7 +783,7 @@ api_call PUT /extensions/207/forwarding '{"always":"+15550188"}' |
   jq -e '.forwarding.always == "+15550188"' >/dev/null || fail "extension 207 would not forward to a number outside"
 expect_leg 'INVITE sip:\+15550188@ims\.example\.test;user=phone SIP/2\.0' e2efwd 'sip:\+15550142@ims\.example\.test' \
   icid-e2efwd 'sip:\+15550142@ims\.example\.test' isc_scscf_uas.xml "" 'unconditional:302:\+15550107'
-hand_over isc_invite_uac.xml 200 +15550107 sip:+15550107@ims.example.test term e2efwd \
+forwarded_call fwd +15550107 sip:+15550107@ims.example.test term e2efwd \
   sip:+15550142@ims.example.test "ims-forward-$run@example.invalid" ||
   fail "the forwarded call was not answered through the S-CSCF"
 leg_arrived "an IMS line's forward to a number outside"
@@ -848,7 +863,7 @@ xcap_expect 200 "the control: the line's own document, on the second line's iden
   --source "$xcap_source" --token "$xcap_token" --asserted "$asserted_210" GET "$(xcap_uri "$xui_210")"
 
 step "XCAP: forward-always written with If-Match, then a call handed over for the line is diverted"
-printf '%s' '<simservs xmlns="http://uri.etsi.org/ngn/params/xml/simservs/xcap" xmlns:cp="urn:ietf:params:xml:ns:common-policy"><communication-diversion active="true"><NoReplyTimer>20</NoReplyTimer><cp:ruleset><cp:rule id="always"><cp:conditions></cp:conditions><cp:actions><forward-to><target>tel:+15550166</target></forward-to></cp:actions></cp:rule></cp:ruleset></communication-diversion></simservs>' \
+printf '%s' '<simservs xmlns="http://uri.etsi.org/ngn/params/xml/simservs/xcap" xmlns:cp="urn:ietf:params:xml:ns:common-policy"><communication-diversion active="true"><NoReplyTimer>20</NoReplyTimer><cp:ruleset><cp:rule id="always"><cp:conditions></cp:conditions><cp:actions><forward-to><target>tel:+15550166</target><notify-caller>true</notify-caller></forward-to></cp:actions></cp:rule></cp:ruleset></communication-diversion></simservs>' \
   >"$work/scenarios/xcap-forward-always.xml"
 xcap_expect 412 "a write with a stale If-Match" "${front_end[@]}" --content-type "$simservs_type" \
   --header 'If-Match: "0000"' --body-file /scenarios/xcap-forward-always.xml PUT "$(xcap_uri "$xui_209")"
@@ -863,7 +878,7 @@ api_call GET /extensions | jq -e '.[] | select(.number == "209") | .forwarding.a
 
 expect_leg 'INVITE sip:\+15550166@ims\.example\.test;user=phone SIP/2\.0' e2exfwd 'sip:\+15550142@ims\.example\.test' \
   icid-e2exfwd 'sip:\+15550142@ims\.example\.test' isc_scscf_uas.xml "" 'unconditional:302:\+15550109'
-hand_over isc_invite_uac.xml 200 +15550109 sip:+15550109@ims.example.test term e2exfwd \
+forwarded_call xcap-fwd +15550109 sip:+15550109@ims.example.test term e2exfwd \
   sip:+15550142@ims.example.test "ims-xcap-forward-$run@example.invalid" ||
   fail "the call for the line the front-end set to forward was not diverted through the S-CSCF"
 leg_arrived "a forward the front-end wrote over XCAP"
@@ -874,6 +889,14 @@ xcap_expect 403 "a stranger's asserted identity writing the line's document" \
   --body-file /scenarios/xcap-forward-always.xml PUT "$(xcap_uri "$xui_209")"
 printf '%s' '<simservs xmlns="http://uri.etsi.org/ngn/params/xml/simservs/xcap" xmlns:cp="urn:ietf:params:xml:ns:common-policy"><communication-diversion active="true"><NoReplyTimer>20</NoReplyTimer><cp:ruleset><cp:rule id="roaming"><cp:conditions><roaming/></cp:conditions><cp:actions><forward-to><target>tel:+15550177</target></forward-to></cp:actions></cp:rule></cp:ruleset></communication-diversion></simservs>' \
   >"$work/scenarios/xcap-unsupported.xml"
+# notify-caller true is what a handset writes (and the TS 24.604 default), and is what the call above was
+# diverted under: the caller was sent its 181. False cannot be honoured, so it is refused and not kept.
+printf '%s' '<simservs xmlns="http://uri.etsi.org/ngn/params/xml/simservs/xcap" xmlns:cp="urn:ietf:params:xml:ns:common-policy"><communication-diversion active="true"><NoReplyTimer>20</NoReplyTimer><cp:ruleset><cp:rule id="always"><cp:conditions></cp:conditions><cp:actions><forward-to><target>tel:+15550177</target><notify-caller>false</notify-caller></forward-to></cp:actions></cp:rule></cp:ruleset></communication-diversion></simservs>' \
+  >"$work/scenarios/xcap-notify-false.xml"
+xcap_expect 409 "a rule that asks for the caller not to be notified" "${front_end[@]}" --content-type "$simservs_type" \
+  --body-file /scenarios/xcap-notify-false.xml PUT "$(xcap_uri "$xui_209")"
+jq -e '.body | contains("notify-caller")' <<<"$xcap_result" >/dev/null ||
+  fail "the 409 does not name notify-caller: $(jq -c . <<<"$xcap_result")"
 xcap_expect 409 "a rule with a condition this server cannot keep" "${front_end[@]}" --content-type "$simservs_type" \
   --body-file /scenarios/xcap-unsupported.xml PUT "$(xcap_uri "$xui_209")"
 jq -e '.headers["content-type"] == "application/xcap-error+xml" and (.body | contains("<cannot-insert phrase="))' \
@@ -885,7 +908,7 @@ api_call GET /extensions | jq -e '.[] | select(.number == "209") | .forwarding.a
   fail "a refused write changed the line's forward"
 expect_leg 'INVITE sip:\+15550166@ims\.example\.test;user=phone SIP/2\.0' e2exfwdagain 'sip:\+15550142@ims\.example\.test' \
   icid-e2exfwdagain 'sip:\+15550142@ims\.example\.test' isc_scscf_uas.xml "" 'unconditional:302:\+15550109'
-hand_over isc_invite_uac.xml 200 +15550109 sip:+15550109@ims.example.test term e2exfwdagain \
+forwarded_call xcap-fwd-again +15550109 sip:+15550109@ims.example.test term e2exfwdagain \
   sip:+15550142@ims.example.test "ims-xcap-forward-again-$run@example.invalid" ||
   fail "after the refused writes the call was no longer diverted through the S-CSCF"
 leg_arrived "a forward that refused writes left alone"

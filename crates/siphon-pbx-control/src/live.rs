@@ -160,6 +160,19 @@ impl CallControl for LiveCall {
                 .map_err(verb_error)
         })
     }
+    fn call_is_being_forwarded(&self) -> VerbFuture<'_> {
+        Box::pin(async move {
+            self.call
+                .command(
+                    "progress",
+                    forwarding_notice_arguments(self.caller_contact_host()),
+                )
+                .await
+                .map(|_reply| ())
+                .map_err(verb_error)
+        })
+    }
+
     fn ring(&self) -> VerbFuture<'_> {
         Box::pin(async move {
             self.call
@@ -1628,6 +1641,19 @@ fn answer_arguments(
 
 /// The `ring` arguments: a bare 180, naming the Contact host the caller is shown when it came through
 /// Teams or is another node's hop, exactly as [`answer_arguments`] does for the answer that follows.
+/// The `progress` arguments of a `181 Call Is Being Forwarded`: the code and its phrase, never a body
+/// (it is not early media) and never a header (the caller is not told to whom).
+fn forwarding_notice_arguments(contact_host: Option<&str>) -> serde_json::Value {
+    let mut arguments = serde_json::json!({
+        "code": 181,
+        "reason": "Call Is Being Forwarded",
+    });
+    if let Some(host) = contact_host {
+        arguments["contact_host"] = serde_json::json!(host);
+    }
+    arguments
+}
+
 fn ring_verb_arguments(contact_host: Option<&str>) -> serde_json::Value {
     let mut arguments = serde_json::json!({});
     if let Some(host) = contact_host {
@@ -2796,6 +2822,22 @@ mod tests {
         assert_eq!(
             answer_arguments("anchor", None, Some("sbc.example.com"))["contact_host"],
             ring_verb_arguments(Some("sbc.example.com"))["contact_host"]
+        );
+    }
+
+    #[test]
+    fn a_forwarding_notice_is_a_bodyless_headerless_181_so_it_cannot_name_anyone() {
+        // Compared as text against literals: siphon-sip's `progress` takes `headers`, `body` and `anchor`,
+        // and none of them is sent. A 181 with a History-Info or Diversion header would tell the caller
+        // who the call went to, which a served user who withholds their identity must not do.
+        assert_eq!(
+            serde_json::to_string(&forwarding_notice_arguments(None)).expect("json"),
+            r#"{"code":181,"reason":"Call Is Being Forwarded"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&forwarding_notice_arguments(Some("sbc.example.com")))
+                .expect("json"),
+            r#"{"code":181,"contact_host":"sbc.example.com","reason":"Call Is Being Forwarded"}"#
         );
     }
 

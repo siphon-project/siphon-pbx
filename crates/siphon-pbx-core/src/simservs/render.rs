@@ -288,7 +288,7 @@ mod tests {
     <s:NoReplyTimer> 025 </s:NoReplyTimer>
     <ruleset xmlns="urn:ietf:params:xml:ns:common-policy">
       <rule id="busy-rule"><conditions><s:media>audio</s:media><s:busy/></conditions>
-        <actions><s:forward-to><s:notify-caller>0</s:notify-caller><s:target>
+        <actions><s:forward-to><s:notify-caller>1</s:notify-caller><s:target>
           sip:+15550101@pbx.example.test;user=phone
         </s:target></s:forward-to></actions></rule>
       <rule id="always"><conditions><s:rule-deactivated/></conditions>
@@ -350,7 +350,7 @@ mod tests {
                 "flag off its fixed value",
                 base.replacen(
                     "<target>tel:+15550100</target>",
-                    "<target>tel:+15550100</target><notify-caller>true</notify-caller>",
+                    "<target>tel:+15550100</target><notify-caller>false</notify-caller>",
                     1,
                 ),
             ),

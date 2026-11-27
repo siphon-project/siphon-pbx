@@ -43,8 +43,10 @@ pub const NO_REPLY_TIMER_DEFAULT_SECONDS: u32 = 20;
 ///
 /// Read off what a divert sends (`siphon-pbx-control`'s `diversion` module and the divert legs):
 ///
-/// - `notify-caller` is false: the PBX sends the caller nothing about the diversion (no 181 and no
-///   forwarding indication), the call just goes on.
+/// - `notify-caller` is true, which is also the TS 24.604 default: the PBX sends an unanswered caller
+///   `181 Call Is Being Forwarded` once per diversion (and nothing at all to a caller a flow has already
+///   answered, which cannot be sent a provisional response). It cannot be switched off per user, so false
+///   is refused rather than accepted and ignored.
 /// - `reveal-identity-to-target` is true: the diverted leg carries `History-Info` and `Diversion` naming
 ///   the diverting user and the reason, so the target learns whose call it is.
 /// - `reveal-identity-to-caller` is false: nothing about the target or the served user is added for the
@@ -55,7 +57,7 @@ pub const NO_REPLY_TIMER_DEFAULT_SECONDS: u32 = 20;
 /// The TS 24.604 default of each element is not stated here: it is not known with certainty, which is why
 /// the only thing a document can say is the value the PBX has.
 pub const FIXED_FLAGS: [(&str, bool); 5] = [
-    ("notify-caller", false),
+    ("notify-caller", true),
     ("reveal-identity-to-caller", false),
     ("reveal-identity-to-target", true),
     ("notify-served-user", false),
@@ -1072,7 +1074,7 @@ mod tests {
     #[test]
     fn the_flags_are_accepted_at_their_fixed_values_and_absent_alike() {
         let at_fixed = rule_with_flags(
-            "<notify-caller>false</notify-caller><reveal-identity-to-caller>false</reveal-identity-to-caller><reveal-identity-to-target>1</reveal-identity-to-target><notify-served-user>false</notify-served-user><notify-served-user-on-outbound-call>false</notify-served-user-on-outbound-call>",
+            "<notify-caller>true</notify-caller><reveal-identity-to-caller>false</reveal-identity-to-caller><reveal-identity-to-target>1</reveal-identity-to-target><notify-served-user>false</notify-served-user><notify-served-user-on-outbound-call>false</notify-served-user-on-outbound-call>",
         );
         assert!(map(&diversion(&at_fixed)).is_ok());
         // Every flag, each at the other value, is refused and names itself.
@@ -1099,6 +1101,34 @@ mod tests {
             )))
             .contains("notify-caller")
         );
+    }
+
+    #[test]
+    fn notify_caller_true_is_accepted_as_the_ts_24_604_default_and_false_is_refused() {
+        // True is what a handset writes and what an absent element means; the PBX sends the 181 for it.
+        assert!(map(&diversion(&rule_with_flags(""))).is_ok());
+        assert!(
+            map(&diversion(&rule_with_flags(
+                "<notify-caller>true</notify-caller>"
+            )))
+            .is_ok()
+        );
+        assert!(
+            map(&diversion(&rule_with_flags(
+                "<notify-caller>1</notify-caller>"
+            )))
+            .is_ok()
+        );
+        // The control: false cannot be honoured, so it is refused by name and not accepted and ignored.
+        match refused(&diversion(&rule_with_flags(
+            "<notify-caller>false</notify-caller>",
+        ))) {
+            Unsupported::Setting { name, fixed } => {
+                assert_eq!(name, "notify-caller");
+                assert!(fixed);
+            }
+            unexpected => panic!("{unexpected:?}"),
+        }
     }
 
     fn rule_with_flags(flags: &str) -> String {
