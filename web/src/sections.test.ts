@@ -3,7 +3,7 @@ import type { Me, Section } from "./api/types";
 import { EVERYTHING, NO_SECTIONS, SECTION_INFO, accessOf, holds, missing, sectionDescription, sectionLabel, sectionRefusalMessage } from "./sections";
 
 const organisation = { name: "Example Office", time_zone: "Europe/Amsterdam" };
-const languages = { locale: null, default_locale: null };
+const languages = { locale: null, default_locale: null, spoken_language: null };
 const user = { user_id: "0f3a", name: "Sam Carter", email: "sam@example.com", extensions: ["201"] };
 const as = (role: "admin" | "member", sections: Section[]): Me => ({ ...languages, organisation, user: { ...user, role, sections } });
 

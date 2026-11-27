@@ -93,7 +93,7 @@ export function formFor(stored: Transcriber): TranscriberForm {
 
 /** Whether `host` is a loopback address written out. A name is not one, however it usually resolves —
  *  which is the whole point: `localhost` can be made to resolve anywhere. */
-function isLoopback(host: string): boolean {
+export function isLoopback(host: string): boolean {
   const bare = host.replace(/^\[/, "").replace(/\]$/, "");
   if (bare === "::1") return true;
   const octets = bare.split(".");

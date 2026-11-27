@@ -18,7 +18,7 @@ export const OPERATOR_SCOPES: { scope: OperatorTokenScope; label: string; opens:
   {
     scope: "voice-bot:write",
     label: "Voice bot",
-    opens: "Read, set and remove the voice bot this deployment provides for every organisation.",
+    opens: "Read, set and remove the voice bot and the translator this deployment provides for every organisation.",
   },
   {
     scope: "trunks:read",

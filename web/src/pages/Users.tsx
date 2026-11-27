@@ -6,6 +6,7 @@ import { api } from "../api/client";
 import type { Me, OrganisationUser, People, PermissionGroup, Role, Section, UserInvitation } from "../api/types";
 import { Field } from "../components/Fields";
 import { Icon } from "../components/Icon";
+import { SpokenLanguageModal } from "../components/SpokenLanguage";
 import { PermissionGroups } from "../components/PermissionGroups";
 import { Confirm, Modal } from "../components/Modal";
 import { Topbar } from "../components/Page";
@@ -39,6 +40,7 @@ export function Users({ me }: { me: Me }) {
   const [inviting, setInviting] = useState(false);
   const [removing, setRemoving] = useState<OrganisationUser | null>(null);
   const [renaming, setRenaming] = useState<OrganisationUser | null>(null);
+  const [speaking, setSpeaking] = useState<OrganisationUser | null>(null);
   const [unlinking, setUnlinking] = useState<OrganisationUser | null>(null);
 
   const [groups, setGroups] = useState<PermissionGroup[] | null>(null);
@@ -141,6 +143,11 @@ export function Users({ me }: { me: Me }) {
                             <span className="mono faint" style={{ fontSize: 12 }}>
                               {user.email}
                             </span>
+                            {user.spoken_language ? (
+                              <span className="faint" style={{ fontSize: 12, display: "block" }}>
+                                Speaks <span className="mono">{user.spoken_language}</span>
+                              </span>
+                            ) : null}
                             {providerNotes(user).map((note) => (
                               <span key={note} className="faint" style={{ fontSize: 12, display: "block" }}>
                                 {note}
@@ -184,6 +191,9 @@ export function Users({ me }: { me: Me }) {
                       <td className="actions">
                         <button className="link" type="button" onClick={() => setRenaming(user)}>
                           Rename
+                        </button>
+                        <button className="link" type="button" onClick={() => setSpeaking(user)}>
+                          Language
                         </button>
                         {user.identity_provider ? (
                           <button className="link" type="button" onClick={() => setUnlinking(user)}>
@@ -266,6 +276,17 @@ export function Users({ me }: { me: Me }) {
           user={renaming}
           onClose={() => {
             setRenaming(null);
+            load();
+          }}
+        />
+      ) : null}
+      {speaking ? (
+        <SpokenLanguageModal
+          title={`Spoken language of ${speaking.name}`}
+          current={speaking.spoken_language}
+          save={(tag) => api.users.setSpokenLanguage(speaking.id, tag)}
+          onClose={() => {
+            setSpeaking(null);
             load();
           }}
         />

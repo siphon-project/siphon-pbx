@@ -10,6 +10,7 @@ import { toast, toastError } from "../components/Toasts";
 import { type Account, AccountActions } from "../components/SignedIn";
 import { Confirm, Modal } from "../components/Modal";
 import { Field } from "../components/Fields";
+import { SpokenLanguageModal } from "../components/SpokenLanguage";
 import { avatarTint, initials } from "../format";
 import { LINK_START_URL, linkOffer, linkReturn, nameProblem } from "../identityLink";
 import { oidcErrorMessage } from "../oidc";
@@ -18,6 +19,7 @@ import { sectionDescription, sectionLabel } from "../sections";
 export function You({ me, account }: { me: Me; account: Account }) {
   const user = me.user;
   const [renaming, setRenaming] = useState(false);
+  const [speaking, setSpeaking] = useState(false);
   if (!user) return null;
   return (
     <>
@@ -27,6 +29,18 @@ export function You({ me, account }: { me: Me; account: Account }) {
           onClose={(changed) => {
             setRenaming(false);
             // The name is read once with the session: reload to show it everywhere it appears.
+            if (changed) window.location.reload();
+          }}
+        />
+      ) : null}
+      {speaking ? (
+        <SpokenLanguageModal
+          title="Your spoken language"
+          current={me.spoken_language}
+          save={(tag) => api.setSpokenLanguage(tag)}
+          onClose={(changed) => {
+            setSpeaking(false);
+            // Read once with the session, like the name: reload to show it.
             if (changed) window.location.reload();
           }}
         />
@@ -75,6 +89,19 @@ export function You({ me, account }: { me: Me; account: Account }) {
               )}
             </div>
           ) : null}
+          <div>
+            <div className="nav-label" style={{ padding: 0, marginBottom: 6 }}>
+              Your spoken language
+            </div>
+            {me.spoken_language ? <span className="mono">{me.spoken_language}</span> : <span className="faint">Not set.</span>}
+            <button className="link" type="button" style={{ marginLeft: 12 }} onClick={() => setSpeaking(true)}>
+              {me.spoken_language ? "Change" : "Set"}
+            </button>
+            <span className="hint" style={{ display: "block" }}>
+              The language you speak on a call, which a call with somebody who speaks another will be translated from.
+              Not the language this app shows.
+            </span>
+          </div>
           <div>
             <div className="nav-label" style={{ padding: 0, marginBottom: 6 }}>
               Your extensions

@@ -368,6 +368,14 @@ export interface OrganisationUser {
   /** The names of the permission groups the provider put them in, taken back the same way. A group an
    *  administrator put them in by hand is not listed and is never taken back. */
   identity_provider_groups: string[];
+  /** The language they speak on a call, a BCP 47 tag such as `en`, `zh-Hant` or `es-419`, or null while
+   *  nobody has said. Not the language the console speaks to them. */
+  spoken_language: string | null;
+}
+
+/** A spoken language to set, or null to clear it. */
+export interface SpokenLanguageChoice {
+  spoken_language: string | null;
 }
 
 /** An invite to join the organisation that nobody has used yet. Its link is never shown again. */
@@ -423,6 +431,9 @@ export interface Me {
   locale: Locale | null;
   /** The language the organisation's people see until they choose one, or null when it has not said. */
   default_locale: Locale | null;
+  /** The language the signed-in user speaks on a call, or null when they have not said (always, for an
+   *  operator acting as the organisation). Not `locale`: that is the language the app speaks to them. */
+  spoken_language: string | null;
 }
 
 /** A language, or null to clear a choice and fall back to the next one in line. */
@@ -1987,6 +1998,68 @@ export interface TranscriberSettings {
   local_speech_to_text?: string | null;
   /** Which language model writes a summary. Optional: name none and nothing is ever sent to one. */
   language_model?: string | null;
+}
+
+/** The organisation's own translator: a WebSocket service the media engine will dial with both parties of a
+ *  connected call. **Nothing translates a call yet**; this is the configuration a later flow step reads. */
+export interface Translator {
+  endpoint: string;
+  /** The host on its own: where both parties' voices will go. */
+  host: string;
+  /** Whether the voices may cross this address: over TLS, or to a loopback address written out. */
+  protected: boolean;
+  /** Whether a secret is stored. It cannot be read back. */
+  has_secret: boolean;
+  /** Hertz: one of `TranslatorSettingsRead.sample_rates`. */
+  sample_rate: number;
+  created_at: string;
+  updated_at: string;
+}
+
+/** What an organisation sees of the translator the operator provides: only whether it may add its own, never
+ *  where the operator's is. */
+export interface ProvidedTranslator {
+  organisations_may_add_translators: boolean;
+}
+
+/** The organisation's translator, the operator's as an organisation sees it, and the rates a save accepts. */
+export interface TranslatorSettingsRead {
+  /** Absent where the organisation has set none, which is the ordinary state. */
+  translator?: Translator | null;
+  /** Absent where the operator provides none. */
+  provided?: ProvidedTranslator | null;
+  /** The sample rates a translator may take, in hertz. */
+  sample_rates: number[];
+}
+
+/** The organisation's translator as it is set. Sent without a secret, or with an empty one, it keeps the
+ *  stored one; without a sample rate it keeps the stored rate (16000 the first time). */
+export interface TranslatorSettings {
+  endpoint: string;
+  secret?: string | null;
+  sample_rate?: number | null;
+}
+
+/** The translator the operator provides for every organisation, as the operator reads it. */
+export interface DeploymentTranslator {
+  endpoint: string;
+  host: string;
+  protected: boolean;
+  /** Always true: one is required to store it. */
+  has_secret: boolean;
+  sample_rate: number;
+  /** Off, this is the only translator any organisation uses and none can set its own. */
+  organisations_may_add_translators: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+/** The operator's translator as it is set. The first save needs a secret. */
+export interface DeploymentTranslatorSettings {
+  endpoint: string;
+  secret?: string | null;
+  sample_rate?: number | null;
+  organisations_may_add_translators?: boolean | null;
 }
 
 /** How the connection to a mail server is protected. `plain` is refused to anything but loopback. */

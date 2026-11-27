@@ -12,6 +12,7 @@ const sam: OrganisationUser = {
   identity_provider: false,
   admin_from_identity_provider: false,
   identity_provider_groups: [],
+  spoken_language: null,
 };
 
 describe("what the identity provider owns of a person", () => {

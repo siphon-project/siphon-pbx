@@ -25,6 +25,7 @@ import { RetentionPage } from "./Retention";
 import { StoragePage } from "./Storage";
 import { AnnouncementEndpointPage } from "./AnnouncementEndpoint";
 import { VoiceBotPage } from "./VoiceBot";
+import { TranslatorPage } from "./Translator";
 
 const SECTIONS: { to: string; label: string; icon: IconName }[] = [
   { to: "/organisations", label: "Organisations", icon: "people" },
@@ -33,6 +34,7 @@ const SECTIONS: { to: string; label: string; icon: IconName }[] = [
   { to: "/tokens", label: "API tokens", icon: "key" },
   { to: "/mail", label: "Mail", icon: "mail" },
   { to: "/voice-bot", label: "Voice bot", icon: "bot" },
+  { to: "/translator", label: "Translator", icon: "speech" },
   { to: "/announcement-endpoint", label: "Announcement endpoint", icon: "speaker" },
   { to: "/recording-delivery", label: "Recording delivery", icon: "record" },
   { to: "/retention", label: "Retention", icon: "clock" },
@@ -70,6 +72,7 @@ export function Console({
   else if (path.startsWith("/tokens")) page = <OperatorTokens />;
   else if (path.startsWith("/mail")) page = <MailPage />;
   else if (path.startsWith("/voice-bot")) page = <VoiceBotPage />;
+  else if (path.startsWith("/translator")) page = <TranslatorPage />;
   else if (path.startsWith("/announcement-endpoint")) page = <AnnouncementEndpointPage />;
   else if (path.startsWith("/recording-delivery")) page = <RecordingDeliveryPage />;
   else if (path.startsWith("/retention")) page = <RetentionPage />;

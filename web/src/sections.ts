@@ -36,7 +36,7 @@ export const SECTION_INFO: Record<Section, SectionInfo> = {
   data_sharing: {
     label: "Data sharing",
     description:
-      "Decides where caller audio and data go: AI providers, the transcriber, recording delivery, announcement endpoints and voice bots.",
+      "Decides where caller audio and data go: AI providers, the transcriber, the translator, recording delivery, announcement endpoints and voice bots.",
   },
 };
 

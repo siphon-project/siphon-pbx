@@ -5,6 +5,7 @@
     "name": "Example Office",
     "time_zone": "Europe/Amsterdam"
   },
+  "spoken_language": null,
   "user": {
     "email": "sam@example.com",
     "extensions": [

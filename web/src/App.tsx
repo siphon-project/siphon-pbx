@@ -49,6 +49,7 @@ import { UnknownSite } from "./pages/UnknownSite";
 import { Users } from "./pages/Users";
 import { RecordingDelivery } from "./pages/RecordingDelivery";
 import { Transcription } from "./pages/Transcription";
+import { TranslatorPage } from "./pages/Translator";
 import { VoiceBots } from "./pages/VoiceBots";
 import { AnnouncementEndpoints } from "./pages/AnnouncementEndpoints";
 import { You } from "./pages/You";
@@ -450,6 +451,7 @@ function Shell({
   else if (path.startsWith("/voice-bots")) page = <VoiceBots />;
   else if (path.startsWith("/announcement-endpoints")) page = <AnnouncementEndpoints />;
   else if (path.startsWith("/transcription")) page = <Transcription />;
+  else if (path.startsWith("/translator")) page = <TranslatorPage />;
   else if (path.startsWith("/recording-delivery")) page = <RecordingDelivery />;
   else if (path.startsWith("/tokens")) page = <Tokens />;
   else if (path.startsWith("/settings"))

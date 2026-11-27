@@ -118,6 +118,7 @@ const NAVIGATION: NavSection[] = [
       { to: "/voice-bots", label: "Voice bots", icon: "bot", needs: "data_sharing" },
       { to: "/announcement-endpoints", label: "Announcement endpoints", icon: "speaker", needs: "data_sharing" },
       { to: "/transcription", label: "Transcription", icon: "speaker", needs: "data_sharing" },
+      { to: "/translator", label: "Translator", icon: "speech", needs: "data_sharing" },
       { to: "/recording-delivery", label: "Recording delivery", icon: "record", needs: "data_sharing" },
       { to: "/tokens", label: "API tokens", icon: "shield", needs: "administrator" },
       { to: "/settings", label: "Settings", icon: "settings", needs: "settings" },

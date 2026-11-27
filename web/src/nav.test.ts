@@ -9,7 +9,7 @@ const paths = (access: Access) => entries(access).map((entry) => entry.to);
 const member = (...sections: Section[]): Access => ({ ...NO_SECTIONS, sections });
 
 const organisation = { name: "Example Office", time_zone: "Europe/Amsterdam" };
-const languages = { locale: null, default_locale: null };
+const languages = { locale: null, default_locale: null, spoken_language: null };
 const user = { user_id: "0f3a", name: "Sam Carter", email: "sam@example.com", extensions: ["201"] };
 const as = (role: "admin" | "member", sections: Section[]): Me => ({ ...languages, organisation, user: { ...user, role, sections } });
 
@@ -41,7 +41,7 @@ describe("what the app offers", () => {
       ["trunks", ["/trunks"]],
       ["settings", ["/settings"]],
       ["integrations", ["/teams"]],
-      ["data_sharing", ["/ai-providers", "/voice-bots", "/announcement-endpoints", "/transcription", "/recording-delivery"]],
+      ["data_sharing", ["/ai-providers", "/voice-bots", "/announcement-endpoints", "/transcription", "/translator", "/recording-delivery"]],
       // These two widen pages a member already has: no page of their own.
       ["mailboxes", []],
       ["calls", []],

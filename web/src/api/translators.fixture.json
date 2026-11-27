@@ -1,0 +1,81 @@
+{
+  "member_session_spoken_language": "nl-NL",
+  "operator_allows_organisations": {
+    "created_at": "2026-11-27T10:00:00Z",
+    "endpoint": "wss://operators-translate.example.com/calls",
+    "has_secret": true,
+    "host": "operators-translate.example.com",
+    "organisations_may_add_translators": true,
+    "protected": true,
+    "sample_rate": 24000,
+    "updated_at": "2026-11-27T10:00:00Z"
+  },
+  "operator_translator": {
+    "created_at": "2026-11-27T10:00:00Z",
+    "endpoint": "wss://operators-translate.example.com/calls",
+    "has_secret": true,
+    "host": "operators-translate.example.com",
+    "organisations_may_add_translators": false,
+    "protected": true,
+    "sample_rate": 24000,
+    "updated_at": "2026-11-27T10:00:00Z"
+  },
+  "operator_with_none": null,
+  "organisation_limited_to_the_operators": {
+    "provided": {
+      "organisations_may_add_translators": false
+    },
+    "sample_rates": [
+      8000,
+      16000,
+      24000,
+      48000
+    ]
+  },
+  "organisation_refused": {
+    "error": {
+      "code": "translators_provided_by_deployment",
+      "message": "the operator lets organisations use only the translator it provides (the operator setting “organisations may add their own translator” is off), so this organisation cannot set one"
+    }
+  },
+  "organisation_translator": {
+    "provided": {
+      "organisations_may_add_translators": true
+    },
+    "sample_rates": [
+      8000,
+      16000,
+      24000,
+      48000
+    ],
+    "translator": {
+      "created_at": "2026-11-27T10:00:00Z",
+      "endpoint": "wss://own.example.com/calls",
+      "has_secret": true,
+      "host": "own.example.com",
+      "protected": true,
+      "sample_rate": 48000,
+      "updated_at": "2026-11-27T10:00:00Z"
+    }
+  },
+  "organisation_with_none": {
+    "sample_rates": [
+      8000,
+      16000,
+      24000,
+      48000
+    ]
+  },
+  "user_with_a_spoken_language": {
+    "admin_from_identity_provider": false,
+    "created_at": "2026-11-27T10:00:00Z",
+    "email": "sam@example.com",
+    "extensions": [],
+    "id": "00000000-0000-4000-8000-00000000000a",
+    "identity_provider": false,
+    "identity_provider_groups": [],
+    "name": "Sam Carter",
+    "role": "member",
+    "spoken_language": "nl-NL"
+  }
+}

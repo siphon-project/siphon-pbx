@@ -139,12 +139,15 @@ import type {
   Toggle,
   TranscriberSettings,
   TranscriberSettingsRead,
+  TranslatorSettings,
+  TranslatorSettingsRead,
   Trunk,
   TrunkHealth,
   TrunkRegistration,
   TrunkSettings,
   OrganisationNumber,
   NumberEntry,
+  SpokenLanguageChoice,
   UserInvitation,
   UserInviteDetails,
   Validation,
@@ -174,6 +177,8 @@ import type {
   RecordingDeliveryWritten,
   RecordingUpload,
   RecordingUploadState,
+  DeploymentTranslator,
+  DeploymentTranslatorSettings,
   DeploymentVoiceBotSettings,
   ProvidedVoiceBot,
   VoiceRuntimeHosting,
@@ -348,11 +353,17 @@ export const api = {
     remove: (id: string) => remove(`/users/${segment(id)}`),
     /** An administrator changes anybody's display name. */
     rename: (id: string, name: string) => put<OrganisationUser>(`/users/${segment(id)}/name`, { name }),
+    /** An administrator sets the language somebody speaks on a call, or clears it with null. */
+    setSpokenLanguage: (id: string, spokenLanguage: string | null) =>
+      put<OrganisationUser>(`/users/${segment(id)}/spoken-language`, { spoken_language: spokenLanguage }),
     /** An administrator unlinks somebody from the identity provider; 409 when that leaves them no way in. */
     unlinkIdentityProvider: (id: string) => remove(`/users/${segment(id)}/identity-provider`),
   },
   /** Change the signed-in user's own display name. */
   rename: (name: string) => put<OrganisationUser>("/session/name", { name }),
+  /** Set the language the signed-in user speaks on a call (not the one the app speaks to them), or clear it. */
+  setSpokenLanguage: (spokenLanguage: string | null) =>
+    put<OrganisationUser>("/session/spoken-language", { spoken_language: spokenLanguage } satisfies SpokenLanguageChoice),
   /** The signed-in user's link to the organisation's identity provider. Starting one is a navigation to
    *  \`/api/v1/session/identity-provider/link/start\`; the provider's answer comes back to \`/you?link=<state>\`,
    *  which \`completeLink\` finishes from this session. */
@@ -641,6 +652,13 @@ export const api = {
       get: () => get<SiprecPolicy>("/operator/siprec"),
       set: (policy: SiprecPolicy) => put<SiprecPolicy>("/operator/siprec", policy),
     },
+    /** The translator the deployment provides for every organisation. Its secret goes in and never comes back
+     *  out; the first save needs one. Removing it is a 409 while organisations may not add their own. */
+    translator: {
+      get: () => get<DeploymentTranslator | null>("/operator/translator"),
+      set: (settings: DeploymentTranslatorSettings) => put<DeploymentTranslator>("/operator/translator", settings),
+      remove: () => remove("/operator/translator"),
+    },
     /** The voice bot the deployment provides for every organisation. Its secret goes in and never comes
      *  back out; the first save needs one. */
     voiceBot: {
@@ -913,6 +931,16 @@ export const api = {
     get: () => get<TranscriberSettingsRead>("/transcriber"),
     set: (settings: TranscriberSettings) => put<TranscriberSettingsRead>("/transcriber", settings),
     remove: () => remove("/transcriber"),
+  },
+
+  /** The organisation's translator: the service a later flow step will dial with both parties of a call.
+   *  **Nothing translates a call yet.** The secret goes in and never comes back out, and the answer says
+   *  whether the operator provides a translator and whether the organisation may set its own (a save is
+   *  otherwise a 409 `translators_provided_by_deployment`). */
+  translator: {
+    get: () => get<TranslatorSettingsRead>("/translator"),
+    set: (settings: TranslatorSettings) => put<TranslatorSettingsRead>("/translator", settings),
+    remove: () => remove("/translator"),
   },
 
   /** The AI providers an organisation configures for itself, and the voices on them. A provider's key
