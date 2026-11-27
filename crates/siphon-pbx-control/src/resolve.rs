@@ -1571,11 +1571,28 @@ impl DatabaseResolver {
                 teams: None,
             });
         }
-        // A call from somewhere that is not one of our phones can still reach an extension of the
-        // organisation it was addressed to, which is how a trunk delivers one.
+        // An extension is rung directly by two kinds of caller only: one of the organisation's own
+        // registered phones (the branch above) and a call arriving from the address of a trunk
+        // configured for **that** organisation, which is how a carrier delivers an extension.
+        //
+        // **Why.** siphon-pbx never digest-challenges an INVITE: the only thing that identifies the
+        // caller is the source of the connection. The Request-URI host is the sender's to write and so
+        // is the From, so "addressed to the organisation's domain" proves nothing, and ringing on it
+        // let anybody on the internet make a desk phone ring. Anything else, a stranger, a carrier of
+        // another organisation, a phone of another organisation, falls through to exactly what an
+        // unidentified caller gets: `Unknown` (a stranger dropped, a known peer refused).
+        //
+        // **Unsettled trunk hosts do not ring.** `owner_at` answers `None` while a DNS-named trunk host
+        // is unresolved, because the address cannot be shown to be this organisation's alone. That is
+        // refused rather than rung, and `unregistered_peer` below turns the same `Unsettled` into
+        // `Peer::Known`, so the caller is *answered* (a carrier whose name is momentarily unresolved
+        // is told no, not silenced) while the desk phone stays quiet. The fail-open there decides only
+        // between a response and silence; it never grants a ring.
         if let Some(domain) = domain.and_then(|host| Hostname::parse(host).ok())
             && let Some(tenant) = tenants::with_sip_domain(&self.database, &domain).await?
             && extensions::exists(&self.database, &tenant, number).await?
+            && caller.is_none()
+            && self.unregistered_peer(source, now).await?.1.as_ref() == Some(&tenant)
         {
             let directory = directory::load(&self.database, &tenant, now).await?;
             let flow = auto_ring_flow(number, &directory);
@@ -1585,8 +1602,8 @@ impl DatabaseResolver {
                 version: 0,
                 flow: Arc::new(flow),
                 directory: Arc::new(directory),
-                // This branch is reached only because the caller is not one of this organisation's
-                // phones: none at all, or one of another organisation's, whose number is nothing here.
+                // Reached only for a call from this organisation's own trunk, so the caller is
+                // not one of its phones.
                 caller: CallerOrigin::Elsewhere,
                 caller_extension: None,
                 ims: None,

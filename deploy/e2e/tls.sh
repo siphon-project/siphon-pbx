@@ -602,6 +602,13 @@ printf 'the phone registered from %s, with the proxy on %s; header taken from %s
 # caller's own outcome is informational; the assertion is that the phone received the INVITE, since that
 # is what the re-encrypted hop makes possible. The SIPp run may not tear the call down cleanly, so its
 # exit status is not the gate.
+#
+# The caller stands in for the organisation's carrier delivering the call: an extension is rung directly only by
+# the organisation's own registered phones and by a trunk of that organisation, and a source nobody configured is
+# a stranger however the Request-URI is written. So the carrier is configured, for the length of this call.
+caller_trunk="$(api_call POST /trunks '{"name": "Direct-dial carrier", "direction": "inbound", "host": "127.0.0.1",
+  "port": 5090, "transport": "udp", "authentication": "ip", "source_networks": ["127.0.0.1"]}' | jq -r .id)"
+[ -n "$caller_trunk" ] && [ "$caller_trunk" != null ] || fail "the direct-dial carrier trunk was not created"
 call_id="e2e-ring-tls-$(date +%s)@example.invalid"
 cp "$here/invite_ring_uac.xml" "$work/scenarios/invite_ring_uac.xml"
 docker run --rm --network "container:$(compose ps --quiet telephony-net)" \
@@ -611,6 +618,7 @@ docker run --rm --network "container:$(compose ps --quiet telephony-net)" \
 
 wait "$phone_pid" || true
 phone_pid=""
+api_call DELETE "/trunks/$caller_trunk" >/dev/null
 result="$(cat "$phone_result" 2>/dev/null || true)"
 case "$result" in
   INVITE_RECEIVED | ANSWERED | HUNGUP) ;;

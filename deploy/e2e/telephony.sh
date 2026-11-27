@@ -398,6 +398,8 @@ if [ "$host_network" = 1 ]; then
   fi
   stack_address="$address_prefix.1"
   stranger_address="$address_prefix.2"
+  # A third source, for the one organisation whose trunk is not the loopback carrier's (see `direct_dial_carrier`).
+  second_carrier_address="$address_prefix.3"
   printf 'this run has %s.0/24: the stack on %s, a stranger on %s\n' \
     "$address_prefix" "$stack_address" "$stranger_address"
   # siphon-sip's SIP and metrics listeners, and the address the engine relays media on, face this run's
@@ -415,6 +417,7 @@ if [ "$host_network" = 1 ]; then
 else
   stack_address=127.0.0.1
   stranger_address=127.0.0.2
+  second_carrier_address=127.0.0.3
   # In this shape `localhost` is exactly the address these calls come from (RFC 6761), and it has to be:
   # Docker REFUSES extra_hosts for a container that joins another's network namespace, which siphon-pbx
   # does here — "conflicting options: custom host-to-IP mapping and the network mode", and the container
@@ -845,6 +848,29 @@ place_dropped_call() {
     tail -n 40 "$log" >&2
     fail "the call to $number got a final response, and it should have been dropped in silence"
   fi
+}
+
+# direct_dial_carrier <api function> <address>: a trunk of the organisation that function speaks for, whose source is
+# <address>, so that a call from there is a carrier's and may ring one of that organisation's extensions. The trunk's
+# id is printed; the caller deletes it when its step is done.
+#
+# An extension is rung directly only by the organisation's own registered phones and by a trunk of that same
+# organisation: siphon-pbx never challenges an INVITE, so a source nobody configured is a stranger however the
+# Request-URI is written. A step that stands in for a carrier delivering a call to an extension therefore needs the
+# carrier to exist, and one that runs before the loopback carrier trunk is created makes its own.
+direct_dial_carrier() {
+  local api="$1" address="$2" trunk
+  trunk="$("$api" POST /trunks "$(jq -cn --arg host "$address" '{
+    name: "Direct-dial carrier",
+    direction: "inbound",
+    host: $host,
+    port: 5090,
+    transport: "udp",
+    authentication: "ip",
+    source_networks: [$host]
+  }')" | jq -r .id)"
+  [ -n "$trunk" ] && [ "$trunk" != null ] || fail "the direct-dial carrier trunk was not created at $address"
+  printf '%s' "$trunk"
 }
 
 # metric <sample>: one Prometheus sample's value from siphon-pbx's own metrics listener. Nothing
@@ -1485,6 +1511,10 @@ call_id="e2e-ext-$run@example.invalid"
 # whole point of a personal mailbox, with no flow drawn for it.
 own_mailbox="$(api_call GET /extensions | jq -r '.[] | select(.number == "202") | .mailbox')"
 [ -n "$own_mailbox" ] && [ "$own_mailbox" != null ] || fail "extension 202 has no mailbox of its own"
+# SIPp stands in for the organisation's carrier delivering the call, so the carrier is configured: an unconfigured
+# source is a stranger and rings nothing (the stranger half of the pair is the step "an extension is rung only by its
+# organisation's phones and carriers" below).
+direct_trunk="$(direct_dial_carrier api_call "$stack_address")"
 cp "$here/invite_auto_ring_voicemail_uac.xml" "$work/scenarios/invite_auto_ring_voicemail_uac.xml"
 cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
 if ! docker run --rm $(sipp_network) \
@@ -1506,12 +1536,15 @@ jq -e --arg mailbox "$own_mailbox" '.final_code == 200 and .flow_id == null and 
 own_messages="$(api_call GET "/mailboxes/$own_mailbox/messages")"
 [ "$(jq length <<<"$own_messages")" = 1 ] || fail "202's own mailbox holds $own_messages"
 api_call DELETE "/mailboxes/$own_mailbox/messages/$(jq -r '.[0].id' <<<"$own_messages")" >/dev/null
+api_call DELETE "/trunks/$direct_trunk" >/dev/null
 
 fi
 if step 1+23 "an extension with no mailbox of its own: a call nobody answers ends there instead of recording"; then
 # The few extensions that want no mailbox (a lift, a door entry). The same internal call as above ends
 # at the hang up the synthesised flow draws instead of a mailbox, so nothing answers and nothing records.
 api_call POST /extensions '{"number":"204","name":"Goods lift","voicemail":false}' >/dev/null
+# From the organisation's carrier, as in the step above: an unconfigured source rings nothing.
+direct_trunk="$(direct_dial_carrier api_call "$stack_address")"
 call_id="e2e-ext-no-mailbox-$run@example.invalid"
 cp "$here/invite_auto_ring_uac.xml" "$work/scenarios/invite_auto_ring_uac.xml"
 if ! docker run --rm $(sipp_network) \
@@ -1525,6 +1558,7 @@ record="$(call_record "$call_id")"
 jq -e '.final_code == 480 and .flow_id == null and .flow_version == 0 and .dialled_number == "204"
   and .outcome.outcome == "hung_up"' \
   <<<"$record" >/dev/null || fail "the call to an extension with no mailbox was kept as $record"
+api_call DELETE "/trunks/$direct_trunk" >/dev/null
 
 fi
 if step 1 "a flow that answers and plays a prompt: 200, the prompt plays, then it hangs up"; then
@@ -5261,6 +5295,118 @@ if grep -qE '^INVITE sip:\+?250@' <<<"$short_received"; then
   fail "the carrier was offered the unknown short number 250: $short_received"
 fi
 printf '   (250 was refused 404; the carrier received the control call and nothing for 250)\n'
+
+fi
+if step 2 "an extension is rung only by its organisation's phones and carriers: a stranger addressing its domain rings nothing, the carrier's identical call rings"; then
+# siphon-pbx never challenges an INVITE, so the only thing that says who is calling is the source, and the
+# Request-URI host and the From are the sender's to write. An INVITE to sip:<extension>@office.test from a source
+# that is neither a registered phone of the organisation nor a trunk of it rings nothing, and is owed nothing: the
+# same drop an enumeration sweep gets. The same INVITE from the loopback carrier (a trunk of this organisation,
+# this stack's own address) rings the phone, which is what makes the silence mean something.
+#
+# And the other half of the toll gate, on the wire at the carrier: an unregistered INVITE to an outside number
+# never reaches a trunk, from a stranger or from the configured carrier itself; the registered phone's call to
+# the same number does, which is the control for a carrier that saw nothing because nothing could reach it.
+ring_extension="$(api_call GET /extensions |
+  jq -r '[.[].number | select(test("^[0-9]+$")) | tonumber] | if length == 0 then empty else max + 1 end')"
+[ -n "$ring_extension" ] || fail "no numeric extension to derive a free one from"
+api_call POST /extensions "$(jq -cn --arg number "$ring_extension" \
+  '{number: $number, name: "Stranger test desk", voicemail: false}')" >/dev/null
+ring_password="$(api_call POST "/extensions/$ring_extension/credential" | jq -r .password)"
+[ -n "$ring_password" ] && [ "$ring_password" != null ] || fail "no credential was issued for extension $ring_extension"
+cp "$here/phone_answers_uas.xml" "$work/scenarios/phone_answers_uas.xml"
+sed -e 's/@\[remote_ip\]:\[remote_port\]/@office.test/' -e 's/@\[remote_ip\]/@office.test/' \
+  "$here/invite_dropped_uac.xml" >"$work/scenarios/invite_dropped_office_uac.xml"
+sed -e 's/@\[remote_ip\]:\[remote_port\]/@office.test/' -e 's/@\[remote_ip\]/@office.test/' \
+  "$here/invite_ring_answered_uac.xml" >"$work/scenarios/invite_ring_answered_office_uac.xml"
+grep -q 'sip:\[service\]@office.test SIP/2.0' "$work/scenarios/invite_dropped_office_uac.xml" ||
+  fail "the dropped-call scenario was not addressed to the organisation's SIP domain"
+register_phone office.test "$ring_extension" "$ring_password" 10s 5196 || {
+  tail -n 40 "$work/sipp-register-$ring_extension-5196.log" >&2
+  fail "extension $ring_extension did not register"
+}
+wait_for_binding_from "$ring_extension" 5196
+rm -rf "$work/stranger-phone"
+mkdir -p "$work/stranger-phone"
+chmod 777 "$work/stranger-phone"
+phone_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" --volume "$work/stranger-phone:/phone" --workdir /phone \
+  "$sipp_image" -sf /scenarios/phone_answers_uas.xml \
+  -i "$stack_address" -p 5196 -mi "$stack_address" -mp 6335 \
+  -m 1 -timeout 120s -trace_msg -message_file /phone/phone_messages.log)"
+dropped_before="$(metric 'siphon_pbx_calls_ended_total{outcome="dropped"}')"
+[ -n "$dropped_before" ] || fail "siphon-pbx serves no drop counter to read"
+call_id="e2e-ext-stranger-$run@example.invalid"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_dropped_office_uac.xml -i "$stranger_address" -p 5197 -s "$ring_extension" \
+  -cid_str "$call_id" -m 1 -timeout 30s "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker rm --force "$phone_container" >/dev/null 2>&1 || true
+  fail "a stranger's INVITE to extension $ring_extension at the organisation's domain got a final response"
+fi
+# It arrived (the capture holds the INVITE and the one automatic 100 Trying and nothing else) and it was counted.
+captured operator_call /operator/captures "$call_id" 'any(startswith("INVITE ")) and ([.[] | select(startswith("SIP/2.0 "))] | length == 1) and any(startswith("SIP/2.0 100"))'
+for _ in $(seq 20); do
+  dropped_after="$(metric 'siphon_pbx_calls_ended_total{outcome="dropped"}')"
+  [ "$dropped_after" != "$dropped_before" ] && break
+  sleep 0.5
+done
+[ "$dropped_after" = "$((dropped_before + 1))" ] ||
+  fail "the stranger's call to an extension was not dropped: the drop counter went from $dropped_before to $dropped_after"
+# And the desk phone never rang: it listens on the port it registered from and logs what reaches it.
+sleep 2
+if cat "$work"/stranger-phone/*_messages.log 2>/dev/null | grep -q '^INVITE sip:'; then
+  docker rm --force "$phone_container" >/dev/null 2>&1 || true
+  fail "extension $ring_extension's phone was rung by a stranger writing the organisation's SIP domain"
+fi
+[ "$(api_call GET "/calls?call_id=$(uri_encoded "$call_id")" | jq 'length')" = 0 ] ||
+  fail "the stranger's call to an extension was written to the call log"
+# The positive control: the identical INVITE from the loopback carrier, a trunk of this organisation, rings the
+# same phone, which answers.
+call_id="e2e-ext-carrier-$run@example.invalid"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_ring_answered_office_uac.xml \
+  -i "$stack_address" -p 5198 -mi "$stack_address" -mp 6330 \
+  -s "$ring_extension" -cid_str "$call_id" \
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$phone_container" 2>&1 | tail -n 40 >&2
+  docker rm --force "$phone_container" >/dev/null 2>&1 || true
+  fail "the carrier's call to extension $ring_extension was not answered by its phone"
+fi
+phone_passed "$phone_container" "extension $ring_extension rung from the organisation's own carrier"
+docker rm --force "$phone_container" >/dev/null 2>&1 || true
+[ "$(jq -r '.legs | length' <<<"$(call_record "$call_id")")" = 1 ] ||
+  fail "the carrier's call to extension $ring_extension did not ring its one phone"
+
+# An unregistered INVITE to an outside number is never sent to a trunk.
+mkdir -p "$work/stranger-carrier"
+rm -f "$work"/stranger-carrier/carrier_uas_*_messages.log
+cp "$here/carrier_uas.xml" "$work/stranger-carrier/carrier_uas.xml"
+unregistered_carrier="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" --volume "$work/stranger-carrier:/carrier" --workdir /carrier \
+  "$sipp_image" -sf /carrier/carrier_uas.xml \
+  -i "$stack_address" -p 5090 -mi "$stack_address" -mp 6090 -m 10 -timeout 120s -trace_msg)"
+place_dropped_call +15550188 "e2e-out-stranger-$run@example.invalid" "$stranger_address"
+place_call +15550188 404 "e2e-out-unregistered-carrier-$run@example.invalid"
+control_call_id="e2e-out-registered-$run@example.invalid"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_out_nat_uac.xml \
+  -i "$stack_address" -p 5075 -mi "$stack_address" -mp 6075 \
+  -s +15550188 -cid_str "$control_call_id" -key caller_extension 201 \
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$control_call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$control_call_id.log" >&2
+  docker rm --force "$unregistered_carrier" >/dev/null 2>&1 || true
+  fail "the registered phone's call out, the control for the two refused ones, did not complete"
+fi
+docker rm --force "$unregistered_carrier" >/dev/null 2>&1 || true
+carrier_received="$(cat "$work"/stranger-carrier/carrier_uas_*_messages.log 2>/dev/null | tr -d '\r' || true)"
+[ "$(grep -cE '^INVITE sip:\+15550188@' <<<"$carrier_received")" = 1 ] ||
+  fail "the carrier did not receive exactly the registered phone's call to +15550188: $carrier_received"
+printf '   (a stranger rang nothing; the carrier rang the phone; two unregistered calls out reached no trunk, the phone'"'"'s did)\n'
 
 fi
 if step 2 "a trunk set to carry extensions takes an unclaimed short number out, and no other trunk is offered one"; then
@@ -12377,9 +12523,12 @@ sed -e 's/@office\.test/@provisioned.test/g' -e 's/<pause milliseconds="2500" \/
   fail "the held call's scenario does not hold the call"
 cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
 held_call="e2e-branch-held-$run@example.invalid"
+# From the branch's own carrier: the loopback carrier is the office's, and an extension is rung only by its own
+# organisation's phones and trunks. A source of its own, because one address is not two organisations' trunk.
+branch_trunk="$(direct_dial_carrier branch_call "$second_carrier_address")"
 held_phone="$(docker run --detach $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
-  -sf /scenarios/invite_held_voicemail_uac.xml -i "$stack_address" -p 5107 -mi "$stack_address" -mp 6107 \
+  -sf /scenarios/invite_held_voicemail_uac.xml -i "$second_carrier_address" -p 5107 -mi "$second_carrier_address" -mp 6107 \
   -s 301 -cid_str "$held_call" -m 1 -timeout 60s -timeout_error "$stack_address:5060")"
 # Up once siphon-pbx has answered it, which is after it claimed the call.
 captured operator_call /operator/captures "$held_call" 'any(startswith("SIP/2.0 200"))'
@@ -12390,6 +12539,8 @@ head -n -1 <<<"$busy_delete" | jq -e '.error.message | test("1 call in progress"
   fail "the refused delete did not name the call in progress: $busy_delete"
 phone_passed "$held_phone" "a call held open across the delete was torn down or failed"
 docker rm --force "$held_phone" >/dev/null 2>&1 || true
+# A trunk is something the organisation has to be rid of before it can be deleted.
+branch_call DELETE "/trunks/$branch_trunk" >/dev/null || fail "the branch's administrator could not delete its trunk"
 # Once the call has ended and been recorded, the same delete goes through.
 deleted=""
 for _ in $(seq 20); do

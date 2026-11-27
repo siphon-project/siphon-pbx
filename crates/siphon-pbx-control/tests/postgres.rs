@@ -758,10 +758,217 @@ async fn a_feature_codes_confirmation_is_played_only_where_the_override_was_set(
     test.finish().await.expect("cleanup");
 }
 
+/// **An extension is rung directly only by the organisation's own registered phones and by a trunk
+/// configured for that organisation.** siphon-pbx never challenges an INVITE, so the source is the only
+/// thing that says who is calling, and the Request-URI host and the From are the sender's to write. Every
+/// refusal here sits beside the same call succeeding from a source entitled to it, so a gate that refused
+/// everything fails the controls and a gate that was removed fails the refusals.
+#[tokio::test]
+async fn an_extension_is_rung_only_by_its_organisations_phones_and_trunks() {
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let hosts = Arc::new(TrunkHosts::default());
+    hosts.install(trunk_hosts::Resolved::new(now(), [], 0));
+    let resolver = resolver_with(database, &hosts);
+    // The organisation's own carrier, another organisation's, and a carrier both of them buy from.
+    carrier_on(
+        database,
+        &operator,
+        &tenant,
+        "Their carrier",
+        "carrier.example.com",
+        &["198.51.100.0/24"],
+    )
+    .await;
+    // Both organisations buy from one carrier that is configured by its address.
+    carrier_on(
+        database,
+        &operator,
+        &tenant,
+        "Shared carrier",
+        "192.0.2.9",
+        &[],
+    )
+    .await;
+    let other = tenants::create(
+        database,
+        &operator,
+        &Organisation {
+            name: "Other Office".to_owned(),
+            time_zone: ZoneName::new("Europe/Amsterdam").expect("zone"),
+        },
+        &a_plan(),
+    )
+    .await
+    .expect("organisation");
+    carrier_on(
+        database,
+        &operator,
+        &other,
+        "Other carrier",
+        "other-carrier.example.com",
+        &["203.0.113.0/25"],
+    )
+    .await;
+    carrier_on(
+        database,
+        &operator,
+        &other,
+        "Shared carrier",
+        "192.0.2.9",
+        &[],
+    )
+    .await;
+    let own_trunk = arriving_from("sip:198.51.100.7:5060;transport=udp");
+    let other_trunk = arriving_from("sip:203.0.113.9:5060;transport=udp");
+    let shared_trunk = arriving_from("sip:192.0.2.9:5060;transport=udp");
+    let stranger = arriving_from("sip:203.0.113.200:5060;transport=udp");
+    let ring = |source| resolver.resolve("202", Some("office.test"), source, None, None, now());
+
+    // The positive control: the organisation's own trunk rings the extension, so the refusals below are
+    // the gate and not an extension nothing can reach.
+    let resolution = ring(own_trunk).await.expect("resolve");
+    rings_the_extension(&resolution, &tenant, "202", CallerOrigin::Elsewhere);
+    assert_eq!(placed_by(&resolution), None);
+
+    // A stranger writing the organisation's own domain rings nothing and is owed nothing.
+    unknown_to_a_stranger(&ring(stranger).await.expect("resolve"));
+    // Another organisation's carrier is a known peer: refused, not rung, and not silenced.
+    unknown_to_a_peer(&ring(other_trunk).await.expect("resolve"));
+    // A carrier both organisations buy from does not say whose call it is, so it rings neither.
+    unknown_to_a_peer(&ring(shared_trunk).await.expect("resolve"));
+    // A handover that named no source cannot be told from a carrier, so it is answered and not rung.
+    unknown_to_a_peer(&ring(CallSource::default()).await.expect("resolve"));
+
+    // While a DNS-named trunk host is not resolved no source can be ruled a stranger: the call is
+    // answered (a carrier is not silenced) and the extension still does not ring, from the organisation's
+    // own trunk address too, because its owner cannot be settled.
+    let unsettled = DatabaseResolver::new(
+        database.clone(),
+        Arc::new(TrunkHosts::default()),
+        None,
+        IscPolicy::default(),
+    );
+    for source in [own_trunk, stranger] {
+        unknown_to_a_peer(
+            &unsettled
+                .resolve("202", Some("office.test"), source, None, None, now())
+                .await
+                .expect("resolve"),
+        );
+    }
+
+    // One of the organisation's own registered phones is unchanged: it rings, as its own phone.
+    extensions::create(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        &NewExtension {
+            number: ExtensionId::from("203"),
+            name: "Alex Morgan".to_owned(),
+            voicemail: true,
+        },
+    )
+    .await
+    .expect("extension");
+    let phone = "sip:203.0.113.150:47811;transport=tls";
+    registrations::record_extension(
+        database,
+        &siphon_pbx_core::instances::NodeId::default(),
+        &AorBindings {
+            aor: "sip:203@office.test:5061".to_owned(),
+            bindings: vec![Binding {
+                contact: "sip:203@203.0.113.150:47811;transport=tls".to_owned(),
+                source: Some(phone.to_owned()),
+                expires_secs: 120,
+            }],
+        },
+    )
+    .await
+    .expect("record");
+    let resolution = ring(arriving_from(phone)).await.expect("resolve");
+    rings_the_extension(&resolution, &tenant, "202", CallerOrigin::RegisteredPhone);
+    assert_eq!(placed_by(&resolution), Some("203"));
+
+    // A registered phone of ANOTHER organisation writing this organisation's domain does not ring it.
+    extensions::create(
+        database,
+        Actor::Operator(&operator),
+        &other,
+        &NewExtension {
+            number: ExtensionId::from("301"),
+            name: "Pat Lee".to_owned(),
+            voicemail: true,
+        },
+    )
+    .await
+    .expect("extension");
+    let foreign_phone = "sip:203.0.113.160:47811;transport=tls";
+    registrations::record_extension(
+        database,
+        &siphon_pbx_core::instances::NodeId::default(),
+        &AorBindings {
+            aor: "sip:301@other.test:5061".to_owned(),
+            bindings: vec![Binding {
+                contact: "sip:301@203.0.113.160:47811;transport=tls".to_owned(),
+                source: Some(foreign_phone.to_owned()),
+                expires_secs: 120,
+            }],
+        },
+    )
+    .await
+    .expect("record");
+    let resolution = ring(arriving_from(foreign_phone)).await.expect("resolve");
+    assert!(
+        !matches!(&resolution, Resolution::Live { tenant: resolved, .. } if resolved == &tenant),
+        "another organisation's phone rang this organisation's extension: {resolution:?}"
+    );
+
+    // A number a flow claims is still anybody's to call: a DID is not an extension.
+    publish_claiming(
+        database,
+        &operator,
+        &tenant,
+        "Main line",
+        Inbound {
+            numbers: vec!["+15550100".to_owned()],
+            ..Inbound::default()
+        },
+    )
+    .await;
+    reaches(
+        &resolver
+            .resolve(
+                "+15550100",
+                Some("office.test"),
+                stranger,
+                None,
+                None,
+                now(),
+            )
+            .await
+            .expect("resolve"),
+        &tenant,
+        "a stranger calling a number a flow claims",
+    );
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn a_directly_dialled_extension_resolves_to_a_synthesised_ring_flow() {
-    let (test, tenant, _operator) = set_up().await;
+    let (test, tenant, operator) = set_up().await;
     let resolver = resolver_for(&test.database);
+    // An extension is rung directly only by the organisation's own phones and by its own trunks, so the
+    // call comes from the organisation's carrier.
+    carrier_on(
+        &test.database,
+        &operator,
+        &tenant,
+        "Their carrier",
+        "carrier.example.com",
+        &["198.51.100.0/24"],
+    )
+    .await;
 
     // 202 is an extension of the organisation the call was placed to, and no stored flow claims it, so
     // the resolver synthesises a ring flow with no stored flow id and version 0.
@@ -769,7 +976,7 @@ async fn a_directly_dialled_extension_resolves_to_a_synthesised_ring_flow() {
         .resolve(
             "202",
             Some("office.test"),
-            CallSource::default(),
+            arriving_from("sip:198.51.100.7:5060;transport=udp"),
             None,
             None,
             now(),
@@ -1137,13 +1344,23 @@ async fn a_phone_that_dials_an_extension_at_the_servers_address_still_reaches_it
     // And the call's record will say 203 placed it, which is what makes it 203's holder's to see.
     assert_eq!(placed_by(&resolution), Some("203"));
 
-    // The same extension reached from a connection nobody registered — a trunk delivering a call to the
-    // organisation's own SIP domain — rings it too, found by the domain rather than by the caller.
+    // The same extension reached from a connection nobody registered — a trunk of the organisation
+    // delivering a call to its own SIP domain — rings it too, found by the domain rather than by the
+    // caller.
+    carrier_on(
+        database,
+        &operator,
+        &tenant,
+        "Their carrier",
+        "carrier.example.com",
+        &["192.0.2.0/24"],
+    )
+    .await;
     let resolution = resolver
         .resolve(
             "202",
             Some("office.test"),
-            arriving_from("sip:203.0.113.9:5060;transport=udp"),
+            arriving_from("sip:192.0.2.9:5060;transport=udp"),
             None,
             None,
             now(),
@@ -4098,6 +4315,17 @@ async fn every_call_to_or_from_a_disabled_organisation_is_refused_and_each_works
     .await
     .expect("feature code");
     bind_202(database, &operator, &tenant).await;
+    // The carrier the extension is reached from: an extension is rung directly only by the organisation's
+    // own phones and its own trunks.
+    carrier_on(
+        database,
+        &operator,
+        &tenant,
+        "Their carrier",
+        "carrier.example.com",
+        &["192.0.2.0/24"],
+    )
+    .await;
     // Another organisation, enabled throughout, with a number of its own.
     let other = tenants::create(
         database,
@@ -4143,9 +4371,13 @@ async fn every_call_to_or_from_a_disabled_organisation_is_refused_and_each_works
             ),
             (
                 "an extension reached by its SIP domain",
-                resolve("202", Some("office.test"), CallSource::default())
-                    .await
-                    .expect("resolve"),
+                resolve(
+                    "202",
+                    Some("office.test"),
+                    arriving_from("sip:192.0.2.77:5060;transport=udp"),
+                )
+                .await
+                .expect("resolve"),
             ),
             (
                 "its phone calling a colleague",
@@ -4763,6 +4995,17 @@ async fn an_organisations_access_rules_refuse_only_its_own_calls_and_never_anoth
     .await;
     let denied = "sip:198.51.100.7:5060;transport=udp";
     let allowed = "sip:203.0.113.9:5060;transport=udp";
+    // An extension is rung from a source only when it is one of the organisation's own trunks, so both
+    // sources are, and the rules are what separates them.
+    carrier_on(
+        database,
+        &operator,
+        &tenant,
+        "Their carrier",
+        "carrier.example.com",
+        &["198.51.100.0/24", "203.0.113.0/24"],
+    )
+    .await;
     let resolve = |number: &'static str, domain: Option<&'static str>, source: &'static str| {
         resolver.resolve(number, domain, arriving_from(source), None, None, now())
     };
