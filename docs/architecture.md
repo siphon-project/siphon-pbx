@@ -2942,8 +2942,9 @@ organisation's, by the console, the API and `voice-bot apply` alike: all three c
 `voice-bot-apply` one-shot so both read the same setting.
 
 - **Over ws:// nothing is encrypted.** Every caller's voice crosses that network in clear text, and so does
-  the bot's secret, which the media engine sends as `Authorization: Bearer` on the WebSocket upgrade. Naming
-  the network is the operator saying that is acceptable on it. siphon-pbx logs a warning naming the networks
+  the call's session token, which is the credential on that connection: it travels in the `session=` query of
+  the WebSocket URI the media engine is given. The bot's own secret is used only toward siphon-pbx, on
+  `/voice/sessions/{token}`. Naming the network is the operator saying that is acceptable on it. siphon-pbx logs a warning naming the networks
   at start whenever any are set, and the bot's row in the console still reads "in the clear".
 - **Private ranges only.** Each network must lie inside `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`
   (RFC 1918), `100.64.0.0/10` (RFC 6598) or `fc00::/7` (RFC 4193). A public range, `/0`, link-local
