@@ -448,6 +448,7 @@ pub struct StaticDirectory {
     announcement_endpoints: BTreeSet<AnnouncementEndpointId>,
     extension_outbound_caller_ids: BTreeMap<ExtensionId, String>,
     do_not_disturb: BTreeSet<ExtensionId>,
+    withhold_caller_id: BTreeSet<ExtensionId>,
     forwarding: BTreeMap<ExtensionId, Forwarding>,
     forwarding_trunks: Vec<TrunkId>,
     flows: BTreeMap<FlowId, FlowListing>,
@@ -620,6 +621,19 @@ impl StaticDirectory {
         self.extension_outbound_caller_ids
             .insert(extension.into(), caller_id.into());
         self
+    }
+
+    /// Mark an extension as withholding its caller ID by default (TS 24.607 originating identification
+    /// restriction): its calls are anonymous unless the call itself asks to present.
+    pub fn with_withhold_caller_id(mut self, extension: impl Into<ExtensionId>) -> Self {
+        self.withhold_caller_id.insert(extension.into());
+        self
+    }
+
+    /// Whether `extension` withholds its caller ID by default. Not a [`Directory`] question: no flow block
+    /// reads it, the call's own setup does.
+    pub fn withholds_caller_id(&self, extension: &ExtensionId) -> bool {
+        self.withhold_caller_id.contains(extension)
     }
 
     /// Put an extension on do-not-disturb.
@@ -844,6 +858,18 @@ mod tests {
         // The control: the neighbour is untouched and still takes a call.
         assert!(!directory.extension_do_not_disturb(&ExtensionId::from("202")));
         assert!(directory.extension_available(&ExtensionId::from("202")));
+    }
+
+    #[test]
+    fn withholding_the_caller_id_is_read_only_for_the_extension_that_set_it() {
+        let directory = StaticDirectory::new()
+            .with_extension("201", true)
+            .with_extension("202", true)
+            .with_withhold_caller_id("201");
+        assert!(directory.withholds_caller_id(&ExtensionId::from("201")));
+        // The control: the neighbour presents, and the setting does not make the extension unavailable.
+        assert!(!directory.withholds_caller_id(&ExtensionId::from("202")));
+        assert!(directory.extension_available(&ExtensionId::from("201")));
     }
 
     #[test]

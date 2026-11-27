@@ -15623,6 +15623,7 @@ fn member_route(method: &str, path: &str) -> bool {
         "PUT" => {
             path == "/api/v1/extensions/299/forwarding"
                 || path == "/api/v1/extensions/299/do-not-disturb"
+                || path == "/api/v1/extensions/299/withhold-caller-id"
         }
         _ => false,
     }
@@ -17258,6 +17259,101 @@ async fn a_member_sets_do_not_disturb_and_forwards_for_the_extensions_they_hold_
         .json(
             "PUT",
             "/api/v1/extensions/202/do-not-disturb",
+            json!({ "on": true }),
+        )
+        .await;
+    assert_eq!(admin.status, StatusCode::OK, "{}", admin.body);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_administrator_sets_the_default_caller_id_restriction_and_the_extension_carries_it() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+
+    let before = office.get("/api/v1/extensions").await.body;
+    assert_eq!(extension_in(&before, "201")["withhold_caller_id"], false);
+
+    let on = office
+        .json(
+            "PUT",
+            "/api/v1/extensions/201/withhold-caller-id",
+            json!({ "on": true }),
+        )
+        .await;
+    assert_eq!(on.status, StatusCode::OK, "{}", on.body);
+    assert_eq!(on.body["withhold_caller_id"], true);
+    // Setting it does not touch the neighbour, nor do-not-disturb.
+    let after = office.get("/api/v1/extensions").await.body;
+    assert_eq!(extension_in(&after, "201")["withhold_caller_id"], true);
+    assert_eq!(extension_in(&after, "201")["do_not_disturb"], false);
+    assert_eq!(extension_in(&after, "202")["withhold_caller_id"], false);
+
+    let off = office
+        .json(
+            "PUT",
+            "/api/v1/extensions/201/withhold-caller-id",
+            json!({ "on": false }),
+        )
+        .await;
+    assert_eq!(off.body["withhold_caller_id"], false);
+    let log = office.get("/api/v1/audit").await.body.to_string();
+    assert!(log.contains("extension.withhold_caller_id_set"), "{log}");
+    let missing = office
+        .json(
+            "PUT",
+            "/api/v1/extensions/999/withhold-caller-id",
+            json!({ "on": true }),
+        )
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND, "{}", missing.body);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_member_sets_the_default_caller_id_restriction_for_the_extension_they_hold_and_no_other()
+{
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let mut sam = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+    let sam_id = user_id(&mut office, "sam@example.com").await;
+    let held = office
+        .json(
+            "PUT",
+            "/api/v1/extensions/201/holder",
+            json!({ "holder": sam_id }),
+        )
+        .await;
+    assert_eq!(held.status, StatusCode::OK, "{}", held.body);
+
+    // The holder's own: it takes.
+    let own = sam
+        .json(
+            "PUT",
+            "/api/v1/extensions/201/withhold-caller-id",
+            json!({ "on": true }),
+        )
+        .await;
+    assert_eq!(own.status, StatusCode::OK, "{}", own.body);
+    assert_eq!(own.body["withhold_caller_id"], true);
+
+    // Somebody else's: not found (as do-not-disturb answers, so a member learns nothing of an extension
+    // they do not hold), and nothing changed.
+    let other = sam
+        .json(
+            "PUT",
+            "/api/v1/extensions/202/withhold-caller-id",
+            json!({ "on": true }),
+        )
+        .await;
+    assert_eq!(other.status, StatusCode::NOT_FOUND, "{}", other.body);
+    let after = office.get("/api/v1/extensions").await.body;
+    assert_eq!(extension_in(&after, "202")["withhold_caller_id"], false);
+    // The control: the administrator may set the very same thing on it.
+    let admin = office
+        .json(
+            "PUT",
+            "/api/v1/extensions/202/withhold-caller-id",
             json!({ "on": true }),
         )
         .await;

@@ -1764,7 +1764,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
     // organisation with the extensions that ring a Teams user, the node each registration, call and leg
     // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, a voice bot as an audit log's actor, a voice bot's own audio settings, a trunk's optional port, the facts a call keeps for a recording's receiver, the receiver settings with the upload outbox, an organisation's announcement endpoints, a voice bot's prepare URL and instance domain, the signing secret that replaced an announcement endpoint's token, and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register, and an extension's own forwards and do not disturb, and the feature codes that set forwards and do not disturb, and an organisation's permission groups and who is in them, and an organisation's identity providers and the sign-ins through them, and which of password, passkey and the provider an organisation allows, and linking a signed-in person to one, and the recordings permission section, and the scopes an operator
-    // token's trunk routes need, and the networks an organisation takes SIPREC recordings from, and a SIPREC session's metadata on its call. No mailbox
+    // token's trunk routes need, and the networks an organisation takes SIPREC recordings from, and a SIPREC session's metadata on its call, and an extension's default caller ID restriction. No mailbox
     // reads any of them.
     assert_eq!(
         report.applied,
@@ -1773,7 +1773,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
             89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
-            108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118,
+            108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119,
         ]
     );
     drop(connection);
@@ -3835,7 +3835,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // an organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
         // organisation with the extensions that ring a Teams user, the node each registration, call and leg
         // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor and a voice bot's own audio settings and a trunk's optional port and the facts a call keeps for a recording's receiver and the receiver settings with the upload outbox and an organisation's announcement endpoints and a voice bot's prepare URL and instance domain and the signing secret of an announcement endpoint and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register, and an extension's own forwards and do not disturb, and the feature codes that set forwards and do not disturb, and an organisation's permission groups and who is in them, and an organisation's identity providers and the sign-ins through them, and which of password, passkey and the provider an organisation allows, and linking a signed-in person to one, and the recordings permission section, and the scopes an operator
-        // token's trunk routes need, and the networks an organisation takes SIPREC recordings from, and a SIPREC session's metadata on its call, none of which
+        // token's trunk routes need, and the networks an organisation takes SIPREC recordings from, and a SIPREC session's metadata on its call, and an extension's default caller ID restriction, none of which
         // a capture reads.
         assert_eq!(
             report.applied,
@@ -3844,7 +3844,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
                 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
                 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
-                108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118,
+                108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119,
             ]
         );
     }
@@ -4307,6 +4307,18 @@ async fn publish_claiming(
     claim: Inbound,
 ) -> Result<FlowId, siphon_pbx_core::Error> {
     let database = &test.database;
+    // Some callers stand at schema 104, before the column the directory now reads (migration 0119, which adds it
+    // only if it is not there), so the column is given first and the migration later finds it.
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "ALTER TABLE extensions ADD COLUMN IF NOT EXISTS withhold_caller_id boolean NOT NULL DEFAULT false",
+            &[],
+        )
+        .await
+        .expect("the column the directory reads");
     let seen = directory::load(database, tenant, now())
         .await
         .expect("directory");
@@ -41548,7 +41560,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
     assert_eq!(
         report.applied,
         vec![
-            105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118,
+            105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119,
         ]
     );
     drop(connection);
@@ -41949,7 +41961,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
     assert_eq!(
         report.applied,
         vec![
-            106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118
+            106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119
         ]
     );
     assert_eq!(report.schema_version, latest_version());
@@ -46345,10 +46357,10 @@ mod simservs_store {
             forwarding(&test, &tenant, "201").await.no_answer_seconds,
             20
         );
-        // Barring and a restriction default the PBX has no setting for are refused alike.
+        // Barring and switching the restriction service off, which no column can hold, are refused alike.
         for body in [
             r#"<simservs xmlns="http://uri.etsi.org/ngn/params/xml/simservs/xcap"><incoming-communication-barring/></simservs>"#,
-            r#"<simservs xmlns="http://uri.etsi.org/ngn/params/xml/simservs/xcap"><originating-identity-presentation-restriction><default-behaviour>presentation-restricted</default-behaviour></originating-identity-presentation-restriction></simservs>"#,
+            r#"<simservs xmlns="http://uri.etsi.org/ngn/params/xml/simservs/xcap"><originating-identity-presentation-restriction active="false"/></simservs>"#,
         ] {
             let error = put(&test, &served, body).await.expect_err(body);
             assert_eq!(phrase_of(error).0, "cannot-insert", "{body}");
@@ -46366,6 +46378,166 @@ mod simservs_store {
             forwarding(&test, &tenant, "201").await.always.as_deref(),
             Some("+15550188")
         );
+        test.finish().await.expect("cleanup");
+    }
+
+    fn restriction(behaviour: &str) -> String {
+        format!(
+            r#"<simservs xmlns="http://uri.etsi.org/ngn/params/xml/simservs/xcap"><originating-identity-presentation-restriction active="true"><default-behaviour>{behaviour}</default-behaviour></originating-identity-presentation-restriction></simservs>"#
+        )
+    }
+
+    async fn withholds(test: &TestDatabase, tenant: &TenantId, number: &str) -> bool {
+        extensions::get(&test.database, tenant, &ExtensionId::from(number))
+            .await
+            .expect("extension")
+            .withhold_caller_id
+    }
+
+    #[tokio::test]
+    async fn a_restricted_default_behaviour_is_stored_on_the_extension_and_read_back() {
+        let (test, tenant, _) = set_up().await;
+        let operator = the_operator(&test).await;
+        let served = line(&test, &operator, &tenant, "201", "+15550101").await;
+        // Nothing set: presented, and the document says so.
+        assert!(!withholds(&test, &tenant, "201").await);
+        assert!(
+            get(&test, &served)
+                .await
+                .1
+                .contains("<default-behaviour>presentation-not-restricted</default-behaviour>")
+        );
+
+        let reply = put(&test, &served, &restriction("presentation-restricted"))
+            .await
+            .expect("restricted");
+        let Reply::Written { document, .. } = reply else {
+            panic!("{reply:?}");
+        };
+        assert!(
+            document.contains("<default-behaviour>presentation-restricted</default-behaviour>")
+        );
+        assert!(withholds(&test, &tenant, "201").await);
+        assert!(
+            get(&test, &served)
+                .await
+                .1
+                .contains("<default-behaviour>presentation-restricted</default-behaviour>")
+        );
+        // The neighbour is untouched.
+        assert!(!withholds(&test, &tenant, "202").await);
+
+        // The console reads the same column the handset wrote, and what the console writes the handset reads.
+        extensions::set_withhold_caller_id(
+            &test.database,
+            Actor::Operator(&operator),
+            &tenant,
+            &ExtensionId::from("201"),
+            false,
+        )
+        .await
+        .expect("console");
+        assert!(
+            get(&test, &served)
+                .await
+                .1
+                .contains("<default-behaviour>presentation-not-restricted</default-behaviour>")
+        );
+
+        // The control: the other value clears it, and a diversion-only change to the element leaves a set
+        // default alone.
+        put(&test, &served, &restriction("presentation-restricted"))
+            .await
+            .expect("restricted again");
+        let selector =
+            Selector::parse(&format!(r#"{RULES_PATH}/cp:rule[@id="r"]"#), None).expect("selector");
+        let rule = rule("r", "", "tel:+15550177").replacen(
+            "<cp:rule ",
+            r#"<cp:rule xmlns:cp="urn:ietf:params:xml:ns:common-policy" xmlns="http://uri.etsi.org/ngn/params/xml/simservs/xcap" "#,
+            1,
+        );
+        run(
+            &test,
+            &served,
+            Operation::PutElement(&selector, rule.as_bytes()),
+            Preconditions::default(),
+        )
+        .await
+        .expect("a rule");
+        assert!(withholds(&test, &tenant, "201").await);
+        put(&test, &served, &restriction("presentation-not-restricted"))
+            .await
+            .expect("not restricted");
+        assert!(!withholds(&test, &tenant, "201").await);
+        test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn setting_the_default_from_the_console_records_a_change_once_and_an_unknown_extension_is_not_found()
+     {
+        let (test, tenant, _) = set_up().await;
+        let operator = the_operator(&test).await;
+        let number = ExtensionId::from("201");
+        // What a call is set up against: the directory reads the column, for the extension that set it only.
+        extensions::set_withhold_caller_id(
+            &test.database,
+            Actor::Operator(&operator),
+            &tenant,
+            &number,
+            true,
+        )
+        .await
+        .expect("on");
+        let directory = directory::load(&test.database, &tenant, now())
+            .await
+            .expect("directory");
+        assert!(directory.withholds_caller_id(&number));
+        assert!(!directory.withholds_caller_id(&ExtensionId::from("202")));
+        extensions::set_withhold_caller_id(
+            &test.database,
+            Actor::Operator(&operator),
+            &tenant,
+            &number,
+            false,
+        )
+        .await
+        .expect("off");
+        for on in [true, true, false] {
+            let extension = extensions::set_withhold_caller_id(
+                &test.database,
+                Actor::Operator(&operator),
+                &tenant,
+                &number,
+                on,
+            )
+            .await
+            .expect("set");
+            assert_eq!(extension.withhold_caller_id, on);
+        }
+        let entries: i64 = test
+            .database
+            .get()
+            .await
+            .expect("connection")
+            .query_one(
+                "SELECT count(*) FROM audit_log WHERE tenant_id = $1::text::uuid
+                   AND action = 'extension.withhold_caller_id_set'",
+                &[&tenant.as_str()],
+            )
+            .await
+            .expect("count")
+            .get(0);
+        // The directory check's on and off, then on, on again (nothing changed, nothing recorded) and off.
+        assert_eq!(entries, 4);
+        let missing = extensions::set_withhold_caller_id(
+            &test.database,
+            Actor::Operator(&operator),
+            &tenant,
+            &ExtensionId::from("999"),
+            true,
+        )
+        .await;
+        assert!(matches!(missing, Err(Error::NotFound(_))), "{missing:?}");
         test.finish().await.expect("cleanup");
     }
 

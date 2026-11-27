@@ -60,6 +60,12 @@ pub struct Extension {
     /// group.
     #[serde(default)]
     pub do_not_disturb: bool,
+    /// Withhold the caller ID by default (TS 24.607 originating identification restriction): a call this
+    /// extension places is anonymous to whoever it reaches unless the call itself carries `Privacy: none`.
+    /// An emergency call always presents. Settable from the console and the API, and from the handset over
+    /// XCAP for an IMS line.
+    #[serde(default)]
+    pub withhold_caller_id: bool,
     /// Where it sends its calls on.
     #[serde(default)]
     pub forwarding: CallForwarding,
@@ -160,6 +166,7 @@ pub fn parse_forward_target(text: &str) -> Result<ForwardTarget> {
 struct CallHandling {
     do_not_disturb: bool,
     forwarding: CallForwarding,
+    withhold_caller_id: bool,
 }
 
 async fn call_handling(
@@ -170,7 +177,7 @@ async fn call_handling(
     let row = client
         .query_opt(
             "SELECT do_not_disturb, forward_always, forward_busy, forward_no_answer,
-                    forward_no_answer_seconds
+                    forward_no_answer_seconds, withhold_caller_id
              FROM extensions WHERE tenant_id = $1::text::uuid AND number = $2",
             &[&tenant.as_str(), &number.as_str()],
         )
@@ -179,7 +186,7 @@ async fn call_handling(
     call_handling_of(&row, 0)
 }
 
-/// The five call-handling columns of `row`, starting at column `first`.
+/// The six call-handling columns of `row`, starting at column `first`.
 fn call_handling_of(row: &tokio_postgres::Row, first: usize) -> Result<CallHandling> {
     let seconds: i32 = row.get(first + 4);
     Ok(CallHandling {
@@ -193,6 +200,7 @@ fn call_handling_of(row: &tokio_postgres::Row, first: usize) -> Result<CallHandl
                 reason: format!("{seconds} is not a number of seconds"),
             })?,
         },
+        withhold_caller_id: row.get(first + 5),
     })
 }
 
@@ -346,7 +354,7 @@ async fn list_for(
                     extensions.outbound_caller_id, extensions.outbound_flow_id::text,
                     extensions.registration_allowed, extensions.do_not_disturb,
                     extensions.forward_always, extensions.forward_busy, extensions.forward_no_answer,
-                    extensions.forward_no_answer_seconds
+                    extensions.forward_no_answer_seconds, extensions.withhold_caller_id
              FROM extensions LEFT JOIN mailboxes
                ON mailboxes.tenant_id = extensions.tenant_id
               AND mailboxes.extension_number = extensions.number
@@ -368,6 +376,7 @@ async fn list_for(
                 outbound_flow_id: row.get::<_, Option<String>>(5).map(FlowId::new),
                 registration_allowed: row.get(6),
                 do_not_disturb: handling.do_not_disturb,
+                withhold_caller_id: handling.withhold_caller_id,
                 forwarding: handling.forwarding,
             })
         })
@@ -462,6 +471,7 @@ pub async fn create(
         outbound_flow_id: None,
         registration_allowed: true,
         do_not_disturb: false,
+        withhold_caller_id: false,
         forwarding: CallForwarding::default(),
     })
 }
@@ -612,6 +622,7 @@ async fn rename(
         outbound_flow_id: updated.get::<_, Option<String>>(2).map(FlowId::new),
         registration_allowed: updated.get(3),
         do_not_disturb: handling.do_not_disturb,
+        withhold_caller_id: handling.withhold_caller_id,
         forwarding: handling.forwarding,
     })
 }
@@ -686,6 +697,7 @@ pub async fn set_holder(
         outbound_flow_id: row.get::<_, Option<String>>(2).map(FlowId::new),
         registration_allowed: row.get(3),
         do_not_disturb: handling.do_not_disturb,
+        withhold_caller_id: handling.withhold_caller_id,
         forwarding: handling.forwarding,
     })
 }
@@ -757,6 +769,7 @@ pub async fn set_outbound_caller_id(
         outbound_flow_id: row.get::<_, Option<String>>(2).map(FlowId::new),
         registration_allowed: row.get(3),
         do_not_disturb: handling.do_not_disturb,
+        withhold_caller_id: handling.withhold_caller_id,
         forwarding: handling.forwarding,
     })
 }
@@ -828,6 +841,7 @@ pub async fn set_outbound_flow(
         outbound_flow_id: flow.cloned(),
         registration_allowed: row.get(3),
         do_not_disturb: handling.do_not_disturb,
+        withhold_caller_id: handling.withhold_caller_id,
         forwarding: handling.forwarding,
     })
 }
@@ -910,6 +924,7 @@ pub async fn set_registration_allowed(
         outbound_flow_id: row.get::<_, Option<String>>(3).map(FlowId::new),
         registration_allowed: allowed,
         do_not_disturb: handling.do_not_disturb,
+        withhold_caller_id: handling.withhold_caller_id,
         forwarding: handling.forwarding,
     })
 }
@@ -926,7 +941,7 @@ async fn read_one(
                     extensions.outbound_caller_id, extensions.outbound_flow_id::text,
                     extensions.registration_allowed, extensions.do_not_disturb,
                     extensions.forward_always, extensions.forward_busy, extensions.forward_no_answer,
-                    extensions.forward_no_answer_seconds
+                    extensions.forward_no_answer_seconds, extensions.withhold_caller_id
              FROM extensions LEFT JOIN mailboxes
                ON mailboxes.tenant_id = extensions.tenant_id
               AND mailboxes.extension_number = extensions.number
@@ -945,6 +960,7 @@ async fn read_one(
         outbound_flow_id: row.get::<_, Option<String>>(4).map(FlowId::new),
         registration_allowed: row.get(5),
         do_not_disturb: handling.do_not_disturb,
+        withhold_caller_id: handling.withhold_caller_id,
         forwarding: handling.forwarding,
     })
 }
@@ -983,6 +999,74 @@ pub async fn set_do_not_disturb(
     let extension = read_one(&transaction, tenant, number).await?;
     transaction.commit().await?;
     Ok(extension)
+}
+
+/// Withhold `number`'s caller ID by default, or present it by default (TS 24.607 originating identification
+/// restriction). A call it places is anonymous unless that call carries `Privacy: none`, and an emergency call
+/// is never anonymised. Setting what it already is records nothing.
+pub async fn set_withhold_caller_id(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    number: &ExtensionId,
+    on: bool,
+) -> Result<Extension> {
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let (before, after) = write_withhold_caller_id(&transaction, tenant, number, on).await?;
+    if before != after {
+        audit::record(
+            &transaction,
+            Some(tenant),
+            by,
+            "extension.withhold_caller_id_set",
+            &format!("{number} {}", if after { "on" } else { "off" }),
+        )
+        .await?;
+    }
+    let extension = read_one(&transaction, tenant, number).await?;
+    transaction.commit().await?;
+    Ok(extension)
+}
+
+/// Write the default into `transaction`, answering with what it was and what it is now. Locks the row, so
+/// the answer is true of the write. The one writer, whoever sets it: the console, the API and an XCAP client.
+pub(crate) async fn write_withhold_caller_id(
+    transaction: &impl GenericClient,
+    tenant: &TenantId,
+    number: &ExtensionId,
+    on: bool,
+) -> Result<(bool, bool)> {
+    let before: bool = transaction
+        .query_opt(
+            "SELECT withhold_caller_id FROM extensions
+             WHERE tenant_id = $1::text::uuid AND number = $2 FOR UPDATE",
+            &[&tenant.as_str(), &number.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("extension"))?
+        .get(0);
+    if before != on {
+        transaction
+            .execute(
+                "UPDATE extensions SET withhold_caller_id = $3
+                 WHERE tenant_id = $1::text::uuid AND number = $2",
+                &[&tenant.as_str(), &number.as_str(), &on],
+            )
+            .await?;
+    }
+    Ok((before, on))
+}
+
+/// Whether `number` withholds its caller ID by default, as stored, read with `client`'s own view of the row.
+pub(crate) async fn withhold_caller_id_of(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+    number: &ExtensionId,
+) -> Result<bool> {
+    Ok(call_handling(client, tenant, number)
+        .await?
+        .withhold_caller_id)
 }
 
 /// Put do-not-disturb in `state`, answering with what it was and what it is now. Locks the row, so a flip

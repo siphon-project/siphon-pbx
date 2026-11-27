@@ -5522,6 +5522,9 @@
           "do_not_disturb": {
             "type": "boolean"
           },
+          "withhold_caller_id": {
+            "type": "boolean"
+          },
           "forwarding": {
             "type": "object",
             "properties": {
@@ -5565,7 +5568,8 @@
           "number",
           "outbound_caller_id",
           "outbound_flow_id",
-          "registration_allowed"
+          "registration_allowed",
+          "withhold_caller_id"
         ],
         "additionalProperties": false
       },

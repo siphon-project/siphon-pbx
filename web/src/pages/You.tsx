@@ -150,6 +150,14 @@ function YourCalls({ numbers }: { numbers: string[] }) {
       toastError(error);
     }
   };
+  const withholdCallerId = async (extension: Extension, on: boolean) => {
+    try {
+      replace(await api.extensions.setWithholdCallerId(extension.number, on));
+      toast(on ? `Extension ${extension.number} withholds its number` : `Extension ${extension.number} shows its number`);
+    } catch (error) {
+      toastError(error);
+    }
+  };
   const forwarding = async (extension: Extension, forwards: CallForwarding) => {
     try {
       replace(await api.extensions.setForwarding(extension.number, forwards));
@@ -168,6 +176,7 @@ function YourCalls({ numbers }: { numbers: string[] }) {
           <CallsIn
             extension={extension}
             onDoNotDisturb={(on) => void doNotDisturb(extension, on)}
+            onWithholdCallerId={(on) => void withholdCallerId(extension, on)}
             onForwarding={(forwards) => void forwarding(extension, forwards)}
           />
         </div>

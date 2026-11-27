@@ -668,6 +668,7 @@ pub async fn run_adopted(
             caller_uri: String::new(),
             asserted_caller: None,
             caller_withheld,
+            caller_presents: false,
             source: None,
             source_address: None,
             diverted: diversion::Received::default(),
@@ -957,6 +958,33 @@ pub async fn run(
             }
         };
 
+    // **The extension's own default, folded into the one fact every leg reads** (`caller_withheld`), so the
+    // anonymous From, `Privacy: id` and the kept identity are built by the code that already builds them for a
+    // caller who asked per call, and nothing is implemented twice.
+    let mut handover = handover;
+    let mut ims = ims;
+    if withheld_by_the_extension(
+        &handover.call,
+        &number,
+        caller_extension.as_ref(),
+        ims.as_ref(),
+        directory.as_ref(),
+    ) {
+        tracing::info!(
+            sip_call_id = handover.sip_call_id,
+            %number,
+            caller_extension = caller_extension.as_ref().map(ExtensionId::as_str),
+            "the calling extension withholds its caller ID by default; the call's legs withhold it"
+        );
+        handover.call.caller_withheld = true;
+        if let Some(isc) = handover.call.isc.as_mut() {
+            isc.caller_withheld = true;
+        }
+        if let Some(session) = ims.as_mut() {
+            session.caller_withheld = true;
+        }
+    }
+
     run_flow(
         Flight {
             handover,
@@ -979,6 +1007,42 @@ pub async fn run(
         None,
     )
     .await
+}
+
+/// Whether the extension that placed a call withholds its caller ID by default and the call is one that
+/// default applies to (TS 24.607 originating identification restriction, permanent mode).
+///
+/// It applies to a call the extension **places**: a registered phone's, a Teams user's and an IMS line's
+/// originating session. It does not apply, and so is `false`, when
+///
+///   * no extension of the organisation placed the call, or the call is an IMS **terminating** session (the
+///     extension is being called, and a call from another of its lines was already judged on its own
+///     originating side);
+///   * the extension has not set it, or the call already withholds, which nothing is added to;
+///   * the INVITE carries `Privacy: none`, the temporary presentation mode: the caller asked to be shown for
+///     this call;
+///   * the number dialled is one of the organisation's emergency numbers, which present whatever the line is
+///     set to, since a restriction must never stand between a caller and the emergency services (a call the
+///     caller explicitly asked to withhold is the caller's own request and is left as it is).
+fn withheld_by_the_extension(
+    call: &IncomingCall,
+    number: &str,
+    caller_extension: Option<&ExtensionId>,
+    ims: Option<&ImsSession>,
+    directory: &StaticDirectory,
+) -> bool {
+    let Some(extension) = caller_extension else {
+        return false;
+    };
+    if call.caller_withheld || call.caller_presents || !directory.withholds_caller_id(extension) {
+        return false;
+    }
+    if ims.is_some_and(|session| session.session_case == SessionCase::Terminating) {
+        return false;
+    }
+    !directory
+        .number_plan()
+        .is_some_and(|plan| crate::resolve::dials_an_emergency_number(plan, number))
 }
 
 /// What a call has when its flow starts, however the call got one.
@@ -10667,6 +10731,8 @@ pub(crate) mod tests {
         transfer_settings: Option<siphon_pbx_core::transfer_destinations::ForATransfer>,
         /// The outbound caller ID each extension has been given, in the directory the call runs against.
         outbound_caller_ids: Vec<(&'static str, &'static str)>,
+        /// The extensions that withhold their caller ID by default, in the directory the call runs against.
+        withholding: Vec<&'static str>,
         /// The extension each read of the outbound flow was made for, in order.
         flow_asks: Arc<Mutex<Vec<Option<String>>>>,
     }
@@ -10706,6 +10772,7 @@ pub(crate) mod tests {
                 context_asks: Arc::default(),
                 transfer_settings: Some(Default::default()),
                 outbound_caller_ids: Vec::new(),
+                withholding: Vec::new(),
                 flow_asks: Arc::default(),
             }
         }
@@ -10730,6 +10797,12 @@ pub(crate) mod tests {
         /// These extensions are reached through the IMS, at these public identities.
         fn with_ims_lines(mut self, lines: &[(&'static str, &'static str)]) -> Self {
             self.ims_lines = lines.to_vec();
+            self
+        }
+
+        /// This extension withholds its caller ID by default.
+        fn withholding_caller_id(mut self, extension: &'static str) -> Self {
+            self.withholding.push(extension);
             self
         }
 
@@ -10801,6 +10874,12 @@ pub(crate) mod tests {
                 .iter()
                 .fold(directory, |directory, trunk| {
                     directory.with_forwarding_trunk(*trunk)
+                });
+            let directory = self
+                .withholding
+                .iter()
+                .fold(directory, |directory, extension| {
+                    directory.with_withhold_caller_id(*extension)
                 });
             self.outbound_caller_ids
                 .iter()
@@ -11671,6 +11750,12 @@ pub(crate) mod tests {
     /// A call one of the organisation's own phones places, sent out through one trunk presenting
     /// `caller_id`.
     fn dial_out_flow(caller_id: CallerId) -> Flow {
+        dial_out_flow_in(caller_id, NumberForm::E164)
+    }
+
+    /// A call out that sends the number in `number`'s form: `AsDialled` for a number that is no E.164
+    /// number, such as an emergency number.
+    fn dial_out_flow_in(caller_id: CallerId, number: NumberForm) -> Flow {
         Flow {
             name: "Calls out".to_owned(),
             nodes: vec![
@@ -11679,7 +11764,7 @@ pub(crate) mod tests {
                     "carrier",
                     Block::DialOut(DialOut {
                         trunks: vec![TrunkId::from("carrier")],
-                        number: NumberForm::E164,
+                        number,
                         caller_id,
                         ring_secs: 30,
                     }),
@@ -13695,6 +13780,7 @@ pub(crate) mod tests {
                     dialled_number.unwrap_or_default()
                 ),
                 caller_withheld: false,
+                caller_presents: false,
                 dialled_number: dialled_number.map(str::to_owned),
                 dialled_domain: Some("office.test".to_owned()),
                 caller_number: "+15550142".to_owned(),
@@ -16235,6 +16321,150 @@ pub(crate) mod tests {
         );
         // The control is the test below's sibling above: the same call from a caller who did not withhold
         // presents the extension's number (a_call_out_from_an_extension_presents_that_extensions_outbound_caller_id).
+    }
+
+    /// A call out of extension 201 to `number`, which `handover`'s call may ask to be presented, from an
+    /// extension that withholds by default (or does not).
+    async fn legs_a_call_out_of_201_places(
+        number: &str,
+        withholding: bool,
+        presents: bool,
+    ) -> Vec<OutboundLeg> {
+        let mut call = handover(Some(number));
+        call.call.caller_presents = presents;
+        let mut resolver = FakeResolver::new(Lookup::Live(dial_out_flow_in(
+            CallerId::Caller,
+            NumberForm::AsDialled,
+        )))
+        .placed_by("201")
+        .with_outbound_caller_id("201", "+15550123");
+        if withholding {
+            resolver = resolver.withholding_caller_id("201");
+        }
+        let finished = run_call_with(
+            resolver,
+            call,
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        finished
+            .dials_out
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| panic!("no call out was placed"))
+    }
+
+    #[tokio::test]
+    async fn an_extension_that_withholds_by_default_places_its_call_out_anonymous_with_privacy() {
+        let legs = legs_a_call_out_of_201_places("0015550100", true, false).await;
+        assert_eq!(legs[0].p_asserted_identity, None);
+        assert_eq!(
+            legs[0].headers,
+            vec![("Privacy".to_owned(), "id".to_owned())]
+        );
+        // The same leg a caller who asked per call gets: the default adds no second way to withhold.
+        let mut asked = handover(Some("0015550100"));
+        asked.call.caller_withheld = true;
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(dial_out_flow_in(
+                CallerId::Caller,
+                NumberForm::AsDialled,
+            )))
+            .placed_by("201")
+            .with_outbound_caller_id("201", "+15550123"),
+            asked,
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            finished.dials_out.first().expect("a call out"),
+            &legs,
+            "the same legs as a per-call request"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_call_out_carrying_privacy_none_presents_whatever_the_extensions_default() {
+        let legs = legs_a_call_out_of_201_places("0015550100", true, true).await;
+        assert_eq!(
+            legs[0].p_asserted_identity.as_deref(),
+            Some("sip:+15550123@office.test")
+        );
+        assert!(legs[0].headers.is_empty(), "{:?}", legs[0].headers);
+    }
+
+    #[tokio::test]
+    async fn an_extension_that_does_not_withhold_presents_its_call_out_as_before() {
+        // The positive control for the two tests above: the default is what makes them differ.
+        let legs = legs_a_call_out_of_201_places("0015550100", false, false).await;
+        assert_eq!(
+            legs[0].p_asserted_identity.as_deref(),
+            Some("sip:+15550123@office.test")
+        );
+        assert!(legs[0].headers.is_empty(), "{:?}", legs[0].headers);
+    }
+
+    #[tokio::test]
+    async fn an_emergency_call_presents_though_the_extension_withholds_by_default() {
+        let legs = legs_a_call_out_of_201_places("112", true, false).await;
+        assert_eq!(
+            legs[0].p_asserted_identity.as_deref(),
+            Some("sip:+15550123@office.test"),
+            "an emergency call is never anonymised"
+        );
+        assert!(legs[0].headers.is_empty(), "{:?}", legs[0].headers);
+        // The control, beside it: the same extension dialling anything else is anonymous.
+        let ordinary = legs_a_call_out_of_201_places("0015550100", true, false).await;
+        assert_eq!(ordinary[0].p_asserted_identity, None);
+    }
+
+    #[tokio::test]
+    async fn an_internal_call_from_an_extension_that_withholds_by_default_is_anonymous_to_the_phone_rung()
+     {
+        let ring = |withholding: bool, presents: bool| async move {
+            let mut call = handover(Some(NUMBER));
+            call.call.caller_presents = presents;
+            let mut resolver = FakeResolver::new(Lookup::Live(ring_flow())).placed_by("202");
+            if withholding {
+                resolver = resolver.withholding_caller_id("202");
+            }
+            let finished = run_call_with(
+                resolver,
+                call,
+                Plan {
+                    ring: Some(RingResult::NoAnswer),
+                    ..Plan::default()
+                },
+                FakeHistory::default(),
+            )
+            .await;
+            let headers = finished
+                .verbs
+                .iter()
+                .find_map(|verb| match verb {
+                    Verb::Dial(_aors, headers, _presented, _) => Some(headers.clone()),
+                    _ => None,
+                })
+                .expect("a dial");
+            (presented_callers(&finished), headers)
+        };
+        let (callers, headers) = ring(true, false).await;
+        assert_eq!(callers, vec![Some(PresentedCaller::withheld())]);
+        assert!(headers.contains(&("Privacy".to_owned(), "id".to_owned())));
+        // Privacy: none presents, and so does a line that does not withhold.
+        for (withholding, presents) in [(true, true), (false, false)] {
+            let (callers, headers) = ring(withholding, presents).await;
+            assert_ne!(callers, vec![Some(PresentedCaller::withheld())]);
+            assert!(!headers.contains(&("Privacy".to_owned(), "id".to_owned())));
+        }
     }
 
     #[tokio::test]
@@ -20627,6 +20857,134 @@ pub(crate) mod tests {
             "the call out's no-answer port was taken, so its outcome reached the flow as a call out's: {:?}",
             record.outcome
         );
+    }
+
+    /// The legs an originating IMS call out of extension 201 to `number` rings.
+    async fn ims_legs_an_originating_call_out_places(
+        number: &str,
+        session_case: SessionCase,
+        withholding: bool,
+        presents: bool,
+    ) -> Vec<crate::control::ImsLeg> {
+        let mut call = handover(Some(number));
+        call.call.caller_presents = presents;
+        let mut resolver = FakeResolver::new(Lookup::Live(dial_out_flow_in(
+            CallerId::Caller,
+            NumberForm::AsDialled,
+        )))
+        .handed_over_by_the_s_cscf(ims_session(session_case))
+        .placed_by_extension("201");
+        if withholding {
+            resolver = resolver.withholding_caller_id("201");
+        }
+        let finished = run_call_with(
+            resolver,
+            call,
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        ims_legs(&finished)
+    }
+
+    #[tokio::test]
+    async fn an_ims_line_that_withholds_by_default_places_its_call_out_anonymous_keeping_the_identity()
+     {
+        let legs = ims_legs_an_originating_call_out_places(
+            "+15550199",
+            SessionCase::Originating,
+            true,
+            false,
+        )
+        .await;
+        let [leg] = legs.as_slice() else {
+            panic!("expected one leg, got {legs:?}");
+        };
+        assert_eq!(leg.from.as_deref(), Some("sip:anonymous@anonymous.invalid"));
+        assert_eq!(header(leg, "Privacy"), Some("id"));
+        // The control: the real identity stays asserted for the trust domain, the one a leg presents.
+        let presenting = ims_legs_an_originating_call_out_places(
+            "+15550199",
+            SessionCase::Originating,
+            false,
+            false,
+        )
+        .await;
+        assert!(leg.p_asserted_identity.is_some());
+        assert_eq!(
+            leg.p_asserted_identity, presenting[0].p_asserted_identity,
+            "the real identity stays asserted for the trust domain"
+        );
+        // Privacy: none presents, and a line that does not withhold presents: the controls.
+        for (withholding, presents) in [(true, true), (false, false)] {
+            let legs = ims_legs_an_originating_call_out_places(
+                "+15550199",
+                SessionCase::Originating,
+                withholding,
+                presents,
+            )
+            .await;
+            let [leg] = legs.as_slice() else {
+                panic!("expected one leg, got {legs:?}");
+            };
+            assert_eq!(
+                leg.from, leg.p_asserted_identity,
+                "{withholding} {presents}"
+            );
+            assert_eq!(header(leg, "Privacy"), None);
+        }
+    }
+
+    #[test]
+    fn the_default_applies_to_a_call_the_extension_places_and_not_to_one_it_receives() {
+        let directory = StaticDirectory::new().with_withhold_caller_id("201");
+        let extension = ExtensionId::from("201");
+        let call = handover(Some("0015550100")).call;
+        assert!(withheld_by_the_extension(
+            &call,
+            "0015550100",
+            Some(&extension),
+            Some(&ims_session(SessionCase::Originating)),
+            &directory
+        ));
+        // A call to the extension from another of its lines was judged on its own originating side.
+        assert!(!withheld_by_the_extension(
+            &call,
+            "0015550100",
+            Some(&extension),
+            Some(&ims_session(SessionCase::Terminating)),
+            &directory
+        ));
+        // No extension of the organisation placed it, or the extension has not set the default.
+        assert!(!withheld_by_the_extension(
+            &call,
+            "0015550100",
+            None,
+            None,
+            &directory
+        ));
+        assert!(!withheld_by_the_extension(
+            &call,
+            "0015550100",
+            Some(&ExtensionId::from("202")),
+            None,
+            &directory
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_emergency_call_from_an_ims_line_that_withholds_by_default_presents() {
+        let legs =
+            ims_legs_an_originating_call_out_places("112", SessionCase::Originating, true, false)
+                .await;
+        let [leg] = legs.as_slice() else {
+            panic!("expected one leg, got {legs:?}");
+        };
+        assert_eq!(header(leg, "Privacy"), None);
+        assert_ne!(leg.from.as_deref(), Some("sip:anonymous@anonymous.invalid"));
     }
 
     #[tokio::test]

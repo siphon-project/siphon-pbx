@@ -8,6 +8,12 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A per-extension "withhold my number" default (TS 24.607 originating identification restriction).** Set from the
+  extension's page and the You page, over the API (`PUT /extensions/{number}/withhold-caller-id`, an audit row when it
+  changes), and from an IMS handset over XCAP (`default-behaviour` `presentation-restricted` or
+  `presentation-not-restricted`, which was refused with a 409 before). A call the extension places is anonymous (an
+  anonymous From and `Privacy: id`, the real identity kept asserted for the trust domain) unless the call carries
+  `Privacy: none`; an emergency call always presents. Migration 0119.
 - **An XCAP server for an IMS line's call forwarding, on a listener of its own** (`SIPHON_PBX_XCAP_LISTEN`, with
   `SIPHON_PBX_XCAP_TRUSTED_SOURCES` and `SIPHON_PBX_XCAP_TOKEN_FILE`, all required once it is set; unset serves
   nothing). An IMS front-end reads and writes the line's `simservs` document (TS 24.623) at

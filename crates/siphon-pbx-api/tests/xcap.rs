@@ -142,6 +142,17 @@ impl Server {
         .forwarding
     }
 
+    async fn withholds(&self, number: &str) -> bool {
+        extensions::get(
+            &self.test.database,
+            &self.tenant,
+            &ExtensionId::from(number),
+        )
+        .await
+        .expect("extension")
+        .withhold_caller_id
+    }
+
     async fn send(&self, call: Call) -> Reply {
         let mut builder = Request::builder().method(call.method).uri(call.uri);
         if let Some(token) = &call.token {
@@ -585,6 +596,45 @@ async fn an_unsupported_condition_is_a_409_and_the_etag_does_not_move() {
         .send(Call::put(&document(20, &rule("x", "", "tel:+15550188"))))
         .await;
     assert_eq!(without.status, StatusCode::OK, "{}", without.body);
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn a_restricted_default_is_a_200_that_sets_the_line_and_a_get_shows_it() {
+    let server = set_up().await;
+    let restriction = |behaviour: &str| {
+        format!(
+            r#"<simservs xmlns="http://uri.etsi.org/ngn/params/xml/simservs/xcap"><originating-identity-presentation-restriction active="true"><default-behaviour>{behaviour}</default-behaviour></originating-identity-presentation-restriction></simservs>"#
+        )
+    };
+    let restricted = server
+        .send(Call::put(&restriction("presentation-restricted")))
+        .await;
+    assert_eq!(restricted.status, StatusCode::OK, "{}", restricted.body);
+    assert!(server.withholds("201").await);
+    assert!(!server.withholds("202").await);
+    let shown = server.send(Call::get()).await;
+    assert!(
+        shown
+            .body
+            .contains("<default-behaviour>presentation-restricted</default-behaviour>"),
+        "{}",
+        shown.body
+    );
+    // Switching the service off says something the line cannot keep: refused, and the default stays.
+    let off = server
+        .send(Call::put(
+            r#"<simservs xmlns="http://uri.etsi.org/ngn/params/xml/simservs/xcap"><originating-identity-presentation-restriction active="false"/></simservs>"#,
+        ))
+        .await;
+    assert_eq!(off.status, StatusCode::CONFLICT, "{}", off.body);
+    assert!(server.withholds("201").await);
+    // The control: the other default clears it.
+    let cleared = server
+        .send(Call::put(&restriction("presentation-not-restricted")))
+        .await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
+    assert!(!server.withholds("201").await);
     server.finish().await;
 }
 

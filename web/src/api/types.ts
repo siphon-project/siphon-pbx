@@ -979,6 +979,9 @@ export interface Extension {
   /** Do-not-disturb: its phone is not rung, and a call placed to it takes the flow's unavailable port (a direct
    *  dial goes to its mailbox). */
   do_not_disturb: boolean;
+  /** Withhold its caller ID by default (originating identification restriction): a call it places is anonymous
+   *  to whoever it reaches unless that call asks to present, and an emergency call always presents. */
+  withhold_caller_id: boolean;
   /** Where it sends its calls on. */
   forwarding: CallForwarding;
 }

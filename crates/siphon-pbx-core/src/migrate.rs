@@ -1076,6 +1076,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 106,
         sql: include_str!("../migrations/0118_simservs_rules.sql"),
     },
+    // Expanding: whether an extension withholds its caller ID by default (TS 24.607 OIR), a new boolean column
+    // of `extensions` defaulting to false. `compatible_from` stays at 106.
+    Migration {
+        version: 119,
+        name: "extension withhold caller id",
+        compatible_from: 106,
+        sql: include_str!("../migrations/0119_extension_withhold_caller_id.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

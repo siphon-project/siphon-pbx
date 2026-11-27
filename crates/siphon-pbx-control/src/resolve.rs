@@ -2114,7 +2114,10 @@ fn trunk_next_hop(host: &str, port: Option<u16>, transport: trunks::Transport) -
     )
 }
 
-fn dials_an_emergency_number(plan: &siphon_pbx_flow::numbers::NumberPlan, number: &str) -> bool {
+pub(crate) fn dials_an_emergency_number(
+    plan: &siphon_pbx_flow::numbers::NumberPlan,
+    number: &str,
+) -> bool {
     let digits = number.strip_prefix('+').unwrap_or(number);
     plan.emergency_numbers
         .iter()

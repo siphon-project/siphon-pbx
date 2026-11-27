@@ -286,6 +286,21 @@ pub fn withheld<'a>(
         || from_host.eq_ignore_ascii_case("anonymous.invalid")
 }
 
+/// Whether a call asks to present its caller's identity whatever the caller's line is set to: a `Privacy`
+/// header naming `none` (RFC 3323 §4.2, and TS 24.607's temporary presentation mode), whatever its case.
+///
+/// `none` is the user asking for no privacy, so it overrides an extension's default of withholding
+/// (`extensions.withhold_caller_id`) and says nothing of any other header: a request that carries both `id`
+/// and `none` asked for contradictory things, and [`withheld`] already reads the `id`, so it withholds.
+pub fn presents<'a>(privacy: impl IntoIterator<Item = &'a str>) -> bool {
+    privacy.into_iter().any(|header| {
+        header
+            .split(';')
+            .map(str::trim)
+            .any(|value| value.eq_ignore_ascii_case("none"))
+    })
+}
+
 /// The context a bot set to `level` is told, or `None` for a bot set to tell it nothing.
 ///
 /// The one place the level is read, so what each level carries cannot come to differ between the
@@ -615,6 +630,28 @@ mod tests {
             ..facts()
         };
         assert_eq!(json(BotContext::Full, &internal)["called"]["number"], "202");
+    }
+
+    #[test]
+    fn privacy_none_asks_to_present_and_nothing_else_does() {
+        for privacy in [
+            vec!["none"],
+            vec!["NONE"],
+            vec!["none;critical"],
+            vec!["session", "none"],
+        ] {
+            assert!(presents(privacy.clone()), "{privacy:?}");
+        }
+        // The controls: no header, and the values that ask for the opposite or for something else.
+        for privacy in [
+            vec![],
+            vec!["id"],
+            vec!["user"],
+            vec!["session"],
+            vec!["nonexistent"],
+        ] {
+            assert!(!presents(privacy.clone()), "{privacy:?}");
+        }
     }
 
     #[test]

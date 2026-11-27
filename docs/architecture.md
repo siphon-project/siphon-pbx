@@ -2100,6 +2100,20 @@ and its own hostnames.
   transaction with the extension row locked: render, ETag (hex SHA-256), preconditions, apply, write, re-render and
   compare canonically with what was put (any difference is a 409 and a rollback). A target that is a colleague's IMS
   line becomes that extension.
+- **A default caller ID restriction, per extension (TS 24.607 OIR, migration 0119).** `extensions.withhold_caller_id`,
+  set by `extensions::set_withhold_caller_id` (console and API, `PUT /extensions/{number}/withhold-caller-id`, an
+  audit row when it changes; an administrator for any extension, a member for the ones they hold) and by an XCAP
+  client as `default-behaviour` of `originating-identity-presentation-restriction` (`presentation-restricted` is
+  on, `presentation-not-restricted` off, both ways; the service switched off with `active="false"` is a 409,
+  because no column holds it). **It is folded into the one fact every leg reads.** After the call resolves, a call
+  the extension places (a registered phone's, a Teams user's, an IMS line's originating session; not an IMS
+  terminating session) is treated as `caller_withheld` unless its INVITE carries `Privacy: none`
+  (`call_context::presents`, TS 24.607 temporary presentation) or the number dialled is one of the organisation's
+  emergency numbers, which always present. Every leg builder then does what it does for a caller who asked per
+  call: an anonymous From and `Privacy: id`, the real identity kept asserted for the trust domain, and the call's
+  record says `caller_withheld`. A caller who asked per call (`Privacy: id`, an anonymous From) stays withheld
+  whatever the default, and an emergency call that asks to be withheld is the caller's own request and is left as
+  asked. The setting reaches the call through the directory snapshot (`withholds_caller_id`), beside do-not-disturb.
 - **Do-not-disturb and forwards, per extension.** `extensions.do_not_disturb` and `forward_always`,
   `forward_busy`, `forward_no_answer` with `forward_no_answer_seconds` (5 to 180, default 20; migration 0096, widened by 0118). A
   forward's target is one text value, an extension number of the same organisation or a number outside in

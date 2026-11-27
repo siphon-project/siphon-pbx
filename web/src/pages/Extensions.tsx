@@ -109,6 +109,16 @@ export function Extensions() {
     }
   };
 
+  const setWithholdCallerId = async (extension: Extension, on: boolean) => {
+    try {
+      await api.extensions.setWithholdCallerId(extension.number, on);
+      await refresh("extensions");
+      toast(on ? `Extension ${extension.number} withholds its number` : `Extension ${extension.number} shows its number`);
+    } catch (error) {
+      toastError(error);
+    }
+  };
+
   const setForwarding = async (extension: Extension, forwarding: CallForwarding) => {
     try {
       await api.extensions.setForwarding(extension.number, forwarding);
@@ -407,6 +417,7 @@ export function Extensions() {
         <ExtensionDetail
           extension={directory.extensions.find((extension) => extension.number === detail.number) ?? detail}
           onDoNotDisturb={(on) => void setDoNotDisturb(detail, on)}
+          onWithholdCallerId={(on) => void setWithholdCallerId(detail, on)}
           onForwarding={(forwarding) => void setForwarding(detail, forwarding)}
           onOutboundCallerId={(number) => void setOutboundCallerId(detail, number)}
           onOutboundFlow={(flowId) => void setOutboundFlow(detail, flowId)}
@@ -482,6 +493,7 @@ function ExtensionDetail({
   onAddMailbox,
   onRemoveMailbox,
   onDoNotDisturb,
+  onWithholdCallerId,
   onForwarding,
   onOutboundCallerId,
   onOutboundFlow,
@@ -491,6 +503,7 @@ function ExtensionDetail({
   extension: Extension;
   /** Put it on do-not-disturb, or take it off. */
   onDoNotDisturb: (on: boolean) => void;
+  onWithholdCallerId: (on: boolean) => void;
   /** Save where it forwards its calls. */
   onForwarding: (forwarding: CallForwarding) => void;
   /** Switch registration off or on. */
@@ -537,7 +550,12 @@ function ExtensionDetail({
           </span>
         </div>
 
-        <CallsIn extension={extension} onDoNotDisturb={onDoNotDisturb} onForwarding={onForwarding} />
+        <CallsIn
+          extension={extension}
+          onDoNotDisturb={onDoNotDisturb}
+          onWithholdCallerId={onWithholdCallerId}
+          onForwarding={onForwarding}
+        />
 
         <div className="stack-tight">
           <span className="section-title">Calls out</span>

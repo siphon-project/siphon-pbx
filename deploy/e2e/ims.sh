@@ -63,6 +63,11 @@
 #                                          Origin header, beside the one that is served. The no-answer forward
 #                                          is not run here: it needs a stand-in that rings, is cancelled and
 #                                          then takes the diverted leg on the same port.
+#   XCAP, the default caller ID           a front-end stand-in writes presentation-restricted for a line; an
+#     restriction (TS 24.607 OIR)         originating call out from it with no Privacy header reaches the
+#                                          S-CSCF anonymous in From with Privacy: id and the identity still
+#                                          asserted, and is kept as withheld; the same call carrying Privacy:
+#                                          none presents; cleared over XCAP, the call with no header presents
 #   siphon-pbx away                      the S-CSCF's INVITE is answered at once
 #                                          rather than left to hang, and once siphon-pbx is back the same
 #                                          call is served again
@@ -896,6 +901,67 @@ hand_over isc_invite_uac.xml 200 +15550109 sip:+15550109@ims.example.test term e
   sip:+15550142@ims.example.test "ims-xcap-forward-gone-$run@example.invalid" ||
   fail "with the rule deleted the call for the line was not rung at its own identity"
 leg_arrived "a line whose forward the front-end deleted"
+
+step "XCAP: the default caller ID restriction set on a line, and its originating call out leaves anonymous with Privacy: id"
+# TS 24.607 OIR, permanent mode: the front-end writes default-behaviour presentation-restricted, and a call the
+# line places with no Privacy header of its own is anonymised by the PBX (anonymous From, Privacy: id, the identity
+# still asserted for the trust domain), as a caller who asked per call is. hand_over always sends a Privacy header
+# (none unless named), so the calls with no header at all come from a copy of the scenario without that line.
+printf '%s' '<simservs xmlns="http://uri.etsi.org/ngn/params/xml/simservs/xcap"><originating-identity-presentation-restriction active="true"><default-behaviour>presentation-restricted</default-behaviour></originating-identity-presentation-restriction></simservs>' \
+  >"$work/scenarios/xcap-oir-restricted.xml"
+printf '%s' '<simservs xmlns="http://uri.etsi.org/ngn/params/xml/simservs/xcap"><originating-identity-presentation-restriction active="true"><default-behaviour>presentation-not-restricted</default-behaviour></originating-identity-presentation-restriction></simservs>' \
+  >"$work/scenarios/xcap-oir-presented.xml"
+mkdir -p "$work/templated"
+sed -e '/^Privacy: \[privacy\]$/d' "$here/isc_invite_uac.xml" >"$work/templated/isc_invite_no_privacy_uac.xml"
+grep -q '^Privacy:' "$work/templated/isc_invite_no_privacy_uac.xml" &&
+  fail "the scenario for a call with no Privacy header still carries one"
+api_call GET /extensions | jq -e '.[] | select(.number == "209") | .withhold_caller_id == false' >/dev/null ||
+  fail "a line nobody restricted withholds its caller ID"
+xcap_expect 200 "the default behaviour written as restricted" "${front_end[@]}" --content-type "$simservs_type" \
+  --body-file /scenarios/xcap-oir-restricted.xml PUT "$(xcap_uri "$xui_209")"
+jq -e '.body | contains("<default-behaviour>presentation-restricted</default-behaviour>")' <<<"$xcap_result" >/dev/null ||
+  fail "the answer to the write does not show the default it stored: $(jq -r .body <<<"$xcap_result")"
+api_call GET /extensions | jq -e '.[] | select(.number == "209") | .withhold_caller_id == true' >/dev/null ||
+  fail "the organisation's API does not show the default the front-end wrote"
+api_call GET /extensions | jq -e '.[] | select(.number == "210") | .withhold_caller_id == false' >/dev/null ||
+  fail "writing one line's default changed the other line's"
+xcap_expect 200 "the document read back" "${front_end[@]}" GET "$(xcap_uri "$xui_209")"
+jq -e '.body | contains("<default-behaviour>presentation-restricted</default-behaviour>")' <<<"$xcap_result" >/dev/null ||
+  fail "a GET does not show the default the line holds: $(jq -r .body <<<"$xcap_result")"
+
+expect_leg 'INVITE sip:\+15550199@ims\.example\.test;user=phone SIP/2\.0' e2eoirout \
+  'sip:\+15550100@ims\.example\.test;user=phone' icid-e2eoirout 'sip:anonymous@anonymous\.invalid' \
+  isc_scscf_uas.xml asked
+scenario_source="$work/templated" hand_over isc_invite_no_privacy_uac.xml 200 +15550199 sip:+15550109@ims.example.test orig \
+  e2eoirout sip:+15550109@ims.example.test "ims-oir-out-$run@example.invalid" ||
+  fail "an originating call out from a line that withholds by default was not answered through the S-CSCF"
+leg_arrived "an originating call out from a line that withholds by default"
+call_record "ims-oir-out-$run@example.invalid" | jq -e '.caller_withheld == true' >/dev/null ||
+  fail "the call from a line that withholds by default was not kept as withheld: $(call_record "ims-oir-out-$run@example.invalid")"
+
+step "the control: a call carrying Privacy: none from the same line presents (TS 24.607 temporary mode)"
+expect_leg 'INVITE sip:\+15550199@ims\.example\.test;user=phone SIP/2\.0' e2eoirnone \
+  'sip:\+15550100@ims\.example\.test;user=phone' icid-e2eoirnone \
+  'sip:\+15550100@ims\.example\.test;user=phone' isc_scscf_uas.xml absent
+hand_over isc_invite_uac.xml 200 +15550199 sip:+15550109@ims.example.test orig e2eoirnone \
+  sip:+15550109@ims.example.test "ims-oir-none-$run@example.invalid" "$stack_address" none ||
+  fail "an originating call out carrying Privacy: none was not answered through the S-CSCF"
+leg_arrived "an originating call out carrying Privacy: none from a line that withholds by default"
+call_record "ims-oir-none-$run@example.invalid" | jq -e '.caller_withheld == false' >/dev/null ||
+  fail "a call carrying Privacy: none was kept as withheld: $(call_record "ims-oir-none-$run@example.invalid")"
+
+step "the control: the default cleared over XCAP, the same call with no Privacy header presents"
+xcap_expect 200 "the default behaviour written as not restricted" "${front_end[@]}" --content-type "$simservs_type" \
+  --body-file /scenarios/xcap-oir-presented.xml PUT "$(xcap_uri "$xui_209")"
+api_call GET /extensions | jq -e '.[] | select(.number == "209") | .withhold_caller_id == false' >/dev/null ||
+  fail "the organisation's API still shows the default the front-end cleared"
+expect_leg 'INVITE sip:\+15550199@ims\.example\.test;user=phone SIP/2\.0' e2eoirshown \
+  'sip:\+15550100@ims\.example\.test;user=phone' icid-e2eoirshown \
+  'sip:\+15550100@ims\.example\.test;user=phone' isc_scscf_uas.xml absent
+scenario_source="$work/templated" hand_over isc_invite_no_privacy_uac.xml 200 +15550199 sip:+15550109@ims.example.test orig \
+  e2eoirshown sip:+15550109@ims.example.test "ims-oir-shown-$run@example.invalid" ||
+  fail "an originating call out from a line that presents was not answered through the S-CSCF"
+leg_arrived "an originating call out from a line that presents by default"
 
 step "a served user nobody has bound, under reject: 404"
 hand_over isc_refused_uac.xml 404 +15550177 sip:+15550177@ims.example.test term e2eunknown \

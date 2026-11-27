@@ -61,7 +61,7 @@ pub async fn load(
     for row in connection
         .query(
             "SELECT number, outbound_caller_id, do_not_disturb, forward_always, forward_busy,
-                    forward_no_answer, forward_no_answer_seconds
+                    forward_no_answer, forward_no_answer_seconds, withhold_caller_id
              FROM extensions WHERE tenant_id = $1::text::uuid",
             &[&tenant_param],
         )
@@ -89,6 +89,11 @@ pub async fn load(
         // reached another way), while every other reader just sees the extension as unavailable.
         if row.get::<_, bool>(2) {
             directory = directory.with_do_not_disturb(extension.clone());
+        }
+        // Carried beside the others so a call placed from the extension reads it with the directory it already
+        // has, as the call's own setup applies it (`siphon_pbx_control::actor`).
+        if row.get::<_, bool>(7) {
+            directory = directory.with_withhold_caller_id(extension.clone());
         }
         let seconds: i32 = row.get(6);
         let forwarding = CallForwarding {

@@ -1017,6 +1017,10 @@ pub fn router(state: AppState) -> Router {
             put(routes::extensions::set_do_not_disturb),
         )
         .route(
+            "/extensions/{number}/withhold-caller-id",
+            put(routes::extensions::set_withhold_caller_id),
+        )
+        .route(
             "/extensions/{number}/mailbox",
             post(routes::extensions::create_mailbox),
         )

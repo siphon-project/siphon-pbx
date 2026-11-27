@@ -330,6 +330,37 @@ pub async fn set_do_not_disturb(
     ))
 }
 
+/// Whether an extension withholds its caller ID by default, as set.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WithholdCallerIdBody {
+    on: bool,
+}
+
+/// Make an extension withhold its caller ID by default, or present it (TS 24.607 originating identification
+/// restriction). On, a call the extension places is anonymous unless that call carries `Privacy: none`; an
+/// emergency call always presents. An administrator may for any extension; a member only for one they hold,
+/// and any other is not found.
+pub async fn set_withhold_caller_id(
+    State(state): State<AppState>,
+    MembersToo(acting): MembersToo<Acting<section::Extensions>>,
+    Path(number): Path<String>,
+    ApiJson(body): ApiJson<WithholdCallerIdBody>,
+) -> ApiResult<Json<Extension>> {
+    let number = ExtensionId::from(number);
+    extensions::ensure_visible(&state.database, &acting.viewer(), &number).await?;
+    Ok(Json(
+        extensions::set_withhold_caller_id(
+            &state.database,
+            acting.audit_actor(),
+            acting.organisation(),
+            &number,
+            body.on,
+        )
+        .await?,
+    ))
+}
+
 /// Say where an extension forwards its calls: every call, a call that finds it busy, and a call it rings for
 /// the no-answer time without an answer. An extension of the organisation, or a number outside written with a
 /// `+`; a number the organisation's plan names as an emergency number is refused. An administrator may for any

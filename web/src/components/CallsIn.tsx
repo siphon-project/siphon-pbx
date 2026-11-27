@@ -1,4 +1,5 @@
-// How an extension takes the calls placed to it: do-not-disturb, and where it forwards them. Used on the
+// How an extension takes the calls placed to it: do-not-disturb, and where it forwards them. Beside them, whether
+// the calls it places withhold its number. Used on the
 // extension's page by an administrator and on the You page by whoever holds the extension, so there is one form.
 
 import { useEffect, useState } from "react";
@@ -25,10 +26,12 @@ function formOf(forwarding: CallForwarding): Form {
 export function CallsIn({
   extension,
   onDoNotDisturb,
+  onWithholdCallerId,
   onForwarding,
 }: {
   extension: Extension;
   onDoNotDisturb: (on: boolean) => void;
+  onWithholdCallerId: (on: boolean) => void;
   onForwarding: (forwarding: CallForwarding) => void;
 }) {
   const [form, setForm] = useState<Form>(formOf(extension.forwarding));
@@ -46,6 +49,13 @@ export function CallsIn({
   ];
   return (
     <div className="stack-tight">
+      <span className="section-title">Calls out</span>
+      <SwitchRow
+        label="Withhold my number"
+        hint="Calls placed from this extension are anonymous to whoever they reach, unless a call asks to be shown. Emergency calls always show it."
+        on={extension.withhold_caller_id}
+        onChange={onWithholdCallerId}
+      />
       <span className="section-title">Calls in</span>
       <SwitchRow
         label="Do not disturb"

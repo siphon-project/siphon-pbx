@@ -28,7 +28,8 @@ use tokio_postgres::GenericClient;
 
 use super::error::XcapError;
 use super::model::{
-    CommunicationDiversion, DiversionCondition, DiversionRule, IdentityRestriction, Simservs,
+    CommunicationDiversion, DiversionCondition, DiversionRule, IdentityRestriction,
+    PresentationBehaviour, Simservs,
 };
 use super::render;
 use super::selector::{DeleteError, PutOutcome, SelectError, Selected, Selector};
@@ -345,15 +346,16 @@ async fn lock(
     Ok(())
 }
 
-/// What the PBX cannot keep that the model can say. Originating identity presentation restriction has no
-/// per-line setting, so a document may say only what is already the case.
+/// What the PBX cannot keep that the model can say. Originating identity presentation restriction is kept as
+/// the extension's one default (`withhold_caller_id`), so what a document may say about it is that default and
+/// nothing more: a document that switches the service off (`active="false"`) says something the column cannot
+/// hold, and the stored default would then read back as on.
 fn check_supported(model: &Simservs) -> Result<(), StoreError> {
-    if model.identity_restriction != IdentityRestriction::default() {
+    if !model.identity_restriction.active {
         return Err(XcapError::CannotInsert {
-            phrase:
-                "originating identity presentation restriction cannot be changed: the identity is \
-                     always presented (presentation-not-restricted)"
-                    .to_owned(),
+            phrase: "originating identity presentation restriction cannot be switched off: \
+                     set its default-behaviour to presentation-not-restricted instead"
+                .to_owned(),
         }
         .into());
     }
@@ -391,6 +393,7 @@ pub(crate) fn assemble(
     forwarding: &CallForwarding,
     rows: &[RuleRow],
     service_switched_off: bool,
+    withhold_caller_id: bool,
 ) -> Simservs {
     let any_forward =
         forwarding.always.is_some() || forwarding.busy.is_some() || forwarding.no_answer.is_some();
@@ -488,7 +491,14 @@ pub(crate) fn assemble(
             no_reply_timer_seconds: u32::from(forwarding.no_answer_seconds),
             rules,
         },
-        identity_restriction: IdentityRestriction::default(),
+        identity_restriction: IdentityRestriction {
+            active: true,
+            default_behaviour: if withhold_caller_id {
+                PresentationBehaviour::Restricted
+            } else {
+                PresentationBehaviour::NotRestricted
+            },
+        },
     }
 }
 
@@ -523,7 +533,13 @@ async fn read_model(
         )
         .await?
         .get(0);
-    Ok(assemble(&forwarding, &rows, switched_off))
+    let withhold_caller_id = extensions::withhold_caller_id_of(client, tenant, extension).await?;
+    Ok(assemble(
+        &forwarding,
+        &rows,
+        switched_off,
+        withhold_caller_id,
+    ))
 }
 
 fn kind_of(condition: DiversionCondition) -> &'static str {
@@ -636,6 +652,20 @@ async fn apply(
             )
             .await
             .map_err(Error::from)?;
+    }
+    let withhold =
+        model.identity_restriction.default_behaviour == PresentationBehaviour::Restricted;
+    let (before, after) =
+        extensions::write_withhold_caller_id(transaction, tenant, extension, withhold)
+            .await
+            .map_err(judged)?;
+    if before != after {
+        tracing::info!(
+            organisation = %tenant,
+            extension = extension.as_str(),
+            withhold_caller_id = after,
+            "an XCAP client changed the line's default caller ID restriction"
+        );
     }
     Ok(())
 }
@@ -814,6 +844,40 @@ mod tests {
     }
 
     #[test]
+    fn the_stored_default_renders_as_the_oir_default_behaviour() {
+        let restricted = assemble(&forwarding(None, None, None), &[], false, true);
+        assert_eq!(
+            restricted.identity_restriction,
+            IdentityRestriction {
+                active: true,
+                default_behaviour: PresentationBehaviour::Restricted
+            }
+        );
+        // The control: the column off renders what it always did.
+        let presented = assemble(&forwarding(None, None, None), &[], false, false);
+        assert_eq!(
+            presented.identity_restriction,
+            IdentityRestriction::default()
+        );
+    }
+
+    #[test]
+    fn a_document_that_switches_the_restriction_service_off_is_refused_and_one_that_sets_it_is_not()
+    {
+        let model = |active, default_behaviour| Simservs {
+            identity_restriction: IdentityRestriction {
+                active,
+                default_behaviour,
+            },
+            ..Simservs::default()
+        };
+        assert!(check_supported(&model(false, PresentationBehaviour::Restricted)).is_err());
+        assert!(check_supported(&model(false, PresentationBehaviour::NotRestricted)).is_err());
+        assert!(check_supported(&model(true, PresentationBehaviour::Restricted)).is_ok());
+        assert!(check_supported(&model(true, PresentationBehaviour::NotRestricted)).is_ok());
+    }
+
+    #[test]
     fn the_etag_is_the_sha_256_of_the_document() {
         // SHA-256 of "abc", FIPS 180-2 appendix B.1.
         assert_eq!(
@@ -839,6 +903,7 @@ mod tests {
             &forwarding(Some("+15550100"), Some("201"), None),
             &[],
             false,
+            false,
         );
         let rules = &model.communication_diversion.rules;
         assert_eq!(rules.len(), 2);
@@ -861,7 +926,12 @@ mod tests {
             "+15550100",
             false,
         )];
-        let model = assemble(&forwarding(Some("+15550100"), None, None), &rows, false);
+        let model = assemble(
+            &forwarding(Some("+15550100"), None, None),
+            &rows,
+            false,
+            false,
+        );
         let rule = &model.communication_diversion.rules[0];
         assert_eq!(rule.identifier, "mine");
         assert_eq!(rule.target, "sip:+15550100@x.test;user=phone");
@@ -870,23 +940,28 @@ mod tests {
     #[test]
     fn a_row_the_column_has_moved_away_from_is_ignored() {
         let rows = [row("always", "mine", "tel:+15550100", "+15550100", false)];
-        let model = assemble(&forwarding(Some("+15550199"), None, None), &rows, false);
+        let model = assemble(
+            &forwarding(Some("+15550199"), None, None),
+            &rows,
+            false,
+            false,
+        );
         let rule = &model.communication_diversion.rules[0];
         assert_eq!(rule.identifier, "cfu");
         assert_eq!(rule.target, "tel:+15550199");
         // A forward the console cleared leaves a row that does not show.
-        let cleared = assemble(&forwarding(None, None, None), &rows, false);
+        let cleared = assemble(&forwarding(None, None, None), &rows, false, false);
         assert!(cleared.communication_diversion.rules.is_empty());
     }
 
     #[test]
     fn a_deactivated_row_shows_with_an_empty_column_and_a_column_set_since_wins() {
         let rows = [row("busy", "parked", "tel:+15550100", "+15550100", true)];
-        let off = assemble(&forwarding(None, None, None), &rows, false);
+        let off = assemble(&forwarding(None, None, None), &rows, false, false);
         let rule = &off.communication_diversion.rules[0];
         assert!(rule.deactivated);
         assert_eq!(rule.target, "tel:+15550100");
-        let taken = assemble(&forwarding(None, Some("202"), None), &rows, false);
+        let taken = assemble(&forwarding(None, Some("202"), None), &rows, false, false);
         let rule = &taken.communication_diversion.rules[0];
         assert!(!rule.deactivated);
         assert_eq!(rule.target, "202");
@@ -895,13 +970,13 @@ mod tests {
     #[test]
     fn a_switched_off_service_shows_its_parked_rules_until_a_column_is_set() {
         let rows = [row("always", "a", "tel:+15550100", "+15550100", false)];
-        let off = assemble(&forwarding(None, None, None), &rows, true);
+        let off = assemble(&forwarding(None, None, None), &rows, true, false);
         assert!(!off.communication_diversion.active);
         assert_eq!(off.communication_diversion.rules.len(), 1);
         assert!(!off.communication_diversion.rules[0].deactivated);
         // The positive control: a forward set from elsewhere switches it back on, and the stale parked
         // row is not shown beside it.
-        let on = assemble(&forwarding(None, Some("202"), None), &rows, true);
+        let on = assemble(&forwarding(None, Some("202"), None), &rows, true, false);
         assert!(on.communication_diversion.active);
         assert_eq!(on.communication_diversion.rules.len(), 1);
         assert_eq!(on.communication_diversion.rules[0].target, "202");
@@ -913,11 +988,21 @@ mod tests {
             row("no_answer", "n", "tel:+15550100", "+15550100", false),
             row("not_reachable", "r", "tel:+15550100", "+15550100", false),
         ];
-        let model = assemble(&forwarding(None, None, Some("+15550100")), &rows, false);
+        let model = assemble(
+            &forwarding(None, None, Some("+15550100")),
+            &rows,
+            false,
+            false,
+        );
         assert_eq!(model.communication_diversion.rules.len(), 2);
         model.communication_diversion.validate().expect("valid");
         // The console moved the no-answer forward: the follower is stale and goes with it.
-        let moved = assemble(&forwarding(None, None, Some("+15550199")), &rows, false);
+        let moved = assemble(
+            &forwarding(None, None, Some("+15550199")),
+            &rows,
+            false,
+            false,
+        );
         assert_eq!(moved.communication_diversion.rules.len(), 1);
         moved.communication_diversion.validate().expect("valid");
     }
@@ -928,6 +1013,7 @@ mod tests {
         let model = assemble(
             &forwarding(Some("+15550199"), Some("+15550100"), None),
             &rows,
+            false,
             false,
         );
         let ids: Vec<&str> = model
@@ -992,6 +1078,7 @@ mod tests {
         let model = assemble(
             &forwarding(Some("201"), Some("+15550100"), Some("202")),
             &[],
+            false,
             false,
         );
         let tree = model.to_tree();

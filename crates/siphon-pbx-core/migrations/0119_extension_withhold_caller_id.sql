@@ -1,0 +1,11 @@
+-- Whether an extension withholds its caller ID by default (TS 24.607 originating identification restriction,
+-- permanent mode).
+--
+-- On, a call the extension places is anonymous to whoever it reaches (an anonymous From and `Privacy: id`, the
+-- real identity kept in the trust domain), unless that call carries `Privacy: none` (the temporary
+-- presentation mode). An emergency call is never anonymised. Set from the console and the API, and from an IMS
+-- line's handset over XCAP (`default-behaviour` of `originating-identity-presentation-restriction`).
+--
+-- Expanding: a new column with a default that an older release neither reads nor writes, so its INSERTs and
+-- UPDATEs of `extensions` are unaffected. `compatible_from` stays at 106.
+ALTER TABLE extensions ADD COLUMN IF NOT EXISTS withhold_caller_id boolean NOT NULL DEFAULT false;

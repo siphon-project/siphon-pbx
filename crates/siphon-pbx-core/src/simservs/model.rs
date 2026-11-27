@@ -17,7 +17,8 @@
 //! - **`media`** as `audio` only, which every call the PBX carries already is.
 //! - **The notify and reveal settings** of `forward-to`, only at the fixed values in [`FIXED_FLAGS`].
 //! - **OIP** read-only: always on, a document may say so but not switch it off.
-//! - **OIR** `default-behaviour`, both values, and its `active` switch.
+//! - **OIR** `default-behaviour`, both values, and its `active` switch (the store keeps the default as the
+//!   extension's `withhold_caller_id` and refuses a service switched off, which no column holds).
 //!
 //! Everything else is refused: incoming and outgoing communication barring, anonymous communication
 //! rejection, any other service, the identity, anonymous, validity, presence and roaming conditions, more

@@ -48,6 +48,10 @@ pub struct IncomingCall {
     /// See `siphon_pbx_core::call_context::withheld` for exactly what counts. Read so that a voice bot told
     /// who called is told only that the caller withheld it; nothing else in a flow reads it yet.
     pub caller_withheld: bool,
+    /// Whether the INVITE carries `Privacy: none`: the caller asks to be presented for this call whatever
+    /// their line's default is (TS 24.607 temporary presentation). See
+    /// `siphon_pbx_core::call_context::presents`.
+    pub caller_presents: bool,
     /// Where the INVITE came from, written the way the registrar records a binding's source
     /// (`sip:<ip>:<port>;transport=<proto>`), so a call can be matched to the connection a phone
     /// registered on. `None` when the handover did not say.
@@ -231,6 +235,10 @@ pub fn parse(payload: &serde_json::Value) -> Result<IncomingCall, IncomingError>
         caller_name,
         caller_uri: from_uri.trim().to_owned(),
         caller_withheld,
+        caller_presents: siphon_pbx_core::call_context::presents(header_values(
+            invite,
+            &["Privacy"],
+        )),
         cluster_hop: header_values(invite, &[siphon_pbx_core::cluster_hop::HEADER])
             .next()
             .map(str::to_owned),
@@ -771,6 +779,25 @@ mod tests {
             assert!(!call.caller_withheld, "{privacy:?}");
             assert_eq!(call.caller_number, "+15550142");
         }
+    }
+
+    #[test]
+    fn a_call_carrying_privacy_none_asks_to_be_presented_and_one_without_it_does_not() {
+        let with = |privacy: Option<&str>| {
+            let mut headers = vec![json!(["From", FROM])];
+            if let Some(privacy) = privacy {
+                headers.push(json!(["Privacy", privacy]));
+            }
+            parse(&payload_with_headers(
+                "sip:+15550100@pbx.example.com",
+                headers,
+            ))
+            .expect("parse")
+        };
+        assert!(with(Some("none")).caller_presents);
+        // The controls: nothing, and a Privacy that withholds, are not a request to present.
+        assert!(!with(None).caller_presents);
+        assert!(!with(Some("id")).caller_presents);
     }
 
     #[test]

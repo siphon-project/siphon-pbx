@@ -784,6 +784,9 @@ export const api = {
     /** Put the extension on do-not-disturb, or take it off. A member may for an extension they hold. */
     setDoNotDisturb: (number: string, on: boolean) =>
       put<Extension>(`/extensions/${segment(number)}/do-not-disturb`, { on }),
+    /** Withhold the extension's caller ID by default, or present it. A member may for an extension they hold. */
+    setWithholdCallerId: (number: string, on: boolean) =>
+      put<Extension>(`/extensions/${segment(number)}/withhold-caller-id`, { on }),
     /** Say where the extension forwards its calls. A member may for an extension they hold. */
     setForwarding: (number: string, forwarding: CallForwarding) =>
       put<Extension>(`/extensions/${segment(number)}/forwarding`, forwarding),
