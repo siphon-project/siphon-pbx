@@ -757,11 +757,18 @@ Microsoft's real SDP.
 
 siphon-sip 1.9.0 takes calls and registrations with no routing script and anchors a handed-over call's
 media on siphon-rtp, so a flow answers the caller and plays prompts to it. What the control plane still
-does not do: relay a phone's hold on a controlled call, conference three parties, and join two dialogs it
-already hosts (which is the attended half of transfer, below). Until those land, a
+does not do: conference three parties, and join two dialogs it already hosts (which is the attended half
+of transfer, below). Until those land, a
 step that needs one is reported to the flow as a command the connected siphon-sip could not carry out, and
 the call ends as a flow error its trace explains. Nothing here pretends otherwise: no answering callers
 first to imitate a dial, and no 200 with nothing behind it.
+
+A phone's hold is not on that list. siphon-sip relays a re-INVITE or UPDATE on one leg of a bridge or a dial to
+the other leg (1.11.2 for a bridge the control plane formed; the two legs of a dial relay it as any B2BUA call
+does), so a hold, a resume and a refresh reach the far party and its answer comes back as the 200, and siphon-pbx
+is never told. A call with no second leg (an IVR, a queue, voicemail) answers the hold itself, `sendonly` with
+`recvonly` (1.9.0). `deploy/e2e/ims.sh` holds and resumes a call handed over on ISC both ways, with a
+re-INVITE that holds nothing beside it.
 
 Ringing a phone for an unanswered caller landed in 1.11.1 (`dial {on_answer}`), recording in 1.10.0, and
 the last thing a queue was waiting on — stopping a ring without ending the caller — in 1.13.0

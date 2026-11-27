@@ -1,0 +1,206 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  An S-CSCF handing a call over on ISC (as isc_invite_uac.xml does), and then, as the caller's handset
+  would through it, putting the answered call on hold and taking it off hold again (TS 24.610 §4.5.2):
+  a re-INVITE with HOLD_DIRECTION, then one with sendrecv. ims.sh writes the placeholders:
+
+    EXPECTED_STATUS        the final status of the INVITE (handed to hand_over)
+    AS_ENTRY               this server's own Route entry, written by hand_over
+    HOLD_DIRECTION         the direction of the first re-INVITE: sendonly for a hold, sendrecv for the
+                           control that holds nothing
+    HELD_ANSWER_CHECK      an ereg on the 200 to that re-INVITE: that it reads a=recvonly (a hold answered),
+                           or that it reads no held direction at all (the control)
+    RESUME_ANSWER_CHECK    an ereg on the 200 to the second: no held direction
+
+  The call ends with a BYE from this side, as the S-CSCF relays a caller's hangup. What the far leg is sent
+  for each re-INVITE is checked by isc_scscf_hold_uas.xml or isc_scscf_refresh_uas.xml, not here; a call
+  answered by a flow has no far leg, and is answered by siphon-sip itself.
+
+    -s <user>              the Request-URI's user part: the served user
+    -key served <uri>      the served user's public identity
+    -key sescase <case>    orig or term
+    -key odi <id>          the original dialog identifier in the S-CSCF's own Route entry
+    -key asserted <uri>    the P-Asserted-Identity the S-CSCF asserts: the caller
+    -key icid <id>         the P-Charging-Vector's icid-value
+    -key privacy <value>   the Privacy header
+    -key scscf <address>   where the S-CSCF's own Route entry points
+    -cid_str <id>          the Call-ID
+-->
+<scenario name="An S-CSCF hands a call over on ISC, holds it and resumes it">
+
+  <send retrans="500">
+    <![CDATA[
+
+INVITE sip:[service]@ims.example.test;user=phone SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+Route: AS_ENTRY<sip:[sescase]@[scscf]:5096;lr;odi=[odi]>
+From: <[asserted]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@ims.example.test;user=phone>
+Call-ID: [call_id]
+CSeq: 1 INVITE
+Contact: <sip:[local_ip]:[local_port];transport=[transport]>
+Max-Forwards: 70
+P-Served-User: <[served]>;sescase=[sescase];regstate=reg
+Privacy: [privacy]
+P-Asserted-Identity: <[asserted]>
+P-Charging-Vector: icid-value=[icid];orig-ioi=ims.example.test
+User-Agent: siphon-pbx-e2e
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=caller 53655765 2353687637 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0
+a=rtpmap:0 PCMU/8000
+]]>
+  </send>
+
+  <recv response="100" optional="true" />
+  <recv response="180" optional="true" />
+  <recv response="180" optional="true" />
+  <recv response="EXPECTED_STATUS" rtd="true" />
+
+  <send>
+    <![CDATA[
+
+ACK sip:[service]@ims.example.test;user=phone SIP/2.0
+[last_Via:]
+From: <[asserted]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@ims.example.test;user=phone>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 1 ACK
+Max-Forwards: 70
+Content-Length: 0
+
+]]>
+  </send>
+
+  <pause milliseconds="1000" />
+
+  <!-- The hold (or, for the control, a re-INVITE that holds nothing). -->
+  <send retrans="500">
+    <![CDATA[
+
+INVITE sip:[service]@ims.example.test;user=phone SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: <[asserted]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@ims.example.test;user=phone>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 2 INVITE
+Contact: <sip:[local_ip]:[local_port];transport=[transport]>
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=caller 53655765 2353687638 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0
+a=rtpmap:0 PCMU/8000
+a=HOLD_DIRECTION
+]]>
+  </send>
+
+  <recv response="100" optional="true" />
+  <recv response="200" rtd="true">
+    <action>
+      HELD_ANSWER_CHECK
+      <log message="the answer to the first re-INVITE: [$held]" />
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+ACK sip:[service]@ims.example.test;user=phone SIP/2.0
+[last_Via:]
+From: <[asserted]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@ims.example.test;user=phone>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 2 ACK
+Max-Forwards: 70
+Content-Length: 0
+
+]]>
+  </send>
+
+  <pause milliseconds="1000" />
+
+  <!-- The resume. -->
+  <send retrans="500">
+    <![CDATA[
+
+INVITE sip:[service]@ims.example.test;user=phone SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: <[asserted]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@ims.example.test;user=phone>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 3 INVITE
+Contact: <sip:[local_ip]:[local_port];transport=[transport]>
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=caller 53655765 2353687639 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0
+a=rtpmap:0 PCMU/8000
+a=sendrecv
+]]>
+  </send>
+
+  <recv response="100" optional="true" />
+  <recv response="200" rtd="true">
+    <action>
+      RESUME_ANSWER_CHECK
+      <log message="the answer to the resume: [$resumed]" />
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+ACK sip:[service]@ims.example.test;user=phone SIP/2.0
+[last_Via:]
+From: <[asserted]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@ims.example.test;user=phone>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 3 ACK
+Max-Forwards: 70
+Content-Length: 0
+
+]]>
+  </send>
+
+  <pause milliseconds="500" />
+
+  <send retrans="500">
+    <![CDATA[
+
+BYE sip:[service]@ims.example.test;user=phone SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: <[asserted]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@ims.example.test;user=phone>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 4 BYE
+Max-Forwards: 70
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv response="200" />
+
+</scenario>

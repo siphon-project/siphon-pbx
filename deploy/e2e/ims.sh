@@ -46,6 +46,12 @@
 #                                          ways, the IMS leg gets one CANCEL, its 487 is ACKed and nothing
 #                                          more reaches either fork, and the call log reads answered by the
 #                                          picking extension with the IMS line's leg cancelled
+#   a call held and resumed by the      the S-CSCF's re-INVITE with a=sendonly on the dialog the PBX answered
+#     caller (TS 24.610)                 reaches the far leg as a=sendonly (it answers recvonly, which comes
+#                                          back to the caller as the 200), and the resume as no held direction;
+#                                          the control, a re-INVITE that holds nothing, shows none at either end.
+#                                          On a call a flow answered (an IVR menu: one leg) the hold is answered
+#                                          200 recvonly by siphon-sip itself, the resume with no held direction
 #   siphon-pbx away                      the S-CSCF's INVITE is answered at once
 #                                          rather than left to hang, and once siphon-pbx is back the same
 #                                          call is served again
@@ -227,7 +233,8 @@ leg_arrived() {
 }
 
 # hand_over <scenario> <expected status> <request user> <served> <sescase> <odi> <asserted> <call id> [from]
-# [privacy]: the caller's Privacy header, none unless named. $request_target is what follows the user and
+# [privacy]: the caller's Privacy header, none unless named. $scenario_source is the directory the scenario is
+# read from, this one unless a step has written a scenario of its own. $request_target is what follows the user and
 # the @ of the Request-URI and the To: the IMS domain with user=phone, as a number is dialled, unless a step
 # names another.
 request_target="ims.example.test;user=phone"
@@ -236,12 +243,41 @@ hand_over() {
   local call_id="$8" from="${9:-$stack_address}" log="$work/sipp-$8.log" as_entry="" privacy="${10:-none}"
   [ "$route_form" = as-on-top ] && as_entry='<sip:[remote_ip]:[remote_port];lr>, '
   sed -e "s/EXPECTED_STATUS/$status/" -e "s|AS_ENTRY|$as_entry|" \
-    -e "s|@ims\.example\.test;user=phone|@$request_target|g" "$here/$scenario" \
+    -e "s|@ims\.example\.test;user=phone|@$request_target|g" "${scenario_source:-$here}/$scenario" \
     >"$work/scenarios/$status-$scenario"
   docker run --rm $(sipp_network) --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
     -sf "/scenarios/$status-$scenario" -i "$from" -p 5094 -s "$user" -cid_str "$call_id" \
     -key served "$served" -key sescase "$sescase" -key odi "$odi" -key asserted "$asserted" \
     -key icid "icid-$odi" -key scscf "$scscf_address" -key privacy "$privacy" -m 1 -timeout 30s -timeout_error "$stack_address:5060" >"$log" 2>&1
+}
+
+# hold_call <label> <hold direction> <how the first answer reads: held|free> <hand_over arguments after the
+# scenario and the status>: a handed-over call that is put on hold (or, for the control, not) and resumed, from
+# isc_invite_hold_uac.xml. The answer to a hold has to read a=recvonly; any other answer, and the answer to the
+# resume, has to read no held direction at all.
+hold_call() {
+  local label="$1" direction="$2" answer="$3"
+  local held_check resume_check
+  shift 3
+  resume_check='<ereg regexp="a=(sendonly|recvonly|inactive)" search_in="msg" check_it_inverse="true" assign_to="resumed" />'
+  if [ "$answer" = held ]; then
+    held_check='<ereg regexp="a=recvonly" search_in="msg" check_it="true" assign_to="held" />'
+  else
+    held_check='<ereg regexp="a=(sendonly|recvonly|inactive)" search_in="msg" check_it_inverse="true" assign_to="held" />'
+  fi
+  mkdir -p "$work/templated"
+  sed -e "s|^a=HOLD_DIRECTION\$|a=$direction|" -e "s|^ *HELD_ANSWER_CHECK\$|${held_check//|/\\|}|" \
+    -e "s|^ *RESUME_ANSWER_CHECK\$|${resume_check//|/\\|}|" "$here/isc_invite_hold_uac.xml" \
+    >"$work/templated/hold-$label.xml"
+  scenario_source="$work/templated" hand_over "hold-$label.xml" 200 "$@"
+}
+
+# upload_prompt <name> <wav file>: uploads a prompt as the organisation's administrator; prints its id.
+upload_prompt() {
+  curl --silent --show-error --fail-with-body --cookie "$office_cookies" --cookie-jar "$office_cookies" \
+    --resolve "office.test:$port:$stack_address" --header "x-requested-with: siphon-pbx" \
+    --header "content-type: audio/wav" --data-binary "@$2" \
+    "http://office.test:$port/api/v1/prompts?name=$(jq -rn --arg value "$1" '$value | @uri')" | jq -r .id
 }
 
 # call_record <call id>: the organisation's record of the call, once it has been written.
@@ -593,6 +629,58 @@ hand_over isc_invite_uac.xml 200 +15550101 sip:+15550101@ims.example.test term e
   sip:+15550142@ims.example.test "ims-shown-$run@example.invalid" "$stack_address" none ||
   fail "a terminating call from a caller who asked for nothing was not answered through the S-CSCF"
 leg_arrived "terminating ring for a caller who asked for nothing"
+
+step "a call held and resumed by the caller: the hold reaches the handset's leg as a=sendonly, the resume as no hold"
+# The S-CSCF relays its caller's hold (TS 24.610 §4.5.2) as a re-INVITE on the dialog the PBX answered. siphon-sip
+# relays it to the other leg of the call, so the far side (the S-CSCF stand-in, where the handset would be) is
+# sent a=sendonly and answers a=recvonly, which comes back to the caller as the 200; the resume follows the same
+# way. The PBX itself is never told: the call is not interrupted and no step of a flow runs for it.
+expect_leg 'INVITE sip:\+15550101@ims\.example\.test SIP/2\.0' e2ehold 'sip:\+15550142@ims\.example\.test' \
+  icid-e2ehold 'sip:\+15550142@ims\.example\.test' isc_scscf_hold_uas.xml
+hold_call two-leg sendonly held +15550101 sip:+15550101@ims.example.test term e2ehold \
+  sip:+15550142@ims.example.test "ims-hold-$run@example.invalid" ||
+  fail "the caller's hold and resume were not answered 200, the hold as recvonly"
+leg_arrived "terminating ring, held and resumed by the caller"
+
+step "the control: the same call with a re-INVITE that holds nothing shows no held direction at either end"
+# Without it the step above would pass for any relay that put a=sendonly on every re-INVITE it sent.
+expect_leg 'INVITE sip:\+15550101@ims\.example\.test SIP/2\.0' e2enohold 'sip:\+15550142@ims\.example\.test' \
+  icid-e2enohold 'sip:\+15550142@ims\.example\.test' isc_scscf_refresh_uas.xml
+hold_call no-hold sendrecv free +15550101 sip:+15550101@ims.example.test term e2enohold \
+  sip:+15550142@ims.example.test "ims-nohold-$run@example.invalid" ||
+  fail "a re-INVITE that holds nothing was not answered 200 without a held direction"
+leg_arrived "terminating ring, re-INVITEd without a hold"
+
+step "a hold on a call a flow answered (nothing to relay it to): siphon-sip answers it 200, recvonly"
+# An IVR menu waiting for a key holds the call on siphon-rtp alone, one leg: the hold is answered there, a
+# sendonly offer with recvonly (RFC 3264 §6.1), and the resume with no held direction.
+api_call POST /extensions '{"number":"205","name":"Menu line","voicemail":false}' >/dev/null
+operator_call PUT "/operator/organisations/$organisation/ims-lines/205" \
+  '{"impu": "sip:+15550105@ims.example.test"}' >/dev/null
+hold_prompt="$(upload_prompt "Menu" "$here/prompt.wav")"
+[ -n "$hold_prompt" ] && [ "$hold_prompt" != null ] || fail "the menu prompt was not created"
+hold_menu_flow="$(publish_flow "$(jq -cn --arg prompt "$hold_prompt" '{
+  name: "Menu line, held",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550105"]}},
+    {id: "menu", position: {x: 200, y: 0}, block: {type: "ivr_menu", prompt: $prompt, attempts: 1,
+      response_timeout_ms: 20000, digit_timeout_ms: 2000, options: [{port: "1", digits: "1"}]}},
+    {id: "chose-one", position: {x: 400, y: 0}, block: {type: "hang_up"}},
+    {id: "nobody-chose", position: {x: 400, y: 200}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "menu"},
+    {from: "menu", port: "1", to: "chose-one"},
+    {from: "menu", port: "no_input", to: "nobody-chose"},
+    {from: "menu", port: "invalid", to: "nobody-chose"}
+  ]
+}')")"
+hold_call one-leg sendonly held +15550105 sip:+15550105@ims.example.test term e2eoneleg \
+  sip:+15550142@ims.example.test "ims-oneleg-$run@example.invalid" ||
+  fail "the hold and resume of a call a flow answered were not answered 200, the hold as recvonly"
+record="$(call_record "ims-oneleg-$run@example.invalid")"
+jq -e --arg flow "$hold_menu_flow" '.final_code == 200 and .flow_id == $flow' <<<"$record" >/dev/null ||
+  fail "the held call was not carried by the menu flow: $record"
 
 step "a busy line with no mailbox: the phone's 486 reaches the caller as 486, so the core's busy services see it"
 # An extension with no mailbox of its own has nothing to take a message, so a busy ring is answered busy.
