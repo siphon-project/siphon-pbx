@@ -232,6 +232,22 @@ jobs:
         if: always()
         run: deploy/e2e/teardown.sh siphon-pbx-teams-e2e-${{ github.run_id }}-${{ github.run_attempt }}
 
+  # The PBX as an application server on an IMS core's ISC: a fake S-CSCF hands calls and third-party
+  # REGISTERs over, and the script asserts the IMS lines, the legs back through the S-CSCF and what a bot is
+  # told about a handed-over caller.
+  ims:
+    name: ims application server (fake S-CSCF, SIPp)
+    runs-on: [self-hosted, pbx-lab]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: deploy/e2e/ims.sh
+        env:
+          SIPHON_PBX_E2E_PROJECT: siphon-pbx-ims-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: tear the stack down
+        if: always()
+        run: deploy/e2e/teardown.sh siphon-pbx-ims-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+
   # HTTPS in front of the telephony stack: Caddy from its digest-pinned official image, issuing from
   # its own authority through the gate siphon-pbx answers, so a certificate goes only to a name
   # siphon-pbx serves. The script asserts the handshakes, the cookies and the redirect.
@@ -402,6 +418,7 @@ jobs:
         cluster,
         cluster-valkey,
         teams,
+        ims,
         tls,
         mcp-client,
       ]
