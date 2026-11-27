@@ -1407,11 +1407,6 @@ async fn a_call_from_a_websocket_registration_is_a_browsers_and_from_a_tls_one_a
     for (source, expected, placed) in [
         (browser, CallerOrigin::RegisteredBrowser, Some("203")),
         (phone, CallerOrigin::RegisteredPhone, Some("204")),
-        (
-            "sip:203.0.113.9:5060;transport=udp",
-            CallerOrigin::Elsewhere,
-            None,
-        ),
     ] {
         let resolution = resolver
             .resolve(
@@ -1427,6 +1422,21 @@ async fn a_call_from_a_websocket_registration_is_a_browsers_and_from_a_tls_one_a
         rings_the_extension(&resolution, &tenant, "202", expected);
         assert_eq!(placed_by(&resolution), placed, "{source}");
     }
+    // A source that is neither a registration nor a trunk does not ring an extension directly; the
+    // browser and the phone above are the positive controls on the same path.
+    unknown_to_a_stranger(
+        &resolver
+            .resolve(
+                "202",
+                Some("office.test"),
+                arriving_from("sip:203.0.113.9:5060;transport=udp"),
+                None,
+                None,
+                now(),
+            )
+            .await
+            .expect("resolve"),
+    );
     test.finish().await.expect("cleanup");
 }
 
