@@ -8,6 +8,12 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **`SIPHON_PBX_SIP_DIGEST_ALGORITHMS` chooses the digest challenges a REGISTER gets.** A comma-separated list of `MD5`
+  and `SHA-256`, most preferred first, default `MD5,SHA-256` as before, rendered as siphon-sip's `auth.algorithms`.
+  Some softphones never answer a 401 that carries two challenges and register when only `MD5` is offered. An empty
+  list, an unknown name or a duplicate stops init-telephony naming the variable. siphon-sip applies it on a restart,
+  which apply-telephony does. The compose job checks the default's two challenges and, with `MD5`, exactly one and a
+  registration.
 - **SIP over WebSocket reaches siphon-sip through the TLS proxy.** A browser can open `wss://<organisation hostname>/sip`
   (subprotocol `sip`, RFC 7118) on 443: the proxy sends an upgrade on that path to a new siphon-sip `listen.ws` listener
   (`SIPHON_PBX_SIP_WS_LISTEN`, default `0.0.0.0:5080`, loopback on the host namespace, published by no layer), behind a

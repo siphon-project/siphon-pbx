@@ -40,8 +40,9 @@ use siphon_pbx_core::config::{DEFAULT_CONTROL_APP, RedisConfig, TeamsConfig};
 use siphon_pbx_core::instances::NodeId;
 use siphon_pbx_core::logging::{LOG_FORMAT_VARIABLE, LogFormat};
 use siphon_pbx_core::siphon_sip::{
-    CdrCollector, CdrSettings, REDIS_CA_FILE_PREFIX, RegistrarStore, TEAMS_CERTIFICATE_FILE,
-    TEAMS_PRIVATE_KEY_FILE, TeamsSbc, Telephony, redis_ca_file_name, render,
+    CdrCollector, CdrSettings, DIGEST_ALGORITHMS_VARIABLE, REDIS_CA_FILE_PREFIX, RegistrarStore,
+    TEAMS_CERTIFICATE_FILE, TEAMS_PRIVATE_KEY_FILE, TeamsSbc, Telephony, parse_digest_algorithms,
+    redis_ca_file_name, render,
 };
 
 /// Where siphon-sip takes SIP, and serves the metrics the stack's Prometheus scrapes: every interface of
@@ -521,6 +522,12 @@ pub fn init(
         recordings_dir: crate::recordings_directory().display().to_string(),
         log_format: log_shipping.log_format,
         cdr: log_shipping.cdr.clone(),
+        // Read here and nowhere else: the one place siphon-sip's file is rendered, so a re-render cannot
+        // put back an algorithm the operator took out.
+        digest_algorithms: parse_digest_algorithms(
+            std::env::var(DIGEST_ALGORITHMS_VARIABLE).ok().as_deref(),
+        )
+        .map_err(|error| error.to_string())?,
     };
     let document = render(&telephony).map_err(|error| error.to_string())?;
     // Readable by its owner alone: it holds the control token, the engine secret and any Redis password
@@ -863,6 +870,7 @@ fn secret(secrets: &Path, name: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use siphon_pbx_core::siphon_sip::DIGEST_ALGORITHMS;
     use std::path::PathBuf;
 
     /// A directory of its own per test, removed when the test ends.
@@ -1285,6 +1293,7 @@ mod tests {
             recordings_dir: "/recordings".to_owned(),
             log_format: siphon_pbx_core::logging::LogFormat::Pretty,
             cdr: None,
+            digest_algorithms: DIGEST_ALGORITHMS.to_vec(),
         }
     }
 
@@ -2155,6 +2164,25 @@ mod tests {
                 "{variable} is not passed into init-telephony"
             );
         }
+    }
+
+    #[test]
+    fn the_compose_stack_passes_the_variable_the_digest_algorithms_are_read_from_with_the_default_spelled_out()
+     {
+        // Spelled out, not `:-`: an empty value is refused, so an unset variable passed through blank
+        // would stop init-telephony for every deployment that never set it.
+        let compose = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../deploy/docker-compose.telephony.yml"),
+        )
+        .expect("the telephony compose file");
+        assert!(
+            compose.contains(&format!(
+                "{DIGEST_ALGORITHMS_VARIABLE}: ${{{DIGEST_ALGORITHMS_VARIABLE}:-{}}}",
+                DIGEST_ALGORITHMS.join(",")
+            )),
+            "{DIGEST_ALGORITHMS_VARIABLE} is not passed into init-telephony"
+        );
     }
 
     #[test]

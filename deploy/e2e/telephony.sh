@@ -12473,6 +12473,70 @@ api_call GET /trunks/health |
 api_call DELETE "/trunks/$probed_trunk" >/dev/null
 
 fi
+if step 3 "digest algorithms: the default challenges with MD5 then SHA-256, SIPHON_PBX_SIP_DIGEST_ALGORITHMS=MD5 with MD5 alone, and a phone registers either way"; then
+# Last step of the script, on purpose: it restarts siphon-sip twice, and the registrar is in memory here, so
+# every phone's binding is lost. Nothing after it needs one: only the exit trap's teardown and the totals
+# below follow, and the SIPp call counters are per call, so a restart cannot count against them.
+#
+# Read off the wire: the SIPp trace of the REGISTER holds the 401 siphon-sip really sent, one
+# WWW-Authenticate per algorithm offered, in the order offered. Some softphones never answer a 401 that
+# carries two challenges, which is what the knob is for. The default is asserted beside the narrowed case, so
+# the narrowed one is distinguishable from a stack that only ever offers MD5.
+digest_challenges() {
+  tr -d '\r' <"$work/register-trace-201-5071/messages.log" |
+    sed -n 's/^WWW-Authenticate:.*algorithm=\([A-Za-z0-9-]*\).*$/\1/Ip' | paste -sd, -
+}
+digest_apply() {
+  local connections container rendered applied
+  connections="$(logged siphon-sip "siphon-rtp control connection established")"
+  container="$(compose ps --quiet siphon-sip)"
+  upped="$(compose up --detach --no-build 2>&1)" || {
+    printf '%s\n' "$upped" >&2
+    fail "docker compose up failed with SIPHON_PBX_SIP_DIGEST_ALGORITHMS=${SIPHON_PBX_SIP_DIGEST_ALGORITHMS:-unset}"
+  }
+  rendered="$(compose logs --no-color --no-log-prefix init-telephony | tail -n 1)"
+  case "$rendered" in
+  *"replaced "*) ;;
+  *) fail "the up did not replace siphon-sip's configuration: $rendered" ;;
+  esac
+  # siphon-sip's reload does not apply auth.algorithms (it is reported as needing a restart), so
+  # apply-telephony has to restart it.
+  applied="$(compose logs --no-color --no-log-prefix apply-telephony | tail -n 1)"
+  case "$applied" in
+  *"restarted onto it"*) ;;
+  *) fail "apply-telephony did not restart siphon-sip onto the new algorithms: $applied" ;;
+  esac
+  if [ "$(compose ps --quiet siphon-sip)" = "$container" ]; then
+    wait_for_logged siphon-sip "siphon-rtp control connection established" "$((connections + 1))"
+  else
+    wait_for_logged siphon-sip "siphon-rtp control connection established" 1
+  fi
+  wait_until_connected
+}
+register_phone office.test 201 "$password_201" 30s 5071 ||
+  fail "extension 201 did not register with the default algorithms"
+[ "$(digest_challenges)" = "MD5,SHA-256" ] ||
+  fail "the default 401 should offer MD5 then SHA-256, and offered: $(digest_challenges)"
+export SIPHON_PBX_SIP_DIGEST_ALGORITHMS=MD5
+digest_apply
+register_phone office.test 201 "$password_201" 30s 5071 || {
+  tail -n 40 "$work/sipp-register-201-5071.log" >&2
+  fail "extension 201 did not register when only MD5 is offered"
+}
+[ "$(digest_challenges)" = "MD5" ] ||
+  fail "SIPHON_PBX_SIP_DIGEST_ALGORITHMS=MD5 should offer exactly one MD5 challenge, and offered: $(digest_challenges)"
+if register_phone office.test 201 "not-the-password" 5s 5071; then
+  fail "a wrong password registered extension 201 with only MD5 offered"
+fi
+# Back to the default, and a phone registers against it again.
+unset SIPHON_PBX_SIP_DIGEST_ALGORITHMS
+digest_apply
+register_phone office.test 201 "$password_201" 30s 5071 ||
+  fail "extension 201 did not register after the default algorithms came back"
+[ "$(digest_challenges)" = "MD5,SHA-256" ] ||
+  fail "the default did not come back: the 401 offered $(digest_challenges)"
+
+fi
 # What this run took, so a part that quietly ran nothing shows up here rather than as a green job.
 if [ -n "$part_selected" ]; then
   printf '== part %s/%s ran %s of %s scenarios: %s its own, %s for the others to build on\n' \

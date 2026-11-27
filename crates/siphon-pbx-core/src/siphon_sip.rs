@@ -31,8 +31,9 @@ use crate::voice_bot_media::BotMedia;
 pub const CREDENTIAL_QUERY: &str =
     "SELECT ha1_md5, ha1_sha256 FROM siphon_pbx.sip_credentials WHERE username = $1 AND realm = $2";
 
-/// The digest algorithms a 401 offers, one `WWW-Authenticate` each, in this order: exactly the ones
-/// [`CREDENTIAL_QUERY`] returns a hash for.
+/// The digest algorithms a 401 can offer, one `WWW-Authenticate` each: exactly the ones
+/// [`CREDENTIAL_QUERY`] returns a hash for, and also what a deployment that says nothing offers, in this
+/// order.
 ///
 /// siphon-sip's own default adds `SHA-512-256`, which the view holds no hash for, so a phone that took
 /// the strongest challenge it was offered would be refused with the right password. And a client that
@@ -40,7 +41,49 @@ pub const CREDENTIAL_QUERY: &str =
 /// it then sits unregistered until its own retry timer fires, most of a minute later, and a call placed
 /// to it in between finds nobody. Weakest first, so a client that only reads the first challenge finds
 /// one it can answer.
+///
+/// Offering both is valid (RFC 8760), but some softphones give up on a 401 that carries more than one
+/// challenge, so [`DIGEST_ALGORITHMS_VARIABLE`] narrows it.
 pub const DIGEST_ALGORITHMS: [&str; 2] = ["MD5", "SHA-256"];
+
+/// The deployment setting that narrows or reorders [`DIGEST_ALGORITHMS`]: a comma-separated list, most
+/// preferred first, which is the order siphon-sip reads `auth.algorithms` in.
+pub const DIGEST_ALGORITHMS_VARIABLE: &str = "SIPHON_PBX_SIP_DIGEST_ALGORITHMS";
+
+/// The algorithms `value` (the variable's content, `None` when unset) names, in the order it names them,
+/// each in its canonical spelling; [`DIGEST_ALGORITHMS`] when it is unset.
+///
+/// Names match without regard to case and may have whitespace around them. A name the view holds no hash
+/// for, a repeated one, or an empty list is refused rather than corrected: a list quietly different from
+/// the one the operator wrote is a challenge no phone can answer, or the one they were trying to remove.
+pub fn parse_digest_algorithms(value: Option<&str>) -> Result<Vec<&'static str>, RenderError> {
+    let Some(value) = value else {
+        return Ok(DIGEST_ALGORITHMS.to_vec());
+    };
+    let refuse = |reason: String| RenderError::DigestAlgorithms { reason };
+    let mut chosen: Vec<&'static str> = Vec::new();
+    for name in value.split(',').map(str::trim) {
+        if name.is_empty() {
+            return Err(refuse(format!(
+                "{value:?} has an empty entry; write a comma-separated list such as \"MD5,SHA-256\""
+            )));
+        }
+        let Some(canonical) = DIGEST_ALGORITHMS
+            .iter()
+            .find(|supported| supported.eq_ignore_ascii_case(name))
+        else {
+            return Err(refuse(format!(
+                "{name:?} is not an algorithm the credential view holds a hash for; use {}",
+                DIGEST_ALGORITHMS.join(" or ")
+            )));
+        };
+        if chosen.contains(canonical) {
+            return Err(refuse(format!("{canonical} is listed twice")));
+        }
+        chosen.push(canonical);
+    }
+    Ok(chosen)
+}
 
 /// The media profile the control application answers a plain prompt leg with — an announcement, an IVR
 /// menu or a voicemail greeting. `answer_anchored(profile = ANCHOR_PROFILE, ws_uri = None)` anchors the
@@ -445,6 +488,10 @@ pub struct Telephony {
     /// Where siphon-sip writes call detail records, when the deployment keeps them. `None` renders no
     /// `cdr` block, and siphon-sip writes none. See [`CdrSettings`].
     pub cdr: Option<CdrSettings>,
+    /// The digest algorithms a 401 offers, most preferred first, from `SIPHON_PBX_SIP_DIGEST_ALGORITHMS`
+    /// (see [`parse_digest_algorithms`]). Rendered as `auth.algorithms`, which siphon-sip applies only on
+    /// a restart. An empty list is refused by [`render`].
+    pub digest_algorithms: Vec<&'static str>,
 }
 
 /// siphon-sip's call detail records: a JSON-lines file under a directory the deployment mounts into
@@ -677,6 +724,8 @@ pub enum RenderError {
         "the Teams signalling network \"{value}\" is not a usable CIDR: siphon-sip would drop it from its exemptions without a word, so Microsoft's proxies would be scored like strangers"
     )]
     TeamsNetwork { value: String },
+    #[error("{variable}: {reason}", variable = DIGEST_ALGORITHMS_VARIABLE)]
+    DigestAlgorithms { reason: String },
 }
 
 /// Why siphon-sip would refuse `value` as its `advertised_address`, or `None` if it would take it.
@@ -1495,7 +1544,7 @@ struct Script<'a> {
 #[derive(Serialize)]
 struct Auth<'a> {
     backend: &'static str,
-    algorithms: [&'static str; 2],
+    algorithms: &'a [&'static str],
     database: Database<'a>,
 }
 
@@ -2368,6 +2417,13 @@ fn cdr_block(settings: &CdrSettings) -> Result<Cdr<'_>, RenderError> {
 
 /// Render siphon-sip's configuration.
 pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
+    if telephony.digest_algorithms.is_empty() {
+        return Err(RenderError::DigestAlgorithms {
+            reason:
+                "no algorithm to offer: a 401 would carry no challenge and no phone could register"
+                    .to_owned(),
+        });
+    }
     let mut fields: Vec<(&'static str, &str)> = vec![
         ("advertised address", &telephony.advertised_address),
         ("SIP listen address", &telephony.sip_listen),
@@ -2679,7 +2735,7 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
         },
         auth: Auth {
             backend: "database",
-            algorithms: DIGEST_ALGORITHMS,
+            algorithms: &telephony.digest_algorithms,
             database: Database {
                 url: &telephony.credentials_url,
                 query: CREDENTIAL_QUERY,
@@ -2886,6 +2942,7 @@ mod tests {
             recordings_dir: "/recordings".to_owned(),
             log_format: crate::logging::LogFormat::Pretty,
             cdr: None,
+            digest_algorithms: DIGEST_ALGORITHMS.to_vec(),
         }
     }
 
@@ -5796,6 +5853,122 @@ mod tests {
             }),
             ..telephony()
         }
+    }
+
+    #[test]
+    fn digest_algorithms_default_to_both_when_unset() {
+        assert_eq!(parse_digest_algorithms(None), Ok(vec!["MD5", "SHA-256"]));
+    }
+
+    #[test]
+    fn digest_algorithms_can_be_md5_alone_or_sha_256_alone() {
+        assert_eq!(parse_digest_algorithms(Some("MD5")), Ok(vec!["MD5"]));
+        assert_eq!(
+            parse_digest_algorithms(Some("SHA-256")),
+            Ok(vec!["SHA-256"])
+        );
+    }
+
+    #[test]
+    fn digest_algorithms_keep_the_order_written() {
+        assert_eq!(
+            parse_digest_algorithms(Some("SHA-256,MD5")),
+            Ok(vec!["SHA-256", "MD5"])
+        );
+        assert_eq!(
+            parse_digest_algorithms(Some("MD5,SHA-256")),
+            Ok(vec!["MD5", "SHA-256"])
+        );
+    }
+
+    #[test]
+    fn digest_algorithms_match_in_any_case_and_render_canonically() {
+        assert_eq!(
+            parse_digest_algorithms(Some("md5,sha-256")),
+            Ok(vec!["MD5", "SHA-256"])
+        );
+        assert_eq!(
+            parse_digest_algorithms(Some("Sha-256")),
+            Ok(vec!["SHA-256"])
+        );
+    }
+
+    #[test]
+    fn digest_algorithms_tolerate_whitespace_around_names() {
+        assert_eq!(
+            parse_digest_algorithms(Some("  SHA-256 ,\tMD5\n")),
+            Ok(vec!["SHA-256", "MD5"])
+        );
+    }
+
+    #[test]
+    fn digest_algorithms_refuse_an_empty_list_naming_the_variable() {
+        for empty in ["", "   ", ",", "MD5,", ",MD5", "MD5,,SHA-256"] {
+            let error = parse_digest_algorithms(Some(empty)).expect_err(empty);
+            assert!(
+                error.to_string().contains(DIGEST_ALGORITHMS_VARIABLE),
+                "{empty:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn digest_algorithms_refuse_a_name_the_view_holds_no_hash_for() {
+        for unknown in [
+            "SHA-512-256",
+            "SHA-512",
+            "MD5-sess",
+            "SHA256",
+            "plain",
+            "MD5,SHA-1",
+        ] {
+            let error = parse_digest_algorithms(Some(unknown)).expect_err(unknown);
+            let message = error.to_string();
+            assert!(message.contains(DIGEST_ALGORITHMS_VARIABLE), "{message}");
+            assert!(message.contains("not an algorithm"), "{message}");
+        }
+    }
+
+    #[test]
+    fn digest_algorithms_refuse_a_duplicate_even_in_another_case() {
+        for duplicate in ["MD5,MD5", "MD5,SHA-256,md5", "sha-256, SHA-256"] {
+            let error = parse_digest_algorithms(Some(duplicate)).expect_err(duplicate);
+            let message = error.to_string();
+            assert!(message.contains(DIGEST_ALGORITHMS_VARIABLE), "{message}");
+            assert!(message.contains("twice"), "{message}");
+        }
+    }
+
+    #[test]
+    fn auth_algorithms_render_the_configured_list_in_order() {
+        // Positive control beside the narrowed cases: the default still offers both.
+        let offered = |algorithms: Vec<&'static str>| -> Vec<String> {
+            let rendered = render(&Telephony {
+                digest_algorithms: algorithms,
+                ..telephony()
+            })
+            .expect("render");
+            let config = yaml_value(&rendered);
+            config["auth"]["algorithms"]
+                .as_array()
+                .expect("auth.algorithms is a list")
+                .iter()
+                .map(|name| name.as_str().expect("a string").to_owned())
+                .collect()
+        };
+        assert_eq!(offered(vec!["MD5"]), ["MD5"]);
+        assert_eq!(offered(vec!["SHA-256", "MD5"]), ["SHA-256", "MD5"]);
+        assert_eq!(offered(DIGEST_ALGORITHMS.to_vec()), ["MD5", "SHA-256"]);
+    }
+
+    #[test]
+    fn an_empty_algorithm_list_is_not_rendered() {
+        let error = render(&Telephony {
+            digest_algorithms: Vec::new(),
+            ..telephony()
+        })
+        .expect_err("no algorithm to offer");
+        assert!(error.to_string().contains(DIGEST_ALGORITHMS_VARIABLE));
     }
 
     #[test]

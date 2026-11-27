@@ -132,6 +132,12 @@ services:
       # stack's own (siphon_sip, from the sip_auth_password secret), and the connection is plaintext,
       # which is what siphon-sip's credential backend speaks.
       SIPHON_PBX_SIP_CREDENTIALS_DATABASE: ${SIPHON_PBX_SIP_CREDENTIALS_DATABASE:-}
+      # The digest algorithms an unauthenticated REGISTER is challenged with, one WWW-Authenticate each,
+      # most preferred first: MD5 and SHA-256, or either alone. Both is valid (RFC 8760), but some
+      # softphones never answer a 401 that carries two challenges; MD5 alone is what they register with.
+      # The default is spelled out because an empty value is refused. siphon-sip reads it at start, so a
+      # change restarts it (apply-telephony does).
+      SIPHON_PBX_SIP_DIGEST_ALGORITHMS: ${SIPHON_PBX_SIP_DIGEST_ALGORITHMS:-MD5,SHA-256}
       # The S-CSCFs that hand calls over on ISC, when this PBX is an application server in an IMS core:
       # comma-separated addresses or networks. Rendered into the abuse controls' exemptions, for the
       # reason a carrier is: a peer that never presents a digest can never clear a ban score. Set, it also

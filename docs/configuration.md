@@ -276,6 +276,18 @@ own, and the connection is plaintext.
 - Default: `postgres:5432/siphon_pbx`. Layers: telephony. Read by: init-telephony. On change: siphon-sip
   re-render.
 
+### `SIPHON_PBX_SIP_DIGEST_ALGORITHMS`
+The digest algorithms siphon-sip challenges an unauthenticated REGISTER with, one `WWW-Authenticate` each, most
+preferred first: a comma-separated list of `MD5` and `SHA-256`, in either order or either alone, matched without
+regard to case with whitespace around the names allowed. Offering both is valid (RFC 8760), but some softphones
+never answer a 401 that carries more than one challenge and register when only `MD5` is offered, which is what
+this is for. An empty value, a name the credential view holds no hash for (such as `SHA-512-256`) or a name
+listed twice stops init-telephony with an error naming this variable; nothing is corrected silently. Set blank
+in `.env` it falls back to the default.
+- Default: `MD5,SHA-256`. Layers: telephony. Read by: init-telephony. On change: siphon-sip restart. siphon-sip's
+  reload does not apply `auth.algorithms` (it reports it as needing a restart), so apply-telephony restarts it,
+  and phones registered on an in-memory registrar register again.
+
 ## siphon-sip's registrar store
 
 siphon-pbx itself keeps no state in Redis. These settings move siphon-sip's registrar from its own memory
