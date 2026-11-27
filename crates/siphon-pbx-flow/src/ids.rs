@@ -107,6 +107,95 @@ string_id!(
     AnnouncementEndpointId
 );
 
+/// Why a text is not a language tag this PBX accepts.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "{0:?} is not a language tag: write a language, then optionally a script and a region, such as en, zh-Hant, en-GB or es-419"
+)]
+pub struct LanguageTagError(String);
+
+/// A BCP 47 (RFC 5646) language tag, in the subset a spoken language needs: a language of two or three
+/// letters, then optionally a script of four letters, then optionally a region of two letters or three
+/// digits (`en`, `zh-Hant`, `en-GB`, `es-419`, `sr-Latn-RS`).
+///
+/// **Case is normalised on the way in** (language lower, script title-case, region upper), so `EN-gb` and
+/// `en-GB` are one tag and compare equal. Variants, extensions, private use and grandfathered tags are
+/// refused rather than carried along unchecked: nothing that consumes a spoken language can use them, and a
+/// tag that is accepted but never understood is a trap. Validation is hand-written and needs no registry,
+/// so a well-formed tag for a language nobody speaks is accepted; this checks the shape, not the subtag
+/// registry.
+///
+/// Serialised as a plain string, and read back through the same check.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct LanguageTag(String);
+
+impl LanguageTag {
+    /// Check and normalise `text` as a language tag.
+    pub fn parse(text: &str) -> Result<Self, LanguageTagError> {
+        let refused = || LanguageTagError(text.to_owned());
+        let mut subtags = text.split('-');
+        let language = subtags.next().ok_or_else(refused)?;
+        if !(2..=3).contains(&language.len())
+            || !language.bytes().all(|byte| byte.is_ascii_alphabetic())
+        {
+            return Err(refused());
+        }
+        let mut tag = language.to_ascii_lowercase();
+        let mut next = subtags.next();
+        if let Some(script) = next.filter(|subtag| {
+            subtag.len() == 4 && subtag.bytes().all(|byte| byte.is_ascii_alphabetic())
+        }) {
+            let mut letters = script.to_ascii_lowercase();
+            letters[..1].make_ascii_uppercase();
+            tag.push('-');
+            tag.push_str(&letters);
+            next = subtags.next();
+        }
+        if let Some(region) = next {
+            let alphabetic =
+                region.len() == 2 && region.bytes().all(|byte| byte.is_ascii_alphabetic());
+            let numeric = region.len() == 3 && region.bytes().all(|byte| byte.is_ascii_digit());
+            if !alphabetic && !numeric {
+                return Err(refused());
+            }
+            tag.push('-');
+            tag.push_str(&region.to_ascii_uppercase());
+            next = subtags.next();
+        }
+        if next.is_some() {
+            return Err(refused());
+        }
+        Ok(Self(tag))
+    }
+
+    /// The tag as a string slice, in its normal case.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for LanguageTag {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::str::FromStr for LanguageTag {
+    type Err = LanguageTagError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse(text)
+    }
+}
+
+impl<'de> Deserialize<'de> for LanguageTag {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Self::parse(&text).map_err(serde::de::Error::custom)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,5 +218,75 @@ mod tests {
     fn different_id_types_with_the_same_text_are_still_equal_within_their_type() {
         assert_eq!(MailboxId::new("general"), MailboxId::from("general"));
         assert_ne!(ScheduleId::new("a"), ScheduleId::new("b"));
+    }
+
+    #[test]
+    fn language_tags_that_are_well_formed_are_accepted_and_normalised() {
+        for (given, normal) in [
+            ("en", "en"),
+            ("EN", "en"),
+            ("nl", "nl"),
+            ("fil", "fil"),
+            ("zh-Hant", "zh-Hant"),
+            ("zh-hant", "zh-Hant"),
+            ("ZH-HANT", "zh-Hant"),
+            ("en-GB", "en-GB"),
+            ("en-gb", "en-GB"),
+            ("es-419", "es-419"),
+            ("sr-Latn-RS", "sr-Latn-RS"),
+            ("sr-latn-rs", "sr-Latn-RS"),
+        ] {
+            let tag = LanguageTag::parse(given).unwrap_or_else(|error| panic!("{given}: {error}"));
+            assert_eq!(tag.as_str(), normal, "{given}");
+            assert_eq!(tag.to_string(), normal);
+        }
+        assert_eq!(
+            LanguageTag::parse("EN-gb").expect("tag"),
+            LanguageTag::parse("en-GB").expect("tag")
+        );
+    }
+
+    #[test]
+    fn language_tags_that_are_not_in_the_accepted_subset_are_refused() {
+        for bad in [
+            "",
+            "e",
+            "english",
+            "e1",
+            "en_GB",
+            "en-",
+            "-en",
+            "en--GB",
+            "en-G",
+            "en-GBR",
+            "en-41",
+            "en-4194",
+            "es-4190",
+            "zh-Han",
+            "zh-Hant-",
+            "zh-Hant-TW-x",
+            "en-GB-oxendict",
+            "en-US-u-ca-gregory",
+            "x-private",
+            "i-klingon",
+            "en-GB-GB",
+            "en-Latn-Latn",
+            " en",
+            "en ",
+            "e\u{301}n",
+            "en\n",
+        ] {
+            assert!(LanguageTag::parse(bad).is_err(), "{bad:?} was accepted");
+        }
+    }
+
+    #[test]
+    fn a_language_tag_serialises_as_a_string_and_is_checked_on_the_way_back_in() {
+        let tag = LanguageTag::parse("en-gb").expect("tag");
+        assert_eq!(serde_json::to_string(&tag).expect("serialize"), "\"en-GB\"");
+        let back: LanguageTag = serde_json::from_str("\"EN-gb\"").expect("deserialize");
+        assert_eq!(back, tag);
+        assert!(serde_json::from_str::<LanguageTag>("\"english\"").is_err());
+        assert!(serde_json::from_str::<LanguageTag>("3").is_err());
     }
 }
