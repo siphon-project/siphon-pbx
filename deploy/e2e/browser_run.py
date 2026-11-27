@@ -1,0 +1,384 @@
+#!/usr/bin/env python3
+"""One headless-browser phone call for deploy/e2e/browser.sh, standard library only.
+
+The browser is Debian's Chromium, driven by nothing but its command line: no Playwright, no Puppeteer, no
+WebDriver and so no driver binary or npm package to trust. What it runs is `web/browser-phone.html`, built
+from the console's pinned JsSIP (`web/src/browser-phone/`). This script is the other end of that page:
+
+  * it serves the page, tells it what to do (`/config.json`: register, call a number, or wait to be called)
+    and collects what it reports (`POST /report`): its registration, the SDP it negotiated, and the audio
+    statistics the browser itself keeps (packets and energy in each direction, the codec, the DTLS and ICE
+    state);
+  * it captures UDP inside the stack's network namespace with tshark while the call runs, and reads the
+    capture back with tshark as an **independent decoder**: the DTLS handshake, the STUN connectivity checks
+    of the browser's leg and the RTP of every leg, none of which come from the code under test;
+  * it prints one JSON document and exits. It decides nothing. browser.sh asserts on the document, the way
+    every other e2e script here asserts on the API with jq, so the thresholds are in one place.
+
+Run inside the stack's network namespace (`docker run --network container:...`): the media engine
+advertises a loopback address, so the browser has to share it. `--allow-loopback-in-peer-connection` lets
+Chromium form a peer connection to it, and `--use-fake-device-for-media-stream` gives it a microphone that
+plays `--tone` instead of a device.
+
+The server's certificate is Caddy's own authority's. It is trusted by public key, not by switching
+verification off: `--ignore-certificate-errors-spki-list` names the authority's key hash, so a certificate
+that does not chain to it is refused as it would be in any browser.
+"""
+
+import argparse
+import json
+import math
+import os
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import wave
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+# The heuristic dissectors tshark needs for what a browser's leg is made of. STUN and DTLS are on by default
+# and RTP is not, so all three are named: a build that dropped one fails the run loudly rather than reading
+# every capture as empty.
+HEURISTICS = ("stun_udp", "dtls_udp", "rtp_udp")
+
+PAGE = "browser-phone.html"
+
+
+def tone_wav(path, seconds=2, hertz=440, rate=48000):
+    """A steady tone as 16-bit mono PCM: what the fake microphone plays, over and over. A steady one, not
+    Chromium's own beep, so the far end hears the same energy in every second of the call and an empty one
+    cannot be mistaken for a pause between beeps."""
+    frames = bytearray()
+    for index in range(seconds * rate):
+        sample = int(12000 * math.sin(2 * math.pi * hertz * index / rate))
+        frames += struct.pack("<h", sample)
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(rate)
+        handle.writeframes(bytes(frames))
+
+
+class Collector:
+    """Serves the page and its configuration and records what the page reports."""
+
+    def __init__(self, configuration, directory):
+        self.configuration = configuration
+        self.directory = Path(directory)
+        self.events = []
+        self.condition = threading.Condition()
+        collector = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def _send(self, status, body, content_type):
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                path = self.path.split("?", 1)[0]
+                if path == "/config.json":
+                    self._send(200, json.dumps(collector.configuration).encode(), "application/json")
+                    return
+                if path == "/":
+                    path = "/" + PAGE
+                target = (collector.directory / path.lstrip("/")).resolve()
+                if collector.directory.resolve() not in target.parents or not target.is_file():
+                    self._send(404, b"not found", "text/plain")
+                    return
+                kind = {
+                    ".html": "text/html; charset=utf-8",
+                    ".js": "text/javascript; charset=utf-8",
+                    ".css": "text/css",
+                    ".svg": "image/svg+xml",
+                }.get(target.suffix, "application/octet-stream")
+                self._send(200, target.read_bytes(), kind)
+
+            def do_POST(self):
+                if self.path != "/report":
+                    self._send(404, b"not found", "text/plain")
+                    return
+                length = int(self.headers.get("Content-Length", "0"))
+                try:
+                    event = json.loads(self.rfile.read(length))
+                except ValueError:
+                    self._send(400, b"not json", "text/plain")
+                    return
+                collector.record(event)
+                self._send(204, b"", "text/plain")
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def record(self, event):
+        with self.condition:
+            self.events.append(event)
+            self.condition.notify_all()
+        print("EVENT %s" % json.dumps({k: v for k, v in event.items() if k not in ("final", "snapshot")}), flush=True)
+
+    def wait_for(self, name, timeout):
+        """The first event named `name`, or None when it did not come in time."""
+        deadline = time.monotonic() + timeout
+        with self.condition:
+            while True:
+                for event in self.events:
+                    if event.get("event") == name:
+                        return event
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self.condition.wait(remaining)
+
+
+def chromium_command(binary, url, profile, tone, mappings, spki, extra=()):
+    """The command line of a headless Chromium that can hold a WebRTC call in a container, against a server
+    whose certificate chains to the authority `spki` names."""
+    command = [
+        binary,
+        "--headless=new",
+        "--no-sandbox",  # a throwaway container as root; the sandbox needs user namespaces it may not have
+        "--disable-gpu",
+        "--disable-dev-shm-usage",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--user-data-dir=%s" % profile,
+        "--use-fake-device-for-media-stream",
+        "--use-fake-ui-for-media-stream",
+        "--use-file-for-fake-audio-capture=%s" % tone,
+        "--autoplay-policy=no-user-gesture-required",
+        # The media engine advertises a loopback address, and a peer connection to one is refused unless asked.
+        "--allow-loopback-in-peer-connection",
+        # Name no local address in the SDP with an mDNS name nobody here resolves.
+        "--disable-features=WebRtcHideLocalIpsWithMdns",
+        "--enable-logging=stderr",
+        "--v=0",
+    ]
+    if mappings:
+        command.append("--host-resolver-rules=" + ",".join("MAP %s %s" % pair for pair in mappings))
+    if spki:
+        command.append("--ignore-certificate-errors-spki-list=%s" % spki)
+    command += list(extra)
+    command.append(url)
+    return command
+
+
+class Capture:
+    """tshark writing every UDP datagram the namespace sees to a file, until stopped."""
+
+    def __init__(self, path):
+        self.path = path
+        self.process = None
+
+    def start(self):
+        self.process = subprocess.Popen(
+            ["tshark", "-i", "any", "-f", "udp", "-w", self.path, "-q"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        # tshark prints "Capturing on" once the socket is open; a packet sent before that is lost.
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if self.process.poll() is not None:
+                raise RuntimeError("tshark stopped: %s" % self.process.stderr.read().decode(errors="replace"))
+            if os.path.exists(self.path):
+                time.sleep(1)
+                return
+            time.sleep(0.2)
+        raise RuntimeError("tshark wrote no capture file")
+
+    def stop(self):
+        if self.process is None:
+            return
+        time.sleep(1)
+        self.process.send_signal(signal.SIGINT)
+        try:
+            self.process.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+
+
+def tshark_rows(pcap, display_filter, fields):
+    """One list of strings per packet that matches, in the order of `fields`. A field the packet lacks is an
+    empty string."""
+    command = ["tshark", "-r", str(pcap)]
+    for heuristic in HEURISTICS:
+        command += ["--enable-heuristic", heuristic]
+    command += ["-Y", display_filter, "-T", "fields", "-E", "separator=|", "-E", "occurrence=a", "-E", "aggregator=,"]
+    for field in fields:
+        command += ["-e", field]
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        raise RuntimeError("tshark failed on %s: %s" % (pcap, result.stderr.strip()))
+    return [line.split("|") for line in result.stdout.splitlines() if line.strip()]
+
+
+DTLS_CLIENT_HELLO = "1"
+DTLS_SERVER_HELLO = "2"
+# RFC 5764 section 4.1.1: the extension that makes a DTLS handshake the keying of SRTP.
+DTLS_USE_SRTP = "14"
+STUN_BINDING_REQUEST = 0x0001
+STUN_BINDING_SUCCESS = 0x0101
+
+
+def wire_facts(pcap):
+    """What Wireshark's dissectors read out of a capture, as numbers a script can assert on.
+
+    `dtls`: how many ClientHellos and ServerHellos, how many hellos carried the `use_srtp` extension, and
+    how many ChangeCipherSpec records (one per side, once the handshake completes). `stun`: Binding requests and successes, and the usernames the requests named (the
+    ICE `<remote ufrag>:<local ufrag>` pair). `rtp`: one entry per flow and payload type with its packet
+    count, which is how the browser's leg (SRTP, whose header Wireshark still reads) and the other legs
+    (plain RTP or SDES-SRTP) are told apart by their payload type and their ports.
+    """
+    dtls = {"client_hello": 0, "server_hello": 0, "change_cipher_spec": 0, "use_srtp": 0}
+    for types, extensions in tshark_rows(
+        pcap, "dtls.handshake.type", ["dtls.handshake.type", "dtls.handshake.extension.type"]
+    ):
+        kinds = [kind for kind in types.split(",") if kind]
+        dtls["client_hello"] += kinds.count(DTLS_CLIENT_HELLO)
+        dtls["server_hello"] += kinds.count(DTLS_SERVER_HELLO)
+        if DTLS_USE_SRTP in extensions.split(","):
+            dtls["use_srtp"] += 1
+    # The Finished messages are encrypted (epoch 1), so Wireshark cannot name them; each side's
+    # ChangeCipherSpec, sent in the clear just before, is what says the handshake got that far.
+    dtls["change_cipher_spec"] = len(tshark_rows(pcap, "dtls.record.content_type == 20", ["dtls.record.content_type"]))
+    stun = {"requests": 0, "successes": 0, "usernames": set()}
+    for kind, username in tshark_rows(pcap, "stun", ["stun.type", "stun.att.username"]):
+        try:
+            value = int(kind.split(",")[0], 16)
+        except ValueError:
+            continue
+        if value == STUN_BINDING_REQUEST:
+            stun["requests"] += 1
+            if username:
+                stun["usernames"].add(username)
+        elif value == STUN_BINDING_SUCCESS:
+            stun["successes"] += 1
+    stun["usernames"] = sorted(stun["usernames"])
+    flows = {}
+    for source, source_port, destination, destination_port, payload_type in tshark_rows(
+        pcap, "rtp", ["ip.src", "udp.srcport", "ip.dst", "udp.dstport", "rtp.p_type"]
+    ):
+        key = ("%s:%s" % (source, source_port), "%s:%s" % (destination, destination_port), payload_type)
+        flows[key] = flows.get(key, 0) + 1
+    rtp = [
+        {"src": source, "dst": destination, "payload_type": payload_type, "packets": packets}
+        for (source, destination, payload_type), packets in sorted(flows.items())
+    ]
+    return {"dtls": dtls, "stun": stun, "rtp": rtp}
+
+
+def run(arguments):
+    work = Path(tempfile.mkdtemp(prefix="browser-e2e-", dir="/tmp"))
+    tone = work / "tone.wav"
+    tone_wav(tone)
+    configuration = {
+        "server": arguments.server,
+        "realm": arguments.realm,
+        "user": arguments.user,
+        "password": arguments.password,
+        "action": arguments.action,
+        "target": arguments.target,
+        "register_expires": arguments.register_expires,
+        "talk_seconds": arguments.talk_seconds,
+        "wait_seconds": arguments.wait_seconds,
+    }
+    collector = Collector(configuration, arguments.page)
+    collector.start()
+    capture = Capture(str(work / "capture.pcap"))
+    capture.start()
+    log_path = work / "chromium.log"
+    browser = None
+    try:
+        command = chromium_command(
+            arguments.chromium,
+            "http://127.0.0.1:%d/" % collector.port,
+            work / "profile",
+            tone,
+            [tuple(item.split("=", 1)) for item in arguments.map_host],
+            arguments.spki,
+        )
+        with open(log_path, "wb") as log:
+            browser = subprocess.Popen(command, stdout=log, stderr=log)
+            # The page reports `done` itself; the margin is the page's own deadline plus the browser's start.
+            done = collector.wait_for(
+                "done", arguments.wait_seconds + arguments.talk_seconds + arguments.register_wait + 30
+            )
+            time.sleep(1)
+    finally:
+        if browser is not None and browser.poll() is None:
+            browser.terminate()
+            try:
+                browser.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                browser.kill()
+        capture.stop()
+        collector.stop()
+    document = {
+        "events": [
+            {key: value for key, value in event.items() if key not in ("final", "snapshot")}
+            for event in collector.events
+        ],
+        "done": done,
+        "wire": wire_facts(work / "capture.pcap"),
+    }
+    # Kept for the failure dump: what the browser itself said, and the capture, both under the run's directory.
+    for name in ("chromium.log", "capture.pcap"):
+        if arguments.keep and (work / name).exists():
+            copied = Path(arguments.keep) / name
+            shutil.copy(work / name, copied)
+            copied.chmod(0o644)
+            if arguments.owner:
+                # The container runs as root and the directory is the runner's: hand the files back so
+                # the script can remove what it made.
+                user, group = arguments.owner.split(":")
+                os.chown(copied, int(user), int(group))
+    shutil.rmtree(work, ignore_errors=True)
+    return document
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--server", required=True, help="wss://<organisation hostname>/sip")
+    parser.add_argument("--realm", required=True)
+    parser.add_argument("--user", required=True)
+    parser.add_argument("--password", required=True)
+    parser.add_argument("--action", choices=("call", "answer"), required=True)
+    parser.add_argument("--target", default=None)
+    parser.add_argument("--register-expires", type=int, default=120)
+    parser.add_argument("--talk-seconds", type=int, default=6)
+    parser.add_argument("--wait-seconds", type=int, default=40)
+    parser.add_argument("--register-wait", type=int, default=20)
+    parser.add_argument("--page", default="/srv/browser-phone")
+    parser.add_argument("--chromium", default="chromium")
+    parser.add_argument("--map-host", action="append", default=[], help="NAME=ADDRESS the browser resolves")
+    parser.add_argument("--spki", default="", help="base64 SHA-256 of the issuing authority's public key")
+    parser.add_argument("--keep", default="", help="a directory to copy Chromium's log and the capture to")
+    parser.add_argument("--owner", default="", help="UID:GID the copies are handed to")
+    arguments = parser.parse_args()
+    document = run(arguments)
+    print("RESULT %s" % json.dumps(document), flush=True)
+    done = document["done"]
+    return 0 if done is not None and done.get("outcome") in ("measured", "ended") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

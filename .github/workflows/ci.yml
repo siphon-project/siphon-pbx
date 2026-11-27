@@ -112,7 +112,8 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: "22"
-      - run: npm ci
+      # Install scripts off: JsSIP and what it pulls in run none of theirs here (docs/supply-chain.md).
+      - run: npm ci --ignore-scripts
       # The editor carries its own copy of the port rules; this checks it against the fixture the
       # Rust model writes, so the two cannot drift apart unnoticed.
       - run: npm test
@@ -163,7 +164,7 @@ jobs:
       - name: Crate graph as CycloneDX
         run: cargo sbom --output-format cyclone_dx_json_1_4 > siphon-pbx.cdx.json
       - name: Install web packages
-        run: npm ci
+        run: npm ci --ignore-scripts
         working-directory: web
       # Runtime packages only: the build tools are not in the binary.
       - name: Web graph as CycloneDX
@@ -263,6 +264,24 @@ jobs:
       - name: tear the stack down
         if: always()
         run: deploy/e2e/teardown.sh siphon-pbx-tls-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+
+  # A browser phone end to end: headless Chromium (from Debian) running the console's pinned JsSIP registers
+  # over WSS through Caddy and holds calls with a desk phone, a SIP caller and a voice bot, while tshark
+  # decodes the DTLS handshake, the ICE checks and the RTP from inside the stack's network namespace. No
+  # browser driver and no npm package beyond the console's own: deploy/e2e/browser.sh says what each call
+  # asserts. Its own job because it builds an image with a browser in it.
+  browser:
+    name: browser phone (Chromium, JsSIP, WebRTC legs)
+    runs-on: [self-hosted, pbx-lab]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - run: deploy/e2e/browser.sh
+        env:
+          SIPHON_PBX_E2E_PROJECT: siphon-pbx-browser-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: tear the stack down
+        if: always()
+        run: deploy/e2e/teardown.sh siphon-pbx-browser-e2e-${{ github.run_id }}-${{ github.run_attempt }}
 
   # The same stack in the shape the deployment runs: every service on the host's own network namespace,
   # nothing published. Worth its own job rather than a variant of the one above: the shape that ships is
@@ -420,6 +439,7 @@ jobs:
         teams,
         ims,
         tls,
+        browser,
         mcp-client,
       ]
     runs-on: [self-hosted, pbx-lab]
