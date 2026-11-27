@@ -43,6 +43,11 @@ All notable changes to siphon-pbx are documented here. The format follows
   `/session/spoken-language` or by an administrator at `/users/{id}/spoken-language`, and is separate from the console
   language. The console gains a Translator page beside Transcription, an operator Translator page beside the voice bot,
   and the field on the You and Users pages. No flow step starts a translator and no call is translated.
+- **Release images for amd64 and arm64 on ghcr.io.** A `v*` tag builds each platform natively, publishes
+  `ghcr.io/siphon-project/siphon-pbx` as `X.Y.Z`, `X.Y`, `X` and `latest`, and creates a GitHub release whose
+  notes are the version's CHANGELOG section; the tag must equal the workspace version. The compose files now
+  default to that image (`SIPHON_PBX_IMAGE`, `siphon-pbx:local` builds from the checkout). The end-to-end runs
+  and the remote deploy script still use the image built from the checkout and never pull the published one.
 - **`SIPHON_PBX_SIP_DIGEST_ALGORITHMS` chooses the digest challenges a REGISTER gets.** A comma-separated list of `MD5`
   and `SHA-256`, most preferred first, default `MD5,SHA-256` as before, rendered as siphon-sip's `auth.algorithms`.
   Some softphones never answer a 401 that carries two challenges and register when only `MD5` is offered. An empty

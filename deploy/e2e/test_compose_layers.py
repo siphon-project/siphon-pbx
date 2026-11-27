@@ -273,9 +273,13 @@ class Layers(unittest.TestCase):
                         f"{name} still runs {image}: the run's override does not cover it",
                     )
                     original = project["services"][name].get("image") or ""
-                    if original in image_override.BUILT_HERE:
+                    self.assertFalse(
+                        image.startswith(image_override.PUBLISHED_PBX_REPOSITORY),
+                        f"{name} would pull the published image {image} in an end-to-end run",
+                    )
+                    if image_override.built_here(original):
                         self.assertEqual(
-                            image, f"{image_override.BUILT_HERE[original]}:{run}"
+                            image, f"{image_override.built_here(original)}:{run}"
                         )
             # The services that slipped a hand-written list before, named so a check that saw none of them
             # cannot pass: init-prompts (the flake this exists for) and the one-shots profiled out of `up`.
@@ -444,6 +448,21 @@ class Override(unittest.TestCase):
         project = {"services": {"something-new": {"image": "something-new:local"}}}
         with self.assertRaises(image_override.UnknownLocalImage):
             image_override.override(project, "run")
+
+    def test_the_published_image_a_compose_file_defaults_to_is_overridden_by_the_run(self):
+        # The compose files default to the published release image. A run must still start from its own
+        # build, so that default is overridden like the shared local tag; a pinned third-party image beside
+        # it is the positive control that the override is not simply covering everything.
+        project = {
+            "services": {
+                "postgres": {"image": "postgres:17-alpine"},
+                "siphon-pbx": {"image": "ghcr.io/siphon-project/siphon-pbx:1.0.0"},
+            }
+        }
+        self.assertEqual(
+            image_override.override(project, "run"),
+            {"services": {"siphon-pbx": {"image": "siphon-pbx:run"}}},
+        )
 
     def test_only_images_built_here_are_overridden(self):
         # The positive control for the refusal above: a pinned third-party image passes through untouched,

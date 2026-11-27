@@ -55,7 +55,7 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: siphon-pbx:local
+    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.0}
     user: "0:0"
     entrypoint: ["/bin/sh", "-ec"]
     command: ["chown 10001:10001 /recordings && chmod 0700 /recordings"]
@@ -75,7 +75,7 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: siphon-pbx:local
+    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.0}
     user: "0:0"
     entrypoint: ["/bin/sh", "-ec"]
     command: ["chown 10001:10001 /prompts && chmod 0700 /prompts"]
@@ -92,7 +92,7 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: siphon-pbx:local
+    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.0}
     user: "0:0"
     command: ["init-telephony", "/secrets", "/siphon-sip"]
     environment:
@@ -207,7 +207,7 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: siphon-pbx:local
+    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.0}
     user: "0:0"
     entrypoint: ["sh", "/usr/local/lib/siphon-pbx/internal-certificate.sh", "/certs"]
     environment:
@@ -423,7 +423,7 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: siphon-pbx:local
+    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.0}
     user: "0:0"
     command: ["apply-telephony", "/siphon-sip"]
     pid: "service:telephony-net"
@@ -447,7 +447,7 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: siphon-pbx:local
+    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.0}
     network_mode: "service:telephony-net"
     command:
       - probe

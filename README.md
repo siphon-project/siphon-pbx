@@ -46,9 +46,20 @@ and its state updates. Live queues and outbound trunk calling still need PBX imp
 
 ```sh
 cd deploy
-docker compose up -d --build
+docker compose up -d
 docker compose logs siphon-pbx | grep setup    # the one-time link to create the operator account
 ```
+
+That pulls the published image, `ghcr.io/siphon-project/siphon-pbx:1.0.0` (linux/amd64 and linux/arm64;
+`X.Y.Z`, `X.Y`, `X` and `latest` tags). `SIPHON_PBX_IMAGE` names another one. To build it from your
+checkout instead, give it a local name:
+
+```sh
+SIPHON_PBX_IMAGE=siphon-pbx:local docker compose up -d --build
+```
+
+The same variable applies to every layer below: set it, or `docker compose up -d --build` builds
+the image under the published name.
 
 Open the link. It carries a code that works once, so a freshly started box on a public address cannot
 be claimed by whoever reaches it first. It opens the operator console, at the address in
@@ -153,7 +164,7 @@ script says so when migrations ran.
 cd deploy
 export SIPHON_PBX_PUBLIC_URL=https://pbx.example.com   # the operator address
 export SIPHON_PBX_PORT=127.0.0.1:8080                  # plain HTTP on loopback only
-docker compose -f docker-compose.yml -f docker-compose.tls.yml up -d --build
+docker compose -f docker-compose.yml -f docker-compose.tls.yml up -d
 ```
 
 Point each name at the machine, keep ports 80 and 443 open to everyone, and a name gets its certificate
@@ -174,7 +185,7 @@ digest, on top of the stack above:
 ```sh
 cd deploy
 export SIPHON_PBX_SIP_ADDRESS=192.0.2.10    # the host phones and trunks reach this machine at, no port
-docker compose -f docker-compose.yml -f docker-compose.telephony.yml up -d --build
+docker compose -f docker-compose.yml -f docker-compose.telephony.yml up -d
 docker compose -f docker-compose.yml -f docker-compose.telephony.yml run --rm --no-deps telephony-ready
 ```
 

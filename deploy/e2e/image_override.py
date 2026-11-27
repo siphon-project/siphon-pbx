@@ -34,6 +34,21 @@ BUILT_HERE = {
 }
 
 
+# What the compose files name when SIPHON_PBX_IMAGE is unset: the published release image. A run never
+# starts from it. It is overridden with the run's own build exactly as `siphon-pbx:local` is, so an
+# end-to-end run cannot pull a published image in place of the one it just built.
+PUBLISHED_PBX_REPOSITORY = "ghcr.io/siphon-project/siphon-pbx"
+
+
+def built_here(image):
+    """The repository a run's own tag goes in for an image built here, or None for any other image."""
+    if image in BUILT_HERE:
+        return BUILT_HERE[image]
+    if image.startswith(PUBLISHED_PBX_REPOSITORY + ":"):
+        return "siphon-pbx"
+    return None
+
+
 class UnknownLocalImage(Exception):
     pass
 
@@ -52,7 +67,7 @@ def covered(project):
     services = {}
     for name, service in sorted(project.get("services", {}).items()):
         image = service.get("image") or ""
-        if image in BUILT_HERE:
+        if built_here(image):
             services[name] = image
         elif image.endswith(":local"):
             raise UnknownLocalImage(
@@ -66,7 +81,7 @@ def override(project, run, extra_hosts=None, images=None):
     """The override layer: every built-here service on the run's own tag, plus any extra settings."""
     services = {}
     for name, image in covered(project).items():
-        services[name] = {"image": f"{BUILT_HERE[image]}:{run}"}
+        services[name] = {"image": f"{built_here(image)}:{run}"}
     for name, image in (images or {}).items():
         services.setdefault(name, {})["image"] = image
     for name, entries in (extra_hosts or {}).items():

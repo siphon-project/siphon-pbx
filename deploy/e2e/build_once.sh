@@ -7,6 +7,12 @@
 # `image "siphon-pbx:<tag>": already exists`, and where the build succeeds the containers can record an
 # earlier build than the one the tag ends up on. One service per image avoids both; the rest are started
 # with --no-build from what was built.
+#
+# Every end-to-end run uses the image it builds, never a published one: the compose files default to
+# the release image on ghcr.io, image_override.py replaces it with the run's own tag, and SIPHON_PBX_IMAGE
+# is unset here so a value left in the caller's environment cannot point a service at another image.
+unset SIPHON_PBX_IMAGE
+
 build_each_image_once() {
   local compose_function="$1"
   local configuration services prebuilt="${SIPHON_PBX_E2E_PREBUILT_IMAGE:-}"

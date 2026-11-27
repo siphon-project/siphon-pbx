@@ -3,8 +3,11 @@
 # Secrets are generated on first start into a named volume by the init step and never passed on a
 # command line or in this file. Nothing here needs editing to get a working system.
 #
-#   docker compose up -d --build
+#   docker compose up -d
 #   docker compose logs siphon-pbx | grep setup
+#
+# The image is the published release (SIPHON_PBX_IMAGE, default below). To build it from this checkout
+# instead, name a local tag: `SIPHON_PBX_IMAGE=siphon-pbx:local docker compose up -d --build`.
 #
 # This stack takes no calls. docker-compose.telephony.yml adds siphon-sip and siphon-rtp on top of it;
 # what a call can do there, while siphon-sip is still gaining what a PBX needs, is listed in that file.
@@ -52,7 +55,7 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: siphon-pbx:local
+    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.0}
     user: "0:0"
     command: ["init-secrets", "/secrets"]
     volumes:
@@ -84,7 +87,7 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: siphon-pbx:local
+    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.0}
     environment:
       SIPHON_PBX_LISTEN: 0.0.0.0:8080
       <<: *database
@@ -177,7 +180,7 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: siphon-pbx:local
+    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.0}
     profiles: ["init-database"]
     command: ["init-database"]
     environment:
@@ -217,7 +220,7 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: siphon-pbx:local
+    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.0}
     user: "0:0"
     profiles: ["brand"]
     command: ["brand", "apply", "/brand", "--as", "${SIPHON_PBX_BRAND_OPERATOR:-}"]
@@ -252,7 +255,7 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: siphon-pbx:local
+    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.0}
     user: "0:0"
     profiles: ["voice-bot"]
     command: ["voice-bot", "apply", "/voice-bot", "--as", "${SIPHON_PBX_VOICE_BOT_OPERATOR:-}"]
@@ -293,7 +296,7 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: siphon-pbx:local
+    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.0}
     user: "0:0"
     profiles: ["announcement-endpoint"]
     command: ["announcement-endpoint", "apply", "/announcement-endpoint", "--as", "${SIPHON_PBX_ANNOUNCEMENT_ENDPOINT_OPERATOR:-}"]
@@ -331,7 +334,7 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: siphon-pbx:local
+    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.0}
     user: "0:0"
     profiles: ["recording-delivery"]
     command: ["recording-delivery", "apply", "/recording-delivery", "--as", "${SIPHON_PBX_RECORDING_DELIVERY_OPERATOR:-}"]
@@ -366,7 +369,7 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: siphon-pbx:local
+    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.0}
     profiles: ["retention"]
     command: ["retention", "apply", "/retention", "--as", "${SIPHON_PBX_RETENTION_OPERATOR:-}"]
     environment:
@@ -434,7 +437,7 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: siphon-pbx:local
+    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.0}
     user: "0:0"
     profiles: ["operator-token"]
     command:
