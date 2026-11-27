@@ -77,6 +77,7 @@
         { "$ref": "#/$defs/Queue" },
         { "$ref": "#/$defs/DialOut" },
         { "$ref": "#/$defs/Transcribe" },
+        { "$ref": "#/$defs/Translate" },
         { "$ref": "#/$defs/RecordCall" },
         { "$ref": "#/$defs/Voicemail" },
         { "$ref": "#/$defs/Reject" },
@@ -649,6 +650,44 @@
           "type": "boolean",
           "default": false,
           "description": "Whether to also ask a language model to summarise the transcript once the call has ended. A separate decision from transcribing, because it sends the transcript to a second provider."
+        }
+      }
+    },
+    "LanguageTag": {
+      "type": "string",
+      "pattern": "^[A-Za-z]{2,3}(-[A-Za-z]{4})?(-([A-Za-z]{2}|[0-9]{3}))?$",
+      "description": "A BCP 47 language tag of a language, then optionally a script and a region: en, zh-Hant, en-GB, es-419. Case is normalised."
+    },
+    "Translate": {
+      "type": "object",
+      "description": "Translate the call between its two parties, from the moment it connects: a bot sits between them and each hears only its translation. The call carries straight on and the translation takes effect once a ring, a queue or a dial after this step connects. This step is the consent. Cannot be published yet: it runs in the simulator only in this release. Output ports: next, failed.",
+      "required": ["type", "caller_language", "callee_language"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "translate" },
+        "caller_language": { "$ref": "#/$defs/LanguageTag", "description": "The language the caller speaks." },
+        "callee_language": {
+          "description": "The language of the party the call connects to: whoever answers the ring, from their own spoken language with a fallback for a user who has none, or one fixed language.",
+          "oneOf": [
+            {
+              "type": "object",
+              "required": ["kind", "fallback"],
+              "additionalProperties": false,
+              "properties": {
+                "kind": { "const": "answering_user" },
+                "fallback": { "$ref": "#/$defs/LanguageTag" }
+              }
+            },
+            {
+              "type": "object",
+              "required": ["kind", "language"],
+              "additionalProperties": false,
+              "properties": {
+                "kind": { "const": "fixed" },
+                "language": { "$ref": "#/$defs/LanguageTag" }
+              }
+            }
+          ]
         }
       }
     },

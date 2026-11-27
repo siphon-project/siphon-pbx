@@ -195,10 +195,18 @@ export type Block =
   | { type: "queue"; queue: string; breakout_key: string | null }
   | { type: "dial_out"; trunks: string[]; number: NumberForm; caller_id: CallerId; ring_secs: number }
   | { type: "transcribe"; summarise: boolean }
+  | { type: "translate"; caller_language: string; callee_language: CalleeLanguage }
   | { type: "record_call"; announcement: string | null; max_secs: number }
   | { type: "voicemail"; mailbox: MailboxTarget }
   | { type: "reject"; cause: RejectCause }
   | { type: "hang_up" };
+
+/**
+ * Which language the party who answers speaks: whoever answers the ring, from their own spoken language
+ * (the fallback when they have none), or one fixed language. Two policies, so a tagged union and not an
+ * optional field.
+ */
+export type CalleeLanguage = { kind: "answering_user"; fallback: string } | { kind: "fixed"; language: string };
 
 export type BlockType = Block["type"];
 
@@ -270,6 +278,7 @@ export function ports(block: Block): string[] {
     case "queue":
       return block.breakout_key ? ["failover", "breakout"] : ["failover"];
     case "transcribe":
+    case "translate":
     case "record_call":
       return ["next", "failed"];
     case "voicemail":
@@ -331,6 +340,7 @@ export function portLabel(block: Block, port: string): string {
     return `breakout · ${block.breakout_key}`;
   }
   if (block.type === "record_call" && port === "failed") return "not recorded";
+  if (block.type === "translate" && port === "failed") return "not translated";
   return PORT_LABELS[port] ?? port.replaceAll("_", " ");
 }
 

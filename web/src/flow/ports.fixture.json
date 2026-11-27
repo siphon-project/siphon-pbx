@@ -502,6 +502,34 @@
   },
   {
     "block": {
+      "callee_language": {
+        "fallback": "nl",
+        "kind": "answering_user"
+      },
+      "caller_language": "en",
+      "type": "translate"
+    },
+    "ports": [
+      "next",
+      "failed"
+    ]
+  },
+  {
+    "block": {
+      "callee_language": {
+        "kind": "fixed",
+        "language": "zh-Hant"
+      },
+      "caller_language": "en-GB",
+      "type": "translate"
+    },
+    "ports": [
+      "next",
+      "failed"
+    ]
+  },
+  {
+    "block": {
       "announcement": null,
       "max_secs": 3600,
       "type": "record_call"

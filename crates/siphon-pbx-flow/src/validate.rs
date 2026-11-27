@@ -11,9 +11,9 @@ use serde::Serialize;
 use crate::directory::{Directory, VoiceBotChoice, choose_voice_bot};
 use crate::ids::{ExtensionId, FlowId, NodeId, PortId, TransferDestinationName, VoiceBotId};
 use crate::model::{
-    Block, BlockKind, CallHandlingChange, DivertTarget, Flow, FlowDirection, GoToFlow, Inbound,
-    IvrMenu, MatchVariable, Matcher, Node, NumberRange, NumericNumber, PickUpFrom, Ringing,
-    ValueSource, VoicemailTarget, port, variable,
+    Block, BlockKind, CallHandlingChange, CalleeLanguage, DivertTarget, Flow, FlowDirection,
+    GoToFlow, Inbound, IvrMenu, MatchVariable, Matcher, Node, NumberRange, NumericNumber,
+    PickUpFrom, Ringing, ValueSource, VoicemailTarget, port, variable,
 };
 use crate::numbers::{self, NumberForm};
 
@@ -138,6 +138,19 @@ pub enum IssueCode {
     /// it provides, so a call reaching the block goes to the operator's bot instead. A warning, not an error.
     VoiceBotReplacedByOperators,
     BotUnderATranscript,
+    /// A voice block can be reached from a Translate step's `next` port. The media engine refuses to
+    /// split a call it answered for a bot, so the translation could never start.
+    BotUnderATranslation,
+    /// Nothing a Translate step's `next` port leads to connects a second party, so there is nobody to
+    /// translate to.
+    TranslatesNothing,
+    /// A Translate step's callee language is fixed and is the caller's own, so there is nothing to
+    /// translate.
+    SameTranslationLanguage,
+    /// The flow holds a Translate step, which runs in the simulator only in this release. An error, so
+    /// the flow can be drawn, saved and simulated but not published or made live: nothing live can
+    /// reach a step the live path cannot carry out.
+    TranslateNotYetLive,
     QueuePositionIsNotSpoken,
     /// A voice block narrows its bot to a transfer destination the organisation does not list.
     UnknownTransferDestination,
@@ -249,6 +262,7 @@ pub fn validate_as(flow: &Flow, own: Option<&FlowId>, directory: &dyn Directory)
     }
     check_own_mailboxes(flow, &nodes, &reached, directory, &mut validation);
     check_no_voice_block_under_a_transcript(flow, &nodes, &reached, &mut validation);
+    check_translate_steps(flow, &nodes, &reached, &mut validation);
     validation
 }
 
@@ -628,6 +642,104 @@ fn check_no_voice_block_under_a_transcript(
              leg to a bot while it is reading that leg's audio, because doing so would stop it \
              without saying so. Put the voice block on the step's failed port, attach it on a \
              different path, or attach it after the bot has finished"
+                .to_owned(),
+        );
+    }
+}
+
+/// What a Translate step needs of the flow below it.
+///
+/// Both walks start on the step's `next` port: its `failed` port means there is no translator and
+/// nothing is split, so neither a bot nor a missing second party matters there.
+///
+/// **A voice block below a translation is refused** for the reason it is below a transcript: the media
+/// engine refuses to split a call it answered for a bot. **A step that can reach no ring, queue, dial or
+/// divert translates nothing**, because translation takes effect when a second party connects.
+fn check_translate_steps(
+    flow: &Flow,
+    nodes: &BTreeMap<&NodeId, &Block>,
+    reached: &BTreeSet<&NodeId>,
+    validation: &mut Validation,
+) {
+    for node in &flow.nodes {
+        let Block::Translate(block) = &node.block else {
+            continue;
+        };
+        // Whatever is reachable from the step's `next` port, the step itself excluded unless a cycle
+        // leads back to it.
+        let mut below: BTreeSet<&NodeId> = BTreeSet::new();
+        let mut pending: Vec<&NodeId> = flow
+            .edges
+            .iter()
+            .filter(|edge| edge.from == node.id && edge.port.as_str() == port::NEXT)
+            .map(|edge| &edge.to)
+            .collect();
+        while let Some(next) = pending.pop() {
+            if !nodes.contains_key(next) || !below.insert(next) {
+                continue;
+            }
+            pending.extend(
+                flow.edges
+                    .iter()
+                    .filter(|edge| &edge.from == next)
+                    .map(|edge| &edge.to),
+            );
+        }
+        if reached.contains(&node.id) {
+            for below_node in &flow.nodes {
+                if below.contains(&below_node.id) && is_a_voice_block(below_node.block.kind()) {
+                    validation.error(
+                        IssueCode::BotUnderATranslation,
+                        Some(&below_node.id),
+                        None,
+                        "a call can reach this block after a Translate step, and a bot and a \
+                         translation cannot be on one call: the media engine refuses to split a call \
+                         it answered for a bot. Put the voice block on the step's failed port or \
+                         before the step"
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+        let connects = flow.nodes.iter().any(|below_node| {
+            below.contains(&below_node.id)
+                && matches!(
+                    below_node.block.kind(),
+                    BlockKind::RingExtension
+                        | BlockKind::RingGroup
+                        | BlockKind::Queue
+                        | BlockKind::DialOut
+                        | BlockKind::Divert
+                )
+        });
+        if !connects {
+            validation.error(
+                IssueCode::TranslatesNothing,
+                Some(&node.id),
+                Some(&PortId::from(port::NEXT)),
+                "nothing after this step rings, queues or dials a second party, so there is nobody \
+                 to translate to: connect its next port to a ring, a ring group, a queue, a dial out \
+                 or a divert"
+                    .to_owned(),
+            );
+        }
+        if let CalleeLanguage::Fixed { language } = &block.callee_language
+            && *language == block.caller_language
+        {
+            validation.error(
+                IssueCode::SameTranslationLanguage,
+                Some(&node.id),
+                None,
+                "the callee language is the caller's own, so there is nothing to translate"
+                    .to_owned(),
+            );
+        }
+        validation.error(
+            IssueCode::TranslateNotYetLive,
+            Some(&node.id),
+            None,
+            "translation runs in the simulator only in this release: a flow with a Translate step \
+             can be drawn and simulated but cannot be published yet"
                 .to_owned(),
         );
     }
@@ -1138,6 +1250,8 @@ fn check_block(
         // removed. The step reports it at the moment it runs instead, and takes its `failed` port, which
         // is why that port cannot be left unwired.
         Block::Transcribe(_) => {}
+        // Checked with the graph around it, in `check_translate_steps`: what matters is what follows.
+        Block::Translate(_) => {}
         // Whether the deployment has anywhere to write a recording is deliberately NOT checked here,
         // for the reason the Transcribe arm above gives at length: it is not the flow's business, and a
         // flow published while it was configured would not become invalid when it was not. The step

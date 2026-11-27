@@ -5044,6 +5044,25 @@ impl Calling<'_> {
                 self.start_transcription(summarise, executor, services, directory, tenant)
                     .await
             }
+            // Cannot happen on a live call in this release, because publishing a flow with a Translate
+            // step is refused. If one gets here anyway, say so and take the step's `failed` port: never
+            // answer as though the call were being translated.
+            Action::StartTranslation => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    "translation is not available on live calls in this release: a flow with a \
+                     Translate step reached a live call, which publishing should have refused; the \
+                     step takes its failed port and the call is NOT being translated"
+                );
+                Step::Restart(executor.handle(
+                    services.clock.now(),
+                    Event::TranslationUnavailable {
+                        reason:
+                            "translation is not available on live calls in this release".to_owned(),
+                    },
+                    directory,
+                ))
+            }
             // Nothing to take back if nothing took it. A bot that could not be reached, or one that
             // refused the call, leaves the flow asking all the same — it cannot know — and asking the
             // engine to detach a bridge that was never attached would be a verb refused on every such
@@ -8285,6 +8304,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::PlayTone { .. } => "play_tone",
         Command::StopPlayback => "stop_playback",
         Command::StartTranscription { .. } => "start_transcription",
+        Command::StartTranslation { .. } => "start_translation",
         Command::SetOverride { .. } => "set_override",
         Command::ChangeCallHandling { .. } => "change_call_handling",
         Command::PickUpACall { .. } => "pick_up_a_call",
@@ -8329,6 +8349,10 @@ fn command_arguments(command: &Command) -> String {
         Command::GoToFlow { flow } => format!("flow={flow}"),
         Command::PlayTone { tone } => format!("tone={tone:?}"),
         Command::StartTranscription { summarise } => format!("summarise={summarise}"),
+        Command::StartTranslation {
+            caller_language,
+            callee_language,
+        } => format!("caller_language={caller_language} callee_language={callee_language:?}"),
         Command::SetOverride { toggle, state } => format!("toggle={toggle} state={state:?}"),
         Command::ChangeCallHandling { change } => format!("change={}", change.describe()),
         Command::PickUpACall { from } => match from {
@@ -12592,6 +12616,67 @@ pub(crate) mod tests {
             finished.verbs
         );
         assert_eq!(finished.transcription_sessions.len(), 1);
+    }
+
+    /// A Translate step that somehow reaches a live call (publishing refuses a flow holding one) takes its
+    /// `failed` port and says why, instead of being swallowed or pretending to translate.
+    #[tokio::test(start_paused = true)]
+    async fn a_translate_step_on_a_live_call_takes_its_failed_port_and_nothing_is_rung() {
+        let finished = run_call(
+            Lookup::Live(flow(
+                vec![
+                    node(
+                        "translate",
+                        Block::Translate(siphon_pbx_flow::model::Translate {
+                            caller_language: "en".parse().expect("language"),
+                            callee_language: siphon_pbx_flow::model::CalleeLanguage::Fixed {
+                                language: "nl".parse().expect("language"),
+                            },
+                        }),
+                    ),
+                    node(
+                        "desk",
+                        Block::RingGroup(siphon_pbx_flow::model::RingGroup {
+                            extensions: vec![ExtensionId::from("201")],
+                            strategy: siphon_pbx_flow::model::RingStrategy::All,
+                            timeout_secs: 20,
+                        }),
+                    ),
+                    node(
+                        "sorry",
+                        Block::Announcement(Announcement {
+                            prompt: PromptId::from("welcome"),
+                        }),
+                    ),
+                    node("bye", Block::HangUp),
+                ],
+                vec![
+                    edge("inbound", port::NEXT, "translate"),
+                    edge("translate", port::NEXT, "desk"),
+                    edge("translate", port::FAILED, "sorry"),
+                    edge("sorry", port::NEXT, "bye"),
+                    edge("desk", port::NO_ANSWER, "bye"),
+                    edge("desk", port::BUSY, "bye"),
+                    edge("desk", port::UNAVAILABLE, "bye"),
+                ],
+            )),
+            handover(Some(NUMBER)),
+            Plan::default(),
+            FakeHistory::default(),
+        )
+        .await;
+        // The positive control is the failed branch's own prompt: it played, so the step took `failed`,
+        // and the ring on `next` did not happen.
+        assert_eq!(finished.prompts_played, vec![PromptId::from("welcome")]);
+        assert!(finished.dials.is_empty(), "{:?}", finished.dials);
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert!(
+            format!("{:?}", record.trace).contains("not being translated"),
+            "{:#?}",
+            record.trace
+        );
     }
 
     #[tokio::test(start_paused = true)]

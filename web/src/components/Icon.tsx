@@ -123,6 +123,14 @@ const paths = {
       <path d="M10 5h4M10 8h4M10 11h2.5" />
     </>
   ),
+  // Two speech marks, one answering the other: an arrow each way, offset, so it reads as a conversation
+  // carried across rather than a swap.
+  translate: (
+    <>
+      <path d="M2 5h10.5M10 2.5 12.5 5 10 7.5" />
+      <path d="M14 11H3.5M6 8.5 3.5 11 6 13.5" />
+    </>
+  ),
   hangup: <g transform="rotate(135 8 8)">{phone}</g>,
   flows: (
     <>

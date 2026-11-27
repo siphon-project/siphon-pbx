@@ -49,6 +49,7 @@ export const CATALOGUE: BlockInfo[] = [
   { type: "voicemail", name: "Voicemail", family: "message", icon: "voicemail", description: "Let the caller leave a message." },
   { type: "record_call", name: "Record", family: "message", icon: "record", description: "Record the call, and tell the parties first if you like." },
   { type: "transcribe", name: "Transcribe", family: "voice_ai", icon: "transcript", description: "Transcribe the call, and optionally summarise it." },
+  { type: "translate", name: "Translate", family: "voice_ai", icon: "translate", description: "Translate the call between the caller and whoever answers." },
   { type: "prepare_voice_bot", name: "Prepare bot", family: "voice_ai", icon: "prepare_bot", description: "Ring the caller while a voice bot gets ready, then carry on." },
   { type: "voice_bot", name: "Voice bot", family: "voice_ai", icon: "bot", description: "Let the caller talk to a voice bot." },
   {
@@ -163,6 +164,10 @@ export function newBlock(
       // A summary is off to begin with: it sends the transcript to a second provider, which is a
       // separate thing to have agreed to, so it is never on by default.
       return { type, summarise: false };
+    case "translate":
+      // Both sides start in the same language, so a block that has not been set up translates nothing
+      // and says so on the canvas rather than guessing a language pair for the operator.
+      return { type, caller_language: "en", callee_language: { kind: "answering_user", fallback: "en" } };
     case "record_call":
       // No notice to begin with, because whether one is needed is a legal question about who is calling
       // whom that a PBX is not in a position to answer for an operator. An hour is a generous ceiling

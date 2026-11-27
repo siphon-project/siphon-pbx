@@ -21,6 +21,16 @@ All notable changes to siphon-pbx are documented here. The format follows
 - **`siphon-pbx operator create` and the `operator-create` one-shot make an operator without the console.** It has no
   password and cannot sign in; it exists to own operator tokens (`SIPHON_PBX_OPERATOR_CREATE_EMAIL`). Idempotent by
   address and audited.
+- **A Translate flow step, in the simulator only. A flow holding one cannot be published yet.** The step declares that the
+  call is to be translated between its two parties once a ring, queue, dial out or divert after it connects: the caller's
+  language, and the callee's as either the answering user's own spoken language (with a fallback for a user who has none)
+  or one fixed language. It leaves by `next` when the organisation has a translator and `failed` when it has none, and it
+  is the consent, as a Transcribe step is. The validator refuses a voice block reachable from `next` (the engine will not
+  split a call it answered for a bot), a step that reaches no second party, and a fixed callee language equal to the
+  caller's, and, until the live call path exists, every flow holding the step at publish (`translate_not_yet_live`), so no
+  live call can reach it. The simulator takes a `translation` answer like `transcription`, the flow schema and MCP
+  catalogue list the block, and the editor has a Translate block with its two language fields. A live call that somehow
+  reached the step would take `failed` and log an error.
 - **A translator can be configured per organisation, and each person has a spoken language. Nothing uses either yet.**
   A translator is a WebSocket service the media engine will dial with both parties of a connected call. An organisation
   sets one at `/translator` (address, secret, sample rate of 8, 16, 24 or 48 kHz, default 16 kHz); the address is held to

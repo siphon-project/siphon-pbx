@@ -85,6 +85,10 @@ fn samples() -> Vec<Value> {
                 "caller_id": { "from": "fixed", "number": "+15550100" }, "ring_secs": 30 }),
         json!({ "type": "transcribe" }),
         json!({ "type": "transcribe", "summarise": true }),
+        json!({ "type": "translate", "caller_language": "en",
+                "callee_language": { "kind": "answering_user", "fallback": "nl" } }),
+        json!({ "type": "translate", "caller_language": "en-GB",
+                "callee_language": { "kind": "fixed", "language": "zh-Hant" } }),
         json!({ "type": "record_call", "max_secs": 3600 }),
         json!({ "type": "record_call", "announcement": "notice", "max_secs": 600 }),
         json!({ "type": "voicemail", "mailbox": "general" }),
@@ -193,6 +197,10 @@ fn pattern_holds(pattern: &str, text: &str) -> bool {
                         || byte == b'_'
                         || byte == b'-'
                 })
+        }
+        // A language tag, as `ids::LanguageTag::parse` holds it.
+        "^[A-Za-z]{2,3}(-[A-Za-z]{4})?(-([A-Za-z]{2}|[0-9]{3}))?$" => {
+            siphon_pbx_flow::ids::LanguageTag::parse(text).is_ok()
         }
         other => panic!("this test has no check for the pattern {other}"),
     }
@@ -358,6 +366,14 @@ fn a_shape_the_model_refuses_the_schema_refuses_too() {
         json!({ "type": "match_variable", "name": "x", "cases": [ { "port": "a", "matcher": { "kind": "equals" } } ] }),
         json!({ "type": "extension_status", "extensions": "201", "threshold_percent": 50 }),
         json!({ "type": "voicemail" }),
+        // A translate step names both languages, and the callee's is one of two shapes, never a mix.
+        json!({ "type": "translate", "caller_language": "english",
+                "callee_language": { "kind": "fixed", "language": "nl" } }),
+        json!({ "type": "translate", "caller_language": "en",
+                "callee_language": { "kind": "answering_user" } }),
+        json!({ "type": "translate", "caller_language": "en",
+                "callee_language": { "kind": "fixed", "language": "nl", "fallback": "de" } }),
+        json!({ "type": "translate", "caller_language": "en" }),
         // A divert names one destination, never a mix of the two, and neither shape may be half written.
         json!({ "type": "divert", "target": { "to": "extension", "extension": "204",
                 "number": "+15550188" }, "reason": "no_answer", "ring_secs": 25 }),

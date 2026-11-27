@@ -743,6 +743,12 @@ fn needs_the_organisations_own_data(code: IssueCode) -> bool {
         // "A bot cannot have the audio while a transcript's tee has it", which is fixed by moving the
         // voice block or the step that attached — the shape of the graph, not a name in the directory.
         | IssueCode::BotUnderATranscript
+        // The same for a translation, and the other three of the Translate step's checks are shape too. A
+        // flow that cannot be published until translation is live is put right by leaving the step out.
+        | IssueCode::BotUnderATranslation
+        | IssueCode::TranslatesNothing
+        | IssueCode::SameTranslationLanguage
+        | IssueCode::TranslateNotYetLive
         // The caller's place in a queue's line not being read out is a fact about this release's prompt
         // library, not about the organisation's data: it is the queue's own setting either way.
         | IssueCode::QueuePositionIsNotSpoken

@@ -6,8 +6,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{
-    AnnouncementEndpointId, ExtensionId, FlowId, MailboxId, NodeId, PortId, PromptId, QueueId,
-    ScheduleId, ToggleId, TransferDestinationName, TrunkId, VoiceBotId,
+    AnnouncementEndpointId, ExtensionId, FlowId, LanguageTag, MailboxId, NodeId, PortId, PromptId,
+    QueueId, ScheduleId, ToggleId, TransferDestinationName, TrunkId, VoiceBotId,
 };
 use crate::numbers::NumberForm;
 
@@ -148,6 +148,9 @@ pub enum Block {
     DialOut(DialOut),
     /// Start transcribing the call. The call carries on; the transcript is made when it ends.
     Transcribe(Transcribe),
+    /// Translate the call between its two parties from here on, once it connects. The call carries on;
+    /// each party hears only the bot's translation.
+    Translate(Translate),
     /// Start recording the call's audio. The call carries on; the recording is kept against the call.
     RecordCall(RecordCall),
     /// Let the caller leave a message. Ends the flow.
@@ -185,6 +188,7 @@ pub enum BlockKind {
     Queue,
     DialOut,
     Transcribe,
+    Translate,
     RecordCall,
     Voicemail,
     Reject,
@@ -193,7 +197,7 @@ pub enum BlockKind {
 
 impl BlockKind {
     /// Every kind of block, in the order the editor lists them.
-    pub const ALL: [BlockKind; 28] = [
+    pub const ALL: [BlockKind; 29] = [
         Self::Inbound,
         Self::Outbound,
         Self::Destination,
@@ -217,6 +221,7 @@ impl BlockKind {
         Self::Voicemail,
         Self::RecordCall,
         Self::Transcribe,
+        Self::Translate,
         Self::PrepareVoiceBot,
         Self::VoiceBot,
         Self::VoiceMenu,
@@ -251,6 +256,7 @@ impl BlockKind {
             Self::Queue => "queue",
             Self::DialOut => "dial_out",
             Self::Transcribe => "transcribe",
+            Self::Translate => "translate",
             Self::RecordCall => "record_call",
             Self::Voicemail => "voicemail",
             Self::Reject => "reject",
@@ -315,6 +321,9 @@ impl BlockKind {
             | Self::DialOut
             | Self::Divert
             | Self::Transcribe
+            // Translation splits the connected call's two legs through the bot, which the engine does
+            // for a call it holds the audio of and refuses for one it answered for a bot.
+            | Self::Translate
             // A recording started *after* a bot asks for the engine's own pipeline back first. One
             // started before the bot needs nothing of the sort: siphon-rtp 0.15.4 carries it across
             // the takeover, so a Record step may precede a voice block.
@@ -373,6 +382,7 @@ impl Block {
             Self::Queue(_) => BlockKind::Queue,
             Self::DialOut(_) => BlockKind::DialOut,
             Self::Transcribe(_) => BlockKind::Transcribe,
+            Self::Translate(_) => BlockKind::Translate,
             Self::RecordCall(_) => BlockKind::RecordCall,
             Self::Voicemail(_) => BlockKind::Voicemail,
             Self::Reject(_) => BlockKind::Reject,
@@ -486,6 +496,7 @@ impl Block {
             // author has to make, and leaving it unwired would silently carry on unrecorded. The
             // commonest answer is to carry on anyway, which is one cable to draw and says so.
             Self::Transcribe(_)
+            | Self::Translate(_)
             | Self::SetOverride(_)
             | Self::SetCallHandling(_)
             | Self::RecordCall(_) => fixed(&[port::NEXT, port::FAILED]),
@@ -1347,6 +1358,36 @@ pub struct Transcribe {
     pub summarise: bool,
 }
 
+/// Translate the call between its two parties, from the moment it connects.
+///
+/// A bot sits between the caller and whoever answers, and each hears only the bot's translation of what
+/// the other said. The step does not connect anything itself: it declares that the call is to be
+/// translated and carries straight on through `next`, and the translation takes effect once a ring, a
+/// queue or a dial that follows it connects. It belongs to the call until the call ends.
+///
+/// **This step is the consent.** Nothing translates a call unless a flow it ran through has one of
+/// these in it, and a translation sends both parties' speech to the organisation's translator. `failed`
+/// is the organisation having no translator to send it to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Translate {
+    /// The language the caller speaks.
+    pub caller_language: LanguageTag,
+    /// The language of the party the call connects to.
+    pub callee_language: CalleeLanguage,
+}
+
+/// Which language the party who answers speaks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CalleeLanguage {
+    /// Whatever the user who answers the ring speaks, from their own spoken language, which is known
+    /// only once somebody answers. `fallback` is used for a user who has none set.
+    AnsweringUser { fallback: LanguageTag },
+    /// One language, whoever answers.
+    Fixed { language: LanguageTag },
+}
+
 /// Record the call's audio from here on.
 ///
 /// The step starts the recording and the call carries straight on through `next`. It does not hold the
@@ -1578,6 +1619,7 @@ impl Block {
             | Self::SetVariable(_)
             | Self::MatchVariable(_)
             | Self::Transcribe(_)
+            | Self::Translate(_)
             | Self::Reject(_)
             | Self::HangUp => Vec::new(),
             // A block's transfer destinations are named too, so removing one a flow narrows its bot to is

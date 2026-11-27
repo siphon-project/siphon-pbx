@@ -4325,6 +4325,98 @@ async fn publish_claiming(
     }
 }
 
+/// A flow holding a Translate step can be drawn and saved, but publishing it is refused while translation
+/// runs in the simulator only; the same flow without the step publishes, so the refusal is the step's.
+#[tokio::test]
+async fn publishing_a_flow_with_a_translate_step_is_refused_and_the_same_flow_without_it_publishes()
+{
+    use siphon_pbx_flow::model::{CalleeLanguage, Translate};
+    use siphon_pbx_flow::validate::IssueCode;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    let claim = || Inbound {
+        numbers: vec!["+15550160".to_owned()],
+        ..Inbound::default()
+    };
+
+    let mut with_step = claiming_flow("Translated", claim());
+    with_step.nodes.push(Node {
+        id: NodeId::from("translate"),
+        position: Position::default(),
+        label: None,
+        block: Block::Translate(Translate {
+            caller_language: "en".parse().expect("language"),
+            callee_language: CalleeLanguage::Fixed {
+                language: "nl".parse().expect("language"),
+            },
+        }),
+    });
+    with_step.edges = vec![
+        Edge {
+            from: NodeId::from("inbound"),
+            port: port::NEXT.into(),
+            to: NodeId::from("translate"),
+        },
+        Edge {
+            from: NodeId::from("translate"),
+            port: port::NEXT.into(),
+            to: NodeId::from("bye"),
+        },
+        Edge {
+            from: NodeId::from("translate"),
+            port: port::FAILED.into(),
+            to: NodeId::from("bye"),
+        },
+    ];
+    let created = flows::create(database, by, &tenant, "Translated", FlowDirection::Inbound)
+        .await
+        .expect("flow");
+    let id = created.summary.id.clone();
+    // A draft is for drawing: it saves.
+    flows::save_draft(database, &tenant, &id, 1, &with_step)
+        .await
+        .expect("a draft with a translate step saves");
+    match flows::publish(database, by, &tenant, &id, 2, &seen)
+        .await
+        .expect("publish answered")
+    {
+        PublishOutcome::Refused { validation } => assert_eq!(
+            validation.with_code(IssueCode::TranslateNotYetLive).count(),
+            1,
+            "{:?}",
+            validation.issues
+        ),
+        PublishOutcome::Published { .. } => panic!("a flow with a translate step was published"),
+    }
+    assert!(
+        flows::live_for_number(database, "+15550160")
+            .await
+            .expect("lookup")
+            .is_none(),
+        "nothing live may reach the refused flow"
+    );
+
+    // The positive control: the same claim without the step publishes and is live.
+    let published = publish_claiming(&test, &tenant, by, "Plain", { claim() })
+        .await
+        .expect("the flow without the step publishes");
+    assert_eq!(
+        flows::live_for_number(database, "+15550160")
+            .await
+            .expect("lookup")
+            .expect("live")
+            .flow_id,
+        published
+    );
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn a_number_in_a_claimed_block_reaches_its_flow_and_one_outside_the_block_reaches_nothing() {
     let (test, tenant, _) = set_up().await;

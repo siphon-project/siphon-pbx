@@ -111,6 +111,13 @@ pub struct Scenario {
     /// is [`AttachmentAnswer::Never`].
     #[serde(default)]
     pub transcription: Option<AttachmentAnswer>,
+    /// What the backend says when the flow asks for the call to be translated.
+    ///
+    /// `None` says the organisation has a translator, which is the ordinary case. `Some(Refused)` says
+    /// it has none, with that reason, so a scenario can take the Translate step's `failed` port; for the
+    /// deadline there is [`AttachmentAnswer::Never`].
+    #[serde(default)]
+    pub translation: Option<AttachmentAnswer>,
     /// What the backend says when the flow asks for the call to be recorded.
     ///
     /// `None` starts it, which is the ordinary case. `Some(Refused)` refuses with that reason, so a
@@ -1056,6 +1063,25 @@ impl<'scenario> World<'scenario> {
                             now,
                             Pending::AttachmentSettled {
                                 event: Event::TranscriptionUnavailable {
+                                    reason: reason.clone(),
+                                },
+                            },
+                        );
+                    }
+                    Some(AttachmentAnswer::Never) => {}
+                },
+                Command::StartTranslation { .. } => match &self.scenario.translation {
+                    None => self.schedule(
+                        now,
+                        Pending::AttachmentSettled {
+                            event: Event::TranslationStarted,
+                        },
+                    ),
+                    Some(AttachmentAnswer::Refused { reason }) => {
+                        self.schedule(
+                            now,
+                            Pending::AttachmentSettled {
+                                event: Event::TranslationUnavailable {
                                     reason: reason.clone(),
                                 },
                             },

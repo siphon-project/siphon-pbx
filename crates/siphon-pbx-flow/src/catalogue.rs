@@ -268,6 +268,14 @@ pub const fn info(kind: BlockKind) -> BlockInfo {
                 ports: &[port::NEXT, port::FAILED],
             },
         ),
+        BlockKind::Translate => (
+            "Translate",
+            Family::VoiceAi,
+            "Translate the call between the caller and whoever answers.",
+            PortRule::Fixed {
+                ports: &[port::NEXT, port::FAILED],
+            },
+        ),
         // [`Family::Message`] rather than [`Family::VoiceAi`]: what that family has in common is not
         // what a block does to the call but that it sends part of it off the machine. A recording is
         // kept here and goes nowhere, so it belongs beside voicemail — the other block whose output is

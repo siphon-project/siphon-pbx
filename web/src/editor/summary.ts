@@ -100,6 +100,8 @@ export function blockTitle(block: Block, directory: Directory): string {
       // The title carries the summary, because that is the setting an operator scanning a canvas wants
       // to see: a transcript stays here, a summary goes to a second provider.
       return block.summarise ? "Transcribe and summarise" : "Transcribe";
+    case "translate":
+      return "Translate";
     case "record_call":
       // The title carries whether the parties are told, because that is the setting with a legal
       // consequence and the one somebody auditing a flow is looking for.
@@ -203,6 +205,14 @@ export function blockParams(block: Block, directory: Directory): string[] {
       // Said on the block itself and not only in the form. Someone reading a flow they did not draw
       // should be able to see that this one sends the call's audio away without opening it.
       return block.summarise ? ["call audio and transcript leave"] : ["call audio leaves"];
+    case "translate": {
+      // Said on the block itself, for the reason a Transcribe step says it: both parties' speech leaves.
+      const callee =
+        block.callee_language.kind === "fixed"
+          ? block.callee_language.language
+          : `whoever answers (${block.callee_language.fallback} if unset)`;
+      return [`${block.caller_language} to ${callee}`, "call audio leaves"];
+    }
     case "record_call":
       // Two lines, and both earn their place on the canvas: whether the parties are told is what
       // somebody reading a flow they did not draw most needs to see without opening it, and that the

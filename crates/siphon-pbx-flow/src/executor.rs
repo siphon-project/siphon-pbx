@@ -18,13 +18,13 @@ use serde::Serialize;
 
 use crate::directory::{Directory, ForwardTarget, Forwarding, VoiceBotChoice, choose_voice_bot};
 use crate::ids::{
-    AnnouncementEndpointId, ExtensionId, FlowId, MailboxId, NodeId, PortId, PromptId, QueueId,
-    ToggleId, TransferDestinationName, TrunkId, VoiceBotId,
+    AnnouncementEndpointId, ExtensionId, FlowId, LanguageTag, MailboxId, NodeId, PortId, PromptId,
+    QueueId, ToggleId, TransferDestinationName, TrunkId, VoiceBotId,
 };
 use crate::model::{
-    Block, BlockKind, CallHandlingChange, CallerId, DivertReason, DivertTarget, Flow, IvrMenu,
-    MailboxOwner, OwnMailbox, PickUpFrom, RejectCause, RingStrategy, Ringing, ToggleSetting,
-    ValueSource, VoicemailTarget, port, variable,
+    Block, BlockKind, CallHandlingChange, CalleeLanguage, CallerId, DivertReason, DivertTarget,
+    Flow, IvrMenu, MailboxOwner, OwnMailbox, PickUpFrom, RejectCause, RingStrategy, Ringing,
+    ToggleSetting, ValueSource, VoicemailTarget, port, variable,
 };
 use crate::numbers::{self, NumberForm};
 use crate::queue::FailoverReason;
@@ -302,6 +302,11 @@ pub enum HangupCause {
 /// Two seconds is long enough that a busy engine is not mistaken for a broken one.
 pub const TRANSCRIPTION_START_MS: u64 = 2_000;
 
+/// How long a Translate step waits to be told the organisation has a translator. Asking is a lookup of
+/// the organisation's configuration, so the reasoning of [`TRANSCRIPTION_START_MS`] applies and the
+/// number is the same.
+pub const TRANSLATION_START_MS: u64 = 2_000;
+
 /// How long the flow waits for an override to be written before carrying on without it.
 ///
 /// One write to the organisation's own storage, so the same reasoning as the transcription deadline
@@ -418,6 +423,17 @@ pub enum Command {
     /// which is a second provider and a second thing to have agreed to, so it travels with the command
     /// rather than being read from a setting somewhere else.
     StartTranscription { summarise: bool },
+    /// Translate the call between its two parties once it connects: a bot sits between them and each
+    /// hears only its translation. [`Event::TranslationStarted`] follows, or
+    /// [`Event::TranslationUnavailable`] with the reason there is no translator.
+    ///
+    /// Like a transcript it belongs to the call until the call ends, so there is no command to stop
+    /// it, and it takes effect only once a ring, a queue or a dial connects the second party. Both
+    /// languages travel with the command rather than being read from a setting somewhere else.
+    StartTranslation {
+        caller_language: LanguageTag,
+        callee_language: CalleeLanguage,
+    },
     /// Put one of the organisation's override toggles in a state. Answered with
     /// [`Event::OverrideSet`], or with [`Event::CommandFailed`] when it could not be written.
     SetOverride {
@@ -763,6 +779,14 @@ pub enum Event {
         reason: String,
     },
     TranscriptionStarted,
+    /// The call will be translated once it connects: the organisation has a translator.
+    TranslationStarted,
+    /// The call will not be translated, and this is why: the organisation has no translator, or
+    /// nothing answered in [`TRANSLATION_START_MS`]. The call is unaffected and takes the block's
+    /// `failed` port.
+    TranslationUnavailable {
+        reason: String,
+    },
     /// The call is not being transcribed, and this is why: nothing is configured to do it, the media
     /// engine refused, or nothing answered in [`TRANSCRIPTION_START_MS`]. The call is unaffected and
     /// takes the block's `failed` port.
@@ -1049,6 +1073,12 @@ enum Phase {
         timer: TimerId,
     },
     Transcribing {
+        node: NodeId,
+        timer: TimerId,
+    },
+    /// Waiting to be told whether the organisation has a translator, for at most
+    /// [`TRANSLATION_START_MS`].
+    Translating {
         node: NodeId,
         timer: TimerId,
     },
@@ -1528,6 +1558,9 @@ impl CallExecutor {
                     Phase::Transcribing { node, timer } => {
                         self.transcribing_event(node, timer, event, now, directory, out);
                     }
+                    Phase::Translating { node, timer } => {
+                        self.translating_event(node, timer, event, now, directory, out);
+                    }
                     Phase::SettingAnOverride { node, timer } => {
                         self.setting_an_override_event(node, timer, event, now, directory, out);
                     }
@@ -1822,6 +1855,22 @@ impl CallExecutor {
                     });
                     let timer = self.start_timer(TRANSCRIPTION_START_MS, out);
                     self.phase = Phase::Transcribing {
+                        node: node.id.clone(),
+                        timer,
+                    };
+                    return;
+                }
+                Block::Translate(block) => {
+                    // No `ensure_answered`, for the reason a Transcribe step has none: this declares
+                    // that the call is to be translated once it connects, and answering here would
+                    // silently turn a ring into an answered call. The step belongs to the call until it
+                    // ends, so it is put before the ring, queue or dial that connects the second party.
+                    out.push(Command::StartTranslation {
+                        caller_language: block.caller_language.clone(),
+                        callee_language: block.callee_language.clone(),
+                    });
+                    let timer = self.start_timer(TRANSLATION_START_MS, out);
+                    self.phase = Phase::Translating {
                         node: node.id.clone(),
                         timer,
                     };
@@ -2765,6 +2814,63 @@ impl CallExecutor {
             }
             _ => self.phase = Phase::Transcribing { node, timer },
         }
+    }
+
+    // ── translating the call ─────────────────────────────────────────────────
+
+    /// Told whether there is a translator, or not told. Either way the call carries on: `next` when it
+    /// will be translated once it connects, `failed` when it will not. An author who must not proceed
+    /// untranslated wires `failed` to a refusal.
+    fn translating_event(
+        &mut self,
+        node: NodeId,
+        timer: TimerId,
+        event: Event,
+        now: Timestamp,
+        directory: &dyn Directory,
+        out: &mut Vec<Command>,
+    ) {
+        match event {
+            Event::TranslationStarted => {
+                out.push(Command::CancelTimer { timer });
+                self.exit(
+                    &node,
+                    port::NEXT,
+                    "translating".to_owned(),
+                    now,
+                    directory,
+                    out,
+                );
+            }
+            Event::TranslationUnavailable { reason } => {
+                out.push(Command::CancelTimer { timer });
+                self.translation_not_available(&node, reason, now, directory, out);
+            }
+            Event::TimerFired { timer: fired } if fired == timer => {
+                let reason = format!("nothing answered within {TRANSLATION_START_MS} ms");
+                self.translation_not_available(&node, reason, now, directory, out);
+            }
+            _ => self.phase = Phase::Translating { node, timer },
+        }
+    }
+
+    /// Note why the call will not be translated, then leave by `failed`.
+    fn translation_not_available(
+        &mut self,
+        node: &NodeId,
+        reason: String,
+        now: Timestamp,
+        directory: &dyn Directory,
+        out: &mut Vec<Command>,
+    ) {
+        self.record(
+            now,
+            Some(node),
+            Step::Note {
+                text: format!("the call is not being translated: {reason}"),
+            },
+        );
+        self.exit(node, port::FAILED, reason, now, directory, out);
     }
 
     // ── recording the call ───────────────────────────────────────────────────
@@ -4566,6 +4672,7 @@ impl CallExecutor {
             Phase::Settling(SettlingState { node, .. })
             | Phase::Voicemail(VoicemailState { node, .. })
             | Phase::Transcribing { node, .. }
+            | Phase::Translating { node, .. }
             // Nothing to undo here either, and deliberately nothing to cancel: the write is already
             // with the adapter, and whoever dialled the code meant it. Hanging up before the
             // confirmation arrives does not withdraw the intent, so the switch still moves.
@@ -4650,6 +4757,12 @@ impl CallExecutor {
                     },
                 );
                 self.exit(&node, port::FAILED, reason, now, directory, out);
+                return;
+            }
+            // The same as a transcript: a translator that cannot be had is the step's `failed` port,
+            // not a reason to end the call.
+            Phase::Translating { node, .. } => {
+                self.translation_not_available(&node, reason, now, directory, out);
                 return;
             }
             // The other command with a port for its own failure, for the opposite reason to the
@@ -4872,6 +4985,7 @@ impl CallExecutor {
                 ..
             }) => Some(*timer),
             Phase::Transcribing { timer, .. }
+            | Phase::Translating { timer, .. }
             | Phase::PickingUpACall { timer, .. }
             | Phase::PreparingABot { timer, .. }
             | Phase::SettingAnOverride { timer, .. }

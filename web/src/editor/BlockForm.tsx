@@ -19,7 +19,7 @@ import { unownedBlocks, unownedClaims, useOwnedEntries } from "../ownNumbers";
 import { toastError } from "../components/Toasts";
 import { type Directory, refresh, useDirectory } from "../directory";
 import { blockInfo, CALL_VARIABLES } from "../flow/catalogue";
-import type { Block, CallerId, CallHandlingChange, DivertReason, Flow, FlowNode, IvrOption, MatchCase, Matcher, NumberForm, NumberRange, RejectCause, SpokenOption } from "../flow/model";
+import type { Block, CalleeLanguage, CallerId, CallHandlingChange, DivertReason, Flow, FlowNode, IvrOption, MatchCase, Matcher, NumberForm, NumberRange, RejectCause, SpokenOption } from "../flow/model";
 import {
   CALLER_ID_LABELS,
   DIVERT_REASON_LABELS,
@@ -45,6 +45,7 @@ import { noBotNamedLabel } from "../voiceBot";
 import { providedEndpointLabel } from "../announcementEndpoint";
 import { type OpenedResource, type ResourceField, resourceKind, sectionOf } from "./drawer";
 import { ResourceDrawer } from "./ResourceDrawer";
+import { calleeWithKind, sameLanguageProblem, translateLanguageProblem, translateLanguageValue } from "./translateStep";
 
 const DIGITS = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "#"];
 
@@ -576,6 +577,93 @@ function OverrideSettings({
  * the call, so it is reached from a feature code or another flow an own phone dials, and a call that is
  * not from one of the organisation's phones leaves it by `failed`.
  */
+/**
+ * A language tag typed as text. Only a tag that passes is written into the flow, so the document is never
+ * one the server would refuse; what is typed meanwhile stays in the box with the reason beside it.
+ */
+function LanguageInput({ label, hint, value, onChange }: { label: string; hint?: string; value: string; onChange: (tag: string) => void }) {
+  const [text, setText] = useState(value);
+  const problem = translateLanguageProblem(text);
+  return (
+    <Field label={label} hint={problem ?? hint}>
+      <input
+        className="input mono"
+        value={text}
+        placeholder="en-GB"
+        aria-invalid={problem !== null}
+        onChange={(event) => {
+          setText(event.target.value);
+          const tag = translateLanguageValue(event.target.value);
+          if (tag !== null) onChange(tag);
+        }}
+      />
+    </Field>
+  );
+}
+
+function TranslateSettings({
+  block,
+  onChange,
+}: {
+  block: Extract<Block, { type: "translate" }>;
+  onChange: (block: Block) => void;
+}) {
+  const callee = block.callee_language;
+  const same = sameLanguageProblem(block.caller_language, callee);
+  const setCallee = (next: CalleeLanguage) => onChange({ ...block, callee_language: next });
+  return (
+    <>
+      <div className="notice warn">
+        <Icon name="warning" />
+        <span>
+          Once the call connects, <b>both sides of the conversation are sent to the translator</b> this
+          organisation has set up, and each party hears only its translation. This step is the consent: a call
+          that does not reach it is not translated. <b>It runs in the simulator only for now</b>, so a flow
+          holding it cannot be published yet.
+        </span>
+      </div>
+      <LanguageInput
+        label="The caller speaks"
+        hint="A language tag: en, nl, zh-Hant, en-GB or es-419."
+        value={block.caller_language}
+        onChange={(caller_language) => onChange({ ...block, caller_language })}
+      />
+      <Field label="The other party speaks">
+        <div className="seg" style={{ marginBottom: 8 }}>
+          <button type="button" className={callee.kind === "answering_user" ? "on" : ""} onClick={() => setCallee(calleeWithKind(callee, "answering_user"))}>
+            Whoever answers
+          </button>
+          <button type="button" className={callee.kind === "fixed" ? "on" : ""} onClick={() => setCallee(calleeWithKind(callee, "fixed"))}>
+            One language
+          </button>
+        </div>
+      </Field>
+      {callee.kind === "answering_user" ? (
+        <LanguageInput
+          key="answering_user"
+          label="If they have not set one"
+          hint="The language of the user who answers comes from their own settings; this is used for a user who has none."
+          value={callee.fallback}
+          onChange={(fallback) => setCallee({ kind: "answering_user", fallback })}
+        />
+      ) : (
+        <LanguageInput
+          key="fixed"
+          label="Language"
+          value={callee.language}
+          onChange={(language) => setCallee({ kind: "fixed", language })}
+        />
+      )}
+      {same ? <span className="hint">{same}</span> : null}
+      <span className="hint">
+        Which translator is used is set once for the organisation, under Translator, so this step names none.
+        If there is none the call takes the step's <b>not translated</b> output and carries on. Put the step
+        before the ring, queue or dial that connects the other party, and not before a voice bot.
+      </span>
+    </>
+  );
+}
+
 function SetCallHandlingSettings({
   block,
   onChange,
@@ -1593,6 +1681,9 @@ function Settings({
           </span>
         </>
       );
+
+    case "translate":
+      return <TranslateSettings block={block} onChange={onChange} />;
 
     case "record_call":
       return (

@@ -305,6 +305,19 @@
       "type": "transcribe"
     },
     {
+      "description": "Translate the call between the caller and whoever answers.",
+      "family": "voice_ai",
+      "name": "Translate",
+      "ports": {
+        "ports": [
+          "next",
+          "failed"
+        ],
+        "rule": "fixed"
+      },
+      "type": "translate"
+    },
+    {
       "description": "Ring the caller while a voice bot gets ready, then carry on.",
       "family": "voice_ai",
       "name": "Prepare bot",

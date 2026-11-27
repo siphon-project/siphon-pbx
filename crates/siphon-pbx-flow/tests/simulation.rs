@@ -18,22 +18,23 @@ use siphon_pbx_flow::executor::{
     BotReport, CALL_HANDLING_MS, CONSULT_MS, CallExecutor, CallInfo, Command, ConsultRecord,
     ConsultTarget, DivertTo, Event, HangupCause, LoadedFlow, MAX_FLOW_HANDOFFS, MAX_FORWARD_HOPS,
     MEDIA_SETTLE_MS, OVERRIDE_SET_MS, Outcome, PICK_UP_MS, RECORDING_START_MS, REFER_VERDICT_MS,
-    Step, TRANSCRIPTION_START_MS, TRANSFER_RING_MS, TimerId, TransferLeg, TransferVerdict,
-    VOICEMAIL_BEEP_GAP_MS, VoiceBotVisit, VoiceOption,
+    Step, TRANSCRIPTION_START_MS, TRANSFER_RING_MS, TRANSLATION_START_MS, TimerId, TransferLeg,
+    TransferVerdict, VOICEMAIL_BEEP_GAP_MS, VoiceBotVisit, VoiceOption,
 };
 use siphon_pbx_flow::ids::TrunkId;
 use siphon_pbx_flow::ids::{
-    AnnouncementEndpointId, ExtensionId, FlowId, MailboxId, NodeId, PortId, PromptId, QueueId,
-    ScheduleId, ToggleId, TransferDestinationName, VoiceBotId,
+    AnnouncementEndpointId, ExtensionId, FlowId, LanguageTag, MailboxId, NodeId, PortId, PromptId,
+    QueueId, ScheduleId, ToggleId, TransferDestinationName, VoiceBotId,
 };
 use siphon_pbx_flow::model::{
-    Announcement, Block, BlockKind, CallHandlingChange, CallerId, DialOut, Divert, DivertReason,
-    DivertTarget, DivertToExtension, DivertToNumber, Edge, ExtensionStatus, Flow, FlowDirection,
-    ForwardKind, ForwardScope, GoToFlow, Inbound, IvrMenu, IvrOption, MatchCase, MatchVariable,
-    Matcher, Node, Override, PickUp, PickUpFrom, Position, PrepareVoiceBot, QueueBlock, RecordCall,
-    Reject, RejectCause, RemoteAnnouncement, RingExtension, RingGroup, RingStrategy,
-    SetCallHandling, SetOverride, SetVariable, SpokenOption, TimeSchedule, ToggleSetting,
-    Transcribe, ValueSource, VoiceBot, VoiceMenu, Voicemail, VoicemailTarget, port, variable,
+    Announcement, Block, BlockKind, CallHandlingChange, CalleeLanguage, CallerId, DialOut, Divert,
+    DivertReason, DivertTarget, DivertToExtension, DivertToNumber, Edge, ExtensionStatus, Flow,
+    FlowDirection, ForwardKind, ForwardScope, GoToFlow, Inbound, IvrMenu, IvrOption, MatchCase,
+    MatchVariable, Matcher, Node, Override, PickUp, PickUpFrom, Position, PrepareVoiceBot,
+    QueueBlock, RecordCall, Reject, RejectCause, RemoteAnnouncement, RingExtension, RingGroup,
+    RingStrategy, SetCallHandling, SetOverride, SetVariable, SpokenOption, TimeSchedule,
+    ToggleSetting, Transcribe, Translate, ValueSource, VoiceBot, VoiceMenu, Voicemail,
+    VoicemailTarget, port, variable,
 };
 use siphon_pbx_flow::numbers::{NumberForm, NumberPlan};
 use siphon_pbx_flow::queue::{QueueAction, QueueMember, QueueSettings, QueueStrategy};
@@ -341,6 +342,7 @@ fn scenario(start: &str) -> Scenario {
         caller_hangs_up_at_ms: None,
         caller_leaves_no_message: false,
         transcription: None,
+        translation: None,
         override_writes: None,
         call_handling_writes: None,
         recording: None,
@@ -10254,5 +10256,581 @@ fn the_trace_the_call_log_reads_is_pinned_to_a_fixture_the_executor_wrote() {
     assert!(
         actual == expected,
         "web/src/api/handed-over-trace.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+    );
+}
+
+// ── translating the call ────────────────────────────────────────────────────────────────────────────
+
+fn language(tag: &str) -> LanguageTag {
+    tag.parse().expect("a language tag")
+}
+
+/// A Translate step from English to whoever answers, Dutch if they have no spoken language of their own.
+fn translate_to_the_answering_user() -> Block {
+    Block::Translate(Translate {
+        caller_language: language("en"),
+        callee_language: CalleeLanguage::AnsweringUser {
+            fallback: language("nl"),
+        },
+    })
+}
+
+fn translate_to_fixed(caller: &str, callee: &str) -> Block {
+    Block::Translate(Translate {
+        caller_language: language(caller),
+        callee_language: CalleeLanguage::Fixed {
+            language: language(callee),
+        },
+    })
+}
+
+/// Finish a flow holding a Translate step. The validator refuses to publish one in this release, so this
+/// asserts that is the **only** thing wrong with it: the rest of the flow is held to the same bar as any
+/// other test flow.
+fn finish_with_a_translate_step(build: &mut Build) -> Arc<Flow> {
+    let flow = build.finish_without_validating();
+    let validation = validate(&flow, &directory());
+    assert!(
+        validation
+            .issues
+            .iter()
+            .filter(|issue| issue.severity == Severity::Error)
+            .all(|issue| issue.code == IssueCode::TranslateNotYetLive),
+        "test flow must validate apart from not being publishable yet: {:#?}",
+        validation.issues
+    );
+    Arc::new(flow)
+}
+
+/// A call that is translated and then rung through `connect`, with the unavailable path a prompt.
+fn translate_then(connect: Block) -> Arc<Flow> {
+    finish_with_a_translate_step(
+        Build::new()
+            .node("translate", translate_to_the_answering_user())
+            .node("connect", connect)
+            .node("sorry", announcement_block("closed"))
+            .wire("in", port::NEXT, "translate")
+            .wire("translate", port::NEXT, "connect")
+            .wire("translate", port::FAILED, "sorry"),
+    )
+}
+
+fn translation_commands(simulation: &Simulation) -> Vec<&Command> {
+    simulation
+        .commands
+        .iter()
+        .map(|timed| &timed.command)
+        .filter(|command| matches!(command, Command::StartTranslation { .. }))
+        .collect()
+}
+
+/// The `next` port: the backend has a translator, the command carries both languages, and the caller
+/// waits for nothing.
+#[test]
+fn translate_takes_next_and_asks_for_both_languages_without_costing_the_caller_time() {
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Available, Some(3_000)))],
+    );
+    let simulation = run(
+        translate_then(group_block(&["201"], RingStrategy::All, 20)),
+        &scenario,
+    );
+    assert_eq!(
+        translation_commands(&simulation),
+        vec![&Command::StartTranslation {
+            caller_language: language("en"),
+            callee_language: CalleeLanguage::AnsweringUser {
+                fallback: language("nl"),
+            },
+        }]
+    );
+    assert_eq!(
+        simulation.outcome,
+        Outcome::Answered {
+            by: ExtensionId::from("201")
+        }
+    );
+    // The ring is where it would be without the step: the answer comes when the phone picks up.
+    assert_eq!(elapsed_ms(&simulation, &scenario), 3_000);
+    let left: Vec<(String, String)> = simulation
+        .trace
+        .iter()
+        .filter_map(|entry| match &entry.step {
+            Step::Left { port, reason } => Some((port.to_string(), reason.clone())),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        left.contains(&("next".to_owned(), "translating".to_owned())),
+        "{left:?}"
+    );
+    // The deadline is called off as soon as the backend answers.
+    assert!(
+        simulation
+            .commands
+            .iter()
+            .any(|timed| matches!(timed.command, Command::CancelTimer { .. })),
+        "{:?}",
+        simulation.commands
+    );
+}
+
+/// A fixed callee language reaches the command as written, so it is not the answering-user shape.
+#[test]
+fn a_fixed_callee_language_reaches_the_command_as_written() {
+    let flow = finish_with_a_translate_step(
+        Build::new()
+            .node("translate", translate_to_fixed("en-GB", "de"))
+            .node("desk", ring_block("201", 20))
+            .wire("in", port::NEXT, "translate")
+            .wire("translate", port::NEXT, "desk"),
+    );
+    let simulation = run(flow, &scenario(WEDNESDAY_1728));
+    assert_eq!(
+        translation_commands(&simulation),
+        vec![&Command::StartTranslation {
+            caller_language: language("en-GB"),
+            callee_language: CalleeLanguage::Fixed {
+                language: language("de"),
+            },
+        }]
+    );
+}
+
+/// The `failed` port: the organisation has no translator. The call carries on by whatever the flow wired
+/// there, and nothing is rung through `next`.
+#[test]
+fn translate_takes_failed_when_the_organisation_has_no_translator_and_rings_nobody_on_next() {
+    let mut scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Available, Some(3_000)))],
+    );
+    scenario.translation = Some(AttachmentAnswer::Refused {
+        reason: "the organisation has no translator".to_owned(),
+    });
+    let simulation = run(
+        translate_then(group_block(&["201"], RingStrategy::All, 20)),
+        &scenario,
+    );
+    // The apology played and the ring that `next` leads to never happened.
+    assert_eq!(ended_at_node(&simulation), "end:sorry:next");
+    assert!(
+        !simulation
+            .commands
+            .iter()
+            .any(|timed| matches!(timed.command, Command::Ring { .. })),
+        "{:?}",
+        simulation.commands
+    );
+    let left: Vec<(String, String)> = simulation
+        .trace
+        .iter()
+        .filter_map(|entry| match &entry.step {
+            Step::Left { port, reason } => Some((port.to_string(), reason.clone())),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        left.contains(&(
+            "failed".to_owned(),
+            "the organisation has no translator".to_owned()
+        )),
+        "{left:?}"
+    );
+    let notes: Vec<String> = simulation
+        .trace
+        .iter()
+        .filter_map(|entry| match &entry.step {
+            Step::Note { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains("not being translated")
+                && note.contains("the organisation has no translator")),
+        "{notes:?}"
+    );
+}
+
+/// Nothing answers: the flow's own deadline ends the wait, by the same port as a refusal.
+#[test]
+fn translate_gives_up_on_its_own_deadline_when_nothing_answers() {
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.translation = Some(AttachmentAnswer::Never);
+    let simulation = run(
+        translate_then(group_block(&["201"], RingStrategy::All, 20)),
+        &scenario,
+    );
+    assert_eq!(ended_at_node(&simulation), "end:sorry:next");
+    assert_eq!(
+        elapsed_ms(&simulation, &scenario),
+        i128::from(TRANSLATION_START_MS + MEDIA_SETTLE_MS + CLOSED_MS),
+        "the wait is the deadline, and then the apology"
+    );
+    let notes: Vec<String> = simulation
+        .trace
+        .iter()
+        .filter_map(|entry| match &entry.step {
+            Step::Note { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        notes.iter().any(|note| note.contains("nothing answered")),
+        "{notes:?}"
+    );
+}
+
+/// A caller who hangs up while the backend is being asked ends the call at the step, with the deadline
+/// called off.
+#[test]
+fn a_caller_who_hangs_up_while_translation_is_starting_ends_the_call_cleanly() {
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.translation = Some(AttachmentAnswer::Never);
+    scenario.caller_hangs_up_at_ms = Some(TRANSLATION_START_MS / 2);
+    let simulation = run(
+        translate_then(group_block(&["201"], RingStrategy::All, 20)),
+        &scenario,
+    );
+    assert_eq!(
+        simulation.outcome,
+        Outcome::CallerHungUp {
+            node: Some(NodeId::from("translate")),
+        }
+    );
+    assert!(
+        simulation
+            .commands
+            .iter()
+            .any(|timed| matches!(timed.command, Command::CancelTimer { .. })),
+        "the deadline must be cancelled on a hang-up"
+    );
+}
+
+/// A dial that fails after a successful Translate still ends the way the flow says: the step does not
+/// change what a ring's own ports mean.
+#[test]
+fn a_ring_that_fails_after_a_translate_takes_its_own_port() {
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Available, None))],
+    );
+    let simulation = run(
+        translate_then(group_block(&["201"], RingStrategy::All, 20)),
+        &scenario,
+    );
+    assert_eq!(translation_commands(&simulation).len(), 1);
+    assert_eq!(ended_at_node(&simulation), "end:connect:no_answer");
+}
+
+#[test]
+fn a_ring_extension_connects_after_a_translate() {
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Available, Some(2_000)))],
+    );
+    let simulation = run(translate_then(ring_block("201", 20)), &scenario);
+    assert_eq!(translation_commands(&simulation).len(), 1);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::Answered {
+            by: ExtensionId::from("201")
+        }
+    );
+}
+
+#[test]
+fn a_queue_connects_after_a_translate() {
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Available, Some(4_000)))],
+    );
+    let simulation = run(
+        translate_then(Block::Queue(QueueBlock {
+            queue: QueueId::from("sales_q"),
+            breakout_key: None,
+        })),
+        &scenario,
+    );
+    assert_eq!(translation_commands(&simulation).len(), 1);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::Answered {
+            by: ExtensionId::from("201")
+        }
+    );
+}
+
+#[test]
+fn a_dial_out_connects_after_a_translate() {
+    let flow = finish_with_a_translate_step(
+        Build::new()
+            .node("translate", translate_to_fixed("en", "nl"))
+            .node("out", dial_out_block())
+            .wire("in", port::NEXT, "translate")
+            .wire("translate", port::NEXT, "out"),
+    );
+    let scenario = Scenario {
+        outside: Some(OutsideAnswer::Answers { after_ms: 4_000 }),
+        ..scenario(WEDNESDAY_1728)
+    };
+    let simulation = run_with(flow, &with_trunk(), &scenario);
+    assert_eq!(translation_commands(&simulation).len(), 1);
+    assert!(
+        matches!(&simulation.outcome, Outcome::DialledOut { .. }),
+        "ended as {:?}",
+        simulation.outcome
+    );
+}
+
+fn errors_other_than_not_yet_live(
+    validation: &siphon_pbx_flow::validate::Validation,
+) -> Vec<IssueCode> {
+    validation
+        .issues
+        .iter()
+        .filter(|issue| issue.severity == Severity::Error)
+        .map(|issue| issue.code)
+        .filter(|code| *code != IssueCode::TranslateNotYetLive)
+        .collect()
+}
+
+/// The flow a validator test draws: Translate, a voice block on one of its ports and a ring on the other,
+/// every other port on a hang-up of its own.
+fn translate_and_a_bot(bot: Block, bot_on: &str) -> Flow {
+    let ring_on = if bot_on == port::NEXT {
+        port::FAILED
+    } else {
+        port::NEXT
+    };
+    let mut build = Build::new();
+    build
+        .node("translate", translate_to_the_answering_user())
+        .node("bot", bot)
+        .node("desk", ring_block("201", 20))
+        .wire("in", port::NEXT, "translate")
+        .wire("translate", bot_on, "bot")
+        .wire("translate", ring_on, "desk");
+    // When the bot is under the translation, the ring is on the bot's way out as well as on the step's
+    // `failed` port, so the translation still has a second party to connect.
+    if bot_on == port::NEXT {
+        build.wire("bot", port::COMPLETED, "desk");
+    }
+    build.finish_without_validating()
+}
+
+#[test]
+fn a_voice_block_reachable_after_a_translate_is_refused() {
+    for (name, bot) in [
+        ("voice bot", voice_bot(120)),
+        ("spoken menu", spoken_menu(&["sales"], 60)),
+    ] {
+        let flow = translate_and_a_bot(bot, port::NEXT);
+        let validation = validate(&flow, &with_trunk());
+        assert_eq!(
+            validation
+                .with_code(IssueCode::BotUnderATranslation)
+                .count(),
+            1,
+            "{name}: {:#?}",
+            validation.issues
+        );
+        assert!(!validation.is_publishable(), "{name}");
+    }
+}
+
+/// The positive control for the refusal above: the same bot on the step's `failed` port, where no
+/// translation is running, is allowed, so the rule is reading the port and not just the block.
+#[test]
+fn a_voice_block_on_the_translate_steps_failed_port_is_allowed() {
+    for (name, bot) in [
+        ("voice bot", voice_bot(120)),
+        ("spoken menu", spoken_menu(&["sales"], 60)),
+    ] {
+        let flow = translate_and_a_bot(bot, port::FAILED);
+        let validation = validate(&flow, &with_trunk());
+        assert_eq!(
+            errors_other_than_not_yet_live(&validation),
+            Vec::<IssueCode>::new(),
+            "{name}: {:#?}",
+            validation.issues
+        );
+    }
+}
+
+/// A bot that runs first and hands the call back is followed by the step with no conflict: the engine
+/// is already back on its own pipeline by then.
+#[test]
+fn a_voice_block_before_a_translate_is_allowed() {
+    let mut build = Build::new();
+    build
+        .node("bot", voice_bot(120))
+        .node("translate", translate_to_the_answering_user())
+        .node("desk", ring_block("201", 20))
+        .wire("in", port::NEXT, "bot")
+        .wire("bot", port::COMPLETED, "translate")
+        .wire("translate", port::NEXT, "desk");
+    let flow = build.finish_without_validating();
+    let validation = validate(&flow, &with_trunk());
+    assert_eq!(
+        errors_other_than_not_yet_live(&validation),
+        Vec::<IssueCode>::new(),
+        "{:#?}",
+        validation.issues
+    );
+}
+
+#[test]
+fn a_translate_that_reaches_no_second_party_translates_nothing_and_is_refused() {
+    let mut build = Build::new();
+    build
+        .node("translate", translate_to_the_answering_user())
+        .node("greeting", announcement_block("closed"))
+        .wire("in", port::NEXT, "translate")
+        .wire("translate", port::NEXT, "greeting");
+    let flow = build.finish_without_validating();
+    let validation = validate(&flow, &with_trunk());
+    assert_eq!(
+        validation.with_code(IssueCode::TranslatesNothing).count(),
+        1,
+        "{:#?}",
+        validation.issues
+    );
+    // A ring only on the `failed` port is no help: nothing is split there.
+    let mut build = Build::new();
+    build
+        .node("translate", translate_to_the_answering_user())
+        .node("desk", ring_block("201", 20))
+        .wire("in", port::NEXT, "translate")
+        .wire("translate", port::FAILED, "desk");
+    let validation = validate(&build.finish_without_validating(), &with_trunk());
+    assert_eq!(
+        validation.with_code(IssueCode::TranslatesNothing).count(),
+        1,
+        "{:#?}",
+        validation.issues
+    );
+}
+
+/// The positive control: each of the five blocks that connect a second party satisfies the rule, a few
+/// blocks further down as well as directly.
+#[test]
+fn a_translate_that_can_reach_a_ring_a_queue_a_dial_out_or_a_divert_translates_something() {
+    let divert = Block::Divert(Divert {
+        target: DivertTarget::Extension(DivertToExtension {
+            extension: ExtensionId::from("204"),
+        }),
+        reason: DivertReason::Unconditional,
+        ring_secs: 20,
+    });
+    for (name, connect) in [
+        ("ring extension", ring_block("201", 20)),
+        (
+            "ring group",
+            group_block(&["201", "202"], RingStrategy::All, 20),
+        ),
+        (
+            "queue",
+            Block::Queue(QueueBlock {
+                queue: QueueId::from("sales_q"),
+                breakout_key: None,
+            }),
+        ),
+        ("dial out", dial_out_block()),
+        ("divert", divert),
+    ] {
+        let mut build = Build::new();
+        build
+            .node("translate", translate_to_the_answering_user())
+            .node("greeting", announcement_block("closed"))
+            .node("connect", connect)
+            .wire("in", port::NEXT, "translate")
+            .wire("translate", port::NEXT, "greeting")
+            .wire("greeting", port::NEXT, "connect");
+        let validation = validate(&build.finish_without_validating(), &with_trunk());
+        assert_eq!(
+            errors_other_than_not_yet_live(&validation),
+            Vec::<IssueCode>::new(),
+            "{name}: {:#?}",
+            validation.issues
+        );
+    }
+}
+
+#[test]
+fn a_fixed_callee_language_that_is_the_callers_own_is_refused() {
+    for (caller, callee) in [("en", "en"), ("EN-gb", "en-GB")] {
+        let mut build = Build::new();
+        build
+            .node("translate", translate_to_fixed(caller, callee))
+            .node("desk", ring_block("201", 20))
+            .wire("in", port::NEXT, "translate")
+            .wire("translate", port::NEXT, "desk");
+        let validation = validate(&build.finish_without_validating(), &with_trunk());
+        assert_eq!(
+            validation
+                .with_code(IssueCode::SameTranslationLanguage)
+                .count(),
+            1,
+            "{caller} to {callee}: {:#?}",
+            validation.issues
+        );
+    }
+    // The control: two different languages are fine, and so is a regional variant of the same language
+    // (British English to American English is a translation somebody may want).
+    for (caller, callee) in [("en", "nl"), ("en-GB", "en-US")] {
+        let mut build = Build::new();
+        build
+            .node("translate", translate_to_fixed(caller, callee))
+            .node("desk", ring_block("201", 20))
+            .wire("in", port::NEXT, "translate")
+            .wire("translate", port::NEXT, "desk");
+        let validation = validate(&build.finish_without_validating(), &with_trunk());
+        assert_eq!(
+            errors_other_than_not_yet_live(&validation),
+            Vec::<IssueCode>::new(),
+            "{caller} to {callee}: {:#?}",
+            validation.issues
+        );
+    }
+}
+
+/// A flow with a Translate step simulates (every test above runs one) and validates apart from one
+/// thing: publishing it is refused, because the live call path cannot carry the step out yet. The same
+/// flow without the step publishes, so the refusal is the step's and not the flow's.
+#[test]
+fn a_flow_with_a_translate_step_is_refused_publishing_and_the_same_flow_without_it_publishes() {
+    let mut with_step = Build::new();
+    with_step
+        .node("translate", translate_to_the_answering_user())
+        .node("desk", ring_block("201", 20))
+        .wire("in", port::NEXT, "translate")
+        .wire("translate", port::NEXT, "desk");
+    let validation = validate(&with_step.finish_without_validating(), &with_trunk());
+    let refusals: Vec<&str> = validation
+        .with_code(IssueCode::TranslateNotYetLive)
+        .map(|issue| issue.message.as_str())
+        .collect();
+    assert_eq!(refusals.len(), 1, "{:#?}", validation.issues);
+    assert!(refusals[0].contains("simulator only"), "{}", refusals[0]);
+    assert!(!validation.is_publishable());
+    assert_eq!(
+        errors_other_than_not_yet_live(&validation),
+        Vec::<IssueCode>::new(),
+        "it is the only thing wrong with the flow"
+    );
+
+    let mut without_step = Build::new();
+    without_step
+        .node("desk", ring_block("201", 20))
+        .wire("in", port::NEXT, "desk");
+    let validation = validate(&without_step.finish_without_validating(), &with_trunk());
+    assert!(validation.is_publishable(), "{:#?}", validation.issues);
+    assert_eq!(
+        validation.with_code(IssueCode::TranslateNotYetLive).count(),
+        0
     );
 }
