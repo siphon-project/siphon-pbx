@@ -42,12 +42,15 @@ a=rtpmap:0 PCMU/8000
   <recv response="180" optional="true" />
   <recv response="180" optional="true" />
 
-  <recv response="200" rtd="true" />
+  <!-- rrs: keep the Contact (and any Record-Route) of the 200, so [next_url] and [routes] are the dialog's remote
+       target and route set for the ACK and the BYE (RFC 3261 section 12.1.2). Without it SIPp leaves [next_url] empty. -->
+  <recv response="200" rtd="true" rrs="true" />
 
   <send>
     <![CDATA[
 
 ACK [next_url] SIP/2.0
+[routes]
 [last_Via:]
 From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
 To: <sip:[service]@[remote_ip]>[peer_tag_param]
@@ -65,6 +68,7 @@ Content-Length: 0
     <![CDATA[
 
 BYE [next_url] SIP/2.0
+[routes]
 Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
 From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
 To: <sip:[service]@[remote_ip]>[peer_tag_param]
@@ -76,6 +80,15 @@ Content-Length: 0
 ]]>
   </send>
 
-  <recv response="200" />
+  <!-- The BYE's own 200, by its CSeq: a retransmitted 200 to the INVITE (sent while no ACK reached the far end)
+       is a 200 too, and taking it here would pass a call whose BYE was never accepted. One arriving here fails
+       the call instead, which is right: it means the ACK never reached the far end. -->
+  <recv response="200">
+    <action>
+      <ereg regexp="[0-9]+ BYE" search_in="hdr" header="CSeq:" check_it="true" assign_to="bye_cseq" />
+    </action>
+  </recv>
+  <!-- SIPp refuses a variable assigned and never read; the check above is the point of it. -->
+  <Reference variables="bye_cseq" />
 
 </scenario>
