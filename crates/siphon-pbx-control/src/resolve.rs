@@ -30,7 +30,8 @@ use siphon_pbx_flow::directory::{Directory, StaticDirectory};
 use siphon_pbx_flow::ids::{ExtensionId, NodeId, PortId};
 use siphon_pbx_flow::model::{
     Announcement, Block, CallHandlingChange, Edge, Flow, Inbound, Node, PickUp, PickUpFrom,
-    Position, RingExtension, SetCallHandling, SetOverride, Voicemail, VoicemailTarget, port,
+    Position, Reject, RejectCause, RingExtension, SetCallHandling, SetOverride, Voicemail,
+    VoicemailTarget, port,
 };
 
 // `CallerOrigin` lives with the control plane, because that is where it is acted on.
@@ -2306,13 +2307,28 @@ pub fn auto_ring_flow(number: &str, directory: &dyn Directory) -> Flow {
         nodes.push(node("done", Block::HangUp));
         "done"
     };
+    // With no mailbox to take a message, a busy extension is answered busy (486), as the phone said. A
+    // plain hang-up would reach the caller as 480, which the network's own busy services (forward on busy,
+    // completion of calls to busy subscriber) do not act on. A phone that did not answer or cannot be
+    // reached stays a hang-up: 480 is what those are.
+    let busy = if mailbox {
+        unanswered
+    } else {
+        nodes.push(node(
+            "busy",
+            Block::Reject(Reject {
+                cause: RejectCause::Busy,
+            }),
+        ));
+        "busy"
+    };
     Flow {
         name: format!("Extension {number}"),
         nodes,
         edges: vec![
             edge("inbound", port::NEXT, "ring"),
             edge("ring", port::NO_ANSWER, unanswered),
-            edge("ring", port::BUSY, unanswered),
+            edge("ring", port::BUSY, busy),
             edge("ring", port::UNAVAILABLE, unanswered),
         ],
     }
@@ -2955,12 +2971,23 @@ mod tests {
             siphon_pbx_flow::validate::validate(&flow, &directory_with(false)).issues,
             vec![]
         );
-        for port in [port::NO_ANSWER, port::BUSY, port::UNAVAILABLE] {
+        // Not answered and not reachable end as they did; busy is answered busy, 486 and not 480.
+        for port in [port::NO_ANSWER, port::UNAVAILABLE] {
             assert_eq!(
                 flow.next(&NodeId::from("ring"), &PortId::from(port)),
                 Some(&NodeId::from("done")),
                 "{port}"
             );
         }
+        assert_eq!(
+            flow.next(&NodeId::from("ring"), &PortId::from(port::BUSY)),
+            Some(&NodeId::from("busy"))
+        );
+        assert_eq!(
+            flow.node(&NodeId::from("busy")).map(|node| &node.block),
+            Some(&Block::Reject(Reject {
+                cause: RejectCause::Busy
+            }))
+        );
     }
 }

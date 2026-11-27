@@ -1323,6 +1323,12 @@ All notable changes to siphon-pbx are documented here. The format follows
   that is rung for a caller who withheld is shown the same anonymous caller, and a call out that would present the
   caller presents none and asks the carrier for privacy. A Microsoft Teams leg is anonymous in From with `Privacy: id` and keeps the real number in
   `P-Asserted-Identity`, as Direct Routing takes an anonymous call.
+
+- **A busy extension with no mailbox is answered 486, not 480.** The flow drawn for a directly-dialled extension, and for
+  an IMS line's terminating call, hung up when the phone was busy and no mailbox could take a message, so the caller
+  (the S-CSCF on ISC) was told 480 and the core's busy services (forward on busy, completion of calls to a busy
+  subscriber) never saw busy. Busy now ends the call 486 Busy Here. An extension with a mailbox still goes to it, and a
+  phone that does not answer or cannot be reached still ends 480.
 - **A restarted node no longer clears the trunk binding another node holds.** The telephony stack runs siphon-sip
   1.19.2 (was 1.19.1), pinned by digest. At a carrier that keeps one binding per AoR, a node restarting after a
   crash used to send `Expires: 0` for the binding it had left, which cleared the binding the node now owning the

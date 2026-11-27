@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  The S-CSCF's receiving side, for a leg the terminating user's phone refuses: what siphon-pbx sends back
+  into the IMS for a call it was handed on ISC arrives here, and is answered with a final refusal instead
+  of being accepted. The refusal is what the S-CSCF relays from the phone: 486 when it is busy, 480 when it
+  cannot be reached. isc_scscf_uas.xml is the same side for a leg that is answered.
+
+  ims.sh writes the expectations over the placeholders, each a regular expression, and the status:
+
+    EXPECT_REQUEST_LINE    the Request-URI: the public identity rung
+    EXPECT_ODI             the original dialog identifier, which only the S-CSCF's own Route entry carries
+    EXPECT_ASSERTED        the identity asserted to the core: the caller
+    EXPECT_FROM            what the leg's From must name
+    EXPECT_ICID            the charging identifier
+    REFUSAL_STATUS         the final response: 486 or 480
+
+  A check that fails fails this SIPp's exit status, which the harness reads.
+-->
+<scenario name="The S-CSCF refuses the leg siphon-pbx sends back">
+
+  <recv request="INVITE" timeout="60000">
+    <action>
+      <ereg regexp="EXPECT_REQUEST_LINE" search_in="msg" check_it="true" assign_to="request_line" />
+      <ereg regexp="odi=EXPECT_ODI" search_in="hdr" header="Route:" check_it="true" assign_to="route" />
+      <ereg regexp="EXPECT_ASSERTED" search_in="hdr" header="P-Asserted-Identity:" check_it="true"
+            assign_to="asserted" />
+      <ereg regexp="EXPECT_FROM" search_in="hdr" header="From:" check_it="true" assign_to="from" />
+      <ereg regexp="icid-value=EXPECT_ICID" search_in="hdr" header="P-Charging-Vector:" check_it="true"
+            assign_to="icid" />
+      <log message="leg back into the IMS, to be refused: [$request_line] route [$route] [$icid]" />
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 REFUSAL_STATUS Refused
+[last_Via:]
+[last_From:]
+[last_To:];tag=scscf[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv request="ACK" timeout="30000" />
+
+</scenario>

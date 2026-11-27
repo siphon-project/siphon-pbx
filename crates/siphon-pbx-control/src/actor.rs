@@ -20260,6 +20260,54 @@ pub(crate) mod tests {
         );
     }
 
+    /// A call to an extension with no mailbox, rung `ring`, and what the caller was answered.
+    async fn refusal_of_a_call_to_an_extension_with_no_mailbox(
+        ring: RingResult,
+        through_the_ims: bool,
+    ) -> Vec<(u16, &'static str)> {
+        let resolver = FakeResolver::new(Lookup::Synthesised(auto_ring_flow_for("202")));
+        let resolver = if through_the_ims {
+            resolver
+                .handed_over_by_the_s_cscf(ims_session(SessionCase::Terminating))
+                .with_ims_lines(&[("202", SERVED_IMPU)])
+        } else {
+            resolver
+        };
+        run_call_with(
+            resolver,
+            handover(Some(if through_the_ims { "+15550101" } else { "202" })),
+            Plan {
+                ring: Some(ring),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await
+        .rejects
+    }
+
+    /// A busy phone is told to the caller as busy, so the core's busy services see 486, on a call handed
+    /// over by the S-CSCF and on a direct dial alike. The controls: a phone nobody answers and one that
+    /// cannot be reached end as they did, 480.
+    #[tokio::test]
+    async fn a_busy_extension_with_no_mailbox_is_answered_486_and_the_rest_stay_480() {
+        for through_the_ims in [true, false] {
+            assert_eq!(
+                refusal_of_a_call_to_an_extension_with_no_mailbox(RingResult::Busy, through_the_ims)
+                    .await,
+                vec![(486, "Busy Here")],
+                "ims: {through_the_ims}"
+            );
+            for ring in [RingResult::NoAnswer, RingResult::Unavailable] {
+                assert_eq!(
+                    refusal_of_a_call_to_an_extension_with_no_mailbox(ring, through_the_ims).await,
+                    vec![(480, "Temporarily Unavailable")],
+                    "ims: {through_the_ims}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_session_this_pbx_does_not_serve_is_handed_back_and_never_refused() {
         let onward = ims_leg(&format!("{SERVED_IMPU};user=phone"), CALLER_IMPU);

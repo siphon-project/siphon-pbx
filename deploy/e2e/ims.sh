@@ -199,6 +199,7 @@ expect_leg() {
   sed -e "s|EXPECT_REQUEST_LINE|${1//\\/\\\\}|" -e "s|EXPECT_ODI|$2|" \
     -e "s|EXPECT_ASSERTED|${3//\\/\\\\}|" -e "s|EXPECT_ICID|$4|" -e "s|EXPECT_FROM|${from//\\/\\\\}|" \
     -e "s|<!-- PRIVACY_CHECK -->|${privacy_check//|/\\|}|" \
+    -e "s|REFUSAL_STATUS|${refusal:-486}|" \
     "$here/$template" >"$scenario"
   scscf_container="$(docker run --detach $(sipp_network) \
     --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
@@ -556,6 +557,27 @@ hand_over isc_invite_uac.xml 200 +15550101 sip:+15550101@ims.example.test term e
   sip:+15550142@ims.example.test "ims-shown-$run@example.invalid" "$stack_address" none ||
   fail "a terminating call from a caller who asked for nothing was not answered through the S-CSCF"
 leg_arrived "terminating ring for a caller who asked for nothing"
+
+step "a busy line with no mailbox: the phone's 486 reaches the caller as 486, so the core's busy services see it"
+# An extension with no mailbox of its own has nothing to take a message, so a busy ring is answered busy.
+# The S-CSCF refuses the PBX's ring leg as the busy phone would; the caller must be told 486 and not 480.
+api_call POST /extensions '{"number":"204","name":"Goods lift","voicemail":false}' >/dev/null
+operator_call PUT "/operator/organisations/$organisation/ims-lines/204" \
+  '{"impu": "sip:+15550104@ims.example.test"}' >/dev/null
+refusal=486 expect_leg 'INVITE sip:\+15550104@ims\.example\.test SIP/2\.0' e2ebusy 'sip:\+15550142@ims\.example\.test' \
+  icid-e2ebusy 'sip:\+15550142@ims\.example\.test' isc_scscf_refuses_uas.xml
+hand_over isc_refused_uac.xml 486 +15550104 sip:+15550104@ims.example.test term e2ebusy \
+  sip:+15550142@ims.example.test "ims-busy-$run@example.invalid" ||
+  fail "a busy phone's 486 was not relayed to the caller as 486"
+leg_arrived "terminating ring refused busy"
+
+step "the control: the same line unreachable (480) still ends the call as 480"
+refusal=480 expect_leg 'INVITE sip:\+15550104@ims\.example\.test SIP/2\.0' e2eunreach 'sip:\+15550142@ims\.example\.test' \
+  icid-e2eunreach 'sip:\+15550142@ims\.example\.test' isc_scscf_refuses_uas.xml
+hand_over isc_refused_uac.xml 480 +15550104 sip:+15550104@ims.example.test term e2eunreach \
+  sip:+15550142@ims.example.test "ims-unreach-$run@example.invalid" ||
+  fail "an unreachable line's call did not end 480"
+leg_arrived "terminating ring refused unreachable"
 
 step "a served user nobody has bound, under reject: 404"
 hand_over isc_refused_uac.xml 404 +15550177 sip:+15550177@ims.example.test term e2eunknown \
