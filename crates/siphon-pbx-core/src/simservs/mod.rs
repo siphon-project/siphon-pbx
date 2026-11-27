@@ -1,4 +1,4 @@
-//! The simservs document (TS 24.623) behind the XCAP server, with no I/O.
+//! The simservs document (TS 24.623) behind the XCAP server.
 //!
 //! - [`xml`]: a bounded, DOCTYPE-free, namespace-resolved element tree over quick-xml.
 //! - [`selector`]: the RFC 4825 node-selector subset, with PUT and DELETE over the tree.
@@ -6,13 +6,15 @@
 //! - [`render`]: the canonical document, and the comparison that makes "nothing accepted and ignored"
 //!   checkable.
 //! - [`error`]: `application/xcap-error+xml` bodies.
+//! - [`store`]: reading and changing an IMS line's document in the database, in one locked transaction.
 //!
-//! The store and the HTTP listener are separate work; nothing here touches a database or a socket.
+//! Everything but [`store`] is pure; the HTTP listener is separate work.
 
 pub mod error;
 pub mod model;
 pub mod render;
 pub mod selector;
+pub mod store;
 pub mod xml;
 
 use error::XcapError;

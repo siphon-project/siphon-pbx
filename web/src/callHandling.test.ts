@@ -30,10 +30,11 @@ describe("the forwarding form", () => {
     const fine = { always: "204", busy: "", noAnswer: "+15550188", noAnswerSeconds: 30 };
     expect(formProblem(fine)).toBeNull();
     expect(formProblem({ ...fine, busy: "0204" })).toMatch(/extension number/);
-    expect(formProblem({ ...fine, noAnswerSeconds: 4 })).toMatch(/5 to 120/);
-    expect(formProblem({ ...fine, noAnswerSeconds: 121 })).toMatch(/5 to 120/);
+    expect(formProblem({ ...fine, noAnswerSeconds: 4 })).toMatch(/5 to 180/);
+    expect(formProblem({ ...fine, noAnswerSeconds: 181 })).toMatch(/5 to 180/);
     expect(formProblem({ ...fine, noAnswerSeconds: 5 })).toBeNull();
     expect(formProblem({ ...fine, noAnswerSeconds: 120 })).toBeNull();
+    expect(formProblem({ ...fine, noAnswerSeconds: 180 })).toBeNull();
   });
 });
 

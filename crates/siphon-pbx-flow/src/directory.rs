@@ -36,7 +36,7 @@ pub enum ExtensionState {
 pub const DEFAULT_FORWARD_NO_ANSWER_SECS: u16 = 20;
 
 /// The shortest and longest an extension may be told to ring before its no-answer forward is taken.
-pub const FORWARD_NO_ANSWER_SECS: std::ops::RangeInclusive<u16> = 5..=120;
+pub const FORWARD_NO_ANSWER_SECS: std::ops::RangeInclusive<u16> = 5..=180;
 
 /// Where an extension sends its calls on: another extension of the organisation, or a number outside.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

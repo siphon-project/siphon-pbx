@@ -994,7 +994,7 @@ export interface CallForwarding {
   busy: string | null;
   /** A call the phone rings for `no_answer_seconds` without an answer, or cannot ring at all. */
   no_answer: string | null;
-  /** How long the phone rings before the no-answer forward is taken: 5 to 120. */
+  /** How long the phone rings before the no-answer forward is taken: 5 to 180. */
   no_answer_seconds: number;
 }
 

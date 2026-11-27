@@ -37,12 +37,26 @@ pub const NO_REPLY_TIMER_MAXIMUM_SECONDS: u32 = 180;
 pub const NO_REPLY_TIMER_DEFAULT_SECONDS: u32 = 20;
 
 /// The `forward-to` settings the PBX has one behaviour for, and the value that behaviour has. A
-/// document may omit them (it then means these values) or state them at these values; any other value
-/// is refused, because the PBX would not do it.
+/// document may omit them or state them at these values; any other value is refused, because the PBX
+/// would not do it.
+///
+/// Read off what a divert sends (`siphon-pbx-control`'s `diversion` module and the divert legs):
+///
+/// - `notify-caller` is false: the PBX sends the caller nothing about the diversion (no 181 and no
+///   forwarding indication), the call just goes on.
+/// - `reveal-identity-to-target` is true: the diverted leg carries `History-Info` and `Diversion` naming
+///   the diverting user and the reason, so the target learns whose call it is.
+/// - `reveal-identity-to-caller` is false: nothing about the target or the served user is added for the
+///   caller.
+/// - `notify-served-user` and `notify-served-user-on-outbound-call` are false: the served user is told
+///   nothing when a call is diverted.
+///
+/// The TS 24.604 default of each element is not stated here: it is not known with certainty, which is why
+/// the only thing a document can say is the value the PBX has.
 pub const FIXED_FLAGS: [(&str, bool); 5] = [
-    ("notify-caller", true),
+    ("notify-caller", false),
     ("reveal-identity-to-caller", false),
-    ("reveal-identity-to-target", false),
+    ("reveal-identity-to-target", true),
     ("notify-served-user", false),
     ("notify-served-user-on-outbound-call", false),
 ];
@@ -1057,7 +1071,7 @@ mod tests {
     #[test]
     fn the_flags_are_accepted_at_their_fixed_values_and_absent_alike() {
         let at_fixed = rule_with_flags(
-            "<notify-caller>true</notify-caller><reveal-identity-to-caller>false</reveal-identity-to-caller><reveal-identity-to-target>0</reveal-identity-to-target><notify-served-user>false</notify-served-user><notify-served-user-on-outbound-call>false</notify-served-user-on-outbound-call>",
+            "<notify-caller>false</notify-caller><reveal-identity-to-caller>false</reveal-identity-to-caller><reveal-identity-to-target>1</reveal-identity-to-target><notify-served-user>false</notify-served-user><notify-served-user-on-outbound-call>false</notify-served-user-on-outbound-call>",
         );
         assert!(map(&diversion(&at_fixed)).is_ok());
         // Every flag, each at the other value, is refused and names itself.

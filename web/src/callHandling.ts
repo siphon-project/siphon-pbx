@@ -1,7 +1,7 @@
 import type { CallForwarding, Extension } from "./api/types";
 
 /** The longest and shortest an extension may ring before its no-answer forward is taken. */
-export const NO_ANSWER_SECONDS = { min: 5, max: 120, standard: 20 } as const;
+export const NO_ANSWER_SECONDS = { min: 5, max: 180, standard: 20 } as const;
 
 /** What a typed forward target is: an extension number, a number outside, nothing, or neither. */
 export type TargetKind = "empty" | "extension" | "number" | "invalid";

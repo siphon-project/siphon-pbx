@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- TS 24.604 XCAP configuration clause (communication diversion), forward-to with the notify and reveal settings stated at the PBX's fixed values.
+<!-- TS 24.604 XCAP configuration clause (communication diversion), forward-to with the notify and reveal settings stated at the values the PBX has.
      Constructed per the clause named (its number is not verified here), from the element names and structure of the ETSI simservs
      schema as understood: NOT verbatim spec text. Numbers are in the documentation range. -->
 <simservs xmlns="http://uri.etsi.org/ngn/params/xml/simservs/xcap"
@@ -11,8 +11,9 @@
         <cp:actions>
           <forward-to>
             <target>0102</target>
-            <notify-caller>true</notify-caller>
+            <notify-caller>false</notify-caller>
             <reveal-identity-to-caller>false</reveal-identity-to-caller>
+            <reveal-identity-to-target>true</reveal-identity-to-target>
             <notify-served-user>false</notify-served-user>
           </forward-to>
         </cp:actions>

@@ -8,6 +8,8 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **The no-answer time of a forward is 5 to 180 seconds, up from 120.** In the console, the API and the call itself;
+  stored values are unchanged (migration 0118).
 - **A voice bot is told the caller the network asserted on a handed-over call.** The brief's `caller` gains an optional
   `asserted`: the first `P-Asserted-Identity` number, read into E.164 as `number` is, sent only when the call came
   from a configured S-CSCF with a `P-Served-User` and a session case. `number` still reads the From. Absent from any

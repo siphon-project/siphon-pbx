@@ -79,7 +79,7 @@ pub struct CallForwarding {
     /// A call the phone rings for [`Self::no_answer_seconds`] without being answered, or cannot ring at all.
     #[serde(default)]
     pub no_answer: Option<String>,
-    /// How long the phone rings before the no-answer forward is taken: 5 to 120 seconds, 20 if not given.
+    /// How long the phone rings before the no-answer forward is taken: 5 to 180 seconds, 20 if not given.
     #[serde(default = "default_no_answer_seconds")]
     pub no_answer_seconds: u16,
 }
@@ -1099,7 +1099,7 @@ fn forward_column(kind: ForwardKind) -> &'static str {
 }
 
 /// Take the extension's row `FOR UPDATE`, or say it does not exist.
-async fn locked_extension(
+pub(crate) async fn locked_extension(
     transaction: &impl GenericClient,
     tenant: &TenantId,
     number: &ExtensionId,
@@ -1120,7 +1120,7 @@ async fn locked_extension(
 ///
 /// An emergency number is refused first, on what was dialled, as for any forward: it would otherwise be
 /// read as the emergency number it is and found to have no international form, which says the wrong thing.
-async fn read_dialled_target(
+pub(crate) async fn read_dialled_target(
     transaction: &impl GenericClient,
     tenant: &TenantId,
     typed: &str,
@@ -1161,6 +1161,44 @@ pub async fn set_forwarding(
     number: &ExtensionId,
     forwarding: &CallForwarding,
 ) -> Result<Extension> {
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let stored = write_forwarding(&transaction, tenant, number, forwarding).await?;
+    let (always, busy, no_answer) = (&stored.always, &stored.busy, &stored.no_answer);
+    let describe = |target: &Option<String>| target.as_deref().unwrap_or("none").to_owned();
+    audit::record(
+        &transaction,
+        Some(tenant),
+        by,
+        "extension.forwarding_set",
+        &format!(
+            "{number}: always {}, busy {}, no answer {} after {} s",
+            describe(always),
+            describe(busy),
+            describe(no_answer),
+            stored.no_answer_seconds
+        ),
+    )
+    .await?;
+    let extension = read_one(&transaction, tenant, number).await?;
+    transaction.commit().await?;
+    Ok(extension)
+}
+
+/// Judge and store every forward of `forwarding` for the extension `number` inside `transaction`, which the
+/// caller owns and commits, answering with what is stored. Takes the extension's row `FOR UPDATE` first, so
+/// two changes to one extension take turns. Each target goes through [`validate_forward_target`], the one
+/// place every forward is checked, and the no-answer time must be in [`FORWARD_NO_ANSWER_SECS`].
+///
+/// The targets are what [`parse_forward_target`] reads: an extension number or a number in international form.
+/// A caller that is handed anything else (a number as a keypad sends it) reads it first with
+/// [`read_dialled_target`].
+pub(crate) async fn write_forwarding(
+    transaction: &impl GenericClient,
+    tenant: &TenantId,
+    number: &ExtensionId,
+    forwarding: &CallForwarding,
+) -> Result<CallForwarding> {
     if !FORWARD_NO_ANSWER_SECS.contains(&forwarding.no_answer_seconds) {
         return Err(Error::Invalid(format!(
             "the no-answer time is {} to {} seconds",
@@ -1168,14 +1206,13 @@ pub async fn set_forwarding(
             FORWARD_NO_ANSWER_SECS.end()
         )));
     }
+    locked_extension(transaction, tenant, number).await?;
     let mut stored: [Option<String>; 3] = [None, None, None];
-    let mut connection = database.get().await?;
-    let transaction = connection.transaction().await?;
     for (slot, (kind, typed)) in stored.iter_mut().zip(forwarding.targets()) {
         let Some(typed) = typed.map(str::trim).filter(|text| !text.is_empty()) else {
             continue;
         };
-        *slot = Some(validate_forward_target(&transaction, tenant, number, kind, typed).await?);
+        *slot = Some(validate_forward_target(transaction, tenant, number, kind, typed).await?);
     }
     let [always, busy, no_answer] = stored;
     let updated = transaction
@@ -1197,24 +1234,21 @@ pub async fn set_forwarding(
     if updated == 0 {
         return Err(Error::NotFound("extension"));
     }
-    let describe = |target: &Option<String>| target.as_deref().unwrap_or("none").to_owned();
-    audit::record(
-        &transaction,
-        Some(tenant),
-        by,
-        "extension.forwarding_set",
-        &format!(
-            "{number}: always {}, busy {}, no answer {} after {} s",
-            describe(&always),
-            describe(&busy),
-            describe(&no_answer),
-            forwarding.no_answer_seconds
-        ),
-    )
-    .await?;
-    let extension = read_one(&transaction, tenant, number).await?;
-    transaction.commit().await?;
-    Ok(extension)
+    Ok(CallForwarding {
+        always,
+        busy,
+        no_answer,
+        no_answer_seconds: forwarding.no_answer_seconds,
+    })
+}
+
+/// What `number` forwards, as stored, read with `client`'s own view of the row.
+pub(crate) async fn forwarding_of(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+    number: &ExtensionId,
+) -> Result<CallForwarding> {
+    Ok(call_handling(client, tenant, number).await?.forwarding)
 }
 
 /// Judge one forward's target `typed` for the extension `number`, and answer with what is stored.
@@ -1224,7 +1258,7 @@ pub async fn set_forwarding(
 /// and not as something that merely is not a forward; then the shape; then, for an extension of the
 /// organisation, that it exists (locked `FOR SHARE`, so deleting it at the same moment is waited for) and
 /// is not `number` itself.
-async fn validate_forward_target(
+pub(crate) async fn validate_forward_target(
     transaction: &impl GenericClient,
     tenant: &TenantId,
     number: &ExtensionId,

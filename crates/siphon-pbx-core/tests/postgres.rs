@@ -1773,7 +1773,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
             89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
-            108, 109, 110, 111, 112, 113, 114, 115, 116, 117,
+            108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118,
         ]
     );
     drop(connection);
@@ -3844,7 +3844,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
                 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
                 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
-                108, 109, 110, 111, 112, 113, 114, 115, 116, 117,
+                108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118,
             ]
         );
     }
@@ -20109,7 +20109,7 @@ async fn the_database_refuses_a_forward_that_is_not_an_extension_or_an_internati
         );
     }
     // The time, in range and out of it.
-    for seconds in [5_i32, 120] {
+    for seconds in [5_i32, 180] {
         connection
             .execute(
                 "UPDATE extensions SET forward_no_answer_seconds = $2
@@ -20119,7 +20119,7 @@ async fn the_database_refuses_a_forward_that_is_not_an_extension_or_an_internati
             .await
             .unwrap_or_else(|error| panic!("{seconds}: {error}"));
     }
-    for seconds in [4_i32, 121] {
+    for seconds in [4_i32, 181] {
         let refused = connection
             .execute(
                 "UPDATE extensions SET forward_no_answer_seconds = $2
@@ -41548,7 +41548,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
     assert_eq!(
         report.applied,
         vec![
-            105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117,
+            105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118,
         ]
     );
     drop(connection);
@@ -41948,7 +41948,9 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
     };
     assert_eq!(
         report.applied,
-        vec![106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117]
+        vec![
+            106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118
+        ]
     );
     assert_eq!(report.schema_version, latest_version());
 
@@ -41967,6 +41969,8 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
     expected.insert("deployment_default_flow_template".to_owned(), 0);
     expected.insert("translators".to_owned(), 0);
     expected.insert("deployment_translator".to_owned(), 0);
+    expected.insert("simservs_rules".to_owned(), 0);
+    expected.insert("simservs_services".to_owned(), 0);
     assert_eq!(row_counts(&*connection, "siphon_pbx").await, expected);
     let partitions: i64 = connection
         .query_one(
@@ -45774,4 +45778,814 @@ async fn a_person_speaks_a_language_an_administrator_or_they_themselves_set_apar
         "{log:#?}"
     );
     test.finish().await.expect("cleanup");
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// XCAP simservs store: an IMS line's diversions read and written as a document.
+
+mod simservs_store {
+    use super::*;
+    use siphon_pbx_core::ims_lines::{self, NewImsLine, ServedLine};
+    use siphon_pbx_core::simservs::selector::Selector;
+    use siphon_pbx_core::simservs::store::{self, Operation, Preconditions, Reply, StoreError};
+
+    const RULES_PATH: &str = "simservs/communication-diversion/cp:ruleset";
+
+    fn document(timer: u32, rules: &str) -> String {
+        format!(
+            r#"<simservs xmlns="http://uri.etsi.org/ngn/params/xml/simservs/xcap" xmlns:cp="urn:ietf:params:xml:ns:common-policy"><communication-diversion active="true"><NoReplyTimer>{timer}</NoReplyTimer><cp:ruleset>{rules}</cp:ruleset></communication-diversion></simservs>"#
+        )
+    }
+
+    fn rule(id: &str, condition: &str, target: &str) -> String {
+        format!(
+            r#"<cp:rule id="{id}"><cp:conditions>{condition}</cp:conditions><cp:actions><forward-to><target>{target}</target></forward-to></cp:actions></cp:rule>"#
+        )
+    }
+
+    /// Extension `number` of `tenant`, bound to the public identity of `msisdn`.
+    async fn line(
+        test: &TestDatabase,
+        operator: &SessionOperator,
+        tenant: &TenantId,
+        number: &str,
+        msisdn: &str,
+    ) -> ServedLine {
+        let bound = ims_lines::bind(
+            &test.database,
+            operator,
+            tenant,
+            number,
+            &NewImsLine {
+                impu: format!("sip:{msisdn}@ims.example.test"),
+                msisdn: None,
+                desk_impi: None,
+            },
+        )
+        .await
+        .expect("bind");
+        ServedLine {
+            tenant: tenant.clone(),
+            extension: bound.extension,
+            impu: bound.impu,
+            msisdn: bound.msisdn,
+        }
+    }
+
+    async fn run(
+        test: &TestDatabase,
+        served: &ServedLine,
+        operation: Operation<'_>,
+        preconditions: Preconditions<'_>,
+    ) -> Result<Reply, StoreError> {
+        store::handle(&test.database, served, operation, preconditions).await
+    }
+
+    async fn put(
+        test: &TestDatabase,
+        served: &ServedLine,
+        body: &str,
+    ) -> Result<Reply, StoreError> {
+        run(
+            test,
+            served,
+            Operation::PutDocument(body.as_bytes()),
+            Preconditions::default(),
+        )
+        .await
+    }
+
+    async fn get(test: &TestDatabase, served: &ServedLine) -> (String, String) {
+        match run(
+            test,
+            served,
+            Operation::GetDocument,
+            Preconditions::default(),
+        )
+        .await
+        .expect("get")
+        {
+            Reply::Document { etag, body } => (etag, body),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn forwarding(test: &TestDatabase, tenant: &TenantId, number: &str) -> CallForwarding {
+        extensions::get(&test.database, tenant, &ExtensionId::from(number))
+            .await
+            .expect("extension")
+            .forwarding
+    }
+
+    fn phrase_of(error: StoreError) -> (&'static str, String) {
+        match error {
+            StoreError::Xcap(error) => (
+                error.element_name(),
+                error.phrase().unwrap_or_default().to_owned(),
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn rows(test: &TestDatabase, tenant: &TenantId, table: &str) -> i64 {
+        test.database
+            .get()
+            .await
+            .expect("connection")
+            .query_one(
+                &format!("SELECT count(*) FROM {table} WHERE tenant_id = $1::text::uuid"),
+                &[&tenant.as_str()],
+            )
+            .await
+            .expect("count")
+            .get(0)
+    }
+
+    #[tokio::test]
+    async fn two_writes_with_one_etag_let_exactly_one_through() {
+        let (test, tenant, _) = set_up().await;
+        let operator = the_operator(&test).await;
+        let served = line(&test, &operator, &tenant, "201", "+15550101").await;
+        let (etag, _) = get(&test, &served).await;
+        let first = document(20, &rule("a", "", "tel:+15550177"));
+        let second = document(20, &rule("b", "<busy/>", "tel:+15550178"));
+        let precondition = Preconditions {
+            if_match: Some(&etag),
+            if_none_match: None,
+        };
+        let (one, two) = tokio::join!(
+            run(
+                &test,
+                &served,
+                Operation::PutDocument(first.as_bytes()),
+                precondition
+            ),
+            run(
+                &test,
+                &served,
+                Operation::PutDocument(second.as_bytes()),
+                precondition
+            ),
+        );
+        let results = [one, two];
+        let written = results.iter().filter(|result| result.is_ok()).count();
+        let refused = results
+            .iter()
+            .filter(|result| matches!(result, Err(StoreError::PreconditionFailed { .. })))
+            .count();
+        assert_eq!((written, refused), (1, 1), "{results:?}");
+        // The positive control: the loser, retried with the etag it was refused with, now goes through.
+        let (current, _) = get(&test, &served).await;
+        assert_ne!(current, etag);
+        let retry = run(
+            &test,
+            &served,
+            Operation::PutDocument(first.as_bytes()),
+            Preconditions {
+                if_match: Some(&current),
+                if_none_match: None,
+            },
+        )
+        .await;
+        assert!(retry.is_ok(), "{retry:?}");
+        test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn conditional_headers_answer_304_and_412() {
+        let (test, tenant, _) = set_up().await;
+        let operator = the_operator(&test).await;
+        let served = line(&test, &operator, &tenant, "201", "+15550101").await;
+        let (etag, _) = get(&test, &served).await;
+        let quoted = format!("\"{etag}\"");
+        let same = run(
+            &test,
+            &served,
+            Operation::GetDocument,
+            Preconditions {
+                if_match: None,
+                if_none_match: Some(&quoted),
+            },
+        )
+        .await
+        .expect("304");
+        assert_eq!(same, Reply::NotModified { etag: etag.clone() });
+        let stale = run(
+            &test,
+            &served,
+            Operation::GetDocument,
+            Preconditions {
+                if_match: Some("\"0000\""),
+                if_none_match: None,
+            },
+        )
+        .await;
+        assert!(matches!(stale, Err(StoreError::PreconditionFailed { .. })));
+        // A create-only PUT of a document that always exists is refused, and a matching If-Match is not.
+        let body = document(20, &rule("a", "", "tel:+15550177"));
+        let create_only = run(
+            &test,
+            &served,
+            Operation::PutDocument(body.as_bytes()),
+            Preconditions {
+                if_match: None,
+                if_none_match: Some("*"),
+            },
+        )
+        .await;
+        assert!(matches!(
+            create_only,
+            Err(StoreError::PreconditionFailed { .. })
+        ));
+        assert!(
+            run(
+                &test,
+                &served,
+                Operation::PutDocument(body.as_bytes()),
+                Preconditions {
+                    if_match: Some(&quoted),
+                    if_none_match: None
+                },
+            )
+            .await
+            .is_ok()
+        );
+        test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn the_rows_go_with_the_ims_line_when_it_is_unbound() {
+        let (test, tenant, _) = set_up().await;
+        let operator = the_operator(&test).await;
+        let served = line(&test, &operator, &tenant, "201", "+15550101").await;
+        let body = format!(
+            r#"<simservs xmlns="http://uri.etsi.org/ngn/params/xml/simservs/xcap" xmlns:cp="urn:ietf:params:xml:ns:common-policy"><communication-diversion active="false"><cp:ruleset>{}</cp:ruleset></communication-diversion></simservs>"#,
+            rule("a", "", "tel:+15550177")
+        );
+        put(&test, &served, &body).await.expect("put");
+        assert_eq!(rows(&test, &tenant, "simservs_rules").await, 1);
+        assert_eq!(rows(&test, &tenant, "simservs_services").await, 1);
+        ims_lines::unbind(&test.database, &operator, &tenant, "201")
+            .await
+            .expect("unbind");
+        assert_eq!(rows(&test, &tenant, "simservs_rules").await, 0);
+        assert_eq!(rows(&test, &tenant, "simservs_services").await, 0);
+        // The extension and its columns are untouched; the switched-off service never wrote them.
+        assert_eq!(forwarding(&test, &tenant, "201").await.always, None);
+        test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn a_change_from_the_console_is_what_the_next_get_shows_with_a_new_etag() {
+        let (test, tenant, _) = set_up().await;
+        let operator = the_operator(&test).await;
+        let served = line(&test, &operator, &tenant, "201", "+15550101").await;
+        put(
+            &test,
+            &served,
+            &document(
+                20,
+                &rule("mine", "", "sip:+15550177@ims.example.test;user=phone"),
+            ),
+        )
+        .await
+        .expect("put");
+        let (before, written) = get(&test, &served).await;
+        assert!(
+            written.contains("sip:+15550177@ims.example.test;user=phone"),
+            "{written}"
+        );
+        assert!(written.contains(r#"id="mine""#), "{written}");
+        // The control: reading again changes nothing.
+        assert_eq!(get(&test, &served).await.0, before);
+
+        extensions::set_forwarding(
+            &test.database,
+            Actor::Operator(&operator),
+            &tenant,
+            &ExtensionId::from("201"),
+            &CallForwarding {
+                always: Some("+15550188".to_owned()),
+                busy: None,
+                no_answer: None,
+                no_answer_seconds: 20,
+            },
+        )
+        .await
+        .expect("console");
+        let (after, shown) = get(&test, &served).await;
+        assert_ne!(after, before);
+        assert!(shown.contains("<target>tel:+15550188</target>"), "{shown}");
+        // The rule the console wrote is not the client's, so the client's id and spelling are gone.
+        assert!(
+            !shown.contains("mine") && shown.contains(r#"id="cfu""#),
+            "{shown}"
+        );
+        test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn a_feature_code_changes_the_column_and_the_document_follows_it() {
+        let (test, tenant, _) = set_up().await;
+        let operator = the_operator(&test).await;
+        let served = line(&test, &operator, &tenant, "201", "+15550101").await;
+        put(
+            &test,
+            &served,
+            &document(20, &rule("mine", "<busy/>", "tel:+15550177")),
+        )
+        .await
+        .expect("put");
+        extensions::change_handling_from_the_phone(
+            &test.database,
+            &tenant,
+            &ExtensionId::from("201"),
+            &CallHandlingChange::Forward {
+                when: ForwardKind::Busy,
+                target: "203".to_owned(),
+            },
+        )
+        .await
+        .expect("feature code");
+        let (_, shown) = get(&test, &served).await;
+        assert!(shown.contains("<target>203</target>"), "{shown}");
+        assert!(!shown.contains("tel:+15550177"), "{shown}");
+        // Cancelling from the phone takes the rule out of the document, stale row and all.
+        extensions::change_handling_from_the_phone(
+            &test.database,
+            &tenant,
+            &ExtensionId::from("201"),
+            &CallHandlingChange::CancelForward {
+                when: ForwardScope::Busy,
+            },
+        )
+        .await
+        .expect("cancel");
+        let (_, shown) = get(&test, &served).await;
+        assert!(!shown.contains("<cp:rule "), "{shown}");
+        test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn a_target_that_is_a_colleagues_ims_line_becomes_that_extension() {
+        let (test, tenant, _) = set_up().await;
+        let operator = the_operator(&test).await;
+        let served = line(&test, &operator, &tenant, "201", "+15550101").await;
+        line(&test, &operator, &tenant, "202", "+15550102").await;
+        for (written, expected) in [
+            ("tel:+15550102", "202"),
+            ("tel:+1-555-0102", "202"),
+            ("sip:+15550102@ims.example.test;user=phone", "202"),
+            ("sip:+15550102@other.example.test", "202"),
+            // A colleague who is not an IMS line is an extension too.
+            ("203", "203"),
+            // The control: a number that is nobody's stays a number.
+            ("tel:+15550199", "+15550199"),
+        ] {
+            put(&test, &served, &document(20, &rule("a", "", written)))
+                .await
+                .unwrap_or_else(|error| panic!("{written}: {error:?}"));
+            assert_eq!(
+                forwarding(&test, &tenant, "201").await.always.as_deref(),
+                Some(expected),
+                "{written}"
+            );
+            // And the client reads what it wrote, not what it was resolved to.
+            let (_, shown) = get(&test, &served).await;
+            assert!(
+                shown.contains(&format!("<target>{written}</target>")),
+                "{written}: {shown}"
+            );
+        }
+        // A colleague of another organisation is only a number.
+        let other = tenants::create(
+            &test.database,
+            &operator,
+            &amsterdam("Other Office"),
+            &a_plan(),
+        )
+        .await
+        .expect("organisation");
+        extensions::create(
+            &test.database,
+            Actor::Operator(&operator),
+            &other,
+            &NewExtension {
+                number: ExtensionId::from("301"),
+                name: "Sam Carter".to_owned(),
+                voicemail: false,
+            },
+        )
+        .await
+        .expect("extension");
+        line(&test, &operator, &other, "301", "+15550301").await;
+        put(
+            &test,
+            &served,
+            &document(20, &rule("a", "", "tel:+15550301")),
+        )
+        .await
+        .expect("put");
+        assert_eq!(
+            forwarding(&test, &tenant, "201").await.always.as_deref(),
+            Some("+15550301")
+        );
+        // Itself is not somewhere to forward to.
+        let own = put(
+            &test,
+            &served,
+            &document(20, &rule("a", "", "tel:+15550101")),
+        )
+        .await
+        .expect_err("itself");
+        assert_eq!(phrase_of(own).0, "constraint-failure");
+        test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn local_digits_are_read_through_the_dialling_plan() {
+        let (test, tenant, _) = set_up().await;
+        let operator = the_operator(&test).await;
+        let served = line(&test, &operator, &tenant, "201", "+15550101").await;
+        put(&test, &served, &document(20, &rule("a", "", "0612345678")))
+            .await
+            .expect("put");
+        assert_eq!(
+            forwarding(&test, &tenant, "201").await.always.as_deref(),
+            Some("+99612345678")
+        );
+        test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn the_no_answer_time_goes_to_180_and_no_further() {
+        let (test, tenant, _) = set_up().await;
+        let operator = the_operator(&test).await;
+        let served = line(&test, &operator, &tenant, "201", "+15550101").await;
+        let busy = rule("a", "<no-answer/>", "tel:+15550177");
+        put(&test, &served, &document(180, &busy))
+            .await
+            .expect("180");
+        let stored = forwarding(&test, &tenant, "201").await;
+        assert_eq!(stored.no_answer_seconds, 180);
+        assert_eq!(stored.no_answer.as_deref(), Some("+15550177"));
+        let (etag, _) = get(&test, &served).await;
+        let refused = put(&test, &served, &document(181, &busy))
+            .await
+            .expect_err("181");
+        let (name, phrase) = phrase_of(refused);
+        assert_eq!(name, "constraint-failure");
+        assert!(phrase.contains("between 5 and 180"), "{phrase}");
+        // Nothing moved.
+        assert_eq!(
+            forwarding(&test, &tenant, "201").await.no_answer_seconds,
+            180
+        );
+        assert_eq!(get(&test, &served).await.0, etag);
+        // The console agrees: 180 is accepted there and 181 is not.
+        for (seconds, accepted) in [(180, true), (181, false)] {
+            let result = extensions::set_forwarding(
+                &test.database,
+                Actor::Operator(&operator),
+                &tenant,
+                &ExtensionId::from("202"),
+                &CallForwarding {
+                    always: None,
+                    busy: None,
+                    no_answer: None,
+                    no_answer_seconds: seconds,
+                },
+            )
+            .await;
+            assert_eq!(result.is_ok(), accepted, "{seconds}: {result:?}");
+        }
+        test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn emergency_numbers_and_non_numbers_are_refused_with_a_reason() {
+        let (test, tenant, _) = set_up().await;
+        let operator = the_operator(&test).await;
+        let served = line(&test, &operator, &tenant, "201", "+15550101").await;
+        for (written, words) in [
+            ("tel:112", "emergency"),
+            ("112", "emergency"),
+            ("sip:voicemail@pbx.example.test", "telephone number"),
+            ("sip:alice@pbx.example.test", "telephone number"),
+            ("*72", "telephone number"),
+        ] {
+            let error = put(
+                &test,
+                &served,
+                &document(20, &rule("a", "<busy/>", written)),
+            )
+            .await
+            .expect_err(written);
+            let (name, phrase) = phrase_of(error);
+            // The refusal is a constraint failure for a shape, a cannot-insert for a service.
+            assert!(
+                name == "constraint-failure" || name == "cannot-insert",
+                "{written}: {name}"
+            );
+            assert!(phrase.contains(words), "{written}: {phrase}");
+            assert_eq!(
+                forwarding(&test, &tenant, "201").await.busy,
+                None,
+                "{written}"
+            );
+        }
+        // The control: an ordinary target on the same rule is accepted.
+        put(
+            &test,
+            &served,
+            &document(20, &rule("a", "<busy/>", "tel:+15550177")),
+        )
+        .await
+        .expect("ordinary");
+        assert_eq!(
+            forwarding(&test, &tenant, "201").await.busy.as_deref(),
+            Some("+15550177")
+        );
+        // An emergency number is refused even on a rule that is switched off.
+        let parked = put(
+            &test,
+            &served,
+            &document(20, &rule("a", "<busy/><rule-deactivated/>", "tel:112")),
+        )
+        .await;
+        assert!(parked.is_err());
+        test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn an_unsupported_condition_changes_nothing_and_the_same_rule_without_it_is_accepted() {
+        let (test, tenant, _) = set_up().await;
+        let operator = the_operator(&test).await;
+        let served = line(&test, &operator, &tenant, "201", "+15550101").await;
+        put(
+            &test,
+            &served,
+            &document(20, &rule("keep", "", "tel:+15550177")),
+        )
+        .await
+        .expect("first");
+        let (etag, shown) = get(&test, &served).await;
+        let refused = put(
+            &test,
+            &served,
+            &document(40, &rule("x", "<roaming/>", "tel:+15550188")),
+        )
+        .await
+        .expect_err("roaming");
+        let (name, phrase) = phrase_of(refused);
+        assert_eq!(name, "cannot-insert");
+        assert!(phrase.contains("roaming"), "{phrase}");
+        assert_eq!(get(&test, &served).await, (etag.clone(), shown));
+        assert_eq!(
+            forwarding(&test, &tenant, "201").await.no_answer_seconds,
+            20
+        );
+        // Barring and a restriction default the PBX has no setting for are refused alike.
+        for body in [
+            r#"<simservs xmlns="http://uri.etsi.org/ngn/params/xml/simservs/xcap"><incoming-communication-barring/></simservs>"#,
+            r#"<simservs xmlns="http://uri.etsi.org/ngn/params/xml/simservs/xcap"><originating-identity-presentation-restriction><default-behaviour>presentation-restricted</default-behaviour></originating-identity-presentation-restriction></simservs>"#,
+        ] {
+            let error = put(&test, &served, body).await.expect_err(body);
+            assert_eq!(phrase_of(error).0, "cannot-insert", "{body}");
+        }
+        assert_eq!(get(&test, &served).await.0, etag);
+        // The same rule without the condition is accepted.
+        put(
+            &test,
+            &served,
+            &document(40, &rule("x", "", "tel:+15550188")),
+        )
+        .await
+        .expect("accepted");
+        assert_eq!(
+            forwarding(&test, &tenant, "201").await.always.as_deref(),
+            Some("+15550188")
+        );
+        test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn deleting_a_rule_clears_its_column_and_only_its_column() {
+        let (test, tenant, _) = set_up().await;
+        let operator = the_operator(&test).await;
+        let served = line(&test, &operator, &tenant, "201", "+15550101").await;
+        let both = format!(
+            "{}{}",
+            rule("always-rule", "", "tel:+15550177"),
+            rule("busy-rule", "<busy/>", "tel:+15550178")
+        );
+        put(&test, &served, &document(20, &both))
+            .await
+            .expect("put");
+        let selector =
+            Selector::parse(&format!(r#"{RULES_PATH}/cp:rule[@id="always-rule"]"#), None)
+                .expect("selector");
+        let reply = run(
+            &test,
+            &served,
+            Operation::DeleteNode(&selector),
+            Preconditions::default(),
+        )
+        .await
+        .expect("delete");
+        assert!(matches!(reply, Reply::Deleted { .. }));
+        let stored = forwarding(&test, &tenant, "201").await;
+        assert_eq!(stored.always, None);
+        assert_eq!(stored.busy.as_deref(), Some("+15550178"));
+        // Deleting it again finds nothing.
+        let again = run(
+            &test,
+            &served,
+            Operation::DeleteNode(&selector),
+            Preconditions::default(),
+        )
+        .await;
+        assert!(matches!(again, Err(StoreError::NotFound(_))), "{again:?}");
+        test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn a_deactivated_rule_parks_its_target_and_reactivating_restores_it() {
+        let (test, tenant, _) = set_up().await;
+        let operator = the_operator(&test).await;
+        let served = line(&test, &operator, &tenant, "201", "+15550101").await;
+        put(
+            &test,
+            &served,
+            &document(
+                20,
+                &rule("r", "<busy/><rule-deactivated/>", "tel:+15550177"),
+            ),
+        )
+        .await
+        .expect("parked");
+        assert_eq!(forwarding(&test, &tenant, "201").await.busy, None);
+        let (_, shown) = get(&test, &served).await;
+        assert!(
+            shown.contains("<rule-deactivated/>") && shown.contains("tel:+15550177"),
+            "{shown}"
+        );
+        // Reactivated by deleting the condition, which is how a client switches a rule on.
+        let selector = Selector::parse(
+            &format!(r#"{RULES_PATH}/cp:rule[@id="r"]/cp:conditions/rule-deactivated"#),
+            None,
+        )
+        .expect("selector");
+        run(
+            &test,
+            &served,
+            Operation::DeleteNode(&selector),
+            Preconditions::default(),
+        )
+        .await
+        .expect("reactivate");
+        assert_eq!(
+            forwarding(&test, &tenant, "201").await.busy.as_deref(),
+            Some("+15550177")
+        );
+        let (_, shown) = get(&test, &served).await;
+        assert!(!shown.contains("rule-deactivated"), "{shown}");
+        test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn switching_the_service_off_clears_the_columns_and_on_restores_them() {
+        let (test, tenant, _) = set_up().await;
+        let operator = the_operator(&test).await;
+        let served = line(&test, &operator, &tenant, "201", "+15550101").await;
+        put(
+            &test,
+            &served,
+            &document(20, &rule("r", "", "tel:+15550177")),
+        )
+        .await
+        .expect("on");
+        let selector =
+            Selector::parse("simservs/communication-diversion/@active", None).expect("selector");
+        run(
+            &test,
+            &served,
+            Operation::PutAttribute(&selector, b"false"),
+            Preconditions::default(),
+        )
+        .await
+        .expect("off");
+        assert_eq!(forwarding(&test, &tenant, "201").await.always, None);
+        let (_, shown) = get(&test, &served).await;
+        assert!(
+            shown.contains(r#"communication-diversion active="false""#),
+            "{shown}"
+        );
+        assert!(shown.contains("tel:+15550177"), "{shown}");
+        run(
+            &test,
+            &served,
+            Operation::PutAttribute(&selector, b"true"),
+            Preconditions::default(),
+        )
+        .await
+        .expect("on again");
+        assert_eq!(
+            forwarding(&test, &tenant, "201").await.always.as_deref(),
+            Some("+15550177")
+        );
+        test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn not_reachable_rides_on_no_answer_and_node_gets_return_what_was_put() {
+        let (test, tenant, _) = set_up().await;
+        let operator = the_operator(&test).await;
+        let served = line(&test, &operator, &tenant, "201", "+15550101").await;
+        let rules = format!(
+            "{}{}",
+            rule("n", "<no-answer/>", "tel:+15550177"),
+            rule("r", "<not-reachable/>", "tel:+15550177")
+        );
+        put(&test, &served, &document(30, &rules))
+            .await
+            .expect("put");
+        let stored = forwarding(&test, &tenant, "201").await;
+        assert_eq!(stored.no_answer.as_deref(), Some("+15550177"));
+        let (_, shown) = get(&test, &served).await;
+        assert!(shown.contains("<not-reachable/>"), "{shown}");
+        // A node GET of the timer and of an attribute.
+        let timer = Selector::parse("simservs/communication-diversion/NoReplyTimer", None).unwrap();
+        let reply = run(
+            &test,
+            &served,
+            Operation::GetNode(&timer),
+            Preconditions::default(),
+        )
+        .await
+        .expect("timer");
+        match reply {
+            Reply::Node {
+                body, content_type, ..
+            } => {
+                assert!(body.contains(">30<"), "{body}");
+                assert_eq!(content_type, "application/xcap-el+xml");
+            }
+            other => panic!("{other:?}"),
+        }
+        let id = Selector::parse(&format!(r#"{RULES_PATH}/cp:rule[@id="r"]/@id"#), None).unwrap();
+        match run(
+            &test,
+            &served,
+            Operation::GetNode(&id),
+            Preconditions::default(),
+        )
+        .await
+        .expect("id")
+        {
+            Reply::Node {
+                body, content_type, ..
+            } => {
+                assert_eq!(body, "r");
+                assert_eq!(content_type, "application/xcap-att+xml");
+            }
+            other => panic!("{other:?}"),
+        }
+        let missing =
+            Selector::parse(&format!(r#"{RULES_PATH}/cp:rule[@id="zzz"]"#), None).unwrap();
+        assert!(matches!(
+            run(
+                &test,
+                &served,
+                Operation::GetNode(&missing),
+                Preconditions::default()
+            )
+            .await,
+            Err(StoreError::NotFound(_))
+        ));
+        // PUT of a rule element inserts it, and the NoReplyTimer element replaces in place.
+        let new_rule = rule("b", "<busy/>", "203");
+        let at = Selector::parse(&format!(r#"{RULES_PATH}/cp:rule[@id="b"]"#), None).unwrap();
+        let wrapped = new_rule.replace(
+            "<cp:rule ",
+            r#"<cp:rule xmlns:cp="urn:ietf:params:xml:ns:common-policy" xmlns="http://uri.etsi.org/ngn/params/xml/simservs/xcap" "#,
+        );
+        match run(
+            &test,
+            &served,
+            Operation::PutElement(&at, wrapped.as_bytes()),
+            Preconditions::default(),
+        )
+        .await
+        .expect("insert")
+        {
+            Reply::Written { created, .. } => assert!(created),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            forwarding(&test, &tenant, "201").await.busy.as_deref(),
+            Some("203")
+        );
+        test.finish().await.expect("cleanup");
+    }
 }

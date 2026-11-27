@@ -1067,6 +1067,15 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 106,
         sql: include_str!("../migrations/0117_conference_factory.sql"),
     },
+    // Expanding: what an XCAP client wrote for an IMS line's diversion rules (ids, targets as written, deactivated
+    // rules) as two new tables that only shape a GET, and the no-answer time widened to 180 seconds. `compatible_from`
+    // stays at 106.
+    Migration {
+        version: 118,
+        name: "simservs rules",
+        compatible_from: 106,
+        sql: include_str!("../migrations/0118_simservs_rules.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

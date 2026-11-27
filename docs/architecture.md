@@ -2069,8 +2069,15 @@ and its own hostnames.
   registrations list and so the directory snapshot's available/unavailable state) leave an extension with
   registration off out, so a binding that outlives the switch counts for nothing and the extension is simply
   unavailable to a flow.
+- **An IMS line's diversions as a simservs document (`simservs::store`, migration 0118).** The document is never
+  stored: it is rendered from the forward columns on each request, and `simservs_rules` / `simservs_services` keep
+  only what a client wrote that a column cannot say (rule ids, targets as written, a rule or the service switched off),
+  believed only while the column agrees, so a console or feature-code change renders canonically. A request is one
+  transaction with the extension row locked: render, ETag (hex SHA-256), preconditions, apply, write, re-render and
+  compare canonically with what was put (any difference is a 409 and a rollback). A target that is a colleague's IMS
+  line becomes that extension.
 - **Do-not-disturb and forwards, per extension.** `extensions.do_not_disturb` and `forward_always`,
-  `forward_busy`, `forward_no_answer` with `forward_no_answer_seconds` (5 to 120, default 20; migration 0096). A
+  `forward_busy`, `forward_no_answer` with `forward_no_answer_seconds` (5 to 180, default 20; migration 0096, widened by 0118). A
   forward's target is one text value, an extension number of the same organisation or a number outside in
   international form (`+` and 6 to 15 digits); the two cannot be mistaken for each other, and the shape is a
   `CHECK` as well as validated where it is set. `extensions::set_do_not_disturb` and `extensions::set_forwarding`
