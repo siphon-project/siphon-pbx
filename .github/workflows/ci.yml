@@ -18,18 +18,29 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
-# Every job runs on the self-hosted runner while hosted runners are unavailable. The runner takes
-# several jobs at once on one Docker host, so Postgres gets whatever host port Docker hands it, and
-# each run's end-to-end stacks and images go by names of their own (SIPHON_PBX_E2E_PROJECT): runs
-# neither wait for each other nor take each other's stack down.
+# Where the jobs run is the repository variable CI_RUNS_ON (Settings, Secrets and variables, Actions,
+# Variables), read as JSON by every job's `runs-on`:
+#   unset                      the self-hosted lab runners, ["self-hosted","pbx-lab"]
+#   "ubuntu-latest"            GitHub-hosted runners (the value is a JSON string, quotes included)
+# fromJSON turns either into what `runs-on` takes, a label list or a single label.
+#
+# Each job installs what it needs when it is not already there (tshark, ffmpeg), so a clean hosted runner
+# works as the lab runners do. The lab runners take several jobs at once on one Docker host, so Postgres gets
+# whatever host port Docker hands it, and each run's end-to-end stacks and images go by names of their own
+# (SIPHON_PBX_E2E_PROJECT): runs neither wait for each other nor take each other's stack down.
+#
+# siphon-pbx's image is built once, by the `image` job, and handed to every end-to-end job as an artifact
+# (docker save, docker load): a hosted runner starts with no layer cache, and building it in each of the ten
+# jobs that run a stack cost ten cold Rust builds.
 jobs:
   fmt:
     name: rustfmt
-    runs-on: [self-hosted, pbx-lab]
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: stable
           components: rustfmt
       - run: cargo fmt --all -- --check
 
@@ -39,18 +50,28 @@ jobs:
   # resolves them as `up` would and starts nothing (test_compose_layers.py).
   script:
     name: sip script
-    runs-on: [self-hosted, pbx-lab]
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      # The remote-announcement test builds a shorter Ogg Opus with ffmpeg as its control. Installed only when
+      # not already runnable.
+      - name: ffmpeg
+        run: |
+          if ! ffmpeg -version >/dev/null 2>&1; then
+            sudo -n apt-get update
+            sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ffmpeg
+          fi
+          ffmpeg -version | sed -n 1p
       - run: python3 -m unittest discover -s deploy/e2e -p 'test_*.py' --verbose
 
   clippy:
     name: clippy (-D warnings)
-    runs-on: [self-hosted, pbx-lab]
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: stable
           components: clippy
       # The house gate: clippy clean across every target and feature. The workspace lint table
       # also denies unwrap/expect outside tests and forbids unsafe, so this job enforces both.
@@ -58,7 +79,7 @@ jobs:
 
   test:
     name: test
-    runs-on: [self-hosted, pbx-lab]
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
     # The storage and API tests run against a real Postgres, never a mock: the schema, the
     # migrations and every query are part of what is under test.
     services:
@@ -76,8 +97,10 @@ jobs:
           --health-timeout 5s
           --health-retries 20
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
       # The Wireshark-validated tests fail without tshark and text2pcap rather than skipping, so the
       # decoder has to be here. Installed only when it is not already runnable; the preseed answers the
       # capture-permission prompt that otherwise stops a non-interactive install. `sed -n 1p` rather
@@ -103,13 +126,13 @@ jobs:
 
   web:
     name: web (types, tests, build)
-    runs-on: [self-hosted, pbx-lab]
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
     defaults:
       run:
         working-directory: web
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "22"
       - run: npm ci
@@ -120,20 +143,24 @@ jobs:
 
   docs:
     name: doc
-    runs-on: [self-hosted, pbx-lab]
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
     env:
       RUSTDOCFLAGS: -D warnings
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
       - run: cargo doc --workspace --no-deps --all-features --locked
 
   deny:
     name: cargo-deny (bans, licenses, sources)
-    runs-on: [self-hosted, pbx-lab]
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
       # The deterministic half of cargo-deny: a pure function of the dependency graph, so its
       # verdict only moves when a PR moves the graph. Advisories live in audit.yml. Installed
       # pinned and run directly rather than through cargo-deny-action, whose injected --log-level
@@ -147,11 +174,13 @@ jobs:
   # UI is built into the binary rather than served beside it.
   sbom:
     name: SBOM (SPDX + CycloneDX)
-    runs-on: [self-hosted, pbx-lab]
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "22"
       # Pinned like cargo-deny: the component list a scanner ingests should not change because a
@@ -170,13 +199,35 @@ jobs:
         run: npm sbom --sbom-format cyclonedx --omit dev > ../siphon-pbx-web.cdx.json
         working-directory: web
       - name: Upload the bill of materials
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: sbom
           path: |
             siphon-pbx.spdx.json
             siphon-pbx.cdx.json
             siphon-pbx-web.cdx.json
+
+  # siphon-pbx's image, built once from this commit for every job below that runs a stack. Saved as an
+  # artifact because a hosted runner has no layer cache and no Docker daemon in common with the next job; the
+  # tag is the run's own so that on a runner that keeps its Docker between runs, runs never share one.
+  image:
+    name: siphon-pbx image
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: docker build --tag "$SIPHON_PBX_E2E_PREBUILT_IMAGE" .
+        env:
+          SIPHON_PBX_E2E_PREBUILT_IMAGE: siphon-pbx:ci-${{ github.run_id }}-${{ github.run_attempt }}
+      - run: docker save "$SIPHON_PBX_E2E_PREBUILT_IMAGE" | gzip --fast > siphon-pbx-image.tar.gz
+        env:
+          SIPHON_PBX_E2E_PREBUILT_IMAGE: siphon-pbx:ci-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: siphon-pbx-image
+          path: siphon-pbx-image.tar.gz
+          compression-level: 0
+          retention-days: 1
 
   # The telephony stack end to end: siphon-pbx's image built from this commit, siphon-sip and
   # siphon-rtp from their digest-pinned release images, calls placed with SIPp. Nothing is mocked;
@@ -187,14 +238,20 @@ jobs:
   # that between them they run every scenario; a part that runs none of its own fails.
   telephony:
     name: telephony stack (siphon-sip, siphon-rtp, SIPp) ${{ matrix.part }}/3
-    runs-on: [self-hosted, pbx-lab]
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         part: [1, 2, 3]
+    needs: image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: siphon-pbx-image
+      - name: load the image
+        run: gunzip --stdout siphon-pbx-image.tar.gz | docker load
       # A recorded call is stored as Ogg Opus, and the script decodes it with ffmpeg, which shares no code
       # with the engine that wrote it or the reader that measured it. Installed only when not already runnable.
       - name: ffmpeg
@@ -207,6 +264,7 @@ jobs:
       # Each part is its own project: the parts share a runner's Docker and run side by side.
       - run: deploy/e2e/telephony.sh
         env:
+          SIPHON_PBX_E2E_PREBUILT_IMAGE: siphon-pbx:ci-${{ github.run_id }}-${{ github.run_attempt }}
           SIPHON_PBX_E2E_PART: ${{ matrix.part }}/3
           SIPHON_PBX_E2E_PROJECT: siphon-pbx-e2e-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.part }}
       # Runs even when the job is cancelled or times out, which is the one case the script's own
@@ -221,12 +279,19 @@ jobs:
   # (a second TLS listener, a client certificate) and the telephony job proves the stack without it.
   teams:
     name: teams direct routing (fake Microsoft, SIPp)
-    runs-on: [self-hosted, pbx-lab]
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
     timeout-minutes: 30
+    needs: image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: siphon-pbx-image
+      - name: load the image
+        run: gunzip --stdout siphon-pbx-image.tar.gz | docker load
       - run: deploy/e2e/teams.sh
         env:
+          SIPHON_PBX_E2E_PREBUILT_IMAGE: siphon-pbx:ci-${{ github.run_id }}-${{ github.run_attempt }}
           SIPHON_PBX_E2E_PROJECT: siphon-pbx-teams-e2e-${{ github.run_id }}-${{ github.run_attempt }}
       - name: tear the stack down
         if: always()
@@ -237,12 +302,19 @@ jobs:
   # siphon-pbx serves. The script asserts the handshakes, the cookies and the redirect.
   tls:
     name: tls proxy (Caddy, on-demand certificates)
-    runs-on: [self-hosted, pbx-lab]
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
     timeout-minutes: 45
+    needs: image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: siphon-pbx-image
+      - name: load the image
+        run: gunzip --stdout siphon-pbx-image.tar.gz | docker load
       - run: deploy/e2e/tls.sh
         env:
+          SIPHON_PBX_E2E_PREBUILT_IMAGE: siphon-pbx:ci-${{ github.run_id }}-${{ github.run_attempt }}
           SIPHON_PBX_E2E_PROJECT: siphon-pbx-tls-e2e-${{ github.run_id }}-${{ github.run_attempt }}
       - name: tear the stack down
         if: always()
@@ -267,14 +339,20 @@ jobs:
   # carries the part so two of them on one runner share no containers.
   telephony-host:
     name: telephony stack (host namespace) ${{ matrix.part }}/3
-    runs-on: [self-hosted, pbx-lab]
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         part: [1, 2, 3]
+    needs: image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: siphon-pbx-image
+      - name: load the image
+        run: gunzip --stdout siphon-pbx-image.tar.gz | docker load
       # A recorded call is stored as Ogg Opus, and the script decodes it with ffmpeg, which shares no code
       # with the engine that wrote it or the reader that measured it. Installed only when not already runnable.
       - name: ffmpeg
@@ -286,6 +364,7 @@ jobs:
           ffmpeg -version | sed -n 1p
       - run: deploy/e2e/telephony.sh
         env:
+          SIPHON_PBX_E2E_PREBUILT_IMAGE: siphon-pbx:ci-${{ github.run_id }}-${{ github.run_attempt }}
           HOST_NETWORK: 1
           SIPHON_PBX_E2E_PART: ${{ matrix.part }}/3
           SIPHON_PBX_E2E_PROJECT: siphon-pbx-host-e2e-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.part }}
@@ -299,12 +378,19 @@ jobs:
   # break. Its own job because it brings up two stacks, and the jobs above prove one.
   cluster:
     name: two nodes on one database (trunk ownership)
-    runs-on: [self-hosted, pbx-lab]
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
     timeout-minutes: 45
+    needs: image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: siphon-pbx-image
+      - name: load the image
+        run: gunzip --stdout siphon-pbx-image.tar.gz | docker load
       - run: deploy/e2e/cluster.sh
         env:
+          SIPHON_PBX_E2E_PREBUILT_IMAGE: siphon-pbx:ci-${{ github.run_id }}-${{ github.run_attempt }}
           SIPHON_PBX_E2E_PROJECT: siphon-pbx-cluster-e2e-${{ github.run_id }}-${{ github.run_attempt }}
       # The second stack first: it mounts the first one's secrets volume.
       - name: tear both stacks down
@@ -322,12 +408,19 @@ jobs:
   # with the registrar in memory, as the control.
   cluster-valkey:
     name: two nodes on one Valkey (registrar store)
-    runs-on: [self-hosted, pbx-lab]
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
     timeout-minutes: 45
+    needs: image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: siphon-pbx-image
+      - name: load the image
+        run: gunzip --stdout siphon-pbx-image.tar.gz | docker load
       - run: deploy/e2e/cluster.sh
         env:
+          SIPHON_PBX_E2E_PREBUILT_IMAGE: siphon-pbx:ci-${{ github.run_id }}-${{ github.run_attempt }}
           SIPHON_PBX_E2E_REGISTRAR: valkey
           SIPHON_PBX_E2E_PROJECT: siphon-pbx-cluster-valkey-e2e-${{ github.run_id }}-${{ github.run_attempt }}
       - name: tear both stacks down
@@ -354,7 +447,7 @@ jobs:
   # lockfile and installed with no install scripts; it runs here only and is never shipped.
   mcp-client:
     name: mcp endpoint (official client)
-    runs-on: [self-hosted, pbx-lab]
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
     services:
       postgres:
         image: postgres:17
@@ -370,10 +463,12 @@ jobs:
           --health-timeout 5s
           --health-retries 20
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
       - run: cargo build -p siphon-pbx --locked
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "22"
       - run: npm ci --ignore-scripts
@@ -389,6 +484,7 @@ jobs:
     if: always()
     needs:
       [
+        image,
         fmt,
         script,
         clippy,
@@ -405,7 +501,7 @@ jobs:
         tls,
         mcp-client,
       ]
-    runs-on: [self-hosted, pbx-lab]
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
     steps:
       - name: All jobs succeeded
         run: |

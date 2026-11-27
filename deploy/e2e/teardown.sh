@@ -28,6 +28,11 @@ for project in "$@"; do
   down "$project"
 done
 
+# The shared image a run's jobs loaded (siphon-pbx:ci-<run>-<attempt>) is one tag per run, so they pile up on a
+# runner that keeps its Docker between runs. One still in use cannot be removed and stays.
+old_images="$(docker images --format '{{.Repository}}:{{.Tag}}' --filter "reference=$prefix:ci-*" --filter "until=$stale_after" 2>/dev/null)"
+[ -z "$old_images" ] || docker image rm $old_images >/dev/null 2>&1
+
 # Then anything an earlier run left behind, running or exited.
 stale="$(docker ps --all --quiet --filter "label=com.docker.compose.project" --filter "until=$stale_after" 2>/dev/null)"
 [ -n "$stale" ] || exit 0

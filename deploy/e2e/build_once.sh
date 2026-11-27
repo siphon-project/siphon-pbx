@@ -9,12 +9,29 @@
 # with --no-build from what was built.
 build_each_image_once() {
   local compose_function="$1"
-  local configuration services
+  local configuration services prebuilt="${SIPHON_PBX_E2E_PREBUILT_IMAGE:-}"
   configuration="$("$compose_function" config --format json)" || return 1
   services="$(jq -r '[.services | to_entries[] | select(.value.build != null)
-      | {image: (.value.image // .key), name: .key}] | unique_by(.image) | .[].name' <<<"$configuration")" ||
+      | {image: (.value.image // .key), name: .key}] | unique_by(.image) | .[]
+      | [.name, .image] | @tsv' <<<"$configuration")" ||
     return 1
   [ -n "$services" ] || return 0
-  # shellcheck disable=SC2086 # one word per service name
-  "$compose_function" build $services
+  local name image build_services=()
+  while IFS=$'\t' read -r name image; do
+    # With SIPHON_PBX_E2E_PREBUILT_IMAGE set, siphon-pbx's own image is not built here but tagged from the
+    # one an earlier job built from this commit and handed over (docker save / docker load), so a run's
+    # jobs share one build instead of each doing it from cold. Its absence is an error, not a reason to
+    # build: a job that was meant to use the shared image must not quietly test another one.
+    if [ -n "$prebuilt" ] && [ "${image%%:*}" = "siphon-pbx" ]; then
+      docker image inspect "$prebuilt" >/dev/null 2>&1 || {
+        echo "build_once: SIPHON_PBX_E2E_PREBUILT_IMAGE=$prebuilt is not loaded" >&2
+        return 1
+      }
+      docker tag "$prebuilt" "$image" || return 1
+    else
+      build_services+=("$name")
+    fi
+  done <<<"$services"
+  [ "${#build_services[@]}" -gt 0 ] || return 0
+  "$compose_function" build "${build_services[@]}"
 }

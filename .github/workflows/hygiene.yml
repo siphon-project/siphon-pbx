@@ -32,9 +32,9 @@ permissions:
 jobs:
   no-stray-references:
     name: no stray local-tooling or product references
-    runs-on: [self-hosted, pbx-lab]
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Scan for local-tooling references
         run: |
           p1='cl''aude'; p2='sub''agent'; p3='project mem''ory'

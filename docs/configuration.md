@@ -841,6 +841,11 @@ A siphon-sip image for `ims.sh` to run instead of the pinned one.
 and a private CA; `memory` keeps it in memory, and the restart step then shows nothing is kept.
 - Default: `memory`. Read by: `deploy/e2e/cluster.sh`, set per job by CI.
 
+### `SIPHON_PBX_E2E_PREBUILT_IMAGE`
+A siphon-pbx image an earlier job already built, which the end-to-end scripts tag as the run's own instead of
+building it again. It must be loaded; a missing one fails the run rather than falling back to a build.
+- Default: unset (each script builds). Read by: `deploy/e2e/build_once.sh`, set per job by CI.
+
 ### `SIPHON_PBX_E2E_STALE_AFTER`
 How old an end-to-end project must be before `teardown.sh` removes it as abandoned.
 - Default: `2h`. Read by: `deploy/e2e/teardown.sh`.

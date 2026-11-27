@@ -19,10 +19,12 @@ permissions:
 jobs:
   advisories:
     name: cargo-deny advisories
-    runs-on: [self-hosted, pbx-lab]
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
       - name: Install cargo-deny (pinned)
         run: cargo install cargo-deny --version 0.19.9 --locked
       - name: Check advisories
