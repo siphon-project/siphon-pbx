@@ -42,6 +42,8 @@ pub struct ImsSession {
     /// The organisation's IMS home domain, for an IMS URI the PBX writes itself. When it has none, the
     /// served user's own domain is used: the identity the core already knows the user by.
     pub ims_domain: Option<String>,
+    /// Whether the caller asked for their identity to be withheld, [`IscRequest::caller_withheld`].
+    pub caller_withheld: bool,
 }
 
 impl ImsSession {
@@ -62,6 +64,7 @@ impl ImsSession {
             asserted_identity: request.asserted_identity.clone(),
             charging_vector: request.charging_vector.clone(),
             ims_domain,
+            caller_withheld: request.caller_withheld,
         }
     }
 
@@ -118,14 +121,23 @@ impl ImsSession {
             SessionCase::Terminating => self.asserted_identity.clone(),
             SessionCase::Originating => Some(self.served_identity()),
         };
+        let mut headers = self.charging_headers();
+        // A caller who asked to be withheld stays withheld to the phone this leg rings: anonymous in
+        // From, the identity kept asserted for the trust domain (RFC 3323 §4.1.1.3, TS 24.607).
+        let from = if self.caller_withheld {
+            headers.push(privacy_header());
+            Some(ANONYMOUS.to_owned())
+        } else {
+            p_asserted_identity
+                .as_deref()
+                .map(|identity| self.presented_from(identity))
+        };
         ImsLeg {
             uri: impu.to_owned(),
             route: self.return_route.clone(),
-            from: p_asserted_identity
-                .as_deref()
-                .map(|identity| self.presented_from(identity)),
+            from,
             p_asserted_identity,
-            headers: self.charging_headers(),
+            headers,
         }
     }
 
@@ -146,8 +158,8 @@ impl ImsSession {
             CallerId::Trunk | CallerId::Caller | CallerId::Withheld => self.served_identity(),
         };
         let mut headers = self.charging_headers();
-        let from = if matches!(caller_id, CallerId::Withheld) {
-            headers.push(("Privacy".to_owned(), "id".to_owned()));
+        let from = if matches!(caller_id, CallerId::Withheld) || self.caller_withheld {
+            headers.push(privacy_header());
             ANONYMOUS.to_owned()
         } else {
             self.presented_from(&presented)
@@ -160,6 +172,11 @@ impl ImsSession {
             headers,
         }
     }
+}
+
+/// The request that the next hop withhold the identity beyond the trust domain (RFC 3323, RFC 3325 §9.3).
+fn privacy_header() -> (String, String) {
+    ("Privacy".to_owned(), "id".to_owned())
 }
 
 /// The leg that hands a session the PBX does not serve back to the S-CSCF unchanged: the Request-URI as
@@ -204,6 +221,7 @@ mod tests {
             }),
             charging_vector: Some("icid-value=abc123".to_owned()),
             request_uri: "sip:+15550199@ims.example.test;user=phone".to_owned(),
+            caller_withheld: false,
         }
     }
 
@@ -279,6 +297,70 @@ mod tests {
             Some("sip:anonymous@anonymous.invalid")
         );
         assert!(withheld.p_asserted_identity.is_some());
+    }
+
+    fn withholding(session_case: SessionCase) -> ImsSession {
+        let mut request = request(session_case);
+        request.caller_withheld = true;
+        ImsSession::new(
+            &request,
+            vec![ROUTE.to_owned()],
+            ExtensionId::from("201"),
+            "sip:+15550101@ims.example.test".to_owned(),
+            None,
+        )
+    }
+
+    #[test]
+    fn a_ring_for_a_caller_who_withheld_is_anonymous_with_privacy_and_keeps_the_identity_asserted()
+    {
+        for session_case in [SessionCase::Terminating, SessionCase::Originating] {
+            let leg = withholding(session_case).ring_leg("sip:+15550102@ims.example.test");
+            assert_eq!(
+                leg.from.as_deref(),
+                Some("sip:anonymous@anonymous.invalid"),
+                "{session_case:?}"
+            );
+            assert!(leg.headers.contains(&privacy_header()), "{session_case:?}");
+            assert!(leg.headers.contains(&charging()), "{session_case:?}");
+            assert!(leg.p_asserted_identity.is_some(), "{session_case:?}");
+            // The control: the same session of a caller who did not withhold names them.
+            let shown = session(session_case, None).ring_leg("sip:+15550102@ims.example.test");
+            assert_ne!(
+                shown.from.as_deref(),
+                Some("sip:anonymous@anonymous.invalid")
+            );
+            assert!(
+                shown
+                    .from
+                    .as_deref()
+                    .is_some_and(|from| from.contains("+1555"))
+            );
+            assert!(
+                !shown.headers.contains(&privacy_header()),
+                "{session_case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_call_out_for_a_caller_who_withheld_is_anonymous_whatever_the_flow_presents() {
+        for caller_id in [
+            CallerId::Caller,
+            CallerId::Trunk,
+            CallerId::Fixed {
+                number: "+15550100".to_owned(),
+            },
+        ] {
+            let leg = withholding(SessionCase::Originating).outbound_leg("+15550199", &caller_id);
+            assert_eq!(
+                leg.from.as_deref(),
+                Some("sip:anonymous@anonymous.invalid"),
+                "{caller_id:?}"
+            );
+            assert!(leg.headers.contains(&privacy_header()), "{caller_id:?}");
+            assert!(leg.p_asserted_identity.is_some(), "{caller_id:?}");
+        }
     }
 
     #[test]

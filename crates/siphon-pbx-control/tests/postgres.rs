@@ -3189,6 +3189,7 @@ fn isc_request(
         asserted_identity: Some("sip:+15550142@ims.example.test".to_owned()),
         charging_vector: Some("icid-value=abc123".to_owned()),
         request_uri: format!("{served_user};user=phone"),
+        caller_withheld: false,
     }
 }
 

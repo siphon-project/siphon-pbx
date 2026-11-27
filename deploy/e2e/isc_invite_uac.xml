@@ -18,6 +18,8 @@
     -key odi <id>          the original dialog identifier in the S-CSCF's own Route entry
     -key asserted <uri>    the P-Asserted-Identity the S-CSCF asserts: the caller
     -key icid <id>         the P-Charging-Vector's icid-value
+    -key privacy <value>   the Privacy header: none for a caller who asked for nothing, id for one who
+                           asked to be withheld (RFC 3325 §9.3); ims.sh passes none unless told
     -key scscf <address>   where the S-CSCF's own Route entry points: isc_scscf_uas.xml's address
     -cid_str <id>          the Call-ID, so the test can look the call up afterwards
 
@@ -41,6 +43,7 @@ CSeq: 1 INVITE
 Contact: <sip:[local_ip]:[local_port];transport=[transport]>
 Max-Forwards: 70
 P-Served-User: <[served]>;sescase=[sescase];regstate=reg
+Privacy: [privacy]
 P-Asserted-Identity: <[asserted]>
 P-Charging-Vector: icid-value=[icid];orig-ioi=ims.example.test
 User-Agent: siphon-pbx-e2e

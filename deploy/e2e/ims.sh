@@ -184,13 +184,21 @@ wait_until_connected() {
 
 # The S-CSCF's receiving side, detached and listening on 5096 before the call that reaches it is placed.
 # expect_leg <request line> <odi> <asserted> <icid> [from] [scenario]: each a regular expression; the From
-# is the asserted identity unless named, and the scenario isc_scscf_uas.xml unless named.
+# is the asserted identity unless named, and the scenario isc_scscf_uas.xml unless named. A seventh argument
+# says what the leg must carry for Privacy: `asked` (Privacy: id arrived) or `absent` (no Privacy header
+# did); left out, it is not looked at.
 expect_leg() {
   local template="${6:-isc_scscf_uas.xml}" scenario="$work/scenarios/isc_scscf_uas-$2.xml" from="${5:-$3}"
+  local privacy_check=""
+  case "${7:-}" in
+    asked) privacy_check='<ereg regexp="^id" search_in="hdr" header="Privacy:" check_it="true" assign_to="privacy" />' ;;
+    absent) privacy_check='<ereg regexp="." search_in="hdr" header="Privacy:" check_it_inverse="true" assign_to="privacy" />' ;;
+  esac
   # sed reads a backslash in its replacement as an escape, so each is doubled to reach the scenario as
   # written: without it `\+` arrived as `+` and the request-line check matched nothing.
   sed -e "s|EXPECT_REQUEST_LINE|${1//\\/\\\\}|" -e "s|EXPECT_ODI|$2|" \
     -e "s|EXPECT_ASSERTED|${3//\\/\\\\}|" -e "s|EXPECT_ICID|$4|" -e "s|EXPECT_FROM|${from//\\/\\\\}|" \
+    -e "s|<!-- PRIVACY_CHECK -->|${privacy_check//|/\\|}|" \
     "$here/$template" >"$scenario"
   scscf_container="$(docker run --detach $(sipp_network) \
     --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
@@ -213,16 +221,17 @@ leg_arrived() {
 }
 
 # hand_over <scenario> <expected status> <request user> <served> <sescase> <odi> <asserted> <call id> [from]
+# [privacy]: the caller's Privacy header, none unless named.
 hand_over() {
   local scenario="$1" status="$2" user="$3" served="$4" sescase="$5" odi="$6" asserted="$7"
-  local call_id="$8" from="${9:-$stack_address}" log="$work/sipp-$8.log" as_entry=""
+  local call_id="$8" from="${9:-$stack_address}" log="$work/sipp-$8.log" as_entry="" privacy="${10:-none}"
   [ "$route_form" = as-on-top ] && as_entry='<sip:[remote_ip]:[remote_port];lr>, '
   sed -e "s/EXPECTED_STATUS/$status/" -e "s|AS_ENTRY|$as_entry|" "$here/$scenario" \
     >"$work/scenarios/$status-$scenario"
   docker run --rm $(sipp_network) --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
     -sf "/scenarios/$status-$scenario" -i "$from" -p 5094 -s "$user" -cid_str "$call_id" \
     -key served "$served" -key sescase "$sescase" -key odi "$odi" -key asserted "$asserted" \
-    -key icid "icid-$odi" -key scscf "$scscf_address" -m 1 -timeout 30s -timeout_error "$stack_address:5060" >"$log" 2>&1
+    -key icid "icid-$odi" -key scscf "$scscf_address" -key privacy "$privacy" -m 1 -timeout 30s -timeout_error "$stack_address:5060" >"$log" 2>&1
 }
 
 # call_record <call id>: the organisation's record of the call, once it has been written.
@@ -531,6 +540,22 @@ jq -e '.[1].brief.context.caller | (has("asserted") | not) and .number == "+1555
 jq -e '.[2].brief.context.caller | (has("asserted") | not) and .number == "+15550199"' \
   <"$work/bot-brief.json" >/dev/null ||
   fail "a call from a source that is not the S-CSCF was told an asserted caller: $(jq -c '.[2].brief.context.caller' <"$work/bot-brief.json")"
+
+step "a caller who asked for privacy: the handset's leg is anonymous in From, Privacy: id, identity still asserted"
+expect_leg 'INVITE sip:\+15550101@ims\.example\.test SIP/2\.0' e2eprivacy 'sip:\+15550142@ims\.example\.test' \
+  icid-e2eprivacy 'sip:anonymous@anonymous\.invalid' isc_scscf_uas.xml asked
+hand_over isc_invite_uac.xml 200 +15550101 sip:+15550101@ims.example.test term e2eprivacy \
+  sip:+15550142@ims.example.test "ims-privacy-$run@example.invalid" "$stack_address" id ||
+  fail "a terminating call from a caller who asked for privacy was not answered through the S-CSCF"
+leg_arrived "terminating ring for a caller who asked for privacy"
+
+step "the control: the same call from a caller who asked for nothing shows their identity and no Privacy"
+expect_leg 'INVITE sip:\+15550101@ims\.example\.test SIP/2\.0' e2eshown 'sip:\+15550142@ims\.example\.test' \
+  icid-e2eshown 'sip:\+15550142@ims\.example\.test' isc_scscf_uas.xml absent
+hand_over isc_invite_uac.xml 200 +15550101 sip:+15550101@ims.example.test term e2eshown \
+  sip:+15550142@ims.example.test "ims-shown-$run@example.invalid" "$stack_address" none ||
+  fail "a terminating call from a caller who asked for nothing was not answered through the S-CSCF"
+leg_arrived "terminating ring for a caller who asked for nothing"
 
 step "a served user nobody has bound, under reject: 404"
 hand_over isc_refused_uac.xml 404 +15550177 sip:+15550177@ims.example.test term e2eunknown \

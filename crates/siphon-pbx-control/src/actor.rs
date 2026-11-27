@@ -3309,13 +3309,13 @@ impl Calling<'_> {
         // An agent's phone is shown the queued caller the way any rung phone is. This is a bridging
         // dial, the one path on which siphon-sip once presented the caller's own From host. A Teams agent
         // is shown the caller its own leg carries, at the organisation's derived trunk.
-        let presented = PresentedCaller::at(&self.caller_number, &self.caller_name, &domain);
+        let presented = self.presented_caller(&domain);
         match self
             .control
             .dial(
                 rung.into_iter().map(|(target, _)| target).collect(),
                 ring_ms,
-                Vec::new(),
+                self.privacy_headers(),
                 presented,
                 WhenAnswered::BridgeWithoutARingback,
                 self.caller_origin,
@@ -3632,6 +3632,24 @@ impl Calling<'_> {
         }
     }
 
+    /// The caller as a phone of the organisation at `domain` is shown it: who they are, or anonymous
+    /// where they asked to be withheld (RFC 3323), so a number the caller withheld never reaches a phone.
+    fn presented_caller(&self, domain: &str) -> Option<PresentedCaller> {
+        if self.call_facts.caller_withheld {
+            return Some(PresentedCaller::withheld());
+        }
+        PresentedCaller::at(&self.caller_number, &self.caller_name, domain)
+    }
+
+    /// The `Privacy` header a leg rung for a caller who asked to be withheld carries (RFC 3323 §4.2).
+    fn privacy_headers(&self) -> Vec<(String, String)> {
+        if self.call_facts.caller_withheld {
+            vec![("Privacy".to_owned(), "id".to_owned())]
+        } else {
+            Vec::new()
+        }
+    }
+
     /// What to ring for each extension on a call an S-CSCF handed over: the extension's IMS line, back
     /// through the S-CSCF, where it has one, and its phone registered here otherwise — which needs the
     /// organisation's SIP domain, so an extension with neither is left out and said so.
@@ -3729,6 +3747,8 @@ impl Calling<'_> {
                 .await
             {
                 Ok(TeamsReach::Reach(destination)) => {
+                    // Not anonymised here: a Teams leg asserts the presented caller as well as showing it, and
+                    // asserting an anonymous identity to Direct Routing is not something proven to be taken.
                     let presented = PresentedCaller::at(
                         &self.caller_number,
                         &self.caller_name,
@@ -4443,9 +4463,9 @@ impl Calling<'_> {
                 self.ringing = targets.clone();
                 self.placing_a_dial(Dialling::Ring);
                 let when_answered = self.when_answered_for(beside_the_bot);
-                let presented = domain.as_deref().and_then(|domain| {
-                    PresentedCaller::at(&self.caller_number, &self.caller_name, domain)
-                });
+                let presented = domain
+                    .as_deref()
+                    .and_then(|domain| self.presented_caller(domain));
                 if rung.is_empty() {
                     tracing::info!(
                         sip_call_id = self.sip_call_id,
@@ -4467,7 +4487,7 @@ impl Calling<'_> {
                     .dial(
                         rung,
                         timeout_ms,
-                        Vec::new(),
+                        self.privacy_headers(),
                         presented,
                         when_answered,
                         self.caller_origin,
@@ -4523,7 +4543,14 @@ impl Calling<'_> {
                 timeout_ms,
                 beside_the_bot,
             } => {
-                let caller_id = caller_id_for_the_caller(caller_id, caller_extension, directory);
+                // A caller who asked to be withheld is not presented to the carrier either: "show the caller"
+                // is the one policy that would put their number on the leg (RFC 3323, TS 24.607).
+                let caller_id =
+                    if self.call_facts.caller_withheld && matches!(caller_id, CallerId::Caller) {
+                        CallerId::Withheld
+                    } else {
+                        caller_id_for_the_caller(caller_id, caller_extension, directory)
+                    };
                 // An IMS line calling out leaves through the IMS, not through the block's trunks: the
                 // S-CSCF and its BGCF own the breakout, and the flow's part is the caller-ID policy the
                 // leg asserts. Only an originating session places a call out of its served user's own.
@@ -4767,8 +4794,9 @@ impl Calling<'_> {
                     // nothing: no phone of ours is ringing for it.
                     self.now_ringing(vec![extension], services, tenant).await;
                     let when_answered = self.when_answered();
-                    let presented =
-                        PresentedCaller::at(&self.caller_number, &self.caller_name, &domain);
+                    let presented = self.presented_caller(&domain);
+                    let mut headers = headers;
+                    headers.extend(self.privacy_headers());
                     match self
                         .control
                         .dial(
@@ -6499,7 +6527,7 @@ impl Calling<'_> {
                     }
                 };
                 // The phone is shown the caller it is being asked about, at the organisation's domain.
-                let shown = PresentedCaller::at(&self.caller_number, &self.caller_name, domain);
+                let shown = self.presented_caller(domain);
                 (
                     crate::originate::Target::Aor(aor),
                     Some(extension.clone()),
@@ -11929,6 +11957,37 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_rung_phone_is_not_shown_a_caller_who_withheld_their_identity() {
+        let mut withheld = handover(Some(NUMBER));
+        withheld.call.caller_withheld = true;
+        let finished = run_call(
+            Lookup::Live(ring_flow()),
+            withheld,
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            presented_callers(&finished),
+            vec![Some(PresentedCaller::withheld())]
+        );
+        let headers = finished
+            .verbs
+            .iter()
+            .find_map(|verb| match verb {
+                Verb::Dial(_aors, headers, _presented, _) => Some(headers.clone()),
+                _ => None,
+            })
+            .expect("a dial");
+        assert!(headers.contains(&("Privacy".to_owned(), "id".to_owned())));
+        // The control is the test above: the same call from a caller who did not withhold shows them,
+        // so the anonymity here is the caller's request and not what every ring does.
+    }
+
+    #[tokio::test]
     async fn a_phone_a_call_is_diverted_to_is_shown_the_caller_the_same_way() {
         let finished = run_call_with(
             FakeResolver::new(Lookup::Live(divert_to_extension_flow())),
@@ -16024,6 +16083,32 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_call_out_for_a_caller_who_withheld_presents_no_number_and_asks_for_privacy() {
+        let mut withheld = handover(Some("0015550100"));
+        withheld.call.caller_withheld = true;
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(dial_out_flow(CallerId::Caller)))
+                .placed_by("201")
+                .with_outbound_caller_id("201", "+15550123"),
+            withheld,
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let legs = finished.dials_out.into_iter().next().expect("a call out");
+        assert_eq!(legs[0].p_asserted_identity, None);
+        assert_eq!(
+            legs[0].headers,
+            vec![("Privacy".to_owned(), "id".to_owned())]
+        );
+        // The control is the test below's sibling above: the same call from a caller who did not withhold
+        // presents the extension's number (a_call_out_from_an_extension_presents_that_extensions_outbound_caller_id).
+    }
+
+    #[tokio::test]
     async fn a_call_out_from_an_extension_with_no_outbound_caller_id_presents_the_trunks_own_number()
      {
         // The control for the test above: the same call from an extension that was given none shows the
@@ -19941,6 +20026,7 @@ pub(crate) mod tests {
                 }),
                 charging_vector: Some("icid-value=abc123".to_owned()),
                 request_uri: format!("{SERVED_IMPU};user=phone"),
+                caller_withheld: false,
             },
             vec![ISC_ROUTE.to_owned()],
             ExtensionId::from("201"),

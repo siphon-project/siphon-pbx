@@ -98,6 +98,10 @@ pub struct IscRequest {
     pub charging_vector: Option<String>,
     /// The Request-URI as received, which a session the PBX does not serve is sent on with unchanged.
     pub request_uri: String,
+    /// Whether the caller asked for their identity to be withheld (`Privacy: id`, or the line's
+    /// originating identification restriction arriving as an anonymous From), so every leg the PBX
+    /// places for the session withholds it too (RFC 3323, RFC 3325 §9.3, TS 24.607).
+    pub caller_withheld: bool,
 }
 
 impl IscRequest {
@@ -219,7 +223,7 @@ pub fn parse(payload: &serde_json::Value) -> Result<IncomingCall, IncomingError>
     Ok(IncomingCall {
         request_uri: ruri.to_owned(),
         asserted_caller,
-        isc: isc_request(invite, ruri),
+        isc: isc_request(invite, ruri, caller_withheld),
         diverted: Diverted::from_headers(header_pairs(invite)),
         dialled_number,
         dialled_domain: uri_host(ruri),
@@ -238,7 +242,11 @@ pub fn parse(payload: &serde_json::Value) -> Result<IncomingCall, IncomingError>
 /// The ISC side of a handed-over INVITE: present only when a `P-Served-User` names a served user with a
 /// session case this PBX acts on. A `P-Served-User` with no `sescase`, or one RFC 5502 does not define, is
 /// not a request an application server can place on either side of a session, so it reads as none.
-fn isc_request(invite: &serde_json::Value, ruri: &str) -> Option<IscRequest> {
+fn isc_request(
+    invite: &serde_json::Value,
+    ruri: &str,
+    caller_withheld: bool,
+) -> Option<IscRequest> {
     let served = header_values(invite, &["P-Served-User"]).next()?;
     let (served_user, parameters) = uri_and_parameters(served);
     let session_case = parameters.iter().find_map(|(name, value)| {
@@ -269,6 +277,7 @@ fn isc_request(invite: &serde_json::Value, ruri: &str) -> Option<IscRequest> {
             .next()
             .map(str::to_owned),
         request_uri: ruri.to_owned(),
+        caller_withheld,
     })
 }
 
@@ -706,6 +715,26 @@ mod tests {
     }
 
     #[test]
+    fn an_isc_request_carries_whether_the_caller_asked_for_privacy() {
+        let served = json!([
+            "P-Served-User",
+            "<sip:+15550100@ims.example.test>;sescase=term;regstate=reg"
+        ]);
+        let mut with_privacy = isc_payload(vec![served.clone()]);
+        with_privacy["invite"]["headers"]
+            .as_array_mut()
+            .expect("headers")
+            .push(json!(["Privacy", "id"]));
+        let asked = parse(&with_privacy).expect("parse").isc.expect("isc");
+        assert!(asked.caller_withheld);
+        let plain = parse(&isc_payload(vec![served]))
+            .expect("parse")
+            .isc
+            .expect("isc");
+        assert!(!plain.caller_withheld);
+    }
+
+    #[test]
     fn a_caller_who_withheld_their_identity_is_read_as_withheld() {
         for (from, privacy) in [
             ("<sip:+15550142@example.com>;tag=1", Some("id")),
@@ -834,6 +863,7 @@ mod tests {
                 asserted_identity: Some("sip:+15550142@ims.example.test".to_owned()),
                 charging_vector: Some("icid-value=abc123;orig-ioi=ims.example.test".to_owned()),
                 request_uri: "sip:+15550100@ims.example.test;user=phone".to_owned(),
+                caller_withheld: false,
             })
         );
     }

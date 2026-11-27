@@ -17,6 +17,8 @@
     EXPECT_ASSERTED        the identity asserted to the core: the caller, the served user or the company;
     EXPECT_FROM            what the leg's From must name: the asserted identity, where the PBX writes it
     EXPECT_ICID            the charging identifier, so the session is charged once across its legs
+    PRIVACY_CHECK          written by ims.sh: nothing, or a check that Privacy: id arrived (a caller who
+                           asked to be withheld) or that no Privacy header did (one who did not)
 
   A check that fails fails this SIPp's exit status, which the harness reads (phone_passed).
 -->
@@ -33,6 +35,7 @@
       <ereg regexp="EXPECT_FROM" search_in="hdr" header="From:" check_it="true" assign_to="from" />
       <ereg regexp="icid-value=EXPECT_ICID" search_in="hdr" header="P-Charging-Vector:" check_it="true"
             assign_to="icid" />
+      <!-- PRIVACY_CHECK -->
       <log message="leg back into the IMS: [$request_line] route [$route] asserted [$asserted] from [$from] [$icid]" />
     </action>
   </recv>

@@ -863,6 +863,15 @@ pub struct PresentedCaller {
 }
 
 impl PresentedCaller {
+    /// The caller of a call that asked to be withheld, as a phone of the organisation is shown it: the
+    /// anonymous identity of RFC 3323 §4.1.1.3, never the number the caller sent.
+    pub fn withheld() -> Self {
+        Self {
+            uri: "sip:anonymous@anonymous.invalid".to_owned(),
+            display: "Anonymous".to_owned(),
+        }
+    }
+
     /// The caller `number`, named `name`, as a phone of the organisation at `domain` is shown it.
     ///
     /// `None` when the number is empty or holds anything beyond what a telephone number or an
