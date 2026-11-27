@@ -1609,6 +1609,7 @@ dependencies = [
  "siphon-pbx-core",
  "siphon-pbx-flow",
  "tokio",
+ "tokio-rustls",
  "tower",
  "tracing",
 ]

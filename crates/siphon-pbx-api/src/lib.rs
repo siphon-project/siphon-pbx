@@ -58,6 +58,7 @@ pub use sign_in_throttle::{SIGN_IN_FAILURES, SIGN_IN_WINDOW, SignInThrottle, TRA
 pub use ui::ui_is_built;
 pub use xcap::{
     ASSERTED_IDENTITY, MAX_BODY_BYTES as XCAP_MAX_BODY_BYTES, XcapState, router as xcap_router,
+    serve_accepted as serve_xcap_accepted,
 };
 
 /// The header a changing request must carry, and its value.

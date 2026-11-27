@@ -895,3 +895,211 @@ async fn a_body_over_64_kib_is_refused_and_one_under_it_is_read() {
     );
     server.finish().await;
 }
+
+/// TLS and mutual TLS on the listener, over real sockets. The certificates are test-only fixtures from
+/// `siphon-pbx-core/tests/fixtures/xcap-tls`.
+mod over_tls {
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use siphon_pbx_api::{XcapState, serve_xcap_accepted};
+    use siphon_pbx_core::trunks::SourceNetwork;
+    use siphon_pbx_core::xcap_tls;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_rustls::TlsConnector;
+    use tokio_rustls::rustls::crypto::ring::default_provider;
+    use tokio_rustls::rustls::pki_types::pem::PemObject;
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+    use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+
+    use super::{IMPU_201, TEL_201, TOKEN, document_uri, quoted_set, set_up};
+
+    fn fixture(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../siphon-pbx-core/tests/fixtures/xcap-tls")
+            .join(name)
+    }
+
+    /// Serve the XCAP router over TLS on loopback, trusting loopback as the front-end. Returns the port.
+    async fn serve(
+        database: siphon_pbx_core::db::Database,
+        client_ca: Option<&str>,
+    ) -> std::net::SocketAddr {
+        let config = xcap_tls::server_config(
+            &fixture("server.crt"),
+            &fixture("server.key"),
+            client_ca.map(fixture).as_deref(),
+        )
+        .expect("tls settings");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let state = XcapState::new(
+            database,
+            TOKEN,
+            vec![SourceNetwork::parse_deployment_network("127.0.0.1").expect("network")],
+        );
+        let connections = xcap_tls::accept(listener, Arc::new(config));
+        tokio::spawn(serve_xcap_accepted(connections, address, state));
+        address
+    }
+
+    fn request(token: Option<&str>) -> String {
+        let mut text = format!(
+            "GET {} HTTP/1.1\r\nHost: xcap.test\r\nConnection: close\r\nX-3GPP-Asserted-Identity: {}\r\n",
+            document_uri(IMPU_201),
+            quoted_set(&[IMPU_201, TEL_201])
+        );
+        if let Some(token) = token {
+            text.push_str(&format!("Authorization: Bearer {token}\r\n"));
+        }
+        text.push_str("\r\n");
+        text
+    }
+
+    fn client_config(client: Option<(&str, &str)>) -> ClientConfig {
+        let mut roots = RootCertStore::empty();
+        for authority in CertificateDer::pem_file_iter(fixture("ca.crt")).expect("ca") {
+            roots.add(authority.expect("ca certificate")).expect("root");
+        }
+        let builder = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_root_certificates(roots);
+        match client {
+            None => builder.with_no_client_auth(),
+            Some((certificate, key)) => builder
+                .with_client_auth_cert(
+                    CertificateDer::pem_file_iter(fixture(certificate))
+                        .expect("client certificate")
+                        .collect::<Result<Vec<_>, _>>()
+                        .expect("pem"),
+                    PrivateKeyDer::from_pem_file(fixture(key)).expect("client key"),
+                )
+                .expect("client auth"),
+        }
+    }
+
+    /// The status line the listener answers with, or the error that stopped the exchange: a refused
+    /// handshake surfaces at the handshake or, under TLS 1.3, at the first read.
+    async fn status(
+        address: std::net::SocketAddr,
+        client: Option<(&str, &str)>,
+        token: Option<&str>,
+    ) -> Result<String, String> {
+        let stream = TcpStream::connect(address)
+            .await
+            .map_err(|e| e.to_string())?;
+        let connector = TlsConnector::from(Arc::new(client_config(client)));
+        let name = ServerName::try_from("127.0.0.1").expect("name");
+        let mut stream = connector
+            .connect(name, stream)
+            .await
+            .map_err(|e| e.to_string())?;
+        stream
+            .write_all(request(token).as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut reply = Vec::new();
+        stream
+            .read_to_end(&mut reply)
+            .await
+            .map_err(|e| e.to_string())?;
+        let reply = String::from_utf8_lossy(&reply).into_owned();
+        reply
+            .lines()
+            .next()
+            .map(str::to_owned)
+            .ok_or_else(|| "no reply".to_owned())
+    }
+
+    const OK: &str = "HTTP/1.1 200 OK";
+
+    #[tokio::test]
+    async fn a_tls_listener_serves_a_client_that_trusts_it_and_refuses_plain_text() {
+        let server = set_up().await;
+        let address = serve(server.test.database.clone(), None).await;
+        assert_eq!(status(address, None, Some(TOKEN)).await, Ok(OK.to_owned()));
+        // The same request in plain text is not answered as HTTP.
+        let mut plain = TcpStream::connect(address).await.expect("connect");
+        plain
+            .write_all(request(Some(TOKEN)).as_bytes())
+            .await
+            .expect("write");
+        let mut reply = Vec::new();
+        let _ = plain.read_to_end(&mut reply).await;
+        assert!(
+            !reply.starts_with(b"HTTP/"),
+            "{:?}",
+            String::from_utf8_lossy(&reply)
+        );
+        server.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_client_ca_makes_a_certificate_from_that_authority_mandatory() {
+        let server = set_up().await;
+        let address = serve(server.test.database.clone(), Some("ca.crt")).await;
+        // The control: a certificate chaining to the configured authority is served.
+        assert_eq!(
+            status(address, Some(("client.crt", "client.key")), Some(TOKEN)).await,
+            Ok(OK.to_owned())
+        );
+        // No certificate, and a certificate from another authority, never reach HTTP.
+        assert!(status(address, None, Some(TOKEN)).await.is_err());
+        assert!(
+            status(
+                address,
+                Some(("other-client.crt", "other-client.key")),
+                Some(TOKEN)
+            )
+            .await
+            .is_err()
+        );
+        server.finish().await;
+    }
+
+    #[tokio::test]
+    async fn with_mutual_tls_on_the_bearer_token_is_still_required() {
+        let server = set_up().await;
+        let address = serve(server.test.database.clone(), Some("ca.crt")).await;
+        let client = Some(("client.crt", "client.key"));
+        assert_eq!(
+            status(address, client, Some("wrong-token")).await,
+            Ok("HTTP/1.1 401 Unauthorized".to_owned())
+        );
+        assert_eq!(
+            status(address, client, None).await,
+            Ok("HTTP/1.1 401 Unauthorized".to_owned())
+        );
+        // The control: the right token, over the same connection settings, is served.
+        assert_eq!(
+            status(address, client, Some(TOKEN)).await,
+            Ok(OK.to_owned())
+        );
+        server.finish().await;
+    }
+
+    #[tokio::test]
+    async fn with_tls_on_a_source_outside_the_trusted_networks_is_still_refused() {
+        let server = set_up().await;
+        let config = xcap_tls::server_config(&fixture("server.crt"), &fixture("server.key"), None)
+            .expect("tls settings");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        // The listener trusts a network the loopback client is not in.
+        let state = XcapState::new(
+            server.test.database.clone(),
+            TOKEN,
+            vec![SourceNetwork::parse_deployment_network("198.51.100.0/24").expect("network")],
+        );
+        let connections = xcap_tls::accept(listener, Arc::new(config));
+        tokio::spawn(serve_xcap_accepted(connections, address, state));
+        assert_eq!(
+            status(address, None, Some(TOKEN)).await,
+            Ok("HTTP/1.1 403 Forbidden".to_owned())
+        );
+        // The control is the first test: the same request from a trusted source is a 200.
+        server.finish().await;
+    }
+}

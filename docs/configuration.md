@@ -803,6 +803,20 @@ compared in constant time. Required once `SIPHON_PBX_XCAP_LISTEN` is set. An unr
 siphon-pbx at start.
 - Default: unset. Layers: base. Read by: siphon-pbx. On change: siphon-pbx restarts.
 
+### `SIPHON_PBX_XCAP_TLS_CERT_FILE` and `SIPHON_PBX_XCAP_TLS_KEY_FILE`
+A PEM certificate chain and its PEM private key. Both set, the XCAP listener speaks TLS (1.2 and 1.3, HTTP/1.1)
+and a plain-text client is refused; neither set, it speaks plain HTTP, as before. Either one without the other,
+or either without `SIPHON_PBX_XCAP_LISTEN`, is refused naming its variable. A file that is missing, is not PEM,
+or a key that does not go with the certificate stops siphon-pbx at start. The source and token checks apply with
+TLS on exactly as without it.
+- Default: unset. Layers: base. Read by: siphon-pbx. On change: siphon-pbx restarts.
+
+### `SIPHON_PBX_XCAP_TLS_CLIENT_CA_FILE`
+A PEM bundle of certificate authorities. Set, the front-end must present a client certificate that chains to one of
+them (mutual TLS), or its handshake fails before anything is read. Needs the two settings above; set without them
+it is refused rather than ignored. An unreadable file or one holding no certificate stops siphon-pbx at start.
+- Default: unset. Layers: base. Read by: siphon-pbx. On change: siphon-pbx restarts.
+
 ## Branding, voice bot and operator tokens (one-shots)
 
 These are read by compose services that never start with `up`; each is run by name with

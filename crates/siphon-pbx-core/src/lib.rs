@@ -135,6 +135,7 @@ pub mod voicemail_email;
 pub mod wav;
 pub mod webauthn;
 pub mod wildcard_certificate;
+pub mod xcap_tls;
 
 use serde::{Deserialize, Serialize};
 

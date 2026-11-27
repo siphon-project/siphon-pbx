@@ -1407,9 +1407,14 @@ async fn serve(
                         siphon_pbx_core::config::environment::XCAP_TOKEN_FILE
                     )
                 })?;
+            // Likewise the certificate, its key and the client authorities.
+            let tls = config
+                .xcap
+                .tls_server_config()
+                .map_err(|error| format!("cannot set up TLS for XCAP: {error}"))?;
             let state =
                 siphon_pbx_api::XcapState::new(database.clone(), &token, config.xcap.networks());
-            Some(serve_xcap(address, state).await?)
+            Some(serve_xcap(address, state, tls).await?)
         }
         None => None,
     };
@@ -1533,14 +1538,31 @@ async fn serve_cluster(
 }
 
 /// Serve the XCAP server for IMS lines' supplementary services, and nothing else, on its own address. It
-/// needs the connecting address, which is what the trusted sources are checked against.
+/// needs the connecting address, which is what the trusted sources are checked against. With `tls`, every
+/// connection is handshaken first (and, when the settings name client authorities, must present a
+/// certificate chaining to one); the source and token checks still apply to what is served.
 async fn serve_xcap(
     address: std::net::SocketAddr,
     state: siphon_pbx_api::XcapState,
+    tls: Option<siphon_pbx_core::xcap_tls::ServerConfig>,
 ) -> Result<tokio::task::JoinHandle<()>, String> {
     let listener = tokio::net::TcpListener::bind(address)
         .await
         .map_err(|error| format!("cannot listen for XCAP on {address}: {error}"))?;
+    if let Some(tls) = tls {
+        let local_address = listener
+            .local_addr()
+            .map_err(|error| format!("cannot read the XCAP listener's address: {error}"))?;
+        tracing::info!("XCAP on {address} over TLS");
+        let connections = siphon_pbx_core::xcap_tls::accept(listener, std::sync::Arc::new(tls));
+        return Ok(tokio::spawn(async move {
+            if let Err(error) =
+                siphon_pbx_api::serve_xcap_accepted(connections, local_address, state).await
+            {
+                tracing::error!(%error, "the XCAP server failed");
+            }
+        }));
+    }
     tracing::info!("XCAP on {address}");
     Ok(tokio::spawn(async move {
         if let Err(error) = axum::serve(

@@ -648,10 +648,69 @@ pub struct XcapConfig {
     /// `listen` is set.
     #[serde(default)]
     pub token_file: Option<PathBuf>,
+    /// The PEM certificate chain the listener presents (`SIPHON_PBX_XCAP_TLS_CERT_FILE`). With
+    /// `tls_key_file`, it turns TLS on; unset, the listener speaks plain HTTP. The source and token checks
+    /// apply either way.
+    #[serde(default)]
+    pub tls_cert_file: Option<PathBuf>,
+    /// The PEM private key of `tls_cert_file` (`SIPHON_PBX_XCAP_TLS_KEY_FILE`). Required with it.
+    #[serde(default)]
+    pub tls_key_file: Option<PathBuf>,
+    /// A PEM bundle of the certificate authorities a client certificate must chain to
+    /// (`SIPHON_PBX_XCAP_TLS_CLIENT_CA_FILE`). Set, a client without such a certificate fails the
+    /// handshake: mutual TLS. Needs `tls_cert_file`.
+    #[serde(default)]
+    pub tls_client_ca_file: Option<PathBuf>,
 }
 
 impl XcapConfig {
+    /// Whether the listener speaks TLS.
+    pub fn tls_enabled(&self) -> bool {
+        self.tls_cert_file.is_some()
+    }
+
+    /// The TLS settings, built from the three files; `None` when TLS is off. This reads and parses the PEM
+    /// and checks the key against the certificate, so a file that is missing, is not PEM or does not match
+    /// stops the process at start, naming its variable, rather than at the first connection.
+    pub fn tls_server_config(
+        &self,
+    ) -> Result<Option<tokio_rustls::rustls::ServerConfig>, ConfigError> {
+        match (&self.tls_cert_file, &self.tls_key_file) {
+            (Some(certificate), Some(key)) => {
+                crate::xcap_tls::server_config(certificate, key, self.tls_client_ca_file.as_deref())
+                    .map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn check_tls(&self) -> Result<(), ConfigError> {
+        if self.tls_cert_file.is_some() && self.tls_key_file.is_none() {
+            return Err(ConfigError::Invalid(format!(
+                "{} is set but {} is not: the listener needs the key of its certificate",
+                environment::XCAP_TLS_CERT_FILE,
+                environment::XCAP_TLS_KEY_FILE
+            )));
+        }
+        if self.tls_key_file.is_some() && self.tls_cert_file.is_none() {
+            return Err(ConfigError::Invalid(format!(
+                "{} is set but {} is not: the listener needs the certificate the key belongs to",
+                environment::XCAP_TLS_KEY_FILE,
+                environment::XCAP_TLS_CERT_FILE
+            )));
+        }
+        if self.tls_client_ca_file.is_some() && self.tls_cert_file.is_none() {
+            return Err(ConfigError::Invalid(format!(
+                "{} is set but {} is not: client certificates are checked only on a TLS listener",
+                environment::XCAP_TLS_CLIENT_CA_FILE,
+                environment::XCAP_TLS_CERT_FILE
+            )));
+        }
+        Ok(())
+    }
+
     fn check(&self) -> Result<(), ConfigError> {
+        self.check_tls()?;
         // Refused rather than dropped, like the cluster network: a source that did not parse and was
         // dropped would leave the front-end refused, which reads as the server being broken, and a prefix
         // of zero would trust the whole internet to assert identities.
@@ -676,6 +735,13 @@ impl XcapConfig {
                 return Err(ConfigError::Invalid(format!(
                     "{} is set but {} is not: nothing would be served",
                     environment::XCAP_TOKEN_FILE,
+                    environment::XCAP_LISTEN
+                )));
+            }
+            if self.tls_cert_file.is_some() {
+                return Err(ConfigError::Invalid(format!(
+                    "{} is set but {} is not: nothing would be served",
+                    environment::XCAP_TLS_CERT_FILE,
                     environment::XCAP_LISTEN
                 )));
             }
@@ -1216,6 +1282,15 @@ pub mod environment {
     pub const XCAP_TRUSTED_SOURCES: &str = "SIPHON_PBX_XCAP_TRUSTED_SOURCES";
     /// The file holding the XCAP front-end's bearer token. Blank is unset. See `XcapConfig::token_file`.
     pub const XCAP_TOKEN_FILE: &str = "SIPHON_PBX_XCAP_TOKEN_FILE";
+    /// The PEM certificate chain the XCAP listener presents; with the key it turns TLS on. Blank is unset.
+    /// See `XcapConfig::tls_cert_file`.
+    pub const XCAP_TLS_CERT_FILE: &str = "SIPHON_PBX_XCAP_TLS_CERT_FILE";
+    /// The PEM private key of the XCAP listener's certificate. Blank is unset. See
+    /// `XcapConfig::tls_key_file`.
+    pub const XCAP_TLS_KEY_FILE: &str = "SIPHON_PBX_XCAP_TLS_KEY_FILE";
+    /// The PEM bundle of authorities an XCAP client certificate must chain to (mutual TLS). Blank is unset.
+    /// See `XcapConfig::tls_client_ca_file`.
+    pub const XCAP_TLS_CLIENT_CA_FILE: &str = "SIPHON_PBX_XCAP_TLS_CLIENT_CA_FILE";
     /// Comma-separated addresses or networks the S-CSCFs send from. See `IscConfig::trusted_sources`.
     pub const ISC_TRUSTED_SOURCES: &str = "SIPHON_PBX_ISC_TRUSTED_SOURCES";
     /// `reject` or `continue`. See `IscConfig::unknown_served_user`.
@@ -1516,6 +1591,24 @@ impl Config {
             lookup(environment::XCAP_TOKEN_FILE).filter(|path| !path.trim().is_empty())
         {
             config.xcap.token_file = Some(PathBuf::from(path.trim()));
+        }
+        for (variable, target) in [
+            (
+                environment::XCAP_TLS_CERT_FILE,
+                &mut config.xcap.tls_cert_file,
+            ),
+            (
+                environment::XCAP_TLS_KEY_FILE,
+                &mut config.xcap.tls_key_file,
+            ),
+            (
+                environment::XCAP_TLS_CLIENT_CA_FILE,
+                &mut config.xcap.tls_client_ca_file,
+            ),
+        ] {
+            if let Some(path) = lookup(variable).filter(|path| !path.trim().is_empty()) {
+                *target = Some(PathBuf::from(path.trim()));
+            }
         }
         // Blank is unset throughout: the compose layer passes each variable through, and an unset one
         // arrives as "". So a deployment without Teams, whose variables are all blank, keeps the defaults.
@@ -2270,6 +2363,196 @@ mod tests {
             environment::XCAP_TRUSTED_SOURCES,
         );
         assert!(from_yaml::<Config>("xcap:\n  unknown: 1\n").is_err());
+    }
+
+    fn xcap_tls_fixture(name: &str) -> String {
+        format!(
+            "{}/tests/fixtures/xcap-tls/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        )
+    }
+
+    /// An XCAP listener that is otherwise complete, with `tls` variables on top.
+    fn xcap_tls_environment(tls: &[(&'static str, String)]) -> impl Fn(&str) -> Option<String> {
+        let mut map: HashMap<String, String> = [
+            (environment::XCAP_LISTEN, "0.0.0.0:8091"),
+            (environment::XCAP_TRUSTED_SOURCES, "198.51.100.0/24"),
+            (environment::XCAP_TOKEN_FILE, "/run/secrets/xcap"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect();
+        for (key, value) in tls {
+            map.insert((*key).to_owned(), value.clone());
+        }
+        move |key| map.get(key).cloned()
+    }
+
+    #[test]
+    fn xcap_tls_is_off_by_default_on_with_a_certificate_and_a_key_and_mutual_with_a_client_ca() {
+        let off = Config::load(
+            None,
+            xcap_environment("0.0.0.0:8091", "198.51.100.0/24", "/t"),
+        )
+        .expect("plain");
+        assert!(!off.xcap.tls_enabled());
+        assert!(off.xcap.tls_server_config().expect("no tls").is_none());
+        let blank = Config::load(
+            None,
+            xcap_tls_environment(&[
+                (environment::XCAP_TLS_CERT_FILE, " ".to_owned()),
+                (environment::XCAP_TLS_KEY_FILE, String::new()),
+                (environment::XCAP_TLS_CLIENT_CA_FILE, String::new()),
+            ]),
+        )
+        .expect("blank variables are unset");
+        assert!(!blank.xcap.tls_enabled());
+
+        let tls = Config::load(
+            None,
+            xcap_tls_environment(&[
+                (
+                    environment::XCAP_TLS_CERT_FILE,
+                    xcap_tls_fixture("server.crt"),
+                ),
+                (
+                    environment::XCAP_TLS_KEY_FILE,
+                    xcap_tls_fixture("server.key"),
+                ),
+            ]),
+        )
+        .expect("tls");
+        assert!(tls.xcap.tls_enabled());
+        assert!(tls.xcap.tls_server_config().expect("builds").is_some());
+        let mutual = Config::load(
+            None,
+            xcap_tls_environment(&[
+                (
+                    environment::XCAP_TLS_CERT_FILE,
+                    xcap_tls_fixture("server.crt"),
+                ),
+                (
+                    environment::XCAP_TLS_KEY_FILE,
+                    xcap_tls_fixture("server.key"),
+                ),
+                (
+                    environment::XCAP_TLS_CLIENT_CA_FILE,
+                    xcap_tls_fixture("ca.crt"),
+                ),
+            ]),
+        )
+        .expect("mutual tls");
+        assert!(mutual.xcap.tls_server_config().expect("builds").is_some());
+    }
+
+    #[test]
+    fn xcap_tls_settings_that_do_not_make_a_listener_are_refused_naming_the_variable() {
+        let certificate = || xcap_tls_fixture("server.crt");
+        let key = || xcap_tls_fixture("server.key");
+        refused_naming(
+            Config::load(
+                None,
+                xcap_tls_environment(&[(environment::XCAP_TLS_CERT_FILE, certificate())]),
+            ),
+            environment::XCAP_TLS_KEY_FILE,
+        );
+        refused_naming(
+            Config::load(
+                None,
+                xcap_tls_environment(&[(environment::XCAP_TLS_KEY_FILE, key())]),
+            ),
+            environment::XCAP_TLS_CERT_FILE,
+        );
+        refused_naming(
+            Config::load(
+                None,
+                xcap_tls_environment(&[(
+                    environment::XCAP_TLS_CLIENT_CA_FILE,
+                    xcap_tls_fixture("ca.crt"),
+                )]),
+            ),
+            environment::XCAP_TLS_CLIENT_CA_FILE,
+        );
+        // TLS settings without a listener serve nothing.
+        refused_naming(
+            Config::load(
+                None,
+                environment(&[
+                    (environment::XCAP_TLS_CERT_FILE, "/c"),
+                    (environment::XCAP_TLS_KEY_FILE, "/k"),
+                ]),
+            ),
+            environment::XCAP_TLS_CERT_FILE,
+        );
+    }
+
+    #[test]
+    fn xcap_tls_files_that_cannot_be_used_stop_the_start_naming_the_variable() {
+        fn built(certificate: &str, key: &str, client_ca: Option<&str>) -> Result<(), ConfigError> {
+            let mut tls = vec![
+                (environment::XCAP_TLS_CERT_FILE, certificate.to_owned()),
+                (environment::XCAP_TLS_KEY_FILE, key.to_owned()),
+            ];
+            if let Some(client_ca) = client_ca {
+                tls.push((environment::XCAP_TLS_CLIENT_CA_FILE, client_ca.to_owned()));
+            }
+            let config = Config::load(None, xcap_tls_environment(&tls))?;
+            config.xcap.tls_server_config().map(|_| ())
+        }
+        let naming = |result: Result<(), ConfigError>, variable: &str| match result {
+            Err(error) => assert!(error.to_string().contains(variable), "{variable}: {error}"),
+            Ok(()) => panic!("should be refused naming {variable}"),
+        };
+        let certificate = xcap_tls_fixture("server.crt");
+        let key = xcap_tls_fixture("server.key");
+        let ca = xcap_tls_fixture("ca.crt");
+        // The positive control: the same three files together build.
+        built(&certificate, &key, Some(&ca)).expect("a complete mutual TLS setup builds");
+
+        let missing = xcap_tls_fixture("absent.pem");
+        naming(built(&missing, &key, None), environment::XCAP_TLS_CERT_FILE);
+        naming(
+            built(&certificate, &missing, None),
+            environment::XCAP_TLS_KEY_FILE,
+        );
+        naming(
+            built(&certificate, &key, Some(&missing)),
+            environment::XCAP_TLS_CLIENT_CA_FILE,
+        );
+        // A file that is not PEM holds no certificate, no key and no authority.
+        let not_pem = xcap_tls_fixture("generate.sh");
+        naming(built(&not_pem, &key, None), environment::XCAP_TLS_CERT_FILE);
+        naming(
+            built(&certificate, &not_pem, None),
+            environment::XCAP_TLS_KEY_FILE,
+        );
+        naming(
+            built(&certificate, &key, Some(&not_pem)),
+            environment::XCAP_TLS_CLIENT_CA_FILE,
+        );
+        // A key that is another certificate's.
+        naming(
+            built(&certificate, &xcap_tls_fixture("client.key"), None),
+            environment::XCAP_TLS_KEY_FILE,
+        );
+    }
+
+    #[test]
+    fn xcap_tls_settings_in_the_file_are_read_and_checked_like_the_environment() {
+        let complete: Config = from_yaml(
+            "xcap:\n  listen: 0.0.0.0:8091\n  trusted_sources: [198.51.100.0/24]\n  token_file: /t\n  tls_cert_file: /c\n  tls_key_file: /k\n  tls_client_ca_file: /ca\n",
+        )
+        .expect("parses");
+        assert_eq!(complete.xcap.tls_client_ca_file, Some(PathBuf::from("/ca")));
+        assert!(complete.check().is_ok());
+        let keyless: Config = from_yaml(
+            "xcap:\n  listen: 0.0.0.0:8091\n  trusted_sources: [198.51.100.0/24]\n  token_file: /t\n  tls_cert_file: /c\n",
+        )
+        .expect("parses");
+        refused_naming(
+            keyless.check().map(|()| keyless.clone()),
+            environment::XCAP_TLS_KEY_FILE,
+        );
     }
 
     #[test]

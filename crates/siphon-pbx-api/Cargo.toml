@@ -30,3 +30,5 @@ tracing.workspace = true
 # The tests stand up a stub speech endpoint on loopback, so nothing here reaches a real provider.
 tokio = { workspace = true, features = ["io-util"] }
 tower.workspace = true
+# The XCAP listener's TLS tests connect as the front-end would, with the rustls already in the tree.
+tokio-rustls.workspace = true

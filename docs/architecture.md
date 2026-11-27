@@ -634,6 +634,12 @@ organisation's flows for them as a routing B2BUA (TS 24.229 §5.7.5).
   feature code's is not. Strong ETags are honoured with `If-Match` and `If-None-Match` (412, 304); bodies are
   limited to 64 KiB.
 
+  The listener can also speak TLS (`SIPHON_PBX_XCAP_TLS_CERT_FILE` and `SIPHON_PBX_XCAP_TLS_KEY_FILE`) and
+  require a client certificate chaining to a configured authority (`SIPHON_PBX_XCAP_TLS_CLIENT_CA_FILE`, mutual
+  TLS). Handshakes run on tasks of their own with a deadline, so a stalled client holds up nobody, and the checks
+  above are not relaxed by it: the source network and the token still decide every request, with the peer address
+  the TCP connection came from. A certificate says who connected, not that they may assert an identity.
+
   What the front-end has to do, for this to be safe: authenticate the handset (GBA or an equivalent) and terminate
   TLS itself; strip every 3GPP identity header the client sent and add exactly one `X-3GPP-Asserted-Identity`
   carrying the whole implicit registration set; send the bearer token and no `Origin`; forward the method, path,

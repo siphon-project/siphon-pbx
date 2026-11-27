@@ -83,6 +83,59 @@ pub fn router(state: XcapState) -> Router {
     Router::new().fallback(serve).with_state(state)
 }
 
+/// Connections that have already completed their TLS handshake, as a listener `axum::serve` can take. The
+/// peer address travels with each, so the source check sees the same address it sees on plain HTTP.
+struct Accepted<Io> {
+    connections: tokio::sync::mpsc::Receiver<(Io, SocketAddr)>,
+    local_address: SocketAddr,
+}
+
+impl<Io> axum::serve::Listener for Accepted<Io>
+where
+    Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    type Io = Io;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        match self.connections.recv().await {
+            Some(connection) => connection,
+            // The acceptor is gone, so no connection will ever come: stay quiet and let the caller's
+            // task be aborted, as it is on shutdown, rather than spin.
+            None => std::future::pending().await,
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        Ok(self.local_address)
+    }
+}
+
+/// Serve the XCAP router over `connections` (already-handshaken streams with their peers) until the task
+/// is dropped. Connect info is the peer address, as with [`router`] on a TCP listener.
+pub async fn serve_accepted<Io>(
+    connections: tokio::sync::mpsc::Receiver<(Io, SocketAddr)>,
+    local_address: SocketAddr,
+    state: XcapState,
+) -> std::io::Result<()>
+where
+    Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    use axum::serve::ListenerExt;
+    // `tap_io` with nothing to do is what lets axum's own impl of connect info for a tapped listener
+    // supply the peer address: an impl for our listener type cannot be written outside axum.
+    let listener = Accepted {
+        connections,
+        local_address,
+    }
+    .tap_io(|_connection| {});
+    axum::serve(
+        listener,
+        router(state).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+}
+
 /// What the request's path names.
 #[derive(Debug, PartialEq, Eq)]
 enum Target {

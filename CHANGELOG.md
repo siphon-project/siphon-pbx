@@ -8,6 +8,11 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **Optional TLS and mutual TLS on the XCAP listener.** `SIPHON_PBX_XCAP_TLS_CERT_FILE` and
+  `SIPHON_PBX_XCAP_TLS_KEY_FILE` (PEM) make the listener speak TLS, and `SIPHON_PBX_XCAP_TLS_CLIENT_CA_FILE` also
+  requires a client certificate chaining to that bundle. A half-set trio, unreadable or unparseable PEM, or a key
+  that does not match the certificate stops the start naming the variable. The trusted sources and the bearer token
+  are checked as before.
 - **Anonymous communication rejection per extension (TS 24.611 ACR).** An extension that rejects anonymous callers
   answers a call placed to it whose caller withheld their identity (`Privacy: id`, `user` or `header`, or an
   anonymous From) with `433 Anonymity Disallowed`, before its forwards and do-not-disturb apply. It covers a direct
