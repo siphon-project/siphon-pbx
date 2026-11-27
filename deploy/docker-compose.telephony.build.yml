@@ -1,0 +1,41 @@
+# The build layer for docker-compose.telephony.yml; see docker-compose.build.yml.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.telephony.yml \
+#     -f docker-compose.build.yml -f docker-compose.telephony.build.yml up -d --build
+
+services:
+  init-recordings:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: siphon-pbx:local
+
+  init-prompts:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: siphon-pbx:local
+
+  init-telephony:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: siphon-pbx:local
+
+  init-sip-tls:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: siphon-pbx:local
+
+  apply-telephony:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: siphon-pbx:local
+
+  telephony-ready:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: siphon-pbx:local

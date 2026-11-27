@@ -1,0 +1,64 @@
+# Build siphon-pbx's image from this checkout instead of pulling the published release.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+#
+# The base files name the published image and carry no build section, so a plain `docker compose up -d`
+# only ever pulls. This layer adds the build for the services docker-compose.yml runs from that image and
+# names the result siphon-pbx:local, so it never takes the published tag's place.
+# docker-compose.telephony.build.yml and docker-compose.tls.build.yml do the same for those layers; name
+# each one beside the layer it builds for (a build layer alone would define services nothing else does).
+
+services:
+  init:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: siphon-pbx:local
+
+  siphon-pbx:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: siphon-pbx:local
+
+  init-database:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: siphon-pbx:local
+
+  brand-apply:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: siphon-pbx:local
+
+  voice-bot-apply:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: siphon-pbx:local
+
+  announcement-endpoint-apply:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: siphon-pbx:local
+
+  recording-delivery-apply:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: siphon-pbx:local
+
+  retention-apply:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: siphon-pbx:local
+
+  operator-token:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: siphon-pbx:local

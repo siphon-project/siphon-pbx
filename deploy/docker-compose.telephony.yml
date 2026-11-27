@@ -52,9 +52,6 @@ x-logging: &logging
 services:
   init-recordings:
     logging: *logging
-    build:
-      context: ..
-      dockerfile: Dockerfile
     image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.0}
     user: "0:0"
     entrypoint: ["/bin/sh", "-ec"]
@@ -72,9 +69,6 @@ services:
   # Both containers mount it at the same path on purpose: siphon-pbx writes the path into the play verb.
   init-prompts:
     logging: *logging
-    build:
-      context: ..
-      dockerfile: Dockerfile
     image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.0}
     user: "0:0"
     entrypoint: ["/bin/sh", "-ec"]
@@ -89,9 +83,6 @@ services:
   # cannot take the change.
   init-telephony:
     logging: *logging
-    build:
-      context: ..
-      dockerfile: Dockerfile
     image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.0}
     user: "0:0"
     command: ["init-telephony", "/secrets", "/siphon-sip"]
@@ -204,9 +195,6 @@ services:
   # equivalent internal hop, so a long-lived self-signed pair is enough and Caddy skips verifying it.
   init-sip-tls:
     logging: *logging
-    build:
-      context: ..
-      dockerfile: Dockerfile
     image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.0}
     user: "0:0"
     entrypoint: ["sh", "/usr/local/lib/siphon-pbx/internal-certificate.sh", "/certs"]
@@ -420,9 +408,6 @@ services:
   # runtime's socket.
   apply-telephony:
     logging: *logging
-    build:
-      context: ..
-      dockerfile: Dockerfile
     image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.0}
     user: "0:0"
     command: ["apply-telephony", "/siphon-sip"]
@@ -444,9 +429,6 @@ services:
   # The engine's image has no shell to run a health check with, so siphon-pbx's image does the asking.
   telephony-ready:
     logging: *logging
-    build:
-      context: ..
-      dockerfile: Dockerfile
     image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.0}
     network_mode: "service:telephony-net"
     command:

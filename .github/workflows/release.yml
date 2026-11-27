@@ -30,6 +30,16 @@ jobs:
             echo "::error::[workspace.package] version ($cargo_version) does not match the tag ($tag_version)"
             exit 1
           fi
+          # The compose files default to this release's image; a version bumped in one place only would
+          # have a fresh clone pull the previous release.
+          for file in deploy/docker-compose*.yml; do
+            for default_tag in $(grep -o 'SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:[^}]*' "$file" | sed 's/.*://'); do
+              if [ "$default_tag" != "$cargo_version" ]; then
+                echo "::error::$file defaults SIPHON_PBX_IMAGE to tag $default_tag, not $cargo_version"
+                exit 1
+              fi
+            done
+          done
           version_pattern="$(printf '%s' "$tag_version" | sed 's/\./\\./g')"
           if ! grep -qE "^## \[${version_pattern}\]" CHANGELOG.md; then
             echo "::error::CHANGELOG.md has no '## [$tag_version]' section"

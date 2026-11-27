@@ -58,9 +58,6 @@ services:
   # stops this, and Caddy with it, rather than starting the proxy open.
   init-proxy:
     logging: *logging
-    build:
-      context: ..
-      dockerfile: Dockerfile
     image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.0}
     user: "0:0"
     command: ["init-proxy", "/proxy"]

@@ -468,7 +468,8 @@ mkdir "$work/scenarios"
 operator_cookies="$work/operator-cookies"
 office_cookies="$work/office-cookies"
 
-layers=(-f "$deploy/docker-compose.yml" -f "$deploy/docker-compose.telephony.yml")
+layers=(-f "$deploy/docker-compose.yml" -f "$deploy/docker-compose.telephony.yml"
+  -f "$deploy/docker-compose.build.yml" -f "$deploy/docker-compose.telephony.build.yml")
 # The voice overlay, in every run. A bot this PBX runs is the one feature here whose whole point is the
 # container the overlay adds, so testing it without the overlay would test something else. It costs one
 # image build, cached between runs on its pinned requirements.

@@ -1,0 +1,11 @@
+# The build layer for docker-compose.tls.yml; see docker-compose.build.yml.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.tls.yml \
+#     -f docker-compose.build.yml -f docker-compose.tls.build.yml up -d --build
+
+services:
+  init-proxy:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: siphon-pbx:local

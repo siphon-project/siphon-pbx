@@ -108,6 +108,7 @@ export SIPHON_PBX_TEAMS_CERTIFICATE_DIR="$work/teams"
 # The test authority, inside the certificate directory because that is what is mounted into siphon-sip.
 export SIPHON_PBX_TEAMS_SERVER_CA="$work/teams/microsoft-authority.pem"
 layers=(-f "$deploy/docker-compose.yml" -f "$deploy/docker-compose.telephony.yml"
+  -f "$deploy/docker-compose.build.yml" -f "$deploy/docker-compose.telephony.build.yml"
   -f "$deploy/docker-compose.teams.yml")
 # The image goes by the project's name, for every service built here: image_override.py reads which those
 # are from the layers (see telephony.sh), so a service added to them cannot be left on the shared tag. It

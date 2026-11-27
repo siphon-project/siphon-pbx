@@ -46,8 +46,9 @@ All notable changes to siphon-pbx are documented here. The format follows
 - **Release images for amd64 and arm64 on ghcr.io.** A `v*` tag builds each platform natively, publishes
   `ghcr.io/siphon-project/siphon-pbx` as `X.Y.Z`, `X.Y`, `X` and `latest`, and creates a GitHub release whose
   notes are the version's CHANGELOG section; the tag must equal the workspace version. The compose files now
-  default to that image (`SIPHON_PBX_IMAGE`, `siphon-pbx:local` builds from the checkout). The end-to-end runs
-  and the remote deploy script still use the image built from the checkout and never pull the published one.
+  default to that image and only pull it (`SIPHON_PBX_IMAGE` names another); `docker-compose.build.yml` and the
+  telephony and TLS build layers build it from the checkout as `siphon-pbx:local`. The end-to-end runs and the
+  remote deploy script still use the image built from the checkout and never pull the published one.
 - **`SIPHON_PBX_SIP_DIGEST_ALGORITHMS` chooses the digest challenges a REGISTER gets.** A comma-separated list of `MD5`
   and `SHA-256`, most preferred first, default `MD5,SHA-256` as before, rendered as siphon-sip's `auth.algorithms`.
   Some softphones never answer a 401 that carries two challenges and register when only `MD5` is offered. An empty

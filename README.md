@@ -51,15 +51,15 @@ docker compose logs siphon-pbx | grep setup    # the one-time link to create the
 ```
 
 That pulls the published image, `ghcr.io/siphon-project/siphon-pbx:1.0.0` (linux/amd64 and linux/arm64;
-`X.Y.Z`, `X.Y`, `X` and `latest` tags). `SIPHON_PBX_IMAGE` names another one. To build it from your
-checkout instead, give it a local name:
+`X.Y.Z`, `X.Y`, `X` and `latest` tags), and never builds. `SIPHON_PBX_IMAGE` names another one. To build the
+image from your checkout instead, add the build layer, which tags the result `siphon-pbx:local`:
 
 ```sh
-SIPHON_PBX_IMAGE=siphon-pbx:local docker compose up -d --build
+docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 ```
 
-The same variable applies to every layer below: set it, or `docker compose up -d --build` builds
-the image under the published name.
+Each layer below that runs the image has a build layer of its own (`docker-compose.telephony.build.yml`,
+`docker-compose.tls.build.yml`): name it after the layer it builds for.
 
 Open the link. It carries a code that works once, so a freshly started box on a public address cannot
 be claimed by whoever reaches it first. It opens the operator console, at the address in

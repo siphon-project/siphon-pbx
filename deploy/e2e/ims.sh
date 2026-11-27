@@ -97,7 +97,8 @@ mkdir "$work/scenarios"
 operator_cookies="$work/operator-cookies"
 office_cookies="$work/office-cookies"
 
-layers=(-f "$deploy/docker-compose.yml" -f "$deploy/docker-compose.telephony.yml")
+layers=(-f "$deploy/docker-compose.yml" -f "$deploy/docker-compose.telephony.yml"
+  -f "$deploy/docker-compose.build.yml" -f "$deploy/docker-compose.telephony.build.yml")
 # The image goes by the project's name, for every service built here: image_override.py reads which those
 # are from the layers (see telephony.sh), so a service added to them cannot be left on the shared tag.
 image="siphon-pbx:$project"
