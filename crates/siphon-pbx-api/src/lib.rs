@@ -535,6 +535,10 @@ pub fn router(state: AppState) -> Router {
             put(routes::operator::set_ims_pcscf),
         )
         .route(
+            "/operator/organisations/{id}/conference-factory-uri",
+            put(routes::operator::set_conference_factory_uri),
+        )
+        .route(
             "/operator/organisations/{id}/ims-lines",
             get(routes::operator::ims_lines),
         )

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { toImpi, toImpu } from "./ims";
+import { toConferenceFactory, toImpi, toImpu } from "./ims";
 
 describe("toImpi", () => {
   it("takes a user at a realm and nothing a document would escape", () => {
@@ -28,5 +28,24 @@ describe("toImpu", () => {
     }
     // The positive control: a name identity is one.
     expect(toImpu("sip:alice@ims.example.test")).toBe("sip:alice@ims.example.test");
+  });
+});
+
+describe("toConferenceFactory", () => {
+  it("reduces the spellings of one factory to the form the server stores, keeping the scheme", () => {
+    for (const spelling of [
+      "sip:conf-factory@ims.example.test",
+      "<SIP:conf-factory@IMS.Example.Test>;user=phone",
+      " sip:conf-factory@ims.example.test:5060;transport=tcp ",
+    ]) {
+      expect(toConferenceFactory(spelling), spelling).toBe("sip:conf-factory@ims.example.test");
+    }
+    expect(toConferenceFactory("sips:conf-factory@ims.example.test")).toBe("sips:conf-factory@ims.example.test");
+  });
+
+  it("refuses what is not a SIP URI with a user part", () => {
+    for (const text of ["", "tel:+15550100", "sip:ims.example.test", "conf-factory@ims.example.test", "sip:@ims.example.test"]) {
+      expect(toConferenceFactory(text), text).toBeNull();
+    }
   });
 });

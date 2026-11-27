@@ -10,7 +10,7 @@ import { Field } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { toast, toastError } from "../components/Toasts";
 import { toHostname } from "../hostname";
-import { toImpi, toImpu } from "../ims";
+import { toConferenceFactory, toImpi, toImpu } from "../ims";
 
 const EXTENSION = /^[1-9][0-9]{1,5}$/;
 
@@ -29,10 +29,12 @@ export function ImsCard({
   const [impu, setImpu] = useState("");
   const [impi, setImpi] = useState("");
   const [pcscf, setPcscf] = useState(record.ims_pcscf ?? "");
-  const [busy, setBusy] = useState<"domain" | "pcscf" | "line" | null>(null);
+  const [factory, setFactory] = useState(record.conference_factory_uri ?? "");
+  const [busy, setBusy] = useState<"domain" | "pcscf" | "factory" | "line" | null>(null);
 
   useEffect(() => setDomain(record.ims_domain ?? ""), [record.ims_domain]);
   useEffect(() => setPcscf(record.ims_pcscf ?? ""), [record.ims_pcscf]);
+  useEffect(() => setFactory(record.conference_factory_uri ?? ""), [record.conference_factory_uri]);
 
   useEffect(() => {
     let active = true;
@@ -55,6 +57,9 @@ export function ImsCard({
   const pcscfValue = pcscf.trim() ? toHostname(pcscf) : null;
   const invalidPcscf = pcscf.trim() !== "" && pcscfValue === null;
   const pcscfChanged = !invalidPcscf && pcscfValue !== record.ims_pcscf;
+  const factoryValue = factory.trim() ? toConferenceFactory(factory) : null;
+  const invalidFactory = factory.trim() !== "" && factoryValue === null;
+  const factoryChanged = !invalidFactory && factoryValue !== record.conference_factory_uri;
   const identity = impu.trim() ? toImpu(impu) : null;
   const deskIdentity = impi.trim() ? toImpi(impi) : null;
   const invalidImpi = impi.trim() !== "" && deskIdentity === null;
@@ -65,6 +70,18 @@ export function ImsCard({
     try {
       onRecord(await api.operator.organisations.setImsPcscf(id, pcscfValue));
       toast(pcscfValue ? `Desk phones register through ${pcscfValue}` : "P-CSCF removed");
+    } catch (error) {
+      toastError(error);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const saveFactory = async () => {
+    setBusy("factory");
+    try {
+      onRecord(await api.operator.organisations.setConferenceFactoryUri(id, factoryValue));
+      toast(factoryValue ? `Calls to ${factoryValue} go to the IMS unchanged` : "Conference factory removed");
     } catch (error) {
       toastError(error);
     } finally {
@@ -161,6 +178,27 @@ export function ImsCard({
       <div className="panel-foot">
         <button className="btn" type="button" disabled={!pcscfChanged || busy === "pcscf"} onClick={() => void savePcscf()}>
           {busy === "pcscf" ? "Saving…" : !pcscfChanged ? "Saved" : pcscfValue ? "Save P-CSCF" : "Remove P-CSCF"}
+        </button>
+      </div>
+      <Field
+        label="Conference factory URI"
+        hint={
+          invalidFactory
+            ? "A SIP URI such as sip:conf-factory@ims.example.com."
+            : "Where a handset's conference request is sent. A call to it goes back to the IMS unchanged. Matched on scheme, user and host."
+        }
+      >
+        <input
+          className={invalidFactory ? "input mono invalid" : "input mono"}
+          placeholder="sip:conf-factory@ims.example.com"
+          value={factory}
+          onChange={(event) => setFactory(event.target.value)}
+          spellCheck={false}
+        />
+      </Field>
+      <div className="panel-foot">
+        <button className="btn" type="button" disabled={!factoryChanged || busy === "factory"} onClick={() => void saveFactory()}>
+          {busy === "factory" ? "Saving…" : !factoryChanged ? "Saved" : factoryValue ? "Save factory" : "Remove factory"}
         </button>
       </div>
       {lines === null ? (

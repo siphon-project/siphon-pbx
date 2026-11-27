@@ -1166,6 +1166,26 @@ impl DatabaseResolver {
             ims_domain,
         );
         let tenant = line.tenant;
+        // **A request to the organisation's conference factory is not a number dialled** (TS 24.605
+        // §5.3.1.2). The handset's INVITE to it opens the conference, and the REFERs that follow name the
+        // focus the core answered with, so the Request-URI has to reach the core exactly as it came: no flow
+        // runs, nothing is rewritten into `sip:<number>@<IMS domain>;user=phone`, and the legs keep the
+        // route set and return path of any session the PBX hands back. Settled before every lookup below,
+        // so that no flow, feature code or extension of the same spelling can claim it. Only an originating
+        // session: a terminating one is a call to the user, and the factory is where the user calls.
+        if matches!(request.session_case, SessionCase::Originating)
+            && let Some(factory) = tenants::conference_factory_uri(&self.database, &tenant).await?
+            && ims_lines::is_conference_factory(&factory, &request.request_uri)
+        {
+            tracing::info!(
+                organisation = %tenant,
+                extension = line.extension.as_str(),
+                "an IMS line called the conference factory; the session goes on unchanged"
+            );
+            return Ok(Resolution::ContinueSession {
+                onward: continue_leg(request, return_route),
+            });
+        }
         let directory = directory::load(&self.database, &tenant, now).await?;
         match request.session_case {
             SessionCase::Terminating => {

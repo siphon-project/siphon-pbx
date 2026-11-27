@@ -1773,7 +1773,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
             89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
-            108, 109, 110, 111, 112, 113, 114, 115, 116,
+            108, 109, 110, 111, 112, 113, 114, 115, 116, 117,
         ]
     );
     drop(connection);
@@ -3844,7 +3844,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
                 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
                 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
-                108, 109, 110, 111, 112, 113, 114, 115, 116,
+                108, 109, 110, 111, 112, 113, 114, 115, 116, 117,
             ]
         );
     }
@@ -25415,6 +25415,122 @@ async fn a_changed_mailbox_reaches_an_ims_subscription_in_its_own_domain_without
     test.finish().await.expect("cleanup");
 }
 
+/// **A conference factory URI is stored canonical, read back on the organisation, audited, and refused when
+/// it is not a SIP URI with a user and a host.** An organisation that has none reads as `None`, and a second
+/// organisation's setting is its own.
+#[tokio::test]
+async fn a_conference_factory_uri_is_stored_canonical_audited_and_per_organisation() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    assert_eq!(
+        tenants::conference_factory_uri(database, &tenant)
+            .await
+            .expect("read"),
+        None
+    );
+    assert_eq!(
+        tenants::get(database, &tenant)
+            .await
+            .expect("organisation")
+            .conference_factory_uri,
+        None
+    );
+
+    tenants::set_conference_factory_uri(
+        database,
+        &operator,
+        &tenant,
+        Some("<sip:conf-factory@IMS.Example.Test:5060;user=phone>"),
+    )
+    .await
+    .expect("set");
+    assert_eq!(
+        tenants::conference_factory_uri(database, &tenant)
+            .await
+            .expect("read")
+            .as_deref(),
+        Some("sip:conf-factory@ims.example.test")
+    );
+    assert_eq!(
+        tenants::get(database, &tenant)
+            .await
+            .expect("organisation")
+            .conference_factory_uri
+            .as_deref(),
+        Some("sip:conf-factory@ims.example.test")
+    );
+
+    // Not a SIP URI with a user and a host: refused, and what was set stays.
+    for text in ["", "tel:+15550100", "sip:ims.example.test", "conf-factory"] {
+        assert!(
+            matches!(
+                tenants::set_conference_factory_uri(database, &operator, &tenant, Some(text)).await,
+                Err(Error::Invalid(_))
+            ),
+            "{text:?}"
+        );
+    }
+    assert!(matches!(
+        tenants::set_conference_factory_uri(
+            database,
+            &operator,
+            &TenantId::new("not-a-uuid"),
+            Some("sip:conf-factory@ims.example.test")
+        )
+        .await,
+        Err(Error::NotFound(_))
+    ));
+    assert_eq!(
+        tenants::conference_factory_uri(database, &tenant)
+            .await
+            .expect("read")
+            .as_deref(),
+        Some("sip:conf-factory@ims.example.test")
+    );
+
+    // Setting what is already set writes no second entry; clearing does, and reads back as none.
+    tenants::set_conference_factory_uri(
+        database,
+        &operator,
+        &tenant,
+        Some("sip:conf-factory@ims.example.test"),
+    )
+    .await
+    .expect("set again");
+    tenants::set_conference_factory_uri(database, &operator, &tenant, None)
+        .await
+        .expect("clear");
+    assert_eq!(
+        tenants::conference_factory_uri(database, &tenant)
+            .await
+            .expect("read"),
+        None
+    );
+    let log = audit::list(database, AuditScope::Tenant(&tenant), None, 50)
+        .await
+        .expect("audit log");
+    let recorded: Vec<(&str, &str)> = log
+        .iter()
+        .filter(|entry| entry.action.starts_with("conference_factory_uri."))
+        .map(|entry| (entry.action.as_str(), entry.subject.as_str()))
+        .collect();
+    assert_eq!(
+        recorded,
+        vec![
+            (
+                "conference_factory_uri.cleared",
+                "sip:conf-factory@ims.example.test"
+            ),
+            (
+                "conference_factory_uri.set",
+                "sip:conf-factory@ims.example.test"
+            ),
+        ]
+    );
+    test.finish().await.expect("cleanup");
+}
+
 /// **A desk phone that is an IMS subscriber is provisioned through the internet P-CSCF, as its own
 /// private identity, with no credential from this PBX.** Refused until the organisation names its
 /// P-CSCF, and the extension without a desk identity beside it still needs its own password — the
@@ -41374,7 +41490,9 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
     let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
     assert_eq!(
         report.applied,
-        vec![105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116]
+        vec![
+            105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117,
+        ]
     );
     drop(connection);
 
@@ -41773,7 +41891,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
     };
     assert_eq!(
         report.applied,
-        vec![106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116]
+        vec![106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117]
     );
     assert_eq!(report.schema_version, latest_version());
 

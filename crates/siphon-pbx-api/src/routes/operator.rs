@@ -623,6 +623,34 @@ pub async fn set_ims_pcscf(
     Ok(Json(tenants::get(&state.database, &tenant).await?))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConferenceFactoryUriBody {
+    conference_factory_uri: Option<String>,
+}
+
+/// Give an organisation the URI its IMS core takes a conference factory request at, or take it away with
+/// `null`. An originating call to it is continued to the core unchanged instead of being read as a dialled
+/// number. It is matched on scheme, user and host, so the URI parameters, header fields and port of what is
+/// given, and of the Request-URI it is compared against, play no part.
+pub async fn set_conference_factory_uri(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<ConferenceFactoryUriBody>,
+) -> ApiResult<Json<Tenant>> {
+    let tenant = organisation_id(&id)?;
+    tenants::set_conference_factory_uri(
+        &state.database,
+        &operator,
+        &tenant,
+        body.conference_factory_uri.as_deref(),
+    )
+    .await?;
+    tracing::info!(organisation = %tenant, conference_factory_uri = ?body.conference_factory_uri, operator = %operator.operator_id, "conference factory URI set");
+    Ok(Json(tenants::get(&state.database, &tenant).await?))
+}
+
 /// The organisation's IMS lines: which of its extensions are reached through an IMS core, and at which
 /// public identity.
 pub async fn ims_lines(

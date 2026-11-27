@@ -3681,6 +3681,135 @@ async fn an_originating_call_short_dials_a_colleague_and_goes_out_through_the_ou
     test.finish().await.expect("cleanup");
 }
 
+/// **An originating call to the organisation's conference factory is continued to the core unchanged, with
+/// an outbound flow published, and a call to a number still runs that flow.**
+///
+/// The outbound flow is published on purpose. Without one every originating call to a number nothing here
+/// claims is continued anyway, so a test with none could not tell the factory check from that fallback. The
+/// ordinary number beside it is the positive control: it still goes out through the flow with the factory
+/// configured, so the continuation below is the factory match's own doing and not the flow being gone. The
+/// same factory call before the factory is configured runs the flow, which is the defect this guards.
+#[tokio::test]
+async fn an_originating_call_to_the_conference_factory_is_continued_unchanged_while_a_number_still_goes_out()
+ {
+    use siphon_pbx_control::incoming::SessionCase;
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    bind_202(database, &operator, &tenant).await;
+    let outbound = flows::create(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        "Going out",
+        FlowDirection::Outbound,
+    )
+    .await
+    .expect("flow");
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    flows::publish(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        &outbound.summary.id,
+        outbound.summary.revision,
+        &seen,
+    )
+    .await
+    .expect("publish");
+    organisation::set_outbound_flow(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        Some(&outbound.summary.id),
+    )
+    .await
+    .expect("choose");
+    let resolver = isc_resolver(database, Default::default());
+    let resolve = |number: &'static str, request_uri: &'static str| {
+        let resolver = &resolver;
+        async move {
+            let mut request =
+                isc_request("sip:+15550102@ims.example.test", SessionCase::Originating);
+            request.request_uri = request_uri.to_owned();
+            let resolution = resolver
+                .resolve(number, None, from_the_s_cscf(), Some(&request), None, now())
+                .await
+                .expect("resolve");
+            (resolution, request)
+        }
+    };
+    let goes_out = |resolution: &Resolution| {
+        let Resolution::Live { flow_id, .. } = resolution else {
+            panic!("expected the outbound flow, got {resolution:?}");
+        };
+        assert_eq!(
+            flow_id.as_ref(),
+            Some(&outbound.summary.id),
+            "{resolution:?}"
+        );
+    };
+    let continued_unchanged =
+        |resolution: Resolution, request: &siphon_pbx_control::incoming::IscRequest| {
+            let Resolution::ContinueSession { onward } = resolution else {
+                panic!("expected the session handed back, got {resolution:?}");
+            };
+            assert_eq!(onward.uri, request.request_uri);
+            assert_eq!(onward.route, [S_CSCF_ROUTE]);
+            assert_eq!(
+                onward.p_asserted_identity.as_deref(),
+                Some("sip:+15550142@ims.example.test")
+            );
+        };
+
+    // No factory configured: the factory's URI is a number like any other and runs the outbound flow.
+    let (resolution, _) = resolve("conf-factory", "sip:conf-factory@ims.example.test").await;
+    goes_out(&resolution);
+
+    tenants::set_conference_factory_uri(
+        database,
+        &operator,
+        &tenant,
+        Some("sip:conf-factory@ims.example.test"),
+    )
+    .await
+    .expect("set the factory");
+
+    // THE POSITIVE CONTROL: an ordinary number, with the factory configured, still runs the flow.
+    let (resolution, _) = resolve("+15550199", "sip:+15550199@ims.example.test;user=phone").await;
+    goes_out(&resolution);
+
+    // The factory itself, and spellings that differ in parameters, port or the case of the host alone.
+    for request_uri in [
+        "sip:conf-factory@ims.example.test",
+        "sip:conf-factory@ims.example.test;user=phone",
+        "sip:conf-factory@IMS.Example.Test:5060;transport=tcp",
+        "sip:conf-factory@ims.example.test;gr=urn:uuid:00000000-0000-0000-0000-000000000001",
+    ] {
+        let (resolution, request) = resolve("conf-factory", request_uri).await;
+        continued_unchanged(resolution, &request);
+    }
+
+    // Not the factory: another host, another user, another scheme. Each is a number dialled.
+    for request_uri in [
+        "sip:conf-factory@other.example.test",
+        "sip:conf-factory2@ims.example.test",
+        "sips:conf-factory@ims.example.test",
+    ] {
+        let (resolution, _) = resolve("conf-factory", request_uri).await;
+        goes_out(&resolution);
+    }
+
+    // Cleared, the factory's URI is read as before.
+    tenants::set_conference_factory_uri(database, &operator, &tenant, None)
+        .await
+        .expect("clear the factory");
+    let (resolution, _) = resolve("conf-factory", "sip:conf-factory@ims.example.test").await;
+    goes_out(&resolution);
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn the_operators_bot_is_reached_with_its_own_setting_and_told_the_calling_organisations_context()
  {

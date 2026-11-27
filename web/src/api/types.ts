@@ -589,6 +589,8 @@ export interface OrganisationRecord extends Organisation {
   ims_domain: string | null;
   /** The internet-facing P-CSCF its IMS desk phones register through over TLS. */
   ims_pcscf: string | null;
+  /** The URI its IMS core takes a conference factory request at; a call to it goes to the core unchanged. */
+  conference_factory_uri: string | null;
   /** The operator's own identifier for it, from their own systems; unique across the deployment. */
   external_ref: string | null;
   /** Its Microsoft Teams subdomain label: it is `<label>.<base>` to Teams. Unique across the deployment. */

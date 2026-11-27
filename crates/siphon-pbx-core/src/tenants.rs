@@ -33,6 +33,10 @@ pub struct Tenant {
     pub ims_domain: Option<Hostname>,
     /// Its internet-facing P-CSCF, where a desk phone that is an IMS subscriber registers over TLS.
     pub ims_pcscf: Option<Hostname>,
+    /// The URI its IMS core takes a conference factory request at, in the canonical form
+    /// [`crate::ims_lines::canonical_conference_factory`] gives. An originating call to it is continued to
+    /// the core unchanged, never run through the outbound flow.
+    pub conference_factory_uri: Option<String>,
     /// The operator's own identifier for it, from their own systems, once they have given it one. Unique
     /// across the deployment; told to a voice bot whose setting asks for whose call it is.
     pub external_ref: Option<String>,
@@ -66,7 +70,7 @@ const SELECT_TENANTS: &str = "SELECT tenants.id::text, tenants.name, tenants.tim
         EXISTS (SELECT 1 FROM users WHERE users.tenant_id = tenants.id),
         tenant_invites.email, tenant_invites.expires_at, tenants.sip_domain, tenants.ims_domain,
         tenants.ims_pcscf, tenants.external_ref, tenants.disabled_at, tenants.teams_label,
-        tenants.dialling_plan::text
+        tenants.dialling_plan::text, tenants.conference_factory_uri
     FROM tenants
     LEFT JOIN tenant_invites ON tenant_invites.tenant_id = tenants.id
         AND tenant_invites.accepted_at IS NULL AND tenant_invites.expires_at > now()";
@@ -376,6 +380,66 @@ pub async fn set_ims_pcscf(
     let (action, subject) = match next {
         Some(pcscf) => ("ims_pcscf.set", pcscf),
         None => ("ims_pcscf.cleared", ""),
+    };
+    audit::record(&transaction, Some(id), Actor::Operator(by), action, subject).await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
+/// An organisation's conference factory URI, canonical, for an originating call to be read against. `None`
+/// when it has none, which leaves every call read as it was.
+pub async fn conference_factory_uri(database: &Database, id: &TenantId) -> Result<Option<String>> {
+    if !is_uuid(id.as_str()) {
+        return Ok(None);
+    }
+    let connection = database.get().await?;
+    let row = connection
+        .query_opt(
+            "SELECT conference_factory_uri FROM tenants WHERE id = $1::text::uuid",
+            &[&id.as_str()],
+        )
+        .await?;
+    Ok(row.and_then(|row| row.get::<_, Option<String>>(0)))
+}
+
+/// Give an organisation the URI its IMS core takes a conference factory request at, or take it away with
+/// `None`. Whatever is given is stored as [`crate::ims_lines::canonical_conference_factory`] writes it, and a
+/// text that is not a SIP URI with a user and a host is refused before anything is written.
+pub async fn set_conference_factory_uri(
+    database: &Database,
+    by: &SessionOperator,
+    id: &TenantId,
+    uri: Option<&str>,
+) -> Result<()> {
+    let next = uri
+        .map(crate::ims_lines::canonical_conference_factory)
+        .transpose()?;
+    if !is_uuid(id.as_str()) {
+        return Err(Error::NotFound("organisation"));
+    }
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let previous: Option<String> = transaction
+        .query_opt(
+            "SELECT conference_factory_uri FROM tenants WHERE id = $1::text::uuid FOR UPDATE",
+            &[&id.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("organisation"))?
+        .get(0);
+    if previous == next {
+        return Ok(());
+    }
+    transaction
+        .execute(
+            "UPDATE tenants SET conference_factory_uri = $2 WHERE id = $1::text::uuid",
+            &[&id.as_str(), &next],
+        )
+        .await?;
+    let (action, subject) = match (next.as_deref(), previous.as_deref()) {
+        (Some(uri), _) => ("conference_factory_uri.set", uri),
+        (None, Some(previous)) => ("conference_factory_uri.cleared", previous),
+        (None, None) => ("conference_factory_uri.cleared", ""),
     };
     audit::record(&transaction, Some(id), Actor::Operator(by), action, subject).await?;
     transaction.commit().await?;
@@ -1001,6 +1065,7 @@ fn tenant(row: &Row) -> Result<Tenant> {
         sip_domain: row.get::<_, Option<String>>(7).map(Hostname::from_stored),
         ims_domain: row.get::<_, Option<String>>(8).map(Hostname::from_stored),
         ims_pcscf: row.get::<_, Option<String>>(9).map(Hostname::from_stored),
+        conference_factory_uri: row.get(14),
         external_ref: row.get(10),
         teams_label: row.get(12),
         dialling_plan: row

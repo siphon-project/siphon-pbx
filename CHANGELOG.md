@@ -1293,6 +1293,13 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A call to an IMS organisation's conference factory is continued unchanged instead of being run through its
+  outbound flow.** A handset merging a three-way call INVITEs the network's conference factory URI, and with an outbound
+  flow published the PBX rewrote its Request-URI into a dialled number, so the REFERs that followed to the focus were
+  refused. The organisation now has a conference factory URI (`PUT /operator/organisations/{id}/conference-factory-uri`,
+  the IMS card in the console, migration 0117), and an originating ISC INVITE to it goes back to the S-CSCF exactly as
+  a call with no outbound flow does. It matches on scheme, user and host, ignoring URI parameters, headers and the
+  port. With none set, nothing changes.
 - **Only an organisation's own registered phones and its own trunks can ring an extension directly.** A call to
   `sip:<extension>@<organisation SIP domain>` from any other source used to ring the extension as an outside caller,
   and siphon-pbx never challenges an INVITE, so anyone on the internet could make a desk phone ring with any From. Such

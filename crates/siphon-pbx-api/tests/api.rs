@@ -22245,6 +22245,58 @@ async fn an_operator_binds_an_extension_to_an_ims_identity_and_an_organisation_c
     assert_eq!(pcscf.status, StatusCode::OK, "{}", pcscf.body);
     assert_eq!(pcscf.body["ims_pcscf"], json!("pcscf.ims.example.test"));
 
+    // The conference factory: stored canonical and returned on the organisation, the operator's alone, refused
+    // when it is not a SIP URI with a user and a host, and cleared with null.
+    let factory_route =
+        format!("/api/v1/operator/organisations/{office_id}/conference-factory-uri");
+    let factory = operator
+        .json(
+            "PUT",
+            &factory_route,
+            json!({ "conference_factory_uri": "<sip:conf-factory@IMS.example.test:5060;user=phone>" }),
+        )
+        .await;
+    assert_eq!(factory.status, StatusCode::OK, "{}", factory.body);
+    assert_eq!(
+        factory.body["conference_factory_uri"],
+        json!("sip:conf-factory@ims.example.test")
+    );
+    let not_a_uri = operator
+        .json(
+            "PUT",
+            &factory_route,
+            json!({ "conference_factory_uri": "tel:+15550100" }),
+        )
+        .await;
+    assert_eq!(
+        not_a_uri.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        not_a_uri.body
+    );
+    let by_the_organisation = office
+        .json(
+            "PUT",
+            &factory_route,
+            json!({ "conference_factory_uri": "sip:other@ims.example.test" }),
+        )
+        .await;
+    assert_eq!(
+        by_the_organisation.status,
+        StatusCode::NOT_FOUND,
+        "{}",
+        by_the_organisation.body
+    );
+    let cleared = operator
+        .json(
+            "PUT",
+            &factory_route,
+            json!({ "conference_factory_uri": null }),
+        )
+        .await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
+    assert_eq!(cleared.body["conference_factory_uri"], json!(null));
+
     let unbound = operator.delete(&format!("{lines}/201")).await;
     assert_eq!(unbound.status, StatusCode::NO_CONTENT, "{}", unbound.body);
     assert_eq!(operator.get(&lines).await.body, json!([]));
@@ -36393,6 +36445,15 @@ async fn every_answer_of_an_operator_route_fits_the_schema_the_document_gives_it
         &format!("{by_id}/ims-pcscf"),
         &me,
         Some(json!({ "ims_pcscf": "pcscf.example.com" })),
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "PUT",
+        &format!("{by_id}/conference-factory-uri"),
+        &me,
+        Some(json!({ "conference_factory_uri": "sip:conf-factory@ims.example.com" })),
         200,
     )
     .await;

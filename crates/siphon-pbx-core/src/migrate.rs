@@ -1059,6 +1059,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 106,
         sql: include_str!("../migrations/0116_translators.sql"),
     },
+    // Expanding: the URI an organisation's IMS core takes a conference factory request at, as a nullable column
+    // of `tenants`. A call to it is continued to the core unchanged. `compatible_from` stays at 106.
+    Migration {
+        version: 117,
+        name: "conference factory",
+        compatible_from: 106,
+        sql: include_str!("../migrations/0117_conference_factory.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

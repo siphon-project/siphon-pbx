@@ -590,6 +590,11 @@ export const api = {
       /** The internet P-CSCF IMS desk phones register through; null takes it away. */
       setImsPcscf: (id: string, pcscf: string | null) =>
         put<OrganisationRecord>(`/operator/organisations/${segment(id)}/ims-pcscf`, { ims_pcscf: pcscf }),
+      /** The conference factory URI an originating call is continued to the core unchanged at; null takes it away. */
+      setConferenceFactoryUri: (id: string, uri: string | null) =>
+        put<OrganisationRecord>(`/operator/organisations/${segment(id)}/conference-factory-uri`, {
+          conference_factory_uri: uri,
+        }),
       unbindImsLine: (id: string, extension: string) =>
         remove(`/operator/organisations/${segment(id)}/ims-lines/${segment(extension)}`),
       invite: (id: string, email: string) => post<Invitation>(`/operator/organisations/${segment(id)}/invite`, { email }),

@@ -10,6 +10,7 @@ const record = (change: Partial<OrganisationRecord> = {}): OrganisationRecord =>
   sip_domain: null,
   ims_domain: null,
   ims_pcscf: null,
+  conference_factory_uri: null,
   external_ref: null,
   teams_label: null,
   dialling_plan: null,

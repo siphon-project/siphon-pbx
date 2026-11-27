@@ -176,23 +176,18 @@ pub fn e164(number: &str) -> Option<String> {
     valid.then(|| format!("+{digits}"))
 }
 
-/// The canonical form of a SIP URI public identity: `sip:` (a `sips:` identity names the same user), the
-/// user part as given, the host lower-cased, and no port or parameters. Two spellings of one IMPU compare
-/// equal in this form, and it is what an IMS line is stored under.
-pub fn canonical_impu(text: &str) -> Result<String> {
-    let refused = || {
-        Error::Invalid(format!(
-            "{:?} is not an IMS public identity: give a SIP URI such as sip:+15550100@ims.example.com",
-            text.trim()
-        ))
-    };
+/// A SIP or SIPS URI read down to the three parts two spellings of one address agree on: the scheme and the
+/// host lower-cased, the user as given (RFC 3261 §19.1.4 makes it case-sensitive), and nothing else. The port,
+/// URI parameters and headers are dropped, and so are the parameters of a telephone-subscriber user part.
+/// `None` for anything that is not a SIP URI with a user and a host.
+fn sip_uri_parts(text: &str) -> Option<(String, String, String)> {
     let uri = addr_spec(text);
-    let (scheme, rest) = uri.split_once(':').ok_or_else(refused)?;
+    let (scheme, rest) = uri.split_once(':')?;
     if !(scheme.eq_ignore_ascii_case("sip") || scheme.eq_ignore_ascii_case("sips")) {
-        return Err(refused());
+        return None;
     }
     let rest = rest.split('?').next().unwrap_or(rest);
-    let (user, hostport) = rest.split_once('@').ok_or_else(refused)?;
+    let (user, hostport) = rest.split_once('@')?;
     // A user part carries its own parameters only for a telephone-subscriber, and the identity is the
     // number before them.
     let user = user.split(';').next().unwrap_or_default();
@@ -209,9 +204,49 @@ pub fn canonical_impu(text: &str) -> Result<String> {
         })
         || Hostname::parse(&host).is_err() && !host.starts_with('[')
     {
-        return Err(refused());
+        return None;
     }
-    Ok(format!("sip:{user}@{}", host.to_ascii_lowercase()))
+    Some((
+        scheme.to_ascii_lowercase(),
+        user.to_owned(),
+        host.to_ascii_lowercase(),
+    ))
+}
+
+/// The canonical form of a SIP URI public identity: `sip:` (a `sips:` identity names the same user), the
+/// user part as given, the host lower-cased, and no port or parameters. Two spellings of one IMPU compare
+/// equal in this form, and it is what an IMS line is stored under.
+pub fn canonical_impu(text: &str) -> Result<String> {
+    let (_scheme, user, host) = sip_uri_parts(text).ok_or_else(|| {
+        Error::Invalid(format!(
+            "{:?} is not an IMS public identity: give a SIP URI such as sip:+15550100@ims.example.com",
+            text.trim()
+        ))
+    })?;
+    Ok(format!("sip:{user}@{host}"))
+}
+
+/// The canonical form of an organisation's conference factory URI: `scheme:user@host`, with the scheme and
+/// host lower-cased and the user as given. **Unlike an IMPU, `sips:` stays `sips:`**: the factory is matched on
+/// scheme, user and host, and a Request-URI that differs in scheme is a different address. The port and the
+/// URI parameters and headers are dropped, so [`is_conference_factory`] ignores them.
+pub fn canonical_conference_factory(text: &str) -> Result<String> {
+    let (scheme, user, host) = sip_uri_parts(text).ok_or_else(|| {
+        Error::Invalid(format!(
+            "{:?} is not a conference factory URI: give a SIP URI such as sip:conf-factory@ims.example.com",
+            text.trim()
+        ))
+    })?;
+    Ok(format!("{scheme}:{user}@{host}"))
+}
+
+/// Whether `request_uri` is the conference factory `factory`, which is [`canonical_conference_factory`]'s
+/// output. **Scheme, user and host decide, and nothing else does:** URI parameters (`user=phone`, `lr`,
+/// `transport`), headers and the port are ignored, the scheme and host without case, the user with it. A
+/// Request-URI that is not a SIP URI is not the factory.
+pub fn is_conference_factory(factory: &str, request_uri: &str) -> bool {
+    sip_uri_parts(request_uri)
+        .is_some_and(|(scheme, user, host)| format!("{scheme}:{user}@{host}") == factory)
 }
 
 /// Every IMS line of an organisation, by extension number.
@@ -533,5 +568,71 @@ mod tests {
     fn neither_a_sip_nor_a_tel_uri_is_any_identity() {
         assert_eq!(ServedIdentity::parse("urn:service:sos"), None);
         assert_eq!(ServedIdentity::parse("garbage"), None);
+    }
+
+    #[test]
+    fn a_conference_factory_is_stored_on_scheme_user_and_host_alone() {
+        for spelling in [
+            "sip:conf-factory@ims.example.test",
+            "<sip:conf-factory@IMS.Example.Test>",
+            "SIP:conf-factory@ims.example.test:5060;transport=tcp;user=phone",
+            "sip:conf-factory@ims.example.test?subject=merge",
+        ] {
+            assert_eq!(
+                canonical_conference_factory(spelling).expect(spelling),
+                "sip:conf-factory@ims.example.test",
+                "{spelling}"
+            );
+        }
+        assert_eq!(
+            canonical_conference_factory("sips:Conf-Factory@ims.example.test").expect("sips"),
+            "sips:Conf-Factory@ims.example.test",
+            "the scheme is kept and the user is not folded"
+        );
+        for text in [
+            "",
+            "conf-factory@ims.example.test",
+            "sip:ims.example.test",
+            "tel:+15550100",
+            "sip:@ims.example.test",
+            "sip:conf factory@ims.example.test",
+        ] {
+            assert!(
+                canonical_conference_factory(text).is_err(),
+                "{text:?} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn a_request_uri_is_the_factory_on_scheme_user_and_host_whatever_its_parameters() {
+        let factory =
+            canonical_conference_factory("sip:conf-factory@ims.example.test").expect("canonical");
+        // Positive control first: the exact URI matches, so the refusals below are the match's own.
+        assert!(is_conference_factory(
+            &factory,
+            "sip:conf-factory@ims.example.test"
+        ));
+        for same in [
+            "sip:conf-factory@IMS.EXAMPLE.TEST",
+            "sip:conf-factory@ims.example.test;user=phone",
+            "sip:conf-factory@ims.example.test:5060;lr;transport=udp",
+            "sip:conf-factory@ims.example.test;gr=urn:uuid:00000000-0000-0000-0000-000000000001",
+            "<sip:conf-factory@ims.example.test;user=phone>",
+        ] {
+            assert!(is_conference_factory(&factory, same), "{same}");
+        }
+        for different in [
+            "sip:conf-factory@other.example.test",
+            "sip:conf-factory@sub.ims.example.test",
+            "sip:Conf-Factory@ims.example.test",
+            "sip:conf-factory2@ims.example.test",
+            "sips:conf-factory@ims.example.test",
+            "sip:+15550100@ims.example.test;user=phone",
+            "tel:+15550100",
+            "",
+        ] {
+            assert!(!is_conference_factory(&factory, different), "{different}");
+        }
     }
 }

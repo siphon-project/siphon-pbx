@@ -25,6 +25,11 @@
 #   an originating call out              it leaves through the S-CSCF, not the flow's trunk, with the number
 #                                          in the IMS domain and the company number asserted (the outbound
 #                                          flow's caller-ID policy)
+#   an originating call to the         the INVITE is continued to the S-CSCF unchanged (its Request-URI, at a
+#     conference factory                 host that is not the IMS domain, reaches the S-CSCF stand-in exactly
+#                                          as it came, which a number dialled out would not), with an outbound
+#                                          flow published; the same organisation's call to a number, beside
+#                                          it, still takes the outbound flow
 #   a voice bot answering a handed-    its brief says `caller.asserted` is the P-Asserted-Identity number and
 #     over call                          `caller.number` the From's, which the caller wrote and which names
 #                                          someone else here; with no P-Asserted-Identity, or the identical
@@ -222,12 +227,16 @@ leg_arrived() {
 }
 
 # hand_over <scenario> <expected status> <request user> <served> <sescase> <odi> <asserted> <call id> [from]
-# [privacy]: the caller's Privacy header, none unless named.
+# [privacy]: the caller's Privacy header, none unless named. $request_target is what follows the user and
+# the @ of the Request-URI and the To: the IMS domain with user=phone, as a number is dialled, unless a step
+# names another.
+request_target="ims.example.test;user=phone"
 hand_over() {
   local scenario="$1" status="$2" user="$3" served="$4" sescase="$5" odi="$6" asserted="$7"
   local call_id="$8" from="${9:-$stack_address}" log="$work/sipp-$8.log" as_entry="" privacy="${10:-none}"
   [ "$route_form" = as-on-top ] && as_entry='<sip:[remote_ip]:[remote_port];lr>, '
-  sed -e "s/EXPECTED_STATUS/$status/" -e "s|AS_ENTRY|$as_entry|" "$here/$scenario" \
+  sed -e "s/EXPECTED_STATUS/$status/" -e "s|AS_ENTRY|$as_entry|" \
+    -e "s|@ims\.example\.test;user=phone|@$request_target|g" "$here/$scenario" \
     >"$work/scenarios/$status-$scenario"
   docker run --rm $(sipp_network) --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
     -sf "/scenarios/$status-$scenario" -i "$from" -p 5094 -s "$user" -cid_str "$call_id" \
@@ -433,6 +442,33 @@ hand_over isc_invite_uac.xml 200 +15550199 sip:+15550101@ims.example.test orig e
   sip:+15550101@ims.example.test "ims-out-$run@example.invalid" ||
   fail "the call out was not answered through the S-CSCF"
 leg_arrived "originating call out"
+
+step "an originating call to the conference factory: continued to the S-CSCF unchanged, not run through the outbound flow"
+# A handset merging a call into a conference sends an INVITE to the network's conference factory, then REFERs
+# the parties to the focus the core answers with. The factory is at a host of its own, not the IMS domain, so
+# a Request-URI rewritten into `sip:<number>@<IMS domain>;user=phone` (what the outbound flow does to a number)
+# cannot pass the S-CSCF stand-in's request-line check. It is configured without parameters and sent with
+# user=phone: the match is on scheme, user and host alone.
+operator_call PUT "/operator/organisations/$organisation/conference-factory-uri" \
+  '{"conference_factory_uri": "<sip:conf-factory@CONF.ims.example.test;user=phone>"}' |
+  jq -e '.conference_factory_uri == "sip:conf-factory@conf.ims.example.test"' >/dev/null ||
+  fail "the conference factory was not stored in its canonical form"
+expect_leg 'INVITE sip:conf-factory@conf\.ims\.example\.test;user=phone SIP/2\.0' e2efactory \
+  'sip:\+15550142@ims\.example\.test' icid-e2efactory '.*'
+request_target="conf.ims.example.test;user=phone"
+hand_over isc_invite_uac.xml 200 conf-factory sip:+15550101@ims.example.test orig e2efactory \
+  sip:+15550142@ims.example.test "ims-factory-$run@example.invalid" ||
+  fail "the call to the conference factory was not continued through the S-CSCF"
+request_target="ims.example.test;user=phone"
+leg_arrived "originating call to the conference factory"
+
+step "the positive control: with the factory set, a number still goes out through the outbound flow"
+expect_leg 'INVITE sip:\+15550199@ims\.example\.test;user=phone SIP/2\.0' e2enotfactory \
+  'sip:\+15550100@ims\.example\.test;user=phone' icid-e2enotfactory
+hand_over isc_invite_uac.xml 200 +15550199 sip:+15550101@ims.example.test orig e2enotfactory \
+  sip:+15550101@ims.example.test "ims-notfactory-$run@example.invalid" ||
+  fail "with a conference factory set, the call out was not answered through the S-CSCF"
+leg_arrived "originating call out, conference factory set"
 
 step "a voice bot's brief on a handed-over call: the asserted caller, from the S-CSCF alone"
 # A terminating call for the colleague's IMS line reaches a flow that claims the line's number and hands the

@@ -157,6 +157,11 @@ pub const ROUTES: &[Route] = &[
     ),
     route("PUT", "/operator/organisations/{id}/ims-domain", WRITE),
     route("PUT", "/operator/organisations/{id}/ims-pcscf", WRITE),
+    route(
+        "PUT",
+        "/operator/organisations/{id}/conference-factory-uri",
+        WRITE,
+    ),
     route("GET", "/operator/organisations/{id}/ims-lines", READ),
     // Which devices of each IMS line are registered: how the operator's IMS set-up stands, not a call.
     route(

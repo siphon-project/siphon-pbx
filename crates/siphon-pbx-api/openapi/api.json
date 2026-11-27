@@ -2438,6 +2438,91 @@
         }
       }
     },
+    "/operator/organisations/{id}/conference-factory-uri": {
+      "put": {
+        "summary": "Set or clear the conference factory URI",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "put_operator_organisations_id_conference_factory_uri",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "conference_factory_uri": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [],
+                "additionalProperties": false
+              },
+              "example": {
+                "conference_factory_uri": "sip:conf-factory@ims.example.com"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Organisation"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "description": "The URI the organisation's IMS core takes a conference factory request at (TS 24.605). An originating call from one of its IMS lines to this URI is continued to the core unchanged: no outbound flow, no number rewriting. It is matched on scheme, user and host; URI parameters, headers and the port are ignored. A text that is not a SIP URI with a user and a host is refused 400. `null` clears it."
+      }
+    },
     "/operator/organisations/{id}/ims-registrations": {
       "get": {
         "summary": "Which devices of each IMS line are registered",
@@ -5232,6 +5317,12 @@
               "null"
             ]
           },
+          "conference_factory_uri": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "external_ref": {
             "type": [
               "string",
@@ -5293,6 +5384,7 @@
           }
         },
         "required": [
+          "conference_factory_uri",
           "dialling_plan",
           "disabled_at",
           "external_ref",
@@ -5948,6 +6040,12 @@
               "null"
             ]
           },
+          "conference_factory_uri": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "external_ref": {
             "type": [
               "string",
@@ -6006,6 +6104,7 @@
           }
         },
         "required": [
+          "conference_factory_uri",
           "dialling_plan",
           "disabled_at",
           "external_ref",

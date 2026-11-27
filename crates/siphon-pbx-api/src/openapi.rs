@@ -303,6 +303,9 @@ mod tests {
                 reads_as::<operator::ImsDomainBody>
             }
             ("PUT", "/operator/organisations/{id}/ims-pcscf") => reads_as::<operator::ImsPcscfBody>,
+            ("PUT", "/operator/organisations/{id}/conference-factory-uri") => {
+                reads_as::<operator::ConferenceFactoryUriBody>
+            }
             ("PUT", "/operator/organisations/{id}/ims-lines/{extension}") => reads_as::<NewImsLine>,
             ("PUT", "/operator/organisations/{id}/teams-label") => {
                 reads_as::<teams::TeamsLabelBody>

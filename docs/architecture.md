@@ -553,6 +553,18 @@ organisation's flows for them as a routing B2BUA (TS 24.229 §5.7.5).
   organisation, in E.164 or written through its dialling plan, rung as the extension would be), and
   otherwise the organisation's outbound flow.
   An organisation with no outbound flow has no policy to apply, so the call goes back unchanged.
+- **Conference factory.** A handset merging a three-way call (TS 24.605) sends an INVITE to the network's
+  conference factory URI, which the originating filter criteria may hand to the PBX like any other
+  originating call. The organisation's conference factory URI (`PUT .../conference-factory-uri`,
+  `tenants.conference_factory_uri`, migration 0117) names it: an originating INVITE whose Request-URI
+  matches it is continued to the S-CSCF unchanged, exactly as the no-outbound-flow path continues a
+  call (same Route, same asserted identity and charging vector), whatever the organisation's flows say,
+  because a Request-URI rewritten into a dialled number no longer names the factory and the REFERs that
+  follow to the focus are refused. **It matches on scheme, user and host**: URI parameters, headers and
+  the port are ignored, the scheme and host without case, the user with it (RFC 3261 §19.1.4). With none
+  set, nothing changes. The focus URI the core answers with is the core's to hand out and is not known
+  here, so only the factory is configured; the setting is named for the conference so that a PBX that
+  hosts the conference itself can take a mode beside it.
 - **Legs back into the IMS.** Ringing an extension with an IMS line rings its public identity, sent
   through the S-CSCF with the S-CSCF's own Route entry (its original dialog identifier included), so the
   S-CSCF continues the session where it left off and forks to every device registered for the identity.

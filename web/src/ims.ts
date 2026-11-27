@@ -33,3 +33,24 @@ export function toImpu(text: string): string | null {
   if (!user || !host) return null;
   return `sip:${user}@${host}`;
 }
+
+/**
+ * A conference factory URI in the server's stored form (scheme and host lower-cased, the user part as typed,
+ * no port or parameters), or null when it is not a SIP or SIPS URI with a user part. The scheme is kept: the
+ * factory is matched on scheme, user and host.
+ */
+export function toConferenceFactory(text: string): string | null {
+  let typed = text.trim();
+  const open = typed.indexOf("<");
+  if (open >= 0) {
+    const close = typed.indexOf(">", open);
+    typed = close > open ? typed.slice(open + 1, close) : typed.slice(open + 1);
+  }
+  const match = /^(sips?):([^@\s<>"]+)@([^;?\s]+)/i.exec(typed);
+  const [scheme, userinfo, hostport] = [match?.[1], match?.[2], match?.[3]];
+  if (scheme === undefined || userinfo === undefined || hostport === undefined) return null;
+  const user = userinfo.split(";")[0];
+  const host = toHostname(hostport.split(":")[0] ?? "");
+  if (!user || !host) return null;
+  return `${scheme.toLowerCase()}:${user}@${host}`;
+}
