@@ -20293,8 +20293,11 @@ pub(crate) mod tests {
     async fn a_busy_extension_with_no_mailbox_is_answered_486_and_the_rest_stay_480() {
         for through_the_ims in [true, false] {
             assert_eq!(
-                refusal_of_a_call_to_an_extension_with_no_mailbox(RingResult::Busy, through_the_ims)
-                    .await,
+                refusal_of_a_call_to_an_extension_with_no_mailbox(
+                    RingResult::Busy,
+                    through_the_ims
+                )
+                .await,
                 vec![(486, "Busy Here")],
                 "ims: {through_the_ims}"
             );
