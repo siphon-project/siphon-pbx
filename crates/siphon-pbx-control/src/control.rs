@@ -566,6 +566,13 @@ pub trait CallControl: Send + Sync + 'static {
 pub enum RingTarget {
     /// The address-of-record a phone of the organisation registered here under.
     Aor(String),
+    /// The address-of-record an extension's browsers registered here under, **every contact of which is a
+    /// WebSocket one**. Rung exactly as [`Self::Aor`] is, and told apart only so the dial names the media a
+    /// browser takes (ICE-lite, DTLS-SRTP, Opus) for this target. An extension with a browser and a desk
+    /// phone both registered is [`Self::Aor`], and its browser is offered what the phone is: siphon-sip
+    /// applies one media profile to every contact of an address-of-record, so a ring cannot offer each
+    /// contact what it takes.
+    Browser(String),
     /// An IMS public identity, rung back through the S-CSCF that handed the call over.
     Ims(ImsLeg),
     /// A Microsoft Teams user, rung through Microsoft's SIP proxy.
@@ -580,7 +587,7 @@ impl RingTarget {
     /// answering branch is traced back to the extension it rang.
     pub fn key(&self) -> &str {
         match self {
-            Self::Aor(aor) => aor,
+            Self::Aor(aor) | Self::Browser(aor) => aor,
             Self::Ims(leg) => &leg.uri,
             Self::Teams(leg) => &leg.first_hop().uri,
             Self::Node(leg) => &leg.uri,
@@ -596,7 +603,7 @@ impl RingTarget {
                 .chain(&leg.hops)
                 .map(|hop| hop.uri.as_str())
                 .collect(),
-            Self::Aor(_) | Self::Ims(_) | Self::Node(_) => vec![self.key()],
+            Self::Aor(_) | Self::Browser(_) | Self::Ims(_) | Self::Node(_) => vec![self.key()],
         }
     }
 }
@@ -813,8 +820,23 @@ pub enum CallerOrigin {
     /// The INVITE arrived from the source address of one of the organisation's live registrations, so
     /// the caller is one of its own phones — behind NAT as often as not.
     RegisteredPhone,
+    /// As [`Self::RegisteredPhone`], and the registration the INVITE arrived from is a browser's: a WebRTC
+    /// client registered over WebSocket. Everything that is true of one of the organisation's own phones is
+    /// true of it (who is calling, which organisation it belongs to, whether it may call out) and
+    /// [`Self::is_registered`] says so; what differs is only the media its own leg takes, ICE and DTLS-SRTP
+    /// with Opus, and a source hint it has no use for because ICE verifies the address.
+    RegisteredBrowser,
     /// Anywhere else: a carrier delivering a call, or one that a flow forwards on, most of all.
     Elsewhere,
+}
+
+impl CallerOrigin {
+    /// Whether the caller is one of the organisation's own registered clients, a desk phone or a browser.
+    /// **Every entitlement decision asks this and not `== RegisteredPhone`**: a browser is a registered
+    /// client, and a check that named the phone variant alone would quietly refuse it.
+    pub fn is_registered(self) -> bool {
+        matches!(self, Self::RegisteredPhone | Self::RegisteredBrowser)
+    }
 }
 
 /// Who a rung phone of the organisation is shown as calling: the caller's own number, at the

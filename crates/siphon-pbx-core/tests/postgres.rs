@@ -14640,6 +14640,52 @@ const TLS_AOR: &str = "sip:201@sip.office.test:5061";
 const TLS_CONTACT: &str = "sip:201@192.0.2.50:5061;transport=tls";
 const TLS_SOURCE: &str = "sip:192.0.2.50:5061;transport=tls";
 
+/// Which extensions a ring may offer WebRTC media: only one whose every live binding is a browser's. The
+/// mixed one and the phone beside it are the positive controls, so a query that called everything a browser
+/// (or nothing) fails here.
+#[tokio::test]
+async fn an_extension_is_a_browsers_only_when_every_binding_it_holds_is_one() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let node = registering(&test, &tenant).await;
+    const BROWSER_AOR: &str = "sip:201@sip.office.test";
+    const MIXED_AOR: &str = "sip:202@sip.office.test";
+    const PHONE_AOR: &str = "sip:203@sip.office.test";
+    const BROWSER_CONTACT: &str = "sip:k3j2h1g0@z9y8x7.invalid;transport=ws";
+    const BROWSER_SOURCE: &str = "sip:192.0.2.30:51000;transport=ws";
+    for bindings in [
+        aor_bindings(
+            BROWSER_AOR,
+            &[(BROWSER_CONTACT, Some(BROWSER_SOURCE), 3600)],
+        ),
+        aor_bindings(
+            MIXED_AOR,
+            &[
+                (BROWSER_CONTACT, Some(BROWSER_SOURCE), 3600),
+                (TLS_CONTACT, Some(TLS_SOURCE), 3600),
+            ],
+        ),
+        aor_bindings(PHONE_AOR, &[(TLS_CONTACT, Some(TLS_SOURCE), 3600)]),
+    ] {
+        registrations::record_extension(database, &node, &bindings)
+            .await
+            .expect("record");
+    }
+    for (number, aor, browser_only) in [
+        ("201", BROWSER_AOR, true),
+        ("202", MIXED_AOR, false),
+        ("203", PHONE_AOR, false),
+    ] {
+        let listed = registrations::bindings_by_node(database, &tenant, number)
+            .await
+            .expect("bindings");
+        assert_eq!(listed.len(), 1, "{number}: one address-of-record, one row");
+        assert_eq!(listed[0].aor, aor);
+        assert_eq!(listed[0].browser_only, browser_only, "{number}");
+    }
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn an_extension_registers_and_deregisters() {
     let (test, tenant, _) = set_up().await;
@@ -30638,11 +30684,13 @@ mod registrations_per_node {
                     node: "pbx-node-b".to_owned(),
                     aor: TLS_AOR.to_owned(),
                     cluster_address: Some("198.51.100.3".to_owned()),
+                    browser_only: false,
                 },
                 registrations::NodeBinding {
                     node: "siphon-pbx".to_owned(),
                     aor: TLS_AOR.to_owned(),
                     cluster_address: None,
+                    browser_only: false,
                 },
             ]
         );

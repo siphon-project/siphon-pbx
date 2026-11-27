@@ -1289,6 +1289,147 @@ async fn a_number_that_is_not_an_extension_of_the_organisation_is_unknown() {
     test.finish().await.expect("cleanup");
 }
 
+/// A call from a browser's own connection is a browser's, and still the organisation's own registered
+/// client: the same call from a desk phone's is the phone's, and from nobody's is `Elsewhere`.
+/// What a ring is told about an extension's contacts: a browser alone is a browser target, and a
+/// browser beside a desk phone is an ordinary phone target, because one profile serves an address-of-record.
+#[tokio::test]
+async fn an_extension_reached_only_by_browsers_is_rung_as_one_and_a_mixed_one_as_a_phone() {
+    use siphon_pbx_control::control::RingTarget;
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let node = siphon_pbx_core::instances::NodeId::default();
+    for number in ["203", "204"] {
+        extensions::create(
+            database,
+            Actor::Operator(&operator),
+            &tenant,
+            &NewExtension {
+                number: ExtensionId::from(number),
+                name: "Alex Morgan".to_owned(),
+                voicemail: true,
+            },
+        )
+        .await
+        .expect("extension");
+    }
+    let browser = Binding {
+        contact: "sip:k3j2h1g0@z9y8x7.invalid;transport=ws".to_owned(),
+        source: Some("sip:198.51.100.7:47811;transport=ws".to_owned()),
+        expires_secs: 120,
+    };
+    let phone = Binding {
+        contact: "sip:204@198.51.100.8:47812;transport=tls".to_owned(),
+        source: Some("sip:198.51.100.8:47812;transport=tls".to_owned()),
+        expires_secs: 120,
+    };
+    for (aor, bindings) in [
+        ("sip:203@office.test", vec![browser.clone()]),
+        ("sip:204@office.test", vec![browser, phone]),
+    ] {
+        registrations::record_extension(
+            database,
+            &node,
+            &AorBindings {
+                aor: aor.to_owned(),
+                bindings,
+            },
+        )
+        .await
+        .expect("record");
+    }
+    let resolver = resolver_for(database);
+    assert_eq!(
+        resolver
+            .registered_targets(&tenant, "203", now())
+            .await
+            .expect("targets"),
+        vec![RingTarget::Browser("sip:203@office.test".to_owned())]
+    );
+    assert_eq!(
+        resolver
+            .registered_targets(&tenant, "204", now())
+            .await
+            .expect("targets"),
+        vec![RingTarget::Aor("sip:204@office.test".to_owned())]
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_call_from_a_websocket_registration_is_a_browsers_and_from_a_tls_one_a_phones() {
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let resolver = resolver_for(database);
+    for number in ["203", "204"] {
+        extensions::create(
+            database,
+            Actor::Operator(&operator),
+            &tenant,
+            &NewExtension {
+                number: ExtensionId::from(number),
+                name: "Alex Morgan".to_owned(),
+                voicemail: true,
+            },
+        )
+        .await
+        .expect("extension");
+    }
+    let browser = "sip:198.51.100.7:47811;transport=ws";
+    let phone = "sip:198.51.100.8:47812;transport=tls";
+    for (aor, contact, source) in [
+        (
+            "sip:203@office.test",
+            "sip:k3j2h1g0@z9y8x7.invalid;transport=ws",
+            browser,
+        ),
+        (
+            "sip:204@office.test:5061",
+            "sip:204@198.51.100.8:47812;transport=tls",
+            phone,
+        ),
+    ] {
+        registrations::record_extension(
+            database,
+            &siphon_pbx_core::instances::NodeId::default(),
+            &AorBindings {
+                aor: aor.to_owned(),
+                bindings: vec![Binding {
+                    contact: contact.to_owned(),
+                    source: Some(source.to_owned()),
+                    expires_secs: 120,
+                }],
+            },
+        )
+        .await
+        .expect("record");
+    }
+    for (source, expected, placed) in [
+        (browser, CallerOrigin::RegisteredBrowser, Some("203")),
+        (phone, CallerOrigin::RegisteredPhone, Some("204")),
+        (
+            "sip:203.0.113.9:5060;transport=udp",
+            CallerOrigin::Elsewhere,
+            None,
+        ),
+    ] {
+        let resolution = resolver
+            .resolve(
+                "202",
+                Some("office.test"),
+                arriving_from(source),
+                None,
+                None,
+                now(),
+            )
+            .await
+            .expect("resolve");
+        rings_the_extension(&resolution, &tenant, "202", expected);
+        assert_eq!(placed_by(&resolution), placed, "{source}");
+    }
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn a_phone_that_dials_an_extension_at_the_servers_address_still_reaches_it() {
     let (test, tenant, operator) = set_up().await;

@@ -7,7 +7,10 @@ use siphon_control_client::sip::{PlayRepeat, TransferDial, TransferTarget};
 use siphon_control_client::{
     Call, CallEvent, ControlError, ControlErrorCode, PlayOptions, PlaySource,
 };
-use siphon_pbx_core::siphon_sip::{ANCHOR_PROFILE, PHONE_ANCHOR_PROFILE, voice_bot_profile_name};
+use siphon_pbx_core::siphon_sip::{
+    ANCHOR_PROFILE, BROWSER_ANCHOR_PROFILE, PHONE_ANCHOR_PROFILE, browser_voice_bot_profile_name,
+    voice_bot_profile_name,
+};
 use siphon_pbx_core::voice_bot_media::BotMedia;
 use tokio::sync::mpsc;
 
@@ -1163,6 +1166,9 @@ pub(crate) fn input_for(event: &CallEvent, channel: &str) -> Option<CallInput> {
 fn anchor_profile(caller: CallerOrigin) -> &'static str {
     match caller {
         CallerOrigin::RegisteredPhone => PHONE_ANCHOR_PROFILE,
+        // A browser's leg is ICE-lite and DTLS-SRTP, and ICE is what verifies its address, so it takes no
+        // source hint; see [`siphon_pbx_core::siphon_sip::BROWSER_ANCHOR_PROFILE`].
+        CallerOrigin::RegisteredBrowser => BROWSER_ANCHOR_PROFILE,
         CallerOrigin::Elsewhere => ANCHOR_PROFILE,
     }
 }
@@ -1185,7 +1191,11 @@ fn anchor_profile(caller: CallerOrigin) -> &'static str {
 /// the renderer walks, so a name chosen here is always one siphon-sip was started with. On the attach path
 /// this one does reach the wire: the engine reads the uplink processing off the named profile.
 fn bot_profile(caller: CallerOrigin, media: BotMedia) -> &'static str {
-    voice_bot_profile_name(media, caller == CallerOrigin::RegisteredPhone)
+    match caller {
+        CallerOrigin::RegisteredBrowser => browser_voice_bot_profile_name(media),
+        CallerOrigin::RegisteredPhone => voice_bot_profile_name(media, true),
+        CallerOrigin::Elsewhere => voice_bot_profile_name(media, false),
+    }
 }
 
 /// The `stream_start` arguments that hand an already-answered leg to the bot at `ws_uri`.
@@ -1321,6 +1331,10 @@ fn ring_arguments(
     caller: CallerOrigin,
     teams_caller: bool,
 ) -> serde_json::Value {
+    let all_browsers = !targets.is_empty()
+        && targets
+            .iter()
+            .all(|target| matches!(target, RingTarget::Browser(_)));
     let (branches, strategy): (Vec<serde_json::Value>, &str) = match targets {
         [RingTarget::Teams(leg)] => (
             leg.hops()
@@ -1335,6 +1349,16 @@ fn ring_arguments(
                 .map(|target| match (target, presented) {
                     (RingTarget::Aor(aor), presented) => {
                         phone_target(aor, presented, when_answered)
+                    }
+                    // A browser is rung as a phone is, and named its own media when the ring also reaches
+                    // something that is not a browser: the dial's profile is then the phone's, and each
+                    // target's own is what siphon-sip 1.15.1 applies to its leg.
+                    (RingTarget::Browser(aor), presented) => {
+                        let mut target = phone_target(aor, presented, when_answered);
+                        if !all_browsers {
+                            target["profile"] = serde_json::json!(browser_callee_profile(caller));
+                        }
+                        target
                     }
                     // An IMS line is shown the caller the S-CSCF asserted, which the leg carries; the
                     // organisation's SIP domain means nothing inside the IMS, so `presented` is not applied.
@@ -1430,9 +1454,30 @@ fn ring_profile(
     }
     let only_ims = all(|target| matches!(target, RingTarget::Ims(_)));
     match (only_ims, when_answered) {
+        // Only browsers are rung: the dial's own profile is theirs, so no target need name one.
+        (false, _) if all(|target| matches!(target, RingTarget::Browser(_))) => {
+            Some(browser_callee_profile(caller))
+        }
+        (false, _) if caller == CallerOrigin::RegisteredBrowser => {
+            Some(siphon_pbx_core::siphon_sip::BROWSER_TO_PHONE_PROFILE)
+        }
         (false, _) => Some(siphon_pbx_core::siphon_sip::PHONE_PROFILE),
         (true, WhenAnswered::ConnectTheWaitingCaller) => None,
         (true, _) => Some(siphon_pbx_core::siphon_sip::TRUNK_PROFILE),
+    }
+}
+
+/// The media profile toward a browser that is rung, by who is calling it: a browser calling another is
+/// WebRTC on both legs, one of our phones takes the source hint on its own leg, and anyone else (a carrier,
+/// a Teams user) is answered in the transport it offered.
+fn browser_callee_profile(caller: CallerOrigin) -> &'static str {
+    use siphon_pbx_core::siphon_sip::{
+        BROWSER_TO_BROWSER_PROFILE, PHONE_TO_BROWSER_PROFILE, TO_BROWSER_PROFILE,
+    };
+    match caller {
+        CallerOrigin::RegisteredBrowser => BROWSER_TO_BROWSER_PROFILE,
+        CallerOrigin::RegisteredPhone => PHONE_TO_BROWSER_PROFILE,
+        CallerOrigin::Elsewhere => TO_BROWSER_PROFILE,
     }
 }
 
@@ -1442,8 +1487,11 @@ fn ring_profile(
 /// by another Teams user takes [`siphon_pbx_core::siphon_sip::TEAMS_PROFILE`] too: both parties offer SRTP
 /// and signal the address their media leaves.
 fn teams_profile(caller: CallerOrigin) -> &'static str {
-    use siphon_pbx_core::siphon_sip::{PHONE_TO_TEAMS_PROFILE, TEAMS_PROFILE};
+    use siphon_pbx_core::siphon_sip::{
+        BROWSER_TO_TEAMS_PROFILE, PHONE_TO_TEAMS_PROFILE, TEAMS_PROFILE,
+    };
     match caller {
+        CallerOrigin::RegisteredBrowser => BROWSER_TO_TEAMS_PROFILE,
         CallerOrigin::RegisteredPhone => PHONE_TO_TEAMS_PROFILE,
         CallerOrigin::Elsewhere => TEAMS_PROFILE,
     }
@@ -1710,8 +1758,9 @@ fn outbound_profile(
     teams_caller: bool,
 ) -> &'static str {
     use siphon_pbx_core::siphon_sip::{
-        PHONE_TO_TRUNK_PROFILE, PHONE_TO_TRUNK_SRTP_PROFILE, TEAMS_PROFILE, TEAMS_TO_TRUNK_PROFILE,
-        TRUNK_PROFILE, TRUNK_SRTP_PROFILE,
+        BROWSER_TO_TRUNK_PROFILE, BROWSER_TO_TRUNK_SRTP_PROFILE, PHONE_TO_TRUNK_PROFILE,
+        PHONE_TO_TRUNK_SRTP_PROFILE, TEAMS_PROFILE, TEAMS_TO_TRUNK_PROFILE, TRUNK_PROFILE,
+        TRUNK_SRTP_PROFILE,
     };
     match (teams_caller, caller, carrier) {
         (true, _, trunks::CarrierMedia::Plain) => TEAMS_TO_TRUNK_PROFILE,
@@ -1721,6 +1770,12 @@ fn outbound_profile(
         }
         (false, CallerOrigin::RegisteredPhone, trunks::CarrierMedia::Srtp) => {
             PHONE_TO_TRUNK_SRTP_PROFILE
+        }
+        (false, CallerOrigin::RegisteredBrowser, trunks::CarrierMedia::Plain) => {
+            BROWSER_TO_TRUNK_PROFILE
+        }
+        (false, CallerOrigin::RegisteredBrowser, trunks::CarrierMedia::Srtp) => {
+            BROWSER_TO_TRUNK_SRTP_PROFILE
         }
         (false, CallerOrigin::Elsewhere, trunks::CarrierMedia::Plain) => TRUNK_PROFILE,
         (false, CallerOrigin::Elsewhere, trunks::CarrierMedia::Srtp) => TRUNK_SRTP_PROFILE,
@@ -4163,6 +4218,222 @@ mod tests {
                 WhenAnswered::ConnectTheWaitingCaller => assert_eq!(early, None),
                 _ => assert_eq!(early, Some(serde_json::json!("early"))),
             }
+        }
+    }
+
+    // ── A browser on one leg ────────────────────────────────────────────────────────────────────────
+
+    fn ring(
+        targets: &[RingTarget],
+        when_answered: WhenAnswered,
+        caller: CallerOrigin,
+    ) -> serde_json::Value {
+        ring_arguments(targets, 20_000, &[], None, when_answered, caller, false)
+    }
+
+    fn browser(text: &str) -> RingTarget {
+        RingTarget::Browser(text.to_owned())
+    }
+
+    #[test]
+    fn a_ring_that_reaches_only_browsers_is_dialled_with_the_profile_for_who_is_calling() {
+        use siphon_pbx_core::siphon_sip::{
+            BROWSER_TO_BROWSER_PROFILE, PHONE_TO_BROWSER_PROFILE, TO_BROWSER_PROFILE,
+        };
+        for (caller, expected) in [
+            (CallerOrigin::Elsewhere, TO_BROWSER_PROFILE),
+            (CallerOrigin::RegisteredPhone, PHONE_TO_BROWSER_PROFILE),
+            (CallerOrigin::RegisteredBrowser, BROWSER_TO_BROWSER_PROFILE),
+        ] {
+            for when_answered in [
+                WhenAnswered::ConnectTheWaitingCaller,
+                WhenAnswered::BridgeOntoTheCallersAnchor,
+            ] {
+                let arguments = ring(&[browser("sip:201@office.test")], when_answered, caller);
+                assert_eq!(
+                    arguments["profile"], expected,
+                    "{caller:?} {when_answered:?}"
+                );
+                assert_eq!(arguments["targets"][0]["aor"], "sip:201@office.test");
+                assert!(
+                    arguments["targets"][0].get("profile").is_none(),
+                    "the dial's own profile is the browsers', so no target repeats it: {arguments}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_browser_in_a_ring_with_a_phone_names_its_own_profile_and_the_phone_keeps_the_dials() {
+        use siphon_pbx_core::siphon_sip::{PHONE_PROFILE, TO_BROWSER_PROFILE};
+        let arguments = ring(
+            &[aor("sip:202@office.test"), browser("sip:201@office.test")],
+            WhenAnswered::ConnectTheWaitingCaller,
+            CallerOrigin::Elsewhere,
+        );
+        assert_eq!(arguments["profile"], PHONE_PROFILE);
+        assert!(
+            arguments["targets"][0].get("profile").is_none(),
+            "{arguments}"
+        );
+        assert_eq!(arguments["targets"][1]["profile"], TO_BROWSER_PROFILE);
+    }
+
+    #[test]
+    fn a_browser_calling_a_phone_rings_it_under_the_browser_to_phone_profile() {
+        use siphon_pbx_core::siphon_sip::{BROWSER_TO_PHONE_PROFILE, PHONE_PROFILE};
+        let arguments = ring(
+            &[aor("sip:202@office.test")],
+            WhenAnswered::ConnectTheWaitingCaller,
+            CallerOrigin::RegisteredBrowser,
+        );
+        assert_eq!(arguments["profile"], BROWSER_TO_PHONE_PROFILE);
+        // The positive control: the same ring for one of our desk phones is the phone profile, so the
+        // browser's profile is chosen by the caller and not by every ring.
+        let from_phone = ring(
+            &[aor("sip:202@office.test")],
+            WhenAnswered::ConnectTheWaitingCaller,
+            CallerOrigin::RegisteredPhone,
+        );
+        assert_eq!(from_phone["profile"], PHONE_PROFILE);
+    }
+
+    #[test]
+    fn a_browser_is_rung_exactly_as_a_phone_is() {
+        // Only the media differs: the target, its identity and its early offer are one rule for both.
+        let presented = PresentedCaller {
+            uri: "sip:+15550142@office.test".to_owned(),
+            display: "Test Caller".to_owned(),
+        };
+        for when_answered in [
+            WhenAnswered::ConnectTheWaitingCaller,
+            WhenAnswered::BridgeOntoTheCallersAnchor,
+        ] {
+            assert_eq!(
+                phone_target("sip:201@office.test", Some(&presented), when_answered),
+                ring_arguments(
+                    &[browser("sip:201@office.test")],
+                    20_000,
+                    &[],
+                    Some(&presented),
+                    when_answered,
+                    CallerOrigin::Elsewhere,
+                    false,
+                )["targets"][0],
+                "{when_answered:?}"
+            );
+        }
+        assert_eq!(browser("sip:201@office.test").key(), "sip:201@office.test");
+        assert_eq!(
+            browser("sip:201@office.test").keys(),
+            vec!["sip:201@office.test"]
+        );
+    }
+
+    #[test]
+    fn a_browser_caller_is_anchored_answered_and_handed_to_a_bot_as_a_browser() {
+        use siphon_pbx_core::siphon_sip::{
+            BROWSER_VOICE_BOT_BOT_TURNS_PROFILE, BROWSER_VOICE_BOT_PROFILE,
+            BROWSER_VOICE_BOT_RAW_PROFILE,
+        };
+        assert_eq!(
+            anchor_profile(CallerOrigin::RegisteredBrowser),
+            BROWSER_ANCHOR_PROFILE
+        );
+        for (media, expected) in [
+            (BotMedia::EngineTurns, BROWSER_VOICE_BOT_PROFILE),
+            (BotMedia::BotTurns, BROWSER_VOICE_BOT_BOT_TURNS_PROFILE),
+            (BotMedia::Raw, BROWSER_VOICE_BOT_RAW_PROFILE),
+        ] {
+            assert_eq!(
+                bot_profile(CallerOrigin::RegisteredBrowser, media),
+                expected
+            );
+            // The positive control: the other two origins still get the plain pair.
+            assert_ne!(bot_profile(CallerOrigin::RegisteredPhone, media), expected);
+            assert_ne!(bot_profile(CallerOrigin::Elsewhere, media), expected);
+        }
+        // A bot hand-over's arguments name the profile the answer path does.
+        assert_eq!(
+            bot_bridge_arguments(
+                CallerOrigin::RegisteredBrowser,
+                BotMedia::EngineTurns,
+                "wss://bot.example.test/stream"
+            )["profile"],
+            BROWSER_VOICE_BOT_PROFILE
+        );
+    }
+
+    #[test]
+    fn a_browser_calling_out_takes_the_browser_profile_for_the_trunks_media() {
+        use siphon_pbx_core::siphon_sip::{
+            BROWSER_TO_TRUNK_PROFILE, BROWSER_TO_TRUNK_SRTP_PROFILE,
+        };
+        assert_eq!(
+            outbound_profile(
+                CallerOrigin::RegisteredBrowser,
+                trunks::CarrierMedia::Plain,
+                false
+            ),
+            BROWSER_TO_TRUNK_PROFILE
+        );
+        assert_eq!(
+            outbound_profile(
+                CallerOrigin::RegisteredBrowser,
+                trunks::CarrierMedia::Srtp,
+                false
+            ),
+            BROWSER_TO_TRUNK_SRTP_PROFILE
+        );
+        assert_eq!(
+            teams_profile(CallerOrigin::RegisteredBrowser),
+            siphon_pbx_core::siphon_sip::BROWSER_TO_TEAMS_PROFILE
+        );
+    }
+
+    #[test]
+    fn every_profile_a_browser_origin_can_name_is_one_siphon_sip_is_started_with() {
+        // The renderer writes the profiles and this file names them; a name only one side knows fails
+        // every such call on the wire ("siphon-sip refuses a profile it was not started with"). Walked
+        // from the choosing functions, not from a list written beside them.
+        let rendered: std::collections::BTreeSet<&str> =
+            siphon_pbx_core::siphon_sip::rendered_profile_names(true)
+                .into_iter()
+                .collect();
+        let mut named = vec![anchor_profile(CallerOrigin::RegisteredBrowser)];
+        for media in BotMedia::ALL {
+            named.push(bot_profile(CallerOrigin::RegisteredBrowser, media));
+        }
+        for carrier in [trunks::CarrierMedia::Plain, trunks::CarrierMedia::Srtp] {
+            named.push(outbound_profile(
+                CallerOrigin::RegisteredBrowser,
+                carrier,
+                false,
+            ));
+        }
+        named.push(teams_profile(CallerOrigin::RegisteredBrowser));
+        for caller in [
+            CallerOrigin::Elsewhere,
+            CallerOrigin::RegisteredPhone,
+            CallerOrigin::RegisteredBrowser,
+        ] {
+            named.push(browser_callee_profile(caller));
+            named.extend(ring_profile(
+                &[aor("sip:201@office.test")],
+                WhenAnswered::ConnectTheWaitingCaller,
+                caller,
+            ));
+            named.extend(ring_profile(
+                &[browser("sip:201@office.test")],
+                WhenAnswered::BridgeOntoTheCallersAnchor,
+                caller,
+            ));
+        }
+        for name in named {
+            assert!(
+                rendered.contains(name),
+                "{name} is named here and not rendered"
+            );
         }
     }
 }

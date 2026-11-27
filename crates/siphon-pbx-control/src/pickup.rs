@@ -101,7 +101,7 @@ pub enum Verdict<'a> {
 pub fn verdict<'a>(asker: &Referrer<'a>) -> Verdict<'a> {
     match asker {
         Referrer::Caller {
-            origin: CallerOrigin::RegisteredPhone,
+            origin: CallerOrigin::RegisteredPhone | CallerOrigin::RegisteredBrowser,
             extension: Some(extension),
         } => Verdict::PickUp(extension),
         // A registered phone with no extension *here*: in this organisation it is a stranger holding a
@@ -109,7 +109,7 @@ pub fn verdict<'a>(asker: &Referrer<'a>) -> Verdict<'a> {
         // gate — that phone is a registered phone to the media relay and nobody at all to this
         // organisation's extensions.
         Referrer::Caller {
-            origin: CallerOrigin::RegisteredPhone,
+            origin: CallerOrigin::RegisteredPhone | CallerOrigin::RegisteredBrowser,
             extension: None,
         } => Verdict::Refuse(NotEntitled::PhoneOfAnotherOrganisation),
         Referrer::Caller {
@@ -164,6 +164,27 @@ mod tests {
         assert!(
             matches!(verdict(&our_phone(&own)), Verdict::PickUp(_)),
             "a phone of this organisation must not be refused the way one of another's is"
+        );
+    }
+
+    /// A browser is a registered client of the organisation like a desk phone, so it is entitled to exactly
+    /// what the phone is, and a browser of another organisation is refused as that phone is.
+    #[test]
+    fn a_browser_of_this_organisation_may_pick_up_and_one_of_another_may_not() {
+        let own = ExtensionId::from("202");
+        assert_eq!(
+            verdict(&Referrer::Caller {
+                origin: CallerOrigin::RegisteredBrowser,
+                extension: Some(&own),
+            }),
+            Verdict::PickUp(&own)
+        );
+        assert_eq!(
+            verdict(&Referrer::Caller {
+                origin: CallerOrigin::RegisteredBrowser,
+                extension: None,
+            }),
+            Verdict::Refuse(NotEntitled::PhoneOfAnotherOrganisation)
         );
     }
 

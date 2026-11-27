@@ -301,6 +301,23 @@ pub async fn dial_aor(
     Ok(row.map(|row| row.get::<_, String>(0)))
 }
 
+/// Whether a URI names a WebSocket transport (`;transport=ws` or `;transport=wss`): how siphon-sip writes
+/// the Contact of a browser's binding and the source it recorded for it
+/// (`sip:<ip>:<port>;transport=ws`), and how an INVITE's own source is written for comparison
+/// (`siphon-pbx-control`'s `incoming::source_of`). The one place that says what a browser is, so the
+/// caller's side and the dialled side of a call cannot disagree about it.
+pub fn is_browser_source(uri: &str) -> bool {
+    uri.split(';').skip(1).any(|parameter| {
+        let parameter = parameter.split('?').next().unwrap_or(parameter);
+        parameter.eq_ignore_ascii_case("transport=ws")
+            || parameter.eq_ignore_ascii_case("transport=wss")
+    })
+}
+
+/// The SQL form of [`is_browser_source`], for a column that holds such a URI. Kept beside it, and tested
+/// against the same inputs, so the two cannot drift apart.
+const BROWSER_URI_SQL: &str = "~* ';transport=wss?(;|\\?|$)'";
+
 /// One address-of-record `number` is registered under on one live node, with the address that node is
 /// reached at by the others (`instances.cluster_address`), when it has one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -311,6 +328,11 @@ pub struct NodeBinding {
     pub aor: String,
     /// Where the other nodes reach that node, as its live registry row records it.
     pub cluster_address: Option<String>,
+    /// Whether **every** live binding under the address-of-record is a browser's (WebSocket). An
+    /// address-of-record with a desk phone beside its browser is not: siphon-sip applies one media profile
+    /// to all of an address-of-record's contacts, so a ring has to offer such an extension what the phone
+    /// takes (see `siphon-pbx-control`'s `RingTarget::Browser`).
+    pub browser_only: bool,
 }
 
 /// Every address-of-record `number`'s phones are registered under right now, one per node and AoR, on live
@@ -331,18 +353,22 @@ pub async fn bindings_by_node(
     let rows = connection
         .query(
             &format!(
-                "SELECT DISTINCT registrations.node_id, registrations.aor,
+                "SELECT registrations.node_id, registrations.aor,
                         (SELECT member.cluster_address FROM instances AS member
                           WHERE member.node_id = registrations.node_id
                             AND member.cluster_address IS NOT NULL
                             AND member.node_id IN ({live})
                           ORDER BY member.last_seen DESC
-                          LIMIT 1)
+                          LIMIT 1),
+                        bool_and(registrations.contact {browser}
+                                 OR coalesce(registrations.source, '') {browser})
                  FROM extension_registrations AS registrations
                  WHERE registrations.tenant_id = $1::text::uuid AND registrations.number = $2
                    AND registrations.expires_at > now() AND registrations.node_id IN ({live})
                    AND {allowed}
-                 ORDER BY registrations.node_id, registrations.aor"
+                 GROUP BY registrations.node_id, registrations.aor
+                 ORDER BY registrations.node_id, registrations.aor",
+                browser = BROWSER_URI_SQL
             ),
             &[&tenant.as_str(), &number],
         )
@@ -353,6 +379,7 @@ pub async fn bindings_by_node(
             node: row.get(0),
             aor: row.get(1),
             cluster_address: row.get(2),
+            browser_only: row.get(3),
         })
         .collect())
 }
@@ -642,6 +669,34 @@ pub async fn prune(database: &Database) -> Result<u64> {
 
 #[cfg(test)]
 mod tests {
+    use super::is_browser_source;
+
+    #[test]
+    fn a_websocket_uri_is_a_browsers_and_every_other_transport_is_not() {
+        for browser in [
+            "sip:192.0.2.30:51000;transport=ws",
+            "sip:192.0.2.30:51000;transport=wss",
+            "sip:k3j2h1g0@z9y8x7.invalid;transport=ws",
+            "sip:k3j2h1g0@z9y8x7.invalid;transport=WS;ob",
+            "sip:k3j2h1g0@z9y8x7.invalid;ob;transport=wss?x=y",
+        ] {
+            assert!(is_browser_source(browser), "{browser}");
+        }
+        // The positive controls above are what make these mean something: the same shapes, one transport
+        // away. `wsx` and a parameter value that merely contains `ws` are not WebSocket.
+        for phone in [
+            "sip:192.0.2.20:40001;transport=tls",
+            "sip:192.0.2.20:5060;transport=udp",
+            "sip:192.0.2.20:5060;transport=tcp",
+            "sip:192.0.2.20:5060",
+            "sip:192.0.2.20:5060;transport=wsx",
+            "sip:192.0.2.20:5060;user=ws;transport=tls",
+            "sip:ws@192.0.2.20:5060;transport=udp",
+        ] {
+            assert!(!is_browser_source(phone), "{phone}");
+        }
+    }
+
     use super::*;
 
     #[test]

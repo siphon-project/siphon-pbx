@@ -1468,9 +1468,12 @@ impl DatabaseResolver {
         // A stored flow claims the number, and anyone may have dialled it — one of our phones on an
         // internal number, or a carrier delivering a call to a DID. Which it was still matters: the
         // flow may place a call out, and the caller's leg is anchored under that dial's profile.
-        let origin = match caller {
-            Some(_) => CallerOrigin::RegisteredPhone,
-            None => CallerOrigin::Elsewhere,
+        let origin = match (caller.as_ref(), source.binding) {
+            (Some(_), Some(binding)) if registrations::is_browser_source(binding) => {
+                CallerOrigin::RegisteredBrowser
+            }
+            (Some(_), _) => CallerOrigin::RegisteredPhone,
+            (None, _) => CallerOrigin::Elsewhere,
         };
         // ── A feature code comes first, and only ever for one of the organisation's own phones.
         //
@@ -1513,7 +1516,7 @@ impl DatabaseResolver {
                 version: 0,
                 flow: Arc::new(flow),
                 directory: Arc::new(directory),
-                caller: CallerOrigin::RegisteredPhone,
+                caller: origin,
                 caller_extension: Some(extension.clone()),
                 ims: None,
                 teams: None,
@@ -1532,7 +1535,7 @@ impl DatabaseResolver {
                 version: published.version,
                 flow: Arc::new(published.document),
                 directory: Arc::new(directory),
-                caller: CallerOrigin::RegisteredPhone,
+                caller: origin,
                 caller_extension: Some(extension.clone()),
                 ims: None,
                 teams: None,
@@ -1565,7 +1568,7 @@ impl DatabaseResolver {
                 version: 0,
                 flow: Arc::new(flow),
                 directory: Arc::new(directory),
-                caller: CallerOrigin::RegisteredPhone,
+                caller: origin,
                 caller_extension: Some(extension.clone()),
                 ims: None,
                 teams: None,
@@ -1684,9 +1687,9 @@ impl DatabaseResolver {
             flow: Arc::new(live.document),
             directory: Arc::new(directory),
             // A call out is placed only for a caller tied to a live registration, which is the
-            // guard a few lines above: so this flow's caller is one of our own phones, and the
-            // organisation whose outbound flow it is is that phone's own.
-            caller: CallerOrigin::RegisteredPhone,
+            // guard a few lines above: so this flow's caller is one of our own registered clients, a
+            // desk phone or a browser, and the organisation whose outbound flow it is is its own.
+            caller: origin,
             caller_extension: Some(extension),
             ims: None,
             teams: None,
@@ -1881,7 +1884,13 @@ impl FlowResolver for DatabaseResolver {
                 .into_iter()
                 .filter_map(|binding| {
                     if binding.node == self.cluster.node.as_str() {
-                        Some(RingTarget::Aor(binding.aor))
+                        // Every contact a browser's: the ring offers it what a browser takes. Any other
+                        // mix is rung as a phone, and `RingTarget::Browser` says why.
+                        Some(if binding.browser_only {
+                            RingTarget::Browser(binding.aor)
+                        } else {
+                            RingTarget::Aor(binding.aor)
+                        })
                     } else {
                         self.cluster.node_target(
                             &binding.aor,

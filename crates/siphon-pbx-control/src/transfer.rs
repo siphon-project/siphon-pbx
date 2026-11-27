@@ -362,13 +362,13 @@ pub fn verdict(
     // this call's — so each arm only has to establish that there is one.
     match referrer {
         Referrer::Caller {
-            origin: CallerOrigin::RegisteredPhone,
+            origin: CallerOrigin::RegisteredPhone | CallerOrigin::RegisteredBrowser,
             extension: Some(_),
         } => {}
         // A registered phone whose extension is not one of this organisation's: in this organisation
         // it is a stranger holding a credential somewhere else.
         Referrer::Caller {
-            origin: CallerOrigin::RegisteredPhone,
+            origin: CallerOrigin::RegisteredPhone | CallerOrigin::RegisteredBrowser,
             extension: None,
         } => {
             return Verdict::Refuse(Refusal::NotEntitled(
@@ -470,6 +470,25 @@ mod tests {
             origin: CallerOrigin::Elsewhere,
             extension: None,
         }
+    }
+
+    /// A browser is entitled to transfer a call it placed exactly as a desk phone is, beside the carrier
+    /// that is not: the pair a gate written against the phone variant alone would fail.
+    #[test]
+    fn a_browser_of_the_organisation_may_transfer_where_a_carrier_may_not() {
+        let own = ExtensionId::from("201");
+        let browser = Referrer::Caller {
+            origin: CallerOrigin::RegisteredBrowser,
+            extension: Some(&own),
+        };
+        assert_eq!(
+            verdict(&blind("sip:203@office.test"), &browser, &directory()),
+            Verdict::Carry(Carry::ToExtension(ExtensionId::from("203")))
+        );
+        assert!(matches!(
+            verdict(&blind("sip:203@office.test"), &carrier(), &directory()),
+            Verdict::Refuse(Refusal::NotEntitled(_))
+        ));
     }
 
     #[test]
