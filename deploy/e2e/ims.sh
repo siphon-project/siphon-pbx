@@ -195,6 +195,14 @@ finish() {
         printf '\n===== %s (last 150 lines)\n' "${log##*/}" >&2
         tail -n 150 "$log" >&2 || true
       done
+      # The stack log interleaves every service, so its tail is mostly whichever was busiest last. The two
+      # that decide a call get their own: every warning and error of the run, then their last lines.
+      for service in siphon-pbx siphon-sip; do
+        printf '\n===== %s: warnings and errors\n' "$service" >&2
+        compose logs --no-color --no-log-prefix "$service" 2>&1 | grep -E ' (WARN|ERROR) |"level":"(WARN|ERROR)"' | tail -n 200 >&2 || true
+        printf '\n===== %s (last 200 lines)\n' "$service" >&2
+        compose logs --no-color --no-log-prefix --tail 200 "$service" >&2 2>&1 || true
+      done
     fi
   fi
   if [ "${KEEP:-0}" != 1 ]; then
