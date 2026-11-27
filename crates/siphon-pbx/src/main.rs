@@ -406,7 +406,11 @@ fn main() -> ExitCode {
         Command::InitSecrets {
             directory,
             key_owner,
-        } => match secrets::init(&directory, key_owner) {
+        } => match secrets::init(&directory, key_owner).and_then(|created| {
+            let present = std::env::var(secrets::TLS_PROXY_LAYER_VARIABLE)
+                .is_ok_and(|value| !value.trim().is_empty());
+            secrets::mark_tls_proxy_layer(&directory, present).map(|()| created)
+        }) {
             Ok(created) => {
                 for name in created {
                     println!("created {}", directory.join(name).display());
@@ -441,7 +445,7 @@ fn main() -> ExitCode {
             // Which networks may name a phone's real address on the proxy's hop. Not best-effort: a
             // wrong or missing answer here is a TLS listener that refuses the proxy, so no phone
             // registers at all.
-            let proxy_cidrs = match telephony::sip_tls_proxy_cidrs() {
+            let proxy_cidrs = match telephony::sip_tls_proxy_cidrs(&secrets) {
                 Ok(cidrs) => cidrs,
                 Err(message) => {
                     eprintln!("{message}");

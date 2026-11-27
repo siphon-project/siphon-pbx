@@ -38,6 +38,15 @@ x-logging: &logging
     max-file: "3"
 
 services:
+  # The one line of this layer that init-telephony reads: whether the stack has this proxy. It goes on `init`
+  # because that service is in every combination of layers (a bare `init-telephony:` here would break a stack
+  # used without the telephony layer) and init-telephony already waits for it. It keeps a marker in the secrets
+  # volume, written when this is set and removed when it is not, and init-telephony then trusts this proxy's own
+  # address, resolved from the service name below, with nothing set by hand.
+  init:
+    environment:
+      SIPHON_PBX_TLS_PROXY_LAYER: "1"
+
   # One-shot: renders Caddy's configuration onto the proxy volume before Caddy starts. As root, because it
   # also makes the volume's directory root's and the proxy group's (siphon-pbx-core's caddy::PROXY_GROUP)
   # with the setgid bit, which is what lets Caddy (root, without CAP_DAC_OVERRIDE) and siphon-pbx (uid
@@ -121,7 +130,7 @@ services:
     cap_drop: [ALL]
     cap_add: [NET_BIND_SERVICE]
     # No dependency on siphon-pbx, so the proxy starts without waiting for the telephony stack: init-telephony
-    # resolves this service's address (SIPHON_PBX_SIP_TLS_PROXY_HOST) to tell siphon-sip whom to trust, and
+    # resolves this service's address to tell siphon-sip whom to trust, and
     # waits for it to be running, which it could not if the proxy waited on siphon-pbx behind it. Nothing is
     # lost: the one thing this asks of siphon-pbx, the `ask` endpoint, is read when a certificate is first
     # wanted for a name, not when Caddy starts, and an unanswered ask is retried.

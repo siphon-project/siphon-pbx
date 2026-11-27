@@ -65,8 +65,6 @@ teams="${TEAMS:-0}"
 sipp_image="ctaloi/sipp:latest@sha256:c459f2340443ddcc159227efc798217dbdaad0dbe88b76b78b1a876aa271986a"
 
 export SIPHON_PBX_SIP_ADDRESS=127.0.0.1
-# The TLS layer's proxy, whose own address siphon-sip is told to trust on the re-encrypted hop (and nothing wider).
-export SIPHON_PBX_SIP_TLS_PROXY_HOST=caddy
 # "127.0.0.1:" as the port publishes on a free loopback port Docker picks (see telephony.sh).
 export SIPHON_PBX_PORT=127.0.0.1:
 export SIPHON_PBX_SIP_PORT=127.0.0.1:

@@ -164,8 +164,7 @@ siphon-pbx's own port on loopback as above, so no password is ever typed over pl
 network, `SIPHON_PBX_CERTIFICATE_ISSUER=internal` issues from Caddy's own authority instead; its root is
 `caddy/pki/authorities/local/root.crt` in the `caddy-data` volume, for the browsers that should trust
 it. The overlay goes on top of the telephony stack below as well, and `deploy/e2e/tls.sh` runs the two
-together; with the telephony stack, also set `SIPHON_PBX_SIP_TLS_PROXY_HOST=caddy`, so siphon-sip trusts the
-proxy's own address on that hop and nothing wider.
+together.
 
 ### Taking calls
 

@@ -1233,7 +1233,8 @@ All notable changes to siphon-pbx are documented here. The format follows
   so docker-proxy and host-local traffic skipped siphon-sip's rate limit, scanner block and auto-ban, and a process on
   the host could open the unpublished internal TLS/WebSocket listener and send a PROXY header naming a registered
   phone. `security.trusted_cidrs` and each listener's `proxy_protocol.from` now hold the proxy's `/32` (`/128`),
-  resolved from `SIPHON_PBX_SIP_TLS_PROXY_HOST` on every `compose up`, or pinned in `SIPHON_PBX_SIP_TLS_PROXY_CIDR`.
+  resolved from the TLS layer's `caddy` service on every `compose up` (the layer marks the stack through `init`, so an
+  upgrade needs no action), or pinned in `SIPHON_PBX_SIP_TLS_PROXY_CIDR`.
   A subnet, a gateway, an unresolvable proxy or an empty list stops init-telephony instead of rendering a wider list.
   The TLS layer's Caddy no longer waits for siphon-pbx, and init-telephony waits for Caddy's address.
 - **A restarted node no longer clears the trunk binding another node holds.** The telephony stack runs siphon-sip

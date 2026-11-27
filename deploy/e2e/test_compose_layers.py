@@ -155,6 +155,31 @@ class Layers(unittest.TestCase):
             "service:telephony-net",
         )
 
+    def test_the_tls_layer_alone_marks_the_stack_as_having_a_proxy(self):
+        # init-telephony trusts the proxy's own address when init-secrets has marked the stack, and the mark
+        # comes from this layer's line on `init` with nothing set by hand. Every stack that names the layer
+        # carries it; every one that does not carries none, which is what keeps it from waiting for a proxy.
+        for label, files in {**PUBLISHED, **HOST_NAMESPACE}.items():
+            project = self.load(label, files)
+            environment = project["services"]["init"].get("environment") or {}
+            with self.subTest(layers=label):
+                if "docker-compose.tls.yml" in files:
+                    self.assertEqual(environment.get("SIPHON_PBX_TLS_PROXY_LAYER"), "1")
+                else:
+                    self.assertNotIn("SIPHON_PBX_TLS_PROXY_LAYER", environment)
+                # And nothing else is asked of the operator: neither name is set by the layer file.
+                init_telephony = project["services"]["init-telephony"]["environment"]
+                self.assertEqual(init_telephony.get("SIPHON_PBX_SIP_TLS_PROXY_HOST", ""), "")
+
+    def test_the_tls_layer_loads_without_the_telephony_layer_and_marks_nothing_it_lacks(self):
+        project = self.load("tls without telephony", ["docker-compose.yml"] + TLS)
+        self.assertEqual(
+            project["services"]["init"]["environment"]["SIPHON_PBX_TLS_PROXY_LAYER"], "1"
+        )
+        self.assertNotIn("init-telephony", project["services"])
+        # The proxy waits on nothing of siphon-pbx's, which init-telephony (where there is one) waits on it for.
+        self.assertNotIn("siphon-pbx", project["services"]["caddy"].get("depends_on", {}))
+
     def test_apply_telephony_shares_siphon_sips_network_in_every_shape(self):
         # It asks siphon-sip to reload through the admin API, which listens on loopback in siphon-sip's
         # own namespace: anywhere else the reload cannot be asked for and every changed file is a restart.

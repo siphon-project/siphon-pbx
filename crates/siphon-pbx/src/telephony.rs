@@ -159,6 +159,8 @@ const PROXY_CIDR_VARIABLE: &str = "SIPHON_PBX_SIP_TLS_PROXY_CIDR";
 /// The name the TLS proxy is reached at on the stack's network (the compose service name), which is
 /// resolved to the proxy's own address. Set by the TLS layer; unset means this deployment has no proxy.
 const PROXY_HOST_VARIABLE: &str = "SIPHON_PBX_SIP_TLS_PROXY_HOST";
+/// The TLS layer's proxy service, which names the proxy when the layer is in the stack and no name is given.
+const TLS_LAYER_PROXY_SERVICE: &str = "caddy";
 /// How many seconds the proxy's name is waited for. Nothing orders this one-shot after the proxy (the proxy
 /// cannot wait on the stack this renders), so on a first `compose up` the two start side by side.
 const PROXY_RESOLVE_ATTEMPTS: u32 = 120;
@@ -737,21 +739,28 @@ fn socket_address(host: &str, port: u16) -> String {
 /// **Where it comes from, in order.**
 /// 1. `SIPHON_PBX_SIP_TLS_PROXY_CIDR`, which a compose layer that knows the topology sets (the host
 ///    layer: the internal address, `/32`) or an operator who pinned the proxy's address.
-/// 2. `SIPHON_PBX_SIP_TLS_PROXY_HOST`, the proxy's service name, resolved here (waiting for the proxy to be
+/// 2. The proxy's service name, resolved here: `SIPHON_PBX_SIP_TLS_PROXY_HOST` if set, else `caddy` whenever
+///    the TLS layer is in the stack (the layer marks the secrets volume; see
+///    [`crate::secrets::TLS_PROXY_LAYER_VARIABLE`]), so adding the layer is enough (waiting for the proxy to be
 ///    running, since the two start side by side). It is resolved again on every `compose up`, which is
 ///    what recreates a proxy at a new address; the file is rewritten when what it says changed and
 ///    applied. A proxy that moves without a `compose up` (a host restart that hands out addresses in
 ///    another order) is refused by siphon-sip until the next one: fail closed, not trusted by subnet.
-/// 3. Neither: this deployment has no TLS proxy, and the only thing that may speak PROXY to the internal
+/// 3. None of these: this deployment has no TLS proxy, and the only thing that may speak PROXY to the internal
 ///    listener is the shared network namespace's own loopback, which nothing outside the stack reaches.
 ///
 /// **It fails closed.** A name that does not resolve, an answer that is the gateway, an entry that is not
 /// a single host: each is an error and the one-shot stops, so the old file stays. The subnet is never a
 /// fallback.
-pub fn sip_tls_proxy_cidrs() -> Result<Vec<String>, String> {
+pub fn sip_tls_proxy_cidrs(secrets_directory: &Path) -> Result<Vec<String>, String> {
     let table = std::fs::read_to_string(ROUTE_TABLE).unwrap_or_default();
     let gateways = gateway_addresses(&table);
-    let host = std::env::var(PROXY_HOST_VARIABLE).ok();
+    let host = proxy_host(
+        std::env::var(PROXY_HOST_VARIABLE).ok(),
+        secrets_directory
+            .join(crate::secrets::TLS_PROXY_LAYER_MARKER)
+            .exists(),
+    );
     trusted_proxy_cidrs(
         std::env::var(PROXY_CIDR_VARIABLE).ok(),
         host.as_deref(),
@@ -776,6 +785,15 @@ pub fn sip_tls_proxy_cidrs() -> Result<Vec<String>, String> {
             Err(last)
         },
     )
+}
+
+/// The proxy's name: the one `SIPHON_PBX_SIP_TLS_PROXY_HOST` gives, else the TLS layer's own service name
+/// when the layer is in the stack (the marker `init-secrets` keeps), else none.
+fn proxy_host(configured: Option<String>, layer_present: bool) -> Option<String> {
+    configured
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .or_else(|| layer_present.then(|| TLS_LAYER_PROXY_SERVICE.to_owned()))
 }
 
 /// [`sip_tls_proxy_cidrs`] with its inputs passed in, so every branch is testable.
@@ -2631,6 +2649,26 @@ mod tests {
         assert!(error.contains("not a CIDR"), "{error}");
         let error = pinned("0.0.0.0/32").expect_err("the unspecified address");
         assert!(error.contains("not a host"), "{error}");
+    }
+
+    #[test]
+    fn the_tls_layer_alone_names_the_proxy_and_an_explicit_name_overrides_it() {
+        assert_eq!(proxy_host(None, true), Some("caddy".to_owned()));
+        assert_eq!(
+            proxy_host(Some(" ".to_owned()), true),
+            Some("caddy".to_owned())
+        );
+        assert_eq!(
+            proxy_host(Some("edge".to_owned()), true),
+            Some("edge".to_owned())
+        );
+        // Without the layer and without a name there is no proxy to wait for, and so no wait.
+        assert_eq!(proxy_host(None, false), None);
+        assert_eq!(proxy_host(Some(String::new()), false), None);
+        assert_eq!(
+            proxy_host(Some("edge".to_owned()), false),
+            Some("edge".to_owned())
+        );
     }
 
     #[test]

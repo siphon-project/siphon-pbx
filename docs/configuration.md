@@ -406,16 +406,25 @@ that has sent nothing for 300 seconds.
   On change: siphon-sip re-render (a restart). Move `SIPHON_PBX_SIP_WS_UPSTREAM_PORT` with it.
 
 ### `SIPHON_PBX_SIP_TLS_PROXY_HOST`
-The compose service name of the TLS proxy (`caddy`), resolved by init-telephony to the proxy's own address on
-every `compose up`. Set it whenever `docker-compose.tls.yml` is in the stack. That address, as a `/32` (or
-`/128`), is the only thing siphon-sip believes a PROXY header from and the only thing it exempts from its rate
-limit, scanner block and auto-ban on that hop. It is never the bridge's subnet, which contains the gateway
-(every docker-proxy relayed connection and every host-local one arrives from it) and every other container.
-A name that does not resolve within two minutes, or that resolves to the gateway, stops init-telephony with
-the reason and leaves siphon-sip's file as it was. Recreating the proxy through `compose up` re-resolves it; a
-host restart that hands the proxy another address is refused by siphon-sip until the next `compose up`.
-- Default: unset (no proxy: only the stack's own loopback may speak PROXY). Layers: telephony. Read by:
-  init-telephony. On change: siphon-sip re-render (a restart).
+The compose service name of the TLS proxy, resolved by init-telephony to the proxy's own address on every
+`compose up`. Leave it unset: with `docker-compose.tls.yml` in the stack the proxy is `caddy` and nothing needs
+setting (the layer marks the stack, see `SIPHON_PBX_TLS_PROXY_LAYER`); set it only to name a proxy service of
+another name. That address, as a `/32` (or `/128`), is the only thing siphon-sip believes a PROXY header from
+and the only thing it exempts from its rate limit, scanner block and auto-ban on that hop. It is never the
+bridge's subnet, which contains the gateway (every docker-proxy relayed connection and every host-local one
+arrives from it) and every other container. A name that does not resolve within two minutes, or that resolves to
+the gateway, stops init-telephony with the reason and leaves siphon-sip's file as it was. Recreating the proxy
+through `compose up` re-resolves it; a host restart that hands the proxy another address is refused by siphon-sip
+until the next `compose up`.
+- Default: unset (the proxy is `caddy` with the TLS layer, and there is none without it, so nothing is waited
+  for and only the stack's own loopback may speak PROXY). Layers: telephony. Read by: init-telephony. On
+  change: siphon-sip re-render (a restart).
+
+### `SIPHON_PBX_TLS_PROXY_LAYER`
+Not for operators: `docker-compose.tls.yml` sets it to `1` on the `init` one-shot, which keeps the marker file
+`tls_proxy_layer` in the secrets volume (written when set, removed when not, on every `compose up`) that
+init-telephony reads to know the stack has a proxy.
+- Default: unset. Layers: tls. Read by: init-secrets.
 
 ### `SIPHON_PBX_SIP_TLS_PROXY_CIDR`
 The TLS proxy's own address, pinned: single hosts only (`/32`, `/128`), comma-separated, one per proxy. A

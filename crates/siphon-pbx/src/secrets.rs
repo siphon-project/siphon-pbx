@@ -41,6 +41,35 @@ const SECRETS: [&str; 7] = [
 /// under, as 64 hexadecimal characters.
 pub const MASTER_KEY: &str = "master_key";
 
+/// The environment variable the TLS layer (`docker-compose.tls.yml`) sets on the `init-secrets` one-shot, and
+/// the file that one-shot keeps in the secrets volume to match it.
+///
+/// **Why a marker.** `init-telephony` must trust the TLS proxy's own address, and so must know whether the
+/// stack has a proxy at all: the layer cannot say so on `init-telephony` itself without breaking a stack that
+/// uses it with no telephony layer, and DNS cannot say so, since a proxy that is not yet running resolves no
+/// better than one that does not exist. This one-shot is the service every layer combination has and
+/// `init-telephony` already waits for, so the layer's one line of configuration lands here and the answer is
+/// in the volume `init-telephony` already mounts. It is written or removed on every run, so removing the layer
+/// removes the marker, and a stack without the layer never waits for a proxy.
+pub const TLS_PROXY_LAYER_VARIABLE: &str = "SIPHON_PBX_TLS_PROXY_LAYER";
+/// The marker's file name in the secrets volume. See [`TLS_PROXY_LAYER_VARIABLE`].
+pub const TLS_PROXY_LAYER_MARKER: &str = "tls_proxy_layer";
+
+/// Keep the marker in step with whether the TLS layer is in the stack: written when `present`, removed when
+/// not.
+pub fn mark_tls_proxy_layer(directory: &Path, present: bool) -> Result<(), String> {
+    let path = directory.join(TLS_PROXY_LAYER_MARKER);
+    if present {
+        return std::fs::write(&path, b"1")
+            .map_err(|error| format!("cannot write {}: {error}", path.display()));
+    }
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("cannot remove {}: {error}", path.display())),
+    }
+}
+
 /// The uid the siphon-pbx image runs as (the `useradd` in the Dockerfile), which the master key is
 /// given to unless `--key-owner` names another.
 pub const DEFAULT_KEY_OWNER: u32 = 10001;
@@ -220,6 +249,24 @@ mod tests {
             "a key was left behind"
         );
         assert_eq!(init(&directory, owner).expect("init"), vec![MASTER_KEY]);
+        std::fs::remove_dir_all(&directory).expect("cleanup");
+    }
+
+    #[test]
+    fn the_tls_layer_marker_follows_the_layer_in_both_directions() {
+        let directory = scratch("marker");
+        let marker = directory.join(TLS_PROXY_LAYER_MARKER);
+        // Removing what is not there is not an error: a stack that never had the layer.
+        mark_tls_proxy_layer(&directory, false).expect("nothing to remove");
+        assert!(!marker.exists());
+        mark_tls_proxy_layer(&directory, true).expect("written");
+        assert!(marker.exists(), "the layer is in the stack");
+        mark_tls_proxy_layer(&directory, true).expect("written again");
+        assert!(marker.exists());
+        // The layer taken out of the stack takes its marker with it, so a stale one cannot make a stack
+        // without a proxy wait for one.
+        mark_tls_proxy_layer(&directory, false).expect("removed");
+        assert!(!marker.exists(), "the marker outlived the layer");
         std::fs::remove_dir_all(&directory).expect("cleanup");
     }
 
