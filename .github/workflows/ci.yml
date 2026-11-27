@@ -118,6 +118,15 @@ jobs:
           tshark --version | sed -n 1p
           text2pcap --version | sed -n 1p
           setpriv --version
+      # The simservs tests read what the PBX writes back through xmllint (libxml2), an independent
+      # decoder, and fail without it rather than skipping. Same install-only-when-missing rule as tshark.
+      - name: xmllint (libxml2-utils)
+        run: |
+          if ! xmllint --version >/dev/null 2>&1; then
+            sudo -n apt-get update
+            sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libxml2-utils
+          fi
+          xmllint --version 2>&1 | sed -n 1p
       # Integration tests are not #[ignore]d, so they run here too. --locked keeps the build
       # reproducible against the committed lockfile.
       - run: cargo test --workspace --all-features --locked

@@ -100,6 +100,7 @@ pub mod second_factor;
 pub mod session_forwarding;
 pub mod sessions;
 pub mod setup;
+pub mod simservs;
 pub mod sip_credentials;
 pub mod siphon_sip;
 pub mod siphon_sip_reload;

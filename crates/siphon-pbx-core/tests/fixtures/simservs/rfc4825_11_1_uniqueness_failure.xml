@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Verbatim: RFC 4825 (May 2007) section 11.1, the xcap-error example (a uniqueness-failure). -->
+<xcap-error xmlns="urn:ietf:params:xml:ns:xcap-error">
+ <uniqueness-failure>
+  <exists field="rls-services/service/@uri">
+    <alt-value>sip:mybuddies@example.com</alt-value>
+  </exists>
+ </uniqueness-failure>
+</xcap-error>

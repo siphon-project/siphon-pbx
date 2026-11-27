@@ -115,6 +115,30 @@ resolvers in the machine's own configuration, with none of DNSSEC, DNS over TLS 
 - **Not covered.** No independent audit of the crate beyond reading it, and the publisher's owner list
   was not checked against the registry from this checkout.
 
+## The XML reader
+
+`quick-xml` 0.42.0 reads the simservs document an XCAP client writes
+(`crates/siphon-pbx-core/src/simservs/xml.rs`). It is the one XML parser in the tree, used through its
+namespace-aware reader into a small owned element tree, never through serde. It is the same crate at the
+same version siphon-sip, siphon-http and siphon-smpp ship. Default features only: no `serialize`, no
+`encoding` (input must already be UTF-8), no async.
+
+- **Publisher.** The `quick-xml` project (`tafia/quick-xml`), MIT. Three owners on crates.io at the time of
+  writing: tafia, Mingun and dralley.
+- **Unsafe and build scripts.** The crate declares `#![forbid(unsafe_code)]` and has no `build.rs`.
+- **New to the tree: one crate.** Its only dependency, `memchr`, is already here. The lockfile gains the
+  `quick-xml` entry and one dependency edge from `siphon-pbx-core`.
+- **What it is trusted with, and what is not left to it.** The body of a write that arrives over the
+  network. Our reader refuses any DOCTYPE before it looks at entities (so there are no external entities
+  and nothing to expand), keeps only the five predefined entities and character references, accepts
+  UTF-8 only, and caps the body at 64 KiB and the nesting at 32 levels, all checked by tests that include
+  a billion-laughs document.
+- **Not covered.** No independent audit of the crate beyond reading its reader; the owner list was read
+  from the registry once and is not monitored.
+
+The tests validate what the PBX writes with `xmllint` (`libxml2-utils`), which is a developer and CI
+tool only and is never shipped.
+
 ## Images the end-to-end suite runs
 
 Beyond the images the stack ships, `deploy/e2e` starts one more, in the end-to-end suite alone: it is in

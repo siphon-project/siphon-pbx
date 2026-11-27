@@ -51,6 +51,10 @@ members = [
 # siphon-sip ships. Only `tokio` and `system-config`: the resolver is read from the machine's own
 # configuration, plain UDP and TCP, with none of DNSSEC, DoT, DoH or QUIC. No `unsafe` and no `build.rs`
 # in it, hickory-proto or hickory-net. Used for the SRV query alone; A and AAAA stay with the system.
+# quick-xml is approved for the XCAP simservs document (2026-11-27): the one XML parser in this tree,
+# read through its namespace-aware reader into a small owned element tree. Default features only: no
+# `serialize` (no serde derive over XML), no `encoding` (input must be UTF-8 already), no async. Same
+# crate and version as siphon-sip, siphon-http and siphon-smpp; its only dependency, memchr, is already here.
 axum ={ version = "0.8.9", default-features = false, features = ["http1", "json", "matched-path", "query", "tokio", "tracing"] }
 http-body-util = "0.1.5"
 hickory-resolver = { version = "0.26", default-features = false, features = ["tokio", "system-config"] }
@@ -62,6 +66,7 @@ lettre = { version = "0.11.23", default-features = false, features = ["builder",
 maxminddb = "=0.32.0"
 md-5 = "0.11.0"
 mime_guess = "2.0.5"
+quick-xml = "0.42"
 ring = "0.17.14"
 rust-embed = "8.12.0"
 serde = { version = "1.0.229", features = ["derive"] }

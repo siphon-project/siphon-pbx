@@ -26,6 +26,7 @@ idna_adapter.workspace = true
 lettre.workspace = true
 maxminddb.workspace = true
 md-5.workspace = true
+quick-xml.workspace = true
 ring.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true

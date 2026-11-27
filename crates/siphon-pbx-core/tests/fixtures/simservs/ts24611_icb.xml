@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- TS 24.611 XCAP configuration clause (incoming communication barring), a rule barring one identity: refused.
+     Constructed per the clause named (its number is not verified here), from the element names and structure of the ETSI simservs
+     schema as understood: NOT verbatim spec text. Numbers are in the documentation range. -->
+<simservs xmlns="http://uri.etsi.org/ngn/params/xml/simservs/xcap"
+          xmlns:cp="urn:ietf:params:xml:ns:common-policy">
+  <incoming-communication-barring active="true">
+    <cp:ruleset>
+      <cp:rule id="rule-icb">
+        <cp:conditions>
+          <cp:identity><cp:one id="sip:+15550123@example.test"/></cp:identity>
+        </cp:conditions>
+        <cp:actions>
+          <allow>false</allow>
+        </cp:actions>
+      </cp:rule>
+    </cp:ruleset>
+  </incoming-communication-barring>
+</simservs>

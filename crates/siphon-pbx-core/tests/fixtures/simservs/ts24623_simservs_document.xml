@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- TS 24.623 application usage (the simservs XCAP application usage), a whole document with the three services the PBX holds.
+     Constructed per the clause named (its number is not verified here), from the element names and structure of the ETSI simservs
+     schema as understood: NOT verbatim spec text. Numbers are in the documentation range. -->
+<simservs xmlns="http://uri.etsi.org/ngn/params/xml/simservs/xcap"
+          xmlns:cp="urn:ietf:params:xml:ns:common-policy">
+  <originating-identity-presentation active="true"/>
+  <originating-identity-presentation-restriction active="true">
+    <default-behaviour>presentation-not-restricted</default-behaviour>
+  </originating-identity-presentation-restriction>
+  <communication-diversion active="true">
+    <NoReplyTimer>25</NoReplyTimer>
+    <cp:ruleset>
+      <cp:rule id="rule-cfu">
+        <cp:conditions></cp:conditions>
+        <cp:actions>
+          <forward-to>
+            <target>tel:+15550100</target>
+          </forward-to>
+        </cp:actions>
+      </cp:rule>
+      <cp:rule id="rule-cfb">
+        <cp:conditions><busy/></cp:conditions>
+        <cp:actions>
+          <forward-to>
+            <target>tel:+15550101</target>
+          </forward-to>
+        </cp:actions>
+      </cp:rule>
+      <cp:rule id="rule-cfnr">
+        <cp:conditions><no-answer/></cp:conditions>
+        <cp:actions>
+          <forward-to>
+            <target>tel:+15550102</target>
+          </forward-to>
+        </cp:actions>
+      </cp:rule>
+    </cp:ruleset>
+  </communication-diversion>
+</simservs>

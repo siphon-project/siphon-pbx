@@ -1,0 +1,17 @@
+<?xml version="1.0"?>
+<!-- Verbatim: RFC 4825 (May 2007) section 6.3, Figure 3 "Example XML Document". The RFC's selector
+     watcherinfo/watcher-list/watcher[@id="8ajksjda7s"] selects the first <watcher>. -->
+<watcherinfo xmlns="urn:ietf:params:xml:ns:watcherinfo"
+             version="0" state="full">
+  <watcher-list resource="sip:professor@example.net"
+                package="presence">
+    <watcher status="active"
+             id="8ajksjda7s"
+             duration-subscribed="509"
+             event="approved">sip:userA@example.net</watcher>
+    <watcher status="pending"
+             id="hh8juja87s997-ass7"
+             display-name="Mr. Subscriber"
+             event="subscribe">sip:userB@example.org</watcher>
+  </watcher-list>
+</watcherinfo>

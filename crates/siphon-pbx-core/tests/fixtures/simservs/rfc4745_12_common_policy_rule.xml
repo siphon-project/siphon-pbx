@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Verbatim: RFC 4745 (February 2007) section 12, the common-policy example. -->
+<ruleset xmlns="urn:ietf:params:xml:ns:common-policy">
+
+    <rule id="f3g44r1">
+        <conditions>
+            <identity>
+                <one id="sip:bob@example.com"/>
+            </identity>
+            <sphere value="work"/>
+            <validity>
+                <from>2003-12-24T17:00:00+01:00</from>
+                <until>2003-12-24T19:00:00+01:00</until>
+            </validity>
+        </conditions>
+        <actions/>
+        <transformations/>
+    </rule>
+</ruleset>

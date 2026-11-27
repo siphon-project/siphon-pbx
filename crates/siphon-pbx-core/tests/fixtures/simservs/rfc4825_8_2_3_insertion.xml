@@ -1,0 +1,8 @@
+<?xml version="1.0"?>
+<!-- Verbatim: RFC 4825 (May 2007) section 8.2.3, the document the insertion examples start from. -->
+<root>
+ <el1 att="first"/>
+ <el1 att="second"/>
+ <!-- comment -->
+ <el2 att="first"/>
+</root>

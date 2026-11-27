@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- TS 24.604 XCAP configuration clause (communication diversion), not-reachable and not-registered beside a no-answer rule to the same target.
+     Constructed per the clause named (its number is not verified here), from the element names and structure of the ETSI simservs
+     schema as understood: NOT verbatim spec text. Numbers are in the documentation range. -->
+<simservs xmlns="http://uri.etsi.org/ngn/params/xml/simservs/xcap"
+          xmlns:cp="urn:ietf:params:xml:ns:common-policy">
+  <communication-diversion active="true">
+    <NoReplyTimer>20</NoReplyTimer>
+    <cp:ruleset>
+      <cp:rule id="rule-cfnr">
+        <cp:conditions><no-answer/></cp:conditions>
+        <cp:actions>
+          <forward-to>
+            <target>tel:+15550102</target>
+          </forward-to>
+        </cp:actions>
+      </cp:rule>
+      <cp:rule id="rule-cfnrc">
+        <cp:conditions><not-reachable/></cp:conditions>
+        <cp:actions>
+          <forward-to>
+            <target>tel:+15550102</target>
+          </forward-to>
+        </cp:actions>
+      </cp:rule>
+      <cp:rule id="rule-cfnl">
+        <cp:conditions><not-registered/></cp:conditions>
+        <cp:actions>
+          <forward-to>
+            <target>tel:+15550102</target>
+          </forward-to>
+        </cp:actions>
+      </cp:rule>
+    </cp:ruleset>
+  </communication-diversion>
+</simservs>

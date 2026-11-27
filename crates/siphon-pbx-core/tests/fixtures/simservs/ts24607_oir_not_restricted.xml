@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- TS 24.607 XCAP configuration clause (originating identity presentation restriction), default-behaviour not restricted.
+     Constructed per the clause named (its number is not verified here), from the element names and structure of the ETSI simservs
+     schema as understood: NOT verbatim spec text. Numbers are in the documentation range. -->
+<simservs xmlns="http://uri.etsi.org/ngn/params/xml/simservs/xcap"
+          xmlns:cp="urn:ietf:params:xml:ns:common-policy">
+  <originating-identity-presentation-restriction active="true">
+    <default-behaviour>presentation-not-restricted</default-behaviour>
+  </originating-identity-presentation-restriction>
+</simservs>

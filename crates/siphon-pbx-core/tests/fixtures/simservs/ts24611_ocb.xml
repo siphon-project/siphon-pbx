@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- TS 24.611 XCAP configuration clause (outgoing communication barring), barring international calls: refused.
+     Constructed per the clause named (its number is not verified here), from the element names and structure of the ETSI simservs
+     schema as understood: NOT verbatim spec text. Numbers are in the documentation range. -->
+<simservs xmlns="http://uri.etsi.org/ngn/params/xml/simservs/xcap"
+          xmlns:cp="urn:ietf:params:xml:ns:common-policy">
+  <outgoing-communication-barring active="true">
+    <cp:ruleset>
+      <cp:rule id="rule-ocb">
+        <cp:conditions>
+          <international/>
+        </cp:conditions>
+        <cp:actions>
+          <allow>false</allow>
+        </cp:actions>
+      </cp:rule>
+    </cp:ruleset>
+  </outgoing-communication-barring>
+</simservs>

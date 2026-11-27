@@ -1,0 +1,14 @@
+<?xml version="1.0"?>
+<!-- Verbatim: RFC 4825 (May 2007) section 6.4, the namespace-binding example document. The RFC's
+     selectors foo/a:bar/b:baz?xmlns(a=urn:test:namespace1-uri)xmlns(b=urn:test:namespace1-uri) and the
+     same with b=urn:test:namespace2-uri select the first and the second <baz>. -->
+<foo xmlns="urn:test:default-namespace">
+  <ns1:bar xmlns:ns1="urn:test:namespace1-uri"
+           xmlns="urn:test:namespace1-uri">
+    <baz/>
+    <ns2:baz xmlns:ns2="urn:test:namespace2-uri"/>
+  </ns1:bar>
+  <ns3:hi xmlns:ns3="urn:test:namespace3-uri">
+    <there/>
+  </ns3:hi>
+</foo>
