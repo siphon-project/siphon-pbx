@@ -276,6 +276,60 @@ pub const PHONE_TO_TEAMS_PROFILE: &str = "phone_to_teams";
 /// either half), and a second name for the same profile would be two things to keep in step.
 pub const TEAMS_TO_TRUNK_PROFILE: &str = "teams_to_trunk";
 
+/// The anchored prompt leg of a caller that is a **browser** (a WebRTC client registered over WebSocket):
+/// [`ANCHOR_PROFILE`] with the caller's half answered as a browser takes it, ICE-lite and DTLS-SRTP over
+/// `UDP/TLS/RTP/SAVPF` with RTP/RTCP multiplexed, and Opus.
+///
+/// **A browser leg is a property of the leg, not of the call.** Every profile named `browser_*` or
+/// `*_to_browser` faces a browser on exactly one half and keeps the other half as its plain counterpart,
+/// so a call between a browser and a desk phone is WebRTC on the one side and ordinary RTP (or SDES-SRTP,
+/// for a phone) on the other, with the media engine terminating DTLS and transcoding in between. Which
+/// half faces the browser follows the verb: the `answer` half for an anchored answer, the `answer` half of
+/// a dial for the caller and its `offer` half for the dialled party (see the private `MediaProfile`).
+///
+/// The caller's half carries no source hint: ICE connectivity checks (RFC 8445) are what establish the
+/// address a browser's media really leaves, which is stronger than a guess from its signalling address.
+pub const BROWSER_ANCHOR_PROFILE: &str = "browser_anchor";
+/// A call placed by a browser, ringing one of the organisation's own phones: the browser answered as
+/// [`BROWSER_ANCHOR_PROFILE`] does, the phone offered what [`PHONE_PROFILE`] offers it (SDES-SRTP and the
+/// phone's own source gate) and G.722 or G.711 only, so the engine transcodes the Opus.
+pub const BROWSER_TO_PHONE_PROFILE: &str = "browser_to_phone";
+/// A call placed by a browser out through a carrier that takes plain RTP. See [`TRUNK_PROFILE`].
+pub const BROWSER_TO_TRUNK_PROFILE: &str = "browser_to_trunk";
+/// A call placed by a browser out through a carrier that takes SDES-SRTP. See [`TRUNK_SRTP_PROFILE`].
+pub const BROWSER_TO_TRUNK_SRTP_PROFILE: &str = "browser_to_trunk_srtp";
+/// A call placed by a browser to a Microsoft Teams user, rendered only when the deployment is a Teams SBC.
+/// See [`TEAMS_PROFILE`].
+pub const BROWSER_TO_TEAMS_PROFILE: &str = "browser_to_teams";
+/// A call between two browsers: WebRTC on both legs, Opus on both, the engine keeping the two DTLS-SRTP
+/// associations apart.
+pub const BROWSER_TO_BROWSER_PROFILE: &str = "browser_to_browser";
+/// A ring toward an extension whose only registered contacts are browsers, from a caller that is not one
+/// of the organisation's own phones (a carrier, a Teams user). The browser is offered what
+/// [`BROWSER_ANCHOR_PROFILE`] answers, Opus included whatever codec the caller offered, and the caller is
+/// answered in the transport it offered.
+pub const TO_BROWSER_PROFILE: &str = "to_browser";
+/// [`TO_BROWSER_PROFILE`] for a caller that is one of the organisation's own phones, which takes the source
+/// hint on its own leg as [`PHONE_TO_TRUNK_PROFILE`] does.
+pub const PHONE_TO_BROWSER_PROFILE: &str = "phone_to_browser";
+/// [`VOICE_BOT_PROFILE`] for a browser caller. See [`browser_voice_bot_profile_name`].
+pub const BROWSER_VOICE_BOT_PROFILE: &str = "browser_voice_bot";
+/// [`VOICE_BOT_BOT_TURNS_PROFILE`] for a browser caller.
+pub const BROWSER_VOICE_BOT_BOT_TURNS_PROFILE: &str = "browser_voice_bot_bot_turns";
+/// [`VOICE_BOT_RAW_PROFILE`] for a browser caller.
+pub const BROWSER_VOICE_BOT_RAW_PROFILE: &str = "browser_voice_bot_raw";
+
+/// The rendered profile a browser caller's leg is handed to a bot with, one per media setting of the bot.
+/// The browser twin of [`voice_bot_profile_name`], and rendered by the same loop, so a name this answers is
+/// always a profile siphon-sip was started with.
+pub fn browser_voice_bot_profile_name(media: BotMedia) -> &'static str {
+    match media {
+        BotMedia::EngineTurns => BROWSER_VOICE_BOT_PROFILE,
+        BotMedia::BotTurns => BROWSER_VOICE_BOT_BOT_TURNS_PROFILE,
+        BotMedia::Raw => BROWSER_VOICE_BOT_RAW_PROFILE,
+    }
+}
+
 /// Where siphon-sip finds the Teams SBC certificate inside the directory the operator names
 /// (`config::TeamsConfig::certificate_dir`): the names certbot writes into a `live/<name>` directory.
 pub const TEAMS_CERTIFICATE_FILE: &str = "fullchain.pem";
@@ -1903,12 +1957,22 @@ struct MediaProfile {
 #[derive(Serialize)]
 struct NgFlags {
     ice: &'static str,
-    dtls: &'static str,
+    /// `None` leaves the role to the media engine, which is what a browser leg wants: the engine takes
+    /// `active` when it answers a browser's `actpass` (RFC 5763 §5) and offers `actpass` itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dtls: Option<&'static str>,
     replace: Vec<&'static str>,
     /// The transport the rewritten SDP offers. `None` leaves whatever the other side asked for, which
     /// is what a single anchored leg wants; a bridged pair names it, so each side gets what it takes.
     #[serde(skip_serializing_if = "Option::is_none")]
     transport_protocol: Option<&'static str>,
+    /// siphon-sip's `rtcp_mux` directives for the leg. A browser requires RTP/RTCP multiplexing
+    /// (RFC 9429 §4.1.1), so its half says `require`; every other leg leaves it unset.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    rtcp_mux: Vec<&'static str>,
+    /// Codec selection and transcoding for the leg. Unset except on a browser's, which is always Opus.
+    #[serde(skip_serializing_if = "CodecFlags::is_empty")]
+    codec: CodecFlags,
     /// Source-gate flags for the call. Empty keeps siphon-rtp's default gate, which accepts media only
     /// from the address the SDP signalled. See [`PHONE_GATE`].
     ///
@@ -1955,6 +2019,30 @@ struct NgFlags {
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+/// siphon-sip's per-half `codec` block, the subset a browser leg uses. Both lists are read by siphon-rtp as
+/// rtpengine's `codec-offer-X` (a whitelist that also sets the order, telephone-event kept) and
+/// `codec-transcode-X` (add X to the offer, transcoding when the far side selects it).
+#[derive(Serialize, PartialEq, Eq)]
+struct CodecFlags {
+    /// The only codecs the SDP this half shapes carries, in preference order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    offer: Vec<&'static str>,
+    /// Codecs added to the offer even when the offerer did not list them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    transcode: Vec<&'static str>,
+}
+
+impl CodecFlags {
+    const NONE: Self = Self {
+        offer: Vec::new(),
+        transcode: Vec::new(),
+    };
+
+    fn is_empty(&self) -> bool {
+        *self == Self::NONE
+    }
 }
 
 /// What the WebSocket wire runs at when a bot has the leg. See [`VOICE_BOT_PROFILE`].
@@ -2028,9 +2116,11 @@ impl NgFlags {
     /// detector would change what every existing leg sounds like.
     const QUIET: Self = Self {
         ice: "remove",
-        dtls: "off",
+        dtls: Some("off"),
         replace: Vec::new(),
         transport_protocol: None,
+        rtcp_mux: Vec::new(),
+        codec: CodecFlags::NONE,
         flags: Vec::new(),
         received_from: false,
         noise_suppression: false,
@@ -2215,6 +2305,129 @@ fn dial_profile(
     MediaProfile {
         offer: flags(Some(dialled_transport), caller_source_hint),
         answer: flags(caller_transport, false),
+    }
+}
+
+/// The transport a browser takes: DTLS-SRTP over UDP (RFC 5764), which is not what `RTP/SAVPF` alone means
+/// (SDES keying).
+const WEBRTC_TRANSPORT: &str = "UDP/TLS/RTP/SAVPF";
+
+/// The one codec every browser leg runs, whatever the other leg runs: RFC 7874 makes Opus mandatory to
+/// implement for WebRTC, and the engine transcodes between it and the other side's G.711 or G.722.
+const BROWSER_CODEC: &str = "opus";
+
+/// What a leg that faces a **non-browser** party on a call a browser is on may carry, in preference order.
+/// A browser offers Opus first, which a desk phone or a carrier does not take; leaving only these means the
+/// far side is never offered it, and that the engine holds the browser leg on Opus and transcodes
+/// (siphon-rtp holds a leg whose primary codec the `codec-offer` whitelist omits).
+const BROWSER_FAR_SIDE_CODECS: [&str; 3] = ["G722", "PCMA", "PCMU"];
+
+/// `flags` re-faced at a browser: ICE-lite (`force`), DTLS-SRTP, RTP/RTCP multiplexing required (RFC 9429
+/// §4.1.1) and Opus. `transcode` adds Opus to what is offered even when the other leg did not list it, which
+/// is what an **offer** toward a browser needs (a desk phone's codecs have no Opus in them) and an answer
+/// does not (the browser listed it).
+///
+/// Every field a plain leg strips (`ice`, `dtls`) is the one a browser needs, so this overlays the half
+/// rather than building one: whatever else the half carries (a bot's wire rate, a source hint for the
+/// other party) is kept.
+fn faced_at_browser(flags: NgFlags, transcode: bool) -> NgFlags {
+    NgFlags {
+        ice: "force",
+        dtls: None,
+        transport_protocol: Some(WEBRTC_TRANSPORT),
+        rtcp_mux: vec!["require"],
+        codec: CodecFlags {
+            offer: vec![BROWSER_CODEC],
+            transcode: if transcode {
+                vec![BROWSER_CODEC]
+            } else {
+                Vec::new()
+            },
+        },
+        ..flags
+    }
+}
+
+/// The single anchored leg of a browser caller: [`anchor_profile`] with its caller faced at a browser. The
+/// source hint is dropped rather than carried, because ICE is what verifies a browser's address.
+fn browser_anchor_profile() -> MediaProfile {
+    let plain = anchor_profile(false);
+    MediaProfile {
+        offer: plain.offer,
+        answer: faced_at_browser(plain.answer, false),
+    }
+}
+
+/// A leg a voice bot has taken over, for a browser caller. See [`voice_bot_media_profile`].
+fn browser_voice_bot_profile(media: BotMedia) -> MediaProfile {
+    let plain = voice_bot_media_profile(media, false);
+    MediaProfile {
+        offer: plain.offer,
+        answer: faced_at_browser(plain.answer, false),
+    }
+}
+
+/// A call a browser placed, toward a party that is not a browser: the dialled party is offered
+/// `dialled_transport` and [`BROWSER_FAR_SIDE_CODECS`], the browser is answered as a browser takes it.
+///
+/// `gate` and `dialled_source_hint` are the dialled party's, and sit on the `answer` half, which is where the
+/// engine reads them for it (see [`MediaProfile`]). The caller's own half takes no hint.
+fn browser_dial_profile(
+    dialled_transport: &'static str,
+    gate: Option<&'static str>,
+    dialled_source_hint: bool,
+) -> MediaProfile {
+    let replace = vec!["origin", "session-connection"];
+    MediaProfile {
+        offer: NgFlags {
+            replace: replace.clone(),
+            transport_protocol: Some(dialled_transport),
+            codec: CodecFlags {
+                offer: BROWSER_FAR_SIDE_CODECS.to_vec(),
+                transcode: Vec::new(),
+            },
+            ..NgFlags::QUIET
+        },
+        answer: faced_at_browser(
+            NgFlags {
+                replace,
+                flags: gate.into_iter().collect(),
+                received_from: dialled_source_hint,
+                ..NgFlags::QUIET
+            },
+            false,
+        ),
+    }
+}
+
+/// A ring toward a browser: it is offered what a browser takes, and the caller is answered in the transport
+/// it offered. `caller_source_hint` is the caller's, on the `offer` half where the engine reads it for the
+/// caller ([`MediaProfile`]).
+fn to_browser_profile(caller_source_hint: bool) -> MediaProfile {
+    let flags = |received_from: bool| NgFlags {
+        replace: vec!["origin", "session-connection"],
+        received_from,
+        ..NgFlags::QUIET
+    };
+    MediaProfile {
+        offer: faced_at_browser(flags(caller_source_hint), true),
+        answer: flags(false),
+    }
+}
+
+/// Two browsers: each is offered or answered as a browser takes it, and neither takes a hint.
+fn browser_to_browser_profile() -> MediaProfile {
+    let flags = NgFlags {
+        replace: vec!["origin", "session-connection"],
+        ..NgFlags::QUIET
+    };
+    let other = NgFlags {
+        replace: flags.replace.clone(),
+        ..NgFlags::QUIET
+    };
+    MediaProfile {
+        offer: faced_at_browser(flags, true),
+        answer: faced_at_browser(other, false),
     }
 }
 
@@ -2433,6 +2646,122 @@ fn cdr_block(settings: &CdrSettings) -> Result<Cdr<'_>, RenderError> {
     })
 }
 
+/// Every media profile this release renders, by name. `teams` adds the ones a Teams SBC deployment dials
+/// with. A function of its own so the names the control plane answers with can be checked against the
+/// names rendered by walking this, not a second list.
+fn media_profiles(teams: bool) -> BTreeMap<&'static str, MediaProfile> {
+    let mut profiles = BTreeMap::from([
+        (ANCHOR_PROFILE, anchor_profile(false)),
+        // The same anchor for a caller that is one of our own phones: it takes the hint, because
+        // its `c=` is a LAN address and the single-leg gate is built on that address unless a
+        // hint replaces it.
+        (PHONE_ANCHOR_PROFILE, anchor_profile(PHONE_RECEIVED_FROM)),
+        // The same pair again for a leg a voice bot has taken over, and split for the same reason:
+        // one of our phones needs the hint, and a carrier signals an address its media really
+        // leaves, so hinting that one would be a guess.
+        // The bot profiles are added below, one per media setting and caller origin, by the rule that
+        // picks them at hand-over.
+        // A call out, in the four shapes its two independent questions make: what the carrier
+        // takes for its media (the trunk's own setting, resolved from `trunks::TrunkMedia` and
+        // its signalling transport) and whether the caller needs a source hint (its origin).
+        // One profile per combination, because a dial names one profile for the pair.
+        //
+        // Neither carrier profile hints the carrier's own half: a carrier's media often leaves a
+        // different address than its signalling, so the hint would aim the relay at the wrong
+        // host for the whole pre-latch window — and gate it there, which is worse.
+        (TRUNK_PROFILE, carrier_profile("RTP/AVP", false)),
+        (TRUNK_SRTP_PROFILE, carrier_profile("RTP/SAVP", false)),
+        // The same two, placed by one of our own phones: the caller takes the hint (it is behind
+        // NAT and its `c=` is unusable), the carrier still takes none.
+        (
+            PHONE_TO_TRUNK_PROFILE,
+            carrier_profile("RTP/AVP", PHONE_RECEIVED_FROM),
+        ),
+        (
+            PHONE_TO_TRUNK_SRTP_PROFILE,
+            carrier_profile("RTP/SAVP", PHONE_RECEIVED_FROM),
+        ),
+        (
+            PHONE_PROFILE,
+            bridged_profile(
+                "RTP/SAVP",
+                Some(PHONE_GATE),
+                PHONE_RECEIVED_FROM,
+                PHONE_RECEIVED_FROM,
+            ),
+        ),
+        // A browser on one leg: the other leg keeps the plain profile its own party needs. All of them are
+        // rendered always, for the reason the bot profiles are (below): siphon-sip does not reload a
+        // media profile, so a name this release can answer has to be in the file it started with.
+        (BROWSER_ANCHOR_PROFILE, browser_anchor_profile()),
+        (
+            BROWSER_TO_PHONE_PROFILE,
+            browser_dial_profile("RTP/SAVP", Some(PHONE_GATE), PHONE_RECEIVED_FROM),
+        ),
+        (
+            BROWSER_TO_TRUNK_PROFILE,
+            browser_dial_profile("RTP/AVP", None, false),
+        ),
+        (
+            BROWSER_TO_TRUNK_SRTP_PROFILE,
+            browser_dial_profile("RTP/SAVP", None, false),
+        ),
+        (BROWSER_TO_BROWSER_PROFILE, browser_to_browser_profile()),
+        (TO_BROWSER_PROFILE, to_browser_profile(false)),
+        (
+            PHONE_TO_BROWSER_PROFILE,
+            to_browser_profile(PHONE_RECEIVED_FROM),
+        ),
+    ]);
+    // A leg a voice bot has taken over, split by caller origin as the anchors are (one of our phones needs
+    // the hint, a carrier signals an address its media really leaves) and by the bot's own media setting.
+    //
+    // **Every setting is rendered always, not only while some bot uses it.** siphon-sip does not reload a
+    // media profile: its config reload applies the server headers and the security block and reports
+    // everything else, profiles included, as needing a restart. Rendering a profile only once a bot named it
+    // would therefore make changing one bot's setting either a siphon-sip restart, which drops every
+    // registration it holds in memory, or a call that fails because the profile is not there until the next
+    // deploy. Rendering all six costs one changed file, once, on the upgrade that adds them.
+    for media in BotMedia::ALL {
+        for registered_phone in [false, true] {
+            profiles.insert(
+                voice_bot_profile_name(media, registered_phone),
+                voice_bot_media_profile(media, registered_phone && PHONE_RECEIVED_FROM),
+            );
+        }
+    }
+    for media in BotMedia::ALL {
+        profiles.insert(
+            browser_voice_bot_profile_name(media),
+            browser_voice_bot_profile(media),
+        );
+    }
+    if teams {
+        profiles.insert(
+            BROWSER_TO_TEAMS_PROFILE,
+            browser_dial_profile("RTP/SAVP", None, false),
+        );
+        // Toward Teams, SDES-SRTP and the caller answered in its own transport; from Teams out through a
+        // trunk, the carrier offered what it takes and Teams answered in its own (SRTP). Only a phone of
+        // ours takes the source hint. See `TEAMS_PROFILE` and `TEAMS_TO_TRUNK_PROFILE`.
+        profiles.extend([
+            (TEAMS_PROFILE, dial_profile("RTP/SAVP", None, false)),
+            (
+                PHONE_TO_TEAMS_PROFILE,
+                dial_profile("RTP/SAVP", None, PHONE_RECEIVED_FROM),
+            ),
+            (TEAMS_TO_TRUNK_PROFILE, dial_profile("RTP/AVP", None, false)),
+        ]);
+    }
+    profiles
+}
+
+/// The names of the profiles the private `media_profiles` renders: what siphon-sip is started with, and so the only
+/// names a `profile` argument may carry.
+pub fn rendered_profile_names(teams: bool) -> Vec<&'static str> {
+    media_profiles(teams).into_keys().collect()
+}
+
 /// Render siphon-sip's configuration.
 pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
     if telephony.digest_algorithms.is_empty() {
@@ -2647,77 +2976,7 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
         tls.client_private_key = Some(&teams.private_key);
         tls.server_ca = teams.server_ca.as_deref();
     }
-    let mut profiles = BTreeMap::from([
-        (ANCHOR_PROFILE, anchor_profile(false)),
-        // The same anchor for a caller that is one of our own phones: it takes the hint, because
-        // its `c=` is a LAN address and the single-leg gate is built on that address unless a
-        // hint replaces it.
-        (PHONE_ANCHOR_PROFILE, anchor_profile(PHONE_RECEIVED_FROM)),
-        // The same pair again for a leg a voice bot has taken over, and split for the same reason:
-        // one of our phones needs the hint, and a carrier signals an address its media really
-        // leaves, so hinting that one would be a guess.
-        // The bot profiles are added below, one per media setting and caller origin, by the rule that
-        // picks them at hand-over.
-        // A call out, in the four shapes its two independent questions make: what the carrier
-        // takes for its media (the trunk's own setting, resolved from `trunks::TrunkMedia` and
-        // its signalling transport) and whether the caller needs a source hint (its origin).
-        // One profile per combination, because a dial names one profile for the pair.
-        //
-        // Neither carrier profile hints the carrier's own half: a carrier's media often leaves a
-        // different address than its signalling, so the hint would aim the relay at the wrong
-        // host for the whole pre-latch window — and gate it there, which is worse.
-        (TRUNK_PROFILE, carrier_profile("RTP/AVP", false)),
-        (TRUNK_SRTP_PROFILE, carrier_profile("RTP/SAVP", false)),
-        // The same two, placed by one of our own phones: the caller takes the hint (it is behind
-        // NAT and its `c=` is unusable), the carrier still takes none.
-        (
-            PHONE_TO_TRUNK_PROFILE,
-            carrier_profile("RTP/AVP", PHONE_RECEIVED_FROM),
-        ),
-        (
-            PHONE_TO_TRUNK_SRTP_PROFILE,
-            carrier_profile("RTP/SAVP", PHONE_RECEIVED_FROM),
-        ),
-        (
-            PHONE_PROFILE,
-            bridged_profile(
-                "RTP/SAVP",
-                Some(PHONE_GATE),
-                PHONE_RECEIVED_FROM,
-                PHONE_RECEIVED_FROM,
-            ),
-        ),
-    ]);
-    // A leg a voice bot has taken over, split by caller origin as the anchors are (one of our phones needs
-    // the hint, a carrier signals an address its media really leaves) and by the bot's own media setting.
-    //
-    // **Every setting is rendered always, not only while some bot uses it.** siphon-sip does not reload a
-    // media profile: its config reload applies the server headers and the security block and reports
-    // everything else, profiles included, as needing a restart. Rendering a profile only once a bot named it
-    // would therefore make changing one bot's setting either a siphon-sip restart, which drops every
-    // registration it holds in memory, or a call that fails because the profile is not there until the next
-    // deploy. Rendering all six costs one changed file, once, on the upgrade that adds them.
-    for media in BotMedia::ALL {
-        for registered_phone in [false, true] {
-            profiles.insert(
-                voice_bot_profile_name(media, registered_phone),
-                voice_bot_media_profile(media, registered_phone && PHONE_RECEIVED_FROM),
-            );
-        }
-    }
-    if telephony.teams.is_some() {
-        // Toward Teams, SDES-SRTP and the caller answered in its own transport; from Teams out through a
-        // trunk, the carrier offered what it takes and Teams answered in its own (SRTP). Only a phone of
-        // ours takes the source hint. See `TEAMS_PROFILE` and `TEAMS_TO_TRUNK_PROFILE`.
-        profiles.extend([
-            (TEAMS_PROFILE, dial_profile("RTP/SAVP", None, false)),
-            (
-                PHONE_TO_TEAMS_PROFILE,
-                dial_profile("RTP/SAVP", None, PHONE_RECEIVED_FROM),
-            ),
-            (TEAMS_TO_TRUNK_PROFILE, dial_profile("RTP/AVP", None, false)),
-        ]);
-    }
+    let profiles = media_profiles(telephony.teams.is_some());
     let registrant = telephony.registrant_url.as_ref().map(|url| Registrant {
         backend: "http",
         http: RegistrantSource {
@@ -5176,14 +5435,24 @@ mod tests {
         assert_eq!(
             profile_names(&config),
             vec![
+                "browser_anchor",
+                "browser_to_browser",
+                "browser_to_phone",
+                "browser_to_trunk",
+                "browser_to_trunk_srtp",
+                "browser_voice_bot",
+                "browser_voice_bot_bot_turns",
+                "browser_voice_bot_raw",
                 "ivr_anchor",
                 "phone",
                 "phone_anchor",
+                "phone_to_browser",
                 "phone_to_trunk",
                 "phone_to_trunk_srtp",
                 "phone_voice_bot",
                 "phone_voice_bot_bot_turns",
                 "phone_voice_bot_raw",
+                "to_browser",
                 "trunk",
                 "trunk_srtp",
                 "voice_bot",
@@ -5457,7 +5726,7 @@ mod tests {
         );
         assert_eq!(
             profile_names(&config).len(),
-            profile_names(&without).len() + 3
+            profile_names(&without).len() + 4
         );
     }
 
@@ -6133,5 +6402,237 @@ mod tests {
             auth_header: Some("Bearer fake-collector-token".to_owned()),
         };
         assert!(!format!("{collector:?}").contains("fake-collector-token"));
+    }
+
+    // ── A browser on one leg ────────────────────────────────────────────────────────────────────────
+
+    /// Every profile that faces a browser on at least one half, with the halves that do.
+    const BROWSER_FACING: [(&str, &[&str]); 10] = [
+        (BROWSER_ANCHOR_PROFILE, &["answer"]),
+        (BROWSER_TO_PHONE_PROFILE, &["answer"]),
+        (BROWSER_TO_TRUNK_PROFILE, &["answer"]),
+        (BROWSER_TO_TRUNK_SRTP_PROFILE, &["answer"]),
+        (BROWSER_TO_BROWSER_PROFILE, &["offer", "answer"]),
+        (TO_BROWSER_PROFILE, &["offer"]),
+        (PHONE_TO_BROWSER_PROFILE, &["offer"]),
+        (BROWSER_VOICE_BOT_PROFILE, &["answer"]),
+        (BROWSER_VOICE_BOT_BOT_TURNS_PROFILE, &["answer"]),
+        (BROWSER_VOICE_BOT_RAW_PROFILE, &["answer"]),
+    ];
+
+    fn strings(value: &Value) -> Vec<&str> {
+        value
+            .as_array()
+            .unwrap_or_else(|| panic!("{value:?} is not a sequence"))
+            .iter()
+            .map(text)
+            .collect()
+    }
+
+    #[test]
+    fn a_half_that_faces_a_browser_takes_ice_lite_dtls_srtp_multiplexed_rtcp_and_opus() {
+        let config = rendered();
+        let profiles = &config["media"]["profiles"];
+        for (name, halves) in BROWSER_FACING {
+            for half in halves {
+                let flags = &profiles[name][*half];
+                assert_eq!(
+                    text(&flags["transport_protocol"]),
+                    "UDP/TLS/RTP/SAVPF",
+                    "{name} {half}: DTLS-SRTP, which `RTP/SAVPF` alone does not mean"
+                );
+                assert_eq!(text(&flags["ice"]), "force", "{name} {half}: ICE-lite");
+                assert!(
+                    flags["dtls"].is_null(),
+                    "{name} {half}: no DTLS role is imposed, so the engine takes active when it answers and actpass when it offers"
+                );
+                assert_eq!(
+                    strings(&flags["rtcp_mux"]),
+                    vec!["require"],
+                    "{name} {half}"
+                );
+                assert_eq!(
+                    strings(&flags["codec"]["offer"]),
+                    vec!["opus"],
+                    "{name} {half}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_browser_is_offered_opus_even_when_the_other_leg_never_listed_it_and_answered_it_only_when_it_did()
+     {
+        let config = rendered();
+        let profiles = &config["media"]["profiles"];
+        // Offered: the desk phone or carrier has no Opus to pass on, so the engine adds it.
+        for name in [
+            TO_BROWSER_PROFILE,
+            PHONE_TO_BROWSER_PROFILE,
+            BROWSER_TO_BROWSER_PROFILE,
+        ] {
+            assert_eq!(
+                strings(&profiles[name]["offer"]["codec"]["transcode"]),
+                vec!["opus"],
+                "{name}"
+            );
+        }
+        // Answered: the browser listed Opus itself, so nothing is added to what it offered.
+        for (name, halves) in BROWSER_FACING {
+            if halves.contains(&"answer") {
+                assert!(
+                    profiles[name]["answer"]["codec"]["transcode"].is_null(),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_party_across_from_a_browser_stays_plain_and_never_sees_opus() {
+        let config = rendered();
+        let profiles = &config["media"]["profiles"];
+        // A call a browser placed: the dialled party is offered what its own profile offers it, and only
+        // the codecs it can take, so the engine holds the browser on Opus and transcodes.
+        for (name, transport) in [
+            (BROWSER_TO_PHONE_PROFILE, "RTP/SAVP"),
+            (BROWSER_TO_TRUNK_PROFILE, "RTP/AVP"),
+            (BROWSER_TO_TRUNK_SRTP_PROFILE, "RTP/SAVP"),
+        ] {
+            let far = &profiles[name]["offer"];
+            assert_eq!(text(&far["transport_protocol"]), transport, "{name}");
+            assert_eq!(
+                text(&far["ice"]),
+                "remove",
+                "{name}: no ICE toward the far side"
+            );
+            assert_eq!(
+                text(&far["dtls"]),
+                "off",
+                "{name}: no DTLS toward the far side"
+            );
+            assert!(far["rtcp_mux"].is_null(), "{name}");
+            assert_eq!(
+                strings(&far["codec"]["offer"]),
+                vec!["G722", "PCMA", "PCMU"],
+                "{name}: no Opus"
+            );
+        }
+        // A call toward a browser: the caller is answered in the transport it offered, with ICE and DTLS
+        // stripped, exactly as every plain leg is.
+        for name in [TO_BROWSER_PROFILE, PHONE_TO_BROWSER_PROFILE] {
+            let caller = &profiles[name]["answer"];
+            assert!(caller["transport_protocol"].is_null(), "{name}");
+            assert_eq!(text(&caller["ice"]), "remove", "{name}");
+            assert_eq!(text(&caller["dtls"]), "off", "{name}");
+            assert!(caller["codec"].is_null(), "{name}");
+        }
+        // And the anchored halves nothing reads: the offer half of an anchored answer is the plain one.
+        assert_eq!(
+            profiles[BROWSER_ANCHOR_PROFILE]["offer"],
+            profiles[ANCHOR_PROFILE]["offer"]
+        );
+    }
+
+    #[test]
+    fn the_phone_behind_nat_keeps_its_source_hint_and_the_browser_never_takes_one() {
+        let config = rendered();
+        let profiles = &config["media"]["profiles"];
+        // A phone calling a browser: the hint is the caller's, on the offer half.
+        assert_eq!(
+            profiles[PHONE_TO_BROWSER_PROFILE]["offer"]["received_from"].as_bool(),
+            Some(true)
+        );
+        assert!(profiles[TO_BROWSER_PROFILE]["offer"]["received_from"].is_null());
+        // A browser calling a phone: the hint is the dialled phone's, on the answer half, with the phone's
+        // gate; a carrier takes neither, as ever.
+        let to_phone = &profiles[BROWSER_TO_PHONE_PROFILE];
+        assert_eq!(to_phone["answer"]["received_from"].as_bool(), Some(true));
+        assert_eq!(strings(&to_phone["answer"]["flags"]), vec![PHONE_GATE]);
+        for name in [BROWSER_TO_TRUNK_PROFILE, BROWSER_TO_TRUNK_SRTP_PROFILE] {
+            assert!(
+                profiles[name]["answer"]["received_from"].is_null(),
+                "{name}"
+            );
+            assert!(profiles[name]["answer"]["flags"].is_null(), "{name}");
+        }
+        // The positive control for "never": a hint on a browser-facing half is always some phone's, never
+        // the browser's own. Those two halves share a half with the phone only because a dial's half
+        // carries the party across from it too ([`MediaProfile`]).
+        for (name, halves) in BROWSER_FACING {
+            for half in halves {
+                let hinted = profiles[name][*half]["received_from"]
+                    .as_bool()
+                    .unwrap_or(false);
+                let a_phones = (name, *half) == (BROWSER_TO_PHONE_PROFILE, "answer")
+                    || (name, *half) == (PHONE_TO_BROWSER_PROFILE, "offer");
+                assert_eq!(hinted, a_phones, "{name} {half}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_browser_on_a_bot_call_keeps_everything_that_makes_the_bot_work_and_changes_only_the_browser_leg()
+     {
+        let config = rendered();
+        let profiles = &config["media"]["profiles"];
+        for media in BotMedia::ALL {
+            let plain = &profiles[voice_bot_profile_name(media, false)];
+            let browser = &profiles[browser_voice_bot_profile_name(media)];
+            assert_eq!(browser["offer"], plain["offer"], "{media:?}");
+            for field in [
+                "flags",
+                "replace",
+                "noise_suppression",
+                "echo_cancellation",
+                "ws_vad",
+                "ws_barge_in",
+                "ws_vad_engine",
+                "ws_sample_rate",
+            ] {
+                assert_eq!(
+                    browser["answer"][field], plain["answer"][field],
+                    "{media:?} {field}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_profile_made_for_a_browser_faces_one() {
+        // The negative the tests above need a control beside: every other rendered half is still stripped.
+        let config = rendered();
+        let profiles = config["media"]["profiles"]
+            .as_object()
+            .unwrap_or_else(|| panic!("media.profiles is not a mapping"));
+        let mut checked = 0;
+        for (name, profile) in profiles {
+            let name = name.as_str();
+            for half in ["offer", "answer"] {
+                let facing = BROWSER_FACING
+                    .iter()
+                    .any(|(browser, halves)| *browser == name && halves.contains(&half));
+                if facing {
+                    continue;
+                }
+                assert_eq!(text(&profile[half]["ice"]), "remove", "{name} {half}");
+                assert_eq!(text(&profile[half]["dtls"]), "off", "{name} {half}");
+                assert!(profile[half]["rtcp_mux"].is_null(), "{name} {half}");
+                checked += 1;
+            }
+        }
+        assert!(checked >= 30, "{checked} halves checked");
+    }
+
+    #[test]
+    fn a_teams_sbc_renders_the_browser_to_teams_profile_and_no_other_deployment_does() {
+        let config = rendered_as_teams_sbc();
+        let profile = &config["media"]["profiles"][BROWSER_TO_TEAMS_PROFILE];
+        assert_eq!(text(&profile["offer"]["transport_protocol"]), "RTP/SAVP");
+        assert_eq!(
+            text(&profile["answer"]["transport_protocol"]),
+            "UDP/TLS/RTP/SAVPF"
+        );
+        assert!(rendered()["media"]["profiles"][BROWSER_TO_TEAMS_PROFILE].is_null());
     }
 }
