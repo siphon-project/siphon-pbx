@@ -10,7 +10,8 @@ nobody there.
 
 Each section says which scope a route needs. The scopes are listed in [Scopes](#scopes). The routes are for
 [trunks](#trunks), for [extensions and their SIP credentials](#extensions-and-their-sip-credentials) and for
-[numbers and the default flow](#numbers-and-the-default-flow). Nothing else of an organisation has a route here: a
+[numbers and the default flow](#numbers-and-the-default-flow), and for [web calls](#web-calls) (a token that lets a
+browser call into a flow). Nothing else of an organisation has a route here: a
 request for any other path under an organisation is refused to a token.
 
 The machine-readable description of this API is the OpenAPI 3.1 document at `GET /api/v1/openapi.json` on the
@@ -78,6 +79,7 @@ A response to every route in this document carries `Cache-Control: no-store`.
 | `numbers:read` | `GET` of an organisation's numbers: every number, block of numbers and catch-all its live flows claim, and the flow each leads to; and `GET` of the numbers the organisation **owns**. |
 | `numbers:write` | Making an organisation the **owner** of a number or a block of numbers, and taking one away; and attaching a number or a block of numbers to one of the organisation's flows, and detaching it. Each attach or detach is a new published version of that flow. It reads and edits nothing else of a flow. |
 | `flows:write` | Applying the default flow to an organisation. It writes no other flow. |
+| `calls:web` | Asking for a [web-call token](#web-calls) for an organisation, and reading back what became of one. It costs the organisation calls, so no other scope implies it. The organisation's limits on web calls are read with `organisations:read` and set with `organisations:write`. |
 
 The scopes for organisations and the voice bot (`organisations:read`, `organisations:write`, `voice-bot:write`)
 are described in [architecture.md](architecture.md). **No scope reads a flow's blocks**: an operator token has no
@@ -648,3 +650,104 @@ is answered: nothing is restarted.
 Detaching a number a call is leading to does not end that call. A number that an extension's outbound caller id
 shows is no longer one of the organisation's once it is detached, and calls from that extension then show the
 trunk's number instead.
+
+## Web calls
+
+A **web-call token** lets a browser call into one flow (or the flow that claims one number) of an organisation
+over WebSocket, without registering and without any credential of its own. The organisation's backend asks for
+the token, hands it to the page, and the page puts it on its INVITE. The token is single use and lives 10 to 120
+seconds (30 unless asked). Only its SHA-256 is stored.
+
+An organisation's own backend asks at **its own hostname** with an **organisation API token** holding `calls:web`
+(`POST /api/v1/web-calls`, `GET /api/v1/web-calls/{id}`; no cookie, no `Origin`). A system that provisions
+organisations asks on the operator address with an operator token holding `calls:web`
+(`POST /operator/organisations/{organisation}/web-calls` and the read-back below), and the browser is sent to the
+organisation's first hostname. Both answers are `no-store`, and both are described in the OpenAPI document.
+
+### `POST /web-calls` and `POST /operator/organisations/{organisation}/web-calls`
+
+Exactly one target, and three optional fields:
+
+```json
+{ "flow": "5b0c3f7e-2a4d-4e0f-9a4b-1c2d3e4f5a6b", "marker": "order-1234", "caller_name": "Website visitor", "ttl_secs": 30 }
+```
+
+- `flow`: one of the organisation's flows, entered at its **live** version. Or `number`: a number one of its
+  published flows claims, entered as a call to that number is.
+- `marker`: your own label for the call (1 to 64 of letters, digits and `. _ : -`). It is kept on the call's
+  record and is told to a voice bot in its brief, at `web_call.marker` beside `web_call.id`.
+- `caller_name`: the name the call is shown as, in place of what the browser sends.
+- `ttl_secs`: 10 to 120.
+
+**201** and the token, which is in no other answer:
+
+```json
+{
+  "id": "7c1e5a90-4b2d-4f6a-8d3e-9a0b1c2d3e4f",
+  "token": "swc_<64 hex>",
+  "expires_at": "2026-11-28T09:00:30Z",
+  "wss_url": "wss://office.example.com/sip",
+  "sip_uri": "sip:web-call@phones.office.example.com",
+  "token_header": "X-Siphon-Web-Call-Token",
+  "flow": "5b0c3f7e-2a4d-4e0f-9a4b-1c2d3e4f5a6b",
+  "number": null,
+  "marker": "order-1234",
+  "ice_servers": [{ "urls": ["turn:198.51.100.10:3478"], "username": "1795900000:wc-7c1e5a90-4b2d-4f6a-8d3e-9a0b1c2d3e4f", "credential": "..." }]
+}
+```
+
+The browser opens a WebSocket to `wss_url`, calls `sip_uri` with the token in the header `token_header`, and
+gives `ice_servers` to its peer connection (an empty list where the deployment runs no relay). The credentials are
+tagged `wc-<id>`, so the relay's log says which web call an allocation is.
+
+- 401 `unauthorized`: no valid token of this organisation. Another organisation's token is no token here.
+- 403 `forbidden`: no credential at all on a changing request, or a request from a browser (an `Origin`).
+  `insufficient_scope`: the token lacks `calls:web`. (Operator routes: `missing_scope`.)
+- 404 `not_found`: the flow is not the organisation's, or no published flow of it claims the number.
+- 409 `conflict`: the flow has no published version. 409 `no_sip_domain`: the organisation has no SIP domain, so
+  there is nothing to call. 409 `no_hostname` (operator route): the organisation has no hostname.
+- 422 `invalid`: neither or both of `flow` and `number`, a value outside its bounds, an unknown field.
+- 429 `rate_limited` with `Retry-After`: the organisation has been issued as many tokens as it may in the last
+  minute (20 unless set). Nothing was issued.
+- 503 `database`: repeat it.
+
+### What the browser's call is answered with
+
+A browser that presents a token over WebSocket is entered into the flow as a caller who never registered: it has
+the media of a browser, and none of what is reserved for a registered phone (it can place no call out and use no
+feature code). Every call is answered or dropped, and a refusal **does not spend the token** unless it says so.
+
+| What | Answer |
+| --- | --- |
+| No such token | dropped, no answer |
+| Already used, past its lifetime, or addressed to another organisation's domain | `403` |
+| The organisation is disabled, or its address rules (or the deployment's country and network rules) refuse the browser | `403` |
+| The organisation has as many web calls up as it may (5 unless set) | `486`; try again when one ends |
+| The flow has no published version | `480` |
+| The flow no longer exists | `404` |
+| The database failed | `503` |
+
+The header is read **only** on a call that arrived over WebSocket. Over WebSocket a call to a number a flow
+claims is answered only for a browser that registered or presents a valid token: a bare WebSocket stranger is
+dropped. Carriers over UDP, TCP and TLS are unchanged.
+
+### `GET /web-calls/{id}` and `GET /operator/organisations/{organisation}/web-calls/{call_id}`
+
+What became of one of the organisation's tokens:
+
+```json
+{ "id": "7c1e5a90-...", "state": "ended", "expires_at": "2026-11-28T09:00:30Z", "sip_call_id": "q1w2e3@browser", "marker": "order-1234", "call_id": "0b6c3f5e-..." }
+```
+
+`state` is `issued` (not yet presented, still valid), `expired` (never presented, past its lifetime),
+`in_progress` or `ended`. `sip_call_id` is the browser's own Call-ID once it presented the token; `call_id` is the
+id of the call's record once it is written, which the call history and its recording are read by. 404 `not_found`
+for another organisation's token and for one that was deleted after a week.
+
+### `GET` and `PUT /operator/organisations/{organisation}/web-call-limits`
+
+`GET` needs `organisations:read` and `PUT` `organisations:write`. The body is `{ "concurrent": 5, "per_minute": 20 }`:
+how many web calls the organisation may have up at once (1 to 1000) and how many tokens it may be issued in a
+minute (1 to 6000). An organisation with no limits of its own has the values above. The concurrent limit is
+counted across every node of the deployment. A web call that ends, and one whose node stopped, free their slot.
+

@@ -40,6 +40,11 @@ pub enum Scope {
     /// off the PBX needs, and nothing else. It reads what callers said, so no other scope implies it.
     #[serde(rename = "recordings:read")]
     RecordingsRead,
+    /// Ask for web-call tokens: single-use tokens that let a browser call into one flow or number of the
+    /// organisation without registering. It opens the organisation's flows to whoever holds a token the
+    /// backend hands out, so no other scope implies it.
+    #[serde(rename = "calls:web")]
+    CallsWeb,
 }
 
 impl Scope {
@@ -48,6 +53,7 @@ impl Scope {
             Self::FlowsRead => "flows:read",
             Self::CallsOriginate => "calls:originate",
             Self::RecordingsRead => "recordings:read",
+            Self::CallsWeb => "calls:web",
         }
     }
 
@@ -56,6 +62,7 @@ impl Scope {
             "flows:read" => Some(Self::FlowsRead),
             "calls:originate" => Some(Self::CallsOriginate),
             "recordings:read" => Some(Self::RecordingsRead),
+            "calls:web" => Some(Self::CallsWeb),
             _ => None,
         }
     }
@@ -410,6 +417,7 @@ mod tests {
             Scope::FlowsRead,
             Scope::CallsOriginate,
             Scope::RecordingsRead,
+            Scope::CallsWeb,
         ] {
             assert_eq!(
                 serde_json::to_string(&scope).expect("json"),
@@ -424,8 +432,13 @@ mod tests {
     fn every_scope_this_release_issues_is_one_the_database_allows() {
         // The column's CHECK lists them; a scope added here and not there is a token that fails to be
         // issued, with a constraint violation in place of the reason.
-        let allowed = include_str!("../migrations/0061_originated_calls.sql");
-        for scope in [Scope::FlowsRead, Scope::CallsOriginate] {
+        let allowed = include_str!("../migrations/0122_web_call_tokens.sql");
+        for scope in [
+            Scope::FlowsRead,
+            Scope::CallsOriginate,
+            Scope::RecordingsRead,
+            Scope::CallsWeb,
+        ] {
             assert!(
                 allowed.contains(&format!("'{}'", scope.as_str())),
                 "the api_tokens scopes check does not allow {scope:?}"

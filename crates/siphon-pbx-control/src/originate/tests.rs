@@ -197,6 +197,31 @@ impl FlowResolver for FakeResolver {
         })
     }
 
+    fn web_call<'a>(
+        &'a self,
+        _token: &'a str,
+        _domain: Option<&'a str>,
+        _dialled: &'a str,
+        _source: crate::incoming::CallSource<'a>,
+        _node: &'a siphon_pbx_core::instances::NodeId,
+        _sip_call_id: &'a str,
+        _now: jiff::Timestamp,
+    ) -> crate::resolve::WebCallFuture<'a> {
+        Box::pin(async {
+            Err(siphon_pbx_core::Error::Invalid(
+                "a placed call presents no web-call token".to_owned(),
+            ))
+        })
+    }
+
+    fn release_web_call<'a>(
+        &'a self,
+        _id: &'a str,
+        _now: jiff::Timestamp,
+    ) -> crate::resolve::ReleaseFuture<'a> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn ims_line<'a>(&'a self, _tenant: &'a TenantId, _extension: &'a str) -> ImsLineFuture<'a> {
         Box::pin(async { Ok(None) })
     }

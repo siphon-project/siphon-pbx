@@ -243,6 +243,9 @@ pub struct CallFacts {
     pub asserted_number: Option<String>,
     /// The direction of the flow the call entered.
     pub direction: Option<FlowDirection>,
+    /// The web-call token the call came in on, when it did. Unlike the rest of these facts it is about the
+    /// call and not the caller, so every bot is told it (see `SessionBrief::web_call`), whatever its context.
+    pub web_call: Option<crate::calls::WebCallRef>,
 }
 
 /// What the organisation's own settings, and the trunk the call came over, add to it.
@@ -497,6 +500,7 @@ mod tests {
             caller_withheld: false,
             asserted_number: None,
             direction: Some(FlowDirection::Inbound),
+            web_call: None,
         }
     }
 
@@ -604,6 +608,7 @@ mod tests {
             caller_withheld: false,
             asserted_number: None,
             direction: None,
+            web_call: None,
         };
         let context = serde_json::to_value(build(
             BotContext::Full,

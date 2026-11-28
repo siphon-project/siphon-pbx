@@ -74,6 +74,15 @@ pub struct IncomingCall {
     /// the signature and the membership of the node it names, and a call that carries one is never routed
     /// any other way — it is acted on as a hop or dropped.
     pub cluster_hop: Option<String>,
+    /// The value of the `X-Siphon-Web-Call-Token` header, **only when the INVITE arrived over WebSocket**
+    /// (`ws` or `wss`): on any other transport the header is the sender's to write for nothing and is not
+    /// read at all, so it can neither admit a call nor mark one. **Read, not believed:** whether it counts is
+    /// settled against the database by [`crate::web_call`], and a call that carries one is never routed any
+    /// other way.
+    pub web_call_token: Option<String>,
+    /// What an admitted web call says of itself, filled in by [`crate::web_call::serve`] once its token has
+    /// been consumed: the brief and the call's record carry it. Never read from the INVITE.
+    pub web_call: Option<siphon_pbx_core::calls::WebCallRef>,
 }
 
 /// Which side of a session the served user is on (RFC 5502 `sescase`).
@@ -242,9 +251,32 @@ pub fn parse(payload: &serde_json::Value) -> Result<IncomingCall, IncomingError>
         cluster_hop: header_values(invite, &[siphon_pbx_core::cluster_hop::HEADER])
             .next()
             .map(str::to_owned),
+        web_call_token: web_call_token(payload, invite),
+        web_call: None,
         source: source_of(payload),
         source_address: source_address_of(payload),
     })
+}
+
+/// Whether the handover says the INVITE arrived over WebSocket, plain or secure.
+pub(crate) fn arrived_over_websocket(payload: &serde_json::Value) -> bool {
+    payload
+        .get("transport")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|transport| {
+            transport.eq_ignore_ascii_case("ws") || transport.eq_ignore_ascii_case("wss")
+        })
+}
+
+/// The web-call token an INVITE carries, and only one that arrived over WebSocket.
+fn web_call_token(payload: &serde_json::Value, invite: &serde_json::Value) -> Option<String> {
+    if !arrived_over_websocket(payload) {
+        return None;
+    }
+    header_values(invite, &[siphon_pbx_core::web_calls::HEADER])
+        .next()
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
 }
 
 /// The ISC side of a handed-over INVITE: present only when a `P-Served-User` names a served user with a
@@ -562,6 +594,33 @@ mod tests {
                 "{reported}"
             );
         }
+    }
+
+    #[test]
+    fn the_web_call_token_is_read_only_from_an_invite_that_arrived_over_websocket() {
+        let token = format!("swc_{}", "ab".repeat(32));
+        let with_token = |transport: &str| {
+            let mut payload = payload_with_headers(
+                "sip:web-call@office.test",
+                vec![
+                    json!(["From", FROM]),
+                    json!(["x-siphon-web-call-token", format!(" {token} ")]),
+                ],
+            );
+            payload["transport"] = json!(transport);
+            parse(&payload).expect("parse").web_call_token
+        };
+        // Positive controls: both WebSocket spellings, whatever their case, hand the token over.
+        assert_eq!(with_token("ws").as_deref(), Some(token.as_str()));
+        assert_eq!(with_token("WSS").as_deref(), Some(token.as_str()));
+        // The same header over any other transport is not read at all.
+        for transport in ["udp", "tcp", "tls", "sctp"] {
+            assert_eq!(with_token(transport), None, "{transport}");
+        }
+        // No header, no token, even over WebSocket; and an empty one is none.
+        let mut bare = payload("sip:web-call@office.test", FROM);
+        bare["transport"] = json!("wss");
+        assert_eq!(parse(&bare).expect("parse").web_call_token, None);
     }
 
     #[test]

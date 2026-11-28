@@ -376,7 +376,7 @@ pub fn verdict(
             ));
         }
         Referrer::Caller {
-            origin: CallerOrigin::Elsewhere,
+            origin: CallerOrigin::Elsewhere | CallerOrigin::WebCall,
             ..
         } => {
             return Verdict::Refuse(Refusal::NotEntitled(NotEntitled::NotARegisteredPhone));
@@ -489,6 +489,24 @@ mod tests {
             verdict(&blind("sip:203@office.test"), &carrier(), &directory()),
             Verdict::Refuse(Refusal::NotEntitled(_))
         ));
+    }
+
+    /// A browser that came in on a web-call token is not one of the organisation's clients: it may transfer
+    /// nothing, where the registered browser beside it (the positive control) may.
+    #[test]
+    fn a_web_call_may_not_transfer_where_a_registered_browser_may() {
+        let own = ExtensionId::from("201");
+        for (origin, carried) in [
+            (CallerOrigin::RegisteredBrowser, true),
+            (CallerOrigin::WebCall, false),
+        ] {
+            let caller = Referrer::Caller {
+                origin,
+                extension: Some(&own),
+            };
+            let verdict = verdict(&blind("sip:203@office.test"), &caller, &directory());
+            assert_eq!(matches!(verdict, Verdict::Carry(_)), carried, "{origin:?}");
+        }
     }
 
     #[test]

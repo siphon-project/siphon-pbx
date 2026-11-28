@@ -82,11 +82,15 @@ pub enum Scope {
     /// bot. It writes no other flow.
     #[serde(rename = "flows:write")]
     FlowsWrite,
+    /// Ask for web-call tokens for an organisation, and read back what became of one: what lets a browser
+    /// call into one of the organisation's flows or numbers without registering.
+    #[serde(rename = "calls:web")]
+    CallsWeb,
 }
 
 impl Scope {
     /// Every scope, in the order a list shows them.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::OrganisationsRead,
         Self::OrganisationsWrite,
         Self::VoiceBotWrite,
@@ -99,6 +103,7 @@ impl Scope {
         Self::NumbersRead,
         Self::NumbersWrite,
         Self::FlowsWrite,
+        Self::CallsWeb,
     ];
 
     /// The scope as the API and the database name it.
@@ -116,6 +121,7 @@ impl Scope {
             Self::NumbersRead => "numbers:read",
             Self::NumbersWrite => "numbers:write",
             Self::FlowsWrite => "flows:write",
+            Self::CallsWeb => "calls:web",
         }
     }
 

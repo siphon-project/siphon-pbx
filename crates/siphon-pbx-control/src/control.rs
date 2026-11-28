@@ -850,11 +850,23 @@ pub enum CallerOrigin {
     /// [`Self::is_registered`] says so; what differs is only the media its own leg takes, ICE and DTLS-SRTP
     /// with Opus, and a source hint it has no use for because ICE verifies the address.
     RegisteredBrowser,
+    /// A browser calling in on a web-call token over WebSocket, **without registering**. Its media is a
+    /// browser's (ICE and DTLS-SRTP with Opus, no source hint), which [`Self::is_browser`] says; but it is
+    /// not one of the organisation's own clients, so [`Self::is_registered`] is false and nothing that is
+    /// reserved for a registered phone (placing a call out, a feature code, a transfer it asks for) is open
+    /// to it. The token let it reach the flow it names and nothing else.
+    WebCall,
     /// Anywhere else: a carrier delivering a call, or one that a flow forwards on, most of all.
     Elsewhere,
 }
 
 impl CallerOrigin {
+    /// Whether the caller's own leg is a WebRTC browser leg: a registered browser, or a web call. What the
+    /// media profile is chosen by, and nothing else: it says nothing of what the caller may do.
+    pub fn is_browser(self) -> bool {
+        matches!(self, Self::RegisteredBrowser | Self::WebCall)
+    }
+
     /// Whether the caller is one of the organisation's own registered clients, a desk phone or a browser.
     /// **Every entitlement decision asks this and not `== RegisteredPhone`**: a browser is a registered
     /// client, and a check that named the phone variant alone would quietly refuse it.

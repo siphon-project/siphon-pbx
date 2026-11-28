@@ -669,6 +669,20 @@ pub fn router(state: AppState) -> Router {
             "/operator/organisations/{id}/siprec",
             get(routes::siprec::operator_get).put(routes::siprec::operator_put),
         )
+        // Web-call tokens for an organisation the operator names, what became of one, and the organisation's
+        // limits on them.
+        .route(
+            "/operator/organisations/{id}/web-calls",
+            post(routes::web_calls::operator_create),
+        )
+        .route(
+            "/operator/organisations/{id}/web-calls/{call_id}",
+            get(routes::web_calls::operator_read),
+        )
+        .route(
+            "/operator/organisations/{id}/web-call-limits",
+            get(routes::web_calls::operator_limits).put(routes::web_calls::operator_set_limits),
+        )
         .route(
             "/operator/retention",
             get(routes::retention::operator_get).put(routes::retention::operator_put),
@@ -1341,6 +1355,9 @@ pub fn router(state: AppState) -> Router {
             post(routes::live_calls::hang_up),
         )
         .route("/calls/{id}", get(routes::placed_calls::placed))
+        // A token for one browser call into a flow or number, for an organisation's own backend (`calls:web`).
+        .route("/web-calls", post(routes::web_calls::create))
+        .route("/web-calls/{id}", get(routes::web_calls::read))
         .route("/calls/{id}/transcript", get(routes::calls::transcript))
         .route(
             "/calls/{id}/legal-hold",

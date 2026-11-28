@@ -292,6 +292,19 @@ pub async fn record_stack_change(
     .await
 }
 
+/// Record something `actor` did to `tenant`, by an action name and a subject: for a change that is written
+/// outside a transaction of its own, as [`record_call_ended`] is.
+pub async fn record_action(
+    database: &Database,
+    tenant: &TenantId,
+    actor: Actor<'_>,
+    action: &str,
+    subject: &str,
+) -> Result<()> {
+    let connection = database.get().await?;
+    record(&*connection, Some(tenant), actor, action, subject).await
+}
+
 /// Record that an account ended one of `tenant`'s live calls, by the call's SIP Call-ID.
 ///
 /// Written once the call's own actor has carried the hang-up out, so the log never says a call was ended that

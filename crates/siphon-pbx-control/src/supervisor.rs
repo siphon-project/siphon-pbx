@@ -350,6 +350,9 @@ async fn refuse(control: &dyn CallControl, sip_call_id: &str) -> Result<(), ()> 
 }
 
 fn count(live: &LiveCalls, summary: &CallSummary) {
+    if let Ending::WebCallRefused(reason) = summary.ending {
+        live.web_call_refused(reason);
+    }
     live.call_ended(
         outcome_of(summary.ending),
         summary.final_code,
@@ -369,6 +372,7 @@ fn outcome_of(ending: Ending) -> CallOutcome {
         Ending::ContinuedSession => CallOutcome::ContinuedSession,
         Ending::ClusterHop => CallOutcome::ClusterHop,
         Ending::ClusterHopRefused => CallOutcome::ClusterHopRefused,
+        Ending::WebCallRefused(_) => CallOutcome::WebCallRefused,
         Ending::Flow(FlowEnding::HungUp) => CallOutcome::HungUp,
         Ending::Flow(FlowEnding::CallerHungUp) => CallOutcome::CallerHungUp,
         Ending::Flow(FlowEnding::FlowError) => CallOutcome::FlowError,

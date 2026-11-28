@@ -71,8 +71,9 @@ fn every_operation_answers_the_refusals_every_token_route_can_give() {
         );
         counted += 1;
     }
-    // 76 an operator token reaches, and the one organisation route a program places a call with.
-    assert_eq!(counted, 77);
+    // 80 an operator token reaches, and the three organisation routes a program places a call, asks for a
+    // web-call token and reads one back with.
+    assert_eq!(counted, 83);
 }
 
 #[test]

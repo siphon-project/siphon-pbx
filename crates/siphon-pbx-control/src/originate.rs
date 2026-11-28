@@ -861,6 +861,7 @@ impl Run<'_> {
                         caller_withheld: routing.caller_id == CallerId::Withheld,
                         asserted_number: None,
                         direction: Some(FlowDirection::Outbound),
+                        web_call: None,
                     };
                     match services
                         .resolver
@@ -894,6 +895,7 @@ impl Run<'_> {
                 audio: siphon_pbx_core::voice_bot_audio::effective(reached.media, &reached.audio),
                 context,
                 kind: siphon_pbx_core::voice_sessions::SessionKind::Call,
+                web_call: None,
                 summary: None,
             };
             let reports = services.voice_sessions.open(token.clone(), &owner, brief);

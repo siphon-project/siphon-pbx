@@ -136,6 +136,7 @@ pub mod voice_sessions;
 pub mod voicemail;
 pub mod voicemail_email;
 pub mod wav;
+pub mod web_calls;
 pub mod webauthn;
 pub mod wildcard_certificate;
 pub mod xcap_tls;

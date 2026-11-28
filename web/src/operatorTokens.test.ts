@@ -29,6 +29,7 @@ describe("operator tokens", () => {
       "numbers:read",
       "numbers:write",
       "flows:write",
+      "calls:web",
     ]);
     for (const scope of issued.scopes) {
       expect(OPERATOR_SCOPES.some((entry) => entry.scope === scope)).toBe(true);

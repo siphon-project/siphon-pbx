@@ -4513,6 +4513,34 @@ mod tests {
         );
     }
 
+    /// A web call's token rides an `X-*` header, and every B-leg is built under the policy that strips `X-*`:
+    /// the token a browser presented to this PBX never crosses to a carrier or a phone. Both halves are
+    /// checked: the policy the rendered configuration sets, and what that policy is (siphon-sip's preset,
+    /// whose strip list is `P-*` and `X-*`, extended unchanged on the request side by the IMS policy).
+    #[test]
+    fn a_web_calls_token_header_is_stripped_off_every_b_leg_by_the_policy_they_are_built_under() {
+        let header = crate::web_calls::HEADER;
+        assert!(
+            header.to_ascii_lowercase().starts_with("x-"),
+            "{header} must be an X-* header to fall under the trunk edge's strip list"
+        );
+        for config in [rendered(), rendered_as_isc_application_server()] {
+            let policy = text(&config["b2bua"]["default_header_policy"]);
+            assert!(
+                policy == HEADER_POLICY
+                    || config["header_policies"][policy]["extends"] == HEADER_POLICY,
+                "{policy} is not the trunk edge policy or an extension of it"
+            );
+            // The extension declares nothing on the request side, so the preset's strip list is what
+            // applies there; a declaration of its own could re-admit the header.
+            assert!(
+                config["header_policies"][policy].get("request").is_none(),
+                "{policy} declares its own request rules"
+            );
+        }
+        assert_eq!(HEADER_POLICY, "sip-trunk-edge@2026");
+    }
+
     /// The same settings on a deployment that is an application server in an IMS core.
     fn telephony_as_isc_application_server() -> Telephony {
         Telephony {

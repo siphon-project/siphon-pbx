@@ -1826,6 +1826,40 @@ list under one credential tagged `m-<user id>`. Without a configured relay it an
 candidate draws its port from the media window, so a relayed call takes more of it. `turns:` on 443 through the TLS
 proxy is not part of this.
 
+## Web calls: a browser calling in on a single-use token
+
+An organisation's website can let a visitor call into one of its flows without the visitor registering. The
+organisation's backend asks for a **web-call token** (`POST /api/v1/web-calls`, scope `calls:web`; or the operator's
+route) and hands it to the page, which opens a WebSocket to the organisation's hostname and calls
+`sip:web-call@<its SIP domain>` with the token in `X-Siphon-Web-Call-Token`. The API contract is in
+[integrator-api.md](integrator-api.md); this is how the call path works.
+
+- **The token is the caller's whole standing.** `web_call_tokens` keeps its SHA-256, the organisation, one target
+  (a flow, entered at its live version, or a number whose flow it is), an optional marker and caller name, and a
+  state: `issued`, `used` while the call is up, `released` once it is over. siphon-sip hands the INVITE's headers
+  to the controller, so the header is read from the handover, **only when it arrived over `ws` or `wss`**
+  (`incoming.rs`); over any other transport it is not read at all.
+- **Spending it is one transaction** (`web_calls::consume`): the token's row is locked (two INVITEs presenting one
+  token take turns), then the organisation's advisory lock, then the web calls it already has up are counted
+  against its limit, then the target is checked to be live, and only then is the row updated. A call refused for the
+  limit or an unpublished flow **does not spend the token**. The count is the table itself, so the limit holds across
+  nodes. The organisation's disabled, geo and access-rule gates run first, for the organisation the token was
+  issued to (`FlowResolver::web_call`, sharing the gate every number's call passes), and a refusal there spends
+  nothing either. The INVITE's Request-URI domain has to be the token's organisation's SIP domain.
+- **It never reaches number routing.** `actor::run` hands a call carrying a token to `web_call::serve`, which runs
+  the flow as `CallerOrigin::WebCall`: a browser's media profiles (ICE and DTLS-SRTP), not a registered client, so
+  nothing reserved for one (a call out, a feature code, a transfer or a pickup) is open to it. The calls row keeps
+  `web_call_id` and `web_call_marker`, `sip_call_id` is the browser's own Call-ID, and a voice bot's brief carries
+  `web_call {id, marker}` at its top level, beside `context` (`CONTEXT_VERSION` stays 1: an added optional field).
+- **A token is released when the actor ends**, whatever the way, so the concurrency count falls. A node that
+  restarts releases the calls it was carrying (`lost`) before taking another, and the leader's sweep releases those
+  of a node that stopped beating (`node_lost`) and deletes rows a week past their end or expiry.
+- **Over WebSocket, only a registered browser or a valid token reaches a flow-claimed number.** A browser that has
+  not registered and presents no token is a stranger there, and is dropped like any other source with no
+  relationship to an organisation. Carriers over UDP, TCP and TLS are unchanged: a DID is still theirs to call.
+- Every B-leg a web call's flow places is built under `sip-trunk-edge@2026`, which strips `X-*`, so the token never
+  crosses to a carrier or a phone. `siphon_pbx_web_calls_refused_total{reason}` counts every refusal.
+
 ## Data
 
 - **Postgres** holds configuration, flows and their versions, CDRs with path traces, voicemail

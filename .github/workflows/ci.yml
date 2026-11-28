@@ -63,22 +63,22 @@ jobs:
           threshold=1500
           # path  max production lines  # why
           allowlist='
-          crates/siphon-pbx-control/src/actor.rs 8704 # the per-call actor and the execution of its commands
+          crates/siphon-pbx-control/src/actor.rs 8719 # the per-call actor and the execution of its commands (+15: the web-call routing and the brief and record facts it carries)
           crates/siphon-pbx-flow/src/executor.rs 5097 # the flow executor, one function per block kind
           crates/siphon-pbx-core/src/siphon_sip.rs 3181 # renders siphon-sip configuration, one section per feature
-          crates/siphon-pbx-control/src/resolve.rs 2373 # grew by accretion; split pending
+          crates/siphon-pbx-control/src/resolve.rs 2435 # grew by accretion; split pending (+62: the gate every call passes, now shared with web calls, and their two trait methods; the rest is in resolve/web_calls.rs)
           crates/siphon-pbx-core/src/voice_bots.rs 2347 # grew by accretion; split pending
           crates/siphon-pbx-core/src/config.rs 2120 # one field per setting (+11: the turn section field, wiring and variables; the rest is in turn_config.rs)
-          crates/siphon-pbx-control/src/live.rs 1908 # grew by accretion; split pending
+          crates/siphon-pbx-control/src/live.rs 1914 # grew by accretion; split pending (+6: a web call takes the media profiles of a registered browser)
           crates/siphon-pbx-core/src/trunks.rs 1871 # grew by accretion (+25 for the lease hold served to siphon-sip, #417); split pending
-          crates/siphon-pbx/src/main.rs 1818 # grew by accretion; split pending (+8: TURN startup wiring)
+          crates/siphon-pbx/src/main.rs 1823 # grew by accretion; split pending (+8: TURN startup wiring; +5: the web-call restart reconcile and sweep, which live in web_call_sweep.rs)
           crates/siphon-pbx-core/src/identity_providers.rs 1799 # grew by accretion; split pending
           crates/siphon-pbx-flow/src/validate.rs 1785 # one rule per block kind
           crates/siphon-pbx-flow/src/model.rs 1779 # the flow graph model, one type per block
           crates/siphon-pbx-flow/src/sim.rs 1727 # the simulator, one arm per engine command
           crates/siphon-pbx-core/src/ai/providers.rs 1726 # grew by accretion; split pending
-          crates/siphon-pbx-control/src/originate.rs 1686 # grew by accretion; split pending
-          crates/siphon-pbx-api/src/lib.rs 1577 # the route table (+4: the ice-servers route and its state field)
+          crates/siphon-pbx-control/src/originate.rs 1688 # grew by accretion; split pending (+2: a placed call carries no web call)
+          crates/siphon-pbx-api/src/lib.rs 1594 # the route table (+4: the ice-servers route and its state field; +17: the web-call routes)
           crates/siphon-pbx-core/src/extensions.rs 1561 # grew by accretion; split pending
           '
           status=0

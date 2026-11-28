@@ -1181,7 +1181,7 @@ fn anchor_profile(caller: CallerOrigin) -> &'static str {
         CallerOrigin::RegisteredPhone => PHONE_ANCHOR_PROFILE,
         // A browser's leg is ICE-lite and DTLS-SRTP, and ICE is what verifies its address, so it takes no
         // source hint; see [`siphon_pbx_core::siphon_sip::BROWSER_ANCHOR_PROFILE`].
-        CallerOrigin::RegisteredBrowser => BROWSER_ANCHOR_PROFILE,
+        CallerOrigin::RegisteredBrowser | CallerOrigin::WebCall => BROWSER_ANCHOR_PROFILE,
         CallerOrigin::Elsewhere => ANCHOR_PROFILE,
     }
 }
@@ -1205,7 +1205,9 @@ fn anchor_profile(caller: CallerOrigin) -> &'static str {
 /// this one does reach the wire: the engine reads the uplink processing off the named profile.
 fn bot_profile(caller: CallerOrigin, media: BotMedia) -> &'static str {
     match caller {
-        CallerOrigin::RegisteredBrowser => browser_voice_bot_profile_name(media),
+        CallerOrigin::RegisteredBrowser | CallerOrigin::WebCall => {
+            browser_voice_bot_profile_name(media)
+        }
         CallerOrigin::RegisteredPhone => voice_bot_profile_name(media, true),
         CallerOrigin::Elsewhere => voice_bot_profile_name(media, false),
     }
@@ -1471,7 +1473,7 @@ fn ring_profile(
         (false, _) if all(|target| matches!(target, RingTarget::Browser(_))) => {
             Some(browser_callee_profile(caller))
         }
-        (false, _) if caller == CallerOrigin::RegisteredBrowser => {
+        (false, _) if caller.is_browser() => {
             Some(siphon_pbx_core::siphon_sip::BROWSER_TO_PHONE_PROFILE)
         }
         (false, _) => Some(siphon_pbx_core::siphon_sip::PHONE_PROFILE),
@@ -1488,7 +1490,7 @@ fn browser_callee_profile(caller: CallerOrigin) -> &'static str {
         BROWSER_TO_BROWSER_PROFILE, PHONE_TO_BROWSER_PROFILE, TO_BROWSER_PROFILE,
     };
     match caller {
-        CallerOrigin::RegisteredBrowser => BROWSER_TO_BROWSER_PROFILE,
+        CallerOrigin::RegisteredBrowser | CallerOrigin::WebCall => BROWSER_TO_BROWSER_PROFILE,
         CallerOrigin::RegisteredPhone => PHONE_TO_BROWSER_PROFILE,
         CallerOrigin::Elsewhere => TO_BROWSER_PROFILE,
     }
@@ -1504,7 +1506,7 @@ fn teams_profile(caller: CallerOrigin) -> &'static str {
         BROWSER_TO_TEAMS_PROFILE, PHONE_TO_TEAMS_PROFILE, TEAMS_PROFILE,
     };
     match caller {
-        CallerOrigin::RegisteredBrowser => BROWSER_TO_TEAMS_PROFILE,
+        CallerOrigin::RegisteredBrowser | CallerOrigin::WebCall => BROWSER_TO_TEAMS_PROFILE,
         CallerOrigin::RegisteredPhone => PHONE_TO_TEAMS_PROFILE,
         CallerOrigin::Elsewhere => TEAMS_PROFILE,
     }
@@ -1805,12 +1807,16 @@ fn outbound_profile(
         (false, CallerOrigin::RegisteredPhone, trunks::CarrierMedia::Srtp) => {
             PHONE_TO_TRUNK_SRTP_PROFILE
         }
-        (false, CallerOrigin::RegisteredBrowser, trunks::CarrierMedia::Plain) => {
-            BROWSER_TO_TRUNK_PROFILE
-        }
-        (false, CallerOrigin::RegisteredBrowser, trunks::CarrierMedia::Srtp) => {
-            BROWSER_TO_TRUNK_SRTP_PROFILE
-        }
+        (
+            false,
+            CallerOrigin::RegisteredBrowser | CallerOrigin::WebCall,
+            trunks::CarrierMedia::Plain,
+        ) => BROWSER_TO_TRUNK_PROFILE,
+        (
+            false,
+            CallerOrigin::RegisteredBrowser | CallerOrigin::WebCall,
+            trunks::CarrierMedia::Srtp,
+        ) => BROWSER_TO_TRUNK_SRTP_PROFILE,
         (false, CallerOrigin::Elsewhere, trunks::CarrierMedia::Plain) => TRUNK_PROFILE,
         (false, CallerOrigin::Elsewhere, trunks::CarrierMedia::Srtp) => TRUNK_SRTP_PROFILE,
     }
@@ -4472,6 +4478,51 @@ mod tests {
         );
     }
 
+    /// A web call is a browser leg without a registration: every choice of media profile it makes is the
+    /// registered browser's, so the same profile is on the wire. The phone and the carrier are the controls
+    /// that the choice is by who is calling and not the same for everyone.
+    #[test]
+    fn a_web_call_takes_every_media_profile_a_registered_browser_does() {
+        use siphon_pbx_core::siphon_sip::BROWSER_TO_PHONE_PROFILE;
+        let (web, browser) = (CallerOrigin::WebCall, CallerOrigin::RegisteredBrowser);
+        assert_eq!(anchor_profile(web), anchor_profile(browser));
+        assert_eq!(anchor_profile(web), BROWSER_ANCHOR_PROFILE);
+        assert_ne!(anchor_profile(CallerOrigin::Elsewhere), anchor_profile(web));
+        for media in BotMedia::ALL {
+            assert_eq!(bot_profile(web, media), bot_profile(browser, media));
+            assert_ne!(
+                bot_profile(CallerOrigin::RegisteredPhone, media),
+                bot_profile(web, media)
+            );
+            assert_eq!(
+                bot_bridge_arguments(web, media, "wss://bot.example.test/stream")["profile"],
+                bot_bridge_arguments(browser, media, "wss://bot.example.test/stream")["profile"]
+            );
+        }
+        for carrier in [trunks::CarrierMedia::Plain, trunks::CarrierMedia::Srtp] {
+            assert_eq!(
+                outbound_profile(web, carrier, false),
+                outbound_profile(browser, carrier, false)
+            );
+            assert_ne!(
+                outbound_profile(CallerOrigin::Elsewhere, carrier, false),
+                outbound_profile(web, carrier, false)
+            );
+        }
+        assert_eq!(teams_profile(web), teams_profile(browser));
+        assert_eq!(browser_callee_profile(web), browser_callee_profile(browser));
+        let ring_from = |caller| {
+            ring(
+                &[aor("sip:202@office.test")],
+                WhenAnswered::ConnectTheWaitingCaller,
+                caller,
+            )["profile"]
+                .clone()
+        };
+        assert_eq!(ring_from(web), BROWSER_TO_PHONE_PROFILE);
+        assert_eq!(ring_from(web), ring_from(browser));
+    }
+
     #[test]
     fn every_profile_a_browser_origin_can_name_is_one_siphon_sip_is_started_with() {
         // The renderer writes the profiles and this file names them; a name only one side knows fails
@@ -4497,6 +4548,7 @@ mod tests {
             CallerOrigin::Elsewhere,
             CallerOrigin::RegisteredPhone,
             CallerOrigin::RegisteredBrowser,
+            CallerOrigin::WebCall,
         ] {
             named.push(browser_callee_profile(caller));
             named.extend(ring_profile(

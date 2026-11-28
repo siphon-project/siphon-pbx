@@ -3,7 +3,7 @@
   "info": {
     "title": "siphon-pbx API",
     "version": "1",
-    "description": "Two parts. The operator API: how a system you run provisions organisations on a siphon-pbx deployment with no browser session, with an operator token. Every `/operator/...` route is on the deployment's operator address, never on an organisation's own hostname. An operator issues a token at the console's API tokens page; it acts as that operator within its scopes. Routes not listed here (the console's own, and anything an operator token may not use) answer 403 `session_only` to a token. And one organisation route, `POST /calls`, with which an organisation's own backend asks its PBX to place a call. It is on the organisation's own hostname and takes an organisation API token with the `calls:originate` scope, never an operator token. Every error is `{\"error\": {\"code\", \"message\"}}`; branch on `code`."
+    "description": "Two parts. The operator API: how a system you run provisions organisations on a siphon-pbx deployment with no browser session, with an operator token. Every `/operator/...` route is on the deployment's operator address, never on an organisation's own hostname. An operator issues a token at the console's API tokens page; it acts as that operator within its scopes. Routes not listed here (the console's own, and anything an operator token may not use) answer 403 `session_only` to a token. And the organisation routes `POST /calls` (an organisation's own backend asks its PBX to place a call) and `POST /web-calls` (it asks for a single-use token that lets a browser call into one flow). They are on the organisation's own hostname and take an organisation API token with the `calls:originate` or `calls:web` scope, never an operator token. Every error is `{\"error\": {\"code\", \"message\"}}`; branch on `code`."
   },
   "servers": [
     {
@@ -5067,6 +5067,741 @@
           }
         }
       }
+    },
+    "/web-calls": {
+      "post": {
+        "summary": "Ask for a web-call token",
+        "tags": [
+          "calls"
+        ],
+        "operationId": "post_web_calls",
+        "description": "Gives the organisation's own backend a token for one browser call, which the backend hands to the browser. The browser opens a WebSocket to `wss_url`, calls `sip_uri` with the token in the header `token_header`, and is entered into the flow (or the flow that claims the number) the token names, as a caller who never registered and holds no credential. The token is single use and lasts 10 to 120 seconds (30 unless asked). It costs the organisation calls, so `calls:web` is a scope of its own that no other scope implies. Over `ice_servers` the browser gets TURN credentials for its media, tagged `wc-<id>`. The organisation may be issued 20 tokens a minute and have 5 web calls up at once unless its operator sets other limits; a token presented while the organisation is at its limit is refused (`486`) and is not spent.",
+        "security": [
+          {
+            "apiToken": [
+              "calls:web"
+            ]
+          }
+        ],
+        "servers": [
+          {
+            "url": "/api/v1",
+            "description": "The organisation's own hostname, for example https://office.example.com/api/v1, never the operator address."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WebCallRequest"
+              },
+              "examples": {
+                "flow": {
+                  "summary": "Into a flow, with a marker",
+                  "value": {
+                    "flow": "5b0c3f7e-2a4d-4e0f-9a4b-1c2d3e4f5a6b",
+                    "marker": "order-1234",
+                    "ttl_secs": 30
+                  }
+                },
+                "number": {
+                  "summary": "To a number the organisation's flows claim",
+                  "value": {
+                    "number": "+15550100",
+                    "caller_name": "Website visitor"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The token.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssuedWebCall"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No token, or not a token of this organisation (unknown, revoked, expired, or another organisation's), or a session: this route takes no session.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "unauthorized"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`forbidden`: no credential at all on a changing request, or a request from a browser (an `Origin` header, or a cookie without `X-Requested-With`). `insufficient_scope`: the token lacks `calls:web`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "forbidden",
+                            "insufficient_scope"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The flow is not one of this organisation's, or no published flow of it claims the number.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "not_found"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The flow has no published version (`conflict`), or the organisation has no SIP domain (`no_sip_domain`), so there is nothing for a browser to call.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "conflict",
+                            "no_sip_domain"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The body is refused: not JSON of this shape, neither or both of `flow` and `number`, a number that is not one, a marker or caller name outside its bounds, or a `ttl_secs` outside 10 to 120.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "invalid"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "The organisation has been issued as many tokens as it may in the last minute (`rate_limited`); `Retry-After` says when one frees. Nothing was issued.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "rate_limited"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/web-calls/{id}": {
+      "get": {
+        "summary": "Read what became of a web call",
+        "tags": [
+          "calls"
+        ],
+        "operationId": "get_web_calls_id",
+        "description": "What became of one of the organisation's tokens: whether it is still waiting, expired unused, in progress or ended, the browser's own Call-ID once it was presented, the marker, and the id of the call's record once that is written.",
+        "security": [
+          {
+            "apiToken": [
+              "calls:web"
+            ]
+          }
+        ],
+        "servers": [
+          {
+            "url": "/api/v1",
+            "description": "The organisation's own hostname, for example https://office.example.com/api/v1, never the operator address."
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The id `POST /web-calls` answered with.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebCall"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No token, or not a token of this organisation, or a session: this route takes no session.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "unauthorized"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`forbidden`: a request from a browser. `insufficient_scope`: the token lacks `calls:web`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "forbidden",
+                            "insufficient_scope"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such web call of this organisation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "not_found"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/web-calls": {
+      "post": {
+        "summary": "Ask for a web-call token for an organisation",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "post_operator_organisations_id_web_calls",
+        "description": "As `POST /web-calls`, for an organisation the operator names. The browser is sent to the organisation's first hostname. Needs the `calls:web` scope, which no other scope implies. 409 `no_hostname` when the organisation has none.",
+        "security": [
+          {
+            "operatorToken": [
+              "calls:web"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WebCallRequest"
+              },
+              "example": {
+                "flow": "5b0c3f7e-2a4d-4e0f-9a4b-1c2d3e4f5a6b",
+                "marker": "order-1234",
+                "ttl_secs": 30
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The token.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssuedWebCall"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "429": {
+            "description": "The organisation has been issued as many tokens as it may in the last minute (`rate_limited`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "rate_limited"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/web-calls/{call_id}": {
+      "get": {
+        "summary": "Read what became of a web call",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "get_operator_organisations_id_web_calls_call",
+        "security": [
+          {
+            "operatorToken": [
+              "calls:web"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "call_id",
+            "in": "path",
+            "required": true,
+            "description": "The id the token was issued with.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebCall"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/web-call-limits": {
+      "get": {
+        "summary": "Read an organisation's web-call limits",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "get_operator_organisations_id_web_call_limits",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The organisation's own limits, or the defaults (5 at once, 20 a minute) where none are set.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebCallLimits"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "put": {
+        "summary": "Set an organisation's web-call limits",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "put_operator_organisations_id_web_call_limits",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WebCallLimits"
+              },
+              "example": {
+                "concurrent": 10,
+                "per_minute": 60
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The limits now in force.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebCallLimits"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -5074,12 +5809,12 @@
       "operatorToken": {
         "type": "http",
         "scheme": "bearer",
-        "description": "An operator token (`spbx_op_...`) sent as `Authorization: Bearer`, with no cookie, no `Origin` and no `X-Requested-With`. Each operation names the scope it needs. Scopes: organisations:read, organisations:write, voice-bot:write, trunks:read, trunks:write, trunks:secrets (used beside trunks:write, opens no route of its own), extensions:read, extensions:write, extensions:credentials, numbers:read, numbers:write, flows:write."
+        "description": "An operator token (`spbx_op_...`) sent as `Authorization: Bearer`, with no cookie, no `Origin` and no `X-Requested-With`. Each operation names the scope it needs. Scopes: organisations:read, organisations:write, voice-bot:write, trunks:read, trunks:write, trunks:secrets (used beside trunks:write, opens no route of its own), extensions:read, extensions:write, extensions:credentials, numbers:read, numbers:write, flows:write, calls:web (ask for web-call tokens, which cost the organisation calls)."
       },
       "apiToken": {
         "type": "http",
         "scheme": "bearer",
-        "description": "An organisation's API token (`spbx_...`), issued by an administrator of the organisation at the console's API tokens page, with the scopes it is given: calls:originate (place calls, and read back a call the token placed), flows:read, recordings:read. It is sent as `Authorization: Bearer` from a program: no cookie, no `Origin` and no `X-Requested-With`. It is checked against the organisation whose hostname the request was sent to, so one organisation's token is no token at another's hostname. An operator token is not accepted here."
+        "description": "An organisation's API token (`spbx_...`), issued by an administrator of the organisation at the console's API tokens page, with the scopes it is given: calls:originate (place calls, and read back a call the token placed), calls:web (ask for web-call tokens and read back what became of them), flows:read, recordings:read. It is sent as `Authorization: Bearer` from a program: no cookie, no `Origin` and no `X-Requested-With`. It is checked against the organisation whose hostname the request was sent to, so one organisation's token is no token at another's hostname. An operator token is not accepted here."
       }
     },
     "schemas": {
@@ -8004,6 +8739,200 @@
         "required": [
           "endpoint"
         ]
+      },
+      "WebCallRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A web-call token to ask for: exactly one of `flow` and `number`.",
+        "properties": {
+          "flow": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The id of one of the organisation's flows, entered at its live version."
+          },
+          "number": {
+            "type": "string",
+            "description": "A number one of the organisation's published flows claims, entered as a call to that number is: an optional `+` and up to 32 digits."
+          },
+          "marker": {
+            "type": "string",
+            "description": "The backend's own label for the call: 1 to 64 of letters, digits and `. _ : -`. Kept on the call's record and sent to a voice bot in its brief, at `web_call.marker`."
+          },
+          "caller_name": {
+            "type": "string",
+            "description": "The name the call is shown as, in place of what the browser sends: 1 to 64 characters."
+          },
+          "ttl_secs": {
+            "type": "integer",
+            "description": "How long the token lasts, in seconds: 10 to 120. 30 when left out."
+          }
+        }
+      },
+      "IceServer": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "urls",
+          "username",
+          "credential"
+        ],
+        "properties": {
+          "urls": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "username": {
+            "type": "string"
+          },
+          "credential": {
+            "type": "string"
+          }
+        }
+      },
+      "IssuedWebCall": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "token",
+          "expires_at",
+          "wss_url",
+          "sip_uri",
+          "token_header",
+          "flow",
+          "number",
+          "marker",
+          "ice_servers"
+        ],
+        "description": "A web-call token. `token` is shown here and nowhere else: only its hash is kept.",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "What `GET /web-calls/{id}` is asked with, and what the call's record and a bot's brief name the web call by."
+          },
+          "token": {
+            "type": "string",
+            "description": "`swc_` and 64 hex characters. Single use. Sent by the browser in `token_header` on its INVITE."
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "wss_url": {
+            "type": "string",
+            "description": "Where the browser opens its WebSocket: `wss://` the organisation's hostname and `/sip`."
+          },
+          "sip_uri": {
+            "type": "string",
+            "description": "What the browser calls: `sip:web-call@` and the organisation's SIP domain."
+          },
+          "token_header": {
+            "type": "string",
+            "enum": [
+              "X-Siphon-Web-Call-Token"
+            ]
+          },
+          "flow": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "number": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "marker": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ice_servers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IceServer"
+            },
+            "description": "TURN credentials for the browser's peer connection, tagged `wc-<id>`; empty when this deployment has no relay."
+          }
+        }
+      },
+      "WebCall": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "state",
+          "expires_at",
+          "sip_call_id",
+          "marker",
+          "call_id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "issued",
+              "expired",
+              "in_progress",
+              "ended"
+            ],
+            "description": "`issued`: not yet presented and still valid. `expired`: never presented, past its lifetime. `in_progress`: presented, the call is up. `ended`: the call is over."
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "sip_call_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The browser's own Call-ID, once the token was presented."
+          },
+          "marker": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "call_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The id of the call's record, once it has been written."
+          }
+        }
+      },
+      "WebCallLimits": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "concurrent",
+          "per_minute"
+        ],
+        "properties": {
+          "concurrent": {
+            "type": "integer",
+            "description": "How many web calls the organisation may have up at once: 1 to 1000. 5 until set."
+          },
+          "per_minute": {
+            "type": "integer",
+            "description": "How many web-call tokens it may be issued in a minute: 1 to 6000. 20 until set."
+          }
+        }
       }
     },
     "responses": {

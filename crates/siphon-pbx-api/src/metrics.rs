@@ -526,6 +526,16 @@ fn live_call_metrics(out: &mut String, live: &siphon_pbx_core::live_calls::LiveC
     );
     labelled(
         out,
+        "siphon_pbx_web_calls_refused_total",
+        "counter",
+        "Calls presenting a web-call token that were refused or dropped, by reason.",
+        "reason",
+        live.web_refused
+            .iter()
+            .map(|(reason, count)| (*reason, *count)),
+    );
+    labelled(
+        out,
         "siphon_pbx_call_final_responses_total",
         "counter",
         "Final responses siphon-pbx sent to handed-over calls, by code.",
@@ -751,6 +761,29 @@ mod tests {
             "siphon_pbx_call_final_responses_total{code=\"404\"} 0",
             "siphon_pbx_call_final_responses_total{code=\"other\"} 0",
             "siphon_pbx_flow_steps_unsupported_total{command=\"answer\"} 1",
+        ] {
+            assert!(
+                out.lines().any(|candidate| candidate == line),
+                "missing {line:?} in\n{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn refused_web_calls_are_counted_by_reason_beside_a_zero_for_every_other() {
+        use siphon_pbx_core::live_calls::{LiveCalls, WebCallRefusal};
+        let live = LiveCalls::default();
+        live.web_call_refused(WebCallRefusal::Expired);
+        live.web_call_refused(WebCallRefusal::Expired);
+        live.web_call_refused(WebCallRefusal::OverLimit);
+        let mut out = String::new();
+        live_call_metrics(&mut out, &live.snapshot());
+        for line in [
+            "# TYPE siphon_pbx_web_calls_refused_total counter",
+            "siphon_pbx_web_calls_refused_total{reason=\"expired\"} 2",
+            "siphon_pbx_web_calls_refused_total{reason=\"over_limit\"} 1",
+            "siphon_pbx_web_calls_refused_total{reason=\"used\"} 0",
+            "siphon_pbx_web_calls_refused_total{reason=\"unknown\"} 0",
         ] {
             assert!(
                 out.lines().any(|candidate| candidate == line),

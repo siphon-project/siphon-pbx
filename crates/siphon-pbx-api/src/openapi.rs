@@ -274,7 +274,9 @@ mod tests {
 
     /// The real type each operation's body is read into by its handler.
     fn reader(method: &str, path: &str) -> Option<Reader> {
-        use crate::routes::{extensions, numbers, operator, placed_calls, retention, teams};
+        use crate::routes::{
+            extensions, numbers, operator, placed_calls, retention, teams, web_calls,
+        };
         use siphon_pbx_core::deployment_voice_bot::DeploymentVoiceBotSettings;
         use siphon_pbx_core::ims_lines::NewImsLine;
         use siphon_pbx_core::numbers::NumberEntry;
@@ -350,6 +352,12 @@ mod tests {
                 reads_as::<numbers::ReplaceDefaultFlow>
             }
             ("POST", "/calls") => reads_as::<placed_calls::NewCall>,
+            ("POST", "/web-calls") | ("POST", "/operator/organisations/{id}/web-calls") => {
+                reads_as::<web_calls::NewWebCallRequest>
+            }
+            ("PUT", "/operator/organisations/{id}/web-call-limits") => {
+                reads_as::<siphon_pbx_core::web_calls::Limits>
+            }
             _ => return None,
         };
         Some(read)

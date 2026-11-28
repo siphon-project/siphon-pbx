@@ -113,7 +113,7 @@ pub fn verdict<'a>(asker: &Referrer<'a>) -> Verdict<'a> {
             extension: None,
         } => Verdict::Refuse(NotEntitled::PhoneOfAnotherOrganisation),
         Referrer::Caller {
-            origin: CallerOrigin::Elsewhere,
+            origin: CallerOrigin::Elsewhere | CallerOrigin::WebCall,
             ..
         } => Verdict::Refuse(NotEntitled::NotARegisteredPhone),
         Referrer::Dialled { .. } => Verdict::Refuse(NotEntitled::NotTheCallsOwnCaller),
@@ -185,6 +185,24 @@ mod tests {
                 extension: None,
             }),
             Verdict::Refuse(NotEntitled::PhoneOfAnotherOrganisation)
+        );
+    }
+
+    /// A web call is no registered client, so it picks nothing up, with the registered browser as the control.
+    #[test]
+    fn a_web_call_may_not_pick_up_where_a_registered_browser_may() {
+        let own = ExtensionId::from("202");
+        let asker = |origin| Referrer::Caller {
+            origin,
+            extension: Some(&own),
+        };
+        assert_eq!(
+            verdict(&asker(CallerOrigin::RegisteredBrowser)),
+            Verdict::PickUp(&own)
+        );
+        assert_eq!(
+            verdict(&asker(CallerOrigin::WebCall)),
+            Verdict::Refuse(NotEntitled::NotARegisteredPhone)
         );
     }
 

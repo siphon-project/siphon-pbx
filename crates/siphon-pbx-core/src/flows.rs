@@ -1401,13 +1401,22 @@ pub async fn live_by_id(
 }
 
 pub async fn live_for_number(database: &Database, number: &str) -> Result<Option<LiveFlow>> {
+    let connection = database.get().await?;
+    live_for_number_in(&*connection, number).await
+}
+
+/// [`live_for_number`] on a connection or transaction the caller already holds, for a caller that must not
+/// take a second pooled connection while it holds the first.
+pub async fn live_for_number_in(
+    connection: &impl GenericClient,
+    number: &str,
+) -> Result<Option<LiveFlow>> {
     let canonical = canonical_number(number);
     // A number the block claims is read as a number so both its spellings land in the same block. A
     // dialled number that is not one of those — an extension, a name, anything with a leading zero —
     // reads as nothing, and the block half of the query then matches nothing rather than being skipped,
     // which keeps one query for both.
     let value = NumericNumber::parse(number).map(|number| number.value);
-    let connection = database.get().await?;
     let row = connection
         .query_opt(
             // The two claims a number can match are gathered and then ORDERED, so which one wins is

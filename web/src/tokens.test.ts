@@ -3,11 +3,17 @@ import { expired, LIFETIMES, mcpEndpoint, scopeSummary, TOKEN_SCOPES } from "./t
 
 describe("TOKEN_SCOPES", () => {
   it("offers each scope the server issues, once, and says what each lets a token do", () => {
-    expect(TOKEN_SCOPES.map((each) => each.scope)).toEqual(["flows:read", "calls:originate", "recordings:read"]);
+    expect(TOKEN_SCOPES.map((each) => each.scope)).toEqual([
+      "flows:read",
+      "calls:originate",
+      "recordings:read",
+      "calls:web",
+    ]);
     expect(TOKEN_SCOPES.map((each) => scopeSummary(each.scope))).toEqual([
       "reads flows",
       "places calls",
       "reads recordings",
+      "asks for web-call tokens",
     ]);
   });
 });

@@ -69,6 +69,7 @@ mod secrets;
 mod telephony;
 mod telephony_apply;
 mod voice_bot;
+mod web_call_sweep;
 
 /// The volume the media engine writes recordings onto and this process reads them from.
 ///
@@ -880,11 +881,14 @@ async fn serve(
         cluster_address = ?registration.role.cluster_address,
         "registered this node"
     );
+    // The calls this node had up when it last stopped have no actor now: release them before a call is taken.
+    web_call_sweep::reconcile(&database, &registration.node).await;
     // Claimed once now rather than at the first beat, so a node alone on its database leads from the
     // start. A lease a predecessor still holds (one that stopped without deregistering) is taken at the
     // first beat after it runs out; the sweeps wait for that rather than skipping a period.
     let leading = claim_lease(&database, &registration, false).await;
     let heartbeat = tokio::spawn(beat(database.clone(), registration.clone(), leading));
+    let web_call_sweeping = web_call_sweep::sweep(database.clone(), registration.clone());
     // Asked for by every trunk write and by every ownership beat that changed what this node serves,
     // answered by a task of its own started once the admin API is known (below). A nudge raised before
     // then is kept, so the first beat's is answered when that task starts.
@@ -1491,6 +1495,7 @@ async fn serve(
         serving_xcap.abort();
     }
     heartbeat.abort();
+    web_call_sweeping.abort();
     if let Some(owning_trunks) = owning_trunks {
         owning_trunks.abort();
     }

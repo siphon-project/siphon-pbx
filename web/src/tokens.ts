@@ -7,6 +7,7 @@ export const TOKEN_SCOPES: { scope: ApiTokenScope; label: string }[] = [
   { scope: "flows:read", label: "Read call flows through MCP" },
   { scope: "calls:originate", label: "Place calls to a voice bot or an extension (POST /api/v1/calls)" },
   { scope: "recordings:read", label: "List recordings and download their audio (GET /api/v1/recordings)" },
+  { scope: "calls:web", label: "Ask for web-call tokens that let a browser call into a flow (POST /api/v1/web-calls)" },
 ];
 
 /** What one of a token's scopes lets it do, in a few words for its row in the list. */
@@ -18,6 +19,8 @@ export function scopeSummary(scope: ApiTokenScope): string {
       return "places calls";
     case "recordings:read":
       return "reads recordings";
+    case "calls:web":
+      return "asks for web-call tokens";
   }
 }
 

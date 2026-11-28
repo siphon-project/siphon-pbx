@@ -1203,7 +1203,7 @@ export interface TrunkHealth {
 }
 
 /** What an API token may do. */
-export type ApiTokenScope = "flows:read" | "calls:originate" | "recordings:read";
+export type ApiTokenScope = "flows:read" | "calls:originate" | "recordings:read" | "calls:web";
 
 /** An API token as the list shows it: never the token itself. */
 export interface ApiToken {
@@ -1245,7 +1245,8 @@ export type OperatorTokenScope =
   | "extensions:credentials"
   | "numbers:read"
   | "numbers:write"
-  | "flows:write";
+  | "flows:write"
+  | "calls:web";
 
 /** An operator token as the list shows it: never the token itself. It acts as the operator who issued it. */
 export interface OperatorToken {

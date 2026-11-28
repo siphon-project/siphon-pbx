@@ -157,6 +157,13 @@ pub struct SessionBrief {
     /// What the bot is on this session for: serving a caller, or consulting a destination on a caller's
     /// behalf. Always sent, because the two are answered with different reports.
     pub kind: SessionKind,
+    /// The web-call token the call came in on, with the backend's own marker: how a bot behind a button on
+    /// the organisation's site knows which order or ticket the visitor is calling about. Left out, never
+    /// sent as `null`, of every other call, and at the top level rather than in `context`, which is left out
+    /// for a bot set to `none`: it says nothing of whose call it is, only which one. Added within
+    /// `CONTEXT_VERSION` 1 as an optional field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web_call: Option<crate::calls::WebCallRef>,
     /// On a consult, what the bot that asked for the transfer said the call is about, for this bot to tell
     /// the destination. Left out of every other brief.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -726,6 +733,7 @@ mod tests {
             ),
             context: None,
             kind: SessionKind::Call,
+            web_call: None,
             summary: None,
         }
     }
@@ -1199,6 +1207,7 @@ mod tests {
             ),
             context: None,
             kind: SessionKind::Call,
+            web_call: None,
             summary: None,
         };
         let json = serde_json::to_value(&brief).expect("serialize");
@@ -1210,6 +1219,44 @@ mod tests {
         assert_eq!(json["options"][0]["option"], "sales");
         // The control: one that was written is carried.
         assert_eq!(json["options"][1]["means"], "something they already have");
+    }
+
+    #[test]
+    fn a_web_call_is_named_at_the_top_of_the_brief_and_left_out_of_every_other() {
+        // Positive control first: the call that came in on a token says which one, and what the backend
+        // called it, beside `context` rather than inside it.
+        let web = SessionBrief {
+            web_call: Some(crate::calls::WebCallRef {
+                id: "5a7c1d3e-0000-4000-8000-000000000001".to_owned(),
+                marker: Some("order-77".to_owned()),
+            }),
+            ..brief()
+        };
+        let json = serde_json::to_value(&web).expect("serialize");
+        assert_eq!(
+            json["web_call"]["id"],
+            "5a7c1d3e-0000-4000-8000-000000000001"
+        );
+        assert_eq!(json["web_call"]["marker"], "order-77");
+        assert!(json.get("context").is_none(), "context is a bot setting");
+        // A token with no marker names no marker, rather than a null.
+        let unmarked = SessionBrief {
+            web_call: Some(crate::calls::WebCallRef {
+                id: "5a7c1d3e-0000-4000-8000-000000000001".to_owned(),
+                marker: None,
+            }),
+            ..brief()
+        };
+        let json = serde_json::to_value(&unmarked).expect("serialize");
+        assert!(
+            json["web_call"].get("marker").is_none(),
+            "{}",
+            json["web_call"]
+        );
+        // The brief of any other call has no such field at all, so a bot written before it is unaffected.
+        let json = serde_json::to_value(brief()).expect("serialize");
+        assert!(json.get("web_call").is_none(), "{json}");
+        assert_eq!(crate::call_context::CONTEXT_VERSION, 1);
     }
 
     #[test]

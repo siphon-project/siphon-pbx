@@ -4203,6 +4203,7 @@ async fn a_call_carries_the_facts_it_kept_and_null_for_the_ones_it_did_not() {
                 direction: Some(FlowDirection::Inbound),
                 caller_withheld: Some(false),
                 inbound_trunk: None,
+                web_call: None,
                 voice_bots: vec![VoiceBotVisit {
                     bot: siphon_pbx_flow::ids::VoiceBotId::from("front-desk"),
                     report: Some(BotReport::Transferred {
@@ -13318,6 +13319,7 @@ fn open_a_session(
             ),
             context: None,
             kind: siphon_pbx_core::voice_sessions::SessionKind::Call,
+            web_call: None,
             summary: None,
         },
     )
@@ -13348,6 +13350,7 @@ fn open_a_consult(
             ),
             context: None,
             kind: siphon_pbx_core::voice_sessions::SessionKind::Consult,
+            web_call: None,
             summary: Some("wants to change an order".to_owned()),
         },
     )
@@ -13386,6 +13389,7 @@ async fn open_a_session_with_context(
             audio: siphon_pbx_core::voice_bot_audio::effective(reached.media, &reached.audio),
             context: Some(context),
             kind: siphon_pbx_core::voice_sessions::SessionKind::Call,
+            web_call: None,
             summary: None,
         },
     )
@@ -14081,6 +14085,7 @@ fn open_a_preparing_session(
             ),
             context: None,
             kind: siphon_pbx_core::voice_sessions::SessionKind::Call,
+            web_call: None,
             summary: None,
         },
     )
@@ -14497,6 +14502,7 @@ async fn a_consult_brief_is_the_shape_published_for_bot_authors() {
             ),
             context: Some(context),
             kind: siphon_pbx_core::voice_sessions::SessionKind::Consult,
+            web_call: None,
             summary: Some("wants to change an order".to_owned()),
         },
     );
@@ -15850,7 +15856,7 @@ async fn a_member_is_refused_every_route_that_is_not_opted_in_while_an_administr
         refused += 1;
     }
     assert!(refused > 90, "only {refused} routes were swept");
-    assert_eq!(token_only, 2, "both of a program's routes were swept");
+    assert_eq!(token_only, 4, "every route of a program's was swept");
 
     // The routes a member is let into, and their own account's, never answer admin_only.
     for (method, path) in &routes {
@@ -20063,6 +20069,7 @@ async fn a_members_call_log_is_the_shape_the_web_app_reads() {
                 direction: Some(siphon_pbx_flow::model::FlowDirection::Inbound),
                 caller_withheld: Some(true),
                 inbound_trunk: None,
+                web_call: None,
                 voice_bots: vec![siphon_pbx_flow::executor::VoiceBotVisit {
                     bot: siphon_pbx_flow::ids::VoiceBotId::from("front-desk"),
                     report: Some(siphon_pbx_flow::executor::BotReport::Failed {
@@ -24118,7 +24125,7 @@ async fn operator_token(operator: &mut App, name: &str, scopes: &[&str]) -> (Str
 }
 
 /// Every scope an operator token can carry.
-const EVERY_OPERATOR_SCOPE: [&str; 12] = [
+const EVERY_OPERATOR_SCOPE: [&str; 13] = [
     "organisations:read",
     "organisations:write",
     "voice-bot:write",
@@ -24131,6 +24138,7 @@ const EVERY_OPERATOR_SCOPE: [&str; 12] = [
     "numbers:read",
     "numbers:write",
     "flows:write",
+    "calls:web",
 ];
 
 /// The operator audit log's entries for `action`, newest first.
@@ -37511,6 +37519,46 @@ async fn every_answer_of_an_operator_route_fits_the_schema_the_document_gives_it
         200,
     )
     .await;
+    // A web call: a token for the number the default flow now claims, what became of it, and the
+    // organisation's limits on them.
+    let issued = api
+        .call(
+            &mut operator,
+            "POST",
+            &format!("{by_id}/web-calls"),
+            &me,
+            Some(json!({ "number": "+15550123", "marker": "walk-1" })),
+            201,
+        )
+        .await;
+    let web_call = issued.body["id"].as_str().expect("id").to_owned();
+    api.call(
+        &mut operator,
+        "GET",
+        &format!("{by_id}/web-calls/{{call_id}}"),
+        &[("id", &id), ("call_id", &web_call)],
+        None,
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "GET",
+        &format!("{by_id}/web-call-limits"),
+        &me,
+        None,
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "PUT",
+        &format!("{by_id}/web-call-limits"),
+        &me,
+        Some(json!({ "concurrent": 8, "per_minute": 40 })),
+        200,
+    )
+    .await;
     api.call(
         &mut operator,
         "DELETE",
@@ -37781,7 +37829,7 @@ async fn every_operation_of_the_document_is_a_route_the_router_serves_with_that_
         );
         organisation_walked += 1;
     }
-    assert_eq!(organisation_walked, 1);
+    assert_eq!(organisation_walked, 3);
     // The positive control: a method the router does not serve on a documented path is not a route.
     let absent = operator
         .as_a_program("PATCH", "/api/v1/operator/organisations", &token, None)
@@ -38035,7 +38083,12 @@ async fn an_organisation_token_route_needs_exactly_the_scope_its_table_row_names
     let (_operator, office) = onboard(&test).await;
     let mut office = office.placing_calls(Arc::new(RecordingPlacer::default()));
     let bot = a_voice_bot(&mut office, "Assistant").await;
-    let scopes = ["flows:read", "calls:originate", "recordings:read"];
+    let scopes = [
+        "flows:read",
+        "calls:originate",
+        "recordings:read",
+        "calls:web",
+    ];
     let body = json!({ "to": "+15550100", "destination": { "voice_bot": bot } });
 
     // The table is read from the router's own source too: every row is a route it mounts with that method.
@@ -39447,4 +39500,715 @@ async fn the_translators_and_spoken_languages_are_the_shape_the_web_app_reads() 
         "web/src/api/translators.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
     );
     test.finish().await.expect("cleanup");
+}
+
+// ── web-call tokens ──────────────────────────────────────────────────────────────────────────────────────
+
+mod web_calls {
+    use super::*;
+
+    const WEB_CALL_SCOPE: &str = "calls:web";
+
+    /// The office, a published flow that claims +15550100, a TURN relay on a live node, an SIP domain for the
+    /// organisation, and a token of the office holding `calls:web`.
+    struct Fixture {
+        test: TestDatabase,
+        operator: App,
+        office: App,
+        office_id: String,
+        flow: String,
+        token: String,
+    }
+
+    async fn fixture() -> Fixture {
+        let test = TestDatabase::migrated().await.expect("test database");
+        let (mut operator, office) = onboard(&test).await;
+        let office_id = organisation_id(&mut operator, "office.test").await;
+        let set = operator
+            .json(
+                "PUT",
+                &format!("/api/v1/operator/organisations/{office_id}/sip-domain"),
+                json!({ "sip_domain": "phones.office.test" }),
+            )
+            .await;
+        assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+        register_node_with_relay(&test, "node-a", &["turn:192.0.2.10:3478"]).await;
+        let mut office = office;
+        let flow = publish_line(&mut office, "Web line", &["+15550100"]).await;
+        let token = token_with(&mut office, "Website", json!([WEB_CALL_SCOPE])).await;
+        Fixture {
+            test,
+            operator,
+            office,
+            office_id,
+            flow,
+            token,
+        }
+    }
+
+    async fn ask(app: &mut App, token: Option<&str>, body: Value) -> Reply {
+        app.as_a_backend("POST", "/api/v1/web-calls", token, Some(body))
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_token_with_calls_web_gets_a_token_for_its_own_flow_with_everything_the_browser_needs()
+     {
+        let mut world = fixture().await;
+        let flow = world.flow.clone();
+        world.office = world
+            .office
+            .with_a_turn_relay("a-secret-the-relay-shares", 3600);
+        let issued = ask(
+            &mut world.office,
+            Some(&world.token),
+            json!({ "flow": flow, "marker": "order-1234", "caller_name": "Ada", "ttl_secs": 45 }),
+        )
+        .await;
+        assert_eq!(issued.status, StatusCode::CREATED, "{}", issued.body);
+        assert_eq!(issued.cache_control.as_deref(), Some("no-store"));
+        let token = issued.body["token"].as_str().expect("token");
+        assert!(token.starts_with("swc_") && token.len() == 68, "{token}");
+        assert!(token[4..].bytes().all(|byte| byte.is_ascii_hexdigit()));
+        let id = issued.body["id"].as_str().expect("id").to_owned();
+        assert!(siphon_pbx_core::is_uuid(&id), "{id}");
+        // The test deployment is reached over plain HTTP, so a browser is sent to `ws://`; the secure case is
+        // `routes::web_calls::tests`.
+        assert_eq!(issued.body["wss_url"], "ws://office.test/sip");
+        assert_eq!(issued.body["sip_uri"], "sip:web-call@phones.office.test");
+        assert_eq!(issued.body["token_header"], "X-Siphon-Web-Call-Token");
+        assert_eq!(issued.body["flow"], json!(flow));
+        assert_eq!(issued.body["number"], Value::Null);
+        assert_eq!(issued.body["marker"], "order-1234");
+        // The lifetime asked for, from now.
+        let expires: jiff::Timestamp = issued.body["expires_at"].as_str().unwrap().parse().unwrap();
+        let wait = expires.as_second() - jiff::Timestamp::now().as_second();
+        assert!((40..=46).contains(&wait), "{wait}");
+        // TURN credentials for this web call: the user is `<expiry>:wc-<id>` and the credential is the
+        // relay's HMAC of it, so it works only against the secret the relay shares.
+        let servers = issued.body["ice_servers"].as_array().expect("ice servers");
+        assert_eq!(servers.len(), 1, "{servers:?}");
+        assert_eq!(servers[0]["urls"], json!(["turn:192.0.2.10:3478"]));
+        let username = servers[0]["username"].as_str().expect("username");
+        let (expiry, tag) = username.split_once(':').expect("expiry:tag");
+        assert_eq!(tag, format!("wc-{id}"));
+        assert!(expiry.parse::<u64>().is_ok(), "{username}");
+        let secret =
+            siphon_pbx_core::turn_credentials::TurnSecret::new("a-secret-the-relay-shares")
+                .unwrap();
+        let expected = siphon_pbx_core::turn_credentials::credential_for(
+            &secret,
+            expiry.parse().unwrap(),
+            tag,
+        );
+        assert_eq!(servers[0]["credential"], json!(expected.credential));
+        // Audited under the token's own name, as a call placed through the API is.
+        let log = world.office.get("/api/v1/audit?limit=1").await;
+        assert_eq!(log.body[0]["action"], "web_call.issued", "{}", log.body);
+        assert_eq!(log.body[0]["token"], "Website");
+        assert!(
+            log.body[0]["subject"]
+                .as_str()
+                .unwrap()
+                .contains("order-1234"),
+            "{}",
+            log.body
+        );
+        // What became of it: waiting to be presented.
+        let read = world
+            .office
+            .as_a_backend(
+                "GET",
+                &format!("/api/v1/web-calls/{id}"),
+                Some(&world.token),
+                None,
+            )
+            .await;
+        assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+        assert_eq!(read.cache_control.as_deref(), Some("no-store"));
+        assert_eq!(read.body["state"], "issued");
+        assert_eq!(read.body["marker"], "order-1234");
+        assert_eq!(read.body["sip_call_id"], Value::Null);
+        assert_eq!(read.body["call_id"], Value::Null);
+        // By number: the flow that claims it, with the default lifetime and no ICE entry minted for nothing.
+        let by_number = ask(
+            &mut world.office,
+            Some(&world.token),
+            json!({ "number": "+15550100" }),
+        )
+        .await;
+        assert_eq!(by_number.status, StatusCode::CREATED, "{}", by_number.body);
+        assert_eq!(by_number.body["number"], "+15550100");
+        assert_eq!(by_number.body["flow"], Value::Null);
+        let default_wait = by_number.body["expires_at"]
+            .as_str()
+            .unwrap()
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .as_second()
+            - jiff::Timestamp::now().as_second();
+        assert!((25..=31).contains(&default_wait), "{default_wait}");
+        world.test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn without_a_relay_the_ice_servers_are_empty_and_the_token_is_still_issued() {
+        let mut world = fixture().await;
+        let flow = world.flow.clone();
+        let issued = ask(
+            &mut world.office,
+            Some(&world.token),
+            json!({ "flow": flow }),
+        )
+        .await;
+        assert_eq!(issued.status, StatusCode::CREATED, "{}", issued.body);
+        assert_eq!(issued.body["ice_servers"], json!([]));
+        world.test.finish().await.expect("cleanup");
+    }
+
+    /// Every refusal, each beside the success it is a refusal of.
+    #[tokio::test]
+    async fn the_routes_refuse_what_is_not_a_calls_web_token_of_this_organisation_and_each_refusal_has_its_control()
+     {
+        let mut world = fixture().await;
+        let flow = world.flow.clone();
+        let good = json!({ "flow": flow });
+        let control = ask(&mut world.office, Some(&world.token), good.clone()).await;
+        assert_eq!(control.status, StatusCode::CREATED, "{}", control.body);
+
+        // No credential at all on a changing request is `forbidden`, as for `POST /calls`; a read with none is 401.
+        let anonymous = ask(&mut world.office, None, good.clone()).await;
+        assert_eq!(
+            anonymous.status,
+            StatusCode::FORBIDDEN,
+            "{}",
+            anonymous.body
+        );
+        let anonymous_read = world
+            .office
+            .as_a_backend(
+                "GET",
+                "/api/v1/web-calls/00000000-0000-4000-8000-000000000000",
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(
+            anonymous_read.status,
+            StatusCode::UNAUTHORIZED,
+            "{}",
+            anonymous_read.body
+        );
+        // 401: a token that is nobody's, an operator token, another organisation's token.
+        let (mut other, other_id) =
+            onboard_other(&mut world.operator, "other.test", "other@example.com").await;
+        let their_domain = world
+            .operator
+            .json(
+                "PUT",
+                &format!("/api/v1/operator/organisations/{other_id}/sip-domain"),
+                json!({ "sip_domain": "phones.other.test" }),
+            )
+            .await;
+        assert_eq!(their_domain.status, StatusCode::OK, "{}", their_domain.body);
+        let theirs = token_with(&mut other, "Theirs", json!([WEB_CALL_SCOPE])).await;
+        let (provisioning, _) =
+            operator_token(&mut world.operator, "Provisioning", &["calls:web"]).await;
+        for (what, presented) in [
+            ("a token nobody issued", Some("spbx_0000")),
+            ("another organisation's token", Some(theirs.as_str())),
+            ("an operator token", Some(provisioning.as_str())),
+        ] {
+            let reply = ask(&mut world.office, presented, good.clone()).await;
+            assert_eq!(
+                reply.status,
+                StatusCode::UNAUTHORIZED,
+                "{what}: {}",
+                reply.body
+            );
+        }
+        // 403: a token of this organisation without the scope, and a request carrying an Origin.
+        let originating =
+            token_with(&mut world.office, "Dialler", json!(["calls:originate"])).await;
+        let missing = ask(&mut world.office, Some(&originating), good.clone()).await;
+        assert_eq!(missing.status, StatusCode::FORBIDDEN, "{}", missing.body);
+        assert_eq!(error_code(&missing), "insufficient_scope");
+        let read_missing = world
+            .office
+            .as_a_backend(
+                "GET",
+                "/api/v1/web-calls/00000000-0000-4000-8000-000000000000",
+                Some(&originating),
+                None,
+            )
+            .await;
+        assert_eq!(
+            read_missing.status,
+            StatusCode::FORBIDDEN,
+            "{}",
+            read_missing.body
+        );
+        let request = world
+            .office
+            .builder("POST", "/api/v1/web-calls")
+            .header(header::AUTHORIZATION, format!("Bearer {}", world.token))
+            .header(header::ORIGIN, "https://attacker.test")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(good.to_string()))
+            .unwrap();
+        let from_a_browser = world.office.send(request).await;
+        assert_eq!(
+            from_a_browser.status,
+            StatusCode::FORBIDDEN,
+            "{}",
+            from_a_browser.body
+        );
+        // And the originating token is exactly as good for placing calls as it ever was (it is the scope that
+        // differs): the same token is refused here and accepted there.
+        assert_ne!(
+            world
+                .office
+                .as_a_backend(
+                    "GET",
+                    "/api/v1/calls/00000000-0000-4000-8000-000000000000",
+                    Some(&originating),
+                    None
+                )
+                .await
+                .status,
+            StatusCode::FORBIDDEN
+        );
+
+        // 422: the body is not a request for one target, or a value is outside its bounds.
+        let bad = [
+            ("neither a flow nor a number", json!({})),
+            ("both", json!({ "flow": flow, "number": "+15550100" })),
+            ("a flow that is not an id", json!({ "flow": "main-line" })),
+            ("a number that is not one", json!({ "number": "call me" })),
+            (
+                "a marker with a space",
+                json!({ "flow": flow, "marker": "has space" }),
+            ),
+            (
+                "a marker of 65 characters",
+                json!({ "flow": flow, "marker": "a".repeat(65) }),
+            ),
+            ("a ttl of 9", json!({ "flow": flow, "ttl_secs": 9 })),
+            ("a ttl of 121", json!({ "flow": flow, "ttl_secs": 121 })),
+            (
+                "a blank caller name",
+                json!({ "flow": flow, "caller_name": "  " }),
+            ),
+            (
+                "a field it has no use for",
+                json!({ "flow": flow, "from": "+15550101" }),
+            ),
+        ];
+        for (what, body) in bad {
+            let reply = ask(&mut world.office, Some(&world.token), body).await;
+            assert_eq!(
+                reply.status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{what}: {}",
+                reply.body
+            );
+        }
+        // The edges of the same bounds are accepted.
+        for body in [
+            json!({ "flow": flow, "ttl_secs": 10 }),
+            json!({ "flow": flow, "ttl_secs": 120 }),
+            json!({ "flow": flow, "marker": "a".repeat(64) }),
+            json!({ "flow": flow, "marker": "A.b_c:d-9" }),
+        ] {
+            let reply = ask(&mut world.office, Some(&world.token), body.clone()).await;
+            assert_eq!(reply.status, StatusCode::CREATED, "{body}: {}", reply.body);
+        }
+
+        // 404: a flow that is not this organisation's, one that does not exist, a number nobody claims.
+        let their_flow = publish_line(&mut other, "Their line", &[]).await;
+        for (what, body) in [
+            ("another organisation's flow", json!({ "flow": their_flow })),
+            (
+                "a flow that does not exist",
+                json!({ "flow": "00000000-0000-4000-8000-000000000000" }),
+            ),
+            ("a number no flow claims", json!({ "number": "+15559999" })),
+        ] {
+            let reply = ask(&mut world.office, Some(&world.token), body).await;
+            assert_eq!(
+                reply.status,
+                StatusCode::NOT_FOUND,
+                "{what}: {}",
+                reply.body
+            );
+        }
+        // 409: a flow with no published version.
+        let draft = create_flow(&mut world.office, "Draft", "inbound").await;
+        let unpublished = ask(
+            &mut world.office,
+            Some(&world.token),
+            json!({ "flow": draft }),
+        )
+        .await;
+        assert_eq!(
+            unpublished.status,
+            StatusCode::CONFLICT,
+            "{}",
+            unpublished.body
+        );
+        // 404 on reading what is not this organisation's: another organisation's web call, and one unknown.
+        let theirs_flow = their_flow.clone();
+        let their_call = ask(&mut other, Some(&theirs), json!({ "flow": theirs_flow })).await;
+        assert_eq!(
+            their_call.status,
+            StatusCode::CREATED,
+            "{}",
+            their_call.body
+        );
+        let their_id = their_call.body["id"].as_str().unwrap().to_owned();
+        for id in [
+            their_id.as_str(),
+            "00000000-0000-4000-8000-000000000000",
+            "not-an-id",
+        ] {
+            let reply = world
+                .office
+                .as_a_backend(
+                    "GET",
+                    &format!("/api/v1/web-calls/{id}"),
+                    Some(&world.token),
+                    None,
+                )
+                .await;
+            assert_eq!(reply.status, StatusCode::NOT_FOUND, "{id}: {}", reply.body);
+        }
+        // The control for the last: their own token reads it.
+        let own = other
+            .as_a_backend(
+                "GET",
+                &format!("/api/v1/web-calls/{their_id}"),
+                Some(&theirs),
+                None,
+            )
+            .await;
+        assert_eq!(own.status, StatusCode::OK, "{}", own.body);
+        world.test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn an_organisation_with_no_sip_domain_is_told_so_and_issued_nothing() {
+        let test = TestDatabase::migrated().await.expect("test database");
+        let (mut operator, office) = onboard(&test).await;
+        let mut office = office;
+        let flow = publish_line(&mut office, "Web line", &["+15550100"]).await;
+        let token = token_with(&mut office, "Website", json!([WEB_CALL_SCOPE])).await;
+        let without = ask(&mut office, Some(&token), json!({ "flow": flow })).await;
+        assert_eq!(without.status, StatusCode::CONFLICT, "{}", without.body);
+        assert_eq!(error_code(&without), "no_sip_domain");
+        // The control: give it one, and the same request is issued.
+        let office_id = organisation_id(&mut operator, "office.test").await;
+        let set = operator
+            .json(
+                "PUT",
+                &format!("/api/v1/operator/organisations/{office_id}/sip-domain"),
+                json!({ "sip_domain": "phones.office.test" }),
+            )
+            .await;
+        assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+        let with = ask(&mut office, Some(&token), json!({ "flow": flow })).await;
+        assert_eq!(with.status, StatusCode::CREATED, "{}", with.body);
+        test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn the_per_minute_limit_answers_429_with_a_wait_until_an_operator_raises_it() {
+        let mut world = fixture().await;
+        let flow = world.flow.clone();
+        let limits_path = format!(
+            "/api/v1/operator/organisations/{}/web-call-limits",
+            world.office_id
+        );
+        let default = world.operator.get(&limits_path).await;
+        assert_eq!(default.status, StatusCode::OK, "{}", default.body);
+        assert_eq!(default.body, json!({ "concurrent": 5, "per_minute": 20 }));
+        let set = world
+            .operator
+            .json(
+                "PUT",
+                &limits_path,
+                json!({ "concurrent": 5, "per_minute": 2 }),
+            )
+            .await;
+        assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+        for _ in 0..2 {
+            let reply = ask(
+                &mut world.office,
+                Some(&world.token),
+                json!({ "flow": flow }),
+            )
+            .await;
+            assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+        }
+        let refused = ask(
+            &mut world.office,
+            Some(&world.token),
+            json!({ "flow": flow }),
+        )
+        .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "{}",
+            refused.body
+        );
+        assert_eq!(error_code(&refused), "rate_limited");
+        let wait: u64 = refused
+            .headers
+            .get(header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse().ok())
+            .expect("Retry-After");
+        assert!((1..=60).contains(&wait), "{wait}");
+        // Raised, the same ask goes through.
+        let raised = world
+            .operator
+            .json(
+                "PUT",
+                &limits_path,
+                json!({ "concurrent": 5, "per_minute": 3 }),
+            )
+            .await;
+        assert_eq!(raised.status, StatusCode::OK, "{}", raised.body);
+        let again = ask(
+            &mut world.office,
+            Some(&world.token),
+            json!({ "flow": flow }),
+        )
+        .await;
+        assert_eq!(again.status, StatusCode::CREATED, "{}", again.body);
+        // The operator's change is in the organisation's audit log.
+        let log = world.office.get("/api/v1/audit?limit=20").await;
+        assert!(
+            log.body
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["action"] == "web_call_limits.changed"),
+            "{}",
+            log.body
+        );
+        world.test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn an_operator_asks_for_a_token_for_an_organisation_and_sets_its_limits_within_the_scopes_it_holds()
+     {
+        let mut world = fixture().await;
+        let flow = world.flow.clone();
+        let base = format!("/api/v1/operator/organisations/{}", world.office_id);
+        let (calls, _) = operator_token(&mut world.operator, "Calls", &["calls:web"]).await;
+        let (read, _) =
+            operator_token(&mut world.operator, "Reader", &["organisations:read"]).await;
+        let (write, _) =
+            operator_token(&mut world.operator, "Writer", &["organisations:write"]).await;
+
+        // The console and a calls:web token both ask; the browser is sent to the organisation's hostname.
+        let from_console = world
+            .operator
+            .json(
+                "POST",
+                &format!("{base}/web-calls"),
+                json!({ "flow": flow, "marker": "from-ops" }),
+            )
+            .await;
+        assert_eq!(
+            from_console.status,
+            StatusCode::CREATED,
+            "{}",
+            from_console.body
+        );
+        assert_eq!(from_console.body["wss_url"], "ws://office.test/sip");
+        assert_eq!(
+            from_console.body["sip_uri"],
+            "sip:web-call@phones.office.test"
+        );
+        assert_eq!(
+            from_console.body["ice_servers"],
+            json!([]),
+            "this server has no relay"
+        );
+        let from_token = world
+            .operator
+            .as_a_program(
+                "POST",
+                &format!("{base}/web-calls"),
+                &calls,
+                Some(json!({ "number": "+15550100" })),
+            )
+            .await;
+        assert_eq!(
+            from_token.status,
+            StatusCode::CREATED,
+            "{}",
+            from_token.body
+        );
+        // Other operator scopes do not open it, and calls:web opens nothing else of the organisation.
+        for token in [&read, &write] {
+            let refused = world
+                .operator
+                .as_a_program(
+                    "POST",
+                    &format!("{base}/web-calls"),
+                    token,
+                    Some(json!({ "flow": flow })),
+                )
+                .await;
+            assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+        }
+        for (method, path) in [
+            ("GET", format!("{base}/web-call-limits")),
+            ("GET", base.clone()),
+        ] {
+            let refused = world
+                .operator
+                .as_a_program(method, &path, &calls, None)
+                .await;
+            assert_eq!(
+                refused.status,
+                StatusCode::FORBIDDEN,
+                "{path}: {}",
+                refused.body
+            );
+        }
+        let refused_put = world
+            .operator
+            .as_a_program(
+                "PUT",
+                &format!("{base}/web-call-limits"),
+                &calls,
+                Some(json!({ "concurrent": 9, "per_minute": 9 })),
+            )
+            .await;
+        assert_eq!(
+            refused_put.status,
+            StatusCode::FORBIDDEN,
+            "{}",
+            refused_put.body
+        );
+
+        // Read back what became of the one just issued, through the console and with the scope.
+        let id = from_console.body["id"].as_str().unwrap().to_owned();
+        for reply in [
+            world.operator.get(&format!("{base}/web-calls/{id}")).await,
+            world
+                .operator
+                .as_a_program("GET", &format!("{base}/web-calls/{id}"), &calls, None)
+                .await,
+        ] {
+            assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+            assert_eq!(reply.body["state"], "issued");
+            assert_eq!(reply.body["marker"], "from-ops");
+        }
+        let missing = world
+            .operator
+            .get(&format!(
+                "{base}/web-calls/00000000-0000-4000-8000-000000000000"
+            ))
+            .await;
+        assert_eq!(missing.status, StatusCode::NOT_FOUND);
+
+        // The limits: read with organisations:read, set with organisations:write, and bounded.
+        let read_limits = world
+            .operator
+            .as_a_program("GET", &format!("{base}/web-call-limits"), &read, None)
+            .await;
+        assert_eq!(read_limits.status, StatusCode::OK, "{}", read_limits.body);
+        let set_limits = world
+            .operator
+            .as_a_program(
+                "PUT",
+                &format!("{base}/web-call-limits"),
+                &write,
+                Some(json!({ "concurrent": 9, "per_minute": 90 })),
+            )
+            .await;
+        assert_eq!(set_limits.status, StatusCode::OK, "{}", set_limits.body);
+        assert_eq!(
+            set_limits.body,
+            json!({ "concurrent": 9, "per_minute": 90 })
+        );
+        for bad in [
+            json!({ "concurrent": 0, "per_minute": 10 }),
+            json!({ "concurrent": 10, "per_minute": 6001 }),
+            json!({ "concurrent": 10 }),
+            json!({ "concurrent": 10, "per_minute": 10, "walked_by_a_test": true }),
+        ] {
+            let reply = world
+                .operator
+                .json("PUT", &format!("{base}/web-call-limits"), bad.clone())
+                .await;
+            assert!(
+                reply.status == StatusCode::UNPROCESSABLE_ENTITY
+                    || reply.status == StatusCode::BAD_REQUEST,
+                "{bad}: {} {}",
+                reply.status,
+                reply.body
+            );
+        }
+        let unchanged = world.operator.get(&format!("{base}/web-call-limits")).await;
+        assert_eq!(unchanged.body, json!({ "concurrent": 9, "per_minute": 90 }));
+        // An organisation that does not exist.
+        let nobody = world
+            .operator
+            .get("/api/v1/operator/organisations/00000000-0000-4000-8000-000000000000/web-call-limits")
+            .await;
+        assert_eq!(nobody.status, StatusCode::NOT_FOUND);
+        // The operator's ask is audited in the organisation's log, as the operator.
+        let log = world.office.get("/api/v1/audit?limit=30").await;
+        assert!(
+            log.body
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["action"] == "web_call.issued"
+                    && entry["actor_kind"] == "operator"),
+            "{}",
+            log.body
+        );
+        world.test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn an_organisation_with_no_hostname_cannot_be_given_a_token_by_an_operator() {
+        let test = TestDatabase::migrated().await.expect("test database");
+        let (mut operator, _office) = onboard(&test).await;
+        let created = operator
+            .json(
+                "POST",
+                "/api/v1/operator/organisations",
+                json!({ "name": "No Address", "time_zone": "Europe/Amsterdam", "dialling_plan": a_plan() }),
+            )
+            .await;
+        assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+        let id = created.body["id"].as_str().unwrap().to_owned();
+        operator
+            .json(
+                "PUT",
+                &format!("/api/v1/operator/organisations/{id}/sip-domain"),
+                json!({ "sip_domain": "phones.example.test" }),
+            )
+            .await;
+        // A flow of this organisation: the operator makes one by the console's own route is not available, so
+        // the target is a number it owns no flow for; the host is checked before the target either way.
+        let refused = operator
+            .json(
+                "POST",
+                &format!("/api/v1/operator/organisations/{id}/web-calls"),
+                json!({ "number": "+15550100" }),
+            )
+            .await;
+        assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+        assert_eq!(error_code(&refused), "no_hostname");
+        test.finish().await.expect("cleanup");
+    }
 }

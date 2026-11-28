@@ -1832,7 +1832,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
             89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
-            108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
+            108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
         ]
     );
     drop(connection);
@@ -3903,7 +3903,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
                 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
                 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
-                108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
+                108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
             ]
         );
     }
@@ -29520,6 +29520,7 @@ async fn a_call_keeps_the_facts_a_recordings_receiver_needs_and_reads_each_back(
                 report: None,
             },
         ],
+        web_call: None,
         recorded_parts: 0,
     };
     calls::record(
@@ -29570,6 +29571,7 @@ async fn a_call_keeps_the_facts_a_recordings_receiver_needs_and_reads_each_back(
         caller_withheld: Some(false),
         inbound_trunk: None,
         voice_bots: Vec::new(),
+        web_call: None,
         recorded_parts: 0,
     };
     calls::record(
@@ -41763,6 +41765,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
         report.applied,
         vec![
             105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
+            122,
         ]
     );
     drop(connection);
@@ -42163,7 +42166,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
     assert_eq!(
         report.applied,
         vec![
-            106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121
+            106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122
         ]
     );
     assert_eq!(report.schema_version, latest_version());
@@ -42186,6 +42189,8 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
     expected.insert("simservs_rules".to_owned(), 0);
     expected.insert("simservs_services".to_owned(), 0);
     expected.insert("simservs_barring".to_owned(), 0);
+    expected.insert("web_call_tokens".to_owned(), 0);
+    expected.insert("tenant_web_call_limits".to_owned(), 0);
     assert_eq!(row_counts(&*connection, "siphon_pbx").await, expected);
     let partitions: i64 = connection
         .query_one(

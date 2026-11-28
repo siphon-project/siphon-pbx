@@ -66,11 +66,82 @@ pub enum CallOutcome {
     SiprecRefused,
     /// A recording session was taken and could not be recorded or kept.
     SiprecFailed,
+    /// A call presenting a web-call token was refused or dropped before it reached any flow. Which reason
+    /// is counted beside it, on `siphon_pbx_web_calls_refused_total`.
+    WebCallRefused,
+}
+
+/// Why a call presenting a web-call token was refused, as counted on `siphon_pbx_web_calls_refused_total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebCallRefusal {
+    /// No such token: dropped without an answer.
+    Unknown,
+    /// Already used by a call.
+    Used,
+    /// Past its lifetime.
+    Expired,
+    /// Presented to another organisation's domain than the one it was issued to.
+    WrongOrganisation,
+    /// The organisation has as many web calls up as it may.
+    OverLimit,
+    /// The flow it names has no published version.
+    Unpublished,
+    /// The flow it names no longer exists.
+    FlowDeleted,
+    /// The organisation is disabled.
+    OrganisationDisabled,
+    /// The organisation's own access rules refuse the browser's address.
+    AccessRefused,
+    /// The deployment's country and network rules refuse the browser's address.
+    GeoRefused,
+    /// The token could not be checked: the database failed.
+    Failed,
+}
+
+impl WebCallRefusal {
+    /// Every reason, in the order the counters keep them.
+    pub const ALL: [Self; 11] = [
+        Self::Unknown,
+        Self::Used,
+        Self::Expired,
+        Self::WrongOrganisation,
+        Self::OverLimit,
+        Self::Unpublished,
+        Self::FlowDeleted,
+        Self::OrganisationDisabled,
+        Self::AccessRefused,
+        Self::GeoRefused,
+        Self::Failed,
+    ];
+
+    /// The metrics label value.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Used => "used",
+            Self::Expired => "expired",
+            Self::WrongOrganisation => "wrong_organisation",
+            Self::OverLimit => "over_limit",
+            Self::Unpublished => "unpublished",
+            Self::FlowDeleted => "flow_deleted",
+            Self::OrganisationDisabled => "organisation_disabled",
+            Self::AccessRefused => "access_refused",
+            Self::GeoRefused => "geo_refused",
+            Self::Failed => "failed",
+        }
+    }
+
+    fn slot(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|reason| *reason == self)
+            .unwrap_or_default()
+    }
 }
 
 impl CallOutcome {
     /// Every outcome, in the order the counters keep them.
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 25] = [
         Self::UnknownNumber,
         Self::Dropped,
         Self::LookupFailed,
@@ -95,6 +166,7 @@ impl CallOutcome {
         Self::SiprecRecorded,
         Self::SiprecRefused,
         Self::SiprecFailed,
+        Self::WebCallRefused,
     ];
 
     /// The metrics label value.
@@ -124,6 +196,7 @@ impl CallOutcome {
             Self::SiprecRecorded => "siprec_recorded",
             Self::SiprecRefused => "siprec_refused",
             Self::SiprecFailed => "siprec_failed",
+            Self::WebCallRefused => "web_call_refused",
         }
     }
 
@@ -158,6 +231,7 @@ pub struct LiveCalls {
     ended: [AtomicU64; CallOutcome::ALL.len()],
     responses: [AtomicU64; COUNTED_CODES.len() + 1],
     unsupported: [AtomicU64; COUNTED_COMMANDS.len() + 1],
+    web_refused: [AtomicU64; WebCallRefusal::ALL.len()],
 }
 
 /// The counters at one moment.
@@ -176,9 +250,18 @@ pub struct LiveCallsSnapshot {
     pub ended: Vec<(&'static str, u64)>,
     pub responses: Vec<(String, u64)>,
     pub unsupported: Vec<(&'static str, u64)>,
+    /// Calls presenting a web-call token that were refused or dropped, by reason.
+    pub web_refused: Vec<(&'static str, u64)>,
 }
 
 impl LiveCalls {
+    /// A call presenting a web-call token was refused or dropped for `reason`.
+    pub fn web_call_refused(&self, reason: WebCallRefusal) {
+        if let Some(counter) = self.web_refused.get(reason.slot()) {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// This process takes live calls.
     pub fn set_configured(&self) {
         self.configured.store(true, Ordering::Relaxed);
@@ -265,6 +348,11 @@ impl LiveCalls {
                 .zip(&self.unsupported)
                 .map(|(command, counter)| (command, load(counter)))
                 .collect(),
+            web_refused: WebCallRefusal::ALL
+                .iter()
+                .zip(&self.web_refused)
+                .map(|(reason, counter)| (reason.label(), load(counter)))
+                .collect(),
         }
     }
 }
@@ -312,6 +400,34 @@ mod tests {
         for outcome in CallOutcome::ALL {
             assert_eq!(count(&snapshot.ended, outcome.label()), 1, "{outcome:?}");
         }
+    }
+
+    #[test]
+    fn every_web_call_refusal_has_its_own_counter_and_a_distinct_label() {
+        let live = LiveCalls::default();
+        for reason in WebCallRefusal::ALL {
+            live.web_call_refused(reason);
+        }
+        // One of them counted twice, so a counter that ignored its reason could not read as all ones.
+        live.web_call_refused(WebCallRefusal::Expired);
+        let snapshot = live.snapshot();
+        for reason in WebCallRefusal::ALL {
+            let expected = if reason == WebCallRefusal::Expired {
+                2
+            } else {
+                1
+            };
+            assert_eq!(
+                count(&snapshot.web_refused, reason.label()),
+                expected,
+                "{reason:?}"
+            );
+        }
+        let labels: std::collections::BTreeSet<_> = WebCallRefusal::ALL
+            .iter()
+            .map(|reason| reason.label())
+            .collect();
+        assert_eq!(labels.len(), WebCallRefusal::ALL.len());
     }
 
     #[test]

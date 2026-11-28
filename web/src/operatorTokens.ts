@@ -71,6 +71,12 @@ export const OPERATOR_SCOPES: { scope: OperatorTokenScope; label: string; opens:
     opens:
       "Give an organisation the flow that hands every call to the voice bot you provide. It writes no other flow.",
   },
+  {
+    scope: "calls:web",
+    label: "Web calls",
+    opens:
+      "Ask for single-use tokens that let a browser call into one of an organisation's flows or numbers without registering, and read back what became of one. Each call costs the organisation, so no other scope implies it. The organisation's limits are set with the organisations scopes.",
+  },
 ];
 
 /** What no operator token can do, whatever its scopes: said on the page so nobody issues one hoping it might. */

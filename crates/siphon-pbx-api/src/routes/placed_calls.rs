@@ -58,6 +58,16 @@ pub const ROUTES: &[TokenRoute] = &[
         path: "/calls/{id}",
         scope: REQUIRED_SCOPE,
     },
+    TokenRoute {
+        method: "POST",
+        path: "/web-calls",
+        scope: Scope::CallsWeb,
+    },
+    TokenRoute {
+        method: "GET",
+        path: "/web-calls/{id}",
+        scope: Scope::CallsWeb,
+    },
 ];
 
 /// A call to place, as a program asks for it.
@@ -88,6 +98,18 @@ async fn originating_token(
     tenant: &TenantId,
     headers: &HeaderMap,
 ) -> Result<TokenGrant, ApiError> {
+    token_with(state, tenant, headers, REQUIRED_SCOPE, "place calls").await
+}
+
+/// The organisation's token on this request, if it carries `required`: for the routes a program calls with
+/// an API token and no session. `purpose` finishes "this token may not ..." when the scope is missing.
+pub(crate) async fn token_with(
+    state: &AppState,
+    tenant: &TenantId,
+    headers: &HeaderMap,
+    required: Scope,
+    purpose: &str,
+) -> Result<TokenGrant, ApiError> {
     if headers.contains_key(header::ORIGIN) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
@@ -111,11 +133,15 @@ async fn originating_token(
                 "that is not an API token of this organisation, or it has expired",
             )
         })?;
-    if !grant.scopes.contains(&REQUIRED_SCOPE) {
+    if !grant.scopes.contains(&required) {
+        let needed = serde_json::to_value(required)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .unwrap_or_default();
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "insufficient_scope",
-            "this token may not place calls: it needs the calls:originate scope",
+            format!("this token may not {purpose}: it needs the {needed} scope"),
         ));
     }
     if let Err(wait) = state.token_limits.admit(&grant.id, Instant::now()) {

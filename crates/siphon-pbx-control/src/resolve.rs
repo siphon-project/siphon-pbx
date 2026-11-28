@@ -34,6 +34,9 @@ use siphon_pbx_flow::model::{
     VoicemailTarget, port,
 };
 
+mod web_calls;
+pub use web_calls::{AdmittedWebCall, ReleaseFuture, WebCallFuture, WebCallVerdict};
+
 // `CallerOrigin` lives with the control plane, because that is where it is acted on.
 use crate::control::{CallerOrigin, ImsLeg, RingTarget, TeamsCaller};
 use crate::ims::{ImsSession, continue_leg};
@@ -684,6 +687,25 @@ pub trait FlowResolver: LiveFlows {
         asserted_caller: Option<&'a str>,
         now: Timestamp,
     ) -> ResolveFuture<'a>;
+    /// What a call presenting the web-call token `token` is: spent into a flow, or refused. `domain` is the
+    /// Request-URI's host (which organisation the browser says it is calling), `dialled` its user part, and
+    /// `node` and `sip_call_id` are written on the token when it is spent.
+    ///
+    /// The organisation-disabled, geo and access-rule checks apply as they do to a number's call, **before**
+    /// the token is spent, and for the organisation the token was issued to. A refused call spends nothing.
+    #[allow(clippy::too_many_arguments)]
+    fn web_call<'a>(
+        &'a self,
+        token: &'a str,
+        domain: Option<&'a str>,
+        dialled: &'a str,
+        source: CallSource<'a>,
+        node: &'a siphon_pbx_core::instances::NodeId,
+        sip_call_id: &'a str,
+        now: Timestamp,
+    ) -> WebCallFuture<'a>;
+    /// Release the web call `id` once its actor has ended, so the organisation's concurrency count falls.
+    fn release_web_call<'a>(&'a self, id: &'a str, now: Timestamp) -> ReleaseFuture<'a>;
     /// How one of the organisation's extensions is reached in Microsoft Teams, if it is: what ringing an
     /// extension bound to a Teams user rings.
     fn teams_reach<'a>(&'a self, tenant: &'a TenantId, extension: &'a str) -> TeamsReachFuture<'a>;
@@ -1719,6 +1741,53 @@ impl DatabaseResolver {
 }
 
 impl DatabaseResolver {
+    /// The refusal a call that reached `tenant` is met with, or `None` when it may go on: the deployment's
+    /// country and network rules first, then whether the organisation is disabled, then its own address
+    /// rules, in that order.
+    ///
+    /// **The one gate on the organisation a call reaches.** Every way a call can land in a flow (a number, a
+    /// block, a catch-all, an extension rung directly, a feature code, the outbound flow, an IMS line's
+    /// session, a web-call token) comes through here naming its organisation, so checking that one field
+    /// here refuses all of them, including any branch added later. Only that organisation's rules are read:
+    /// a call that lands in organisation B is never read against organisation A's. Every source is judged, a
+    /// carrier's, Microsoft's, an S-CSCF's and a browser's included, because the rule is the organisation's
+    /// own choice about its own calls. The deployment's rules come first because they are the operator's
+    /// and the same everywhere; a call that reached nothing is not judged by them, because it is refused or
+    /// dropped anyway, and answering a stranger's probe 403 would undo the silence it is met with.
+    async fn gate(
+        &self,
+        tenant: &TenantId,
+        source: CallSource<'_>,
+    ) -> Result<Option<Resolution>, siphon_pbx_core::Error> {
+        let geo = self.geo.decide(&self.database, source.address).await?;
+        if let Verdict::Refused(refused_by) = geo.verdict {
+            return Ok(Some(Resolution::GeoRefused {
+                tenant: tenant.clone(),
+                address: source.address,
+                placement: geo.placement,
+                refused_by,
+            }));
+        }
+        if tenants::is_disabled(&self.database, tenant).await? {
+            return Ok(Some(Resolution::OrganisationDisabled {
+                tenant: tenant.clone(),
+            }));
+        }
+        Ok(
+            match self
+                .access_rules
+                .decide_source(&self.database, tenant, source.address)
+                .await?
+            {
+                Decision::Allowed => None,
+                Decision::Refused => Some(Resolution::AccessRefused {
+                    tenant: tenant.clone(),
+                    address: source.address,
+                }),
+            },
+        )
+    }
+
     /// Whether `number`, dialled by one of the organisation's own phones, is shaped like one of its
     /// extensions. Asked only after every claim on the number has been tried, so a `true` means nobody
     /// owns it.
@@ -1792,32 +1861,25 @@ impl FlowResolver for DatabaseResolver {
             let Resolution::Live { tenant, .. } = &resolution else {
                 return Ok(resolution);
             };
-            let geo = self.geo.decide(&self.database, source.address).await?;
-            if let Verdict::Refused(refused_by) = geo.verdict {
-                return Ok(Resolution::GeoRefused {
-                    tenant: tenant.clone(),
-                    address: source.address,
-                    placement: geo.placement,
-                    refused_by,
-                });
-            }
-            if tenants::is_disabled(&self.database, tenant).await? {
-                return Ok(Resolution::OrganisationDisabled {
-                    tenant: tenant.clone(),
-                });
-            }
-            match self
-                .access_rules
-                .decide_source(&self.database, tenant, source.address)
-                .await?
-            {
-                Decision::Allowed => Ok(resolution),
-                Decision::Refused => Ok(Resolution::AccessRefused {
-                    tenant: tenant.clone(),
-                    address: source.address,
-                }),
-            }
+            Ok(self.gate(tenant, source).await?.unwrap_or(resolution))
         })
+    }
+
+    fn web_call<'a>(
+        &'a self,
+        token: &'a str,
+        domain: Option<&'a str>,
+        dialled: &'a str,
+        source: CallSource<'a>,
+        node: &'a siphon_pbx_core::instances::NodeId,
+        sip_call_id: &'a str,
+        now: Timestamp,
+    ) -> WebCallFuture<'a> {
+        Box::pin(self.web_call_verdict(token, domain, dialled, source, node, sip_call_id, now))
+    }
+
+    fn release_web_call<'a>(&'a self, id: &'a str, now: Timestamp) -> ReleaseFuture<'a> {
+        Box::pin(self.release_web_call_row(id, now))
     }
 
     fn peer<'a>(&'a self, source: CallSource<'a>, now: Timestamp) -> PeerFuture<'a> {

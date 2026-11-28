@@ -1101,6 +1101,16 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 106,
         sql: include_str!("../migrations/0121_instance_turn_uris.sql"),
     },
+    Migration {
+        version: 122,
+        name: "web call tokens",
+        // **Contracting.** It widens the scopes CHECK of both token kinds, and the release before it reads a
+        // token's scopes into a closed enum that refuses one it does not know, so one token carrying
+        // `calls:web` fails the whole token list of its organisation (or the operator's) on an older
+        // instance. The rest is new tables and two nullable columns of `calls` that nothing older reads.
+        compatible_from: 122,
+        sql: include_str!("../migrations/0122_web_call_tokens.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

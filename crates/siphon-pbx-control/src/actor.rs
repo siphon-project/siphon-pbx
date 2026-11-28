@@ -407,6 +407,8 @@ pub enum Ending {
     ClusterHop,
     /// A call carrying a hop header that was not a node's, dropped without an answer.
     ClusterHopRefused,
+    /// A call presenting a web-call token was refused or dropped before it reached any flow.
+    WebCallRefused(siphon_pbx_core::live_calls::WebCallRefusal),
     /// The call ran through its flow and ended like this.
     Flow(FlowEnding),
 }
@@ -563,7 +565,7 @@ pub struct Adoption {
     pub bot: AdoptedBot,
 }
 
-struct Adopted<'a> {
+pub(crate) struct Adopted<'a> {
     bot: AdoptedBot,
     end: &'a mut Option<AdoptedEnd>,
 }
@@ -675,6 +677,8 @@ pub async fn run_adopted(
             diverted: diversion::Received::default(),
             isc: None,
             cluster_hop: None,
+            web_call_token: None,
+            web_call: None,
         },
     };
     let mut end = None;
@@ -731,6 +735,12 @@ pub async fn run(
     let sip_call_id = handover.sip_call_id.as_str();
     let started_at = services.clock.now();
     let source = handover.call.source();
+    // **A call presenting a web-call token is that token's call or nothing**, settled before any number is
+    // looked up for it: never routed by the number it dials, and never by anything the INVITE says about who
+    // is calling. The token is only ever read from an INVITE that arrived over WebSocket.
+    if let Some(token) = handover.call.web_call_token.clone() {
+        return crate::web_call::serve(&token, handover, control, mailbox, inputs, services).await;
+    }
     // **A call carrying another node's hop header is a hop or nothing**, settled before anything else is
     // looked up for it: no flow, no number lookup, no peer question. A header that does not verify is not
     // a call to route some other way — it is a forgery or a fault, and is dropped and counted.
@@ -1047,19 +1057,19 @@ fn withheld_by_the_extension(
 }
 
 /// What a call has when its flow starts, however the call got one.
-struct Flight {
-    handover: Handover,
-    number: String,
-    tenant: TenantId,
-    flow_id: Option<siphon_pbx_core::FlowId>,
-    version: i32,
-    flow: Arc<Flow>,
-    directory: Arc<StaticDirectory>,
-    caller_origin: CallerOrigin,
-    caller_extension: Option<ExtensionId>,
-    ims: Option<ImsSession>,
-    teams: Option<crate::control::TeamsCaller>,
-    started_at: jiff::Timestamp,
+pub(crate) struct Flight {
+    pub(crate) handover: Handover,
+    pub(crate) number: String,
+    pub(crate) tenant: TenantId,
+    pub(crate) flow_id: Option<siphon_pbx_core::FlowId>,
+    pub(crate) version: i32,
+    pub(crate) flow: Arc<Flow>,
+    pub(crate) directory: Arc<StaticDirectory>,
+    pub(crate) caller_origin: CallerOrigin,
+    pub(crate) caller_extension: Option<ExtensionId>,
+    pub(crate) ims: Option<ImsSession>,
+    pub(crate) teams: Option<crate::control::TeamsCaller>,
+    pub(crate) started_at: jiff::Timestamp,
 }
 
 /// Run a call's flow to its end and record it. **The one loop every call is driven by**, whether its flow
@@ -1067,7 +1077,7 @@ struct Flight {
 ///
 /// `adopted` is the second kind: where its end is left, instead of a record this function writes.
 #[allow(clippy::too_many_lines)] // the one loop every call is driven by; a stage per step, in call order
-async fn run_flow(
+pub(crate) async fn run_flow(
     flight: Flight,
     control: &dyn CallControl,
     mut mailbox: mpsc::Receiver<CallInput>,
@@ -1135,6 +1145,7 @@ async fn run_flow(
         caller_withheld: handover.call.caller_withheld,
         asserted_number: asserted_number(ims.as_ref()),
         direction: flow.direction(),
+        web_call: handover.call.web_call.clone(),
     };
     // A call from Teams presents the organisation's derived trunk in every Contact the caller is shown, and
     // the first 18x or 2xx fixes that host for the dialog, so it is said before the flow does anything.
@@ -2466,6 +2477,7 @@ impl Calling<'_> {
             caller_withheld: Some(self.call_facts.caller_withheld),
             inbound_trunk,
             voice_bots: voice_bots.to_vec(),
+            web_call: self.call_facts.web_call.clone(),
             recorded_parts,
         }
     }
@@ -5648,6 +5660,7 @@ impl Calling<'_> {
             audio: siphon_pbx_core::voice_bot_audio::effective(reached.media, &reached.audio),
             context,
             kind: siphon_pbx_core::voice_sessions::SessionKind::Call,
+            web_call: self.call_facts.web_call.clone(),
             summary: None,
         };
         let ws_uri = endpoint.for_call(token.as_str());
@@ -5943,6 +5956,7 @@ impl Calling<'_> {
             audio: siphon_pbx_core::voice_bot_audio::effective(reached.media, &reached.audio),
             context: context.clone(),
             kind: siphon_pbx_core::voice_sessions::SessionKind::Call,
+            web_call: self.call_facts.web_call.clone(),
             summary: None,
         };
         let reports = services
@@ -6792,6 +6806,7 @@ impl Calling<'_> {
             audio: siphon_pbx_core::voice_bot_audio::effective(reached.media, &reached.audio),
             context,
             kind: siphon_pbx_core::voice_sessions::SessionKind::Consult,
+            web_call: None,
             summary: Some(summary),
         };
         let owner = SessionOwner {
@@ -8181,7 +8196,7 @@ async fn import_the_recording(
 }
 
 /// End a call that never entered a flow.
-async fn refuse(
+pub(crate) async fn refuse(
     control: &dyn CallControl,
     sip_call_id: &str,
     code: u16,
@@ -10798,6 +10813,12 @@ pub(crate) mod tests {
         rejecting_anonymous: Vec<&'static str>,
         /// The extension each read of the outbound flow was made for, in order.
         flow_asks: Arc<Mutex<Vec<Option<String>>>>,
+        /// What a call presenting a web-call token is. `None` is a token nobody issued.
+        web_call: Option<crate::resolve::WebCallVerdict>,
+        /// Every token a call presented, with the Request-URI user it was presented with, in order.
+        web_call_asks: Arc<Mutex<Vec<(String, String)>>>,
+        /// Every web call released, by id, in order.
+        web_calls_released: Arc<Mutex<Vec<String>>>,
     }
 
     impl FakeResolver {
@@ -10808,6 +10829,9 @@ pub(crate) mod tests {
                 registered_aor: None,
                 node_targets: Vec::new(),
                 hop: None,
+                web_call: None,
+                web_call_asks: Arc::default(),
+                web_calls_released: Arc::default(),
                 trunk_route: Some("sip:carrier.test:5060;transport=udp".to_owned()),
                 trunk_leaves_from: Vec::new(),
                 trunk_identity: Some("account".to_owned()),
@@ -11364,6 +11388,41 @@ pub(crate) mod tests {
                 .collect();
             targets.extend(self.node_targets.iter().cloned());
             Box::pin(async move { Ok(targets) })
+        }
+
+        fn web_call<'a>(
+            &'a self,
+            token: &'a str,
+            _domain: Option<&'a str>,
+            dialled: &'a str,
+            _source: crate::incoming::CallSource<'a>,
+            _node: &'a siphon_pbx_core::instances::NodeId,
+            _sip_call_id: &'a str,
+            _now: jiff::Timestamp,
+        ) -> crate::resolve::WebCallFuture<'a> {
+            self.web_call_asks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((token.to_owned(), dialled.to_owned()));
+            let verdict = self
+                .web_call
+                .clone()
+                .unwrap_or(crate::resolve::WebCallVerdict::Refused(
+                    siphon_pbx_core::live_calls::WebCallRefusal::Unknown,
+                ));
+            Box::pin(async move { Ok(verdict) })
+        }
+
+        fn release_web_call<'a>(
+            &'a self,
+            id: &'a str,
+            _now: jiff::Timestamp,
+        ) -> crate::resolve::ReleaseFuture<'a> {
+            self.web_calls_released
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(id.to_owned());
+            Box::pin(async { Ok(()) })
         }
 
         fn classify_hop<'a>(
@@ -13868,6 +13927,8 @@ pub(crate) mod tests {
                 diverted: diversion::Received::default(),
                 isc: None,
                 cluster_hop: None,
+                web_call_token: None,
+                web_call: None,
             },
         }
     }
@@ -20004,6 +20065,7 @@ pub(crate) mod tests {
                     ),
                     context: None,
                     kind: siphon_pbx_core::voice_sessions::SessionKind::Call,
+                    web_call: None,
                     summary: None,
                 },
             );
@@ -22314,6 +22376,307 @@ pub(crate) mod tests {
             "{:?}",
             finished.verbs
         );
+    }
+
+    // ── a browser calling in on a web-call token ────────────────────────────────────────────────────────
+
+    const WEB_CALL_ID: &str = "7c1e5a90-4b2d-4f6a-8d3e-9a0b1c2d3e4f";
+
+    fn web_handover() -> Handover {
+        let mut handover = handover(Some("web-call"));
+        handover.call.web_call_token = Some(format!("swc_{}", "ab".repeat(32)));
+        handover.call.caller_name = "Browser".to_owned();
+        handover
+    }
+
+    fn admitting(flow: Flow, marker: Option<&str>, caller_name: Option<&str>) -> FakeResolver {
+        let mut resolver = FakeResolver::new(Lookup::Live(hang_up_flow()));
+        resolver.web_call = Some(crate::resolve::WebCallVerdict::Admitted(Box::new(
+            crate::resolve::AdmittedWebCall {
+                id: WEB_CALL_ID.to_owned(),
+                tenant: TenantId::new(TENANT),
+                flow_id: FlowId::new(FLOW),
+                version: 3,
+                flow: Arc::new(flow),
+                directory: Arc::new(directory()),
+                number: "web-call".to_owned(),
+                marker: marker.map(str::to_owned),
+                caller_name: caller_name.map(str::to_owned),
+            },
+        )));
+        resolver
+    }
+
+    fn refusing(reason: siphon_pbx_core::live_calls::WebCallRefusal) -> FakeResolver {
+        let mut resolver = FakeResolver::new(Lookup::Live(announcement_flow()));
+        resolver.web_call = Some(crate::resolve::WebCallVerdict::Refused(reason));
+        resolver
+    }
+
+    /// A call presenting a token runs the flow the token names as a web call: answered under the browser's
+    /// media (never a registered phone's), recorded with the token's id and marker, and the token released
+    /// once the call is over. The refusals below are the controls: the same handover with another verdict
+    /// runs nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_web_call_runs_the_flow_its_token_names_as_a_browser_and_releases_the_token_at_the_end()
+     {
+        let resolver = admitting(announcement_flow(), Some("order-77"), Some("Ada"));
+        let asks = Arc::clone(&resolver.web_call_asks);
+        let released = Arc::clone(&resolver.web_calls_released);
+        let finished = run_call_with(
+            resolver,
+            web_handover(),
+            Plan::default(),
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            finished.verbs,
+            vec![
+                Verb::Answer(CallerOrigin::WebCall),
+                played("welcome"),
+                Verb::Hangup
+            ]
+        );
+        assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::HungUp));
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(
+            record.sip_call_id, "e2e-1@example.invalid",
+            "the browser's own Call-ID"
+        );
+        assert_eq!(record.dialled_number, "web-call");
+        assert_eq!(
+            record.caller_name, "Ada",
+            "the backend's caller_name replaces the browser's"
+        );
+        assert_eq!(
+            record.caller_extension, None,
+            "a web call is nobody's extension"
+        );
+        assert_eq!(record.flow_id.as_ref().map(FlowId::as_str), Some(FLOW));
+        assert_eq!(record.flow_version, 3);
+        assert_eq!(
+            record.details.web_call,
+            Some(siphon_pbx_core::calls::WebCallRef {
+                id: WEB_CALL_ID.to_owned(),
+                marker: Some("order-77".to_owned()),
+            })
+        );
+        // The token reached the resolver exactly as it was presented, with the dialled user, and was
+        // released exactly once when the call ended.
+        assert_eq!(
+            *asks.lock().unwrap_or_else(PoisonError::into_inner),
+            vec![(format!("swc_{}", "ab".repeat(32)), "web-call".to_owned())]
+        );
+        assert_eq!(
+            *released.lock().unwrap_or_else(PoisonError::into_inner),
+            vec![WEB_CALL_ID.to_owned()]
+        );
+        // The call's place in the registry of live calls is given back too: nothing is left standing.
+        assert_eq!(finished.live_calls_left, 0);
+    }
+
+    /// The marker is what a bot behind the button is told, and the call that came in on no token tells it
+    /// nothing: the ordinary call of the same flow is the control.
+    #[tokio::test(start_paused = true)]
+    async fn a_web_calls_voice_bot_is_told_which_call_it_is_and_an_ordinary_calls_is_not() {
+        let bot_flow = spoken_menu_flow;
+        let plan = || bot_reporting("sales");
+        let web = run_call_with(
+            admitting(bot_flow(), Some("order-77"), None),
+            web_handover(),
+            plan(),
+            FakeHistory::default(),
+        )
+        .await;
+        let [brief] = web.briefs.as_slice() else {
+            panic!("expected one brief, got {:?}", web.briefs);
+        };
+        let web_call = brief
+            .web_call
+            .as_ref()
+            .expect("the brief names the web call");
+        assert_eq!(web_call.id, WEB_CALL_ID);
+        assert_eq!(web_call.marker.as_deref(), Some("order-77"));
+        let ordinary = run_call_with(
+            FakeResolver::new(Lookup::Live(bot_flow())),
+            handover(Some(NUMBER)),
+            plan(),
+            FakeHistory::default(),
+        )
+        .await;
+        let [brief] = ordinary.briefs.as_slice() else {
+            panic!("expected one brief, got {:?}", ordinary.briefs);
+        };
+        assert_eq!(brief.web_call, None);
+    }
+
+    /// Every refusal is answered as the plan's table says, counted under its own reason, never reaches a flow,
+    /// and releases nothing (it spent nothing).
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_token_is_answered_as_the_table_says_and_runs_no_flow() {
+        use siphon_pbx_core::live_calls::WebCallRefusal as Reason;
+        for (reason, answer) in [
+            (Reason::Used, Some((403, "Forbidden"))),
+            (Reason::Expired, Some((403, "Forbidden"))),
+            (Reason::WrongOrganisation, Some((403, "Forbidden"))),
+            (Reason::OverLimit, Some((486, "Busy Here"))),
+            (Reason::Unpublished, Some((480, "Temporarily Unavailable"))),
+            (Reason::FlowDeleted, Some((404, "Not Found"))),
+            (Reason::Unknown, None),
+        ] {
+            let resolver = refusing(reason);
+            let released = Arc::clone(&resolver.web_calls_released);
+            let finished = run_call_with(
+                resolver,
+                web_handover(),
+                Plan::default(),
+                FakeHistory::default(),
+            )
+            .await;
+            assert_eq!(
+                finished.summary.ending,
+                Ending::WebCallRefused(reason),
+                "{reason:?}"
+            );
+            assert_eq!(
+                finished.rejects,
+                answer.into_iter().collect::<Vec<_>>(),
+                "{reason:?}"
+            );
+            assert_eq!(
+                finished.summary.final_code,
+                answer.map(|(code, _)| code),
+                "{reason:?}"
+            );
+            let dropped = finished
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::Drop(_)));
+            assert_eq!(
+                dropped,
+                answer.is_none(),
+                "an unknown token is dropped, nothing else is: {reason:?}"
+            );
+            assert!(
+                finished.records.is_empty(),
+                "no flow ran: {:?}",
+                finished.records
+            );
+            assert!(finished.prompts_played.is_empty(), "{reason:?}");
+            assert!(
+                released
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_empty()
+            );
+        }
+    }
+
+    /// A call the gates refuse is answered 403 as a number's call to a disabled or filtered organisation is,
+    /// counted under the gate's own reason; a database failure is 503 and never lets the call through.
+    #[tokio::test(start_paused = true)]
+    async fn a_gated_or_unreadable_token_is_refused_403_or_503_and_runs_no_flow() {
+        use siphon_pbx_core::live_calls::WebCallRefusal as Reason;
+        let tenant = TenantId::new(TENANT);
+        let gated = |gate: Resolution| {
+            let mut resolver = FakeResolver::new(Lookup::Live(announcement_flow()));
+            resolver.web_call = Some(crate::resolve::WebCallVerdict::Gated(Box::new(gate)));
+            resolver
+        };
+        for (resolver, reason, code) in [
+            (
+                gated(Resolution::OrganisationDisabled {
+                    tenant: tenant.clone(),
+                }),
+                Reason::OrganisationDisabled,
+                403,
+            ),
+            (
+                gated(Resolution::AccessRefused {
+                    tenant: tenant.clone(),
+                    address: None,
+                }),
+                Reason::AccessRefused,
+                403,
+            ),
+        ] {
+            let finished = run_call_with(
+                resolver,
+                web_handover(),
+                Plan::default(),
+                FakeHistory::default(),
+            )
+            .await;
+            assert_eq!(finished.summary.ending, Ending::WebCallRefused(reason));
+            assert_eq!(finished.summary.final_code, Some(code));
+            assert!(finished.records.is_empty());
+        }
+        // A positive control for the failure path: the resolver failing is not a refusal that lets the call by.
+        let mut failing = FakeResolver::new(Lookup::Live(announcement_flow()));
+        failing.web_call = None;
+        let finished = run_call_with(
+            failing,
+            web_handover(),
+            Plan::default(),
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            finished.summary.ending,
+            Ending::WebCallRefused(Reason::Unknown)
+        );
+    }
+
+    /// The token a browser presented is not passed on: the legs the flow places for a web call carry none of the
+    /// INVITE's headers of their own making, the token's included. (The policy every B-leg is built under strips
+    /// `X-*` as well; that half is `siphon_sip::tests`.) The ordinary call of the same flow is the control that
+    /// the ring is placed at all.
+    #[tokio::test(start_paused = true)]
+    async fn a_web_calls_legs_carry_no_trace_of_its_token() {
+        let plan = || Plan {
+            ring: Some(RingResult::Answered),
+            ..Plan::default()
+        };
+        let ordinary = run_call_with(
+            FakeResolver::new(Lookup::Live(ring_flow())),
+            handover(Some(NUMBER)),
+            plan(),
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(ordinary.dials.len(), 1, "the control rings");
+        let web = run_call_with(
+            admitting(ring_flow(), None, None),
+            web_handover(),
+            plan(),
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(web.dials.len(), 1, "a web call's flow rings too");
+        assert_eq!(web.dial_callers, vec![CallerOrigin::WebCall]);
+        for headers in &web.dial_headers {
+            assert!(
+                headers.iter().all(|(name, value)| {
+                    !name.eq_ignore_ascii_case(siphon_pbx_core::web_calls::HEADER)
+                        && !value.contains("swc_")
+                }),
+                "{headers:?}"
+            );
+        }
+    }
+
+    /// A browser the token let in places no call out: it is not one of the organisation's registered clients,
+    /// so a flow that dials a number out is refused where a registered phone's would go through.
+    #[tokio::test(start_paused = true)]
+    async fn a_web_call_is_not_a_registered_client_for_the_entitlements_that_ask() {
+        assert!(!CallerOrigin::WebCall.is_registered());
+        assert!(CallerOrigin::WebCall.is_browser());
+        assert!(CallerOrigin::RegisteredBrowser.is_registered());
+        assert!(CallerOrigin::RegisteredBrowser.is_browser());
+        assert!(!CallerOrigin::Elsewhere.is_browser());
     }
 
     /// A transfer the remote phone asks for is refused at once, rather than left to siphon-sip's deadline.

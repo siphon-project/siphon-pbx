@@ -8,6 +8,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **Web-call tokens.** An organisation's backend asks for a single-use token (`POST /api/v1/web-calls`, a new
+  `calls:web` scope for organisation and operator tokens; `GET /web-calls/{id}` reads back what became of it) and
+  hands it to a page, which calls into one flow or number of the organisation over WebSocket without registering.
+  The token lives 10 to 120 seconds and is spent only when the call is admitted: an organisation's limits (5 up at
+  once and 20 tokens a minute, set by the operator at `.../web-call-limits`) and its disabled, geo and address rules
+  refuse a call without spending it. The call runs as a browser that is not a registered client, the calls record
+  and a voice bot's brief carry the token's id and marker, and the answer carries TURN credentials tagged `wc-<id>`.
+  Migration 0122 (contracting).
 - **TURN for browser phones.** An opt-in `turn` compose layer (`docker-compose.turn.yml`, plus
   `docker-compose.turn-host.yml` beside the host layer) starts siphon-rtp's built-in relay on 3478 over UDP and TCP.
   `init-secrets` creates `turn_secret`, which siphon-rtp and siphon-pbx both read with the same trimming. A signed-in
