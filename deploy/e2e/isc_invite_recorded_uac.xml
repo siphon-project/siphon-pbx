@@ -1,0 +1,148 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  An S-CSCF handing a call over on ISC to a flow that answers it, records it, transcribes it and then rings
+  the served user's colleague through the S-CSCF, so the call becomes a two-party conversation. The INVITE is
+  isc_invite_uac.xml's; what follows is invite_transcribed_uac.xml's, because a recording and a transcript of
+  a conversation are what this exists to ask for:
+
+    INVITE -> 200 (the flow answered it: the Record step is what answers, so it is anchored on the engine)
+           -> ACK -> audio (the first part of the recording, and the caller alone for the first copy)
+           -> re-INVITE (the bridge joining the colleague's leg) -> 200 -> ACK
+           -> audio (the second part, and the copy re-issued for the conversation) -> BYE -> 200
+
+  Unlike isc_invite_uac.xml it asserts none of the answering party's headers: nothing is answering yet when
+  the flow does, and the answer carries the engine's own SDP, not the S-CSCF's.
+
+    -s <user>              the Request-URI's user part: the served user (the number the flow claims)
+    -key served <uri>      the served user's public identity
+    -key odi <id>          the original dialog identifier in the S-CSCF's own Route entry
+    -key asserted <uri>    the P-Asserted-Identity the S-CSCF asserts: the caller
+    -key icid <id>         the P-Charging-Vector's icid-value
+    -key scscf <address>   where the S-CSCF's own Route entry points
+    -cid_str <id>          the Call-ID, so the test can look the call up afterwards
+
+  ims.sh writes AS_ENTRY over the placeholder before it, as for isc_invite_uac.xml. Needs -mi and -mp, and
+  voicemail.pcap beside it, because the audio is the point: a recording that opens and holds nothing, and a
+  copy that carries nothing, look healthy from outside.
+-->
+<scenario name="A handed-over call is recorded and transcribed, and becomes a conversation">
+
+  <send retrans="500">
+    <![CDATA[
+
+INVITE sip:[service]@ims.example.test;user=phone SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+Route: AS_ENTRY<sip:term@[scscf]:5096;lr;odi=[odi]>
+From: <[asserted]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@ims.example.test;user=phone>
+Call-ID: [call_id]
+CSeq: 1 INVITE
+Contact: <sip:[local_ip]:[local_port];transport=[transport]>
+Max-Forwards: 70
+P-Served-User: <[served]>;sescase=term;regstate=reg
+Privacy: none
+P-Asserted-Identity: <[asserted]>
+P-Charging-Vector: icid-value=[icid];orig-ioi=ims.example.test
+User-Agent: siphon-pbx-e2e
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=caller 53655765 2353687637 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0
+a=rtpmap:0 PCMU/8000
+]]>
+  </send>
+
+  <recv response="100" optional="true" />
+  <recv response="180" optional="true" />
+
+  <!-- The Record step's own answer, anchored: the engine's SDP, not an S-CSCF's. -->
+  <recv response="200" rtd="true">
+    <action>
+      <ereg regexp="m=audio" search_in="body" check_it="true" assign_to="anchored_answer" />
+      <log message="answered and anchored by the flow: [$anchored_answer]" />
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+ACK sip:[service]@ims.example.test;user=phone SIP/2.0
+[last_Via:]
+From: <[asserted]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@ims.example.test;user=phone>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 1 ACK
+Max-Forwards: 70
+Content-Length: 0
+
+]]>
+  </send>
+
+  <!-- Straight into the audio, as invite_transcribed_uac.xml does: the first part of the recording is open
+       from the moment the Record step runs, and the first copy for the transcriber carries only this. -->
+  <nop><action><exec play_pcap_audio="/scenarios/voicemail.pcap" /></action></nop>
+
+  <!-- The bridge, joining the colleague's leg and re-pointing this one. No `optional`: a run in which
+       nothing was ever bridged fails here rather than reporting a recorded call joined to nobody. -->
+  <recv request="INVITE" timeout="60000">
+    <action>
+      <ereg regexp="m=audio" search_in="body" check_it="true" assign_to="bridged" />
+      <log message="the bridge re-offered this leg: [$bridged]" />
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:[local_ip]:[local_port];transport=[transport]>
+User-Agent: siphon-pbx-e2e
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=caller 53655765 2353687638 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0
+a=rtpmap:0 PCMU/8000
+]]>
+  </send>
+
+  <recv request="ACK" rtd="true" />
+
+  <!-- The conversation: this half of it, with the colleague's leg talking back. -->
+  <nop><action><exec play_pcap_audio="/scenarios/voicemail.pcap" /></action></nop>
+  <pause milliseconds="7000" />
+
+  <send retrans="500">
+    <![CDATA[
+
+BYE sip:[service]@ims.example.test;user=phone SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: <[asserted]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@ims.example.test;user=phone>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 2 BYE
+Max-Forwards: 70
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv response="200" />
+
+</scenario>
