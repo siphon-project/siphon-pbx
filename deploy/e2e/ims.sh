@@ -285,16 +285,16 @@ expect_leg() {
   # diverting party being the served user in the IMS domain.
   local diversion_check=""
   case "${8:-}" in
-    none) diversion_check='<ereg regexp="." search_in="hdr" header="Diversion:" check_it_inverse="true" assign_to="diversion" /> <ereg regexp="." search_in="hdr" header="History-Info:" check_it_inverse="true" assign_to="history" />' ;;
+    none) diversion_check='<ereg regexp="." search_in="hdr" header="Diversion:" check_it_inverse="true" assign_to="diversion" /> <ereg regexp="." search_in="hdr" header="History-Info:" check_it_inverse="true" assign_to="history" /> <log message="no diversion [$diversion] [$history]" />' ;;
     ?*:?*:?*)
       local reason cause diverting
       IFS=: read -r reason cause diverting <<<"$8"
-      diversion_check="<ereg regexp=\"sip:$diverting@ims\\.example\\.test>;reason=$reason\" search_in=\"hdr\" header=\"Diversion:\" check_it=\"true\" assign_to=\"diversion\" /> <ereg regexp=\"sip:$diverting@ims\\.example\\.test[^>]*cause%3D$cause\" search_in=\"hdr\" header=\"History-Info:\" check_it=\"true\" assign_to=\"history\" />"
+      diversion_check="<ereg regexp=\"sip:$diverting@ims\\.example\\.test>;reason=$reason\" search_in=\"hdr\" header=\"Diversion:\" check_it=\"true\" assign_to=\"diversion\" /> <ereg regexp=\"sip:$diverting@ims\\.example\\.test[^>]*cause%3D$cause\" search_in=\"hdr\" header=\"History-Info:\" check_it=\"true\" assign_to=\"history\" /> <log message=\"diversion [\$diversion] [\$history]\" />"
       ;;
   esac
   case "${7:-}" in
-    asked) privacy_check='<ereg regexp="^id" search_in="hdr" header="Privacy:" check_it="true" assign_to="privacy" />' ;;
-    absent) privacy_check='<ereg regexp="." search_in="hdr" header="Privacy:" check_it_inverse="true" assign_to="privacy" />' ;;
+    asked) privacy_check='<ereg regexp="^id" search_in="hdr" header="Privacy:" check_it="true" assign_to="privacy" /> <log message="Privacy [$privacy]" />' ;;
+    absent) privacy_check='<ereg regexp="." search_in="hdr" header="Privacy:" check_it_inverse="true" assign_to="privacy" /> <log message="no Privacy [$privacy]" />' ;;
   esac
   # sed reads a backslash in its replacement as an escape, so each is doubled to reach the scenario as
   # written: without it `\+` arrived as `+` and the request-line check matched nothing.
