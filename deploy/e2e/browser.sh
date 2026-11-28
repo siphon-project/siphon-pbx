@@ -109,6 +109,11 @@ dump_failure() {
 finish() {
   local status=$?
   for container in ${helpers:-}; do
+    # A browser or desk phone that never finished left its own account in its container: keep it where the dump
+    # below reads it, before the container goes.
+    if [ "$status" -ne 0 ]; then
+      docker logs "$container" >"$work/helper-${container:0:12}.log" 2>&1 || true
+    fi
     docker rm --force "$container" >/dev/null 2>&1 || true
   done
   if [ "$status" -ne 0 ]; then
