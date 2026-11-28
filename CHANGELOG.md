@@ -8,6 +8,13 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **Recording and transcription of a call an S-CSCF hands over.** A flow that claims an IMS line's number (a
+  terminating session) or a number the line dials (an originating one) can record the call and transcribe it
+  like any other: the Record step answers the call on the media engine, the Transcribe step copies its audio,
+  and ringing the colleague's IMS line back through the S-CSCF bridges the pair, after which the recording
+  carries on as a second part and the copy is asked for again. `deploy/e2e/ims.sh` proves both directions with
+  audio from both ends: two stereo Ogg Opus parts decoded by ffmpeg and listed for the call, the engine's own
+  closures, the transcriber dialled twice, and a stored transcript with both parties in it.
 - **The browser phone places web calls.** The end-to-end browser phone takes `action: "web-call"` with a token: no
   account, no registration, the token in `X-Siphon-Web-Call-Token` on its INVITE, the ICE servers the token's answer
   carried, and the Call-ID and the final status of a refusal reported. `docs/integrator-api.md` has the JsSIP
@@ -1353,6 +1360,10 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A Transcribe step after a Record step no longer starts a second recording.** The step asked the media engine
+  for every attachment the call had, the recording included, so a flow that recorded and then transcribed wrote the
+  same audio to two files, kept one part under the wrong position and logged `call_recordings_pkey`, losing the
+  other. Each step now starts only its own attachment; a replaced session still asks for all of them.
 - **A restarted or rebooted TLS proxy was refused by siphon-sip.** siphon-sip trusts the proxy's own address, which
   init-telephony resolves only on `compose up`, and Docker gives a container a new address each time it starts, so
   after a Caddy restart every phone over TLS and every browser over WSS was dropped ("not in proxy_protocol.from")

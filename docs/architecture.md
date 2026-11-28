@@ -656,10 +656,20 @@ organisation's flows for them as a routing B2BUA (TS 24.229 §5.7.5).
   query, body and conditional headers unchanged; connect only from the agreed addresses, over a protected network;
   and pass the statuses through unchanged, retrying no 409 or 412 and caching nothing.
 
+- **Recording and transcription.** A flow's Record and Transcribe steps work on a call an S-CSCF handed
+  over, terminating (the flow claims the served user's number) and originating (the served user dials a
+  number a flow claims). The Record step answers the call, so it is anchored on the media engine and the
+  S-CSCF sees one 200 carrying the engine's SDP. Ringing an IMS line from there bridges the pair under the
+  trunk profile; the recording carries on as a second part and the copy for the transcriber is asked for
+  again, so the stored transcript holds both parties. `deploy/e2e/ims.sh` proves it in both directions
+  with audio from both ends. A call that is rung through the IMS and never answered by a flow stays
+  unanchored, so there is nothing of it to record until a step answers it.
+
 Not served on ISC yet: an extension with an IMS line is rung through the IMS only on a call an S-CSCF
 handed over (a call in over a trunk rings its phones registered here, and a forward from it to an outside
 number leaves by a trunk, there being no S-CSCF route to send it back through), and transfers, queues,
-presence and voice AI are not wired for IMS lines. It needs siphon-sip with a route set on a `dial` and a `route` target.
+presence and a voice bot's transfer are not wired for IMS lines (a bot answering a handed-over call is, and
+`ims.sh` runs one). It needs siphon-sip with a route set on a `dial` and a `route` target.
 
 ### With Microsoft Teams
 

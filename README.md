@@ -91,7 +91,9 @@ Known limits:
   wait on a media-engine release (siphon-rtp). An extension with a browser and a desk phone registered
   together rings as the desk phone only.
 - Behind an IMS core, transfers, conferencing and queues are in progress. Merging a three-way call is
-  continued to the network's conference factory, not hosted here. Voice AI is not wired for IMS lines.
+  continued to the network's conference factory, not hosted here. Calls handed over by an S-CSCF can be
+  recorded and transcribed, terminating and originating, and a voice bot can answer a terminating one. A bot's
+  transfer is not wired for IMS lines.
 - Transfers through Microsoft Teams are not supported.
 - Voicemail is emailed with or without the recording, and calls can be transcribed, but a voicemail
   message is not transcribed yet.
