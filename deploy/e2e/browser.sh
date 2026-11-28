@@ -345,7 +345,7 @@ jq -e '.done.final.local.transport == "UDP/TLS/RTP/SAVPF" and .done.final.local.
   fail "the browser's offer was not a WebRTC one with Opus first: $(jq -c '.done.final.local' "$work/a.json")"
 jq -e '.done.final.remote.transport == "UDP/TLS/RTP/SAVPF" and .done.final.remote.iceLite
   and .done.final.remote.fingerprint and .done.final.remote.rtcpMux
-  and (.done.final.remote.codecs | map(startswith("opus/")) | any)' "$work/a.json" >/dev/null ||
+  and (.done.final.remote.codecs | map(ascii_downcase | startswith("opus/")) | any)' "$work/a.json" >/dev/null ||
   fail "the engine's answer to the browser was not ICE-lite DTLS-SRTP with Opus: $(jq -c '.done.final.remote' "$work/a.json")"
 # The browser's own view of the media: DTLS up, a pair nominated, audio both ways in Opus, and sound in it.
 jq -e '.done.final.stats.dtlsState == "connected" and .done.final.stats.pairSucceeded
@@ -422,7 +422,7 @@ jq -e '.done.outcome == "measured" or .done.outcome == "ended"' "$work/b.json" >
 jq -e '.done.final.remote.transport == "UDP/TLS/RTP/SAVPF" and .done.final.remote.iceLite
   and .done.final.remote.fingerprint and .done.final.remote.rtcpMux' "$work/b.json" >/dev/null ||
   fail "the browser was not offered an ICE-lite DTLS-SRTP leg: $(jq -c '.done.final.remote' "$work/b.json")"
-jq -e '.done.final.remote.codecs[0] | startswith("opus/")' "$work/b.json" >/dev/null ||
+jq -e '.done.final.remote.codecs[0] | ascii_downcase | startswith("opus/")' "$work/b.json" >/dev/null ||
   fail "the browser was not offered Opus first: $(jq -c '.done.final.remote.codecs' "$work/b.json")"
 jq -e '.done.final.stats.dtlsState == "connected" and .done.final.stats.pairSucceeded
   and .done.final.stats.inbound.packets > 50 and .done.final.stats.outbound.packets > 50
@@ -501,7 +501,7 @@ jq -e '.audio_frames_in > 25 and .audio_frames_out > 25 and .start.media.sampleR
   and .report_status == 204' "$work/c-bot.json" >/dev/null ||
   fail "the bot's socket did not carry the browser's audio both ways: $(cat "$work/c-bot.json")"
 jq -e '.done.final.remote.transport == "UDP/TLS/RTP/SAVPF" and .done.final.remote.iceLite
-  and (.done.final.remote.codecs | map(startswith("opus/")) | any)
+  and (.done.final.remote.codecs | map(ascii_downcase | startswith("opus/")) | any)
   and .done.final.stats.dtlsState == "connected" and .done.final.stats.inbound.packets > 25
   and .done.final.stats.inbound.energy > 0' "$work/c.json" >/dev/null ||
   fail "the browser did not hear the bot over a WebRTC leg: $(jq -c '.done.final' "$work/c.json")"
