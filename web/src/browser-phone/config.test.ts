@@ -6,8 +6,10 @@ import {
   WEBSOCKET_IDLE_SECONDS,
   iceServersFrom,
   longestSilenceSeconds,
+  WEB_CALL_TOKEN_HEADER,
   parseConfig,
   peerConnectionConfig,
+  webCallHeaders,
 } from "./config";
 
 const base = {
@@ -101,5 +103,49 @@ describe("the ICE servers a call gathers candidates from", () => {
       expect(() => parseConfig({ ...base, ice_servers: [broken] })).toThrow(ConfigError);
     }
     expect(() => parseConfig({ ...base, ice_servers: "turn:192.0.2.10" })).toThrow(ConfigError);
+  });
+});
+
+describe("a web call", () => {
+  const token = `swc_${"ab".repeat(32)}`;
+  const web = {
+    server: "wss://office.example.com/sip",
+    action: "web-call",
+    target: "sip:web-call@phones.office.example.com",
+    token,
+  };
+
+  it("holds a token and a target and needs no account, because it never registers", () => {
+    const config = parseConfig(web);
+    expect(config.action).toBe("web-call");
+    expect(config.token).toBe(token);
+    expect(config.target).toBe("sip:web-call@phones.office.example.com");
+    expect([config.user, config.password, config.realm]).toEqual(["", "", ""]);
+    expect(config.sendToken).toBe(true);
+  });
+
+  it("puts the token in the header the API names, and nowhere else", () => {
+    expect(WEB_CALL_TOKEN_HEADER).toBe("X-Siphon-Web-Call-Token");
+    expect(webCallHeaders(parseConfig(web))).toEqual([`X-Siphon-Web-Call-Token: ${token}`]);
+  });
+
+  it("can place the same call with no token, as a stranger would", () => {
+    const stranger = parseConfig({ ...web, send_token: false });
+    expect(webCallHeaders(stranger)).toEqual([]);
+    // The control: the same configuration with the token sent has the header.
+    expect(webCallHeaders(parseConfig({ ...web, send_token: true }))).toHaveLength(1);
+    expect(() => parseConfig({ ...web, send_token: "no" })).toThrow(ConfigError);
+  });
+
+  it("refuses a web call with no token, no target or a token that would break the header line", () => {
+    expect(() => parseConfig({ ...web, token: undefined })).toThrow(ConfigError);
+    expect(() => parseConfig({ ...web, target: undefined })).toThrow(ConfigError);
+    expect(() => parseConfig({ ...web, token: "swc_a\r\nX-Other: 1" })).toThrow(ConfigError);
+  });
+
+  it("sends no token header for a call that registers, and still needs the account it registers with", () => {
+    expect(webCallHeaders(parseConfig({ ...base, action: "call", target: "sip:201@sip.office.example.com", token }))).toEqual([]);
+    expect(parseConfig({ ...base, action: "call", target: "sip:201@sip.office.example.com", token }).token).toBeNull();
+    expect(() => parseConfig({ ...web, action: "call" })).toThrow(ConfigError);
   });
 });

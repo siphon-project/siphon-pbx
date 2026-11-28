@@ -8,6 +8,12 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **The browser phone places web calls.** The end-to-end browser phone takes `action: "web-call"` with a token: no
+  account, no registration, the token in `X-Siphon-Web-Call-Token` on its INVITE, the ICE servers the token's answer
+  carried, and the Call-ID and the final status of a refusal reported. `docs/integrator-api.md` has the JsSIP
+  example. Section e of the browser end-to-end run proves a web call into a flow (the token read back in progress
+  then ended under the browser's Call-ID, its marker on the call's record), a spent token and another organisation's
+  refused 403, and a WebSocket INVITE with no token dropped and counted.
 - **Web-call tokens.** An organisation's backend asks for a single-use token (`POST /api/v1/web-calls`, a new
   `calls:web` scope for organisation and operator tokens; `GET /web-calls/{id}` reads back what became of it) and
   hands it to a page, which calls into one flow or number of the organisation over WebSocket without registering.

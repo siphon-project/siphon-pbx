@@ -241,6 +241,8 @@ STUN_BINDING_SUCCESS = 0x0101
 TURN_ALLOCATE_REQUEST = 0x0003
 TURN_ALLOCATE_SUCCESS = 0x0103
 TURN_ALLOCATE_ERROR = 0x0113
+# RFC 8656 section 9: CreatePermission, the request that asks the relay to forward to a peer, as an error response.
+TURN_PERMISSION_ERROR = 0x0118
 
 
 def wire_facts(pcap):
@@ -279,7 +281,8 @@ def wire_facts(pcap):
     stun["usernames"] = sorted(stun["usernames"])
     # A TURN server answers the first Allocate of every exchange 401 (RFC 8656 section 7.3, the long-term
     # credential's challenge), so an error is not a refusal until the retry is: `errors` counts them by code.
-    turn = {"allocate_requests": 0, "allocate_successes": 0, "allocate_errors": {}}
+    # `permission_errors` are the refusals of a peer the relay will not forward to (403, RFC 8656 section 9.2), by code.
+    turn = {"allocate_requests": 0, "allocate_successes": 0, "allocate_errors": {}, "permission_errors": {}}
     # Wireshark splits an ERROR-CODE into its class (the hundreds) and its number (RFC 8489 section 14.8).
     for kind, error_class, error_number in tshark_rows(
         pcap, "stun", ["stun.type", "stun.att.error.class", "stun.att.error"]
@@ -292,12 +295,13 @@ def wire_facts(pcap):
             turn["allocate_requests"] += 1
         elif value == TURN_ALLOCATE_SUCCESS:
             turn["allocate_successes"] += 1
-        elif value == TURN_ALLOCATE_ERROR:
+        elif value in (TURN_ALLOCATE_ERROR, TURN_PERMISSION_ERROR):
             try:
                 key = str(int(error_class.split(",")[0]) * 100 + int(error_number.split(",")[0]))
             except ValueError:
                 key = "unknown"
-            turn["allocate_errors"][key] = turn["allocate_errors"].get(key, 0) + 1
+            errors = turn["allocate_errors" if value == TURN_ALLOCATE_ERROR else "permission_errors"]
+            errors[key] = errors.get(key, 0) + 1
     flows = {}
     for source, source_port, destination, destination_port, payload_type in tshark_rows(
         pcap, "rtp", ["ip.src", "udp.srcport", "ip.dst", "udp.dstport", "rtp.p_type"]
@@ -323,7 +327,8 @@ def load_ice_servers(path):
 
 
 def page_configuration(arguments):
-    """What `/config.json` tells the page to do: register, call or wait, and which servers to gather from."""
+    """What `/config.json` tells the page to do: register, call, wait, or place a web call with a token, and
+    which servers to gather from."""
     configuration = {
         "server": arguments.server,
         "realm": arguments.realm,
@@ -331,6 +336,8 @@ def page_configuration(arguments):
         "password": arguments.password,
         "action": arguments.action,
         "target": arguments.target,
+        "token": arguments.token,
+        "send_token": arguments.send_token,
         "register_expires": arguments.register_expires,
         "talk_seconds": arguments.talk_seconds,
         "wait_seconds": arguments.wait_seconds,
@@ -400,14 +407,40 @@ def run(arguments):
     return document
 
 
+def arguments_problem(arguments):
+    """What is wrong with how the run was asked for, or an empty string. A web call has a token and a target and
+    no account; every other action registers one."""
+    if arguments.action == "web-call":
+        if not arguments.token:
+            return "a web call needs --token"
+        if not arguments.target:
+            return "a web call needs --target (the sip_uri the token was issued with)"
+        return ""
+    if arguments.token:
+        return "--token is for a web call only"
+    for name in ("realm", "user", "password"):
+        if not getattr(arguments, name):
+            return "--%s is needed to register" % name
+    return ""
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--server", required=True, help="wss://<organisation hostname>/sip")
-    parser.add_argument("--realm", required=True)
-    parser.add_argument("--user", required=True)
-    parser.add_argument("--password", required=True)
-    parser.add_argument("--action", choices=("call", "answer"), required=True)
+    parser.add_argument("--realm", default="", help="the SIP domain; not for a web call, which has no account")
+    parser.add_argument("--user", default="", help="not for a web call")
+    parser.add_argument("--password", default="", help="not for a web call")
+    parser.add_argument("--action", choices=("call", "answer", "web-call"), required=True)
     parser.add_argument("--target", default=None)
+    parser.add_argument(
+        "--token", default=None, help="web-call: the token POST /web-calls issued, put on the INVITE; never registers"
+    )
+    parser.add_argument(
+        "--no-token-header",
+        dest="send_token",
+        action="store_false",
+        help="web-call: place the call without the token, as a stranger over WebSocket would",
+    )
     parser.add_argument("--register-expires", type=int, default=120)
     parser.add_argument("--talk-seconds", type=int, default=6)
     parser.add_argument("--wait-seconds", type=int, default=40)
@@ -430,6 +463,9 @@ def main():
     parser.add_argument("--keep", default="", help="a directory to copy Chromium's log and the capture to")
     parser.add_argument("--owner", default="", help="UID:GID the copies are handed to")
     arguments = parser.parse_args()
+    problem = arguments_problem(arguments)
+    if problem:
+        parser.error(problem)
     document = run(arguments)
     print("RESULT %s" % json.dumps(document), flush=True)
     done = document["done"]

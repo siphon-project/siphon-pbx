@@ -3,7 +3,7 @@
 // what the browser negotiated and measured. The collector asserts on it; this page decides nothing.
 import { UA, WebSocketInterface } from "jssip";
 import type { Socket } from "jssip/lib/Socket";
-import { parseConfig, peerConnectionConfig, type PhoneConfig } from "./config";
+import { parseConfig, peerConnectionConfig, webCallHeaders, type PhoneConfig } from "./config";
 import { md5ChallengeSocket, type MessageSocket } from "./digest";
 import { sdpFacts, summariseStats } from "./facts";
 
@@ -49,12 +49,16 @@ interface Session {
 }
 
 async function run(config: PhoneConfig): Promise<void> {
+  // A web call has no account and never registers: it opens the connection and calls with a token. The From is
+  // an anonymous one on a name that resolves nowhere, because nothing the INVITE says about who is calling is
+  // read for a call with a token.
+  const webCall = config.action === "web-call";
   const ua = new UA({
     // The 401 siphon-pbx sends offers SHA-256 and MD5; JsSIP keeps the last header and computes MD5 only.
     sockets: [md5ChallengeSocket(new WebSocketInterface(config.server) as unknown as MessageSocket) as unknown as Socket],
-    uri: `sip:${config.user}@${config.realm}`,
-    password: config.password,
-    register: true,
+    uri: webCall ? "sip:web-caller@anonymous.invalid" : `sip:${config.user}@${config.realm}`,
+    password: webCall ? undefined : config.password,
+    register: !webCall,
     // Under siphon-sip's idle close of a WebSocket: see config.ts for the arithmetic.
     register_expires: config.registerExpires,
     user_agent: "siphon-pbx-e2e-browser",
@@ -100,8 +104,10 @@ async function run(config: PhoneConfig): Promise<void> {
       void report("confirmed", {});
     });
     session.on("failed", (data) => {
-      const cause = (data as { cause?: string } | undefined)?.cause ?? "unknown";
-      void finish("failed", { cause });
+      const failure = data as { cause?: string; message?: { status_code?: number } } | undefined;
+      // The final status the far end answered with, when it answered: a refusal is told by its code, a
+      // call nobody answered by having none.
+      void finish("failed", { cause: failure?.cause ?? "unknown", status: failure?.message?.status_code ?? null });
     });
     session.on("ended", (data) => {
       const cause = (data as { cause?: string } | undefined)?.cause ?? "unknown";
@@ -144,9 +150,11 @@ async function run(config: PhoneConfig): Promise<void> {
     void finish("registration_failed", { cause: data.cause ?? null, status: data.response?.status_code ?? null });
   });
 
-  const registered = new Promise<void>((resolve) => ua.on("registered", () => resolve()));
+  const registered = new Promise<void>((resolve) => ua.on(webCall ? "connected" : "registered", () => resolve()));
   ua.on("newRTCSession", (data: { session: Session; originator: string }) => {
-    void report("session", { direction: data.session.direction, originator: data.originator });
+    // The Call-ID of a call the page placed: a web call is read back by it (`sip_call_id` of the token).
+    const callId = (data as unknown as { request?: { call_id?: string } }).request?.call_id ?? null;
+    void report("session", { direction: data.session.direction, originator: data.originator, call_id: callId });
     void media(data.session).then(() => measure(data.session));
     if (data.originator === "remote" && config.action === "answer") {
       data.session.answer({
@@ -158,17 +166,20 @@ async function run(config: PhoneConfig): Promise<void> {
 
   ua.start();
   await Promise.race([registered, sleep(config.waitSeconds * 1000)]);
-  if (!ua.isRegistered()) {
-    await finish("not_registered");
+  if (webCall ? !ua.isConnected() : !ua.isRegistered()) {
+    await finish(webCall ? "not_connected" : "not_registered");
     return;
   }
-  await report("registered", { expires: config.registerExpires });
+  if (!webCall) {
+    await report("registered", { expires: config.registerExpires });
+  }
 
-  if (config.action === "call" && config.target !== null) {
+  if ((config.action === "call" || webCall) && config.target !== null) {
     ua.call(config.target, {
       mediaConstraints: { audio: true, video: false },
       pcConfig: peerConnectionConfig(config),
       rtcOfferConstraints: { offerToReceiveAudio: true, offerToReceiveVideo: false },
+      extraHeaders: webCallHeaders(config),
     });
   }
   // Whatever the action, the page is done when the call is, or when nothing happened in time.

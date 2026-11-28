@@ -174,7 +174,7 @@ class WireFacts(unittest.TestCase):
         )
         self.assertEqual(
             accepted["turn"],
-            {"allocate_requests": 2, "allocate_successes": 1, "allocate_errors": {"401": 1}},
+            {"allocate_requests": 2, "allocate_successes": 1, "allocate_errors": {"401": 1}, "permission_errors": {}},
         )
         rejected = self.read(
             [
@@ -186,12 +186,35 @@ class WireFacts(unittest.TestCase):
         )
         self.assertEqual(
             rejected["turn"],
-            {"allocate_requests": 2, "allocate_successes": 0, "allocate_errors": {"401": 2}},
+            {"allocate_requests": 2, "allocate_successes": 0, "allocate_errors": {"401": 2}, "permission_errors": {}},
         )
         # An ICE check is not a TURN allocation.
         self.assertEqual(
             self.read([udp_datagram(BROWSER, ENGINE, stun(0x0001, "abcd:Zq3f"))])["turn"],
-            {"allocate_requests": 0, "allocate_successes": 0, "allocate_errors": {}},
+            {"allocate_requests": 0, "allocate_successes": 0, "allocate_errors": {}, "permission_errors": {}},
+        )
+
+    def test_wireshark_reads_a_relay_refusing_a_peer_apart_from_a_refused_allocation(self):
+        # A relay that will not forward to a loopback or private peer answers CreatePermission 403. It is not an
+        # allocation error: the allocation succeeded, which is what makes it the signature of a peer refused.
+        facts = self.read(
+            [
+                udp_datagram(BROWSER, ENGINE, stun(0x0003)),
+                udp_datagram(ENGINE, BROWSER, stun(0x0103)),
+                udp_datagram(BROWSER, ENGINE, stun(0x0008)),
+                udp_datagram(ENGINE, BROWSER, stun_error(0x0118, 403)),
+                udp_datagram(BROWSER, ENGINE, stun(0x0008)),
+                udp_datagram(ENGINE, BROWSER, stun_error(0x0118, 403)),
+            ]
+        )
+        self.assertEqual(
+            facts["turn"],
+            {
+                "allocate_requests": 1,
+                "allocate_successes": 1,
+                "allocate_errors": {},
+                "permission_errors": {"403": 2},
+            },
         )
 
     def test_wireshark_reads_each_legs_rtp_with_its_payload_type(self):
@@ -277,6 +300,8 @@ class PageConfiguration(unittest.TestCase):
             wait_seconds=40,
             ice_servers_file="",
             ice_transport_policy="all",
+            token=None,
+            send_token=True,
         )
         values.update(overrides)
         return type("Arguments", (), values)()
@@ -308,6 +333,37 @@ class PageConfiguration(unittest.TestCase):
                 path.write_text(text)
                 with self.assertRaises(ValueError, msg=text):
                     browser_run.page_configuration(self.arguments(ice_servers_file=str(path)))
+
+
+class WebCallArguments(unittest.TestCase):
+    arguments = PageConfiguration.arguments
+
+    def test_it_tells_the_page_the_token_and_that_it_may_send_it(self):
+        configuration = browser_run.page_configuration(
+            self.arguments(action="web-call", token="swc_" + "ab" * 32, target="sip:web-call@sip.office.test")
+        )
+        self.assertEqual(configuration["action"], "web-call")
+        self.assertEqual(configuration["token"], "swc_" + "ab" * 32)
+        self.assertIs(configuration["send_token"], True)
+
+    def test_a_stranger_is_the_same_call_told_not_to_send_the_token(self):
+        configuration = browser_run.page_configuration(
+            self.arguments(action="web-call", token="swc_x", target="sip:web-call@sip.office.test", send_token=False)
+        )
+        self.assertIs(configuration["send_token"], False)
+
+    def test_a_web_call_needs_a_token_and_a_target_and_no_account(self):
+        call = dict(action="web-call", realm="", user="", password="")
+        good = self.arguments(token="swc_x", target="sip:web-call@sip.office.test", **call)
+        self.assertEqual(browser_run.arguments_problem(good), "")
+        self.assertIn("--token", browser_run.arguments_problem(self.arguments(target="sip:a@b", **call)))
+        self.assertIn("--target", browser_run.arguments_problem(self.arguments(token="swc_x", **call)))
+
+    def test_a_registering_phone_still_needs_its_account_and_takes_no_token(self):
+        self.assertEqual(browser_run.arguments_problem(self.arguments()), "")
+        self.assertIn("--user", browser_run.arguments_problem(self.arguments(user="")))
+        self.assertIn("--password", browser_run.arguments_problem(self.arguments(password="")))
+        self.assertIn("--token", browser_run.arguments_problem(self.arguments(token="swc_x")))
 
 
 class Tone(unittest.TestCase):

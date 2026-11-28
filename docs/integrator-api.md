@@ -711,6 +711,40 @@ tagged `wc-<id>`, so the relay's log says which web call an allocation is.
   minute (20 unless set). Nothing was issued.
 - 503 `database`: repeat it.
 
+### The browser's side, with JsSIP
+
+The page needs nothing but what the backend relayed from the `201`: it never registers, so it has no account and
+no password. It connects, then calls `sip_uri` with the token in `token_header` and `ice_servers` for its peer
+connection (JsSIP 3.x; the console's own browser phone is built the same way):
+
+```js
+import { UA, WebSocketInterface } from "jssip";
+
+// `issued` is the 201 above, as your backend passed it to the page.
+const ua = new UA({
+  sockets: [new WebSocketInterface(issued.wss_url)],
+  uri: "sip:web-caller@anonymous.invalid", // nothing the INVITE says about who is calling is read
+  register: false,
+});
+
+ua.on("connected", () => {
+  const session = ua.call(issued.sip_uri, {
+    extraHeaders: [`${issued.token_header}: ${issued.token}`],
+    mediaConstraints: { audio: true, video: false },
+    pcConfig: { iceServers: issued.ice_servers }, // add iceTransportPolicy: "relay" to use the relay only
+  });
+  // A refusal says its status: 403 (spent, expired or another organisation's), 486, 480, 404, 503.
+  session.on("failed", (data) => console.log("refused", data.message?.status_code ?? "no answer"));
+});
+ua.start();
+```
+
+Call as soon as the token is in hand: it lives 30 seconds unless asked for longer, and JsSIP sends the INVITE only
+once the browser has gathered its candidates, which with a TURN server that does not answer can take 40 seconds, so
+ask for a longer `ttl_secs` where the browser's network may block the relay. `session.request.call_id` is the
+Call-ID, which `GET /web-calls/{id}` returns as `sip_call_id` once the call is admitted. A call that is dropped
+(no such token, or no token at all) gets no answer and fails on JsSIP's own timer.
+
 ### What the browser's call is answered with
 
 A browser that presents a token over WebSocket is entered into the flow as a caller who never registered: it has

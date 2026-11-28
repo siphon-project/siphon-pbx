@@ -21,7 +21,13 @@ export function longestSilenceSeconds(registerExpires: number): number {
 /** The refresh must leave at least this much of the idle window spare. */
 export const IDLE_MARGIN_SECONDS = 120;
 
-export type Action = "call" | "answer";
+export type Action = "call" | "answer" | "web-call";
+
+/** The header a web call's token goes in on the INVITE (what `POST /web-calls` answers as `token_header`). */
+export const WEB_CALL_TOKEN_HEADER = "X-Siphon-Web-Call-Token";
+
+/** A web-call token is `swc_` and 64 hex characters; this is only wide enough to keep a header line a header line. */
+const TOKEN_SHAPE = /^[A-Za-z0-9_.-]{1,200}$/;
 
 /** Which candidates the browser may use: `relay` forbids every candidate but a TURN relay's. */
 export type IceTransportPolicy = "all" | "relay";
@@ -36,13 +42,22 @@ export interface IceServerEntry {
 export interface PhoneConfig {
   /** `wss://<organisation hostname>/sip`. */
   server: string;
-  /** The SIP domain, the realm the extension's password is for. */
+  /** The SIP domain, the realm the extension's password is for. Empty for a web call, which has no account. */
   realm: string;
+  /** Empty for a web call. */
   user: string;
+  /** Empty for a web call. */
   password: string;
   action: Action;
-  /** The SIP URI to call, for `call`. */
+  /** The SIP URI to call, for `call` and `web-call`. */
   target: string | null;
+  /** The web-call token, for `web-call`: the page never registers, and this is all it holds. */
+  token: string | null;
+  /**
+   * Whether a web call puts its token on the INVITE. `false` places the same call as a stranger would, with no
+   * token, which is what the end-to-end run needs to show a bare WebSocket INVITE is not answered.
+   */
+  sendToken: boolean;
   /** Seconds a registration lasts before JsSIP refreshes it. */
   registerExpires: number;
   /** Seconds to keep a call up once it is established, before the media is measured. */
@@ -96,18 +111,38 @@ export function iceServersFrom(raw: unknown): IceServerEntry[] {
   });
 }
 
+function optionalText(raw: Record<string, unknown>, name: string): string {
+  const value = raw[name];
+  if (value === undefined) {
+    return "";
+  }
+  if (typeof value !== "string") {
+    throw new ConfigError(`the phone's ${name} is not text`);
+  }
+  return value;
+}
+
 export function parseConfig(raw: unknown): PhoneConfig {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
     throw new ConfigError("the phone's configuration is not an object");
   }
   const fields = raw as Record<string, unknown>;
   const action = text(fields, "action");
-  if (action !== "call" && action !== "answer") {
-    throw new ConfigError(`the phone's action is ${action}, not call or answer`);
+  if (action !== "call" && action !== "answer" && action !== "web-call") {
+    throw new ConfigError(`the phone's action is ${action}, not call, answer or web-call`);
   }
   const target = typeof fields["target"] === "string" && fields["target"] !== "" ? fields["target"] : null;
-  if (action === "call" && target === null) {
+  if ((action === "call" || action === "web-call") && target === null) {
     throw new ConfigError("a call has no target");
+  }
+  const webCall = action === "web-call";
+  const token = webCall ? text(fields, "token") : null;
+  if (token !== null && !TOKEN_SHAPE.test(token)) {
+    throw new ConfigError("the phone's token is not a web-call token");
+  }
+  const sendToken = fields["send_token"] ?? true;
+  if (typeof sendToken !== "boolean") {
+    throw new ConfigError("the phone's send_token is not true or false");
   }
   const registerExpires = seconds(fields, "register_expires", 120);
   if (longestSilenceSeconds(registerExpires) > WEBSOCKET_IDLE_SECONDS - IDLE_MARGIN_SECONDS) {
@@ -128,11 +163,14 @@ export function parseConfig(raw: unknown): PhoneConfig {
   }
   return {
     server: text(fields, "server"),
-    realm: text(fields, "realm"),
-    user: text(fields, "user"),
-    password: text(fields, "password"),
+    // A web call has no account: it never registers, so none of these is asked of it.
+    realm: webCall ? optionalText(fields, "realm") : text(fields, "realm"),
+    user: webCall ? optionalText(fields, "user") : text(fields, "user"),
+    password: webCall ? optionalText(fields, "password") : text(fields, "password"),
     action,
     target,
+    token,
+    sendToken,
     registerExpires,
     talkSeconds: seconds(fields, "talk_seconds", 6),
     waitSeconds: seconds(fields, "wait_seconds", 40),
@@ -147,4 +185,12 @@ export function peerConnectionConfig(config: PhoneConfig): {
   iceTransportPolicy: IceTransportPolicy;
 } {
   return { iceServers: config.iceServers, iceTransportPolicy: config.iceTransportPolicy };
+}
+
+/** The extra header lines of a web call's INVITE: the token, unless the run is placing the call without one. */
+export function webCallHeaders(config: PhoneConfig): string[] {
+  if (config.action !== "web-call" || config.token === null || !config.sendToken) {
+    return [];
+  }
+  return [`${WEB_CALL_TOKEN_HEADER}: ${config.token}`];
 }
