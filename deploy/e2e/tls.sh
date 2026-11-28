@@ -721,6 +721,11 @@ wait_for_proxied_register() {
 }
 reread_published_ports() {
   if [ "$host_network" != 1 ]; then
+    # "127.0.0.1:" publishes a port picked afresh each time the container starts.
+    published="$(compose port caddy 443)"
+    https_port="${published##*:}"
+    published="$(compose port caddy 80)"
+    http_port="${published##*:}"
     published="$(compose port caddy 5061)"
     sips_port="${published##*:}"
   fi
