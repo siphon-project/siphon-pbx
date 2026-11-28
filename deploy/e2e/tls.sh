@@ -206,9 +206,11 @@ secure_cookie() {
 # the SNI and presents a certificate that chains to Caddy's own authority. Proves the layer4 front
 # terminates TLS and issues the SNI's certificate on demand, through the same gate the web UI uses.
 sip_tls_certificate() {
+  # What s_client said is kept for the failure dump: its exit status alone cannot say whether the
+  # handshake, the verification or the connect failed.
   echo |
     openssl s_client -connect "127.0.0.1:$sips_port" -servername "$1" -CAfile "$root" \
-      -verify_return_error >/dev/null 2>&1
+      -verify_return_error >"$work/sip-tls-$1.log" 2>&1
 }
 
 # sip_tls_subject <name>: the subject of whatever answers the SIP-TLS port for that SNI. The proxy must
