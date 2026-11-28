@@ -230,9 +230,21 @@ request() {
 api_call() { request office.test "$office_cookies" "$@"; }
 operator_call() { request pbx.test "$operator_cookies" "$@"; }
 
+# own_flow_numbers <flow document>: adds the numbers the flow's inbound blocks claim to the organisation's own,
+# which a flow may claim only from (the validator says number_not_owned otherwise). One already held is left as it is.
+own_flow_numbers() {
+  local claim
+  while IFS= read -r claim; do
+    api_call POST /trunks/numbers "$claim" >/dev/null 2>&1 || true
+  done < <(jq -c '.nodes[].block | select(.type == "inbound") |
+    ((.numbers // [])[] | select(test("^\\+?[1-9][0-9]{6,14}$")) | {from: .}),
+    ((.ranges // [])[] | {from: .from, to: .to})' <<<"$1")
+}
+
 publish_flow() {
   local document="$1" name id
   name="$(jq -r .name <<<"$document")"
+  own_flow_numbers "$document"
   id="$(api_call POST /flows "$(jq -cn --arg name "$name" '{name: $name}')" | jq -r .id)"
   local saved
   saved="$(api_call PUT "/flows/$id/draft" "$(jq -cn --argjson flow "$document" '{revision: 1, flow: $flow}')")"
