@@ -177,6 +177,13 @@ fail() {
 finish() {
   local status=$?
   if [ -n "${scscf_container:-}" ]; then
+    # A leg that failed the S-CSCF stand-in's checks leaves the call unanswered, so the stand-in's own account of
+    # what it received is the only place the mismatch is written down.
+    if [ "$status" -ne 0 ]; then
+      docker logs "$scscf_container" >"$work/scscf-unfinished.log" 2>&1 || true
+      printf '\n===== the S-CSCF stand-in that never finished (last 60 lines)\n' >&2
+      tail -n 60 "$work/scscf-unfinished.log" >&2 || true
+    fi
     docker rm --force "$scscf_container" >/dev/null 2>&1 || true
   fi
   if [ -n "${brief_bot_container:-}" ]; then
