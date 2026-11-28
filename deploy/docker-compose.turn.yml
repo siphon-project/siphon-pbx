@@ -61,6 +61,9 @@ services:
       - ${SIPHON_PBX_MEDIA_PORT_MIN:-30000}
       - --port-max
       - ${SIPHON_PBX_MEDIA_PORT_MAX:-30063}
+      # A full RFC 8445 agent on ICE legs (a browser): answers checks on the advertised address, offers no
+      # a=ice-lite, and lets the engine answer a browser itself (prompts, a voice bot's WebSocket takeover).
+      - --ice-full
       - --turn-realm
       - siphon-pbx
       - --turn-secret-file

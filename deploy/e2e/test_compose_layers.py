@@ -421,6 +421,16 @@ class Layers(unittest.TestCase):
                 # The positive control: without the layer, no flag of TURN is there.
                 self.assertFalse([flag for flag in plain if flag.startswith("--turn")])
 
+    def test_every_shape_runs_the_engine_with_a_full_ice_agent(self):
+        # A command is a list and compose replaces it, so each layer that restates it can drop a flag. Without
+        # --ice-full the engine answers a browser as ICE-lite and refuses a prompt or a bot's WebSocket takeover
+        # toward one. The positive control is the flag beside it: the same command still carries its media window.
+        for label, files in {**PUBLISHED, **HOST_NAMESPACE}.items():
+            command = self.load(label, files)["services"]["siphon-rtp"]["command"]
+            with self.subTest(layers=label):
+                self.assertEqual(command.count("--ice-full"), 1)
+                self.assertIn("--port-max", command)
+
     def test_the_turn_listeners_follow_the_namespace_shape(self):
         published = self.load("telephony+turn", BASE + TURN)
         command = published["services"]["siphon-rtp"]["command"]

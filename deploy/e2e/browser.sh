@@ -8,7 +8,7 @@
 # what Wireshark reads out of a capture taken inside the stack's network namespace.
 #
 #   a  a browser calls an extension a desk phone is registered for. The browser's offer is a WebRTC one (DTLS-SRTP
-#      over UDP, ICE credentials, a fingerprint) and its leg is answered as one (ICE-lite, a fingerprint, Opus),
+#      over UDP, ICE credentials, a fingerprint) and its leg is answered as one (full ICE, a fingerprint, Opus),
 #      while the desk phone is offered no ICE and no DTLS and answers PCMA; both ends hear the other's tone.
 #   b  a SIP caller rings an extension whose only registered contact is a browser. The browser is offered a
 #      WebRTC leg and answers it; the caller's leg stays plain RTP (PCMU); the audio runs both ways.
@@ -28,10 +28,10 @@
 #      organisation's address, unspent, and admitted at its own; a WebSocket INVITE with no token gets no answer and
 #      is counted dropped. A web call into the voice-bot flow adds the bot's brief naming the marker.
 #
-# The sections run a, c, e, t and then b: on siphon-rtp 0.30.0 each of a, b, c and t meets an engine limit
-# (see their KNOWN LIMIT lines) and b stops the script, and a known limit of one section must not hide the sections
-# that do not hit it. Every limit is detected from the
-# engine's own refusal and printed, never skipped quietly.
+# siphon-rtp runs with --ice-full (the compose layers pass it): a browser leg gets a full RFC 8445 agent, so the
+# engine answers a browser's offer with its own credentials and no a=ice-lite. The sections run a, c, e, t and
+# then b. The one engine limit still open is section t's relayed media (siphon-rtp #552, due in 0.31.0, see its
+# KNOWN LIMIT line); it is detected from the engine's own refusal and printed, never skipped quietly.
 #
 # A browser stays registered by refreshing its registration inside siphon-sip's 300 second idle close of a
 # WebSocket: web/src/browser-phone/config.ts sets the expiry and its tests hold the arithmetic. A call here
@@ -316,11 +316,6 @@ browser_call() {
   [ -s "$work/$name.json" ] || fail "the browser run $name produced no result"
 }
 
-# limit_logged <text>: whether the media engine's log holds the refusal a known limit is detected by.
-limit_logged() {
-  compose logs --no-color --no-log-prefix siphon-rtp 2>&1 | grep -q -- "$1"
-}
-
 # wait_logged <container> <pattern> <what> [seconds]: the container's output holds the pattern.
 wait_logged() {
   for _ in $(seq "${4:-90}"); do
@@ -351,45 +346,28 @@ api_call GET /extensions/registrations |
 
 browser_call a --user 201 --password "$password_201" --action call --target sip:202@sip.office.test \
   --talk-seconds 6 --wait-seconds 40
-# KNOWN LIMIT (2026-11-28, upstream siphon-rtp P16): the engine cannot transcrypt a DTLS-SRTP caller to a
-# desk phone's SDES-SRTP, so the offer toward the phone is refused (`secure-offerer-unsupported`), the ring
-# resolves unreachable, the flow takes the caller to voicemail and the desk phone is never rung. This is
-# detected from the refusal itself, not assumed: when the engine can do it the refusal is gone, the phone
-# reports what it heard, and every assertion below runs in full. Until then the desk phone's and the
-# audio-both-ways assertions are skipped, and so is everything about the browser's own call (the voicemail leg
-# the flow answers it with is refused by the browser, `Bad Media Description`, while ICE-lite answers decline
-# its mDNS-only candidates); the browser's registration is still asserted.
-a_limited=0
-if compose logs --no-color --no-log-prefix siphon-pbx 2>&1 | grep -q 'secure-offerer-unsupported'; then
-  a_limited=1
-  printf 'KNOWN LIMIT (siphon-rtp P16, 2026-11-28): a DTLS-SRTP browser cannot be transcrypted to a SDES desk phone; the call went to voicemail; section a checks only the registration of the browser\n'
-  printf 'browser call: %s\n' "$(jq -c '.done' "$work/a.json")"
-else
-  wait_logged "$phone_a" '^SUMMARY' "the desk phone never reported what it heard" 40
-  docker logs "$phone_a" >"$work/a-phone.log" 2>&1 || true
-  sed -n 's/^SUMMARY //p' "$work/a-phone.log" >"$work/a-phone.json"
-  printf 'browser: %s\n' "$(jq -c '.done.final.stats' "$work/a.json")"
-  printf 'desk phone: %s\n' "$(cat "$work/a-phone.json")"
-fi
+wait_logged "$phone_a" '^SUMMARY' "the desk phone never reported what it heard" 40
+docker logs "$phone_a" >"$work/a-phone.log" 2>&1 || true
+sed -n 's/^SUMMARY //p' "$work/a-phone.log" >"$work/a-phone.json"
+printf 'browser: %s\n' "$(jq -c '.done.final.stats' "$work/a.json")"
+printf 'desk phone: %s\n' "$(cat "$work/a-phone.json")"
 
 # What the browser negotiated: the page reports it from its own peer connection.
 jq -e '.events | map(select(.event == "registered")) | length == 1' "$work/a.json" >/dev/null ||
   fail "the browser did not register over WSS: $(jq -c '.events' "$work/a.json")"
 jq -e '.events[] | select(.event == "registered") | .expires == 120' "$work/a.json" >/dev/null ||
   fail "the browser registered with an expiry other than the one that stays inside siphon-sip's idle close"
-if [ "$a_limited" = 0 ]; then
 jq -e '.done.outcome == "measured" or .done.outcome == "ended"' "$work/a.json" >/dev/null ||
   fail "the browser's call did not finish: $(jq -c '.done' "$work/a.json")"
 jq -e '.done.final.local.transport == "UDP/TLS/RTP/SAVPF" and .done.final.local.iceUfrag
   and .done.final.local.fingerprint and (.done.final.local.codecs[0] | startswith("opus/"))' \
   "$work/a.json" >/dev/null ||
   fail "the browser's offer was not a WebRTC one with Opus first: $(jq -c '.done.final.local' "$work/a.json")"
-jq -e '.done.final.remote.transport == "UDP/TLS/RTP/SAVPF" and .done.final.remote.iceLite
-  and .done.final.remote.fingerprint and .done.final.remote.rtcpMux
+# Full ICE: the engine's answer carries its own credentials and is not ice-lite.
+jq -e '.done.final.remote.transport == "UDP/TLS/RTP/SAVPF" and (.done.final.remote.iceLite | not)
+  and .done.final.remote.iceUfrag and .done.final.remote.fingerprint and .done.final.remote.rtcpMux
   and (.done.final.remote.codecs | map(ascii_downcase | startswith("opus/")) | any)' "$work/a.json" >/dev/null ||
-  fail "the engine's answer to the browser was not ICE-lite DTLS-SRTP with Opus: $(jq -c '.done.final.remote' "$work/a.json")"
-fi
-if [ "$a_limited" = 0 ]; then
+  fail "the engine's answer to the browser was not full-ICE DTLS-SRTP with Opus: $(jq -c '.done.final.remote' "$work/a.json")"
 # The browser's own view of the media: DTLS up, a pair nominated, audio both ways in Opus, and sound in it.
 jq -e '.done.final.stats.dtlsState == "connected" and .done.final.stats.pairSucceeded
   and .done.final.stats.inbound.packets > 50 and .done.final.stats.outbound.packets > 50
@@ -404,9 +382,7 @@ jq -e '.offered_webrtc == false and .offered_transport == "RTP/SAVP" and .answer
 jq -e '.authenticated > 50 and .rms > 1000 and .payload_types == [8] and .sent > 50' \
   "$work/a-phone.json" >/dev/null ||
   fail "the desk phone did not hear the browser's tone as PCMA (the engine's transcode): $(cat "$work/a-phone.json")"
-fi
 # d: Wireshark's reading of the capture.
-if [ "$a_limited" = 0 ]; then
 jq -e '.wire.dtls.client_hello >= 1 and .wire.dtls.server_hello >= 1 and .wire.dtls.use_srtp >= 2
   and .wire.dtls.change_cipher_spec >= 2' "$work/a.json" >/dev/null ||
   fail "Wireshark did not read a DTLS-SRTP handshake: $(jq -c '.wire.dtls' "$work/a.json")"
@@ -417,13 +393,8 @@ jq -e '[.wire.rtp[] | select(.payload_type == "8" and .packets > 50)] | length >
   fail "Wireshark did not read PCMA both ways on the desk phone's leg: $(jq -c '.wire.rtp' "$work/a.json")"
 jq -e '[.wire.rtp[] | select((.payload_type | tonumber) >= 96 and .packets > 50)] | length >= 2' "$work/a.json" >/dev/null ||
   fail "Wireshark did not read dynamic-payload (Opus) RTP both ways on the browser's leg: $(jq -c '.wire.rtp' "$work/a.json")"
-fi
 docker rm --force "$phone_a" >/dev/null 2>&1 || true
-if [ "$a_limited" = 0 ]; then
-  printf 'a: the browser registered over WSS, called the desk phone and heard its tone; the desk phone heard the browser'"'"'s\n'
-else
-  printf 'a: the browser registered over WSS (answering the MD5 challenge of a two-challenge 401); the desk phone leg is the known siphon-rtp P16 limit\n'
-fi
+printf 'a: the browser registered over WSS, called the desk phone and heard its tone; the desk phone heard the browser'"'"'s\n'
 
 # ── c: a browser calls a voice bot ──────────────────────────────────────────────────────────────────────────
 
@@ -466,18 +437,6 @@ wait_logged "$bot_container" 'is listening on' "the stub bot did not start liste
 
 browser_call c --user 201 --password "$password_201" --action call --target sip:+15550106@sip.office.test \
   --talk-seconds 14 --wait-seconds 40
-# KNOWN LIMIT (2026-11-28, siphon-rtp 0.30.0, fixed in 0.30.1): handing a caller to a voice bot is `answer_local`
-# toward a WebSocket, and the engine refuses it for an ICE offerer unless it was started with `--ice-full`
-# (`ws-takeover-ice-unsupported`). A browser is an ICE offerer, so the call is answered 480 by the flow's
-# unavailable port and the bot is never served. Detected from the refusal itself, not assumed: when the engine
-# accepts it the refusal is gone and every assertion below runs in full.
-if limit_logged ws-takeover-ice-unsupported; then
-  printf 'KNOWN LIMIT (siphon-rtp 0.30.0, 0.30.1 fixes it, 2026-11-28): the engine refuses a WebSocket takeover for an ICE offerer (ws-takeover-ice-unsupported); section c checks only that the browser registered and was told the bot is unavailable\n'
-  jq -e '.events | map(select(.event == "registered")) | length == 1' "$work/c.json" >/dev/null ||
-    fail "the browser did not register over WSS: $(jq -c '.events' "$work/c.json")"
-  jq -e '.done.outcome == "failed" and .done.status == 480' "$work/c.json" >/dev/null ||
-    fail "the call to a bot the engine cannot take over was not answered 480: $(jq -c '.done' "$work/c.json")"
-else
 timeout 40 docker wait "$bot_container" >/dev/null 2>&1 || true
 docker logs "$bot_container" >"$work/c-bot.log" 2>&1 || true
 sed -n 's/^served: //p' "$work/c-bot.log" | tail -n 1 >"$work/c-bot.json"
@@ -491,18 +450,13 @@ jq -e '.done.outcome == "ended" or .done.outcome == "measured"' "$work/c.json" >
 jq -e '.audio_frames_in > 25 and .audio_frames_out > 25 and .start.media.sampleRate == 16000
   and .report_status == 204' "$work/c-bot.json" >/dev/null ||
   fail "the bot's socket did not carry the browser's audio both ways: $(cat "$work/c-bot.json")"
-jq -e '.done.final.remote.transport == "UDP/TLS/RTP/SAVPF" and .done.final.remote.iceLite
+jq -e '.done.final.remote.transport == "UDP/TLS/RTP/SAVPF" and (.done.final.remote.iceLite | not)
   and (.done.final.remote.codecs | map(ascii_downcase | startswith("opus/")) | any)
   and .done.final.stats.dtlsState == "connected" and .done.final.stats.inbound.packets > 25
   and .done.final.stats.inbound.energy > 0' "$work/c.json" >/dev/null ||
-  fail "the browser did not hear the bot over a WebRTC leg: $(jq -c '.done.final' "$work/c.json")"
-fi
+  fail "the browser did not hear the bot over a full-ICE WebRTC leg: $(jq -c '.done.final' "$work/c.json")"
 docker rm --force "$bot_container" >/dev/null 2>&1 || true
-if limit_logged ws-takeover-ice-unsupported; then
-  printf 'c: the browser registered; the voice bot leg is the known siphon-rtp 0.30.0 limit\n'
-else
-  printf 'c: the browser reached the voice bot, which heard it and spoke to it\n'
-fi
+printf 'c: the browser reached the voice bot, which heard it and spoke to it\n'
 
 # ── e: a browser calls into a flow on a web-call token ──────────────────────────────────────────────────────
 
@@ -595,15 +549,15 @@ watch_web_call() {
 }
 
 # A prompt (eight seconds) long enough that the call is still up while the token is read back, and that the flow, not the browser,
-# is what ends it. Silence: nothing here asserts on audio, which is what a flow with no bot can promise whatever the
-# media engine does with a browser's leg.
+# is what ends it. A steady tone, so that what the browser reports hearing (packets and energy) is the engine's
+# announcement and not silence.
 python3 -I -c '
-import sys, wave
+import math, struct, sys, wave
 with wave.open(sys.argv[1], "wb") as handle:
     handle.setnchannels(1)
     handle.setsampwidth(2)
     handle.setframerate(8000)
-    handle.writeframes(bytes(2 * 8000 * 8))' "$work/announcement.wav"
+    handle.writeframes(b"".join(struct.pack("<h", int(12000 * math.sin(2 * math.pi * 440 * index / 8000))) for index in range(8000 * 8)))' "$work/announcement.wav"
 
 # upload_announcement <host> <cookie jar> <name>: the eight-second prompt as that organisation's administrator; prints its id.
 upload_announcement() {
@@ -782,18 +736,15 @@ browser_own="$(web_call_start e-own "$(jq -r .wss_url <<<"$other_minted")" "$(jq
 helpers="$helpers $browser_own"
 web_call_result e-own "$browser_own"
 printf 'browser (own organisation): %s\n' "$(jq -c '.done | del(.final)' "$work/e-own.json")"
-# KNOWN LIMIT (2026-11-28, siphon-rtp 0.30.0, fixed in 0.30.1): the engine answers a flow's own media (here the
-# announcement) to an ICE offerer with an SDP that has no ice-ufrag or ice-pwd, and the browser refuses it
-# (`Bad Media Description`). The flow answered, though: the 200 is what the browser reports as the status of that
-# failure. Detected from that answer, so an engine that answers properly takes the first branch and the call
-# plays through.
-if jq -e '.done.outcome == "ended"' "$work/e-own.json" >/dev/null; then
-  printf 'e3: the announcement played to the browser\n'
-elif jq -e '.done.outcome == "failed" and .done.status == 200 and .done.cause == "Bad Media Description"' "$work/e-own.json" >/dev/null; then
-  printf 'KNOWN LIMIT (siphon-rtp 0.30.0, 0.30.1 fixes it, 2026-11-28): the engine answered the web call'"'"'s announcement without ICE credentials and the browser refused the SDP; the flow answered 200, which is what is asserted\n'
-else
+# The flow answers, plays its announcement (a tone) and hangs up: the browser must have heard it, in Opus, over a
+# full-ICE leg the engine answered with credentials of its own.
+jq -e '.done.outcome == "ended"' "$work/e-own.json" >/dev/null ||
   fail "the second organisation's token was not admitted and answered at its own address: $(jq -c '.done' "$work/e-own.json")"
-fi
+jq -e '(.done.final.remote.iceLite | not) and .done.final.remote.iceUfrag and .done.final.stats.dtlsState == "connected"
+  and .done.final.stats.inbound.packets > 50 and .done.final.stats.inbound.energy > 0
+  and .done.final.stats.inbound.codec == "audio/opus"' "$work/e-own.json" >/dev/null ||
+  fail "the browser did not hear the announcement over a full-ICE leg: $(jq -c '.done.final' "$work/e-own.json")"
+printf 'e3: the announcement played to the browser\n'
 other_call_id="$(jq -r '[.events[] | select(.event == "session")][0].call_id' "$work/e-own.json")"
 jq -e --arg call_id "$other_call_id" '.state == "ended" and .sip_call_id == $call_id' \
   <<<"$(web_call_state other.test "$other_backend" "$other_id")" >/dev/null ||
@@ -819,9 +770,8 @@ done
   fail "the stranger's INVITE was not counted as a dropped call"
 printf 'e4: a WebSocket INVITE with no token to a number a flow claims got no final response and was counted dropped\n'
 
-# e5: a web call into the voice-bot flow. The call is admitted and its record carries the marker whatever the media
-# engine does; what the bot is told (its brief names the web call and the marker) and what it hears need the engine
-# to take a browser's leg over to the bot's WebSocket.
+# e5: a web call into the voice-bot flow: admitted, its record carries the marker, the bot's brief names the web call
+# and the marker, and the engine takes the browser's leg over to the bot's WebSocket so each hears the other.
 bot_marker="bot-e2e-$run"
 minted="$(mint_web_call office.test "$web_backend" "$(jq -cn --arg flow "$bot_flow" --arg marker "$bot_marker" \
   '{flow: $flow, marker: $marker, ttl_secs: 60}')")"
@@ -843,27 +793,19 @@ jq -e --arg call_id "$bot_call_id" '.state == "ended" and .sip_call_id == $call_
 jq -e --arg marker "$bot_marker" --arg id "$bot_web_call_id" '.web_call.marker == $marker and .web_call.id == $id' \
   <<<"$(call_record "$bot_call_id")" >/dev/null ||
   fail "the record of the web call into the bot flow does not carry its marker: $(call_record "$bot_call_id")"
-# KNOWN LIMIT (2026-11-28, siphon-rtp 0.30.0, fixed in 0.30.1): see section c. Detected from the engine's
-# refusal of this very call, so a fixed engine runs the assertions below in full.
-if compose logs --no-color --no-log-prefix siphon-rtp 2>&1 | grep -- ws-takeover-ice-unsupported | grep -q -- "$bot_call_id"; then
-  printf 'KNOWN LIMIT (siphon-rtp 0.30.0, 0.30.1 fixes it, 2026-11-28): the engine refused the web call'"'"'s WebSocket takeover; the bot'"'"'s brief and its media are not asserted\n'
-  jq -e '.done.outcome == "failed" and .done.status == 480' "$work/e-bot.json" >/dev/null ||
-    fail "the web call to a bot the engine cannot take over was not answered 480: $(jq -c '.done' "$work/e-bot.json")"
-  printf 'e5: the web call into the voice-bot flow was admitted and its record carries %s; the bot leg is the known siphon-rtp 0.30.0 limit\n' "$bot_marker"
-else
-  timeout 40 docker wait "$bot_container" >/dev/null 2>&1 || true
-  docker logs "$bot_container" >"$work/e-bot-bot.log" 2>&1 || true
-  sed -n 's/^served: //p' "$work/e-bot-bot.log" | tail -n 1 >"$work/e-bot-bot.json"
-  [ -s "$work/e-bot-bot.json" ] || fail "the stub bot said nothing about the web call it served"
-  jq -e --arg marker "$bot_marker" --arg id "$bot_web_call_id" \
-    '.brief.web_call.marker == $marker and .brief.web_call.id == $id' "$work/e-bot-bot.json" >/dev/null ||
-    fail "the bot's brief does not name the web call and its marker: $(jq -c '.brief' "$work/e-bot-bot.json")"
-  jq -e '.audio_frames_in > 25 and .audio_frames_out > 25 and .report_status == 204' "$work/e-bot-bot.json" >/dev/null ||
-    fail "the bot's socket did not carry the web call's audio both ways: $(cat "$work/e-bot-bot.json")"
-  jq -e '.done.outcome == "ended" or .done.outcome == "measured"' "$work/e-bot.json" >/dev/null ||
-    fail "the web call to the bot did not finish: $(jq -c '.done' "$work/e-bot.json")"
-  printf 'e5: the web call reached the voice bot, whose brief names %s, and each heard the other\n' "$bot_marker"
-fi
+timeout 40 docker wait "$bot_container" >/dev/null 2>&1 || true
+docker logs "$bot_container" >"$work/e-bot-bot.log" 2>&1 || true
+sed -n 's/^served: //p' "$work/e-bot-bot.log" | tail -n 1 >"$work/e-bot-bot.json"
+[ -s "$work/e-bot-bot.json" ] || fail "the stub bot said nothing about the web call it served"
+jq -e --arg marker "$bot_marker" --arg id "$bot_web_call_id" \
+  '.brief.web_call.marker == $marker and .brief.web_call.id == $id' "$work/e-bot-bot.json" >/dev/null ||
+  fail "the bot's brief does not name the web call and its marker: $(jq -c '.brief' "$work/e-bot-bot.json")"
+jq -e '.audio_frames_in > 25 and .audio_frames_out > 25 and .report_status == 204' "$work/e-bot-bot.json" >/dev/null ||
+  fail "the bot's socket did not carry the web call's audio both ways: $(cat "$work/e-bot-bot.json")"
+jq -e '(.done.outcome == "ended" or .done.outcome == "measured") and .done.final.stats.inbound.packets > 25
+  and .done.final.stats.inbound.energy > 0' "$work/e-bot.json" >/dev/null ||
+  fail "the web call to the bot did not finish with the bot heard: $(jq -c '.done' "$work/e-bot.json")"
+printf 'e5: the web call reached the voice bot, whose brief names %s, and each heard the other\n' "$bot_marker"
 docker rm --force "$bot_container" >/dev/null 2>&1 || true
 
 # ── t: a browser that can only use a TURN relay ─────────────────────────────────────────────────────────────
@@ -929,8 +871,8 @@ relay_call() {
 }
 
 relay_call t "/out/ice-servers.json" 6
-# KNOWN LIMIT (2026-11-28, siphon-rtp 0.30.0, upstream P18, fixed in 0.30.1): the relay answers 403 to the
-# browser's CreatePermission for the engine's own media address, here a loopback one, because 0.30.0 refuses
+# KNOWN LIMIT (2026-11-28, siphon-rtp 0.30.1, upstream #552 / P18, due in 0.31.0): the relay answers 403 to the
+# browser's CreatePermission for the engine's own media address, here a loopback one, because 0.30.1 refuses
 # every loopback and private peer and has no allow-list of the node's own media. The allocation itself succeeds,
 # so the credential is accepted, but no relayed path can form and the call goes nowhere. Detected from the
 # refusal on the wire (Wireshark reads it), not assumed: when the engine permits its own media the 403 is gone
@@ -938,7 +880,7 @@ relay_call t "/out/ice-servers.json" 6
 t_limited=0
 if jq -e '.done.outcome == "failed" and (.wire.turn.permission_errors["403"] // 0) >= 1' "$work/t.json" >/dev/null; then
   t_limited=1
-  printf 'KNOWN LIMIT (siphon-rtp 0.30.0, upstream P18, 0.30.1 fixes it, 2026-11-28): the relay refused CreatePermission 403 for the engine'"'"'s own media address; section t checks only that the credential was accepted\n'
+  printf 'KNOWN LIMIT (siphon-rtp 0.30.1, upstream #552 / P18, due in 0.31.0, 2026-11-28): the relay refused CreatePermission 403 for the engine'"'"'s own media address; section t checks only that the credential was accepted\n'
   printf 'browser: %s\n' "$(jq -c '.wire.turn' "$work/t.json")"
   jq -e '.wire.turn.allocate_successes >= 1 and ([.events[] | select(.event == "ice_candidate_error" and .code == 401)] | length) == 0' \
     "$work/t.json" >/dev/null ||
@@ -1031,38 +973,26 @@ printf 'browser: %s\n' "$(jq -c '.done.final.stats' "$work/b.json")"
 
 jq -e '.done.outcome == "measured" or .done.outcome == "ended"' "$work/b.json" >/dev/null ||
   fail "the browser's answered call did not finish: $(jq -c '.done' "$work/b.json")"
-jq -e '.done.final.remote.transport == "UDP/TLS/RTP/SAVPF" and .done.final.remote.iceLite
-  and .done.final.remote.fingerprint and .done.final.remote.rtcpMux' "$work/b.json" >/dev/null ||
-  fail "the browser was not offered an ICE-lite DTLS-SRTP leg: $(jq -c '.done.final.remote' "$work/b.json")"
+jq -e '.done.final.remote.transport == "UDP/TLS/RTP/SAVPF" and (.done.final.remote.iceLite | not)
+  and .done.final.remote.iceUfrag and .done.final.remote.fingerprint and .done.final.remote.rtcpMux' "$work/b.json" >/dev/null ||
+  fail "the browser was not offered a full-ICE DTLS-SRTP leg: $(jq -c '.done.final.remote' "$work/b.json")"
 jq -e '.done.final.remote.codecs[0] | ascii_downcase | startswith("opus/")' "$work/b.json" >/dev/null ||
   fail "the browser was not offered Opus first: $(jq -c '.done.final.remote.codecs' "$work/b.json")"
-# KNOWN LIMIT (2026-11-28, siphon-rtp 0.30.0, fixed in 0.30.1): the engine's gate on the caller's leg never opens
-# for a call whose far leg is an ICE one, so every packet the SIP caller sends is dropped (its CDR line for the
-# caller's leg says `packets_dropped` equal to `packets_in`) and the browser, whose own leg is up (DTLS connected,
-# a pair succeeded, its audio sent), receives nothing. Detected from that CDR line and the browser's own report,
-# not assumed: an engine that forwards the caller's audio takes the other branch and the browser must hear it.
-b_limited=0
-# The engine colours its own log lines whatever compose is told, so the escapes come off before the fields are read.
-caller_leg="$(compose logs --no-color --no-log-prefix siphon-rtp 2>&1 | sed 's/\x1b\[[0-9;]*m//g' |
-  grep 'leg="near"' | grep 'remote=127.0.0.1:6091 ' | tail -n 1 || true)"
-printf 'the engine'"'"'s last line for the caller'"'"'s leg: %s\n' "$caller_leg"
-caller_in="$(sed -n 's/.* packets_in=\([0-9]*\) .*/\1/p' <<<"$caller_leg")"
-caller_dropped="$(sed -n 's/.* packets_dropped=\([0-9]*\).*/\1/p' <<<"$caller_leg")"
-if jq -e '.done.final.stats.dtlsState == "connected" and .done.final.stats.pairSucceeded
-  and .done.final.stats.outbound.packets > 50 and .done.final.stats.inbound == null' "$work/b.json" >/dev/null &&
-  [ "${caller_in:-0}" -gt 50 ] && [ "${caller_dropped:-0}" -ge "${caller_in:-0}" ]; then
-  b_limited=1
-  printf 'KNOWN LIMIT (siphon-rtp 0.30.0, 0.30.1 fixes it, 2026-11-28): the engine dropped all %s packets of the SIP caller'"'"'s leg, so the browser heard nothing; section b asserts the browser'"'"'s own leg and what it sent\n' "$caller_dropped"
-  jq -e '.done.final.stats.dtlsState == "connected" and .done.final.stats.pairSucceeded and .done.final.stats.outbound.packets > 50
-    and (.done.final.stats.outbound.codec | ascii_downcase) == "audio/opus"' "$work/b.json" >/dev/null ||
-    fail "the browser's own leg was not up and sending Opus: $(jq -c '.done.final.stats' "$work/b.json")"
-else
+# The browser's own view: DTLS up, a pair nominated, and the caller's audio heard in Opus (the engine forwards the
+# SIP caller's leg to the browser: with an ICE leg on the far side its gate used to stay shut and drop every packet).
 jq -e '.done.final.stats.dtlsState == "connected" and .done.final.stats.pairSucceeded
   and .done.final.stats.inbound.packets > 50 and .done.final.stats.outbound.packets > 50
   and .done.final.stats.inbound.energy > 0
   and .done.final.stats.inbound.codec == "audio/opus"' "$work/b.json" >/dev/null ||
   fail "the browser's media was not up both ways in Opus: $(jq -c '.done.final.stats' "$work/b.json")"
-fi
+# The engine dropped nothing of the caller's leg.
+caller_leg="$(compose logs --no-color --no-log-prefix siphon-rtp 2>&1 | sed 's/\x1b\[[0-9;]*m//g' |
+  grep 'leg="near"' | grep 'remote=127.0.0.1:6091 ' | tail -n 1 || true)"
+printf 'the engine'"'"'s last line for the caller'"'"'s leg: %s\n' "$caller_leg"
+caller_in="$(sed -n 's/.* packets_in=\([0-9]*\) .*/\1/p' <<<"$caller_leg")"
+caller_dropped="$(sed -n 's/.* packets_dropped=\([0-9]*\).*/\1/p' <<<"$caller_leg")"
+[ "${caller_in:-0}" -gt 50 ] && [ "${caller_dropped:-0}" -eq 0 ] ||
+  fail "the engine did not forward the SIP caller's leg (packets_in=${caller_in:-none}, packets_dropped=${caller_dropped:-none}): $caller_leg"
 # The caller's leg: plain RTP, PCMU, to the port SIPp opened, and the engine sent it audio.
 jq -e '[.wire.rtp[] | select(.payload_type == "0" and (.dst | endswith(":6091")) and .packets > 50)] | length == 1' \
   "$work/b.json" >/dev/null ||
@@ -1078,10 +1008,6 @@ jq -e '.direction == "inbound" and .final_code == 200' <<<"$record" >/dev/null |
   fail "the call to the browser was kept as $record"
 docker rm --force "$browser_b" >/dev/null 2>&1 || true
 api_call DELETE "/trunks/$direct_trunk" >/dev/null
-if [ "$b_limited" = 0 ]; then
-  printf 'b: the SIP caller rang the browser, which answered over WebRTC while the caller stayed on plain RTP\n'
-else
-  printf 'b: the SIP caller rang the browser, which answered over WebRTC; the caller'"'"'s audio reaching it is the known siphon-rtp 0.30.0 limit\n'
-fi
+printf 'b: the SIP caller rang the browser, which answered over WebRTC and heard the caller while the caller stayed on plain RTP\n'
 
 step "the browser run is complete"

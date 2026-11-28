@@ -6,6 +6,15 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **The telephony stack runs siphon-rtp 0.30.1 (was 0.30.0) with `--ice-full`.** Every shape of the stack (telephony,
+  host, TURN, TURN on the host) starts the engine with a full ICE agent, so a browser leg is no longer ICE-lite. 0.30.1
+  fixes what 0.30.0 refused: an announcement or voicemail answered to a browser, a voice bot's WebSocket takeover for a
+  browser caller, a SIP caller's audio reaching a browser, and a DTLS-SRTP browser calling an SDES-SRTP desk phone. The
+  browser end to end now asserts all of it with audio both ways in Opus; the one limit left, the relayed media through
+  TURN (siphon-rtp 0.31.0), stays detected and dated.
+
 ### Added
 
 - **Recording and transcription of a call an S-CSCF hands over.** A flow that claims an IMS line's number (a

@@ -460,7 +460,7 @@ parser failed.
 | --- | --- | --- |
 | siphon-pbx | a JSON `fmt` layer on stdout: `timestamp`, `level`, `target`, `fields` (the message is `fields.message`), `span` and `spans` | the process, at start |
 | siphon-sip | `log.format: json` in the rendered `siphon.yaml`; `pretty` renders no `log` block, so the file of a deployment that never set the knob is byte for byte what it was | init-telephony; applied on a restart, which apply-telephony does |
-| siphon-rtp | nothing: **it has no JSON option** at the pinned version (0.30.0). Its `init_tracing` installs the plain `fmt` subscriber and takes no flag, config key or variable for the format. Its lines stay text until that is added upstream | |
+| siphon-rtp | nothing: **it has no JSON option** at the pinned version (0.30.1). Its `init_tracing` installs the plain `fmt` subscriber and takes no flag, config key or variable for the format. Its lines stay text until that is added upstream | |
 
 The console's log view is unchanged either way: siphon-pbx's in-memory ring is a separate layer that sees
 the same events, and siphon-sip's retained log is read over its admin API, which does not depend on its
@@ -1086,7 +1086,7 @@ of it (`CallerOrigin::is_registered`), and only its media differs. A ring toward
 binding is a browser's is a `RingTarget::Browser`. Both choose among media profiles rendered for the purpose
 (`siphon_sip::media_profiles`), where each half of a profile faces one party (see `MediaProfile`):
 
-- **Toward the browser:** `UDP/TLS/RTP/SAVPF`, `ice: force` (siphon-rtp's ICE-lite), no DTLS role imposed (the
+- **Toward the browser:** `UDP/TLS/RTP/SAVPF`, `ice: force` (an ICE leg: siphon-rtp runs `--ice-full` in every compose shape, so the engine runs a full RFC 8445 agent that answers checks on its advertised address and offers no `a=ice-lite`, and answers a browser itself, for a prompt or a voice bot's WebSocket takeover), no DTLS role imposed (the
   engine takes `active` answering a browser's `actpass` and offers `actpass` itself, RFC 5763 §5), `rtcp_mux:
   require` (RFC 9429 §4.1.1) and `codec.offer: [opus]`, with `codec.transcode: [opus]` added to an offer so a
   desk phone's G.711 has an Opus to be transcoded to.

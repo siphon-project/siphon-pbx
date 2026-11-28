@@ -289,7 +289,7 @@ services:
 
   siphon-rtp:
     logging: *logging
-    image: ghcr.io/siphon-project/siphon-rtp:0.30.0@sha256:eac9ac738b88d3a65d54ce316ca47b7719871a6c9412c7b372a062616e0c6533
+    image: ghcr.io/siphon-project/siphon-rtp:0.30.1@sha256:8b6a730029fefe8c558f230ea8922c8def9ff95d50207466b032c249fe0e87c6
     network_mode: "service:telephony-net"
     # The control listener stays on loopback: siphon-sip is its one client. Its own default port is
     # siphon-pbx's. It binds media on every interface and advertises SIPHON_PBX_SIP_ADDRESS in SDP, so
@@ -312,6 +312,9 @@ services:
       - ${SIPHON_PBX_MEDIA_PORT_MIN:-30000}
       - --port-max
       - ${SIPHON_PBX_MEDIA_PORT_MAX:-30063}
+      # A full RFC 8445 agent on ICE legs (a browser): answers checks on the advertised address, offers no
+      # a=ice-lite, and lets the engine answer a browser itself (prompts, a voice bot's WebSocket takeover).
+      - --ice-full
     environment:
       SIPHON_RTP_HEP_COLLECTOR: ${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:9060
     volumes:
