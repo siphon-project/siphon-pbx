@@ -2569,7 +2569,7 @@ to the stylesheet and page it comes from by a test.
   read from its bytes (the page no longer claims an SVG for a PNG), with a second link for a dark favicon
   under `prefers-color-scheme: dark` and an `apple-touch-icon` from the first of them that is a PNG. The
   same chain answers `/favicon.svg` and `/favicon.ico`, which browsers and bookmarks ask for by name. A host
-  that is no site always gets the stock arch.
+  that is no site always gets the stock icon, the SIPhon kit's, with its home screen icon.
 - **Corners, fonts and links.** The corner preset (sharp, default, round) sets the four radius tokens; an
   uploaded font is declared with `@font-face` from our own origin, so `font-src 'self'` and an air-gapped
   deployment both hold, and goes in front of `--sans` or `--display` (headings and the wordmark). The support

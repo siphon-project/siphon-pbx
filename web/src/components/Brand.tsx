@@ -7,7 +7,7 @@
 
 import type { ReactNode } from "react";
 import type { StatusBrand } from "../api/types";
-import { brandAssetUrl, hasAsset, useBrand, wordmarkParts } from "../brand";
+import { brandAssetUrl, hasAsset, showsKitLockup, useBrand, wordmarkParts } from "../brand";
 import { Logo } from "./Icon";
 
 /** The brand's full logo, or `null` when it has none: the light one, and the dark one beside it when set. */
@@ -18,6 +18,17 @@ function FullLogo({ brand }: { brand: StatusBrand }) {
     <span className={dark ? "logo-full themed" : "logo-full"}>
       <img className="logo-light" src={brandAssetUrl("logo_light", brand.revision)} alt={brand.product_name} />
       {dark ? <img className="logo-dark" src={brandAssetUrl("logo_dark", brand.revision)} alt={brand.product_name} /> : null}
+    </span>
+  );
+}
+
+/** The SIPhon kit's "SIPhon /pbx" lockup, outlined so it needs no font: the ink one, and the reversed one beside it
+ *  for the dark theme, the way a deployment's own two logos are shown. */
+function KitLockup() {
+  return (
+    <span className="logo-full themed">
+      <img className="logo-light" src="/brand/siphon-pbx.svg" alt="SIPhon /pbx" />
+      <img className="logo-dark" src="/brand/siphon-pbx-reversed.svg" alt="SIPhon /pbx" />
     </span>
   );
 }
@@ -38,7 +49,7 @@ export function Brand({
 }) {
   const deployment = useBrand();
   const shown = brand ?? deployment;
-  const full = FullLogo({ brand: shown });
+  const full = FullLogo({ brand: shown }) ?? (showsKitLockup(shown) ? KitLockup() : null);
   const tagLine =
     tag !== undefined ? (
       <span className="tag" title={tagTitle}>

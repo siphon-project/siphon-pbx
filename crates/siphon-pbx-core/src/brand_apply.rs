@@ -868,7 +868,7 @@ mod tests {
         assert!(nothing.settings.is_none());
         // Restating the stock values is no change; colours compare as checked, whatever their case.
         let restating =
-            prepared("product_name: SIPhon PBX\naccent: \"#4F46E5\"\nshow_release: true\n");
+            prepared("product_name: SIPhon PBX\naccent: \"#E8541E\"\nshow_release: true\n");
         let restated = plan(&stock, &restating).expect("a plan");
         assert!(restated.changed.is_empty(), "{:?}", restated.changed);
 

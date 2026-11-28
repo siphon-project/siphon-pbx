@@ -122,15 +122,21 @@ function toOklab([red, green, blue]: Rgb): Rgb {
   ];
 }
 
-function fromOklab([lightness, a, b]: Rgb): Rgb {
+/** OKLab as linear sRGB, not yet clamped to the gamut. */
+function fromOklabUnclamped([lightness, a, b]: Rgb): Rgb {
   const l = (lightness + 0.3963377774 * a + 0.2158037573 * b) ** 3;
   const m = (lightness - 0.1055613458 * a - 0.0638541728 * b) ** 3;
   const s = (lightness - 0.0894841775 * a - 1.291485548 * b) ** 3;
   return [
-    gamma(4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s),
-    gamma(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s),
-    gamma(-0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s),
+    4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+    -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+    -0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s,
   ];
+}
+
+function fromOklab(colour: Rgb): Rgb {
+  const [red, green, blue] = fromOklabUnclamped(colour);
+  return [gamma(red), gamma(green), gamma(blue)];
 }
 
 /** `share` (0-1) of `first` and the rest of `second`, mixed in `space` as `color-mix()` mixes them. */
@@ -179,6 +185,34 @@ export function resolve(value: string, tokens: Map<string, string>, seen: Set<st
     if (declared !== undefined && !seen.has(name)) return resolve(declared, tokens, new Set([...seen, name]));
     return reference[2] === undefined ? null : resolve(reference[2], tokens, seen);
   }
+  const relative = /^oklch\(\s*from\s+(.*)\)$/s.exec(text);
+  if (relative) {
+    // `oklch(from <colour> <l> <c> <h>)`: the colour is the leading `var()`, name or hex, then three channels.
+    const body = relative[1] ?? "";
+    const source = /^(var\([^()]*\)|#[0-9a-f]{3,6}|\w+)\s+(.*)$/s.exec(body);
+    if (!source) return null;
+    const origin = resolve(source[1] ?? "", tokens, seen);
+    if (!origin) return null;
+    const [lightness, chroma, hue] = toOklch(origin);
+    // The three channel expressions, split on top-level spaces.
+    const parts: string[] = [];
+    let depth = 0;
+    let current = "";
+    for (const character of (source[2] ?? "").trim()) {
+      if (character === "(") depth += 1;
+      if (character === ")") depth -= 1;
+      if (character === " " && depth === 0 && !/[-+*/]$/.test(current.trim()) && current !== "") {
+        parts.push(current);
+        current = "";
+      } else current += character;
+    }
+    if (current) parts.push(current);
+    if (parts.length !== 3) return null;
+    const channels = { l: lightness, c: chroma, h: hue };
+    const [l, c, h] = parts.map((part) => evaluate(part, channels));
+    if (l === null || c === null || h === null || l === undefined || c === undefined || h === undefined) return null;
+    return fromOklch(l, c, h);
+  }
   const mixed = /^color-mix\(\s*in\s+(\w+)\s*,(.*)\)$/s.exec(text);
   if (mixed) {
     const [first, second] = topLevel(mixed[2] ?? "");
@@ -193,6 +227,85 @@ export function resolve(value: string, tokens: Map<string, string>, seen: Set<st
     return mix(mixed[1] ?? "", firstColour, weight, secondColour);
   }
   return null;
+}
+
+/** Lightness, chroma and hue (degrees) of an OKLab colour. */
+function toOklch(colour: Rgb): Rgb {
+  const [lightness, a, b] = toOklab(colour);
+  return [lightness, Math.hypot(a, b), ((Math.atan2(b, a) * 180) / Math.PI + 360) % 360];
+}
+
+/** An OKLCH colour as sRGB, its chroma reduced until it fits the gamut with its lightness kept, as CSS Color 4
+ *  maps an out-of-gamut colour. */
+function fromOklch(lightness: number, chroma: number, hue: number): Rgb {
+  const radians = (hue * Math.PI) / 180;
+  const inGamut = (c: number) => {
+    const [r, g, b] = fromOklabUnclamped([lightness, c * Math.cos(radians), c * Math.sin(radians)]);
+    return [r, g, b].every((channel) => channel >= -0.0005 && channel <= 1.0005);
+  };
+  let low = 0;
+  let high = chroma;
+  if (inGamut(chroma)) low = chroma;
+  else for (let step = 0; step < 30; step += 1) {
+    const middle = (low + high) / 2;
+    if (inGamut(middle)) low = middle;
+    else high = middle;
+  }
+  return fromOklab([lightness, low * Math.cos(radians), low * Math.sin(radians)]);
+}
+
+/** A tiny evaluator for the number expressions of a relative colour: numbers, the channel names, `+ - * /`,
+ *  parentheses, and `calc()`, `clamp()`, `max()`, `min()`. */
+function evaluate(expression: string, channels: Record<string, number>): number | null {
+  const tokens = expression.match(/[a-z]+|\d*\.?\d+|[-+*/(),]/g) ?? [];
+  let at = 0;
+  const peek = () => tokens[at];
+  const take = () => tokens[at++];
+  const arguments_ = (): number[] => {
+    const values = [sum()];
+    while (peek() === ",") {
+      take();
+      values.push(sum());
+    }
+    return values;
+  };
+  const primary = (): number => {
+    const token = take();
+    if (token === undefined) throw new Error("unexpected end");
+    if (token === "(") {
+      const value = sum();
+      take();
+      return value;
+    }
+    if (token === "-") return -primary();
+    if (/^\d|^\./.test(token)) return Number(token);
+    if (token in channels) return channels[token] ?? 0;
+    if (peek() !== "(") throw new Error(`unknown ${token}`);
+    take();
+    const values = arguments_();
+    take();
+    if (token === "calc") return values[0] ?? 0;
+    if (token === "max") return Math.max(...values);
+    if (token === "min") return Math.min(...values);
+    if (token === "clamp") return Math.min(Math.max(values[0] ?? 0, values[1] ?? 0), values[2] ?? 0);
+    throw new Error(`unknown ${token}`);
+  };
+  const product = (): number => {
+    let value = primary();
+    while (peek() === "*" || peek() === "/") value = take() === "*" ? value * primary() : value / primary();
+    return value;
+  };
+  function sum(): number {
+    let value = product();
+    while (peek() === "+" || peek() === "-") value = take() === "+" ? value + product() : value - product();
+    return value;
+  }
+  try {
+    const value = sum();
+    return at === tokens.length ? value : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Channels as `#rrggbb`, for a readable failure. */

@@ -7,6 +7,7 @@ import type { StatusBrand } from "../api/types";
 import {
   RADIUS_PRESETS,
   STOCK_BRAND,
+  STOCK_DISPLAY,
   STOCK_SANS,
   brandFrom,
   brandTokens,
@@ -30,12 +31,16 @@ afterEach(() => {
 });
 
 describe("the wordmark and logo tile", () => {
-  it("show the stock name and the stock arch when the deployment is unbranded", () => {
+  it("show the SIPhon kit's lockup, light and reversed, when the deployment is unbranded", () => {
     const markup = renderToStaticMarkup(createElement(Brand, { brand: STOCK_BRAND }));
-    // Exactly what every page carried before brands existed.
-    expect(markup).toContain('<div class="wordmark">SIPhon <b>PBX</b></div>');
-    expect(markup).toContain("<svg");
-    expect(markup).not.toContain("<img");
+    expect(markup).toContain('<img class="logo-light" src="/brand/siphon-pbx.svg" alt="SIPhon /pbx"/>');
+    expect(markup).toContain('<img class="logo-dark" src="/brand/siphon-pbx-reversed.svg" alt="SIPhon /pbx"/>');
+    expect(markup).not.toContain("<svg");
+    // A brand that only renames the product is not the kit's, so it gets the tile and its own wordmark.
+    const renamed = renderToStaticMarkup(createElement(Brand, { brand: { ...STOCK_BRAND, product_name: "Example Voice" } }));
+    expect(renamed).toContain('<div class="wordmark">Example <b>Voice</b></div>');
+    expect(renamed).toContain("<svg");
+    expect(renamed).not.toContain("siphon-pbx.svg");
   });
 
   it("show the brand's name and its own mark, asked for by revision, when it has one", () => {
@@ -47,7 +52,7 @@ describe("the wordmark and logo tile", () => {
   });
 
   it("follow the brand the app was given, with no brand passed", () => {
-    expect(renderToStaticMarkup(createElement(Brand))).toContain("SIPhon <b>PBX</b>");
+    expect(renderToStaticMarkup(createElement(Brand))).toContain("siphon-pbx.svg");
     setBrand(branded);
     expect(renderToStaticMarkup(createElement(Brand))).toContain("Example <b>Voice</b>");
   });
@@ -123,7 +128,7 @@ describe("a brand's parts", () => {
       "--radius-md": "10px",
       "--radius-lg": "12px",
       "--sans": STOCK_SANS,
-      "--display": "var(--sans)",
+      "--display": STOCK_DISPLAY,
     });
     expect(brandTokens({ ...branded, accent_dark: "#5eead4" })["--brand-accent-dark"]).toBe("#5eead4");
   });
@@ -138,7 +143,7 @@ describe("a brand's parts", () => {
   it("puts an uploaded font in front of the stock typefaces, the stock ones being the stylesheet's", () => {
     const root = tokensOf(app, ":root");
     expect(root.get("--sans")).toBe(STOCK_SANS);
-    expect(root.get("--display")).toBe("var(--sans)");
+    expect(root.get("--display")).toBe(STOCK_DISPLAY);
     const fonts = brandTokens({ ...branded, assets: ["font_body", "font_display"] });
     expect(fonts["--sans"]).toBe(`"Brand Body", ${STOCK_SANS}`);
     expect(fonts["--display"]).toBe('"Brand Display", var(--sans)');

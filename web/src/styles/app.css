@@ -1,7 +1,24 @@
-/* The two typefaces, bundled rather than fetched: a PBX has to work air-gapped, and a UI that
-   loses its type on a closed network is a UI that looks broken. Both are under the SIL Open Font
+/* The three typefaces, bundled rather than fetched: a PBX has to work air-gapped, and a UI that
+   loses its type on a closed network is a UI that looks broken. All are under the SIL Open Font
    License 1.1; the licences and where the files came from are in public/fonts. Inter ships as one
-   variable file that covers every weight, so the whole family is a single request. */
+   variable file that covers every weight, so the whole family is a single request. Space Grotesk is the
+   SIPhon brand's display face, at the two weights its wordmark uses. */
+@font-face {
+  font-family: "Space Grotesk";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("/fonts/SpaceGrotesk-Regular.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Space Grotesk";
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url("/fonts/SpaceGrotesk-Bold.woff2") format("woff2");
+}
+
 @font-face {
   font-family: "Inter";
   font-style: normal;
@@ -32,17 +49,17 @@
    saves a brand. A deployment may also give a dark-theme accent, --brand-accent-dark, which is declared
    nowhere here on purpose: while it is unset, the dark theme derives its accent from --brand-accent. */
 :root {
-  --brand-accent: #4f46e5;
-  --tube-start: #0ea5e9;
-  --tube-end: #6366f1;
+  --brand-accent: #e8541e;
+  --tube-start: #e8541e;
+  --tube-end: #e8541e;
   /* A QR code stays dark on light in every theme: readers expect it that way round. */
   --qr-dark: #101828;
   --qr-light: #ffffff;
   --sans: "Inter", "Inter var", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", "Cascadia Mono", Menlo, monospace;
-  /* Headings and the wordmark. The body face unless a deployment uploads a display font, which the server
-     and the app then put in front of it. */
-  --display: var(--sans);
+  /* Headings and the wordmark: the SIPhon brand's display face, the body face behind it. A deployment that
+     uploads a display font has the server and the app put it in front. */
+  --display: "Space Grotesk", var(--sans);
   /* Corners, in four steps and a circle. A pill is drawn with --radius-lg at half its height or less,
      so it stays a pill whichever step that is. */
   --radius-xs: 3px;
@@ -52,7 +69,7 @@
   --radius-round: 50%;
 }
 
-/* The light theme: a cool ground, white surfaces, the sky-to-indigo tube, an indigo accent. It is the
+/* The light theme: the SIPhon kit's grey ground, white surfaces, ink text and the one orange accent. It is the
    page's own unless the reader chose dark or their system prefers it, and an element marked
    data-theme="light" (the Branding page's preview) takes it whatever the page shows. */
 :root,
@@ -64,15 +81,15 @@
   --accent: var(--brand-accent);
   /* What a derived colour moves toward to read as "deeper": the hover of a button, accent text. */
   --toward-ink: black;
-  --bg: #eef1f8;
+  --bg: #f3f4f6;
   --surface: #ffffff;
-  --surface-2: #f6f8fc;
-  --border: #dfe5f0;
-  --border-2: #cfd8e6;
-  --border-soft: #e9edf5;
-  --text: #101828;
-  --text-2: #5a6a86;
-  --text-3: #94a3b8;
+  --surface-2: #f9fafb;
+  --border: #e5e7eb;
+  --border-2: #d1d5db;
+  --border-soft: #eceef1;
+  --text: #11161c;
+  --text-2: #4b5563;
+  --text-3: #6b7280;
   --ok: #059669;
   --ok-soft: #ecfdf5;
   --warn: #b45309;
@@ -80,25 +97,25 @@
   --crit: #dc2626;
   --crit-soft: #fef2f2;
   /* The flow canvas's dot grid: a neutral, not a brand colour, but a token all the same. */
-  --canvas-dot: rgba(15, 23, 42, 0.18);
-  --shadow: 0 1px 2px rgba(16, 24, 40, 0.05), 0 12px 28px -18px rgba(16, 24, 40, 0.25);
-  --shadow-float: 0 8px 24px -8px rgba(20, 24, 33, 0.16), 0 2px 6px rgba(20, 24, 33, 0.05);
+  --canvas-dot: rgba(17, 22, 28, 0.18);
+  --shadow: 0 1px 2px rgba(17, 22, 28, 0.05), 0 12px 28px -18px rgba(17, 22, 28, 0.25);
+  --shadow-float: 0 8px 24px -8px rgba(17, 22, 28, 0.16), 0 2px 6px rgba(17, 22, 28, 0.05);
   /* Neutrals with a single job each, named for the job so that a theme can give each its own value. */
   --on-accent: #ffffff;
-  --border-node: #d9e1ee;
-  --border-node-inner: #edf1f7;
-  --edge: #c3cde0;
-  --jack: #b4c0d4;
-  --switch-track: #d5d9e0;
+  --border-node: #dcdfe4;
+  --border-node-inner: #eef0f3;
+  --edge: #c4c9d1;
+  --jack: #b3bac5;
+  --switch-track: #d1d5db;
   --switch-knob: #ffffff;
   --topbar-bg: rgba(255, 255, 255, 0.82);
-  --scrim: rgba(16, 24, 40, 0.36);
-  --backdrop: rgba(16, 24, 40, 0.28);
-  --toast-bg: #101828;
+  --scrim: rgba(17, 22, 28, 0.36);
+  --backdrop: rgba(17, 22, 28, 0.28);
+  --toast-bg: #11161c;
   --toast-error-bg: #7f1d1d;
   --toast-text: #ffffff;
-  --idle: #5f6e84;
-  --idle-soft: #f1f5f9;
+  --idle: #4b5563;
+  --idle-soft: #f3f4f6;
   /* A select's chevron, drawn in an image a custom property cannot reach into, so each theme draws its own. */
   --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 16 16' fill='none' stroke='%238a919e' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6l4 4 4-4'/%3E%3C/svg%3E");
   /* Status shades beside the base three: -strong for text on a -soft ground, -ink for a notice's longer
@@ -156,57 +173,58 @@
   --avatar-6-fg: #6d28d9;
 }
 
-/* The dark theme, siphon-sip's dark ground and surfaces. Declared twice with the same body, because CSS
+/* The dark theme, the kit's ink as the surface and a deeper ink as the ground. Declared twice with the same body, because CSS
    has no way to name a set of declarations: once for a reader who chose dark (or an element marked
    data-theme="dark"), once for a reader who left it to a system that prefers dark. tokens.test.ts holds
    the two bodies identical.
 
-   The accent: the deployment's dark accent when it gave one, otherwise its light accent mixed with 65%
-   white in OKLab. A light accent passes only when white text reads on it, so it may be as dark as black;
-   65% white is the least that still lifts black to 4.5:1 against the dark surfaces and the dark text on the
-   accent, so every accent the server takes derives a dark one that reads. Text on the accent turns dark to
-   match: a light accent carries dark text, as the light theme's dark accent carries white. */
+   The accent: the deployment's dark accent when it gave one, otherwise --accent-lift: the light accent with
+   its OKLCH lightness raised to at least 0.74 (hue and chroma kept, so the stock orange stays orange), or,
+   where a browser cannot do that, mixed with 65% white in OKLab. A light accent may be as dark as black;
+   either way lifts it to 4.5:1 against the dark surfaces and the dark text on the accent, so every accent
+   the server takes derives a dark one that reads. Text on the accent turns dark to match: a light accent
+   carries dark text, as the light theme's dark accent carries white. */
 :root[data-theme="dark"],
 [data-theme="dark"] {
   color-scheme: dark;
-  --accent: var(--brand-accent-dark, color-mix(in oklab, var(--brand-accent) 35%, white));
+  --accent: var(--brand-accent-dark, var(--accent-lift));
   --logo-light-display: none;
   --logo-dark-display: block;
   --toward-ink: white;
-  --bg: #0a0f1e;
-  --surface: #111a2e;
-  --surface-2: #16203a;
-  --border: #24304d;
-  --border-2: #2e3b5c;
-  --border-soft: #1a2440;
-  --text: #e6ecf5;
-  --text-2: #8b9ab4;
-  --text-3: #5f6f8c;
+  --bg: #0c1015;
+  --surface: #11161c;
+  --surface-2: #171d25;
+  --border: #262e39;
+  --border-2: #323b48;
+  --border-soft: #1c232c;
+  --text: #f3f4f6;
+  --text-2: #9ca3af;
+  --text-3: #7b8494;
   --ok: #10b981;
   --ok-soft: #0c2a26;
   --warn: #f59e0b;
   --warn-soft: #2b2112;
   --crit: #f43f5e;
   --crit-soft: #2e1420;
-  --canvas-dot: rgba(148, 163, 184, 0.16);
+  --canvas-dot: rgba(156, 163, 175, 0.16);
   --shadow: 0 1px 0 rgba(255, 255, 255, 0.02) inset, 0 8px 24px -12px rgba(0, 0, 0, 0.6);
   --shadow-float: 0 8px 24px -8px rgba(0, 0, 0, 0.6), 0 2px 6px rgba(0, 0, 0, 0.3);
-  --on-accent: #0a0f1e;
-  --border-node: #2a3654;
-  --border-node-inner: #1c2642;
-  --edge: #3a4868;
-  --jack: #4a5a7c;
-  --switch-track: #2e3b5c;
-  --switch-knob: #e6ecf5;
-  --topbar-bg: rgba(17, 26, 46, 0.82);
-  --scrim: rgba(2, 6, 16, 0.6);
-  --backdrop: rgba(2, 6, 16, 0.5);
-  --toast-bg: #1f2a44;
+  --on-accent: #11161c;
+  --border-node: #2b343f;
+  --border-node-inner: #1d242d;
+  --edge: #3b4654;
+  --jack: #4b5766;
+  --switch-track: #323b48;
+  --switch-knob: #f3f4f6;
+  --topbar-bg: rgba(17, 22, 28, 0.82);
+  --scrim: rgba(4, 6, 9, 0.6);
+  --backdrop: rgba(4, 6, 9, 0.5);
+  --toast-bg: #232b36;
   --toast-error-bg: #7f1d1d;
-  --toast-text: #f1f5fb;
-  --idle: #94a3b8;
-  --idle-soft: #1a2440;
-  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 16 16' fill='none' stroke='%238b9ab4' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6l4 4 4-4'/%3E%3C/svg%3E");
+  --toast-text: #f3f4f6;
+  --idle: #9ca3af;
+  --idle-soft: #1c232c;
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 16 16' fill='none' stroke='%239ca3af' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6l4 4 4-4'/%3E%3C/svg%3E");
   --ok-strong: #34d399;
   --ok-ink: #a7f3d0;
   --ok-border: #065f46;
@@ -258,44 +276,44 @@
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     color-scheme: dark;
-    --accent: var(--brand-accent-dark, color-mix(in oklab, var(--brand-accent) 35%, white));
+    --accent: var(--brand-accent-dark, var(--accent-lift));
     --logo-light-display: none;
     --logo-dark-display: block;
     --toward-ink: white;
-    --bg: #0a0f1e;
-    --surface: #111a2e;
-    --surface-2: #16203a;
-    --border: #24304d;
-    --border-2: #2e3b5c;
-    --border-soft: #1a2440;
-    --text: #e6ecf5;
-    --text-2: #8b9ab4;
-    --text-3: #5f6f8c;
+    --bg: #0c1015;
+    --surface: #11161c;
+    --surface-2: #171d25;
+    --border: #262e39;
+    --border-2: #323b48;
+    --border-soft: #1c232c;
+    --text: #f3f4f6;
+    --text-2: #9ca3af;
+    --text-3: #7b8494;
     --ok: #10b981;
     --ok-soft: #0c2a26;
     --warn: #f59e0b;
     --warn-soft: #2b2112;
     --crit: #f43f5e;
     --crit-soft: #2e1420;
-    --canvas-dot: rgba(148, 163, 184, 0.16);
+    --canvas-dot: rgba(156, 163, 175, 0.16);
     --shadow: 0 1px 0 rgba(255, 255, 255, 0.02) inset, 0 8px 24px -12px rgba(0, 0, 0, 0.6);
     --shadow-float: 0 8px 24px -8px rgba(0, 0, 0, 0.6), 0 2px 6px rgba(0, 0, 0, 0.3);
-    --on-accent: #0a0f1e;
-    --border-node: #2a3654;
-    --border-node-inner: #1c2642;
-    --edge: #3a4868;
-    --jack: #4a5a7c;
-    --switch-track: #2e3b5c;
-    --switch-knob: #e6ecf5;
-    --topbar-bg: rgba(17, 26, 46, 0.82);
-    --scrim: rgba(2, 6, 16, 0.6);
-    --backdrop: rgba(2, 6, 16, 0.5);
-    --toast-bg: #1f2a44;
+    --on-accent: #11161c;
+    --border-node: #2b343f;
+    --border-node-inner: #1d242d;
+    --edge: #3b4654;
+    --jack: #4b5766;
+    --switch-track: #323b48;
+    --switch-knob: #f3f4f6;
+    --topbar-bg: rgba(17, 22, 28, 0.82);
+    --scrim: rgba(4, 6, 9, 0.6);
+    --backdrop: rgba(4, 6, 9, 0.5);
+    --toast-bg: #232b36;
     --toast-error-bg: #7f1d1d;
-    --toast-text: #f1f5fb;
-    --idle: #94a3b8;
-    --idle-soft: #1a2440;
-    --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 16 16' fill='none' stroke='%238b9ab4' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6l4 4 4-4'/%3E%3C/svg%3E");
+    --toast-text: #f3f4f6;
+    --idle: #9ca3af;
+    --idle-soft: #1c232c;
+    --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 16 16' fill='none' stroke='%239ca3af' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6l4 4 4-4'/%3E%3C/svg%3E");
     --ok-strong: #34d399;
     --ok-ink: #a7f3d0;
     --ok-border: #065f46;
@@ -353,6 +371,10 @@
 :root,
 [data-theme] {
   --accent-hover: color-mix(in oklab, var(--accent) 86%, var(--toward-ink));
+  /* The primary button's hover: deeper, as the accent text's is, unless the button carries dark text (see
+     below), where deeper would lose the text its contrast. */
+  --accent-fill-hover: color-mix(in oklab, var(--accent) 86%, var(--toward-ink));
+  --accent-lift: color-mix(in oklab, var(--brand-accent) 35%, #ffffff);
   --accent-soft: color-mix(in oklab, var(--accent) 9%, var(--surface));
   --tube: linear-gradient(120deg, var(--tube-start), var(--tube-end));
   --tube-soft: linear-gradient(
@@ -370,6 +392,22 @@
   --accent-ink: color-mix(in oklab, var(--accent) 78%, var(--toward-ink));
   --row-hover: color-mix(in oklab, var(--accent) 2%, var(--surface));
   --row-selected: color-mix(in oklab, var(--accent) 5%, var(--surface));
+}
+
+/* What needs a browser that reads relative colours (Chrome 119, Safari 16.4, Firefox 128), so it is stated
+   only where it is understood and the block above is what the rest get.
+
+   --on-accent in the light theme: white on an accent dark enough for it (every accent the server takes is),
+   the ink on a lighter one, so the stock orange carries ink (4.95:1) where white would reach only 3.67:1.
+   The lightness 0.6 splits the two: the lightest accent white reads on is 0.57, the orange is 0.64.
+   The dark theme states its own text on the accent and keeps it. */
+@supports (color: oklch(from red l c h)) {
+  :root,
+  [data-theme] {
+    --on-accent: oklch(from var(--accent) clamp(0.2, calc((0.6 - l) * 1000), 1) 0 0);
+    --accent-fill-hover: color-mix(in oklab, var(--accent) 86%, oklch(from var(--on-accent) calc(1 - l) 0 0));
+    --accent-lift: oklch(from var(--brand-accent) max(l, 0.74) c h);
+  }
 }
 
 * {
@@ -391,7 +429,7 @@ body {
 }
 
 a {
-  color: var(--accent);
+  color: var(--accent-ink);
   text-decoration: none;
 }
 
@@ -475,8 +513,8 @@ h3 {
 }
 
 .btn.primary:hover:not(:disabled) {
-  background: var(--accent-hover);
-  border-color: var(--accent-hover);
+  background: var(--accent-fill-hover);
+  border-color: var(--accent-fill-hover);
 }
 
 .btn.active {
@@ -528,7 +566,7 @@ h3 {
   background: none;
   border: none;
   padding: 0;
-  color: var(--accent);
+  color: var(--accent-ink);
   cursor: pointer;
   font-size: inherit;
 }
@@ -1927,7 +1965,7 @@ a.account-action:hover {
 
 .steps li.current .marker {
   border-color: var(--accent);
-  color: var(--accent);
+  color: var(--accent-ink);
 }
 
 .steps li.done .marker {
@@ -1956,7 +1994,7 @@ a.account-action:hover {
 }
 
 .steps li.current .step-note {
-  color: var(--accent);
+  color: var(--accent-ink);
 }
 
 /* Key and value lists */

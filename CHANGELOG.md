@@ -1295,6 +1295,11 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Changed
 
+- **The default brand is the SIPhon kit.** Without a deployment brand the console shows the kit's mark and "SIPhon /pbx"
+  lockup (light and reversed), its favicon and home screen icon, ink and orange `#e8541e` on a `#f3f4f6` ground (the
+  accent is a fill, with ink text on it and a deeper shade for accent text; the dark theme lifts it, keeping its hue),
+  and Space Grotesk for headings, bundled with its licence. The old blue-indigo gradient is gone. A deployment brand
+  overrides all of it as before; one without a display font now gets Space Grotesk where it got the body face.
 - **Over WebSocket only a registered browser or a web-call token reaches a flow-claimed number.** A browser that
   has neither used to enter the flow of any number it dialled, like a carrier; it is now dropped as a stranger,
   with no answer. Carriers over UDP, TCP and TLS are unchanged.

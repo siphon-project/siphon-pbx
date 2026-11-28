@@ -22184,10 +22184,18 @@ async fn the_tab_icon_is_the_favicon_then_the_mark_then_the_stock_arch_and_never
     let lossy = |bytes: &[u8]| Value::String(String::from_utf8_lossy(bytes).into_owned());
     let stock = office.get("/favicon.ico").await;
     if siphon_pbx_api::ui_is_built() {
-        // Unbranded: the stock arch, as the SVG it is, by either name.
+        // Unbranded: the kit's icon, as the ICO it is by its traditional name and as the SVG it is by the other.
         assert_eq!(stock.status, StatusCode::OK);
-        assert_eq!(stock.headers[header::CONTENT_TYPE], "image/svg+xml");
-        assert_eq!(office.get("/favicon.svg").await.body, stock.body);
+        assert!(
+            stock.headers[header::CONTENT_TYPE]
+                .to_str()
+                .is_ok_and(|content_type| content_type.contains("icon")),
+            "{:?}",
+            stock.headers[header::CONTENT_TYPE]
+        );
+        let stock_svg = office.get("/favicon.svg").await;
+        assert_eq!(stock_svg.status, StatusCode::OK);
+        assert_eq!(stock_svg.headers[header::CONTENT_TYPE], "image/svg+xml");
     }
 
     // A PNG mark is the icon by both names, as a PNG.
@@ -22235,11 +22243,15 @@ async fn the_tab_icon_is_the_favicon_then_the_mark_then_the_stock_arch_and_never
         assert_ne!(served.body, lossy(&favicon), "{path}");
         assert_ne!(served.body, lossy(&mark), "{path}");
         if siphon_pbx_api::ui_is_built() {
-            assert_eq!(
-                served.headers[header::CONTENT_TYPE],
-                "image/svg+xml",
-                "{path}"
-            );
+            // The stock icon, each by its own type: the kit's ICO by its traditional name, the SVG by the other.
+            let content_type = served.headers[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap_or_default();
+            if path == "/favicon.ico" {
+                assert!(content_type.contains("icon"), "{path}: {content_type}");
+            } else {
+                assert_eq!(content_type, "image/svg+xml", "{path}");
+            }
         }
     }
     // Removing the favicon falls back to the mark, and removing that to the arch.

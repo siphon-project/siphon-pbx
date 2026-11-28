@@ -31,10 +31,12 @@ const GRAPHIC = 3;
 /** The pairs body text is set in, each a text token on the ground it sits on. */
 const TEXT_PAIRS: [string, string][] = [
   ...["--text", "--text-2"].flatMap((text) => ["--bg", "--surface", "--surface-2"].map((ground): [string, string] => [text, ground])),
-  ["--accent", "--surface"],
-  ["--accent", "--bg"],
+  // Accent text is set in --accent-ink: the stock orange is a fill (3.67:1 on white), the ink shade of it is text.
+  ["--accent-ink", "--surface"],
+  ["--accent-ink", "--bg"],
   ["--on-accent", "--accent"],
-  ["--on-accent", "--accent-hover"],
+  ["--on-accent", "--accent-fill-hover"],
+  ["--accent-hover", "--accent-soft"],
   ["--accent-ink", "--accent-soft"],
   ["--ok-strong", "--ok-soft"],
   ["--ok-ink", "--ok-soft"],
@@ -52,7 +54,7 @@ const TEXT_PAIRS: [string, string][] = [
     [`--fam-${family}-fg`, "--surface-2"],
   ]),
   ...[1, 2, 3, 4, 5, 6].map((n): [string, string] => [`--avatar-${n}-fg`, `--avatar-${n}-bg`]),
-  // The selected sidebar item: the tube's two ends at 16% over the sidebar, which is what --tube-soft paints.
+  // The selected sidebar item: the brand's two ends at 16% over the sidebar, which is what --tube-soft paints.
   ["--text", "color-mix(in srgb, var(--tube-start) 16%, var(--surface))"],
   ["--text", "color-mix(in srgb, var(--tube-end) 16%, var(--surface))"],
 ];
@@ -61,10 +63,17 @@ const TEXT_PAIRS: [string, string][] = [
 const GRADIENT_GROUNDS = new Set(["var(--tube-soft)"]);
 
 /** A block family's tile holds only its icon, so it is a graphic. */
-const GRAPHIC_PAIRS: [string, string][] = ["start", "route", "prompt", "people", "message", "voice_ai", "end"].map((family) => [
-  `--fam-${family}-fg`,
-  `--fam-${family}-bg`,
-]);
+const GRAPHIC_PAIRS: [string, string][] = [
+  // The accent as a fill or a stroke (the brand, the call's path, a focus ring) against the grounds it is drawn on.
+  ["--accent", "--surface"],
+  ["--accent", "--bg"],
+  ["--tube-end", "--surface"],
+  ["--tube-end", "--bg"],
+  ...["start", "route", "prompt", "people", "message", "voice_ai", "end"].map((family): [string, string] => [
+    `--fam-${family}-fg`,
+    `--fam-${family}-bg`,
+  ]),
+];
 
 /** Each rule in either stylesheet that sets its own text colour on its own ground, both from tokens. */
 function rulePairs(): { selector: string; text: string; ground: string }[] {
@@ -160,6 +169,16 @@ describe("every text and ground pair reads in both themes", () => {
     expect(pairs).toContain(".pill.ok");
     expect(pairs).toContain(".notice.info");
     expect(pairs.length).toBeGreaterThan(10);
+  });
+
+  it("puts ink on the stock orange and white on every accent the server takes, in the light theme", () => {
+    // The orange is a fill: white on it reaches only 3.67:1, ink 4.95:1.
+    expect(toHex(colour(theme(LIGHT), "--on-accent"))).toBe("#161616");
+    expect(contrast(colour(theme(LIGHT), "--on-accent"), colour(theme(LIGHT), "--accent"))).toBeGreaterThanOrEqual(TEXT);
+    // The darkest and the lightest accents the server takes (white must read on them), and the old indigo.
+    for (const accent of ["#000000", "#0f766e", "#4f46e5", "#767676"]) {
+      expect(toHex(colour(theme(LIGHT, { "--brand-accent": accent }), "--on-accent")), accent).toBe("#ffffff");
+    }
   });
 
   it("derives a readable dark accent from any accent the server takes", () => {

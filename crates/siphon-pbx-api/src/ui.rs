@@ -49,8 +49,9 @@ const FAVICON_ICO: &str = "favicon.ico";
 /// What a browser's tab icon is taken from, in order; the stock arch after them.
 const ICON_CHAIN: [AssetKind; 2] = [AssetKind::Favicon, AssetKind::Mark];
 
-/// The icon link the page is built with: the stock arch.
-const STOCK_ICON_LINK: &str = "<link rel=\"icon\" href=\"/favicon.svg\" type=\"image/svg+xml\" />";
+/// The icon links the page is built with: the stock icon (the SIPhon kit's) and the home screen icon that goes
+/// with it, on one line of `index.html`. A brand's own icon replaces both.
+const STOCK_ICON_LINK: &str = "<link rel=\"icon\" href=\"/favicon.svg\" type=\"image/svg+xml\" /><link rel=\"apple-touch-icon\" href=\"/brand/apple-touch-icon.png\" />";
 
 /// The stock body typeface stack, as app.css declares `--sans`; an uploaded body font goes in front of it.
 const STOCK_SANS: &str =
@@ -395,9 +396,10 @@ pub async fn serve(State(state): State<AppState>, request: Request) -> Response 
             }
         }
     }
-    // A browser asking for the icon by its traditional name gets the stock arch, as the arch's own type.
+    // A browser asking for the icon by its traditional name gets the stock icon: the kit's ICO when the bundle
+    // has it, else the SVG, each as its own type.
     if path == FAVICON_ICO
-        && let Some(response) = file(FAVICON)
+        && let Some(response) = file(FAVICON_ICO).or_else(|| file(FAVICON))
     {
         return response;
     }
@@ -445,11 +447,11 @@ mod tests {
         assert!(page.contains("<title>SIPhon PBX</title>"), "{page}");
         assert_eq!(page.matches("<title>").count(), 1);
         assert!(page.contains(
-            "<style>:root{--brand-accent:#4f46e5;--tube-start:#0ea5e9;--tube-end:#6366f1;--tube:linear-gradient(120deg, #0ea5e9, #6366f1)}</style></head>"
+            "<style>:root{--brand-accent:#e8541e;--tube-start:#e8541e;--tube-end:#e8541e;--tube:linear-gradient(120deg, #e8541e, #e8541e)}</style></head>"
         ));
         // Nothing else of the page changed: taking the style out gives the page back.
         let without_style = page.replace(
-            "<style>:root{--brand-accent:#4f46e5;--tube-start:#0ea5e9;--tube-end:#6366f1;--tube:linear-gradient(120deg, #0ea5e9, #6366f1)}</style>",
+            "<style>:root{--brand-accent:#e8541e;--tube-start:#e8541e;--tube-end:#e8541e;--tube:linear-gradient(120deg, #e8541e, #e8541e)}</style>",
             "",
         );
         assert_eq!(without_style, SOURCE_INDEX);
@@ -627,7 +629,12 @@ mod tests {
         ] {
             let page = render_index(SOURCE_INDEX, &brand);
             assert!(page.contains(STOCK_ICON_LINK), "{page}");
-            assert!(!page.contains("apple-touch-icon"), "{page}");
+            // The kit's home screen icon goes with the stock icon, and with nothing else.
+            assert_eq!(
+                page.matches("rel=\"apple-touch-icon\"").count(),
+                1,
+                "{page}"
+            );
             assert_eq!(page.matches("rel=\"icon\"").count(), 1);
         }
     }
@@ -707,7 +714,7 @@ mod tests {
         );
         assert!(dark_only.contains(STOCK_ICON_LINK), "{dark_only}");
         assert!(dark_only.contains("favicon_dark?r=7\" type=\"image/png\" media="));
-        assert!(!dark_only.contains("apple-touch-icon"));
+        assert_eq!(dark_only.matches("rel=\"apple-touch-icon\"").count(), 1);
     }
 
     #[test]
@@ -810,7 +817,7 @@ mod tests {
         let stock = render_index(SOURCE_INDEX, &Brand::stock());
         assert_eq!(
             stock.replace(
-                "<style>:root{--brand-accent:#4f46e5;--tube-start:#0ea5e9;--tube-end:#6366f1;--tube:linear-gradient(120deg, #0ea5e9, #6366f1)}</style>",
+                "<style>:root{--brand-accent:#e8541e;--tube-start:#e8541e;--tube-end:#e8541e;--tube:linear-gradient(120deg, #e8541e, #e8541e)}</style>",
                 "",
             ),
             SOURCE_INDEX
@@ -902,7 +909,7 @@ mod tests {
             stylesheet.contains(&format!("  --sans: {STOCK_SANS};\n")),
             "app.css declares --sans as {STOCK_SANS}"
         );
-        assert!(stylesheet.contains("  --display: var(--sans);\n"));
+        assert!(stylesheet.contains("  --display: \"Space Grotesk\", var(--sans);\n"));
         let web = include_str!("../../../web/src/brand.ts");
         for family in [BODY_FAMILY, DISPLAY_FAMILY] {
             assert!(

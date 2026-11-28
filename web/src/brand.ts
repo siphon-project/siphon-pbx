@@ -10,10 +10,10 @@ import type { BrandAssetKind, BrandRadius, BrandSettings, Branding, StatusBrand 
 /** The stock brand, what an unbranded deployment shows. It matches the server's defaults. */
 export const STOCK_BRAND: StatusBrand = {
   product_name: "SIPhon PBX",
-  accent: "#4f46e5",
+  accent: "#e8541e",
   accent_dark: null,
-  gradient_start: "#0ea5e9",
-  gradient_end: "#6366f1",
+  gradient_start: "#e8541e",
+  gradient_end: "#e8541e",
   has_mark: false,
   assets: [],
   radius: "default",
@@ -36,6 +36,9 @@ export const RADIUS_PRESETS: Record<BrandRadius, readonly [string, string, strin
 
 /** The stock body typeface stack, as app.css declares `--sans`. */
 export const STOCK_SANS = '"Inter", "Inter var", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
+
+/** The stock display stack, as app.css declares `--display`: the SIPhon brand's Space Grotesk, then the body face. */
+export const STOCK_DISPLAY = '"Space Grotesk", var(--sans)';
 
 /** The family names an uploaded body and display font are declared under, by the server and here. */
 export const BODY_FAMILY = "Brand Body";
@@ -78,7 +81,7 @@ export function brandTokens(
     "--tube": `linear-gradient(120deg, ${brand.gradient_start}, ${brand.gradient_end})`,
     ...Object.fromEntries(RADIUS_TOKENS.map((token, index) => [token, radius[index] ?? ""])),
     "--sans": hasAsset(brand, "font_body") ? `"${BODY_FAMILY}", ${STOCK_SANS}` : STOCK_SANS,
-    "--display": hasAsset(brand, "font_display") ? `"${DISPLAY_FAMILY}", var(--sans)` : "var(--sans)",
+    "--display": hasAsset(brand, "font_display") ? `"${DISPLAY_FAMILY}", var(--sans)` : STOCK_DISPLAY,
   };
 }
 
@@ -121,6 +124,16 @@ export function settingsOf(branding: BrandSettings): BrandSettings {
     support_url: linkOf(branding.support_url),
     docs_url: linkOf(branding.docs_url),
   };
+}
+
+/** Whether the brand is the stock SIPhon one with nothing of its own to show: it takes the kit's mark and lockup. */
+export function showsKitLockup(brand: Pick<StatusBrand, "product_name" | "assets">): boolean {
+  return (
+    brand.product_name === STOCK_BRAND.product_name &&
+    !hasAsset(brand, "mark") &&
+    !hasAsset(brand, "logo_light") &&
+    !hasAsset(brand, "logo_dark")
+  );
 }
 
 /** A product name split for the wordmark: the last word carries the tube, as "PBX" always has. */

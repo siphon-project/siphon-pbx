@@ -1,4 +1,9 @@
-# siphon-pbx
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/siphon-pbx-header-reversed.png">
+    <img src="docs/assets/siphon-pbx-header.png" alt="SIPhon /pbx" width="100%">
+  </picture>
+</p>
 
 A PBX built on [siphon-sip](https://github.com/siphon-project/siphon-sip) and
 [siphon-rtp](https://github.com/siphon-project/siphon-rtp): extensions, trunks, queues, voicemail and

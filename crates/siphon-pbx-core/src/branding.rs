@@ -39,12 +39,14 @@ use crate::siphon_sip;
 
 /// What the stock brand calls the product.
 pub const DEFAULT_PRODUCT_NAME: &str = "SIPhon PBX";
-/// The stock accent: the primary button, links and selection (`--accent` in the stylesheet).
-pub const DEFAULT_ACCENT: &str = "#4f46e5";
-/// Where the stock brand's gradient (`--tube`) starts.
-pub const DEFAULT_GRADIENT_START: &str = "#0ea5e9";
+/// The stock accent, the SIPhon family's orange: the brand mark, the call's path on the canvas and the primary
+/// button (`--accent` in the stylesheet). Dark text reads on it, not white, so [`check_accent`] takes it as
+/// it is and the stylesheet puts the right text on it.
+pub const DEFAULT_ACCENT: &str = "#e8541e";
+/// Where the stock brand's gradient (`--tube`) starts. The stock brand has no gradient: both ends are the accent.
+pub const DEFAULT_GRADIENT_START: &str = "#e8541e";
 /// Where the stock brand's gradient ends.
-pub const DEFAULT_GRADIENT_END: &str = "#6366f1";
+pub const DEFAULT_GRADIENT_END: &str = "#e8541e";
 /// What the stock brand calls itself on the wire.
 pub const DEFAULT_SIP_PRODUCT: &str = siphon_sip::PRODUCT;
 
@@ -62,10 +64,10 @@ pub const MAX_LINK_CHARS: usize = 512;
 /// The contrast white text must reach on the accent: WCAG 2 level AA for normal text.
 pub const MINIMUM_ACCENT_CONTRAST: f64 = 4.5;
 /// The dark theme's text on the accent (`--on-accent` there), which a dark accent must carry.
-pub const DARK_ON_ACCENT: &str = "#0a0f1e";
+pub const DARK_ON_ACCENT: &str = "#11161c";
 /// The dark theme's ground and surfaces (`--bg`, `--surface`, `--surface-2`), which a dark accent is read
 /// on as link text.
-pub const DARK_GROUNDS: [&str; 3] = ["#0a0f1e", "#111a2e", "#16203a"];
+pub const DARK_GROUNDS: [&str; 3] = ["#0c1015", "#11161c", "#171d25"];
 
 /// Why a brand was refused.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -436,11 +438,12 @@ pub fn check_colour(field: &'static str, value: &str) -> std::result::Result<Col
     })
 }
 
-/// The accent: a colour white text on it can be read on.
+/// The accent: a colour white text on it can be read on. The stock accent is the one exception, so that a
+/// form showing it can be saved as it stands: it carries dark text, which the stylesheet chooses.
 pub fn check_accent(value: &str) -> std::result::Result<Colour, BrandError> {
     let accent = check_colour("accent", value)?;
     let ratio = accent.contrast_with_white();
-    if ratio < MINIMUM_ACCENT_CONTRAST {
+    if ratio < MINIMUM_ACCENT_CONTRAST && accent.as_str() != DEFAULT_ACCENT {
         return Err(BrandError::AccentTooLight {
             accent: accent.as_str().to_owned(),
             ratio,
