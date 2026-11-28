@@ -372,14 +372,15 @@ jq -e '.done.final.remote.transport == "UDP/TLS/RTP/SAVPF" and (.done.final.remo
 jq -e '.done.final.stats.dtlsState == "connected" and .done.final.stats.pairSucceeded
   and .done.final.stats.inbound.packets > 50 and .done.final.stats.outbound.packets > 50
   and .done.final.stats.inbound.energy > 0
-  and .done.final.stats.inbound.codec == "audio/opus" and .done.final.stats.outbound.codec == "audio/opus"' \
+  and (.done.final.stats.inbound.codec | ascii_downcase) == "audio/opus" and (.done.final.stats.outbound.codec | ascii_downcase) == "audio/opus"' \
   "$work/a.json" >/dev/null ||
   fail "the browser's media was not up both ways in Opus: $(jq -c '.done.final.stats' "$work/a.json")"
-# The desk phone's: not a WebRTC leg at all, SDES-SRTP PCMA, and it heard the browser's tone.
+# The desk phone's: not a WebRTC leg at all, SDES-SRTP PCMA, and it heard the browser's tone. The level is the
+# tone after the browser's capture processing and Opus (about 900 measured on 2026-11-28; silence decodes to nearly zero).
 jq -e '.offered_webrtc == false and .offered_transport == "RTP/SAVP" and .answered_payload_type == 8
   and (.offered_payload_types | index(111) | not)' "$work/a-phone.json" >/dev/null ||
   fail "the desk phone was not offered a plain leg without Opus: $(cat "$work/a-phone.json")"
-jq -e '.authenticated > 50 and .rms > 1000 and .payload_types == [8] and .sent > 50' \
+jq -e '.authenticated > 50 and .rms > 300 and .payload_types == [8] and .sent > 50' \
   "$work/a-phone.json" >/dev/null ||
   fail "the desk phone did not hear the browser's tone as PCMA (the engine's transcode): $(cat "$work/a-phone.json")"
 # d: Wireshark's reading of the capture.
@@ -742,7 +743,7 @@ jq -e '.done.outcome == "ended"' "$work/e-own.json" >/dev/null ||
   fail "the second organisation's token was not admitted and answered at its own address: $(jq -c '.done' "$work/e-own.json")"
 jq -e '(.done.final.remote.iceLite | not) and .done.final.remote.iceUfrag and .done.final.stats.dtlsState == "connected"
   and .done.final.stats.inbound.packets > 50 and .done.final.stats.inbound.energy > 0
-  and .done.final.stats.inbound.codec == "audio/opus"' "$work/e-own.json" >/dev/null ||
+  and (.done.final.stats.inbound.codec | ascii_downcase) == "audio/opus"' "$work/e-own.json" >/dev/null ||
   fail "the browser did not hear the announcement over a full-ICE leg: $(jq -c '.done.final' "$work/e-own.json")"
 printf 'e3: the announcement played to the browser\n'
 other_call_id="$(jq -r '[.events[] | select(.event == "session")][0].call_id' "$work/e-own.json")"
@@ -894,7 +895,7 @@ jq -e '.done.final.stats.selectedPair.local == "relay" and .done.final.stats.pai
   and .done.final.stats.dtlsState == "connected"' "$work/t.json" >/dev/null ||
   fail "the browser's selected candidate was not a relay one: $(jq -c '.done.final.stats' "$work/t.json")"
 jq -e '.done.final.stats.inbound.packets > 50 and .done.final.stats.outbound.packets > 50
-  and .done.final.stats.inbound.energy > 0 and .done.final.stats.inbound.codec == "audio/opus"' "$work/t.json" >/dev/null ||
+  and .done.final.stats.inbound.energy > 0 and (.done.final.stats.inbound.codec | ascii_downcase) == "audio/opus"' "$work/t.json" >/dev/null ||
   fail "the media was not up both ways in Opus through the relay: $(jq -c '.done.final.stats' "$work/t.json")"
 # The credential was accepted: no refusal from the TURN server reached the page, and Wireshark read the allocation.
 jq -e '[.events[] | select(.event == "ice_candidate_error" and .code == 401)] | length == 0' "$work/t.json" >/dev/null ||
@@ -983,7 +984,7 @@ jq -e '.done.final.remote.codecs[0] | ascii_downcase | startswith("opus/")' "$wo
 jq -e '.done.final.stats.dtlsState == "connected" and .done.final.stats.pairSucceeded
   and .done.final.stats.inbound.packets > 50 and .done.final.stats.outbound.packets > 50
   and .done.final.stats.inbound.energy > 0
-  and .done.final.stats.inbound.codec == "audio/opus"' "$work/b.json" >/dev/null ||
+  and (.done.final.stats.inbound.codec | ascii_downcase) == "audio/opus"' "$work/b.json" >/dev/null ||
   fail "the browser's media was not up both ways in Opus: $(jq -c '.done.final.stats' "$work/b.json")"
 # The engine dropped nothing of the caller's leg.
 caller_leg="$(compose logs --no-color --no-log-prefix siphon-rtp 2>&1 | sed 's/\x1b\[[0-9;]*m//g' |
