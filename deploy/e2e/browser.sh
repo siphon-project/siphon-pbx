@@ -390,9 +390,14 @@ api_call GET /extensions/registrations |
 direct_trunk="$(api_call POST /trunks '{"name": "Direct-dial carrier", "direction": "inbound", "host": "127.0.0.1",
   "port": 5090, "transport": "udp", "authentication": "ip", "source_networks": ["127.0.0.1"]}' | jq -r .id)"
 [ -n "$direct_trunk" ] && [ "$direct_trunk" != null ] || fail "the direct-dial carrier trunk was not created"
+# The carrier addresses the extension at the organisation's SIP domain, which is how a call is told to be for it.
+sed -e 's/@\[remote_ip\]:\[remote_port\]/@sip.office.test/' -e 's/@\[remote_ip\]/@sip.office.test/' \
+  "$here/invite_answered_media_uac.xml" >"$work/scenarios/invite_answered_media_domain_uac.xml"
+grep -q 'sip:\[service\]@sip.office.test SIP/2.0' "$work/scenarios/invite_answered_media_domain_uac.xml" ||
+  fail "the caller's scenario was not addressed to the organisation's SIP domain"
 b_call_id="e2e-browser-callee-$run@example.invalid"
 docker run --rm --network "container:$netns" --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
-  -sf /scenarios/invite_answered_media_uac.xml -i 127.0.0.1 -p 5091 -mi 127.0.0.1 -mp 6091 -s 203 \
+  -sf /scenarios/invite_answered_media_domain_uac.xml -i 127.0.0.1 -p 5091 -mi 127.0.0.1 -mp 6091 -s 203 \
   -cid_str "$b_call_id" -m 1 -timeout 60s -timeout_error 127.0.0.1:5060 >"$work/b-sipp.log" 2>&1 ||
   fail "the SIP caller's call to the browser did not complete"
 for _ in $(seq 60); do
