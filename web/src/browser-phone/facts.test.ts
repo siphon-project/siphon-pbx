@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { sdpFacts, summariseStats } from "./facts";
+import { sdpFacts, selectedPair, summariseStats } from "./facts";
 
 // A browser's offer and an ICE-lite engine's answer, in the shape each really writes them (RFC 8839,
 // RFC 8843, RFC 5763): trimmed to the audio section, with the fields the test asserts on.
@@ -109,6 +109,7 @@ describe("what a call's statistics say", () => {
       dtlsState: "connected",
       iceState: "connected",
       pairSucceeded: true,
+      selectedPair: { local: null, remote: null, relayProtocol: null },
       inbound: { packets: 240, bytes: 9000, codec: "audio/opus", samples: 230400, energy: 0.5 },
       outbound: { packets: 250, bytes: 10000, codec: "audio/opus" },
     });
@@ -129,5 +130,46 @@ describe("what a call's statistics say", () => {
     expect(
       summariseStats([{ type: "candidate-pair", nominated: true, state: "in-progress" }]).pairSucceeded,
     ).toBe(false);
+  });
+});
+
+describe("which candidates the selected pair is made of", () => {
+  const entries = (localType: string, relayProtocol?: string) => [
+    { type: "transport", id: "T", selectedCandidatePairId: "P" },
+    { type: "candidate-pair", id: "P", nominated: true, state: "succeeded", localCandidateId: "L", remoteCandidateId: "R" },
+    { type: "candidate-pair", id: "Q", nominated: false, state: "failed", localCandidateId: "L2", remoteCandidateId: "R" },
+    { type: "local-candidate", id: "L", candidateType: localType, ...(relayProtocol === undefined ? {} : { relayProtocol }) },
+    { type: "local-candidate", id: "L2", candidateType: "host" },
+    { type: "remote-candidate", id: "R", candidateType: "host" },
+  ];
+
+  it("reads a relayed pair as relay, and the protocol the TURN server was reached over", () => {
+    expect(selectedPair(entries("relay", "udp"))).toEqual({ local: "relay", remote: "host", relayProtocol: "udp" });
+  });
+
+  it("tells a relayed pair from a direct one, which is the positive control for the relay assertion", () => {
+    expect(selectedPair(entries("host"))).toEqual({ local: "host", remote: "host", relayProtocol: null });
+  });
+
+  it("follows the transport's selection, not just any pair that succeeded", () => {
+    const report = [
+      { type: "transport", id: "T", selectedCandidatePairId: "P" },
+      { type: "candidate-pair", id: "O", nominated: true, state: "succeeded", localCandidateId: "L0", remoteCandidateId: "R" },
+      { type: "candidate-pair", id: "P", nominated: true, state: "succeeded", localCandidateId: "L", remoteCandidateId: "R" },
+      { type: "local-candidate", id: "L0", candidateType: "host" },
+      { type: "local-candidate", id: "L", candidateType: "relay" },
+      { type: "remote-candidate", id: "R", candidateType: "host" },
+    ];
+    expect(selectedPair(report)?.local).toBe("relay");
+  });
+
+  it("falls back to the nominated pair without a transport selection, as Firefox reports it", () => {
+    const report = entries("srflx").filter((entry) => entry.type !== "transport");
+    expect(selectedPair(report)?.local).toBe("srflx");
+  });
+
+  it("is nothing while no pair was chosen", () => {
+    expect(selectedPair([{ type: "transport", id: "T" }])).toBeNull();
+    expect(selectedPair([{ type: "candidate-pair", id: "P", nominated: false, state: "waiting" }])).toBeNull();
   });
 });

@@ -66,6 +66,15 @@ def stun(kind, username=None):
     return struct.pack("!HHI", kind, len(attributes), MAGIC_COOKIE) + bytes(range(12)) + attributes
 
 
+def stun_error(kind, code):
+    """A STUN error response of `kind` carrying an ERROR-CODE attribute (RFC 8489 section 14.8): two reserved
+    bytes, the hundreds in the class, the rest in the number, and a reason phrase."""
+    reason = b"Unauthorized"
+    attribute = b"\0\0" + bytes([code // 100, code % 100]) + reason
+    attributes = struct.pack("!HH", 0x0009, len(attribute)) + attribute + b"\0" * (-len(attribute) % 4)
+    return struct.pack("!HHI", kind, len(attributes), MAGIC_COOKIE) + bytes(range(12)) + attributes
+
+
 def dtls_record(content_type, body, sequence):
     return struct.pack("!BHH", content_type, 0xFEFD, 0) + sequence.to_bytes(6, "big") + struct.pack("!H", len(body)) + body
 
@@ -152,6 +161,39 @@ class WireFacts(unittest.TestCase):
         self.assertEqual(facts["stun"]["requests"], 1)
         self.assertEqual(facts["stun"]["successes"], 0)
 
+    def test_wireshark_reads_a_turn_allocation_and_the_challenge_that_opens_every_exchange(self):
+        # RFC 8656: the first Allocate is answered 401 whatever the credential, the retry carries it. A
+        # refusal of the credential itself is a second 401, which is how a rejected one reads here.
+        accepted = self.read(
+            [
+                udp_datagram(BROWSER, ENGINE, stun(0x0003)),
+                udp_datagram(ENGINE, BROWSER, stun_error(0x0113, 401)),
+                udp_datagram(BROWSER, ENGINE, stun(0x0003)),
+                udp_datagram(ENGINE, BROWSER, stun(0x0103)),
+            ]
+        )
+        self.assertEqual(
+            accepted["turn"],
+            {"allocate_requests": 2, "allocate_successes": 1, "allocate_errors": {"401": 1}},
+        )
+        rejected = self.read(
+            [
+                udp_datagram(BROWSER, ENGINE, stun(0x0003)),
+                udp_datagram(ENGINE, BROWSER, stun_error(0x0113, 401)),
+                udp_datagram(BROWSER, ENGINE, stun(0x0003)),
+                udp_datagram(ENGINE, BROWSER, stun_error(0x0113, 401)),
+            ]
+        )
+        self.assertEqual(
+            rejected["turn"],
+            {"allocate_requests": 2, "allocate_successes": 0, "allocate_errors": {"401": 2}},
+        )
+        # An ICE check is not a TURN allocation.
+        self.assertEqual(
+            self.read([udp_datagram(BROWSER, ENGINE, stun(0x0001, "abcd:Zq3f"))])["turn"],
+            {"allocate_requests": 0, "allocate_successes": 0, "allocate_errors": {}},
+        )
+
     def test_wireshark_reads_each_legs_rtp_with_its_payload_type(self):
         # The browser's leg carries Opus (a dynamic type, 111) and the phone's leg carries PCMA (8): the two
         # are told apart by payload type and by the ports they flow between.
@@ -219,6 +261,53 @@ class Command(unittest.TestCase):
         command = self.command(mappings=[("office.test", "192.0.2.5"), ("pbx.test", "192.0.2.5")])
         self.assertIn("--host-resolver-rules=MAP office.test 192.0.2.5,MAP pbx.test 192.0.2.5", command)
         self.assertFalse([flag for flag in self.command(mappings=[]) if "host-resolver" in flag])
+
+
+class PageConfiguration(unittest.TestCase):
+    def arguments(self, **overrides):
+        values = dict(
+            server="wss://office.test/sip",
+            realm="sip.office.test",
+            user="203",
+            password="secret",
+            action="answer",
+            target=None,
+            register_expires=120,
+            talk_seconds=6,
+            wait_seconds=40,
+            ice_servers_file="",
+            ice_transport_policy="all",
+        )
+        values.update(overrides)
+        return type("Arguments", (), values)()
+
+    def test_it_asks_for_every_kind_of_candidate_and_names_no_server_unless_told_to(self):
+        configuration = browser_run.page_configuration(self.arguments())
+        self.assertEqual(configuration["ice_transport_policy"], "all")
+        self.assertNotIn("ice_servers", configuration)
+
+    def test_it_hands_the_page_the_servers_of_the_file_exactly_as_the_api_answered_them(self):
+        answer = {
+            "ice_servers": [
+                {"urls": ["turn:192.0.2.10:3478"], "username": "2000000000:m-1", "credential": "AAAA"}
+            ]
+        }
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+            path = Path(directory) / "ice.json"
+            path.write_text(json.dumps(answer))
+            configuration = browser_run.page_configuration(
+                self.arguments(ice_servers_file=str(path), ice_transport_policy="relay")
+            )
+        self.assertEqual(configuration["ice_servers"], answer["ice_servers"])
+        self.assertEqual(configuration["ice_transport_policy"], "relay")
+
+    def test_a_file_that_is_not_an_answer_is_an_error_and_not_an_empty_list(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+            for text in ('{"servers": []}', "[]", '{"ice_servers": "turn:192.0.2.10"}'):
+                path = Path(directory) / "ice.json"
+                path.write_text(text)
+                with self.assertRaises(ValueError, msg=text):
+                    browser_run.page_configuration(self.arguments(ice_servers_file=str(path)))
 
 
 class Tone(unittest.TestCase):

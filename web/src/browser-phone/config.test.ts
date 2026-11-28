@@ -1,10 +1,13 @@
 import { describe, expect, it } from "vitest";
+import iceServersFixture from "../api/ice-servers.fixture.json";
 import {
   ConfigError,
   IDLE_MARGIN_SECONDS,
   WEBSOCKET_IDLE_SECONDS,
+  iceServersFrom,
   longestSilenceSeconds,
   parseConfig,
+  peerConnectionConfig,
 } from "./config";
 
 const base = {
@@ -58,5 +61,45 @@ describe("the browser phone's configuration", () => {
     expect(() => parseConfig({ ...base, user: "" })).toThrow(ConfigError);
     expect(() => parseConfig({ ...base, talk_seconds: -1 })).toThrow(ConfigError);
     expect(() => parseConfig({ ...base, talk_seconds: "6" })).toThrow(ConfigError);
+  });
+});
+
+describe("the ICE servers a call gathers candidates from", () => {
+  it("has none and gathers every kind of candidate unless told otherwise", () => {
+    const config = parseConfig(base);
+    expect(config.iceServers).toEqual([]);
+    expect(config.iceTransportPolicy).toBe("all");
+    expect(peerConnectionConfig(config)).toEqual({ iceServers: [], iceTransportPolicy: "all" });
+  });
+
+  it("reads what the API answered, which is JSON the server emitted (api/ice-servers.fixture.json)", () => {
+    const servers = iceServersFrom(iceServersFixture);
+    expect(servers).toHaveLength(1);
+    expect(servers[0]?.urls).toEqual(["turn:192.0.2.10:3478", "turn:192.0.2.10:3478?transport=tcp"]);
+    const config = parseConfig({
+      ...base,
+      ice_servers: iceServersFixture.ice_servers,
+      ice_transport_policy: "relay",
+    });
+    expect(peerConnectionConfig(config)).toEqual({ iceServers: servers, iceTransportPolicy: "relay" });
+  });
+
+  it("refuses relay-only with nothing to relay through, and a server it cannot use", () => {
+    expect(() => parseConfig({ ...base, ice_transport_policy: "relay" })).toThrow(ConfigError);
+    // The same configuration with a server is the positive control.
+    expect(() =>
+      parseConfig({ ...base, ice_transport_policy: "relay", ice_servers: iceServersFixture.ice_servers }),
+    ).not.toThrow();
+    expect(() => parseConfig({ ...base, ice_transport_policy: "sometimes" })).toThrow(ConfigError);
+    for (const broken of [
+      { urls: [], username: "u", credential: "c" },
+      { urls: ["turn:192.0.2.10"], username: "", credential: "c" },
+      { urls: ["turn:192.0.2.10"], username: "u" },
+      { urls: "turn:192.0.2.10", username: "u", credential: "c" },
+      "turn:192.0.2.10",
+    ]) {
+      expect(() => parseConfig({ ...base, ice_servers: [broken] })).toThrow(ConfigError);
+    }
+    expect(() => parseConfig({ ...base, ice_servers: "turn:192.0.2.10" })).toThrow(ConfigError);
   });
 });

@@ -131,6 +131,9 @@ impl App {
             // No voice runtime, so this server runs no bots of its own — the ordinary state of a stack
             // without the voice overlay. The tests that need one build it with `running_voice_bots`.
             voice_runtime: None,
+            // No TURN relay: the ordinary state of a stack without the TURN overlay. The tests that need
+            // one build the server with `with_a_turn_relay`.
+            turn: None,
             // No private networks named: a bot is reached over wss:// or loopback, today's rule.
             voice_bot_private_networks: Arc::default(),
             // The public policy: an endpoint on loopback is refused, as in a deployment that set nothing.
@@ -206,6 +209,28 @@ impl App {
             sip_admin: Some(Arc::new(
                 siphon_pbx_core::system::sip_admin::SipAdmin::new(base_url, "s3cret")
                     .expect("an admin client"),
+            )),
+            ..self.state.clone()
+        };
+        Self {
+            router: router(state.clone()),
+            state,
+            host: self.host.clone(),
+            cookie: self.cookie.clone(),
+        }
+    }
+
+    /// This browser, at a server whose TURN relay credentials are minted under `secret`, with a lifetime
+    /// of `credential_ttl_secs`.
+    fn with_a_turn_relay(&self, secret: &str, credential_ttl_secs: u64) -> Self {
+        let state = AppState {
+            turn: Some(Arc::new(
+                siphon_pbx_core::turn_credentials::TurnSettings::new(
+                    siphon_pbx_core::turn_credentials::TurnSecret::new(secret).expect("a secret"),
+                    vec!["turn:192.0.2.10:3478".to_owned()],
+                    credential_ttl_secs,
+                )
+                .expect("TURN settings"),
             )),
             ..self.state.clone()
         };
@@ -9668,6 +9693,7 @@ async fn two_nodes_each_serve_their_own_siphon_sip_their_own_trunks_and_every_ca
     let role = Role {
         registers_trunks: true,
         cluster_address: None,
+        ..Role::default()
     };
     for node in ["pbx-node-a", "pbx-node-b"] {
         instances::register(
@@ -9772,6 +9798,7 @@ async fn one_registrant_is_looked_up_by_its_aor_whichever_node_owns_it_and_in_th
     let role = Role {
         registers_trunks: true,
         cluster_address: None,
+        ..Role::default()
     };
     for node in ["pbx-node-a", "pbx-node-b"] {
         instances::register(
@@ -15619,6 +15646,8 @@ fn member_route(method: &str, path: &str) -> bool {
                 || path == messages
                 || path == format!("{message}/audio")
                 || path == "/api/v1/calls"
+                // The relays a browser phone may use, for anyone signed in: a member's phone needs them too.
+                || path == "/api/v1/webrtc/ice-servers"
                 // The calls that are up now, which a member sees on their own extensions only.
                 || path == "/api/v1/calls/live"
                 || path == "/api/v1/calls/00000000-0000-4000-8000-000000000000/transcript"
@@ -17904,6 +17933,162 @@ async fn a_members_session_is_the_shape_the_web_app_reads() {
     assert!(
         actual == expected,
         "web/src/api/member-session.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+// ── webrtc ice servers ───────────────────────────────────────────────────────────────────────────────
+
+/// Register a node of the test database as `node`, with the TURN URIs of its relay.
+async fn register_node_with_relay(test: &TestDatabase, node: &str, turn_uris: &[&str]) -> String {
+    let registration = siphon_pbx_core::instances::register(
+        &test.database,
+        &siphon_pbx_core::instances::NodeId::parse(node).expect("a node id"),
+        &siphon_pbx_core::instances::Role {
+            turn_uris: turn_uris.iter().map(|uri| (*uri).to_owned()).collect(),
+            ..siphon_pbx_core::instances::Role::default()
+        },
+        "test",
+        siphon_pbx_core::migrate::latest_version(),
+    )
+    .await
+    .expect("register");
+    registration.id
+}
+
+#[tokio::test]
+async fn without_a_turn_relay_the_ice_servers_are_an_empty_list_for_a_signed_in_user_and_refused_to_a_stranger()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    // Even with a node that has URIs: no secret here means nothing can be minted.
+    register_node_with_relay(&test, "node-a", &["turn:192.0.2.10:3478"]).await;
+    let answer = office.get("/api/v1/webrtc/ice-servers").await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    assert_eq!(answer.body, json!({ "ice_servers": [] }));
+    assert_eq!(answer.cache_control.as_deref(), Some("no-store"));
+
+    let mut stranger = office.at(&office.host.clone());
+    let refused = stranger.get("/api/v1/webrtc/ice-servers").await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{}", refused.body);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_ice_servers_are_the_live_nodes_relays_under_a_credential_tagged_with_the_member() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut administrator) = onboard(&test).await;
+    let member = invite_and_join(
+        &mut administrator,
+        "sam@example.com",
+        "Sam Carter",
+        "member",
+    )
+    .await;
+    let sam = user_id(&mut administrator, "sam@example.com").await;
+    // Two nodes share one relay address and a third has its own; a fourth has no relay; a fifth stopped
+    // beating long ago and so is no longer a member.
+    register_node_with_relay(&test, "node-a", &["turn:192.0.2.10:3478"]).await;
+    register_node_with_relay(&test, "node-b", &["turn:192.0.2.10:3478"]).await;
+    register_node_with_relay(
+        &test,
+        "node-c",
+        &["turn:192.0.2.11:3478", "turn:192.0.2.11:3478?transport=tcp"],
+    )
+    .await;
+    register_node_with_relay(&test, "node-d", &[]).await;
+    let gone = register_node_with_relay(&test, "node-e", &["turn:192.0.2.99:3478"]).await;
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE instances SET last_seen = now() - interval '1 hour' WHERE id = $1::text::uuid",
+            &[&gone],
+        )
+        .await
+        .expect("age the node");
+
+    let mut member = member.with_a_turn_relay("static-auth-secret", 600);
+    let before = jiff::Timestamp::now().as_second();
+    let answer = member.get("/api/v1/webrtc/ice-servers").await;
+    let after = jiff::Timestamp::now().as_second();
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    assert_eq!(answer.cache_control.as_deref(), Some("no-store"));
+    let servers = answer.body["ice_servers"].as_array().expect("a list");
+    let urls: Vec<_> = servers
+        .iter()
+        .map(|server| server["urls"].clone())
+        .collect();
+    assert_eq!(
+        urls,
+        vec![
+            json!(["turn:192.0.2.10:3478"]),
+            json!(["turn:192.0.2.11:3478", "turn:192.0.2.11:3478?transport=tcp"])
+        ],
+        "one entry per distinct live relay: {servers:?}"
+    );
+    let username = servers[0]["username"].as_str().expect("a username");
+    let (expiry, tag) = username.split_once(':').expect("expiry:tag");
+    assert_eq!(tag, format!("m-{sam}"));
+    let expiry: i64 = expiry.parse().expect("an expiry");
+    assert!((before + 600..=after + 600).contains(&expiry), "{expiry}");
+    // The credential is the HMAC of the username under the secret, which the TURN server recomputes.
+    let expected = siphon_pbx_core::turn_credentials::credential_for(
+        &siphon_pbx_core::turn_credentials::TurnSecret::new("static-auth-secret")
+            .expect("a secret"),
+        u64::try_from(expiry).expect("positive"),
+        tag,
+    );
+    assert_eq!(servers[0]["credential"], json!(expected.credential));
+    assert_eq!(servers[1]["username"], servers[0]["username"]);
+    assert_eq!(servers[1]["credential"], servers[0]["credential"]);
+    // Another member gets a credential of their own.
+    let other = administrator.with_a_turn_relay("static-auth-secret", 600);
+    let mut other = other;
+    let theirs = other.get("/api/v1/webrtc/ice-servers").await;
+    assert_ne!(
+        theirs.body["ice_servers"][0]["username"],
+        servers[0]["username"]
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// The answer as the web app reads it, pinned to `web/src/api/ice-servers.fixture.json`: the app's tests
+/// read that same file, so the shape the app is written against is the one this server emits. Regenerate
+/// with SIPHON_PBX_WRITE_FIXTURES=1.
+#[tokio::test]
+async fn the_ice_servers_are_the_shape_the_web_app_reads() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, office) = onboard(&test).await;
+    register_node_with_relay(
+        &test,
+        "node-a",
+        &["turn:192.0.2.10:3478", "turn:192.0.2.10:3478?transport=tcp"],
+    )
+    .await;
+    let mut office = office.with_a_turn_relay("static-auth-secret", 3600);
+    let mut answer = office.get("/api/v1/webrtc/ice-servers").await.body;
+    assert_eq!(answer["ice_servers"].as_array().map(Vec::len), Some(1));
+    // The values that differ from run to run: the expiry and the user in the username, and so the
+    // credential. Their shape is asserted by the test above.
+    let username = answer["ice_servers"][0]["username"]
+        .as_str()
+        .expect("username");
+    assert!(username.contains(":m-"), "{username}");
+    answer["ice_servers"][0]["username"] =
+        json!("1900000000:m-00000000-0000-4000-8000-00000000000a");
+    answer["ice_servers"][0]["credential"] = json!("AAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+    let expected = format!("{}\n", serde_json::to_string_pretty(&answer).expect("json"));
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api/ice-servers.fixture.json");
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "web/src/api/ice-servers.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
     );
     test.finish().await.expect("cleanup");
 }
@@ -26570,6 +26755,7 @@ async fn a_live_member(test: &TestDatabase, node: &str, address: &str) {
         &siphon_pbx_core::instances::Role {
             registers_trunks: true,
             cluster_address: Some(address.parse().expect("an address")),
+            ..siphon_pbx_core::instances::Role::default()
         },
         "test",
         siphon_pbx_core::migrate::latest_version(),

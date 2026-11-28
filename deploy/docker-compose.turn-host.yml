@@ -1,0 +1,48 @@
+# TURN on the host's own network namespace, to pair with docker-compose.host.yml.
+#
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.telephony.yml:docker-compose.host.yml:docker-compose.turn.yml:docker-compose.turn-host.yml
+#
+# Name it whenever both docker-compose.turn.yml and docker-compose.host.yml are named, and after both.
+#
+# Why a layer of its own. siphon-rtp's command is a list, so each layer that adds a flag restates the whole
+# of it, and the host-namespace shape's differs from the published-port one's: the metrics listener stays on
+# the internal address, the relay binds the outward-facing address rather than every one, and the media window
+# is wider. Left to docker-compose.turn.yml alone, a host-namespace stack would silently lose all three. The
+# restatement cannot live in docker-compose.host.yml either: it would add TURN flags to every host-namespace
+# stack, and without the secret file they ask for, siphon-rtp refuses to start.
+#
+# Nothing is published: TURN binds the host's own interfaces, on the address SIPHON_PBX_SIP_BIND names (every
+# one by default). Open 3478, UDP and TCP, in the host's firewall.
+
+services:
+  # Holds nothing in this shape, and must not publish the port siphon-rtp now binds itself: docker-compose.turn.yml
+  # added it to the pause container, and this layer comes after it.
+  telephony-net:
+    ports: !reset []
+
+  siphon-rtp:
+    command:
+      - --control
+      - ${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:8081
+      - --control-secret-file
+      - /secrets/media_engine_secret
+      - --metrics-addr
+      - ${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:9091
+      - --relay-bind-ip
+      - ${SIPHON_PBX_SIP_BIND:-0.0.0.0}
+      - --advertise-ip
+      - ${SIPHON_PBX_SIP_ADDRESS:?set SIPHON_PBX_SIP_ADDRESS to the address phones and trunks reach this machine at}
+      - --port-min
+      - ${SIPHON_PBX_MEDIA_PORT_MIN:-30000}
+      - --port-max
+      - ${SIPHON_PBX_MEDIA_PORT_MAX:-30999}
+      - --turn-realm
+      - siphon-pbx
+      - --turn-secret-file
+      - /secrets/turn_secret
+      - --turn-udp
+      - ${SIPHON_PBX_SIP_BIND:-0.0.0.0}:3478
+      - --turn-tcp
+      - ${SIPHON_PBX_SIP_BIND:-0.0.0.0}:3478
+      - --turn-relay-ip
+      - ${SIPHON_PBX_SIP_ADDRESS:?set SIPHON_PBX_SIP_ADDRESS to the address phones and trunks reach this machine at}

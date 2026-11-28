@@ -847,6 +847,65 @@ async fn a_node_whose_heartbeat_stopped_is_no_longer_a_member() {
     test.finish().await.expect("cleanup");
 }
 
+#[tokio::test]
+async fn each_live_nodes_turn_uris_are_known_and_follow_its_heartbeat() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let database = &test.database;
+    let register = |name: &'static str, uris: &[&str]| {
+        let role = instances::Role {
+            turn_uris: uris.iter().map(|uri| (*uri).to_owned()).collect(),
+            ..instances::Role::default()
+        };
+        async move {
+            instances::register(
+                database,
+                &instances::NodeId::parse(name).expect("node id"),
+                &role,
+                "test",
+                latest_version(),
+            )
+            .await
+            .expect("register")
+        }
+    };
+    let mut relayed = register("pbx-node-a", &["turn:192.0.2.10:3478"]).await;
+    register("pbx-node-b", &[]).await;
+    let stalled = register("pbx-node-c", &["turn:192.0.2.30:3478"]).await;
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE instances SET last_seen = now() - interval '31 seconds' WHERE id = $1::text::uuid",
+            &[&stalled.id],
+        )
+        .await
+        .expect("age the stalled node");
+    // Only the live node that has a relay: a node with none stores NULL, and a stalled one is no member.
+    assert_eq!(
+        instances::live_turn_uris(database).await.expect("uris"),
+        vec![vec!["turn:192.0.2.10:3478".to_owned()]]
+    );
+    // The next beat writes what the process is configured with now.
+    relayed.role.turn_uris = vec!["turn:192.0.2.11:3478".to_owned()];
+    instances::heartbeat(database, &relayed, "test", latest_version())
+        .await
+        .expect("beat");
+    instances::heartbeat(database, &stalled, "test", latest_version())
+        .await
+        .expect("beat");
+    let mut uris = instances::live_turn_uris(database).await.expect("uris");
+    uris.sort();
+    assert_eq!(
+        uris,
+        vec![
+            vec!["turn:192.0.2.11:3478".to_owned()],
+            vec!["turn:192.0.2.30:3478".to_owned()]
+        ]
+    );
+    test.finish().await.expect("cleanup");
+}
+
 /// A heartbeat short enough that a takeover is measured in a second rather than in half a minute, with a
 /// lease of two of them, the same proportion `leader::LEASE` has to `instances::HEARTBEAT_EVERY`.
 const TEST_BEAT: std::time::Duration = std::time::Duration::from_millis(400);
@@ -1773,7 +1832,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
             89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
-            108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120,
+            108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
         ]
     );
     drop(connection);
@@ -3844,7 +3903,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
                 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
                 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
-                108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120,
+                108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
             ]
         );
     }
@@ -30863,6 +30922,7 @@ mod registrations_per_node {
             &instances::Role {
                 registers_trunks: true,
                 cluster_address: Some("198.51.100.3".parse().expect("address")),
+                ..instances::Role::default()
             },
             "test",
             latest_version(),
@@ -32515,6 +32575,7 @@ async fn trunk_node(
         &instances::Role {
             registers_trunks: true,
             cluster_address: None,
+            ..instances::Role::default()
         },
         "test",
         latest_version(),
@@ -41701,7 +41762,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
     assert_eq!(
         report.applied,
         vec![
-            105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120,
+            105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
         ]
     );
     drop(connection);
@@ -42102,7 +42163,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
     assert_eq!(
         report.applied,
         vec![
-            106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120
+            106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121
         ]
     );
     assert_eq!(report.schema_version, latest_version());

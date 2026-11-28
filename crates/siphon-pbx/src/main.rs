@@ -761,6 +761,12 @@ async fn serve(
             environment::VOICE_RUNTIME_URL
         ),
     }
+    // The TURN relay browsers are given credentials for (the TURN overlay sets it), read now so a bad one stops the process.
+    let turn: Option<Arc<siphon_pbx_core::turn_credentials::TurnSettings>> = config
+        .turn()
+        .map_err(|error| format!("cannot use the TURN relay: {error}"))?
+        .map(Arc::new);
+    siphon_pbx_core::turn_config::announce(turn.as_deref());
     // The private networks a voice bot may be reached on over plain ws://. Checked when the configuration
     // was loaded, so a public range named by mistake has already stopped the process; said here so an
     // operator reading the log knows the weaker rule is in force, and where.
@@ -862,6 +868,7 @@ async fn serve(
     let role = instances::Role {
         registers_trunks: registration_token.is_some(),
         cluster_address: config.cluster_address,
+        turn_uris: config.turn.uris.clone(),
     };
     let registration =
         instances::register(&database, &config.node_id, &role, RELEASE, latest_version())
@@ -1362,6 +1369,7 @@ async fn serve(
         voice_forwarding,
         dialog_presence,
         voice_runtime,
+        turn,
         voice_bot_private_networks,
         announcement_destinations,
         identity_providers,

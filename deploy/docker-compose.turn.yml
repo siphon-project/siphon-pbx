@@ -1,0 +1,81 @@
+# TURN: siphon-rtp's built-in relay, so a browser phone behind a network that blocks UDP media can still
+# be reached. An opt-in layer, named after the telephony layer:
+#
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.telephony.yml:docker-compose.turn.yml
+#
+# **With `docker-compose.host.yml`, also name `docker-compose.turn-host.yml`, last:**
+#
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.telephony.yml:docker-compose.host.yml:docker-compose.turn.yml:docker-compose.turn-host.yml
+#
+# A command is a list and Compose replaces a list, so each layer here restates siphon-rtp's whole command
+# and adds the TURN flags to it: keep it in step with docker-compose.telephony.yml (and, for the host-
+# namespace shape, docker-compose.host.yml, which docker-compose.turn-host.yml follows).
+#
+# What it sets up:
+#
+# - siphon-rtp listens for TURN on 3478, UDP and TCP, in the namespace the three services share, and
+#   telephony-net publishes both. It authenticates the time-limited credentials siphon-pbx hands a browser
+#   (`GET /api/v1/webrtc/ice-servers`): the secret both sides HMAC under is `turn_secret` in the secrets
+#   volume, which `init-secrets` creates. A relayed candidate draws its port from the media window, so a
+#   relayed call takes more of it: size SIPHON_PBX_MEDIA_PORT_MIN..MAX for it.
+# - It never passes `--turn-permit-private-peers`. A TURN server hands an authenticated client a relay to
+#   whatever peer it names, and the default refuses loopback and private peers so a client cannot steer it at
+#   this deployment's own network. siphon-rtp still lets a client reach the engine's own live media endpoints
+#   through the relay, and only those, which is all a call needs.
+# - `--turn-relay-ip` is SIPHON_PBX_SIP_ADDRESS, the address the media engine already advertises: it is the
+#   address a browser is told to send relayed media to.
+# - siphon-pbx is told the secret and the URIs a browser is given (SIPHON_PBX_TURN_URIS). By default they are
+#   the relay on SIPHON_PBX_SIP_ADDRESS, over UDP and over TCP. Each node writes its own into the registry
+#   with its heartbeat, so a browser is handed every live node's relay.
+#
+# **Adding this layer to a running stack recreates the shared namespace,** because telephony-net gains
+# published ports, and with it siphon-sip, siphon-rtp and siphon-pbx. That drops every registration siphon-sip
+# holds in memory until each phone refreshes. Announce it. The 3478 port also has to be open in the host's
+# firewall, for UDP and for TCP.
+#
+# Not here, and not part of this layer: `turns:` (TURN over TLS) on 443 through the TLS proxy. A browser behind
+# a proxy that allows nothing but 443 needs it; this layer serves the networks that block UDP only.
+
+services:
+  telephony-net:
+    ports:
+      # SIPHON_PBX_MEDIA_BIND holds it to one address, as "127.0.0.1:" does for a test run. The port is the
+      # one published on the host: set SIPHON_PBX_TURN_PORT to move it, and SIPHON_PBX_TURN_URIS to name the
+      # same port, which is the one a browser is told.
+      - "${SIPHON_PBX_MEDIA_BIND:-}${SIPHON_PBX_TURN_PORT:-3478}:3478/udp"
+      - "${SIPHON_PBX_MEDIA_BIND:-}${SIPHON_PBX_TURN_PORT:-3478}:3478/tcp"
+
+  siphon-rtp:
+    command:
+      - --control
+      - ${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:8081
+      - --control-secret-file
+      - /secrets/media_engine_secret
+      - --metrics-addr
+      - 0.0.0.0:9091
+      - --relay-bind-ip
+      - 0.0.0.0
+      - --advertise-ip
+      - ${SIPHON_PBX_SIP_ADDRESS:?set SIPHON_PBX_SIP_ADDRESS to the address phones and trunks reach this machine at}
+      - --port-min
+      - ${SIPHON_PBX_MEDIA_PORT_MIN:-30000}
+      - --port-max
+      - ${SIPHON_PBX_MEDIA_PORT_MAX:-30063}
+      - --turn-realm
+      - siphon-pbx
+      - --turn-secret-file
+      - /secrets/turn_secret
+      - --turn-udp
+      - 0.0.0.0:3478
+      - --turn-tcp
+      - 0.0.0.0:3478
+      - --turn-relay-ip
+      - ${SIPHON_PBX_SIP_ADDRESS:?set SIPHON_PBX_SIP_ADDRESS to the address phones and trunks reach this machine at}
+
+  siphon-pbx:
+    environment:
+      SIPHON_PBX_TURN_SECRET_FILE: /secrets/turn_secret
+      # What a browser is told to reach this node's relay at. Name the port SIPHON_PBX_TURN_PORT publishes.
+      SIPHON_PBX_TURN_URIS: ${SIPHON_PBX_TURN_URIS:-turn:${SIPHON_PBX_SIP_ADDRESS:?set SIPHON_PBX_SIP_ADDRESS to the address phones and trunks reach this machine at}:${SIPHON_PBX_TURN_PORT:-3478},turn:${SIPHON_PBX_SIP_ADDRESS}:${SIPHON_PBX_TURN_PORT:-3478}?transport=tcp}
+      # Blank is unset: the binary's one hour applies.
+      SIPHON_PBX_TURN_CREDENTIAL_TTL_SECS: ${SIPHON_PBX_TURN_CREDENTIAL_TTL_SECS:-}

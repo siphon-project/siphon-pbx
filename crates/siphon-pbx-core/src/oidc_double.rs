@@ -459,7 +459,7 @@ fn token_endpoint(state: &Mutex<Shared>, request: &SeenRequest) -> Reply {
     let mut state = state.lock().expect("state");
     match &state.client_secret {
         Some(secret) => {
-            let expected = standard_base64(
+            let expected = crate::base64_standard::encode(
                 format!(
                     "{}:{}",
                     crate::totp::percent_encoded(&state.client_id),
@@ -504,26 +504,4 @@ fn token_endpoint(state: &Mutex<Shared>, request: &SeenRequest) -> Reply {
             "id_token": grant.token,
         }),
     )
-}
-
-/// Standard padded base64 of `bytes`, written out here so the double does not share the client's.
-fn standard_base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut text = String::new();
-    for group in bytes.chunks(3) {
-        let mut value = 0u32;
-        for (index, byte) in group.iter().enumerate() {
-            value |= u32::from(*byte) << (16 - 8 * index);
-        }
-        for index in 0..4 {
-            if index <= group.len() {
-                text.push(char::from(
-                    ALPHABET[((value >> (18 - 6 * index)) & 0x3f) as usize],
-                ));
-            } else {
-                text.push('=');
-            }
-        }
-    }
-    text
 }

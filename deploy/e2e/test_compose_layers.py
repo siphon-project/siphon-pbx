@@ -47,6 +47,8 @@ TLS_HOST = ["docker-compose.tls-host.yml"]
 VOICE_HOST = ["docker-compose.voice-host.yml"]
 TEAMS = ["docker-compose.teams.yml"]
 CDR = ["docker-compose.cdr.yml"]
+TURN = ["docker-compose.turn.yml"]
+TURN_HOST = ["docker-compose.turn-host.yml"]
 
 # Every combination the layers' own headers document, in the order they document.
 PUBLISHED = {
@@ -56,6 +58,8 @@ PUBLISHED = {
     "telephony+voice+tls": BASE + VOICE + TLS,
     "telephony+teams": BASE + TEAMS,
     "telephony+teams+tls": BASE + TEAMS + TLS,
+    "telephony+turn": BASE + TURN,
+    "telephony+tls+turn": BASE + TLS + TURN,
 }
 HOST_NAMESPACE = {
     "telephony+host": BASE + HOST,
@@ -63,6 +67,7 @@ HOST_NAMESPACE = {
     "telephony+voice+host": BASE + VOICE + HOST + VOICE_HOST,
     "telephony+voice+tls+host": BASE + VOICE + TLS + HOST + TLS_HOST + VOICE_HOST,
     "telephony+teams+host": BASE + TEAMS + HOST,
+    "telephony+turn+host": BASE + HOST + TURN + TURN_HOST,
 }
 
 TEAMS_VARIABLES = [
@@ -338,6 +343,69 @@ class Layers(unittest.TestCase):
                     f"siphon-pbx-voice-runtime:{run}",
                 )
 
+    def test_the_turn_layer_adds_its_flags_to_the_command_each_shape_already_has(self):
+        # A command is a list and compose replaces it, so each TURN layer restates the whole command. The
+        # test is that nothing but the TURN flags differs from the command without the layer: a restatement
+        # that drifted from the telephony or host layer would change the media window or the metrics
+        # listener along with it, and nothing else would say so.
+        for label, plain_files, turn_files in (
+            ("published", BASE, BASE + TURN),
+            ("host", BASE + HOST, BASE + HOST + TURN + TURN_HOST),
+        ):
+            plain = self.load(label, plain_files)["services"]["siphon-rtp"]["command"]
+            turned = self.load(label, turn_files)["services"]["siphon-rtp"]["command"]
+            with self.subTest(shape=label):
+                self.assertEqual(turned[: len(plain)], plain)
+                added = turned[len(plain) :]
+                self.assertEqual(added[0:4], ["--turn-realm", "siphon-pbx", "--turn-secret-file", "/secrets/turn_secret"])
+                self.assertIn("--turn-udp", added)
+                self.assertIn("--turn-tcp", added)
+                self.assertEqual(added[added.index("--turn-relay-ip") + 1], "192.0.2.10")
+                # A relay that reaches private peers is an open door into the deployment's own network.
+                self.assertNotIn("--turn-permit-private-peers", turned)
+                # The positive control: without the layer, no flag of TURN is there.
+                self.assertFalse([flag for flag in plain if flag.startswith("--turn")])
+
+    def test_the_turn_listeners_follow_the_namespace_shape(self):
+        published = self.load("telephony+turn", BASE + TURN)
+        command = published["services"]["siphon-rtp"]["command"]
+        self.assertEqual(command[command.index("--turn-udp") + 1], "0.0.0.0:3478")
+        ports = {
+            (port["published"], port["protocol"]) for port in published["services"]["telephony-net"]["ports"]
+        }
+        self.assertIn(("3478", "udp"), ports)
+        self.assertIn(("3478", "tcp"), ports)
+        # The port moves with its variable, and the URIs a browser is given follow it by default.
+        moved = self.load("telephony+turn", BASE + TURN, {"SIPHON_PBX_TURN_PORT": "13478"})
+        ports = {(port["published"], port["protocol"]) for port in moved["services"]["telephony-net"]["ports"]}
+        self.assertIn(("13478", "udp"), ports)
+        self.assertEqual(
+            moved["services"]["siphon-pbx"]["environment"]["SIPHON_PBX_TURN_URIS"],
+            "turn:192.0.2.10:13478,turn:192.0.2.10:13478?transport=tcp",
+        )
+        # In the host's namespace nothing is published, and the listener takes the bind address.
+        host = self.load("telephony+turn+host", BASE + HOST + TURN + TURN_HOST, {"SIPHON_PBX_SIP_BIND": "192.0.2.10"})
+        self.assertFalse(host["services"]["telephony-net"].get("ports"))
+        command = host["services"]["siphon-rtp"]["command"]
+        self.assertEqual(command[command.index("--turn-udp") + 1], "192.0.2.10:3478")
+        self.assertEqual(command[command.index("--turn-tcp") + 1], "192.0.2.10:3478")
+
+    def test_siphon_pbx_hears_of_turn_only_with_the_turn_layer(self):
+        for label, files in {**PUBLISHED, **HOST_NAMESPACE}.items():
+            project = self.load(label, files)
+            environment = project["services"]["siphon-pbx"].get("environment") or {}
+            with self.subTest(layers=label):
+                if "docker-compose.turn.yml" in files:
+                    self.assertEqual(environment["SIPHON_PBX_TURN_SECRET_FILE"], "/secrets/turn_secret")
+                    self.assertIn("transport=tcp", environment["SIPHON_PBX_TURN_URIS"])
+                else:
+                    self.assertFalse([name for name in environment if name.startswith("SIPHON_PBX_TURN_")])
+                    for name, service in project["services"].items():
+                        self.assertFalse(
+                            [flag for flag in (service.get("command") or []) if str(flag).startswith("--turn")],
+                            name,
+                        )
+
     def test_no_service_hears_of_teams_without_the_teams_layer(self):
         for label, files in {**PUBLISHED, **HOST_NAMESPACE}.items():
             if "teams" in label:
@@ -533,6 +601,7 @@ class Override(unittest.TestCase):
                 }
             },
         )
+
 
 
 if __name__ == "__main__":

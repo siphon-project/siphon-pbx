@@ -4831,6 +4831,7 @@ async fn a_phone_on_another_node_is_rung_with_a_hop_that_node_accepts_only_from_
                 &instances::Role {
                     registers_trunks: true,
                     cluster_address: Some(address),
+                    ..instances::Role::default()
                 },
                 "test",
                 siphon_pbx_core::migrate::latest_version(),
@@ -4964,6 +4965,7 @@ async fn a_call_out_through_a_trunk_another_node_owns_leaves_from_that_node_alon
                 &instances::Role {
                     registers_trunks: true,
                     cluster_address: Some(address),
+                    ..instances::Role::default()
                 },
                 "test",
                 siphon_pbx_core::migrate::latest_version(),

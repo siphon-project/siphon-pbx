@@ -68,6 +68,12 @@ export interface StatsSummary {
   iceState: string | null;
   /** Whether a candidate pair was nominated and succeeded. */
   pairSucceeded: boolean;
+  /**
+   * The type (`host`, `srflx`, `prflx` or `relay`) of the selected pair's local and remote candidates, and
+   * for a local relay candidate the protocol the browser reached the TURN server over. Null while no pair
+   * is selected.
+   */
+  selectedPair: { local: string | null; remote: string | null; relayProtocol: string | null } | null;
   inbound: InboundSummary | null;
   outbound: DirectionSummary | null;
 }
@@ -83,6 +89,38 @@ function string(entry: Entry, name: string): string | null {
 }
 
 /** The audio statistics a call is judged on, out of a `getStats()` report's entries. */
+export function selectedPair(entries: Entry[]): StatsSummary["selectedPair"] {
+  const byId = new Map<string, Entry>();
+  for (const entry of entries) {
+    const id = string(entry, "id");
+    if (id !== null) {
+      byId.set(id, entry);
+    }
+  }
+  const transport = entries.find((entry) => entry["type"] === "transport");
+  const chosen = transport === undefined ? null : string(transport, "selectedCandidatePairId");
+  // Firefox has no selectedCandidatePairId: its pair is the nominated one that succeeded.
+  const pair =
+    (chosen === null ? undefined : byId.get(chosen)) ??
+    entries.find(
+      (entry) => entry["type"] === "candidate-pair" && entry["nominated"] === true && entry["state"] === "succeeded",
+    );
+  if (pair === undefined) {
+    return null;
+  }
+  const candidate = (name: string): Entry | undefined => {
+    const id = string(pair, name);
+    return id === null ? undefined : byId.get(id);
+  };
+  const local = candidate("localCandidateId");
+  const remote = candidate("remoteCandidateId");
+  return {
+    local: local === undefined ? null : string(local, "candidateType"),
+    remote: remote === undefined ? null : string(remote, "candidateType"),
+    relayProtocol: local === undefined ? null : string(local, "relayProtocol"),
+  };
+}
+
 export function summariseStats(entries: Entry[]): StatsSummary {
   const codecs = new Map<string, string>();
   for (const entry of entries) {
@@ -110,6 +148,7 @@ export function summariseStats(entries: Entry[]): StatsSummary {
       (entry) =>
         entry["type"] === "candidate-pair" && entry["nominated"] === true && entry["state"] === "succeeded",
     ),
+    selectedPair: selectedPair(entries),
     inbound:
       inbound === undefined
         ? null

@@ -3,7 +3,7 @@
 // what the browser negotiated and measured. The collector asserts on it; this page decides nothing.
 import { UA, WebSocketInterface } from "jssip";
 import type { Socket } from "jssip/lib/Socket";
-import { parseConfig, type PhoneConfig } from "./config";
+import { parseConfig, peerConnectionConfig, type PhoneConfig } from "./config";
 import { md5ChallengeSocket, type MessageSocket } from "./digest";
 import { sdpFacts, summariseStats } from "./facts";
 
@@ -76,6 +76,13 @@ async function run(config: PhoneConfig): Promise<void> {
     state.current = session;
     const player = document.getElementById("remote") as HTMLAudioElement | null;
     const play = (connection: RTCPeerConnection) => {
+      // A TURN server that refuses the credential (401) or cannot be reached says so here and nowhere else:
+      // the call just gathers no relay candidate. The collector asserts on it for a credential that is meant
+      // to be refused.
+      connection.addEventListener("icecandidateerror", (event) => {
+        const failure = event as RTCPeerConnectionIceErrorEvent;
+        void report("ice_candidate_error", { code: failure.errorCode, url: failure.url, text: failure.errorText });
+      });
       connection.addEventListener("track", (event) => {
         if (player !== null && event.streams[0] !== undefined) {
           player.srcObject = event.streams[0];
@@ -144,7 +151,7 @@ async function run(config: PhoneConfig): Promise<void> {
     if (data.originator === "remote" && config.action === "answer") {
       data.session.answer({
         mediaConstraints: { audio: true, video: false },
-        pcConfig: { iceServers: [] },
+        pcConfig: peerConnectionConfig(config),
       });
     }
   });
@@ -160,7 +167,7 @@ async function run(config: PhoneConfig): Promise<void> {
   if (config.action === "call" && config.target !== null) {
     ua.call(config.target, {
       mediaConstraints: { audio: true, video: false },
-      pcConfig: { iceServers: [] },
+      pcConfig: peerConnectionConfig(config),
       rtcOfferConstraints: { offerToReceiveAudio: true, offerToReceiveVideo: false },
     });
   }

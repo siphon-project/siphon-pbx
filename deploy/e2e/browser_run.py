@@ -237,6 +237,10 @@ DTLS_SERVER_HELLO = "2"
 DTLS_USE_SRTP = "14"
 STUN_BINDING_REQUEST = 0x0001
 STUN_BINDING_SUCCESS = 0x0101
+# RFC 8656 section 5: the Allocate method (3) as a request, a success response and an error response.
+TURN_ALLOCATE_REQUEST = 0x0003
+TURN_ALLOCATE_SUCCESS = 0x0103
+TURN_ALLOCATE_ERROR = 0x0113
 
 
 def wire_facts(pcap):
@@ -273,6 +277,27 @@ def wire_facts(pcap):
         elif value == STUN_BINDING_SUCCESS:
             stun["successes"] += 1
     stun["usernames"] = sorted(stun["usernames"])
+    # A TURN server answers the first Allocate of every exchange 401 (RFC 8656 section 7.3, the long-term
+    # credential's challenge), so an error is not a refusal until the retry is: `errors` counts them by code.
+    turn = {"allocate_requests": 0, "allocate_successes": 0, "allocate_errors": {}}
+    # Wireshark splits an ERROR-CODE into its class (the hundreds) and its number (RFC 8489 section 14.8).
+    for kind, error_class, error_number in tshark_rows(
+        pcap, "stun", ["stun.type", "stun.att.error.class", "stun.att.error"]
+    ):
+        try:
+            value = int(kind.split(",")[0], 16)
+        except ValueError:
+            continue
+        if value == TURN_ALLOCATE_REQUEST:
+            turn["allocate_requests"] += 1
+        elif value == TURN_ALLOCATE_SUCCESS:
+            turn["allocate_successes"] += 1
+        elif value == TURN_ALLOCATE_ERROR:
+            try:
+                key = str(int(error_class.split(",")[0]) * 100 + int(error_number.split(",")[0]))
+            except ValueError:
+                key = "unknown"
+            turn["allocate_errors"][key] = turn["allocate_errors"].get(key, 0) + 1
     flows = {}
     for source, source_port, destination, destination_port, payload_type in tshark_rows(
         pcap, "rtp", ["ip.src", "udp.srcport", "ip.dst", "udp.dstport", "rtp.p_type"]
@@ -283,13 +308,22 @@ def wire_facts(pcap):
         {"src": source, "dst": destination, "payload_type": payload_type, "packets": packets}
         for (source, destination, payload_type), packets in sorted(flows.items())
     ]
-    return {"dtls": dtls, "stun": stun, "rtp": rtp}
+    return {"dtls": dtls, "stun": stun, "turn": turn, "rtp": rtp}
 
 
-def run(arguments):
-    work = Path(tempfile.mkdtemp(prefix="browser-e2e-", dir="/tmp"))
-    tone = work / "tone.wav"
-    tone_wav(tone)
+def load_ice_servers(path):
+    """The `ice_servers` list of a file holding what `GET /api/v1/webrtc/ice-servers` answered, as the page
+    wants it: the server's own JSON, not a copy written by hand, so a field renamed there fails here."""
+    with open(path, encoding="utf-8") as handle:
+        document = json.load(handle)
+    servers = document.get("ice_servers") if isinstance(document, dict) else None
+    if not isinstance(servers, list):
+        raise ValueError("%s has no ice_servers list" % path)
+    return servers
+
+
+def page_configuration(arguments):
+    """What `/config.json` tells the page to do: register, call or wait, and which servers to gather from."""
     configuration = {
         "server": arguments.server,
         "realm": arguments.realm,
@@ -300,7 +334,18 @@ def run(arguments):
         "register_expires": arguments.register_expires,
         "talk_seconds": arguments.talk_seconds,
         "wait_seconds": arguments.wait_seconds,
+        "ice_transport_policy": arguments.ice_transport_policy,
     }
+    if arguments.ice_servers_file:
+        configuration["ice_servers"] = load_ice_servers(arguments.ice_servers_file)
+    return configuration
+
+
+def run(arguments):
+    work = Path(tempfile.mkdtemp(prefix="browser-e2e-", dir="/tmp"))
+    tone = work / "tone.wav"
+    tone_wav(tone)
+    configuration = page_configuration(arguments)
     collector = Collector(configuration, arguments.page)
     collector.start()
     capture = Capture(str(work / "capture.pcap"))
@@ -369,6 +414,17 @@ def main():
     parser.add_argument("--register-wait", type=int, default=20)
     parser.add_argument("--page", default="/srv/browser-phone")
     parser.add_argument("--chromium", default="chromium")
+    parser.add_argument(
+        "--ice-servers-file",
+        default="",
+        help="a file holding the answer of GET /api/v1/webrtc/ice-servers; the page gathers candidates from them",
+    )
+    parser.add_argument(
+        "--ice-transport-policy",
+        choices=("all", "relay"),
+        default="all",
+        help="relay: the page may use no candidate but a TURN relay's, so a call that connects went through one",
+    )
     parser.add_argument("--map-host", action="append", default=[], help="NAME=ADDRESS the browser resolves")
     parser.add_argument("--spki", default="", help="base64 SHA-256 of the issuing authority's public key")
     parser.add_argument("--keep", default="", help="a directory to copy Chromium's log and the capture to")

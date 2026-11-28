@@ -1093,6 +1093,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 106,
         sql: include_str!("../migrations/0120_extension_reject_anonymous.sql"),
     },
+    // Expanding: the TURN URIs each node's relay is reached at, a new nullable column of `instances` written
+    // with the heartbeat. `compatible_from` stays at 106.
+    Migration {
+        version: 121,
+        name: "instance turn uris",
+        compatible_from: 106,
+        sql: include_str!("../migrations/0121_instance_turn_uris.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

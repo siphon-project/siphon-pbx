@@ -4,6 +4,7 @@ import type { Flow } from "../flow/model";
 import type { Locale } from "../i18n";
 import { sectionRefusalMessage } from "../sections";
 import type {
+  IceServers,
   AccessRule,
   OperatorOrganisationRetention,
   OrganisationRetention,
@@ -327,6 +328,9 @@ export const api = {
   invite: (invite: string) => post<InviteDetails>("/setup/invite", { invite }),
   setup: (body: SetupRequest) => post<Me>("/setup", body),
   me: () => get<Me>("/session"),
+  /** The TURN relays a browser phone may use, each under a credential minted for the signed-in user: an
+   *  empty list where the deployment runs no relay. A credential is short-lived, so ask again per call. */
+  iceServers: () => get<IceServers>("/webrtc/ice-servers"),
   /** Who signed in, or for an account with two-step sign-in on, the pending sign-in `completeSignIn` finishes. */
   signIn: (email: string, password: string) => post<Me | SecondFactorAsked>("/session", { email, password }),
   /** A wrong code is a 403; one with the code `sign_in_again` means the password has to be given again. */

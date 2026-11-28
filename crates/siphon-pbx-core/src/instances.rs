@@ -138,6 +138,9 @@ pub struct Role {
     pub registers_trunks: bool,
     /// The address the other nodes reach this one at (`SIPHON_PBX_CLUSTER_ADDRESS`), when configured.
     pub cluster_address: Option<IpAddr>,
+    /// The URIs this node's TURN relay is reached at (`SIPHON_PBX_TURN_URIS`); empty where it has none.
+    /// Written with every heartbeat, so [`live_turn_uris`] knows every live node's.
+    pub turn_uris: Vec<String>,
 }
 
 /// This process's registration: its own row, the node it registered as, and its role.
@@ -158,10 +161,12 @@ pub async fn register(
 ) -> Result<Registration> {
     let connection = database.get().await?;
     let cluster_address = role.cluster_address.map(|address| address.to_string());
+    let turn_uris = stored_turn_uris(&role.turn_uris);
     let row = connection
         .query_one(
-            "INSERT INTO instances (node_id, release, schema_version, registers_trunks, cluster_address)
-             VALUES ($1, $2, $3, $4, $5)
+            "INSERT INTO instances
+                 (node_id, release, schema_version, registers_trunks, cluster_address, turn_uris)
+             VALUES ($1, $2, $3, $4, $5, $6)
              RETURNING id::text",
             &[
                 &node.as_str(),
@@ -169,6 +174,7 @@ pub async fn register(
                 &schema_version,
                 &role.registers_trunks,
                 &cluster_address,
+                &turn_uris,
             ],
         )
         .await?;
@@ -192,12 +198,13 @@ pub async fn heartbeat(
         .role
         .cluster_address
         .map(|address| address.to_string());
+    let turn_uris = stored_turn_uris(&registration.role.turn_uris);
     connection
         .execute(
             "INSERT INTO instances
-                 (id, node_id, release, schema_version, registers_trunks, cluster_address)
-             VALUES ($1::text::uuid, $2, $3, $4, $5, $6)
-             ON CONFLICT (id) DO UPDATE SET last_seen = now()",
+                 (id, node_id, release, schema_version, registers_trunks, cluster_address, turn_uris)
+             VALUES ($1::text::uuid, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (id) DO UPDATE SET last_seen = now(), turn_uris = EXCLUDED.turn_uris",
             &[
                 &registration.id,
                 &registration.node.as_str(),
@@ -205,6 +212,7 @@ pub async fn heartbeat(
                 &schema_version,
                 &registration.role.registers_trunks,
                 &cluster_address,
+                &turn_uris,
             ],
         )
         .await?;
@@ -215,6 +223,29 @@ pub async fn heartbeat(
         )
         .await?;
     Ok(())
+}
+
+/// What a role's TURN URIs are stored as: `NULL` for a node with no relay, not an empty array.
+fn stored_turn_uris(uris: &[String]) -> Option<Vec<String>> {
+    (!uris.is_empty()).then(|| uris.to_vec())
+}
+
+/// The TURN URIs of every live node that has a relay, one list per node, in a stable order. A node that
+/// stopped beating is not among them: the rule is `is_live`, the one [`live`] reads membership by.
+pub async fn live_turn_uris(database: &Database) -> Result<Vec<Vec<String>>> {
+    let connection = database.get().await?;
+    let rows = connection
+        .query(
+            &format!(
+                "SELECT instances.turn_uris FROM instances
+                 WHERE {} AND instances.turn_uris IS NOT NULL
+                 ORDER BY instances.node_id, instances.started_at",
+                is_live("instances")
+            ),
+            &[],
+        )
+        .await?;
+    Ok(rows.iter().map(|row| row.get(0)).collect())
 }
 
 /// Remove this process's registration, on a clean shutdown. The leader lease, when this process holds

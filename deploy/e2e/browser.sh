@@ -16,6 +16,11 @@
 #      browser hears the bot's.
 #   d  Wireshark decodes the DTLS handshake (with the use_srtp extension) and the STUN connectivity checks
 #      of the browser's leg and the RTP of the other leg, in a and b.
+#   t  a browser that may use nothing but a TURN relay (`iceTransportPolicy: relay`, with the servers and the
+#      credential `GET /api/v1/webrtc/ice-servers` answered) answers a SIP caller: the browser's selected
+#      candidate is a relay one and siphon-rtp's own TURN metrics show an allocation and relayed bytes. A
+#      credential whose expiry is in the past, built with openssl from the secret, is refused 401 and leaves
+#      the browser with no relay candidate.
 #
 # A browser stays registered by refreshing its registration inside siphon-sip's 300 second idle close of a
 # WebSocket: web/src/browser-phone/config.ts sets the expiry and its tests hold the arithmetic. A call here
@@ -53,6 +58,11 @@ export SIPHON_PBX_HTTP_PORT=127.0.0.1:
 export SIPHON_PBX_HTTPS_PORT=127.0.0.1:
 export SIPHON_PBX_SIPS_PORT=127.0.0.1:
 export SIPHON_PBX_PUBLIC_URL=https://pbx.test
+# TURN (docker-compose.turn.yml): the host port it is published on is picked from the project name like the
+# media window, and the URIs a browser is told are the ones inside the shared namespace, where the browser is,
+# because the published port is not where it reaches the relay.
+export SIPHON_PBX_TURN_PORT=$((34000 + $(cksum <<<"$project" | cut -d' ' -f1) % 1000))
+export SIPHON_PBX_TURN_URIS="turn:127.0.0.1:3478,turn:127.0.0.1:3478?transport=tcp"
 export SIPHON_PBX_CERTIFICATE_ISSUER=internal
 
 work="$(mktemp -d)"
@@ -63,7 +73,7 @@ office_cookies="$work/office-cookies"
 https_port=""
 
 layers=(-f "$deploy/docker-compose.yml" -f "$deploy/docker-compose.telephony.yml"
-  -f "$deploy/docker-compose.build.yml" -f "$deploy/docker-compose.telephony.build.yml"
+  -f "$deploy/docker-compose.turn.yml" -f "$deploy/docker-compose.build.yml" -f "$deploy/docker-compose.telephony.build.yml"
   -f "$deploy/docker-compose.tls.yml" -f "$deploy/docker-compose.tls.build.yml")
 # The images go by the project's name, for every service the layers build (see telephony.sh).
 image="siphon-pbx:$project"
@@ -528,5 +538,106 @@ jq -e '.done.final.remote.transport == "UDP/TLS/RTP/SAVPF" and .done.final.remot
   fail "the browser did not hear the bot over a WebRTC leg: $(jq -c '.done.final' "$work/c.json")"
 docker rm --force "$bot_container" >/dev/null 2>&1 || true
 printf 'c: the browser reached the voice bot, which heard it and spoke to it\n'
+
+# ── t: a browser that can only use a TURN relay ─────────────────────────────────────────────────────────────
+
+step "t: a browser limited to TURN relays answers a SIP caller, and its media goes through siphon-rtp's relay"
+# The servers and the credential are what the API answers a signed-in user, written to a file the page is
+# handed unchanged: the one thing between the server's JSON and the browser is jq checking its shape.
+api_call GET /webrtc/ice-servers >"$work/out/ice-servers.json"
+jq -e '(.ice_servers | length) == 1 and (.ice_servers[0].urls | sort) == ["turn:127.0.0.1:3478", "turn:127.0.0.1:3478?transport=tcp"]
+  and (.ice_servers[0].username | test("^[0-9]+:m-[0-9a-f-]{36}$"))' "$work/out/ice-servers.json" >/dev/null ||
+  fail "the ice-servers answer is not the one relay of this node under a member's credential: $(cat "$work/out/ice-servers.json")"
+# The secret is in the volume init-secrets made. The credential the server minted is what openssl computes from
+# it, so the expired one below is built the way the real one is, and a 401 for it is the expiry's and not a
+# mistake in how it was built.
+turn_secret="$(docker run --rm --volume "${project}_secrets:/secrets:ro" "$browser_image" cat /secrets/turn_secret)"
+[ -n "$turn_secret" ] || fail "the TURN secret is not in the secrets volume"
+turn_credential_for() { printf '%s' "$1" | openssl dgst -sha1 -hmac "$turn_secret" -binary | base64; }
+issued_username="$(jq -r '.ice_servers[0].username' "$work/out/ice-servers.json")"
+[ "$(turn_credential_for "$issued_username")" = "$(jq -r '.ice_servers[0].credential' "$work/out/ice-servers.json")" ] ||
+  fail "openssl does not compute the credential the server issued for $issued_username"
+jq --arg username "100:m-expired" --arg credential "$(turn_credential_for "100:m-expired")" \
+  '.ice_servers[0].username = $username | .ice_servers[0].credential = $credential' \
+  "$work/out/ice-servers.json" >"$work/out/ice-servers-expired.json"
+
+direct_trunk="$(api_call POST /trunks '{"name": "Direct-dial carrier", "direction": "inbound", "host": "127.0.0.1",
+  "port": 5090, "transport": "udp", "authentication": "ip", "source_networks": ["127.0.0.1"]}' | jq -r .id)"
+[ -n "$direct_trunk" ] && [ "$direct_trunk" != null ] || fail "the direct-dial carrier trunk was not created"
+sed -e 's/@\[remote_ip\]:\[remote_port\]/@sip.office.test/' -e 's/@\[remote_ip\]/@sip.office.test/' \
+  "$here/invite_answered_media_uac.xml" >"$work/scenarios/invite_answered_media_domain_uac.xml"
+
+# relay_call <name> <ice servers file> <talk seconds>: a browser for extension 203 that may use only the relay
+# the file names, a SIP caller ringing it, and a watch on siphon-rtp's TURN metrics for as long as it all takes.
+# Everything it learns is in $work/<name>.json and $work/<name>-metrics.json.
+relay_call() {
+  local name="$1" servers="$2" talk="$3" watcher browser
+  mkdir -p "$work/out/$name"
+  watcher="$(in_namespace --detach "$browser_image" python3 -I /e2e/turn_metrics.py http://127.0.0.1:9091/metrics 45)"
+  browser="$(in_namespace --detach "$browser_image" python3 -I /e2e/browser_run.py \
+    --server wss://office.test/sip --realm sip.office.test --map-host "office.test=$caddy_address" \
+    --spki "$spki" --owner "$(id -u):$(id -g)" --keep "/out/$name" --user 203 --password "$password_203" \
+    --action answer --talk-seconds "$talk" --wait-seconds 40 \
+    --ice-servers-file "$servers" --ice-transport-policy relay)"
+  helpers="$helpers $watcher $browser"
+  wait_logged "$browser" '"event": "registered"' "the browser did not register over WSS for extension 203 ($name)"
+  docker run --rm --network "container:$netns" --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf /scenarios/invite_answered_media_domain_uac.xml -i 127.0.0.1 -p 5091 -mi 127.0.0.1 -mp 6091 -s 203 \
+    -cid_str "e2e-browser-relay-$name-$run@example.invalid" -m 1 -timeout 60s -timeout_error 127.0.0.1:5060 \
+    >"$work/$name-sipp.log" 2>&1 || true
+  for _ in $(seq 60); do
+    if grep -q '^RESULT' <(docker logs "$browser" 2>&1); then
+      break
+    fi
+    [ -z "$(docker ps --quiet --filter "id=$browser")" ] && break
+    sleep 1
+  done
+  docker logs "$browser" >"$work/$name.log" 2>&1 || true
+  sed -n 's/^RESULT //p' "$work/$name.log" >"$work/$name.json"
+  [ -s "$work/$name.json" ] || fail "the browser run $name produced no result"
+  timeout 60 docker wait "$watcher" >/dev/null 2>&1 || true
+  docker logs "$watcher" 2>&1 | sed -n 's/^TURN_METRICS //p' >"$work/$name-metrics.json"
+  [ -s "$work/$name-metrics.json" ] || fail "nothing was read from siphon-rtp's TURN metrics ($name)"
+  docker rm --force "$browser" "$watcher" >/dev/null 2>&1 || true
+}
+
+relay_call t "/out/ice-servers.json" 6
+printf 'browser: %s\nturn metrics: %s\n' "$(jq -c '.done.final.stats' "$work/t.json")" "$(jq -c 'del(.first, .last)' "$work/t-metrics.json")"
+jq -e '.done.outcome == "measured" or .done.outcome == "ended"' "$work/t.json" >/dev/null ||
+  fail "the relay-only browser's call did not finish: $(jq -c '.done' "$work/t.json")"
+# The browser's own report of the path it took: the pair it selected has a relay candidate on its side.
+jq -e '.done.final.stats.selectedPair.local == "relay" and .done.final.stats.pairSucceeded
+  and .done.final.stats.dtlsState == "connected"' "$work/t.json" >/dev/null ||
+  fail "the browser's selected candidate was not a relay one: $(jq -c '.done.final.stats' "$work/t.json")"
+jq -e '.done.final.stats.inbound.packets > 50 and .done.final.stats.outbound.packets > 50
+  and .done.final.stats.inbound.energy > 0 and .done.final.stats.inbound.codec == "audio/opus"' "$work/t.json" >/dev/null ||
+  fail "the media was not up both ways in Opus through the relay: $(jq -c '.done.final.stats' "$work/t.json")"
+# The credential was accepted: no refusal from the TURN server reached the page, and Wireshark read the allocation.
+jq -e '[.events[] | select(.event == "ice_candidate_error" and .code == 401)] | length == 0' "$work/t.json" >/dev/null ||
+  fail "the TURN server refused the credential it issued: $(jq -c '.events' "$work/t.json")"
+jq -e '.wire.turn.allocate_successes >= 1' "$work/t.json" >/dev/null ||
+  fail "Wireshark read no successful TURN allocation: $(jq -c '.wire.turn' "$work/t.json")"
+# siphon-rtp's own account of it, from its metrics: an allocation was alive while the call ran (the gauge is back
+# at zero after) and the bytes it relayed grew in both directions.
+jq -e '.peak_allocations >= 1 and (.relayed_bytes_after - .relayed_bytes_before) > 5000
+  and .last.relayed_bytes.client_to_peer > .first.relayed_bytes.client_to_peer
+  and .last.relayed_bytes.peer_to_client > .first.relayed_bytes.peer_to_client' "$work/t-metrics.json" >/dev/null ||
+  fail "siphon-rtp's TURN metrics show no relayed media: $(cat "$work/t-metrics.json")"
+printf 't: the relay-only browser selected a relay candidate and siphon-rtp relayed its media\n'
+
+# The negative control: the same browser and the same call with a credential that expired long ago. The server
+# answers 401, the browser gathers no relay candidate, and with nothing else allowed it has no path.
+relay_call t-expired "/out/ice-servers-expired.json" 4
+printf 'browser (expired credential): %s\n' "$(jq -c '[.events[] | select(.event == "ice_candidate_error")]' "$work/t-expired.json")"
+jq -e '[.events[] | select(.event == "ice_candidate_error" and .code == 401)] | length >= 1' "$work/t-expired.json" >/dev/null ||
+  fail "the browser was not told 401 for an expired credential: $(jq -c '.events' "$work/t-expired.json")"
+jq -e '.wire.turn.allocate_successes == 0 and (.wire.turn.allocate_errors["401"] // 0) >= 2' "$work/t-expired.json" >/dev/null ||
+  fail "Wireshark did not read a refused allocation and no successful one: $(jq -c '.wire.turn' "$work/t-expired.json")"
+jq -e '(.done.final.stats.selectedPair // null) == null or .done.final.stats.selectedPair.local != "relay"' "$work/t-expired.json" >/dev/null ||
+  fail "an expired credential still gave the browser a relay candidate: $(jq -c '.done.final.stats' "$work/t-expired.json")"
+jq -e '.peak_allocations == (.first.allocations | add) and (.relayed_bytes_after - .relayed_bytes_before) == 0' "$work/t-expired-metrics.json" >/dev/null ||
+  fail "siphon-rtp relayed for an expired credential: $(cat "$work/t-expired-metrics.json")"
+api_call DELETE "/trunks/$direct_trunk" >/dev/null
+printf 't: an expired credential was refused 401 and left the browser with no relay candidate\n'
 
 step "the browser run is complete"

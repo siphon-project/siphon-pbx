@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError, api, whenUnauthorized } from "./client";
 import templateFixture from "./default-flow-template.fixture.json";
+import iceServersFixture from "./ice-servers.fixture.json";
 import teamsFixture from "./teams.fixture.json";
 import type { Prompt } from "./types";
 
@@ -249,5 +250,21 @@ describe("the default-flow template API", () => {
     const claims = await api.operator.organisations.claimed("org-1");
     expect(claims.catch_all?.flow_name).toBe("Every call to the voice bot");
     expect(fetch).toHaveBeenCalledWith("/api/v1/operator/organisations/org-1/numbers", expect.objectContaining({ method: "GET" }));
+  });
+});
+
+describe("the ICE servers API", () => {
+  it("reads the answer the server emitted from the signed-in user's own route", async () => {
+    const fetch = vi.fn<(url: string, init: RequestInit) => Promise<Response>>(
+      async () => new Response(JSON.stringify(iceServersFixture), { status: 200 }),
+    );
+    vi.stubGlobal("fetch", fetch);
+
+    const answered = await api.iceServers();
+
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls[0]?.[0]).toBe("/api/v1/webrtc/ice-servers");
+    expect(answered.ice_servers[0]?.urls[0]).toBe("turn:192.0.2.10:3478");
+    expect(answered.ice_servers[0]?.username).toMatch(/^\d+:m-/);
   });
 });

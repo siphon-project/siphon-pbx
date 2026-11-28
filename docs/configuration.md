@@ -10,7 +10,7 @@ How to read an entry:
   different defaults, both are given: the compose one is what a `docker compose` deployment gets.
 - **Layers** are the files under `deploy/` that pass or use it. `base` is `docker-compose.yml`,
   `telephony` is `docker-compose.telephony.yml`, `tls` is `docker-compose.tls.yml`, `host` is
-  `docker-compose.host.yml`, `tls-host`, `teams`, `voice`, `geoip`, `redis` and `cdr` likewise. "None" means no layer passes it:
+  `docker-compose.host.yml`, `tls-host`, `teams`, `voice`, `geoip`, `redis`, `cdr`, `turn` and `turn-host` likewise. "None" means no layer passes it:
   set it in a YAML file named by `SIPHON_PBX_CONFIG`, or in an override file of your own.
 - **Read by** is the service (and, inside it, the program) that acts on it.
 - **On change** is what has to happen before a new value takes effect. Run `docker compose up -d` in every
@@ -407,6 +407,14 @@ The token the voice runtime presents when it reads a call's brief. Required with
 - Default: unset; `/secrets/voice_runtime_token` in voice. Layers: voice. Read by: siphon-pbx. On change:
   siphon-pbx restarts.
 
+### `SIPHON_PBX_TURN_SECRET_FILE`
+The secret siphon-pbx signs a browser's TURN credentials with, and siphon-rtp (`--turn-secret-file`) checks
+them against. Both read the same file and trim it the same way: all surrounding whitespace is removed, and an
+empty file is refused. `init-secrets` creates it. Needs `SIPHON_PBX_TURN_URIS`, and one without the other is
+refused at start. YAML: `turn.secret_file`.
+- Default: unset (no relay: the ice-servers route answers an empty list); `/secrets/turn_secret` in turn.
+  Layers: turn. Read by: siphon-pbx. On change: siphon-pbx and siphon-rtp restart.
+
 ## Telephony and SIP
 
 ### `SIPHON_PBX_SIP_ADDRESS`
@@ -718,6 +726,33 @@ leaves them out, so bots need hosted providers. `deploy/deploy-remote.sh` reads 
 to build the matching image.
 - Default: `0`. Layers: voice (a build argument). Read by: the voice-runtime image build. On change: rebuild
   the voice-runtime image.
+
+## TURN relay
+
+siphon-rtp's built-in TURN server, for a browser phone behind a network that blocks UDP media. The `turn`
+layer starts it (`--turn-udp` and `--turn-tcp` on 3478, never `--turn-permit-private-peers`) and tells siphon-pbx
+the secret and the URIs; each node writes its URIs into the instance registry with its heartbeat, and a signed-in
+user's `GET /api/v1/webrtc/ice-servers` answers one `ice_servers` entry per distinct set of live nodes' URIs,
+under a credential `<expiry>:m-<user id>` good for `SIPHON_PBX_TURN_CREDENTIAL_TTL_SECS`. Without a relay the
+list is empty. `turns:` on 443 through the TLS proxy is not part of it.
+
+### `SIPHON_PBX_TURN_URIS`
+The URIs a browser reaches this node's relay at, comma-separated: `stun:`, `turn:` or `turns:`, a host, an
+optional port and an optional `?transport=udp` or `?transport=tcp`. In YAML a list, `turn.uris`. Needs
+`SIPHON_PBX_TURN_SECRET_FILE`. Blank is unset.
+- Default: unset; in turn, the relay on `SIPHON_PBX_SIP_ADDRESS` and `SIPHON_PBX_TURN_PORT`, over UDP and over
+  TCP. Layers: turn. Read by: siphon-pbx. On change: siphon-pbx restarts.
+
+### `SIPHON_PBX_TURN_CREDENTIAL_TTL_SECS`
+How long a credential is good for, from 60 to 86400. A shorter one limits what a leaked credential is worth; the
+browser asks for a new one for each call. YAML: `turn.credential_ttl_secs`. Blank is unset.
+- Default: `3600`. Layers: turn. Read by: siphon-pbx. On change: siphon-pbx restarts.
+
+### `SIPHON_PBX_TURN_PORT`
+The host port the relay is published on, for UDP and TCP, in the published-port shape: it is 3478 inside the
+shared namespace whatever this says. Name the same port in `SIPHON_PBX_TURN_URIS` if you set both. Ignored in the
+host-namespace shape, where the relay binds 3478 itself. Open it in the host's firewall.
+- Default: `3478`. Layers: turn. Read by: Docker Compose. On change: the shared namespace is recreated.
 
 ## Microsoft Teams Direct Routing
 

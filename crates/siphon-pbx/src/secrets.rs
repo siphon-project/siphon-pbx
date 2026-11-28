@@ -27,7 +27,11 @@ use siphon_pbx_core::seal::KEY_LEN;
 /// `SIPHON_PBX_VOICE_RUNTIME_URL` and pointing both sides at this file. Making the overlay create it
 /// instead would mean a stack that deployed the overlay after `init-secrets` had a volume missing one
 /// secret, and the whole point of this step is that there is one place they come from.
-const SECRETS: [&str; 7] = [
+///
+/// The TURN secret is the same kind of file: siphon-rtp reads it with `--turn-secret-file` and siphon-pbx
+/// with `SIPHON_PBX_TURN_SECRET_FILE`, both trimming it the same way, and only the TURN overlay points
+/// either at it.
+const SECRETS: [&str; 8] = [
     "postgres_password",
     "control_token",
     "media_engine_secret",
@@ -35,6 +39,7 @@ const SECRETS: [&str; 7] = [
     "registration_token",
     "admin_token",
     "voice_runtime_token",
+    "turn_secret",
 ];
 
 /// The file holding the master key, which siphon-pbx seals the secrets it keeps in the database
@@ -202,6 +207,7 @@ mod tests {
                 "registration_token",
                 "admin_token",
                 "voice_runtime_token",
+                "turn_secret",
                 "master_key"
             ]
         );

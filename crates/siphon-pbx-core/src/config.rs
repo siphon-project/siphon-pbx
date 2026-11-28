@@ -166,6 +166,9 @@ pub struct Config {
     /// A Redis or Valkey for siphon-sip's registrar; see [`RedisConfig`]. Unset keeps it in memory.
     #[serde(default)]
     pub redis: RedisConfig,
+    /// The TURN relay browsers are given credentials for.
+    #[serde(default)]
+    pub turn: crate::turn_config::TurnConfig,
     /// siphon-sip's control plane, when this process takes live calls. Without it the API, the UI
     /// and capture work and no call is handed to this process.
     #[serde(default)]
@@ -1147,6 +1150,7 @@ impl Default for Config {
             ),
             database: DatabaseConfig::default(),
             redis: RedisConfig::default(),
+            turn: Default::default(),
             control: None,
             master_key_file: None,
             sip_auth_password_file: None,
@@ -1328,7 +1332,7 @@ pub mod environment {
 
 /// The non-blank entries of a comma-separated list, or `None` when there are none, so an unset compose
 /// variable (which arrives as "") leaves the default in place rather than emptying it.
-fn listed(value: &str) -> Option<Vec<String>> {
+pub(crate) fn listed(value: &str) -> Option<Vec<String>> {
     let entries: Vec<String> = value
         .split(',')
         .map(str::trim)
@@ -1458,6 +1462,7 @@ impl Config {
         if let Some(path) = set(environment::REDIS_CA_FILE) {
             config.redis.ca_file = Some(PathBuf::from(path));
         }
+        config.turn.apply_environment(&lookup)?;
         if let Some(path) = lookup(environment::MASTER_KEY_FILE) {
             config.master_key_file = Some(PathBuf::from(path));
         }
@@ -1758,6 +1763,7 @@ impl Config {
         self.xcap.check()?;
         self.check_single_organisation()?;
         self.redis.check()?;
+        self.turn.check()?;
         // Refused rather than dropped, like a trusted source: a public range named by mistake must stop
         // the process, not quietly let a caller's voice cross the internet in clear text, and a typo must
         // not quietly leave the bot unreachable either.
@@ -2002,6 +2008,11 @@ impl Config {
             )));
         }
         Ok(Some(token.to_owned()))
+    }
+
+    /// What this deployment mints TURN credentials with, or `None` where it runs no relay.
+    pub fn turn(&self) -> Result<Option<crate::turn_credentials::TurnSettings>, ConfigError> {
+        self.turn.settings()
     }
 
     /// The private networks a voice bot may be reached on over plain `ws://`: none unless the operator
@@ -2727,6 +2738,145 @@ mod tests {
             kept.redis.url.as_deref(),
             Some("redis://198.51.100.20:6379")
         );
+        std::fs::remove_dir_all(&directory).expect("cleanup");
+    }
+
+    #[test]
+    fn nothing_set_means_no_turn_relay_and_blank_variables_are_unset() {
+        let none = Config::load(None, environment(&[])).expect("load");
+        assert_eq!(none.turn, crate::turn_config::TurnConfig::default());
+        assert!(none.turn().expect("turn").is_none());
+        let blank = Config::load(
+            None,
+            environment(&[
+                (crate::turn_config::TURN_SECRET_FILE, " "),
+                (crate::turn_config::TURN_URIS, ""),
+                (crate::turn_config::TURN_CREDENTIAL_TTL_SECS, ""),
+            ]),
+        )
+        .expect("blank is unset");
+        assert!(blank.turn().expect("turn").is_none());
+        assert_eq!(blank.turn.credential_ttl_secs, 3600);
+    }
+
+    #[test]
+    fn a_secret_and_uris_give_a_relay_and_the_environment_beats_the_file() {
+        let directory =
+            std::env::temp_dir().join(format!("siphon-pbx-config-turn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).expect("directory");
+        let secret = directory.join("turn_secret");
+        std::fs::write(&secret, "static-auth-secret\n").expect("secret");
+        let file = directory.join("siphon-pbx.yaml");
+        std::fs::write(
+            &file,
+            format!(
+                "turn:\n  secret_file: {}\n  uris:\n    - turn:192.0.2.10:3478\n  credential_ttl_secs: 600\n",
+                secret.display()
+            ),
+        )
+        .expect("file");
+        let from_file = Config::load(Some(&file), environment(&[])).expect("load");
+        let settings = from_file.turn().expect("turn").expect("a relay");
+        assert_eq!(settings.uris(), ["turn:192.0.2.10:3478"]);
+        assert_eq!(settings.credential_ttl_secs(), 600);
+
+        let from_environment = Config::load(
+            Some(&file),
+            environment(&[
+                (
+                    crate::turn_config::TURN_URIS,
+                    "turn:192.0.2.20:3478, turn:192.0.2.20:3478?transport=tcp",
+                ),
+                (crate::turn_config::TURN_CREDENTIAL_TTL_SECS, "7200"),
+            ]),
+        )
+        .expect("load");
+        let settings = from_environment.turn().expect("turn").expect("a relay");
+        assert_eq!(
+            settings.uris(),
+            ["turn:192.0.2.20:3478", "turn:192.0.2.20:3478?transport=tcp"]
+        );
+        assert_eq!(settings.credential_ttl_secs(), 7200);
+        // The secret read is the file's, trimmed as siphon-rtp trims it.
+        let minted = settings.mint("m-1", jiff::Timestamp::from_second(1_000).expect("time"));
+        assert_eq!(
+            minted,
+            crate::turn_credentials::credential_for(
+                &crate::turn_credentials::TurnSecret::new("static-auth-secret").expect("secret"),
+                8_200,
+                "m-1"
+            )
+        );
+        std::fs::remove_dir_all(&directory).expect("cleanup");
+    }
+
+    /// Each refusal beside the configuration that differs from it only in what is refused.
+    #[test]
+    fn half_a_turn_setting_a_bad_uri_and_a_lifetime_out_of_range_are_refused() {
+        let load = |pairs: &[(&str, &str)]| Config::load(None, environment(pairs));
+        let secret = (crate::turn_config::TURN_SECRET_FILE, "/secrets/turn_secret");
+        let uris = (crate::turn_config::TURN_URIS, "turn:192.0.2.10:3478");
+        assert!(load(&[secret, uris]).is_ok());
+        assert!(load(&[secret]).is_err(), "a secret with no URI");
+        assert!(load(&[uris]).is_err(), "URIs with no secret");
+        assert!(
+            load(&[secret, (crate::turn_config::TURN_URIS, "http://192.0.2.10")]).is_err(),
+            "a URI that is not stun:, turn: or turns:"
+        );
+        assert!(
+            load(&[
+                secret,
+                (
+                    crate::turn_config::TURN_URIS,
+                    "turn:192.0.2.10:3478?transport=sctp"
+                )
+            ])
+            .is_err()
+        );
+        for (seconds, accepted) in [
+            ("59", false),
+            ("60", true),
+            ("86400", true),
+            ("86401", false),
+            ("soon", false),
+        ] {
+            let outcome = load(&[
+                secret,
+                uris,
+                (crate::turn_config::TURN_CREDENTIAL_TTL_SECS, seconds),
+            ]);
+            assert_eq!(outcome.is_ok(), accepted, "{seconds}");
+        }
+    }
+
+    #[test]
+    fn a_missing_or_empty_turn_secret_file_stops_the_process_when_the_relay_is_read() {
+        let directory = std::env::temp_dir().join(format!(
+            "siphon-pbx-config-turn-empty-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).expect("directory");
+        let path = directory.join("turn_secret");
+        let config = |path: &Path| {
+            Config::load(
+                None,
+                environment(&[
+                    (
+                        crate::turn_config::TURN_SECRET_FILE,
+                        path.to_str().expect("path"),
+                    ),
+                    (crate::turn_config::TURN_URIS, "turn:192.0.2.10:3478"),
+                ]),
+            )
+            .expect("the setting itself is whole")
+        };
+        assert!(config(&path).turn().is_err(), "no such file");
+        std::fs::write(&path, "\n").expect("write");
+        assert!(config(&path).turn().is_err(), "an empty file");
+        std::fs::write(&path, "static-auth-secret").expect("write");
+        assert!(config(&path).turn().expect("turn").is_some());
         std::fs::remove_dir_all(&directory).expect("cleanup");
     }
 

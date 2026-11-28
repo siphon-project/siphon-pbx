@@ -8,6 +8,15 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **TURN for browser phones.** An opt-in `turn` compose layer (`docker-compose.turn.yml`, plus
+  `docker-compose.turn-host.yml` beside the host layer) starts siphon-rtp's built-in relay on 3478 over UDP and TCP.
+  `init-secrets` creates `turn_secret`, which siphon-rtp and siphon-pbx both read with the same trimming. A signed-in
+  user's `GET /api/v1/webrtc/ice-servers` answers one entry per distinct set of live nodes' relays (each node records
+  `SIPHON_PBX_TURN_URIS` with its heartbeat) under a credential `<expiry>:m-<user id>` good for
+  `SIPHON_PBX_TURN_CREDENTIAL_TTL_SECS`; without a relay the list is empty. The relay never reaches private peers.
+  The browser phone takes the servers and a relay-only policy, and the end-to-end run (section t) proves a call
+  went through the relay and that an expired credential is refused.
+
 - **Optional TLS and mutual TLS on the XCAP listener.** `SIPHON_PBX_XCAP_TLS_CERT_FILE` and
   `SIPHON_PBX_XCAP_TLS_KEY_FILE` (PEM) make the listener speak TLS, and `SIPHON_PBX_XCAP_TLS_CLIENT_CA_FILE` also
   requires a client certificate chaining to that bundle. A half-set trio, unreadable or unparseable PEM, or a key

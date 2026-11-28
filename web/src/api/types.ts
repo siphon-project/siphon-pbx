@@ -3210,6 +3210,18 @@ export interface OrganisationStorage {
   kinds: StorageKindEntry[];
 }
 
+/** One entry of a browser's `iceServers`: a TURN or STUN relay and the credential for it. */
+export interface IceServer {
+  urls: string[];
+  username: string;
+  credential: string;
+}
+
+/** `GET /webrtc/ice-servers`: the relays of every live node, under one short-lived credential. */
+export interface IceServers {
+  ice_servers: IceServer[];
+}
+
 /** `GET /operator/storage`: the leader's last measurement, never a live scan. */
 export interface StorageView {
   /** Null before the first measurement. */

@@ -68,17 +68,17 @@ jobs:
           crates/siphon-pbx-core/src/siphon_sip.rs 3181 # renders siphon-sip configuration, one section per feature
           crates/siphon-pbx-control/src/resolve.rs 2373 # grew by accretion; split pending
           crates/siphon-pbx-core/src/voice_bots.rs 2347 # grew by accretion; split pending
-          crates/siphon-pbx-core/src/config.rs 2109 # one field per setting
+          crates/siphon-pbx-core/src/config.rs 2120 # one field per setting (+11: the turn section field, wiring and variables; the rest is in turn_config.rs)
           crates/siphon-pbx-control/src/live.rs 1908 # grew by accretion; split pending
           crates/siphon-pbx-core/src/trunks.rs 1871 # grew by accretion (+25 for the lease hold served to siphon-sip, #417); split pending
-          crates/siphon-pbx/src/main.rs 1810 # grew by accretion; split pending
+          crates/siphon-pbx/src/main.rs 1818 # grew by accretion; split pending (+8: TURN startup wiring)
           crates/siphon-pbx-core/src/identity_providers.rs 1799 # grew by accretion; split pending
           crates/siphon-pbx-flow/src/validate.rs 1785 # one rule per block kind
           crates/siphon-pbx-flow/src/model.rs 1779 # the flow graph model, one type per block
           crates/siphon-pbx-flow/src/sim.rs 1727 # the simulator, one arm per engine command
           crates/siphon-pbx-core/src/ai/providers.rs 1726 # grew by accretion; split pending
           crates/siphon-pbx-control/src/originate.rs 1686 # grew by accretion; split pending
-          crates/siphon-pbx-api/src/lib.rs 1573 # the route table
+          crates/siphon-pbx-api/src/lib.rs 1577 # the route table (+4: the ice-servers route and its state field)
           crates/siphon-pbx-core/src/extensions.rs 1561 # grew by accretion; split pending
           '
           status=0

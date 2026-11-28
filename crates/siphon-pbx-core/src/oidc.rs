@@ -19,11 +19,11 @@ use jiff::Timestamp;
 use ring::digest;
 use serde_json::Value;
 
-use crate::base64url;
 use crate::https::{self, Destinations, HttpError, Limits, Request};
 use crate::jose::{JwkSet, Jws};
 use crate::password::fill_random;
 use crate::totp::percent_encoded;
+use crate::{base64_standard, base64url};
 
 /// How long one request to a provider may take, resolution to last byte.
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -353,23 +353,6 @@ pub fn authorization_url(discovery: &Discovery, request: &AuthorizationRequest<'
     )
 }
 
-/// Standard padded base64, for an HTTP Basic credential: the URL-safe form with its two characters swapped
-/// back and the padding put on.
-fn base64_standard(bytes: &[u8]) -> String {
-    let mut text: String = base64url::encode(bytes)
-        .chars()
-        .map(|character| match character {
-            '-' => '+',
-            '_' => '/',
-            other => other,
-        })
-        .collect();
-    while !text.len().is_multiple_of(4) {
-        text.push('=');
-    }
-    text
-}
-
 /// The client the PBX is registered as. No `Debug`, so the secret cannot end up in a log.
 pub struct ClientCredentials<'a> {
     pub client_id: &'a str,
@@ -399,7 +382,7 @@ pub async fn exchange_code(
             // RFC 6749 section 2.3.1: the id and the secret are form-urlencoded before they are joined.
             basic = Some(format!(
                 "Basic {}",
-                base64_standard(
+                base64_standard::encode(
                     format!(
                         "{}:{}",
                         percent_encoded(client.client_id),
@@ -1037,13 +1020,8 @@ mod tests {
     fn a_basic_credential_is_standard_padded_base64_of_the_encoded_pair() {
         // RFC 7617 section 2's own example, "Aladdin:open sesame".
         assert_eq!(
-            base64_standard(b"Aladdin:open sesame"),
+            base64_standard::encode(b"Aladdin:open sesame"),
             "QWxhZGRpbjpvcGVuIHNlc2FtZQ=="
         );
-        assert_eq!(base64_standard(b""), "");
-        assert_eq!(base64_standard(b"f"), "Zg==");
-        assert_eq!(base64_standard(b"fo"), "Zm8=");
-        assert_eq!(base64_standard(b"foo"), "Zm9v");
-        assert_eq!(base64_standard(&[0xfb, 0xff]), "+/8=");
     }
 }

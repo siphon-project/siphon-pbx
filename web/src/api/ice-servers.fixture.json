@@ -1,0 +1,12 @@
+{
+  "ice_servers": [
+    {
+      "credential": "AAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      "urls": [
+        "turn:192.0.2.10:3478",
+        "turn:192.0.2.10:3478?transport=tcp"
+      ],
+      "username": "1900000000:m-00000000-0000-4000-8000-00000000000a"
+    }
+  ]
+}

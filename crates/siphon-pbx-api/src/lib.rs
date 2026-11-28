@@ -194,6 +194,9 @@ pub struct AppState {
     /// there is none to accept. Set by the voice overlay and by nothing else, which is what keeps an
     /// air-gapped stack exactly as it was.
     pub voice_runtime: Option<Arc<siphon_pbx_core::voice_bots::VoiceRuntime>>,
+    /// What this node mints TURN credentials with, when the TURN overlay configured a relay. `None` means
+    /// the `ice-servers` route answers an empty list.
+    pub turn: Option<Arc<siphon_pbx_core::turn_credentials::TurnSettings>>,
     /// The private networks a voice bot may be reached on over plain `ws://`, as the operator named them
     /// (`SIPHON_PBX_VOICE_BOT_PRIVATE_NETWORKS`). Empty, as it is by default, a bot is reached over `wss://`
     /// or `ws://` to loopback written out, and nothing else. Read by every route that saves a bot's
@@ -362,6 +365,7 @@ pub fn router(state: AppState) -> Router {
             "/session/second-factor/recovery-codes",
             post(routes::second_factor::regenerate_recovery_codes),
         )
+        .route("/webrtc/ice-servers", get(routes::webrtc::ice_servers))
         .route(
             "/session/passkeys",
             get(routes::passkeys::list).post(routes::passkeys::finish_registration),

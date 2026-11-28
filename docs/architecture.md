@@ -1809,6 +1809,23 @@ whichever way it is answered**: nothing is sent to it.
   was placed and `call.originate_refused` for one that was not, subject `<name or number> asked by the voice
   bot on call <SIP Call-ID>[: <reason>]`, never where a named destination leads.
 
+## TURN for browser phones
+
+A browser behind a network that blocks UDP media needs a relay, and siphon-rtp ships one. The `turn` compose layer
+starts it (`--turn-udp` and `--turn-tcp` on 3478, `--turn-relay-ip` the advertised media address, never
+`--turn-permit-private-peers`) and points siphon-pbx and siphon-rtp at one secret file, `turn_secret`, which
+`init-secrets` creates. Credentials are coturn's REST profile: the username is `<unix expiry>:<tag>` and the
+credential is the standard base64 of the HMAC-SHA-1 of it under the secret (`turn_credentials.rs`). siphon-rtp keeps
+no per-user state, so siphon-pbx mints them with an injected clock and nothing is stored. Both sides trim the secret
+file the same way, so the HMACs agree.
+
+Each node writes the URIs of its own relay (`SIPHON_PBX_TURN_URIS`) into `instances.turn_uris` with every heartbeat,
+so a node that stops beating takes its URIs out of the answer with it. `GET /api/v1/webrtc/ice-servers` serves any
+signed-in user: it reads the live nodes' lists, drops the duplicates and gives one `iceServers` entry per distinct
+list under one credential tagged `m-<user id>`. Without a configured relay it answers an empty list. A relayed
+candidate draws its port from the media window, so a relayed call takes more of it. `turns:` on 443 through the TLS
+proxy is not part of this.
+
 ## Data
 
 - **Postgres** holds configuration, flows and their versions, CDRs with path traces, voicemail
