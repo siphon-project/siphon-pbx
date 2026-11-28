@@ -293,7 +293,7 @@ expect_leg() {
       ;;
   esac
   case "${7:-}" in
-    asked) privacy_check='<ereg regexp="^id" search_in="hdr" header="Privacy:" check_it="true" assign_to="privacy" /> <log message="Privacy [$privacy]" />' ;;
+    asked) privacy_check='<ereg regexp="^ *id$" search_in="hdr" header="Privacy:" check_it="true" assign_to="privacy" /> <log message="Privacy [$privacy]" />' ;;
     absent) privacy_check='<ereg regexp="." search_in="hdr" header="Privacy:" check_it_inverse="true" assign_to="privacy" /> <log message="no Privacy [$privacy]" />' ;;
   esac
   # sed reads a backslash in its replacement as an escape, so each is doubled to reach the scenario as
