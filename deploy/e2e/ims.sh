@@ -985,8 +985,7 @@ api_call GET /extensions | jq -e '.[] | select(.number == "209") | .withhold_cal
   fail "a line nobody restricted withholds its caller ID"
 xcap_expect 200 "the default behaviour written as restricted" "${front_end[@]}" --content-type "$simservs_type" \
   --body-file /scenarios/xcap-oir-restricted.xml PUT "$(xcap_uri "$xui_209")"
-jq -e '.body | contains("<default-behaviour>presentation-restricted</default-behaviour>")' <<<"$xcap_result" >/dev/null ||
-  fail "the answer to the write does not show the default it stored: $(jq -r .body <<<"$xcap_result")"
+# A PUT is answered 200 or 201 with no body (RFC 4825 section 7.8), so what it stored is read back below.
 api_call GET /extensions | jq -e '.[] | select(.number == "209") | .withhold_caller_id == true' >/dev/null ||
   fail "the organisation's API does not show the default the front-end wrote"
 api_call GET /extensions | jq -e '.[] | select(.number == "210") | .withhold_caller_id == false' >/dev/null ||
