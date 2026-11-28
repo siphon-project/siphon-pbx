@@ -93,15 +93,15 @@ pub fn share(path: &Path) {
         .unwrap_or_else(|error| panic!("cannot make {} readable: {error}", path.display()));
 }
 
-/// The path to hand `tshark_with_lua` for `script`. As root that tshark is `nobody`, which may not be
-/// able to traverse the checkout, so the script is copied into `directory` (the test's own, shared) and
-/// the copy is used. Otherwise the script is used where it is, so a tshark that cannot read the checkout
-/// still fails the test rather than being worked around.
+/// The path to hand `tshark_with_lua` for `script`: always a copy inside `directory`, which the test
+/// makes under the system temp directory and removes afterwards.
+///
+/// Ubuntu's AppArmor profile for `tshark` lets it read tmp and a few system paths, and nothing else, so
+/// it cannot open a Lua script in the checkout (on a hosted runner, or inside a worktree): the kernel
+/// denies the open, tshark exits 0 and loads nothing. As root the copy also has to be readable by
+/// `nobody`, see `share`.
 #[allow(dead_code)]
 pub fn script_for_tshark(script: &Path, directory: &Path) -> PathBuf {
-    if !running_as_root() {
-        return script.to_path_buf();
-    }
     let name = script
         .file_name()
         .unwrap_or_else(|| panic!("{} names no file", script.display()));

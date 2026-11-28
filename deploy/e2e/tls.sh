@@ -132,6 +132,22 @@ finish() {
   if [ "$status" -ne 0 ]; then
     compose logs --no-color >"$work/stack.log" 2>&1 || true
     printf 'logs of the stack are in %s\n' "$work" >&2
+    # On a CI runner that directory is gone with the job, so the tail of each log goes into the job log.
+    if [ -n "${CI:-}" ]; then
+      for log in "$work"/*.log "$work"/register-response.txt; do
+        [ -f "$log" ] || continue
+        printf '\n===== %s (last 150 lines)\n' "${log##*/}" >&2
+        tail -n 150 "$log" >&2 || true
+      done
+      # The stack log interleaves every service, so its tail is mostly whichever was busiest last. The
+      # services that decide a call get their own: every warning and error of the run, then their last lines.
+      for service in siphon-pbx siphon-sip caddy; do
+        printf '\n===== %s: warnings and errors\n' "$service" >&2
+        compose logs --no-color --no-log-prefix "$service" 2>&1 | grep -Ei ' (WARN|ERROR) |"level":"(WARN|ERROR)"|warn|error' | tail -n 200 >&2 || true
+        printf '\n===== %s (last 200 lines)\n' "$service" >&2
+        compose logs --no-color --no-log-prefix --tail 200 "$service" >&2 2>&1 || true
+      done
+    fi
   fi
   if [ "${KEEP:-0}" != 1 ]; then
     compose down --volumes --remove-orphans >/dev/null 2>&1 || true
@@ -223,6 +239,8 @@ sip_tls_register_challenged() {
     } | timeout 8 openssl s_client -quiet -connect "127.0.0.1:$sips_port" -servername "$domain" \
       -CAfile "$root" 2>/dev/null
   )" || true
+  # Kept for the failure dump: an empty answer and a non-401 one read alike from the status alone.
+  printf '%s\n' "$response" >"$work/register-response.txt"
   grep -q '^SIP/2.0 401' <<<"$response"
 }
 
