@@ -1,0 +1,69 @@
+{
+ "name": "Sales line",
+ "nodes": [
+  {
+   "id": "arrives",
+   "position": {
+    "x": 80,
+    "y": 80
+   },
+   "block": {
+    "type": "inbound",
+    "numbers": [
+     "+15550101"
+    ],
+    "ranges": [],
+    "catch_all": false
+   }
+  },
+  {
+   "id": "sales",
+   "position": {
+    "x": 320,
+    "y": 80
+   },
+   "label": "Sales",
+   "block": {
+    "type": "ring_extension",
+    "extension": "202",
+    "timeout_secs": 25
+   }
+  },
+  {
+   "id": "message",
+   "position": {
+    "x": 600,
+    "y": 80
+   },
+   "label": "Their own mailbox",
+   "block": {
+    "type": "voicemail",
+    "mailbox": {
+     "of": "ringing_extension"
+    }
+   }
+  }
+ ],
+ "edges": [
+  {
+   "from": "arrives",
+   "port": "next",
+   "to": "sales"
+  },
+  {
+   "from": "sales",
+   "port": "no_answer",
+   "to": "message"
+  },
+  {
+   "from": "sales",
+   "port": "busy",
+   "to": "message"
+  },
+  {
+   "from": "sales",
+   "port": "unavailable",
+   "to": "message"
+  }
+ ]
+}

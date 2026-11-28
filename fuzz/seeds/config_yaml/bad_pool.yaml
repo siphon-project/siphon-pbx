@@ -1,0 +1,4 @@
+listen: 127.0.0.1:9090
+database:
+  url: postgresql://a@db/a
+  pool_size: many

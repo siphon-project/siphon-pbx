@@ -1,0 +1,4 @@
+isc:
+  trusted_sources: [192.0.2.10]
+  unknown_served_user: continue
+  sip_address: pbx.ims.example.test

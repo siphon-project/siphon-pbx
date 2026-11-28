@@ -40,3 +40,8 @@ plans/
 
 # Change requests for sibling repositories. Drafted here, filed there, never committed here.
 /docs/upstream/
+
+# cargo-fuzz: generated corpora, crash artifacts and coverage (the targets and seeds are tracked).
+/fuzz/corpus
+/fuzz/artifacts
+/fuzz/coverage

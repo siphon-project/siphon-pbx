@@ -29,6 +29,21 @@ updates:
       - dependency-name: "siphon-control-client"
       - dependency-name: "siphon-rtp-codec"
 
+  # The fuzz harness is its own detached workspace with its own Cargo.lock, so the entry above never reads it.
+  - package-ecosystem: cargo
+    directory: "/fuzz"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
+    groups:
+      cargo-fuzz-minor-patch:
+        update-types: ["minor", "patch"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+
   # The web UI. Built into the binary, so what it pulls in ships.
   - package-ecosystem: npm
     directory: "/web"

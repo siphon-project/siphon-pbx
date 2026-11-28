@@ -1,0 +1,45 @@
+[package]
+name = "siphon-pbx-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+license = "MIT"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Detach from the parent workspace: cargo-fuzz builds with its own sanitizer profile and lockfile,
+# and `cargo test --workspace` must never pull this nightly-only crate in.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+# Every reader of bytes an outside party writes gets a target. The workspace bans unwrap and expect in
+# production, so none of them may panic on any input, however malformed.
+siphon-pbx-core = { path = "../crates/siphon-pbx-core" }
+siphon-pbx-flow = { path = "../crates/siphon-pbx-flow" }
+serde_json = "1.0.151"
+
+# The flow document the API takes as a draft: JSON parse, then the validator the editor and publish share.
+[[bin]]
+name = "flow_document_fuzz"
+path = "fuzz_targets/flow_document_fuzz.rs"
+test = false
+doc = false
+bench = false
+
+# RFC 4825 XCAP / TS 24.623 simservs: the document a phone PUTs, read, mapped and written back.
+[[bin]]
+name = "simservs_fuzz"
+path = "fuzz_targets/simservs_fuzz.rs"
+test = false
+doc = false
+bench = false
+
+# The YAML configuration file, read as the binary reads it (`Config::load`), environment unset.
+[[bin]]
+name = "config_yaml_fuzz"
+path = "fuzz_targets/config_yaml_fuzz.rs"
+test = false
+doc = false
+bench = false

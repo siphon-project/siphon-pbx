@@ -1,0 +1,3 @@
+database:
+  <<: {url: postgresql://a@db/a}
+  pool_size: 2

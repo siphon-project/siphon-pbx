@@ -1,0 +1,65 @@
+{
+ "name": "Main line",
+ "nodes": [
+  {
+   "id": "arrives",
+   "position": {
+    "x": 80,
+    "y": 80
+   },
+   "block": {
+    "type": "inbound",
+    "numbers": [],
+    "ranges": [],
+    "catch_all": false
+   }
+  },
+  {
+   "id": "reception",
+   "position": {
+    "x": 320,
+    "y": 80
+   },
+   "label": "Reception",
+   "block": {
+    "type": "ring_extension",
+    "extension": "REPLACE-ME-the-extension-for-reception",
+    "timeout_secs": 20
+   }
+  },
+  {
+   "id": "message",
+   "position": {
+    "x": 600,
+    "y": 80
+   },
+   "label": "Leave a message",
+   "block": {
+    "type": "voicemail",
+    "mailbox": "REPLACE-ME-the-mailbox-for-messages"
+   }
+  }
+ ],
+ "edges": [
+  {
+   "from": "arrives",
+   "port": "next",
+   "to": "reception"
+  },
+  {
+   "from": "reception",
+   "port": "no_answer",
+   "to": "message"
+  },
+  {
+   "from": "reception",
+   "port": "busy",
+   "to": "message"
+  },
+  {
+   "from": "reception",
+   "port": "unavailable",
+   "to": "message"
+  }
+ ]
+}

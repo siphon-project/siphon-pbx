@@ -1,0 +1,133 @@
+{
+ "name": "Every call to the voice bot",
+ "edges": [
+  {
+   "to": "bot-finished",
+   "from": "voice-bot",
+   "port": "completed"
+  },
+  {
+   "to": "no-bot",
+   "from": "voice-bot",
+   "port": "unavailable"
+  },
+  {
+   "to": "prepare-voice-bot",
+   "from": "inbound",
+   "port": "next"
+  },
+  {
+   "to": "remote-announcement",
+   "from": "prepare-voice-bot",
+   "port": "ready"
+  },
+  {
+   "to": "remote-announcement",
+   "from": "prepare-voice-bot",
+   "port": "unavailable"
+  },
+  {
+   "to": "record-call",
+   "from": "remote-announcement",
+   "port": "next"
+  },
+  {
+   "to": "record-call",
+   "from": "remote-announcement",
+   "port": "unavailable"
+  },
+  {
+   "to": "voice-bot",
+   "from": "record-call",
+   "port": "next"
+  },
+  {
+   "to": "voice-bot",
+   "from": "record-call",
+   "port": "failed"
+  }
+ ],
+ "nodes": [
+  {
+   "id": "inbound",
+   "block": {
+    "type": "inbound",
+    "ranges": [],
+    "numbers": [],
+    "catch_all": true
+   },
+   "position": {
+    "x": 40.0,
+    "y": 40.0
+   }
+  },
+  {
+   "id": "voice-bot",
+   "block": {
+    "bot": null,
+    "type": "voice_bot",
+    "max_secs": 600,
+    "instructions": "You answer the telephone for {organisation}. Greet the caller, find out what they need and help them as well as you can. When the conversation is over, say goodbye."
+   },
+   "position": {
+    "x": 872.0,
+    "y": 40.0
+   }
+  },
+  {
+   "id": "bot-finished",
+   "block": {
+    "type": "hang_up"
+   },
+   "position": {
+    "x": 1080.0,
+    "y": 40.0
+   }
+  },
+  {
+   "id": "no-bot",
+   "block": {
+    "type": "hang_up"
+   },
+   "position": {
+    "x": 1080.0,
+    "y": 208.0
+   }
+  },
+  {
+   "id": "remote-announcement",
+   "block": {
+    "type": "remote_announcement",
+    "endpoint": "DEPLOYMENT_ENDPOINT"
+   },
+   "position": {
+    "x": 456.0,
+    "y": 40.0
+   }
+  },
+  {
+   "id": "prepare-voice-bot",
+   "block": {
+    "bot": null,
+    "type": "prepare_voice_bot",
+    "max_wait_secs": 10
+   },
+   "position": {
+    "x": 248.0,
+    "y": 40.0
+   }
+  },
+  {
+   "id": "record-call",
+   "block": {
+    "type": "record_call",
+    "max_secs": 3600,
+    "announcement": null
+   },
+   "position": {
+    "x": 664.0,
+    "y": 40.0
+   }
+  }
+ ]
+}

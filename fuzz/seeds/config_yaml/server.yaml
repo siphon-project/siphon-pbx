@@ -1,0 +1,5 @@
+listen: 0.0.0.0:9000
+public_url: https://pbx.example.com/
+database:
+  url: postgresql://a@db/a
+  pool_size: 4

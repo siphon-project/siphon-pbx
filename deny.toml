@@ -49,6 +49,12 @@ allow = [
 ]
 confidence-threshold = 0.9
 unused-allowed-license = "allow"
+# `libfuzzer-sys` bundles libFuzzer, which is LLVM source under LLVM's pre-2019 licence (NCSA, a
+# permissive OSI-approved licence). It is reachable only from the fuzz harness in `fuzz/`, which no
+# shipped binary includes, so NCSA is allowed for that one crate rather than added to `allow` above.
+exceptions = [
+    { allow = ["NCSA"], crate = "libfuzzer-sys" },
+]
 
 [licenses.private]
 # The workspace crates are `publish = false`; they are ours and carry the repository licence.

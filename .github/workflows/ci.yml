@@ -286,8 +286,19 @@ jobs:
       # flag broke on the cargo-deny 0.19 CLI.
       - name: Install cargo-deny (pinned)
         run: cargo install cargo-deny --version 0.19.9 --locked
-      - name: Check bans + licenses + sources
-        run: cargo deny --all-features check bans licenses sources
+      # Every lockfile in the repository, not only the root one: the fuzz harness resolves its own dependency
+      # graph, and a check on the root manifest reads neither it nor its lockfile. Both are held to the one
+      # root deny.toml, and both are checked before the step fails (siphon-rtp's loop).
+      - name: Check bans + licenses + sources on every lockfile
+        run: |
+          status=0
+          for manifest in Cargo.toml fuzz/Cargo.toml; do
+            echo "::group::$manifest"
+            cargo deny --manifest-path "$manifest" --all-features check --config deny.toml \
+              bans licenses sources || status=1
+            echo "::endgroup::"
+          done
+          exit "$status"
 
   # RustSec advisories on a pull request, informational (siphon-rtp's `advisories`). Deliberately NOT in the
   # `ci` rollup: an advisory can be filed against a dependency no PR touched, and that must never fail "CI
@@ -304,8 +315,16 @@ jobs:
           toolchain: stable
       - name: Install cargo-deny (pinned)
         run: cargo install cargo-deny --version 0.19.9 --locked
-      - name: Check advisories
-        run: cargo deny --all-features check advisories
+      - name: Check advisories on every lockfile
+        run: |
+          status=0
+          for manifest in Cargo.toml fuzz/Cargo.toml; do
+            echo "::group::$manifest"
+            cargo deny --manifest-path "$manifest" --all-features check --config deny.toml \
+              advisories || status=1
+            echo "::endgroup::"
+          done
+          exit "$status"
 
   # A bill of materials for what actually ships: the crate graph, and the web packages, because the
   # UI is built into the binary rather than served beside it.
@@ -343,6 +362,69 @@ jobs:
             siphon-pbx.spdx.json
             siphon-pbx.cdx.json
             siphon-pbx-web.cdx.json
+
+  # Every reader of bytes an outside party writes is fuzzed: the flow document the API takes as a draft, the
+  # simservs document a phone writes over XCAP, and the YAML configuration file. House rule, the workspace
+  # bans unwrap and expect in production: any input may be refused, none may panic. Each target gets a 30 s
+  # smoke here, a regression net over the seed corpus plus new mutation; deep runs belong in a scheduled job.
+  # The target list is read from `fuzz/Cargo.toml` rather than written out here, because a hand-maintained
+  # copy silently drifts and a target nobody fuzzes still reports green (siphon-rtp's fuzz-targets).
+  fuzz-targets:
+    name: enumerate fuzz targets
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
+    outputs:
+      targets: ${{ steps.list.outputs.targets }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - id: list
+        name: Read every [[bin]] from fuzz/Cargo.toml
+        run: |
+          set -euo pipefail
+          targets=$(awk '/^\[\[bin\]\]/ {want=1; next} want && /^name = / {gsub(/^name = "|"$/, ""); print; want=0}' fuzz/Cargo.toml | python3 -c 'import json, sys; print(json.dumps([line.strip() for line in sys.stdin if line.strip()], separators=(",", ":")))')
+          count=$(printf '%s' "$targets" | python3 -c 'import json, sys; print(len(json.load(sys.stdin)))')
+          # An empty or unparsed list would make the matrix below vacuous, and a job that fuzzes nothing still
+          # reports success: the exact failure this job exists to prevent.
+          if [ "$count" -lt 1 ]; then
+            echo "::error::no fuzz targets parsed from fuzz/Cargo.toml"
+            exit 1
+          fi
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+          echo "fuzzing $count targets: $targets"
+
+  fuzz:
+    name: fuzz (${{ matrix.target }}, 30s)
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
+    needs: [test, fuzz-targets]
+    strategy:
+      # One target's crash must not cancel the others: the point is to learn which readers are broken in a
+      # single run, not the first one alphabetically.
+      fail-fast: false
+      matrix:
+        target: ${{ fromJson(needs.fuzz-targets.outputs.targets) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # nightly
+        with:
+          toolchain: nightly
+      - name: Install cargo-fuzz (pinned)
+        run: cargo install cargo-fuzz --version 0.13.2 --locked
+      # Seed the corpus from what the repository already holds: the simservs fixtures from the standards'
+      # own examples, the flow documents and the configuration files in fuzz/seeds. A target with no seeds
+      # of its own starts from nothing, and a missing seed directory fails here rather than fuzzing blind.
+      - name: Seed the corpus
+        run: |
+          corpus="fuzz/corpus/${{ matrix.target }}"
+          mkdir -p "$corpus"
+          case "${{ matrix.target }}" in
+            simservs_fuzz) cp crates/siphon-pbx-core/tests/fixtures/simservs/*.xml "$corpus"/ ;;
+            flow_document_fuzz) cp fuzz/seeds/flow_document/* "$corpus"/ ;;
+            config_yaml_fuzz) cp fuzz/seeds/config_yaml/* "$corpus"/ ;;
+            *) echo "::error::no seeds named for ${{ matrix.target }}"; exit 1 ;;
+          esac
+          ls "$corpus" | wc -l
+      - name: Fuzz ${{ matrix.target }} (30s smoke)
+        working-directory: fuzz
+        run: cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=30
 
   # siphon-pbx's image, built once from this commit for every job below that runs a stack. Saved as an
   # artifact because a hosted runner has no layer cache and no Docker daemon in common with the next job; the
@@ -662,6 +744,8 @@ jobs:
         clippy,
         minimum-rust,
         test,
+        fuzz-targets,
+        fuzz,
         docs,
         deny,
         web,

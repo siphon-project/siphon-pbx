@@ -10,6 +10,7 @@ on:
     paths:
       - "**/Cargo.toml"
       - "Cargo.lock"
+      - "fuzz/Cargo.lock"
       - "deny.toml"
       - "web/package-lock.json"
   workflow_dispatch:
@@ -28,8 +29,17 @@ jobs:
           toolchain: stable
       - name: Install cargo-deny (pinned)
         run: cargo install cargo-deny --version 0.19.9 --locked
-      - name: Check advisories
-        run: cargo deny --all-features check advisories
+      # Every lockfile: the fuzz harness pins its own versions, which a root-only audit never reads.
+      - name: Check advisories on every lockfile
+        run: |
+          status=0
+          for manifest in Cargo.toml fuzz/Cargo.toml; do
+            echo "::group::$manifest"
+            cargo deny --manifest-path "$manifest" --all-features check --config deny.toml \
+              advisories || status=1
+            echo "::endgroup::"
+          done
+          exit "$status"
 
   # The same question for the web packages built into the binary: runtime packages only, because the build
   # tools are not in what ships. `npm audit` reads the lockfile and installs nothing.

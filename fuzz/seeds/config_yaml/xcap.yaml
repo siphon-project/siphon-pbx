@@ -1,0 +1,4 @@
+xcap:
+  listen: 0.0.0.0:8091
+  trusted_sources: [198.51.100.0/24]
+  token_file: /run/secrets/xcap
