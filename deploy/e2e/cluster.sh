@@ -1860,7 +1860,8 @@ survivor_sent="$(sent_from "$taken_mark" "$survivor_address")"
 holder="$(jq -r '[.bindings[].source] | join(",")' "$work/registrars/$hold_index.json")"
 [ "$holder" = "$survivor_address" ] || fail "carrier $hold_index no longer holds the node that took the trunk alone (it holds: $holder)"
 # And siphon-sip says why it went quiet, which tells standing down from a registration that merely failed.
-sip_log "$stranded_stack" | grep -q "no longer registering this trunk" || {
+# (a count, not `grep -q`: with pipefail an early exit of grep would fail the pipeline on SIGPIPE)
+[ "$(sip_log "$stranded_stack" | grep -c "no longer registering this trunk" || true)" -ge 1 ] || {
   sip_log "$stranded_stack" | grep -i -E "registrant|hold_secs" | tail -n 20 >&2
   fail "the stranded node's siphon-sip never logged that it stood down"
 }

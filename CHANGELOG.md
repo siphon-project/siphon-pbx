@@ -1329,7 +1329,7 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 - **A node whose siphon-pbx stops no longer takes a trunk back from the node that took it over.** `/internal/registrants`
   serves each trunk with a `hold_secs`: the time left on the node's lease on it (for a trunk being handed to the node,
-  the time left before the handoff is given up) less a 5-second margin, never below zero, by the database's clock. A
+  the time left before the handoff is given up, at most a lease) less a 5-second margin, never below zero, by the database's clock. A
   siphon-sip that can no longer read its trunks stops registering one once that has passed since its last good read,
   sends nothing for it and logs that it stood down, so its refresh cannot replace the binding another node holds at a
   carrier that keeps one per AoR. The cluster e2e kills the owning node's siphon-pbx and checks that its siphon-sip

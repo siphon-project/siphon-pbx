@@ -32825,8 +32825,8 @@ async fn a_trunk_being_handed_over_is_held_by_its_new_node_until_the_handoff_wou
 
     let lease = trunk_ownership::LEASE.as_secs() as u32;
     let margin = trunk_ownership::HOLD_MARGIN.as_secs() as u32;
-    let window = lease * 2;
-    // The owner holds by its lease, the node taking over by the time its handoff has left.
+    // The owner holds by its lease, the node taking over by the time its handoff has left, never more than a
+    // lease (a handoff completing after the last read leaves the node a lease, not the rest of the window).
     let owner = held_for(database, "pbx-node-a").await;
     assert_eq!(owner.len(), 2);
     assert!(
@@ -32845,13 +32845,13 @@ async fn a_trunk_being_handed_over_is_held_by_its_new_node_until_the_handoff_wou
         .as_ref()
         .expect("a hold");
     assert!(
-        (window - margin - 2..=window - margin).contains(&fresh),
+        (lease - margin - 2..=lease - margin).contains(&fresh),
         "got {fresh}"
     );
 
-    // Fifty seconds into a sixty-second handoff: five seconds, then none.
+    // Forty seconds into a sixty-second handoff, twenty are left: fifteen, then none inside the margin.
     let connection = database.get().await.expect("connection");
-    for (age, expected) in [(50, 5_u32), (59, 0), (90, 0)] {
+    for (age, expected) in [(40, 15_u32), (55, 0), (59, 0), (90, 0)] {
         connection
             .execute(
                 &format!(

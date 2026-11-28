@@ -88,9 +88,12 @@ pub const HOLD_MARGIN: Duration = Duration::from_secs(5);
 
 /// How long siphon-sip may keep registering a trunk it can no longer read from this node's controller:
 /// the `remaining_secs` this node still has a claim on it, less [`HOLD_MARGIN`], whole seconds rounded
-/// down and never negative. **The claim is the owner's lease** for a trunk this node owns, and for one
-/// being handed to it the time left before the handoff is given up ([`HANDOFF_WINDOW`]), because that is
-/// when nobody believes it is this node's any more. A node whose siphon-pbx stopped stops renewing the
+/// down and never negative. **The claim is the owner's lease** for a trunk this node owns. For one being
+/// handed to it, it is the time left before the handoff is given up ([`HANDOFF_WINDOW`]), because that is
+/// when nobody believes it is this node's any more, **but never more than a lease**: the handoff may
+/// complete a moment after this node's siphon-sip last read the list, which does not read it again for that
+/// (what it serves has not changed), and the lease the node then holds is a lease from the completion. A
+/// hold longer than one would outlast it. A node whose siphon-pbx stopped stops renewing the
 /// lease, so the hold runs out at about the moment another node may take the trunk.
 pub fn hold_secs(remaining_secs: f64) -> u32 {
     let held = remaining_secs - HOLD_MARGIN.as_secs_f64();

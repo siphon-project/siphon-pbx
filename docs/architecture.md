@@ -212,8 +212,9 @@ contact per node for one account and fork calls between them.
 - **A node whose siphon-pbx dies does not take the trunk back.** Each row of `/internal/registrants` carries
   `hold_secs` (siphon-sip 1.21.0): what is left on this node's claim to the trunk, less `HOLD_MARGIN` (5
   seconds), never below zero, by the database's clock. For a trunk this node owns the claim is its lease; for
-  one being handed to it, the time left before the handoff is given up (two leases from its start), because
-  past that nobody believes it is this node's. A siphon-sip that cannot read the list stops registering the
+  one being handed to it, the time left before the handoff is given up (two leases from its start) but never
+  more than a lease, because past that nobody believes it is this node's, and a handoff that completes after
+  the last read leaves the node a lease, not the rest of the window. A siphon-sip that cannot read the list stops registering the
   trunk once that long has passed since its last good read, sending nothing (no `Expires: 0`, since it cannot
   know who holds the binding now), so it stops before another node can have taken the trunk. A single node
   serves the same hold from the same lease. The lookup's row carries none: it answers for a trunk siphon-sip

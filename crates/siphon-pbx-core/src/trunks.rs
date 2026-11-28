@@ -1124,8 +1124,9 @@ pub async fn registering_served_by(
                         registration_interval, contact_user, password, registers,
                         CASE WHEN owner_node = $1
                              THEN coalesce(extract(epoch FROM owner_expires_at - now()), 0)
-                             ELSE coalesce(extract(epoch FROM handoff_started_at
-                                                   + make_interval(secs => $2) - now()), 0)
+                             ELSE least(coalesce(extract(epoch FROM handoff_started_at
+                                                         + make_interval(secs => $2) - now()), 0),
+                                        $3::float8)
                         END::float8
                  FROM trunks
                  WHERE {REGISTERING} AND (owner_node = $1 OR handoff_node = $1)
@@ -1134,6 +1135,7 @@ pub async fn registering_served_by(
             &[
                 &node.as_str(),
                 &crate::trunk_ownership::HANDOFF_WINDOW.as_secs_f64(),
+                &crate::trunk_ownership::LEASE.as_secs_f64(),
             ],
         )
         .await?;
