@@ -160,9 +160,9 @@ services:
       - proxy:/proxy
 
 # The stack's network, with a subnet of its own so the proxy's address above can be fixed. Docker allocates
-# every other container from `ip_range` (the upper half), so it can never take the proxy's address first, and
-# the gateway (the subnet's first address, which docker-proxy and the host arrive from) stays out of the
-# trusted list: init-telephony refuses it. If the subnet overlaps a network this machine already uses, move
+# every other container from `ip_range` (the upper half), so it can never take the proxy's address first.
+# The gateway, which docker-proxy and the host arrive from, is then the range's first address, and stays out
+# of the trusted list: init-telephony refuses it. If the subnet overlaps a network this machine already uses, move
 # all three together, inside one subnet with the address below the range:
 #   SIPHON_PBX_NETWORK_SUBNET=10.77.0.0/24  SIPHON_PBX_NETWORK_IP_RANGE=10.77.0.128/25
 #   SIPHON_PBX_TLS_PROXY_ADDRESS=10.77.0.10

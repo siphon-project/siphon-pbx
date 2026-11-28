@@ -237,8 +237,8 @@ class Layers(unittest.TestCase):
                 pool = project["networks"]["default"]["ipam"]["config"][0]
                 self.assertIn(address, ipaddress.ip_network(pool["subnet"]))
                 self.assertNotIn(address, ipaddress.ip_network(pool["ip_range"]))
-                # The gateway is the subnet's first address and must not be the proxy.
-                self.assertNotEqual(address, ipaddress.ip_network(pool["subnet"])[1])
+                # Docker puts the gateway on the range's first address, and it must not be the proxy.
+                self.assertNotEqual(address, ipaddress.ip_network(pool["ip_range"])[0])
         # The positive control: a stack without the layer keeps Docker's own network, so the assertions
         # above are about this layer and not about every project.
         project = self.load("telephony", BASE)
