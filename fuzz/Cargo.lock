@@ -1439,8 +1439,8 @@ dependencies = [
 
 [[package]]
 name = "siphon-rtp-codec"
-version = "0.19.1"
-source = "git+https://github.com/siphon-project/siphon-rtp?tag=v0.19.1#90d2de4947ffbb463c5b8b9db480bcbb7a1b2423"
+version = "0.26.0"
+source = "git+https://github.com/siphon-project/siphon-rtp?tag=v0.26.0#8382d5528d0cfe65ff6f8b7fe7c2c6cfc0720a9f"
 dependencies = [
  "siphon-rtp-simd",
  "thiserror",
@@ -1448,8 +1448,8 @@ dependencies = [
 
 [[package]]
 name = "siphon-rtp-simd"
-version = "0.19.1"
-source = "git+https://github.com/siphon-project/siphon-rtp?tag=v0.19.1#90d2de4947ffbb463c5b8b9db480bcbb7a1b2423"
+version = "0.26.0"
+source = "git+https://github.com/siphon-project/siphon-rtp?tag=v0.26.0#8382d5528d0cfe65ff6f8b7fe7c2c6cfc0720a9f"
 
 [[package]]
 name = "slab"
