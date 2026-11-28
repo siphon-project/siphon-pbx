@@ -43,6 +43,9 @@ updates:
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
+      # The harness pulls the product crates in, and with them these two, which move by hand as above.
+      - dependency-name: "siphon-control-client"
+      - dependency-name: "siphon-rtp-codec"
 
   # The web UI. Built into the binary, so what it pulls in ships.
   - package-ecosystem: npm
