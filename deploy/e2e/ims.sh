@@ -1259,13 +1259,13 @@ jq -e '.caller_extension == "203" and .dialled_number == "*8201" and .final_code
   fail "the pickup's own call was kept as $record"
 
 step "a handed-over call into a flow that records and transcribes it, then rings a colleague through the S-CSCF"
-# **Whether a call an S-CSCF hands over can be recorded and transcribed.** A flow claims an IMS line's number,
-# and the call that reaches it is the S-CSCF's: the flow's Record step answers it (a recording is written from
-# the engine's session, so the call is anchored there, the S-CSCF seeing one 200 with the engine's SDP and
-# none of the answering party's), its Transcribe step copies the caller's audio, and its Ring step then rings
-# the colleague's IMS line back through the S-CSCF, so the pair is bridged on the engine under the trunk
-# profile and the recording and the copy both have to carry on across it. Both legs stream real audio from
-# SIPp (a pcap), so what is asserted is what the audio and the wire prove, never that a verb was accepted:
+# **Whether a call an S-CSCF hands over can be recorded and transcribed.** A flow claims a number, and the call
+# that reaches it is the S-CSCF's: the flow's Record step answers it (a recording is written from the engine's
+# session, so the call is anchored there, the S-CSCF seeing one 200 with the engine's SDP and none of the
+# answering party's), its Transcribe step copies the audio, and its Ring step then rings the colleague's IMS
+# line back through the S-CSCF, so the pair is bridged on the engine under the trunk profile and the recording
+# and the copy both have to carry on across it. Both legs stream real audio from SIPp (a pcap), so what is
+# asserted is what the audio and the wire prove, never that a verb was accepted:
 #
 #   - two recording parts, numbered from one, each decoded by ffmpeg (which shares no code with the engine's
 #     writer or the PBX's reader) to stereo with sound on both channels, listed by /recordings for the call;
@@ -1273,10 +1273,13 @@ step "a handed-over call into a flow that records and transcribes it, then rings
 #   - a transcriber that was dialled twice (the caller alone before the bridge, both parties after it, the
 #     copy the bridge took down being asked for again) and a stored transcript with both parties in it.
 #
-# The same flow reached from a caller that is not the S-CSCF is not repeated here: telephony.sh records a
-# call out to a carrier and a call rung to a phone, and transcribes a conversation, with this very shape
-# ("a recorded call out", "a transcribed conversation"). The control that belongs beside this one is the
-# call a flow with no Record step answers, below: it is answered and anchored the same way and is not recorded.
+# Done twice, one per direction: a terminating session (the flow claims the served user's own number) and an
+# originating one (the served user dials a number the flow claims).
+#
+# The same flow reached from a caller that is not the S-CSCF is not repeated here: telephony.sh records a call
+# out to a carrier and a call rung to a phone, and transcribes a conversation, with this very shape ("a
+# recorded call out", "a transcribed conversation"). The control that belongs beside this one is below: a call
+# a flow answers and does not record, which is answered and anchored the same way and has no recording.
 api_call POST /extensions '{"number":"206","name":"Recorded line","voicemail":false}' >/dev/null
 operator_call PUT "/operator/organisations/$organisation/ims-lines/206" \
   '{"impu": "sip:+15550106@ims.example.test"}' >/dev/null
@@ -1289,8 +1292,8 @@ api_call PUT /transcriber "$(jq -cn --arg host "$stack_address" --arg port "$tra
   '{endpoint: ("ws://" + $host + ":" + $port + "/calls"), secret: $secret}')" |
   jq -e '.transcriber.has_secret == true and .transcriber.protected == true' >/dev/null ||
   fail "the transcriber was not configured"
-# A hold of a second or two between the recording and the ring, so the first recording part and the first copy
-# have something to hold before the colleague's leg joins (the greeting is what keeps the caller there).
+# A hold of a couple of seconds between the recording and the ring, so the first recording part and the first
+# copy have something to hold before the colleague's leg joins (the greeting is what keeps the caller there).
 python3 -I - "$work/recorded-hold.wav" <<'PY'
 import math, struct, sys, wave
 with wave.open(sys.argv[1], 'wb') as hold:
@@ -1302,138 +1305,163 @@ with wave.open(sys.argv[1], 'wb') as hold:
 PY
 recorded_hold_prompt="$(upload_prompt "Hold" "$work/recorded-hold.wav")"
 [ -n "$recorded_hold_prompt" ] && [ "$recorded_hold_prompt" != null ] || fail "the hold prompt was not created"
-recorded_flow="$(publish_flow "$(jq -cn --arg prompt "$recorded_hold_prompt" '{
-  name: "The recorded line, recorded and transcribed",
-  nodes: [
-    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550106"]}},
-    {id: "tape", position: {x: 200, y: 0}, block: {type: "record_call", announcement: null, max_secs: 600}},
-    {id: "listen", position: {x: 400, y: 0}, block: {type: "transcribe", summarise: false}},
-    {id: "hold", position: {x: 600, y: 0}, block: {type: "announcement", prompt: $prompt}},
-    {id: "ring", position: {x: 800, y: 0}, block: {type: "ring_extension", extension: "201", timeout_secs: 20}},
-    {id: "failed", position: {x: 400, y: 200}, block: {type: "hang_up"}},
-    {id: "nobody", position: {x: 1000, y: 100}, block: {type: "hang_up"}}
-  ],
-  edges: [
-    {from: "inbound", port: "next", to: "tape"},
-    {from: "tape", port: "next", to: "listen"},
-    {from: "tape", port: "failed", to: "failed"},
-    {from: "listen", port: "next", to: "hold"},
-    {from: "listen", port: "failed", to: "failed"},
-    {from: "hold", port: "next", to: "ring"},
-    {from: "ring", port: "no_answer", to: "nobody"},
-    {from: "ring", port: "busy", to: "nobody"},
-    {from: "ring", port: "unavailable", to: "nobody"}
-  ]
-}')")"
-
 cp "$here/stub_transcriber.py" "$work/scenarios/stub_transcriber.py"
 cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
 sed -e 's|AS_ENTRY|<sip:[remote_ip]:[remote_port];lr>, |' "$here/isc_invite_recorded_uac.xml" \
   >"$work/scenarios/isc_invite_recorded_uac.xml"
-transcriber_container="$(docker run --detach $(sipp_network) \
-  --volume "$work/scenarios:/scenarios:ro" "$python_image" \
-  python /scenarios/stub_transcriber.py --host "$stack_address" --port "$transcriber_port" \
-  --pbx "http://$stack_address:8080" --secret "$transcriber_secret" \
-  --wrong-secret "a-credential-that-is-not-this-transcribers" \
-  --connections 2 --max-secs 25)"
-transcriber_listening=""
-for _ in $(seq 40); do
-  if docker logs "$transcriber_container" 2>&1 | grep "is listening on" >/dev/null; then
-    transcriber_listening=1
-    break
-  fi
-  sleep 0.25
-done
-[ -n "$transcriber_listening" ] || {
-  docker logs "$transcriber_container" 2>&1 | tail -n 20 >&2
-  fail "the stub transcriber did not start listening"
+
+# recorded_flow <name> <number>: a flow claiming the number that records the call, transcribes it, holds the
+# caller a moment and rings the extension 201 (its IMS line). Prints its id.
+recorded_flow() {
+  publish_flow "$(jq -cn --arg name "$1" --arg number "$2" --arg prompt "$recorded_hold_prompt" '{
+    name: $name,
+    nodes: [
+      {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: [$number]}},
+      {id: "tape", position: {x: 200, y: 0}, block: {type: "record_call", announcement: null, max_secs: 600}},
+      {id: "listen", position: {x: 400, y: 0}, block: {type: "transcribe", summarise: false}},
+      {id: "hold", position: {x: 600, y: 0}, block: {type: "announcement", prompt: $prompt}},
+      {id: "ring", position: {x: 800, y: 0}, block: {type: "ring_extension", extension: "201", timeout_secs: 20}},
+      {id: "failed", position: {x: 400, y: 200}, block: {type: "hang_up"}},
+      {id: "nobody", position: {x: 1000, y: 100}, block: {type: "hang_up"}}
+    ],
+    edges: [
+      {from: "inbound", port: "next", to: "tape"},
+      {from: "tape", port: "next", to: "listen"},
+      {from: "tape", port: "failed", to: "failed"},
+      {from: "listen", port: "next", to: "hold"},
+      {from: "listen", port: "failed", to: "failed"},
+      {from: "hold", port: "next", to: "ring"},
+      {from: "ring", port: "no_answer", to: "nobody"},
+      {from: "ring", port: "busy", to: "nobody"},
+      {from: "ring", port: "unavailable", to: "nobody"}
+    ]
+  }')"
 }
 
-expect_leg 'INVITE sip:\+15550101@ims\.example\.test SIP/2\.0' e2erecorded 'sip:\+15550142@ims\.example\.test' \
-  icid-e2erecorded 'sip:\+15550142@ims\.example\.test' isc_scscf_bridged_uas.xml
-recorded_call="ims-recorded-$run@example.invalid"
-engine_lines_before="$(engine_log | wc -l)"
-docker run --rm $(sipp_network) --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
-  -sf /scenarios/isc_invite_recorded_uac.xml -i "$stack_address" -p 5094 -mi "$stack_address" -mp 6210 \
-  -s +15550106 -cid_str "$recorded_call" -key served sip:+15550106@ims.example.test -key odi e2erecorded \
-  -key asserted sip:+15550142@ims.example.test -key icid icid-e2erecorded -key scscf "$scscf_address" \
-  -m 1 -timeout 90s -timeout_error "$stack_address:5060" >"$work/sipp-$recorded_call.log" 2>&1 || {
-  tail -n 40 "$work/sipp-$recorded_call.log" >&2
-  docker logs "$transcriber_container" 2>&1 | tail -n 30 >&2
-  fail "the handed-over call was not answered, recorded and bridged onto the colleague's IMS leg"
-}
-leg_arrived "the colleague's IMS leg, bridged onto a recorded caller"
+# recorded_isc_call <label> <orig|term> <dialled> <served identity> <asserted identity> <asserted regex> <flow id>
+# <caller media port>: the whole check above, for one direction. The S-CSCF stand-in's receiving side is the
+# colleague's leg, which has to arrive from the PBX bridged onto the caller the flow answered.
+recorded_isc_call() {
+  local label="$1" sescase="$2" dialled="$3" served="$4" asserted="$5" asserted_regex="$6" flow="$7" media="$8"
+  local call_id="ims-recorded-$label-$run@example.invalid" odi="e2erecorded$label"
+  local container transcribed saw
+  container="$(docker run --detach $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+    python /scenarios/stub_transcriber.py --host "$stack_address" --port "$transcriber_port" \
+    --pbx "http://$stack_address:8080" --secret "$transcriber_secret" \
+    --wrong-secret "a-credential-that-is-not-this-transcribers" \
+    --connections 2 --max-secs 25)"
+  transcribed=""
+  for _ in $(seq 40); do
+    if docker logs "$container" 2>&1 | grep "is listening on" >/dev/null; then
+      transcribed=1
+      break
+    fi
+    sleep 0.25
+  done
+  [ -n "$transcribed" ] || {
+    docker logs "$container" 2>&1 | tail -n 20 >&2
+    fail "the stub transcriber did not start listening ($label)"
+  }
+  expect_leg 'INVITE sip:\+15550101@ims\.example\.test SIP/2\.0' "$odi" "$asserted_regex" \
+    "icid-$odi" "$asserted_regex" isc_scscf_bridged_uas.xml
+  local lines_before
+  lines_before="$(engine_log | wc -l)"
+  docker run --rm $(sipp_network) --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf /scenarios/isc_invite_recorded_uac.xml -i "$stack_address" -p 5094 -mi "$stack_address" -mp "$media" \
+    -s "$dialled" -cid_str "$call_id" -key served "$served" -key sescase "$sescase" -key odi "$odi" \
+    -key asserted "$asserted" -key icid "icid-$odi" -key scscf "$scscf_address" \
+    -m 1 -timeout 90s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1 || {
+    tail -n 40 "$work/sipp-$call_id.log" >&2
+    docker logs "$container" 2>&1 | tail -n 30 >&2
+    fail "the $label call was not answered, recorded and bridged onto the colleague's IMS leg"
+  }
+  leg_arrived "the colleague's IMS leg, bridged onto a recorded caller ($label)"
 
-record="$(call_record "$recorded_call")"
-jq -e --arg flow "$recorded_flow" '.flow_id == $flow and .final_code == 200
-  and .outcome.outcome == "answered"' <<<"$record" >/dev/null ||
-  fail "the recorded handed-over call was kept as $record"
-# Both steps left by `next`, asserted positively: a Record or Transcribe step that took its failed port hangs
-# the call up here, so the call would not have reached the colleague either, but the trace says which.
-for node in tape listen; do
-  [ "$(jq -r --arg node "$node" '[.trace[] | select(.node == $node and .step == "left")][0].port' <<<"$record")" = next ] ||
-    fail "the $node step did not leave by next: $(jq -c --arg node "$node" '[.trace[] | select(.node == $node)]' <<<"$record")"
-done
-recorded_id="$(jq -r .id <<<"$record")"
+  local record id parts position node
+  record="$(call_record "$call_id")"
+  jq -e --arg flow "$flow" '.flow_id == $flow and .final_code == 200
+    and .outcome.outcome == "answered"' <<<"$record" >/dev/null ||
+    fail "the recorded $label call was kept as $record"
+  # Both steps left by `next`, asserted positively: a Record or Transcribe step that took its failed port hangs
+  # the call up, so the call would not have reached the colleague either, but the trace says which.
+  for node in tape listen; do
+    [ "$(jq -r --arg node "$node" '[.trace[] | select(.node == $node and .step == "left")][0].port' <<<"$record")" = next ] ||
+      fail "the $node step did not leave by next ($label): $(jq -c --arg node "$node" '[.trace[] | select(.node == $node)]' <<<"$record")"
+  done
+  id="$(jq -r .id <<<"$record")"
 
-# The recording: two parts, numbered from one, stereo Ogg Opus with sound on both channels, listed for the call.
-parts="$(api_call GET "/calls/$recorded_id/recording")"
-[ "$(jq length <<<"$parts")" = 2 ] ||
-  fail "a bridged recorded handed-over call must be kept in two parts, not $(jq length <<<"$parts"): $parts"
-jq -e '[.[].position] == [1, 2]' <<<"$parts" >/dev/null || fail "the parts are not numbered one then two: $parts"
-jq -e 'all(.[]; .duration_ms > 500 and .bytes > 44 and .format == "ogg_opus" and .channels == 2)' <<<"$parts" >/dev/null ||
-  fail "a part holds no audio worth the name, or is not stereo Ogg Opus: $parts"
-for position in 1 2; do
-  api_call GET "/calls/$recorded_id/recording/$position" >"$work/ims-recorded-part-$position.opus"
-  assert_recorded_part "$work/ims-recorded-part-$position.opus" \
-    "$(jq -r --argjson position "$position" '.[] | select(.position == $position) | .duration_ms' <<<"$parts")" 2 every
-done
-api_call GET "/recordings?limit=200" | jq -e --arg call "$recorded_id" \
-  '[.recordings[] | select(.call.id == $call)] | length == 2 and all(.format == "ogg_opus" and .channels == 2)' \
-  >/dev/null || fail "the recorded call's parts are not listed by /recordings: $(api_call GET "/recordings?limit=200")"
-# The engine's own account, the other implementation's word that it wrote audio rather than headers.
-engine_durations="$(engine_log | tail -n +"$((engine_lines_before + 1))" |
-  grep -o 'recording closed.*' | grep -o 'duration_ms=[0-9]\+' | cut -d= -f2 || true)"
-closed=0
-while read -r reported; do
-  [ -n "$reported" ] || continue
-  closed=$((closed + 1))
-  [ "$reported" -gt 0 ] || fail "siphon-rtp recorded ${reported}ms of a handed-over call: asked, and wrote nothing"
-done <<<"$engine_durations"
-[ "$closed" -ge 2 ] ||
-  fail "siphon-rtp reported $closed closed recordings for a bridged recorded call, not two: $engine_durations"
+  # The recording: two parts, numbered from one, stereo Ogg Opus with sound on both channels, listed for the call.
+  parts="$(api_call GET "/calls/$id/recording")"
+  [ "$(jq length <<<"$parts")" = 2 ] ||
+    fail "a bridged recorded $label call must be kept in two parts, not $(jq length <<<"$parts"): $parts"
+  jq -e '[.[].position] == [1, 2]' <<<"$parts" >/dev/null || fail "the parts are not numbered one then two ($label): $parts"
+  jq -e 'all(.[]; .duration_ms > 500 and .bytes > 44 and .format == "ogg_opus" and .channels == 2)' <<<"$parts" >/dev/null ||
+    fail "a part holds no audio worth the name, or is not stereo Ogg Opus ($label): $parts"
+  for position in 1 2; do
+    api_call GET "/calls/$id/recording/$position" >"$work/ims-$label-part-$position.opus"
+    assert_recorded_part "$work/ims-$label-part-$position.opus" \
+      "$(jq -r --argjson position "$position" '.[] | select(.position == $position) | .duration_ms' <<<"$parts")" 2 every
+  done
+  api_call GET "/recordings?limit=200" | jq -e --arg call "$id" \
+    '[.recordings[] | select(.call.id == $call)] | length == 2 and all(.format == "ogg_opus" and .channels == 2)' \
+    >/dev/null || fail "the recorded $label call's parts are not listed by /recordings: $(api_call GET "/recordings?limit=200")"
+  # The engine's own account, the other implementation's word that it wrote audio rather than headers: one
+  # closure per part, each of some length.
+  local engine_durations closed reported
+  engine_durations="$(engine_log | tail -n +"$((lines_before + 1))" |
+    grep -o 'recording closed.*' | grep -o 'duration_ms=[0-9]\+' | cut -d= -f2 || true)"
+  closed=0
+  while read -r reported; do
+    [ -n "$reported" ] || continue
+    closed=$((closed + 1))
+    [ "$reported" -gt 0 ] || fail "siphon-rtp recorded ${reported}ms of the $label call: asked, and wrote nothing"
+  done <<<"$engine_durations"
+  [ "$closed" -eq 2 ] ||
+    fail "siphon-rtp reported $closed closed recordings for the bridged recorded $label call, not exactly two: $engine_durations"
 
-# The transcript: the sink exits after its second stream and its post (bounded, so a run that never re-issued
-# the copy fails here rather than hanging).
-for _ in $(seq 60); do
-  if [ "$(docker inspect --format '{{.State.Running}}' "$transcriber_container" 2>/dev/null)" = false ]; then
-    break
-  fi
-  sleep 1
-done
-docker logs "$transcriber_container" >"$work/transcriber-ims-$run.log" 2>&1 || true
-docker rm --force "$transcriber_container" >/dev/null 2>&1 || true
-transcriber_saw="$(grep -F 'summary: ' "$work/transcriber-ims-$run.log" | tail -n 1 | cut -d' ' -f2- || true)"
-[ -n "$transcriber_saw" ] || {
-  tail -n 40 "$work/transcriber-ims-$run.log" >&2
-  fail "the stub transcriber printed no summary, so no copy of the handed-over call's audio reached it"
+  # The transcript: the sink exits after its second stream and its post (bounded, so a run that never
+  # re-issued the copy fails here rather than hanging).
+  for _ in $(seq 60); do
+    if [ "$(docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null)" = false ]; then
+      break
+    fi
+    sleep 1
+  done
+  docker logs "$container" >"$work/transcriber-ims-$label-$run.log" 2>&1 || true
+  docker rm --force "$container" >/dev/null 2>&1 || true
+  saw="$(grep -F 'summary: ' "$work/transcriber-ims-$label-$run.log" | tail -n 1 | cut -d' ' -f2- || true)"
+  [ -n "$saw" ] || {
+    tail -n 40 "$work/transcriber-ims-$label-$run.log" >&2
+    fail "the stub transcriber printed no summary, so no copy of the $label call's audio reached it"
+  }
+  jq -e '.streams | length == 2' <<<"$saw" >/dev/null || {
+    printf '%s\n' "$saw" >&2
+    fail "the engine dialled the transcriber $(jq -r '.streams | length' <<<"$saw") time(s), not twice ($label): the copy the bridge takes down was not asked for again"
+  }
+  jq -e '.streams[0] | .channels == 1 and .tracks == ["inbound"]' <<<"$saw" >/dev/null ||
+    fail "the copy on the answered caller should carry the caller alone, in mono ($label): $saw"
+  jq -e '.streams[1] | .channels == 2 and .tracks == ["inbound", "outbound"] and .frames > 0 and .spoke == [true, true]' \
+    <<<"$saw" >/dev/null || fail "the copy after the bridge did not carry both parties' speech ($label): $saw"
+  jq -e '.streams[0].session == .streams[1].session and (.streams[0].session | length) > 0' <<<"$saw" >/dev/null ||
+    fail "the two streams named different sessions ($label)"
+  jq -e '.post_statuses | length > 0 and (last == 204)' <<<"$saw" >/dev/null ||
+    fail "the transcript was not accepted ($label): $(jq -c '.post_statuses' <<<"$saw")"
+  api_call GET "/calls/$id/transcript" >"$work/ims-transcript-$label-$run.json"
+  python3 "$here/transcript_check.py" "$work/ims-transcript-$label-$run.json" --one-segment-per-speaker ||
+    fail "the stored transcript is not a transcript of this $label conversation (the faults are above)"
 }
-jq -e '.streams | length == 2' <<<"$transcriber_saw" >/dev/null || {
-  printf '%s\n' "$transcriber_saw" >&2
-  fail "the engine dialled the transcriber $(jq -r '.streams | length' <<<"$transcriber_saw") time(s), not twice: the copy the bridge takes down was not asked for again"
-}
-jq -e '.streams[0] | .channels == 1 and .tracks == ["inbound"]' <<<"$transcriber_saw" >/dev/null ||
-  fail "the copy on the answered caller should carry the caller alone, in mono: $transcriber_saw"
-jq -e '.streams[1] | .channels == 2 and .tracks == ["inbound", "outbound"] and .frames > 0 and .spoke == [true, true]' \
-  <<<"$transcriber_saw" >/dev/null ||
-  fail "the copy after the bridge did not carry both parties' speech: $transcriber_saw"
-jq -e '.streams[0].session == .streams[1].session and (.streams[0].session | length) > 0' \
-  <<<"$transcriber_saw" >/dev/null || fail "the two streams named different sessions"
-jq -e '.post_statuses | length > 0 and (last == 204)' <<<"$transcriber_saw" >/dev/null ||
-  fail "the transcript was not accepted: $(jq -c '.post_statuses' <<<"$transcriber_saw")"
-api_call GET "/calls/$recorded_id/transcript" >"$work/ims-transcript-$run.json"
-python3 "$here/transcript_check.py" "$work/ims-transcript-$run.json" --one-segment-per-speaker ||
-  fail "the stored transcript is not a transcript of this handed-over conversation (the faults are above)"
+
+terminating_recorded_flow="$(recorded_flow "The recorded line, recorded and transcribed" "+15550106")"
+recorded_isc_call terminating term +15550106 sip:+15550106@ims.example.test sip:+15550142@ims.example.test \
+  'sip:\+15550142@ims\.example\.test' "$terminating_recorded_flow" 6210
+
+step "an originating call to a number a flow claims: recorded and transcribed the same way"
+# The served user dials a number the organisation's flow claims, read as a desk phone's dial is. The leg to the
+# colleague asserts the served user, as every originating leg does.
+originating_recorded_flow="$(recorded_flow "A dialled number, recorded and transcribed" "+15550107")"
+recorded_isc_call originating orig +15550107 sip:+15550102@ims.example.test sip:+15550102@ims.example.test \
+  'sip:\+15550102@ims\.example\.test' "$originating_recorded_flow" 6214
 
 step "the control: a handed-over call a flow answers and does not record has no recording"
 # Answered and anchored exactly as the call above, by the menu flow of the held call earlier; the difference is

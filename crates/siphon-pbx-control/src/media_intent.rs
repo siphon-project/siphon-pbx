@@ -263,6 +263,27 @@ impl MediaIntents {
         })
     }
 
+    /// Start the call's recording, and only that: a Record step asking for its own attachment.
+    ///
+    /// **Not [`Self::reattach`], which is for a replaced session and starts everything.** A step that went
+    /// through it started a second copy of whatever else the call already had on the same session, which
+    /// for a recording is a second file writing the same audio and one of the two never getting a row.
+    pub async fn start_recording(
+        &mut self,
+        control: &dyn CallControl,
+        workspace: Workspace<'_>,
+    ) -> Option<Reattached> {
+        let recording = self.recording.as_mut()?;
+        Some(reattach_recording(recording, control, workspace).await)
+    }
+
+    /// Start the transcriber's copy, and only that: a Transcribe step asking for its own attachment. See
+    /// [`Self::start_recording`] for why this is not [`Self::reattach`].
+    pub async fn start_tee(&mut self, control: &dyn CallControl) -> Option<Reattached> {
+        let tee = self.tee.as_mut()?;
+        Some(reattach_tee(tee, control).await)
+    }
+
     /// Start the copy a flow asked for before the call had any audio, now that it has.
     ///
     /// `None` when nothing is waiting, which is every call but the one whose Transcribe step ran before

@@ -17,6 +17,7 @@
 
     -s <user>              the Request-URI's user part: the served user (the number the flow claims)
     -key served <uri>      the served user's public identity
+    -key sescase <case>    term (the served user is called) or orig (the served user is calling)
     -key odi <id>          the original dialog identifier in the S-CSCF's own Route entry
     -key asserted <uri>    the P-Asserted-Identity the S-CSCF asserts: the caller
     -key icid <id>         the P-Charging-Vector's icid-value
@@ -34,14 +35,14 @@
 
 INVITE sip:[service]@ims.example.test;user=phone SIP/2.0
 Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
-Route: AS_ENTRY<sip:term@[scscf]:5096;lr;odi=[odi]>
+Route: AS_ENTRY<sip:[sescase]@[scscf]:5096;lr;odi=[odi]>
 From: <[asserted]>;tag=[pid]SIPpTag00[call_number]
 To: <sip:[service]@ims.example.test;user=phone>
 Call-ID: [call_id]
 CSeq: 1 INVITE
 Contact: <sip:[local_ip]:[local_port];transport=[transport]>
 Max-Forwards: 70
-P-Served-User: <[served]>;sescase=term;regstate=reg
+P-Served-User: <[served]>;sescase=[sescase];regstate=reg
 Privacy: none
 P-Asserted-Identity: <[asserted]>
 P-Charging-Vector: icid-value=[icid];orig-ioi=ims.example.test

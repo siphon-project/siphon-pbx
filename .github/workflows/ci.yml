@@ -525,6 +525,14 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      # A recorded call is decoded with ffmpeg, as in the telephony job.
+      - name: ffmpeg
+        run: |
+          if ! ffmpeg -version >/dev/null 2>&1; then
+            sudo -n apt-get update
+            sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ffmpeg
+          fi
+          ffmpeg -version | sed -n 1p
       - run: deploy/e2e/ims.sh
         env:
           SIPHON_PBX_E2E_PROJECT: siphon-pbx-ims-e2e-${{ github.run_id }}-${{ github.run_attempt }}

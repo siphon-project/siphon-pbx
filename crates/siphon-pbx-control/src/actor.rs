@@ -4348,10 +4348,10 @@ impl Calling<'_> {
             // The call's own recording, which is not the voicemail one above: see
             // `mapping::Action::StartCallRecording` for why the two are separate actions.
             //
-            // It goes through the same `MediaIntents::reattach` the bridge uses, rather than having its
-            // own start path. That is the point: starting the first part and starting a later one are
-            // the same operation against whatever session the call has now, and one of them having its
-            // own code is how the two drift apart.
+            // It goes through the same `reattach_recording` the bridge uses (`MediaIntents::start_recording`),
+            // rather than having its own start path. That is the point: starting the first part and
+            // starting a later one are the same operation against whatever session the call has now,
+            // and one of them having its own code is how the two drift apart.
             Action::StartCallRecording { max_secs } => {
                 // Already recording: say so and change nothing. A flow may have two Record steps on one
                 // path — an author who draws one and then another is not asking for two recordings —
@@ -4382,9 +4382,11 @@ impl Calling<'_> {
                     return Step::Next;
                 }
                 self.media.recording = Some(media_intent::Recording::new(max_secs));
-                let outcomes = self
+                // Only the recording is started: a copy for the transcriber is already running on this
+                // session when a Transcribe step came first, and asking for it again would restart it.
+                let outcome = self
                     .media
-                    .reattach(
+                    .start_recording(
                         self.control,
                         Workspace {
                             recordings: services.recordings.as_ref(),
@@ -4395,10 +4397,7 @@ impl Calling<'_> {
                 // Answered into the call's own mailbox rather than returned, because `record_start`
                 // replies synchronously while every other thing the flow waits for arrives as an
                 // event: feeding it in here keeps one path into the executor.
-                let input = match outcomes
-                    .iter()
-                    .find(|outcome| !matches!(outcome, media_intent::Reattached::Tee))
-                {
+                let input = match outcome.as_ref() {
                     Some(media_intent::Reattached::Recording { position }) => {
                         tracing::info!(
                             sip_call_id = self.sip_call_id,
@@ -6173,24 +6172,18 @@ impl Calling<'_> {
                 directory,
             ));
         }
-        // Started through the same `MediaIntents::reattach` a bridge uses, rather than having its own
-        // attach path: starting the first copy and starting a later one are the same operation against
-        // whatever session the call has now, and one of them having its own code is how the two drift
-        // apart. It detaches first if this side thinks a tee is on — which at 0.11.0 left the new one
+        // Started through the same `reattach_tee` a bridge uses (`MediaIntents::start_tee`), rather than
+        // having its own attach path: starting the first copy and starting a later one are the same
+        // operation against whatever session the call has now, and one of them having its own code is
+        // how the two drift apart. It detaches first if this side thinks a tee is on — which at 0.11.0 left the new one
         // silent, a failure with no symptom, and which 0.12.1 fixed by tagging each attach — and the
         // detach's own failure is not fatal.
         self.media.tee = Some(media_intent::Tee::new(ws_uri));
-        let outcomes = self
-            .media
-            .reattach(
-                self.control,
-                Workspace {
-                    recordings: services.recordings.as_ref(),
-                    now: services.clock.now(),
-                },
-            )
-            .await;
-        match Self::tee_outcome(&outcomes) {
+        // Only the copy is started. Every attachment the call has is what a replaced session asks for;
+        // here a recording a Record step opened earlier is on this session and running, and asking for it
+        // again wrote a second file of the same audio and lost the first one's row.
+        let outcome = self.media.start_tee(self.control).await;
+        match Self::tee_outcome(outcome) {
             Ok(()) => {
                 tracing::info!(
                     sip_call_id = self.sip_call_id,
@@ -6279,24 +6272,16 @@ impl Calling<'_> {
         ))
     }
 
-    /// Whether the tee among `outcomes` is running, or why it is not.
+    /// Whether the copy `outcome` reports is running, or why it is not.
     ///
-    /// [`MediaIntents::reattach`] answers for every attachment the call wants, so a caller that only asked
-    /// for one still has to pick its own out. A tee asked for on a call that has no tee intent cannot happen
-    /// — the intent is set immediately above the call — so an empty answer is reported rather than ignored.
-    fn tee_outcome(outcomes: &[media_intent::Reattached]) -> Result<(), String> {
-        for outcome in outcomes {
-            match outcome {
-                media_intent::Reattached::Tee => return Ok(()),
-                media_intent::Reattached::Lost { what, reason }
-                    if *what == "the copy of the call's audio" =>
-                {
-                    return Err(reason.clone());
-                }
-                _ => {}
-            }
+    /// An answer that is not the copy's, or none at all, cannot happen — the intent is set immediately above
+    /// the call — so it is reported rather than ignored.
+    fn tee_outcome(outcome: Option<media_intent::Reattached>) -> Result<(), String> {
+        match outcome {
+            Some(media_intent::Reattached::Tee) => Ok(()),
+            Some(media_intent::Reattached::Lost { reason, .. }) => Err(reason),
+            _ => Err("the copy of the call's audio was not asked for".to_owned()),
         }
-        Err("the copy of the call's audio was not asked for".to_owned())
     }
 
     /// Take the block's `unavailable` port, with `reason` for the trace and the call log.
@@ -16331,6 +16316,107 @@ pub(crate) mod tests {
         );
         assert_eq!(finished.recording_parts[0].1, 1);
         assert!(finished.recording_parts[0].2 > 0, "and it holds audio");
+    }
+
+    /// Record then transcribe, in either order, on one call: each step starts **its own** attachment and
+    /// nothing else. The Transcribe step used to re-attach everything the call wanted on the engine's
+    /// session, the recording included, so a Record step before it left two recordings writing the same
+    /// audio, the first one's file on the volume with no row (`call_recordings_pkey` on the second).
+    fn record_and_transcribe_in(order: [&str; 2]) -> Flow {
+        let block = |name: &str| match name {
+            "tape" => Block::RecordCall(siphon_pbx_flow::model::RecordCall {
+                announcement: None,
+                max_secs: 3_600,
+            }),
+            _ => Block::Transcribe(siphon_pbx_flow::model::Transcribe { summarise: false }),
+        };
+        flow(
+            vec![
+                node(order[0], block(order[0])),
+                node(order[1], block(order[1])),
+                node("bye", Block::HangUp),
+                node("nope", Block::HangUp),
+            ],
+            vec![
+                edge("inbound", port::NEXT, order[0]),
+                edge(order[0], port::NEXT, order[1]),
+                edge(order[0], port::FAILED, "nope"),
+                edge(order[1], port::NEXT, "bye"),
+                edge(order[1], port::FAILED, "nope"),
+            ],
+        )
+    }
+
+    #[tokio::test]
+    async fn a_transcribe_step_after_a_record_step_starts_no_second_recording() {
+        let finished = run_call(
+            Lookup::Live(record_and_transcribe_in(["tape", "listen"])),
+            handover(Some(NUMBER)),
+            Plan {
+                transcriber: Some(TRANSCRIBER),
+                after_record: Some(Vec::new()),
+                after_tee: vec![tee_on_one_leg()],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let count =
+            |wanted: fn(&Verb) -> bool| finished.verbs.iter().filter(|verb| wanted(verb)).count();
+        assert_eq!(
+            count(|verb| *verb == Verb::Record),
+            1,
+            "one recording, not one per step: {:?}",
+            finished.verbs
+        );
+        // The positive control: the copy was started, once, so the single recording above is not the
+        // result of the Transcribe step having done nothing.
+        assert_eq!(
+            count(|verb| matches!(verb, Verb::AttachTee(_))),
+            1,
+            "{:?}",
+            finished.verbs
+        );
+        let [(_, position, _)] = finished.recording_parts.as_slice() else {
+            panic!("one part expected: {:?}", finished.recording_parts);
+        };
+        assert_eq!(*position, 1);
+    }
+
+    #[tokio::test]
+    async fn a_record_step_after_a_transcribe_step_starts_the_copy_once() {
+        let finished = run_call(
+            Lookup::Live(record_and_transcribe_in(["listen", "tape"])),
+            handover(Some(NUMBER)),
+            Plan {
+                transcriber: Some(TRANSCRIBER),
+                after_record: Some(Vec::new()),
+                after_tee: vec![tee_on_one_leg()],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let count =
+            |wanted: fn(&Verb) -> bool| finished.verbs.iter().filter(|verb| wanted(verb)).count();
+        assert_eq!(
+            count(|verb| *verb == Verb::Record),
+            1,
+            "{:?}",
+            finished.verbs
+        );
+        assert_eq!(
+            count(|verb| matches!(verb, Verb::AttachTee(_))),
+            1,
+            "the Record step re-issued a copy that was already running: {:?}",
+            finished.verbs
+        );
+        assert_eq!(
+            count(|verb| matches!(verb, Verb::DetachTee)),
+            0,
+            "{:?}",
+            finished.verbs
+        );
     }
 
     /// A call that ends before any audio was captured leaves nothing behind and is not an error: the
