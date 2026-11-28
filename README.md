@@ -17,6 +17,14 @@ browser ──HTTPS/WSS──▶ siphon-pbx ──control plane──▶ siphon-
 siphon-pbx drives siphon-sip over its remote control plane only; siphon-sip runs from its stock release
 image with no routing script.
 
+## Thanks to Bjorn
+
+siphon-pbx exists because of [Bjorn (thutex)](https://github.com/thutex). He asked for a PBX on this
+stack in the first place, and a lot of what is in it started as his idea: schedules and holidays, the flow
+editor, prompts, queues, going to another flow, the account and permission model, and plenty more. Most of the
+early issues in this repo are his, and a good part of the commits carry his name as co-author. Thank you,
+Bjorn.
+
 ## What it is for
 
 - **Call flows are data, not dialplan.** You build them on a canvas from blocks (time schedule with
