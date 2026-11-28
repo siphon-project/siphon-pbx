@@ -93,8 +93,16 @@ def uri_of(header_value):
 
 
 def parse_challenge(message):
-    """Pull realm, nonce, qop, algorithm out of a WWW-Authenticate header."""
-    line = header(message, "WWW-Authenticate") or header(message, "Proxy-Authenticate") or ""
+    """Pull realm, nonce, qop, algorithm out of a WWW-Authenticate header.
+
+    This phone computes MD5 digests only, so of the several challenges a 401 may carry (siphon-pbx lists
+    SHA-256 first, then MD5) it answers the MD5 one, as a client that supports one algorithm does (RFC 7616).
+    """
+    lines = all_headers(message, "WWW-Authenticate") or all_headers(message, "Proxy-Authenticate")
+    line = next(
+        (candidate for candidate in lines if re.search(r"algorithm\s*=\s*\"?MD5\b", candidate, re.IGNORECASE)),
+        lines[0] if lines else "",
+    )
     # re.findall with the alternation yields (key, quoted, bare) tuples; keep the non-empty value.
     parsed = {}
     for key, quoted, bare in re.findall(r'(\w+)\s*=\s*(?:"([^"]*)"|([^,\s]+))', line):

@@ -12696,9 +12696,16 @@ digest_apply() {
   # siphon-sip's reload does not apply auth.algorithms (it is reported as needing a restart), so
   # apply-telephony has to restart it.
   applied="$(compose logs --no-color --no-log-prefix apply-telephony | tail -n 1)"
+  # Either apply-telephony restarted it, or the up itself replaced the container after init-telephony had
+  # written the file (compose recreates a service whose dependency was recreated), and apply-telephony then
+  # found the new process current: both leave a siphon-sip that has read the new algorithms, and a container
+  # that was neither restarted nor replaced is the failure. The challenges read below prove the algorithms.
   case "$applied" in
   *"restarted onto it"*) ;;
-  *) fail "apply-telephony did not restart siphon-sip onto the new algorithms: $applied" ;;
+  *)
+    [ "$(compose ps --quiet siphon-sip)" != "$container" ] ||
+      fail "apply-telephony did not restart siphon-sip onto the new algorithms: $applied"
+    ;;
   esac
   if [ "$(compose ps --quiet siphon-sip)" = "$container" ]; then
     wait_for_logged siphon-sip "siphon-rtp control connection established" "$((connections + 1))"

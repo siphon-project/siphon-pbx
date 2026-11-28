@@ -2,7 +2,9 @@
 // what to do, registers over WSS with JsSIP, places or answers one call with a fake microphone, and reports
 // what the browser negotiated and measured. The collector asserts on it; this page decides nothing.
 import { UA, WebSocketInterface } from "jssip";
+import type { Socket } from "jssip/lib/Socket";
 import { parseConfig, type PhoneConfig } from "./config";
+import { md5ChallengeSocket, type MessageSocket } from "./digest";
 import { sdpFacts, summariseStats } from "./facts";
 
 type Report = Record<string, unknown>;
@@ -48,7 +50,8 @@ interface Session {
 
 async function run(config: PhoneConfig): Promise<void> {
   const ua = new UA({
-    sockets: [new WebSocketInterface(config.server)],
+    // The 401 siphon-pbx sends offers SHA-256 and MD5; JsSIP keeps the last header and computes MD5 only.
+    sockets: [md5ChallengeSocket(new WebSocketInterface(config.server) as unknown as MessageSocket) as unknown as Socket],
     uri: `sip:${config.user}@${config.realm}`,
     password: config.password,
     register: true,
