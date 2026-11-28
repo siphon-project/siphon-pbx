@@ -480,7 +480,9 @@ so a restart or a reboot cannot move it; one an operator moved anyway is refused
 The stack's bridge network under the TLS layer: its subnet. Move it, with the two below, only when the default
 overlaps a network this machine already uses.
 - Default: `172.29.250.0/24`. Layers: tls (not in `host`, where the proxy is on the machine's own namespace).
-  Read by: compose. On change: `compose up` recreates the network and the services on it.
+  Read by: compose. On change, and on the first upgrade to a release with this setting: `compose down` (volumes
+  stay), then `compose up -d`. Docker cannot change an existing network's subnet, so a plain `up` fails to start
+  the proxy and siphon-sip.
 
 ### `SIPHON_PBX_NETWORK_IP_RANGE`
 The part of `SIPHON_PBX_NETWORK_SUBNET` Docker hands other containers addresses from, which excludes the proxy's
