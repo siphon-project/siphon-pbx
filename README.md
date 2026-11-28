@@ -54,8 +54,9 @@ What else is in it:
   registration state from third-party REGISTER, communication diversion, originating identification
   restriction and anonymous call rejection, and an XCAP server for the handset's own settings. The core
   itself is not ours: siphon-pbx works with an IMS core you already have.
-- **Browser phone.** A browser registers over WebRTC and calls and is called, including to prompts,
-  voicemail and trunks. Some media pairings are still limited, see Status.
+- **WebRTC.** A browser can register as an extension over secure WebSocket with its own WebRTC SIP
+  client (JsSIP works) and call and be called, including to prompts, voicemail and trunks. A phone built
+  into the console is not there yet, and some media pairings are still limited, see Status.
 - **Several nodes on one database.** Each trunk registers from one node, a phone registered on another
   node still rings, a trunk's registration moves when its node dies, and siphon-sip's registrar can live
   in Redis or Valkey.
