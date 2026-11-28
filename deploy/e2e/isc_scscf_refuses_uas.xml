@@ -29,7 +29,7 @@
       <ereg regexp="EXPECT_FROM" search_in="hdr" header="From:" check_it="true" assign_to="from" />
       <ereg regexp="icid-value=EXPECT_ICID" search_in="hdr" header="P-Charging-Vector:" check_it="true"
             assign_to="icid" />
-      <log message="leg back into the IMS, to be refused: [$request_line] route [$route] [$icid]" />
+      <log message="leg back into the IMS, to be refused: [$request_line] route [$route] asserted [$asserted] from [$from] [$icid]" />
     </action>
   </recv>
 
