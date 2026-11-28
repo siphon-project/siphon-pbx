@@ -912,7 +912,7 @@ fi
 if [ "$t_limited" = 0 ]; then
   printf 't: the relay-only browser selected a relay candidate and siphon-rtp relayed its media\n'
 else
-  printf 't: the credential the API issued was accepted by the relay (an allocation); the relayed media is the known siphon-rtp P18 limit\n'
+  printf 't: the credential the API issued was accepted by the relay (an allocation); the relayed media is the known siphon-rtp #552 limit (0.31.0)\n'
 fi
 
 # The negative control: the same browser and the same call with a credential that expired long ago. The server
