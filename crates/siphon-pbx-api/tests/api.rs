@@ -9437,6 +9437,10 @@ async fn the_trunks_to_register_to_are_served_to_siphon_sip_and_to_nobody_else()
     // is read by nothing upstream — the link that is honoured runs the other way.
     assert!(row.get("contact").is_none(), "{row}");
     assert!(row.get("gateway").is_none(), "{row}");
+    // The hold: the lease just taken, less the margin (30 s and 5 s), so that a siphon-sip that loses this
+    // controller stops registering the trunk when another node may take it.
+    let hold = row["hold_secs"].as_u64().expect("a hold in seconds");
+    assert!((23..=25).contains(&hold), "{row}");
 
     // The egress destination carries the credential itself rather than naming this registration: on a
     // node that does not register the trunk, siphon-sip would find no registration to borrow it from.
@@ -9734,6 +9738,15 @@ fn lookup_path(aor: &str) -> String {
     format!("/internal/registrants/lookup?aor={encoded}")
 }
 
+/// A registrant row as the lookup answers it: the list's own, less the hold.
+fn without_hold(row: &Value) -> Value {
+    let mut row = row.clone();
+    if let Some(fields) = row.as_object_mut() {
+        fields.remove("hold_secs");
+    }
+    row
+}
+
 /// siphon-sip asks for one registrant by its AoR, whoever owns it and whether or not it is still set to
 /// register, and is answered the very row the list serves: the credential it needs to de-register what it
 /// still holds. A trunk another node owns is the point: it is not in this node's list at all.
@@ -9813,7 +9826,14 @@ async fn one_registrant_is_looked_up_by_its_aor_whichever_node_owns_it_and_in_th
         )
         .await;
     assert_eq!(found.status, StatusCode::OK, "{}", found.body);
-    assert_eq!(&found.body, served);
+    assert_eq!(&found.body, &without_hold(served));
+    // The one field the lookup leaves out: what a registrant is held for is a fact about a trunk siphon-sip
+    // still serves, and this answers for one it may have stopped serving.
+    assert!(
+        served.get("hold_secs").is_some(),
+        "the control: the list carries a hold {served}"
+    );
+    assert!(found.body.get("hold_secs").is_none(), "{}", found.body);
     assert_eq!(found.cache_control.as_deref(), Some("no-store"));
 
     // A trunk another node owns: still answered, with its credential.
@@ -9838,7 +9858,7 @@ async fn one_registrant_is_looked_up_by_its_aor_whichever_node_owns_it_and_in_th
         .iter()
         .find(|row| row["aor"] == foreign_aor.as_str())
         .expect("the owning node's list carries it");
-    assert_eq!(&other.body, owners_row);
+    assert_eq!(&other.body, &without_hold(owners_row));
 
     // Unknown: 404, on the same server that answered the known one just above.
     for unknown in [

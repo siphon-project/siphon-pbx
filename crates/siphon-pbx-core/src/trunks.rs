@@ -1059,6 +1059,11 @@ pub struct RegisteringTrunk {
     /// Whether the trunk is set to register. Always true for [`registering_served_by`]; a trunk found by
     /// [`registering_by_aor`] may have had registering turned off since siphon-sip registered it.
     pub registers: bool,
+    /// How long siphon-sip may keep registering the trunk while this node's controller cannot be read,
+    /// for the registrant source's `hold_secs` ([`crate::trunk_ownership::hold_secs`]). Set by
+    /// [`registering_served_by`] only: a trunk found by [`registering_by_aor`] is one siphon-sip no
+    /// longer serves, which has nothing to hold.
+    pub hold_secs: Option<u32>,
 }
 
 impl std::fmt::Debug for RegisteringTrunk {
@@ -1077,6 +1082,7 @@ impl std::fmt::Debug for RegisteringTrunk {
             .field("interval_secs", &self.interval_secs)
             .field("contact_user", &self.contact_user)
             .field("registers", &self.registers)
+            .field("hold_secs", &self.hold_secs)
             .finish()
     }
 }
@@ -1099,9 +1105,12 @@ pub fn registration_aor(username: &str, host: &str) -> String {
 /// `/internal/registrants` answers on that node, so a trunk added, edited or deleted applies without
 /// re-rendering siphon-sip's configuration and restarting it. Never exposed to a tenant.
 ///
-/// Whether the owner's lease is still good is deliberately not asked: a node whose beat is late keeps
-/// serving what it owns until another node has actually taken it, rather than de-registering it for the
-/// length of a slow beat and registering it again.
+/// Whether the owner's lease is still good is deliberately not asked of the list: a node whose beat is late
+/// keeps serving what it owns until another node has actually taken it, rather than de-registering it for
+/// the length of a slow beat and registering it again. It is asked of each row instead, as the row's
+/// `hold_secs` ([`crate::trunk_ownership::hold_secs`]): how long siphon-sip may keep refreshing the trunk
+/// if it can no longer read this list, which is what stops a node whose siphon-pbx died from taking the
+/// trunk back from the node that took it over. Measured on the database's clock, as the lease is.
 pub async fn registering_served_by(
     database: &Database,
     key: &MasterKey,
@@ -1112,15 +1121,28 @@ pub async fn registering_served_by(
         .query(
             &format!(
                 "SELECT id::text, tenant_id::text, name, host, port, transport, username, realm,
-                        registration_interval, contact_user, password, registers
+                        registration_interval, contact_user, password, registers,
+                        CASE WHEN owner_node = $1
+                             THEN coalesce(extract(epoch FROM owner_expires_at - now()), 0)
+                             ELSE coalesce(extract(epoch FROM handoff_started_at
+                                                   + make_interval(secs => $2) - now()), 0)
+                        END::float8
                  FROM trunks
                  WHERE {REGISTERING} AND (owner_node = $1 OR handoff_node = $1)
                  ORDER BY tenant_id, name"
             ),
-            &[&node.as_str()],
+            &[
+                &node.as_str(),
+                &crate::trunk_ownership::HANDOFF_WINDOW.as_secs_f64(),
+            ],
         )
         .await?;
-    rows.iter().map(|row| opened(row, key)).collect()
+    rows.iter()
+        .map(|row| {
+            let remaining: f64 = row.get(12);
+            opened(row, key, Some(crate::trunk_ownership::hold_secs(remaining)))
+        })
+        .collect()
 }
 
 /// The one trunk whose [`registration_aor`] is `aor`, wherever it is owned and whether or not it is still
@@ -1156,7 +1178,7 @@ pub async fn registering_by_aor(
         )
         .await?;
     for row in &rows {
-        let trunk = opened(row, key)?;
+        let trunk = opened(row, key, None)?;
         if registration_aor(&trunk.username, &trunk.host) == aor {
             return Ok(Some(trunk));
         }
@@ -1170,7 +1192,7 @@ pub async fn registering_by_aor(
 pub(crate) const REGISTERING: &str = "trunks.registers = true AND trunks.authentication = 'digest'
      AND trunks.username IS NOT NULL AND trunks.password IS NOT NULL";
 
-fn opened(row: &Row, key: &MasterKey) -> Result<RegisteringTrunk> {
+fn opened(row: &Row, key: &MasterKey, hold_secs: Option<u32>) -> Result<RegisteringTrunk> {
     let corrupt = |reason: String| Error::Corrupt {
         what: "trunk",
         reason,
@@ -1201,6 +1223,7 @@ fn opened(row: &Row, key: &MasterKey) -> Result<RegisteringTrunk> {
             .map_err(|_| corrupt("the registration interval is out of range".to_owned()))?,
         contact_user: row.get(9),
         registers: row.get(11),
+        hold_secs,
         password,
         id,
     })
@@ -1886,6 +1909,7 @@ mod tests {
             interval_secs: 3600,
             contact_user: "0123456789abcdef0123456789abcdef".to_owned(),
             registers: true,
+            hold_secs: Some(25),
         };
         let printed = format!("{trunk:?}");
         assert!(

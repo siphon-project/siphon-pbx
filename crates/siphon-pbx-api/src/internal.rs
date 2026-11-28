@@ -837,6 +837,13 @@ struct RegistrantRow {
     /// reconcile de-registers an absent row exactly as it de-registers a disabled one. Only the lookup of a
     /// trunk no longer set to register says false.
     enabled: bool,
+    /// How long siphon-sip may keep refreshing the trunk while it cannot read this list, from the last
+    /// read that worked: what is left on this node's claim to the trunk, less a margin
+    /// ([`siphon_pbx_core::trunk_ownership::hold_secs`]). Past it siphon-sip stops registering the trunk
+    /// and sends nothing, so a node whose siphon-pbx died does not take the trunk back from the node
+    /// that took it over. Left out of the lookup's row, which is of a trunk siphon-sip no longer serves.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hold_secs: Option<u32>,
 }
 
 impl std::fmt::Debug for RegistrantRow {
@@ -851,6 +858,7 @@ impl std::fmt::Debug for RegistrantRow {
             .field("interval", &self.interval)
             .field("transport", &self.transport)
             .field("enabled", &self.enabled)
+            .field("hold_secs", &self.hold_secs)
             .finish()
     }
 }
@@ -958,6 +966,7 @@ fn registrant_row(trunk: trunks::RegisteringTrunk) -> RegistrantRow {
         interval: trunk.interval_secs,
         transport: trunk.transport.as_str().to_owned(),
         enabled: trunk.registers,
+        hold_secs: trunk.hold_secs,
     }
 }
 
@@ -1092,6 +1101,7 @@ mod tests {
             interval: 3600,
             transport: "udp".to_owned(),
             enabled: true,
+            hold_secs: None,
         };
         let printed = format!("{row:?}");
         assert!(
@@ -1123,10 +1133,12 @@ mod tests {
                 interval: 3600,
                 transport: "udp".to_owned(),
                 enabled: true,
+                hold_secs: Some(25),
             }],
         };
         let body = serde_json::to_string(&list).expect("a row of strings and numbers serialises");
         assert!(body.contains("correct horse battery staple"), "{body}");
+        assert!(body.contains("\"hold_secs\":25"), "{body}");
         // A realm nobody set is left out rather than sent as null, which the contract reads as "from the
         // challenge" instead of as a realm named "null".
         assert!(!body.contains("realm"), "{body}");

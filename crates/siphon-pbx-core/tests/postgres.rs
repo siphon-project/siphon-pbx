@@ -32742,6 +32742,141 @@ async fn an_owner_whose_lease_ran_out_loses_its_share_even_while_it_is_a_member(
     test.finish().await.expect("cleanup");
 }
 
+/// What `node`'s siphon-sip is told to hold each trunk for, by account.
+async fn held_for(
+    database: &siphon_pbx_core::db::Database,
+    node: &str,
+) -> std::collections::BTreeMap<String, Option<u32>> {
+    trunks::registering_served_by(
+        database,
+        &MasterKey::new([9; 32]),
+        &instances::NodeId::parse(node).expect("node id"),
+    )
+    .await
+    .expect("served")
+    .into_iter()
+    .map(|trunk| (trunk.username, trunk.hold_secs))
+    .collect()
+}
+
+#[tokio::test]
+async fn a_served_trunk_holds_for_the_time_left_on_its_lease_less_the_margin_and_never_below_zero()
+{
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    registering_trunks(&test, &tenant, 1).await;
+    trunk_node(database, instances::NodeId::DEFAULT).await;
+    ownership_beat(database, instances::NodeId::DEFAULT).await;
+
+    // The control: a lease just renewed holds for nearly all of it, less the margin.
+    let lease = trunk_ownership::LEASE.as_secs() as u32;
+    let margin = trunk_ownership::HOLD_MARGIN.as_secs() as u32;
+    let fresh = held_for(database, instances::NodeId::DEFAULT).await["account-1"].expect("a hold");
+    assert!(
+        (lease - margin - 2..=lease - margin).contains(&fresh),
+        "a fresh lease of {lease}s less a {margin}s margin, got {fresh}"
+    );
+
+    // 12 s left: 7 s, give or take the second the test took.
+    let connection = database.get().await.expect("connection");
+    connection
+        .execute(
+            "UPDATE trunks SET owner_expires_at = now() + interval '12 seconds'",
+            &[],
+        )
+        .await
+        .expect("shorten the lease");
+    let shortened =
+        held_for(database, instances::NodeId::DEFAULT).await["account-1"].expect("a hold");
+    assert!(
+        (margin..=12 - margin).contains(&shortened),
+        "got {shortened}"
+    );
+    assert!(shortened < fresh);
+
+    // Inside the margin, and past the lease altogether: no time to hold, and never a negative number.
+    for left in ["3 seconds", "-10 seconds"] {
+        connection
+            .execute(
+                &format!("UPDATE trunks SET owner_expires_at = now() + interval '{left}'"),
+                &[],
+            )
+            .await
+            .expect("lapse the lease");
+        assert_eq!(
+            held_for(database, instances::NodeId::DEFAULT).await["account-1"],
+            Some(0),
+            "{left} left"
+        );
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_trunk_being_handed_over_is_held_by_its_new_node_until_the_handoff_would_be_given_up() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    registering_trunks(&test, &tenant, 2).await;
+    trunk_node(database, "pbx-node-a").await;
+    ownership_beat(database, "pbx-node-a").await;
+    trunk_node(database, "pbx-node-b").await;
+    let taking = ownership_beat(database, "pbx-node-b").await;
+    assert_eq!(taking.served.len(), 1, "one handoff toward the new node");
+
+    let lease = trunk_ownership::LEASE.as_secs() as u32;
+    let margin = trunk_ownership::HOLD_MARGIN.as_secs() as u32;
+    let window = lease * 2;
+    // The owner holds by its lease, the node taking over by the time its handoff has left.
+    let owner = held_for(database, "pbx-node-a").await;
+    assert_eq!(owner.len(), 2);
+    assert!(
+        owner
+            .values()
+            .all(|held| held
+                .is_some_and(|held| held <= lease - margin && held >= lease - margin - 2)),
+        "{owner:?}"
+    );
+    let new_node = held_for(database, "pbx-node-b").await;
+    assert_eq!(new_node.len(), 1);
+    let fresh = *new_node
+        .values()
+        .next()
+        .expect("one")
+        .as_ref()
+        .expect("a hold");
+    assert!(
+        (window - margin - 2..=window - margin).contains(&fresh),
+        "got {fresh}"
+    );
+
+    // Fifty seconds into a sixty-second handoff: five seconds, then none.
+    let connection = database.get().await.expect("connection");
+    for (age, expected) in [(50, 5_u32), (59, 0), (90, 0)] {
+        connection
+            .execute(
+                &format!(
+                    "UPDATE trunks SET handoff_started_at = now() - interval '{age} seconds'
+                     WHERE handoff_node IS NOT NULL"
+                ),
+                &[],
+            )
+            .await
+            .expect("age the handoff");
+        let held = *held_for(database, "pbx-node-b")
+            .await
+            .values()
+            .next()
+            .expect("one")
+            .as_ref()
+            .expect("a hold");
+        assert!(
+            (expected.saturating_sub(2)..=expected).contains(&held),
+            "{age}s into the handoff: expected about {expected}, got {held}"
+        );
+    }
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn a_joining_node_takes_one_trunk_per_beat_and_only_once_it_has_registered_it() {
     let (test, tenant, _) = set_up().await;

@@ -73,6 +73,34 @@ const _: () = assert!(LEASE.as_secs() > HEARTBEAT_EVERY.as_secs());
 /// not leave the trunk served twice for ever.
 const HANDOFF_LEASES: u32 = 2;
 
+/// How long a handoff may take with the lease [`beat`] is run with in production: past it any node's beat
+/// gives the handoff up, so the node taking the trunk is no longer served it.
+pub const HANDOFF_WINDOW: Duration = LEASE.saturating_mul(HANDOFF_LEASES);
+
+/// Taken off the time a node's siphon-sip may keep registering a trunk it can no longer read, as `hold_secs`
+/// ([`hold_secs`]). siphon-sip cannot recall a REGISTER already handed to its transport, and its own last
+/// read is older than the lease's last renewal by up to a poll, so a hold served as the whole of what is
+/// left would let one last refresh leave after another node has taken the trunk, which at a carrier that
+/// keeps one binding per account steals it back. Five seconds covers the transport queue and a connect in
+/// progress that siphon-sip documents as the window that stays open; it is a margin, not a tuning knob,
+/// and it costs nothing when the controller is healthy, because then every poll is a successful read.
+pub const HOLD_MARGIN: Duration = Duration::from_secs(5);
+
+/// How long siphon-sip may keep registering a trunk it can no longer read from this node's controller:
+/// the `remaining_secs` this node still has a claim on it, less [`HOLD_MARGIN`], whole seconds rounded
+/// down and never negative. **The claim is the owner's lease** for a trunk this node owns, and for one
+/// being handed to it the time left before the handoff is given up ([`HANDOFF_WINDOW`]), because that is
+/// when nobody believes it is this node's any more. A node whose siphon-pbx stopped stops renewing the
+/// lease, so the hold runs out at about the moment another node may take the trunk.
+pub fn hold_secs(remaining_secs: f64) -> u32 {
+    let held = remaining_secs - HOLD_MARGIN.as_secs_f64();
+    if held.is_nan() || held <= 0.0 {
+        return 0;
+    }
+    // Saturating: a float above `u32::MAX` converts to `u32::MAX`, which is also the most siphon-sip takes.
+    held.floor() as u32
+}
+
 /// Serialises every beat on the database. An arbitrary constant; it only has to be the same in every
 /// release.
 const OWNERSHIP_LOCK: i64 = 0x5349_5048_4f4e_5452;
@@ -660,6 +688,23 @@ pub async fn owns(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_hold_is_the_time_left_less_the_margin_in_whole_seconds() {
+        assert_eq!(hold_secs(30.0), 25);
+        assert_eq!(hold_secs(29.9), 24);
+        assert_eq!(hold_secs(5.9), 0);
+        assert_eq!(hold_secs(6.0), 1);
+    }
+
+    #[test]
+    fn a_hold_is_never_negative_and_never_beyond_what_siphon_sip_takes() {
+        assert_eq!(hold_secs(5.0), 0);
+        assert_eq!(hold_secs(0.0), 0);
+        assert_eq!(hold_secs(-12.5), 0);
+        assert_eq!(hold_secs(f64::NAN), 0);
+        assert_eq!(hold_secs(1.0e12), u32::MAX);
+    }
+
     use super::*;
 
     fn nodes(names: &[&str]) -> BTreeSet<String> {

@@ -209,6 +209,15 @@ contact per node for one account and fork calls between them.
   only once the new node's own siphon-sip has reported it registered (a report from after the handoff
   began), and only then does the old node let go and its siphon-sip clear its own contact. A handoff not
   confirmed within two leases is given up and the trunk stays put.
+- **A node whose siphon-pbx dies does not take the trunk back.** Each row of `/internal/registrants` carries
+  `hold_secs` (siphon-sip 1.21.0): what is left on this node's claim to the trunk, less `HOLD_MARGIN` (5
+  seconds), never below zero, by the database's clock. For a trunk this node owns the claim is its lease; for
+  one being handed to it, the time left before the handoff is given up (two leases from its start), because
+  past that nobody believes it is this node's. A siphon-sip that cannot read the list stops registering the
+  trunk once that long has passed since its last good read, sending nothing (no `Expires: 0`, since it cannot
+  know who holds the binding now), so it stops before another node can have taken the trunk. A single node
+  serves the same hold from the same lease. The lookup's row carries none: it answers for a trunk siphon-sip
+  no longer serves.
 - **A pin** (`preferred_node`, a node id, set per trunk) sends a trunk to that node whenever it runs. A
   pin to a node that is not running leaves the trunk to the others rather than unregistered.
 - **`/internal/registrants` answers only this node's trunks**, and the URL siphon-sip is rendered with
@@ -232,9 +241,9 @@ contact per node for one account and fork calls between them.
   what it serves or any trunk changed (a count and the latest `updated_at`, so an edit on another node
   reaches this one within a beat), and a trunk saved through this node wakes a beat at once. A node never
   asks another node's siphon-sip anything.
-- **Known limits.** A node that loses the database but keeps running keeps its siphon-sip registered while
-  another node takes the trunk over, so the carrier holds two contacts until the lost node is back or
-  stopped. A node that dies cannot clear what it registered; the carrier holds that contact until it
+- **Known limits.** A node that loses the database but keeps running keeps its siphon-sip registered until its
+  `hold_secs` has passed (about the time the lease has left), and a node that is stopped cleanly rather than
+  killed hands its trunks over at once, inside that window. A node that dies cannot clear what it registered; the carrier holds that contact until it
   lapses. **And a node that lets a trunk go does not clear its contact at a carrier that challenges the
   de-REGISTER either:** siphon-sip (v1.15.1) sends it fire-and-forget without credentials, so such a carrier
   answers `401` and keeps the old contact until it expires, beside the new node's. That is siphon-sip's to

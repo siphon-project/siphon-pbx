@@ -1327,6 +1327,15 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A node whose siphon-pbx stops no longer takes a trunk back from the node that took it over.** `/internal/registrants`
+  serves each trunk with a `hold_secs`: the time left on the node's lease on it (for a trunk being handed to the node,
+  the time left before the handoff is given up) less a 5-second margin, never below zero, by the database's clock. A
+  siphon-sip that can no longer read its trunks stops registering one once that has passed since its last good read,
+  sends nothing for it and logs that it stood down, so its refresh cannot replace the binding another node holds at a
+  carrier that keeps one per AoR. The cluster e2e kills the owning node's siphon-pbx and checks that its siphon-sip
+  sends the carrier nothing for a whole refresh interval while the node that holds the trunk keeps refreshing it.
+- **The telephony stack runs siphon-sip 1.21.0 (was 1.20.1), pinned by digest, and siphon-control-client 0.16.0.**
+  Nothing else in the lockfile moved.
 - **A forward from an IMS line to an outside number leaves through the S-CSCF, not a trunk.** On a call an S-CSCF handed
   over, a divert to a number (the extension's forward always, busy or no answer, the feature codes that set them, or a
   flow's Divert block) was refused when the organisation had no trunk, and otherwise left through one. It is now an IMS

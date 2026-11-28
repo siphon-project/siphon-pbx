@@ -80,6 +80,14 @@
 #                                        the shutdown fetch is answered with that other Contact alone, no
 #                                        Expires 0 goes out, and the other binding is still held.
 #
+#   T5  a node whose siphon-pbx       the owning node's siphon-pbx killed (its siphon-sip left running), a carrier
+#       died stands down                 keeping one binding per AoR, and the other node takes the trunk over and
+#                                        registers it. From then on the stranded node's siphon-sip, which can no
+#                                        longer read its trunks, sends the carrier nothing for the trunk (siphon-sip
+#                                        1.21.0 `hold_secs`, served as the lease left less a margin) and says it
+#                                        stood down, while the node that holds the trunk keeps refreshing it: the
+#                                        positive control, over the same window, at the same carrier.
+#
 # SIPHON_PBX_E2E_REGISTRAR=valkey runs both nodes with siphon-sip's registrar in one Valkey over TLS, with a
 # password and a private CA (the managed-Valkey shape, through docker-compose.redis.yml); unset or `memory`
 # keeps it in memory. Everything above runs either way, and the "held by the node it registered on" check of
@@ -1748,3 +1756,117 @@ if [ "$registrar_mode" = valkey ]; then
 
   step "a graceful stop leaves alone the binding the owning node holds at a carrier keeping one per AoR: passed"
 fi
+
+# ── T5: a node whose siphon-pbx died stands down and does not take its trunk back ───────────────────────────
+
+step "T5: the owning node's siphon-pbx killed; its siphon-sip stands down while the node that took the trunk keeps it"
+# What this is for: a node's siphon-pbx dies, its siphon-sip lives, and another node takes the trunk when the
+# lease runs out. The stranded siphon-sip still holds the registration, and at a carrier that keeps one binding
+# per AoR its next refresh would take the binding back from the node that holds it now. siphon-sip 1.21.0 stops
+# refreshing a trunk whose source it cannot read for `hold_secs`, which siphon-pbx serves as what is left on the
+# trunk's lease less a margin (trunk_ownership::HOLD_MARGIN), so it stops before the lease can have been taken.
+hold_index="${trunk_index:-1}"
+hold_carrier="${registrar_containers[$((hold_index - 1))]}"
+stack_of() { if [ "$1" = "$first_node" ]; then printf 'first'; else printf 'second'; fi; }
+# trunk_owner_via <address>: "<owner> <handoff>" of the trunk, as that node's API says; "- -" when unowned.
+trunk_owner_via() {
+  request "$1" office.test "$office_cookies" GET /trunks 2>/dev/null |
+    jq -r --arg name "Carrier $hold_index" '.[] | select(.name == $name) | "\(.owner_node // "-") \(.handoff_node // "-")"'
+}
+# sent_from <skip> <address>: how many REGISTERs, challenged or not, this carrier was sent from that address
+# after its first <skip> log lines.
+sent_from() {
+  docker logs "$hold_carrier" 2>&1 | tail -n "+$(($1 + 1))" | grep -c "^register .* REGISTER source=$(escaped "$2") " || true
+}
+
+# Both nodes whole again, on the concrete addresses: T2 left the second on the wildcard and the first killed.
+second stop siphon-sip siphon-pbx >/dev/null 2>&1 || fail "the second node did not stop before T5"
+second run --rm --no-deps init-telephony >/dev/null 2>&1 || fail "the second node's configuration was not rendered for T5"
+second up --detach --no-build --no-deps --force-recreate siphon-pbx siphon-sip >/dev/null 2>&1 ||
+  fail "the second node did not start for T5"
+first up --detach --no-build --no-deps siphon-pbx siphon-sip >/dev/null 2>&1 || fail "the first node did not start for T5"
+wait_until_connected "$first_address"
+wait_until_connected "$second_address"
+
+# The carrier keeps one binding per AoR from here on, so a refresh from the wrong node is a theft.
+semantics_file="$work/registrars/$hold_index.semantics"
+printf 'replace\n' >"$semantics_file"
+# Settled: one owner, no handoff, held for several polls in a row, and the carrier holding that owner's binding
+# alone. A node's first registration replaces whatever an earlier step left.
+owner="" stable=0
+for _ in $(seq 150); do
+  read -r now_owner now_handoff <<<"$(trunk_owner_via "$first_address")"
+  holder="$(jq -r '[.bindings[].source] | join(",")' "$work/registrars/$hold_index.json" 2>/dev/null || true)"
+  if [ "${now_handoff:--}" = - ] && [ "$now_owner" = "$owner" ] && [ "$holder" = "$(address_of "$now_owner")" ]; then
+    stable=$((stable + 1))
+  else
+    stable=0
+  fi
+  owner="${now_owner:--}"
+  [ "$stable" -ge 4 ] && break
+  sleep 3
+done
+[ "$stable" -ge 4 ] || {
+  docker logs "$hold_carrier" 2>&1 | tail -n 20 >&2
+  fail "trunk $hold_index never settled on one owner holding the carrier's binding alone (owner $owner, carrier holds $holder)"
+}
+stranded="$owner"
+stranded_stack="$(stack_of "$stranded")"
+if [ "$stranded" = "$first_node" ]; then survivor="$second_node"; else survivor="$first_node"; fi
+survivor_stack="$(stack_of "$survivor")"
+stranded_address="$(address_of "$stranded")"
+survivor_address="$(address_of "$survivor")"
+printf '   (trunk %s is owned by %s; its siphon-pbx is killed, %s takes it)\n' "$hold_index" "$stranded" "$survivor"
+
+# The carrier holds the stranded node's own binding (settled above), so it is registering the trunk now: a
+# siphon-sip that never had it would pass for one that stood down.
+"$stranded_stack" kill siphon-pbx >/dev/null 2>&1 || fail "the owning node's siphon-pbx was not killed"
+# The lease runs out (30 s) or the membership lapses, then the other node's next beat takes the trunk.
+taken=""
+for _ in $(seq 120); do
+  read -r now_owner now_handoff <<<"$(trunk_owner_via "$survivor_address")"
+  if [ "$now_owner" = "$survivor" ] && [ "${now_handoff:--}" = - ]; then
+    taken=1
+    break
+  fi
+  sleep 1
+done
+[ -n "$taken" ] || fail "the other node never took trunk $hold_index from the node whose siphon-pbx died"
+for _ in $(seq 60); do
+  holder="$(jq -r '[.bindings[].source] | join(",")' "$work/registrars/$hold_index.json" 2>/dev/null || true)"
+  [ "$holder" = "$survivor_address" ] && break
+  sleep 1
+done
+[ "$holder" = "$survivor_address" ] || {
+  docker logs "$hold_carrier" 2>&1 | tail -n 20 >&2
+  fail "carrier $hold_index does not hold the node that took the trunk alone (it holds: $holder)"
+}
+
+# From the moment the carrier holds the new owner's binding: a whole refresh interval and then some, over
+# which the stranded node must send nothing and the new owner must refresh.
+taken_mark="$(registrar_lines "$hold_index")"
+sleep $((registration_interval + 45))
+stranded_sent="$(sent_from "$taken_mark" "$stranded_address")"
+survivor_sent="$(sent_from "$taken_mark" "$survivor_address")"
+[ "$survivor_sent" -ge 1 ] || {
+  docker logs "$hold_carrier" 2>&1 | tail -n "+$((taken_mark + 1))" >&2
+  fail "the positive control failed: the node that holds trunk $hold_index sent no refresh in $((registration_interval + 45))s"
+}
+[ "$stranded_sent" = 0 ] || {
+  docker logs "$hold_carrier" 2>&1 | tail -n "+$((taken_mark + 1))" >&2
+  sip_log "$stranded_stack" | grep -i -E "registrant|hold_secs" | tail -n 20 >&2
+  fail "the node whose siphon-pbx died sent the carrier $stranded_sent REGISTER(s) for trunk $hold_index after the other node took it"
+}
+holder="$(jq -r '[.bindings[].source] | join(",")' "$work/registrars/$hold_index.json")"
+[ "$holder" = "$survivor_address" ] || fail "carrier $hold_index no longer holds the node that took the trunk alone (it holds: $holder)"
+# And siphon-sip says why it went quiet, which tells standing down from a registration that merely failed.
+sip_log "$stranded_stack" | grep -q "no longer registering this trunk" || {
+  sip_log "$stranded_stack" | grep -i -E "registrant|hold_secs" | tail -n 20 >&2
+  fail "the stranded node's siphon-sip never logged that it stood down"
+}
+printf '   (over %ss the stranded node sent %s, the node holding the trunk %s; the carrier holds %s)\n' \
+  "$((registration_interval + 45))" "$stranded_sent" "$survivor_sent" "$holder"
+rm -f "$semantics_file"
+"$stranded_stack" up --detach --no-build --no-deps siphon-pbx >/dev/null 2>&1 || true
+
+step "a node whose siphon-pbx died stands down and leaves the trunk to the node that took it: passed"

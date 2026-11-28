@@ -227,7 +227,7 @@ together.
 
 ### Taking calls
 
-`deploy/docker-compose.telephony.yml` adds siphon-sip 1.20.1 and siphon-rtp 0.30.0, both pinned by
+`deploy/docker-compose.telephony.yml` adds siphon-sip 1.21.0 and siphon-rtp 0.30.0, both pinned by
 digest, on top of the stack above:
 
 ```sh
