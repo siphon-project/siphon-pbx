@@ -275,8 +275,8 @@ wait_until_connected() {
 # The S-CSCF's receiving side, detached and listening on 5096 before the call that reaches it is placed.
 # expect_leg <request line> <odi> <asserted> <icid> [from] [scenario]: each a regular expression; the From
 # is the asserted identity unless named, and the scenario isc_scscf_uas.xml unless named. A seventh argument
-# says what the leg must carry for Privacy: `asked` (Privacy: id arrived) or `absent` (no Privacy header
-# did); left out, it is not looked at.
+# says what the leg must carry for Privacy: `asked` (Privacy: id arrived) or `absent` (no Privacy: id did; the
+# caller's own `Privacy: none` is relayed to the leg and is not a request to withhold); left out, it is not looked at.
 expect_leg() {
   local template="${6:-isc_scscf_uas.xml}" scenario="$work/scenarios/isc_scscf_uas-$2.xml" from="${5:-$3}"
   local privacy_check=""
@@ -294,7 +294,7 @@ expect_leg() {
   esac
   case "${7:-}" in
     asked) privacy_check='<ereg regexp="id" search_in="hdr" header="Privacy:" check_it="true" assign_to="privacy" /> <log message="Privacy [$privacy]" />' ;;
-    absent) privacy_check='<ereg regexp="." search_in="hdr" header="Privacy:" check_it_inverse="true" assign_to="privacy" /> <log message="no Privacy [$privacy]" />' ;;
+    absent) privacy_check='<ereg regexp="id" search_in="hdr" header="Privacy:" check_it_inverse="true" assign_to="privacy" /> <log message="no Privacy [$privacy]" />' ;;
   esac
   # sed reads a backslash in its replacement as an escape, so each is doubled to reach the scenario as
   # written: without it `\+` arrived as `+` and the request-line check matched nothing.
