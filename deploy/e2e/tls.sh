@@ -561,8 +561,11 @@ stack_network="$(docker inspect \
   "$caddy_container" | grep -m 1 .)"
 stack_subnet="$(docker network inspect \
   --format '{{range .IPAM.Config}}{{println .Subnet}}{{end}}' "$stack_network" | grep -m 1 '\.')"
+# A network with a subnet of its own (docker-compose.tls.yml) lists no gateway in its IPAM config, and Docker
+# puts it on the subnet's first address.
 phone_address="$(docker network inspect \
-  --format '{{range .IPAM.Config}}{{println .Gateway}}{{end}}' "$stack_network" | grep -m 1 '\.')"
+  --format '{{range .IPAM.Config}}{{println .Gateway}}{{end}}' "$stack_network" | grep -m 1 '\.' || true)"
+[ -n "$phone_address" ] || phone_address="$network_prefix.1"
 [ -n "$caddy_address" ] && [ -n "$phone_address" ] && [ -n "$stack_subnet" ] ||
   fail "could not read the proxy's address ($caddy_address), the phone's ($phone_address) or the network ($stack_subnet)"
 [ "$caddy_address" != "$phone_address" ] ||
