@@ -935,7 +935,7 @@ pub async fn run(
                     source,
                     sip_call_id,
                     Some(&number),
-                    "no published flow claims the dialled number and the call comes from a source with no relationship to any organisation; dropping it without answering it",
+                    "nothing the caller may reach claims the dialled number and the call comes from a source with no relationship to any organisation (a WebSocket client that has neither registered nor presented a web-call token included); dropping it without answering it",
                 );
                 return abandon(control, sip_call_id).await;
             }

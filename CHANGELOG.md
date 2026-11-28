@@ -1289,6 +1289,9 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Changed
 
+- **Over WebSocket only a registered browser or a web-call token reaches a flow-claimed number.** A browser that
+  has neither used to enter the flow of any number it dialled, like a carrier; it is now dropped as a stranger,
+  with no answer. Carriers over UDP, TCP and TLS are unchanged.
 - **The telephony stack runs siphon-sip 1.17.0** (was 1.16.0), pinned by digest. It adds `srs.backend: none`, which
   the rendered configuration uses so SIPREC recordings are stored by siphon-pbx alone.
 - **Every table now lives in its own Postgres schema, `siphon_pbx`, so the database can be shared.** Migration

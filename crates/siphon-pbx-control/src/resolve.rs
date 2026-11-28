@@ -1497,6 +1497,18 @@ impl DatabaseResolver {
             Some(binding) => registrations::extension_by_source(&self.database, binding).await?,
             None => None,
         };
+        // **Over WebSocket, only a registered browser or a web-call token reaches a flow.** WebSocket is how a
+        // browser calls, and a page on the internet can open one to this PBX and dial any number a flow claims;
+        // a carrier delivering a DID does not come that way. A WebSocket source that is no registration's is
+        // therefore a stranger for everything below, and is dropped like any other: its call neither says
+        // whether the number exists nor reaches the flow behind it. A browser with a token never gets here
+        // (`web_call` settles it first), a registered browser has a `caller`, and carriers over UDP, TCP and
+        // TLS are not judged by this.
+        if caller.is_none() && source.binding.is_some_and(registrations::is_browser_source) {
+            return Ok(Resolution::Unknown {
+                peer: Peer::Stranger,
+            });
+        }
         // A phone of a disabled organisation places no call at all: not out, not internal, not to another
         // organisation's number, not a feature code. Checked here, before any of those branches, because
         // the gate in `resolve` only sees the organisation the call reached, which for a call to another
