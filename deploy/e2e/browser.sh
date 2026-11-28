@@ -54,6 +54,10 @@ export SIPHON_PBX_HTTPS_PORT=127.0.0.1:
 export SIPHON_PBX_SIPS_PORT=127.0.0.1:
 export SIPHON_PBX_PUBLIC_URL=https://pbx.test
 export SIPHON_PBX_CERTIFICATE_ISSUER=internal
+# JsSIP keeps only the last WWW-Authenticate of a 401 (SIPMessage.setHeader replaces it) and answers MD5 alone,
+# so the default's second challenge (SHA-256) is the one it reads and gives up on. Offer MD5 only, as
+# SIPHON_PBX_SIP_DIGEST_ALGORITHMS is for.
+export SIPHON_PBX_SIP_DIGEST_ALGORITHMS=MD5
 
 work="$(mktemp -d)"
 mkdir "$work/scenarios" "$work/out"
