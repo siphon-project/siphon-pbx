@@ -751,8 +751,9 @@ fn socket_address(host: &str, port: u16) -> String {
 ///    [`crate::secrets::TLS_PROXY_LAYER_VARIABLE`]), so adding the layer is enough (waiting for the proxy to be
 ///    running, since the two start side by side). It is resolved again on every `compose up`, which is
 ///    what recreates a proxy at a new address; the file is rewritten when what it says changed and
-///    applied. A proxy that moves without a `compose up` (a host restart that hands out addresses in
-///    another order) is refused by siphon-sip until the next one: fail closed, not trusted by subnet.
+///    applied. The TLS layer gives the proxy a fixed address on a network that never hands it out
+///    (`docker-compose.tls.yml`), so a restart or a reboot does not move it; a proxy an operator moved
+///    anyway is refused by siphon-sip until the next `compose up`: fail closed, not trusted by subnet.
 /// 3. None of these: this deployment has no TLS proxy, and the only thing that may speak PROXY to the internal
 ///    listener is the shared network namespace's own loopback, which nothing outside the stack reaches.
 ///

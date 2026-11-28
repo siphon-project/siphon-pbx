@@ -472,8 +472,17 @@ and the only thing it exempts from its rate limit, scanner block and auto-ban on
 bridge's subnet, which contains the gateway (every docker-proxy relayed connection and every host-local one
 arrives from it) and every other container. A name that does not resolve within two minutes, or that resolves to
 the gateway, stops init-telephony with the reason and leaves siphon-sip's file as it was. Recreating the proxy
-through `compose up` re-resolves it; a host restart that hands the proxy another address is refused by siphon-sip
-until the next `compose up`.
+through `compose up` re-resolves it. The TLS layer gives the proxy a fixed address (`SIPHON_PBX_TLS_PROXY_ADDRESS`)
+so a restart or a reboot cannot move it; one an operator moved anyway is refused by siphon-sip until the next
+`compose up`.
+
+### `SIPHON_PBX_NETWORK_SUBNET`, `SIPHON_PBX_NETWORK_IP_RANGE`, `SIPHON_PBX_TLS_PROXY_ADDRESS`
+The stack's bridge network under the TLS layer: its subnet, the part of it Docker hands other containers
+addresses from, and the proxy's own fixed address, which lies in the subnet and outside that range. They move
+together, and only when the default subnet overlaps a network this machine already uses.
+- Default: `172.29.250.0/24`, `172.29.250.128/25` and `172.29.250.10`. Layers: tls (not in `host`, where the proxy
+  is on the machine's own namespace). Read by: compose. On change: the network is recreated by `compose up`,
+  which recreates the services on it.
 - Default: unset (the proxy is `caddy` with the TLS layer, and there is none without it, so nothing is waited
   for and only the stack's own loopback may speak PROXY). Layers: telephony. Read by: init-telephony. On
   change: siphon-sip re-render (a restart).

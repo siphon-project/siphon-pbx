@@ -134,6 +134,14 @@ services:
     depends_on:
       init-proxy:
         condition: service_completed_successfully
+    # A fixed address on the stack's network, because siphon-sip trusts this proxy's address and nothing
+    # else (`SIPHON_PBX_SIP_TLS_PROXY_CIDR`, rendered by init-telephony as a /32). Docker hands out a
+    # container's address afresh each time it starts, so after a restart or a host reboot a proxy on an
+    # address of Docker's choosing is no longer the one siphon-sip was told, and refuses every phone and
+    # browser. The network below keeps this one address out of what Docker hands out.
+    networks:
+      default:
+        ipv4_address: ${SIPHON_PBX_TLS_PROXY_ADDRESS:-172.29.250.10}
     restart: unless-stopped
 
   siphon-pbx:
@@ -150,6 +158,20 @@ services:
     group_add: ["10001"]
     volumes:
       - proxy:/proxy
+
+# The stack's network, with a subnet of its own so the proxy's address above can be fixed. Docker allocates
+# every other container from `ip_range` (the upper half), so it can never take the proxy's address first, and
+# the gateway (the subnet's first address, which docker-proxy and the host arrive from) stays out of the
+# trusted list: init-telephony refuses it. If the subnet overlaps a network this machine already uses, move
+# all three together, inside one subnet with the address below the range:
+#   SIPHON_PBX_NETWORK_SUBNET=10.77.0.0/24  SIPHON_PBX_NETWORK_IP_RANGE=10.77.0.128/25
+#   SIPHON_PBX_TLS_PROXY_ADDRESS=10.77.0.10
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${SIPHON_PBX_NETWORK_SUBNET:-172.29.250.0/24}
+          ip_range: ${SIPHON_PBX_NETWORK_IP_RANGE:-172.29.250.128/25}
 
 volumes:
   caddy-data:

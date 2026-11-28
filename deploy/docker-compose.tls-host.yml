@@ -27,6 +27,8 @@ services:
   # address — which is why that file needs no host-mode variant of its own.
   caddy:
     network_mode: host
+    # On the host's namespace there is no bridge address to fix (docker-compose.tls.yml gives it one).
+    networks: !reset null
     ports: !reset []
     environment:
       # The other half of docker-compose.host.yml's SIPHON_PBX_SIP_TLS_LISTEN. Both sides move together

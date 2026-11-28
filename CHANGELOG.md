@@ -1353,6 +1353,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A restarted or rebooted TLS proxy was refused by siphon-sip.** siphon-sip trusts the proxy's own address, which
+  init-telephony resolves only on `compose up`, and Docker gives a container a new address each time it starts, so
+  after a Caddy restart every phone over TLS and every browser over WSS was dropped ("not in proxy_protocol.from")
+  until the next `compose up`. The TLS layer now fixes the proxy's address on a network with a subnet of its own
+  (`SIPHON_PBX_TLS_PROXY_ADDRESS` in `SIPHON_PBX_NETWORK_SUBNET`, Docker's other allocations from
+  `SIPHON_PBX_NETWORK_IP_RANGE`), so it never moves, and the gateway is still not trusted. After upgrading, run
+  `docker compose up -d`: the network is recreated, so the stack restarts once. Move the three variables together if
+  `172.29.250.0/24` overlaps a network the machine already uses. The `host` layer is unchanged.
 - **A node whose siphon-pbx stops no longer takes a trunk back from the node that took it over.** `/internal/registrants`
   serves each trunk with a `hold_secs`: the time left on the node's lease on it (for a trunk being handed to the node,
   the time left before the handoff is given up, at most a lease) less a 5-second margin, never below zero, by the database's clock. A

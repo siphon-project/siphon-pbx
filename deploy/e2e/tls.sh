@@ -80,6 +80,14 @@ export SIPHON_PBX_HTTPS_PORT=127.0.0.1:
 # SIP over TLS: Caddy terminates it on 5061 (see caddy/Caddyfile), on a free loopback port here.
 export SIPHON_PBX_SIPS_PORT=127.0.0.1:
 export SIPHON_PBX_PUBLIC_URL=https://pbx.test
+# The proxy's fixed address needs a subnet of the stack's own (docker-compose.tls.yml), and two runs on one
+# Docker host would collide on the default one, so each project's is derived from its name: 10.<a>.<b>.0/24,
+# the proxy on .10 and Docker's own allocations from .128 up.
+network_hash="$(cksum <<<"$project" | cut -d' ' -f1)"
+network_prefix="10.$((100 + network_hash % 100)).$((network_hash / 100 % 250))"
+export SIPHON_PBX_NETWORK_SUBNET="$network_prefix.0/24"
+export SIPHON_PBX_NETWORK_IP_RANGE="$network_prefix.128/25"
+export SIPHON_PBX_TLS_PROXY_ADDRESS="$network_prefix.10"
 export SIPHON_PBX_CERTIFICATE_ISSUER=internal
 https_port=""
 http_port=""
@@ -123,6 +131,9 @@ finish() {
   if [ -n "${stranger_container:-}" ]; then
     docker rm --force "$stranger_container" >/dev/null 2>&1 || true
   fi
+  for container in ${squatters:-}; do
+    docker rm --force "$container" >/dev/null 2>&1 || true
+  done
   if [ -n "${storage_container:-}" ]; then
     if [ "$status" -ne 0 ]; then
       docker logs "$storage_container" >"$work/storage-caddy.log" 2>&1 || true
@@ -678,6 +689,114 @@ if [ "$result" != HUNGUP ]; then
   fail "the proxied phone could not end the call it answered (it reached: ${result:-nothing}); an in-dialog request from a phone is not surviving the re-encrypted hop"
 fi
 printf 'the proxied phone ended its own call: siphon-sip answered the BYE it sent up the reused connection\n'
+
+step "a restarted or recreated proxy is still the address siphon-sip trusts, and a container beside it is not"
+# siphon-sip believes a PROXY header from the proxy's own address and no other. Docker gives a container an
+# address afresh each time it starts, so a proxy on an address of Docker's choosing is stale after a restart
+# or a host reboot and every phone and browser is then refused (siphon-sip logs "TLS refusing <address> on
+# the proxy_protocol listener: not in proxy_protocol.from"). The proxy therefore has a fixed address on a
+# network that never hands it out. Here the proxy is stopped, other containers take addresses, and the
+# proxy comes back: a squatter is what made the old behaviour move it, so it is the control that this
+# step could fail.
+proxy_address() {
+  docker inspect --format '{{range .NetworkSettings.Networks}}{{println .IPAddress}}{{end}}' \
+    "$(compose ps --quiet caddy)" | grep -m 1 '\.' || true
+}
+wait_for_proxied_register() {
+  local ready=""
+  for _ in $(seq 40); do
+    if sip_tls_register_challenged sip.office.test; then
+      ready=1
+      break
+    fi
+    sleep 1
+  done
+  [ -n "$ready" ] || {
+    compose logs --no-color --tail 20 siphon-sip >&2
+    fail "$1: a REGISTER over TLS was not forwarded to siphon-sip and challenged"
+  }
+}
+reread_published_ports() {
+  if [ "$host_network" != 1 ]; then
+    published="$(compose port caddy 5061)"
+    sips_port="${published##*:}"
+  fi
+}
+squatters=""
+if [ "$host_network" != 1 ]; then
+  [ "$(proxy_address)" = "$SIPHON_PBX_TLS_PROXY_ADDRESS" ] ||
+    fail "the proxy is on $(proxy_address), not the address the layer fixed for it ($SIPHON_PBX_TLS_PROXY_ADDRESS)"
+  compose stop caddy >/dev/null
+  for _ in 1 2 3; do
+    squatter="$(docker run --detach --rm --network "$stack_network" --entrypoint sleep "$image" 600)" ||
+      fail "could not start a container to take addresses while the proxy is stopped"
+    squatters="$squatters $squatter"
+  done
+  compose start caddy >/dev/null
+  for squatter in $squatters; do
+    squatter_address="$(docker inspect \
+      --format '{{range .NetworkSettings.Networks}}{{println .IPAddress}}{{end}}' "$squatter" | grep -m 1 '\.')"
+    [ "$squatter_address" != "$SIPHON_PBX_TLS_PROXY_ADDRESS" ] ||
+      fail "a container beside the proxy was given the proxy's address ($squatter_address)"
+  done
+  [ "$(proxy_address)" = "$caddy_address" ] ||
+    fail "the proxy moved from $caddy_address to $(proxy_address) when it was restarted beside other containers"
+else
+  compose restart caddy >/dev/null
+fi
+reread_published_ports
+wait_for_proxied_register "after a restart"
+printf 'the proxy came back on %s after a restart, with %s other containers placed beside it\n' \
+  "$caddy_address" "$(wc -w <<<"$squatters")"
+
+compose up --detach --no-build --force-recreate --no-deps caddy >/dev/null ||
+  fail "could not recreate the proxy"
+reread_published_ports
+[ "$host_network" = 1 ] || [ "$(proxy_address)" = "$caddy_address" ] ||
+  fail "the proxy moved from $caddy_address to $(proxy_address) when it was recreated"
+wait_for_proxied_register "after a recreate"
+# The rendered lists are the ones read above and were not rendered again: that a REGISTER is still challenged
+# is what shows siphon-sip still believes the proxy.
+printf 'the recreated proxy is still the address siphon-sip trusts\n'
+
+if [ "$host_network" != 1 ]; then
+  # The negative control, beside the positive one just above: a container on the same network that sends a
+  # PROXY v2 header (naming an address of its choosing as the phone) to siphon-sip's internal listener is
+  # refused, the very connection the proxy's header is believed on. The header is a TCP4 PROXY command with
+  # source 192.0.2.99:5071 and destination 192.0.2.1:5061.
+  caddy_image="$(docker inspect --format '{{.Config.Image}}' "$(compose ps --quiet caddy)")"
+  probe="$(docker run --detach --rm --network "$stack_network" --entrypoint sleep "$caddy_image" 600)" ||
+    fail "could not start the probe container"
+  squatters="$squatters $probe"
+  probe_address="$(docker inspect \
+    --format '{{range .NetworkSettings.Networks}}{{println .IPAddress}}{{end}}' "$probe" | grep -m 1 '\.')"
+  sip_address="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{println .IPAddress}}{{end}}' \
+    "$(compose ps --quiet telephony-net)" | grep -m 1 '\.')"
+  [ -n "$probe_address" ] && [ -n "$sip_address" ] ||
+    fail "could not read the probe's ($probe_address) or siphon-sip's ($sip_address) address"
+  docker exec "$probe" sh -c \
+    'printf "\r\n\r\n\000\r\nQUIT\n\041\021\000\014\300\000\002\143\300\000\002\001\023\317\023\305" | nc -w 3 "$1" 5061 >/dev/null 2>&1' \
+    sh "$sip_address" || true
+  refused=""
+  for _ in $(seq 20); do
+    if compose logs --no-color siphon-sip 2>&1 | grep -F 'TLS refusing' | grep -qF "$probe_address"; then
+      refused=1
+      break
+    fi
+    sleep 0.5
+  done
+  [ -n "$refused" ] || {
+    compose logs --no-color --tail 30 siphon-sip >&2
+    fail "siphon-sip did not refuse a PROXY header from $probe_address, a container beside the proxy"
+  }
+  if compose logs --no-color siphon-sip 2>&1 | grep -F 'TLS refusing' | grep -qF "$caddy_address"; then
+    fail "siphon-sip refused the proxy itself ($caddy_address)"
+  fi
+  printf 'a PROXY header from %s, beside the proxy on %s, was refused\n' "$probe_address" "$caddy_address"
+  for container in $squatters; do
+    docker rm --force "$container" >/dev/null 2>&1 || true
+  done
+fi
 
 step "siphon-sip found the address its internal listener advertises in that listener's certificate"
 # siphon-sip warns at start for a TLS listener whose advertised IP literal tls.certificate carries no

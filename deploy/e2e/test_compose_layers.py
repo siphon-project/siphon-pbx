@@ -221,6 +221,51 @@ class Layers(unittest.TestCase):
                 init_telephony = project["services"]["init-telephony"]["environment"]
                 self.assertEqual(init_telephony.get("SIPHON_PBX_SIP_TLS_PROXY_HOST", ""), "")
 
+    def test_the_proxy_has_a_fixed_address_outside_what_docker_hands_out(self):
+        # siphon-sip trusts the proxy's own /32, so the proxy must come back at the same address after a
+        # restart or a reboot, and no other container may be given that address first.
+        import ipaddress
+
+        for label, files in PUBLISHED.items():
+            if "docker-compose.tls.yml" not in files:
+                continue
+            project = self.load(label, files)
+            with self.subTest(layers=label):
+                address = ipaddress.ip_address(
+                    project["services"]["caddy"]["networks"]["default"]["ipv4_address"]
+                )
+                pool = project["networks"]["default"]["ipam"]["config"][0]
+                self.assertIn(address, ipaddress.ip_network(pool["subnet"]))
+                self.assertNotIn(address, ipaddress.ip_network(pool["ip_range"]))
+                # The gateway is the subnet's first address and must not be the proxy.
+                self.assertNotEqual(address, ipaddress.ip_network(pool["subnet"])[1])
+        # The positive control: a stack without the layer keeps Docker's own network, so the assertions
+        # above are about this layer and not about every project.
+        project = self.load("telephony", BASE)
+        self.assertFalse(project["networks"]["default"]["ipam"].get("config"))
+
+    def test_the_proxy_address_moves_with_the_operators_subnet(self):
+        project = self.load(
+            "telephony+tls",
+            BASE + TLS,
+            {
+                "SIPHON_PBX_NETWORK_SUBNET": "10.77.0.0/24",
+                "SIPHON_PBX_NETWORK_IP_RANGE": "10.77.0.128/25",
+                "SIPHON_PBX_TLS_PROXY_ADDRESS": "10.77.0.10",
+            },
+        )
+        self.assertEqual(
+            project["services"]["caddy"]["networks"]["default"]["ipv4_address"], "10.77.0.10"
+        )
+        pool = project["networks"]["default"]["ipam"]["config"][0]
+        self.assertEqual((pool["subnet"], pool["ip_range"]), ("10.77.0.0/24", "10.77.0.128/25"))
+
+    def test_the_host_namespace_proxy_has_no_bridge_address(self):
+        project = self.load("telephony+tls+host", BASE + TLS + HOST + TLS_HOST)
+        caddy = project["services"]["caddy"]
+        self.assertEqual(caddy["network_mode"], "host")
+        self.assertFalse(caddy.get("networks"))
+
     def test_the_tls_layer_loads_without_the_telephony_layer_and_marks_nothing_it_lacks(self):
         project = self.load("tls without telephony", ["docker-compose.yml"] + TLS)
         self.assertEqual(

@@ -108,7 +108,8 @@ services:
       # The proxy's compose service (`caddy`) is resolved to its address here, on every `compose up`, which is
       # what recreates a proxy at a new address; nothing is set by hand, because docker-compose.tls.yml marks
       # the stack as having one (see `init` there). It waits up to two minutes for the proxy to be running,
-      # which nothing orders it after: see docker-compose.tls.yml. SIPHON_PBX_SIP_TLS_PROXY_HOST names another
+      # which nothing orders it after: see docker-compose.tls.yml, which also fixes the proxy's address so a
+      # restart cannot make this answer stale. SIPHON_PBX_SIP_TLS_PROXY_HOST names another
       # service instead, and SIPHON_PBX_SIP_TLS_PROXY_CIDR pins the address as /32 (or /128) per proxy and
       # wins where both are set (the host layer does). Without the TLS layer and with neither set there is no
       # proxy, nothing is waited for, and only the stack's own loopback may speak PROXY. A name that does not
