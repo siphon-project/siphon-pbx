@@ -2,7 +2,9 @@
 
 A PBX built on [siphon-sip](https://github.com/siphon-project/siphon-sip) and
 [siphon-rtp](https://github.com/siphon-project/siphon-rtp): extensions, trunks, queues, voicemail and
-visual call flows, with voice AI as a first-class building block rather than an add-on.
+visual call flows, with voice AI as a first-class building block rather than an add-on. It runs one
+office or many organisations on a single deployment, and it can sit behind an IMS core as an
+application server.
 
 ```
 browser ──HTTPS/WSS──▶ siphon-pbx ──control plane──▶ siphon-sip ──▶ siphon-rtp
@@ -17,9 +19,10 @@ image with no routing script.
 
 ## What it is for
 
-- **Call flows are data, not dialplan.** You build them on a canvas from blocks (time schedule, IVR
-  menu, queue, voicemail, ring group, AI agent, webhook, ...), publish a version, and every call pins
-  the version it entered on. Rolling back is selecting an earlier version.
+- **Call flows are data, not dialplan.** You build them on a canvas from blocks (time schedule with
+  holidays, IVR menu, ring group, pick up, queue, voicemail, park, record, webhook, go to flow, AI agent,
+  ...), publish a version, and every call pins the version it entered on. Rolling back is selecting an
+  earlier version.
 - **Every flow can be tested without a phone.** The same engine runs on a simulated clock: "what
   happens when this number calls on a public holiday at 18:05 and presses 1" is answered by running the
   flow, not by reading it.
@@ -27,20 +30,64 @@ image with no routing script.
   until the old one has finished its calls; a migration that an older release cannot run against waits
   for it to stop rather than breaking it.
 - **Voice AI is native.** AI agent blocks connect a call to a local GPU agent or a pipecat bot and exit
-  back into the flow; a copilot drafts and explains flows, always as a reviewable, simulated draft.
+  back into the flow. A bot can transfer the caller (cold, warm or by REFER) and place a call back.
+  Calls can be transcribed and summarised. A copilot drafts and explains flows, always as a reviewable,
+  simulated draft.
 - **Clone, `docker compose up`, finish setup in the browser.** No config files to edit to get a
   working system; secrets are generated on first start.
 
+What else is in it:
+
+- **Many organisations on one deployment.** An operator console creates organisations, each on its own
+  hostnames, and can disable them, set retention and legal hold, restrict addresses and countries, and
+  provision them through operator API tokens. One organisation can also be served whatever the host.
+- **Telephony.** Extensions with SIP credentials and one-time provisioning links, trunks with
+  registration, health and failover, outbound calling as flows, number ownership and dialling plans,
+  do-not-disturb and forwarding (also by feature code from a desk phone), call pickup, voicemail with
+  email delivery, and queues with ring-all tiers. Live calls can be listed and ended.
+- **Recordings.** Calls are recorded by a flow step, listed and played in the console, and delivered to
+  a receiver of the organisation's choice. It also takes recording sessions from another PBX over
+  SIPREC (RFC 7866). Retention windows are set per kind of data.
+- **Microsoft Teams Direct Routing.** The deployment can be the SBC for several organisations at once,
+  and an extension can belong to a Teams user.
+- **IMS application server.** On ISC, behind an S-CSCF: originating and terminating call handling,
+  registration state from third-party REGISTER, communication diversion, originating identification
+  restriction and anonymous call rejection, and an XCAP server for the handset's own settings. The core
+  itself is not ours: siphon-pbx works with an IMS core you already have.
+- **Browser phone.** A browser registers over WebRTC and calls and is called, including to prompts,
+  voicemail and trunks. Some media pairings are still limited, see Status.
+- **Several nodes on one database.** Each trunk registers from one node, a phone registered on another
+  node still rings, a trunk's registration moves when its node dies, and siphon-sip's registrar can live
+  in Redis or Valkey.
+- **Sign-in and access.** OpenID Connect per organisation, passkeys and authenticator apps, permission
+  groups, and rules for which addresses may use the web interface, place calls or register phones.
+- **For integrators.** The API is documented in OpenAPI and the UI uses nothing else. An MCP server per
+  organisation lets a program read and simulate flows, and the API can place calls. See
+  [docs/integrator-api.md](docs/integrator-api.md).
+- **Branding.** One brand per deployment (name, colours, logos, fonts, SIP product name), set in the
+  console or applied from a directory, with a dark theme.
+- **Capture and metrics.** Every SIP message and RTCP report goes to a built-in collector, with the SIP
+  ladder, a quality score per call and a pcap download. Prometheus metrics and JSON logs for a shipper.
+
 ## Status
 
-Pre-alpha. What runs today: several organisations on one siphon-pbx, each on its own hostnames and
-brought on by an operator; per organisation, sign-in, extensions, prompts, schedules with holidays and
-manual overrides, voicemail boxes, queues, and the flow editor with validation, versioned publishing
-and the simulator.
+Approaching 1.0.0. siphon-pbx runs a production office PBX, and the stack described below is the one
+that runs it. Flows, the simulator, extensions, trunks, queues, voicemail, recordings, multi-tenancy,
+sign-in, the API and the upgrade path are what the project is held to: each has tests, and the
+telephony features are checked with SIPp against the real compose stack.
 
-Live flows support announcements, keypad menus, ringing registered extensions and
-[voicemail](docs/voicemail.md). The control plane drives calls; a thin SIP script handles registration
-and its state updates. Live queues and outbound trunk calling still need PBX implementation.
+Known limits:
+
+- A browser phone calling a desk phone on encrypted media, and a browser phone talking to a voice bot,
+  wait on a media-engine release (siphon-rtp). An extension with a browser and a desk phone registered
+  together rings as the desk phone only.
+- Behind an IMS core, transfers, conferencing and queues are in progress. Merging a three-way call is
+  continued to the network's conference factory, not hosted here. Voice AI is not wired for IMS lines.
+- Transfers through Microsoft Teams are not supported.
+- Voicemail is emailed with or without the recording, and calls can be transcribed, but a voicemail
+  message is not transcribed yet.
+- A Translate flow step exists in the simulator only and cannot be published.
+- The siphon-rtp media engine publishes amd64 images only, so the telephony stack does not run on arm64.
 
 ## Running it
 
@@ -308,6 +355,12 @@ npm test          # includes the port rules the editor shares with the Rust mode
 npm run build
 npm run dev       # on its own port, with /api proxied to a siphon-pbx on 127.0.0.1:8080
 ```
+
+## Commercial support
+
+Real Time Telecom B.V. ([realtime-telecom.nl](https://realtime-telecom.nl)) offers support contracts for
+siphon-pbx, hosted or managed deployments, and integration work: connecting it to your carriers, your
+identity provider, your CRM or your IMS core. Get in touch through the website.
 
 ## License
 
