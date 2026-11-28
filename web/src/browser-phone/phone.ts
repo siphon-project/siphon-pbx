@@ -36,7 +36,9 @@ async function snapshot(connection: RTCPeerConnection): Promise<Report> {
 
 // Minimal view of what the page uses of JsSIP's session, whose own typings are loose about its emitter.
 interface Session {
-  connection: RTCPeerConnection;
+  // Null on an incoming call until it is answered: JsSIP makes the peer connection then and announces it with
+  // `peerconnection`.
+  connection: RTCPeerConnection | null;
   direction: string;
   on(event: string, listener: (data?: unknown) => void): void;
   answer(options: object): void;
@@ -70,11 +72,20 @@ async function run(config: PhoneConfig): Promise<void> {
   const media = async (session: Session) => {
     state.current = session;
     const player = document.getElementById("remote") as HTMLAudioElement | null;
-    session.connection.addEventListener("track", (event) => {
-      if (player !== null && event.streams[0] !== undefined) {
-        player.srcObject = event.streams[0];
-      }
-    });
+    const play = (connection: RTCPeerConnection) => {
+      connection.addEventListener("track", (event) => {
+        if (player !== null && event.streams[0] !== undefined) {
+          player.srcObject = event.streams[0];
+        }
+      });
+    };
+    if (session.connection !== null) {
+      play(session.connection);
+    } else {
+      session.on("peerconnection", (data) => {
+        play((data as { peerconnection: RTCPeerConnection }).peerconnection);
+      });
+    }
     session.on("confirmed", () => {
       void report("confirmed", {});
     });
@@ -98,13 +109,18 @@ async function run(config: PhoneConfig): Promise<void> {
       }
       await sleep(200);
     }
+    const connection = session.connection;
+    if (connection === null) {
+      await finish("failed", { cause: "established with no peer connection" });
+      return;
+    }
     const until = Date.now() + config.talkSeconds * 1000;
     while (Date.now() < until && !finished) {
-      latest = await snapshot(session.connection);
+      latest = await snapshot(connection);
       await sleep(1000);
     }
     if (!finished) {
-      latest = await snapshot(session.connection);
+      latest = await snapshot(connection);
       await report("measured", { snapshot: latest });
       session.terminate();
       await sleep(3000);
