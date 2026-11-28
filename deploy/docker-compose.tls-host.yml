@@ -38,3 +38,11 @@ services:
       SIPHON_PBX_SIP_TLS_UPSTREAM_PORT: "5062"
     extra_hosts:
       - "siphon-pbx:${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}"
+
+# docker-compose.tls.yml fixes the default network's subnet so the bridged proxy keeps one address. Here the
+# proxy is on the host's namespace and trusted by the stack's internal address instead, so that subnet buys
+# nothing, and keeping it would force every existing host-shape stack to recreate its default network (Docker
+# cannot change a network's subnet in place) on the upgrade that introduced it.
+networks:
+  default:
+    ipam: !reset {}

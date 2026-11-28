@@ -266,6 +266,16 @@ class Layers(unittest.TestCase):
         self.assertEqual(caddy["network_mode"], "host")
         self.assertFalse(caddy.get("networks"))
 
+    def test_the_host_shape_keeps_the_default_network_free_of_the_proxy_subnet(self):
+        # An existing host-shape stack must upgrade with a plain `up`: a subnet on the default network would force
+        # its recreation, which Docker cannot do in place. The bridged shape beside it does fix the subnet.
+        host = self.load("telephony+tls+host", BASE + TLS + HOST + TLS_HOST)
+        self.assertFalse(host["networks"]["default"].get("ipam", {}).get("config"))
+        bridged = self.load("telephony+tls", BASE + TLS)
+        self.assertEqual(
+            bridged["networks"]["default"]["ipam"]["config"][0]["subnet"], "172.29.250.0/24"
+        )
+
     def test_the_tls_layer_loads_without_the_telephony_layer_and_marks_nothing_it_lacks(self):
         project = self.load("tls without telephony", ["docker-compose.yml"] + TLS)
         self.assertEqual(
