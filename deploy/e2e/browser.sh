@@ -63,8 +63,12 @@ office_cookies="$work/office-cookies"
 https_port=""
 
 layers=(-f "$deploy/docker-compose.yml" -f "$deploy/docker-compose.telephony.yml"
-  -f "$deploy/docker-compose.tls.yml")
+  -f "$deploy/docker-compose.build.yml" -f "$deploy/docker-compose.telephony.build.yml"
+  -f "$deploy/docker-compose.tls.yml" -f "$deploy/docker-compose.tls.build.yml")
+# The images go by the project's name, for every service the layers build (see telephony.sh).
 image="siphon-pbx:$project"
+python3 "$here/image_override.py" --run "$project" --out "$work/image.yml" -- \
+  --project-name "$project" "${layers[@]}" || exit 1
 
 compose() {
   docker compose --project-name "$project" "${layers[@]}" -f "$work/image.yml" "$@"

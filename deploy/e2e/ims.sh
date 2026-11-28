@@ -234,8 +234,10 @@ publish_flow() {
   local document="$1" name id
   name="$(jq -r .name <<<"$document")"
   id="$(api_call POST /flows "$(jq -cn --arg name "$name" '{name: $name}')" | jq -r .id)"
-  api_call PUT "/flows/$id/draft" "$(jq -cn --argjson flow "$document" '{revision: 1, flow: $flow}')" |
-    jq -e '.validation.issues == []' >/dev/null || fail "the flow \"$name\" does not validate"
+  local saved
+  saved="$(api_call PUT "/flows/$id/draft" "$(jq -cn --argjson flow "$document" '{revision: 1, flow: $flow}')")"
+  jq -e '.validation.issues == []' <<<"$saved" >/dev/null ||
+    fail "the flow \"$name\" does not validate: $(jq -c '.validation.issues' <<<"$saved")"
   api_call POST "/flows/$id/publish" '{"revision": 2}' |
     jq -e '.result == "published"' >/dev/null || fail "the flow \"$name\" was not published"
   printf '%s' "$id"
