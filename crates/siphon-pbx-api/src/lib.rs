@@ -306,6 +306,7 @@ pub fn cluster_router(state: AppState) -> Router {
 }
 
 /// The whole application: API, UI and the middleware around them.
+#[allow(clippy::too_many_lines)] // the route table: one line per route, flat by design
 pub fn router(state: AppState) -> Router {
     let api = Router::new()
         .route("/status", get(routes::system::status))

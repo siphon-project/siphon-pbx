@@ -3,6 +3,7 @@ name = "siphon-pbx-flow"
 description = "Call-flow graph model, validator, executor and deterministic simulator for siphon-pbx"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true

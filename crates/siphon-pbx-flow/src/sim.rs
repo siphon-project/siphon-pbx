@@ -789,6 +789,7 @@ impl<'scenario> World<'scenario> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)] // one match arm per engine command, the simulator twin of the live adapter
     fn apply(
         &mut self,
         now: Timestamp,

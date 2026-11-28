@@ -58,3 +58,38 @@ jobs:
             exit 1
           fi
           echo "clean: no tracked file contains any of the $count listed words"
+
+  # Guards against a local, gitignored tool or editor scratch reference slipping into a tracked file (siphon-rtp's
+  # no-stray-local-refs). The search patterns are assembled from fragments at run time so this file contains
+  # none of the literal tokens it forbids. The `.gitignore` and `.dockerignore` list those directories on
+  # purpose to keep them out of the tree, so they are excluded from the scan. The name of a language-model
+  # provider is left out of the pattern: it is a kind of speech and language provider this product serves.
+  no-stray-local-refs:
+    name: no stray local-tooling references
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Scan tracked files
+        run: |
+          p1='cl''aude'; p2='sub''agent'; p3='project mem''ory'
+          if git grep -nIiE "$p1|$p2|$p3" -- . ':!.gitignore' ':!.dockerignore'; then
+            echo "::error::a tracked file references local tooling that must stay out of the public repo; reword it"
+            exit 1
+          fi
+          echo "clean: no stray local-tooling references"
+
+  # Every action is pinned to a full commit SHA, with the tag it stands for in a trailing comment: a tag can be
+  # moved under us, a SHA cannot, and the release workflow runs these with registry push rights. A local
+  # action (`./`) is in this repository and needs no pin.
+  pinned-actions:
+    name: actions pinned by SHA
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Every uses is a full commit SHA
+        run: |
+          if git grep -nE '^[[:space:]]*-?[[:space:]]*uses:[[:space:]]' -- .github | grep -vE 'uses:[[:space:]]+(\./|[^@[:space:]]+@[0-9a-f]{40}([[:space:]]|$))'; then
+            echo "::error::an action is not pinned to a full commit SHA"
+            exit 1
+          fi
+          echo "clean: every action is pinned to a commit SHA"

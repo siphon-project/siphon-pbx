@@ -12313,6 +12313,7 @@ async fn what_an_operator_changes_inside_an_organisation_is_in_its_audit_log_as_
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // one scenario asserted end to end
 async fn the_three_carve_outs_are_refused_inside_an_operators_session_and_allowed_for_the_organisation()
  {
     use siphon_pbx_core::voicemail;
@@ -16529,6 +16530,7 @@ async fn an_extension_is_given_an_outbound_caller_id_from_the_organisations_own_
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // one scenario asserted end to end
 async fn the_organisations_numbers_are_added_given_to_a_trunk_presented_and_removed_through_the_trunks_section()
  {
     let test = TestDatabase::migrated().await.expect("test database");
@@ -36430,6 +36432,7 @@ impl Documented {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // one scenario asserted end to end
 async fn every_answer_of_an_operator_route_fits_the_schema_the_document_gives_its_status() {
     let test = TestDatabase::migrated().await.expect("test database");
     let (mut operator, office) = onboard(&test).await;

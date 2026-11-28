@@ -9,3 +9,8 @@ too-many-arguments-threshold = 12
 # where a panic on an unexpected value is the correct failure, so they stay allowed there.
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
+
+# too-many-lines-threshold: counted in code lines, not comments or blanks. 300 is siphon-sip's and
+# siphon-rtp's value: it flags the handlers and engines that grew by accretion, and a function past
+# it carries an `#[allow(clippy::too_many_lines)]` naming why.
+too-many-lines-threshold = 300

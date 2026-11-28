@@ -3,6 +3,7 @@ name = "siphon-pbx-control"
 description = "siphon-pbx: the live adapter between the flow engine and siphon-sip's control plane"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true

@@ -696,6 +696,7 @@ fn main() -> ExitCode {
     }
 }
 
+#[allow(clippy::too_many_lines)] // startup wiring: one linear sequence of listeners, tasks and shutdown, read top to bottom
 async fn serve(
     config_file: Option<PathBuf>,
     log_ring: Arc<siphon_pbx_core::system::logs::LogRing>,

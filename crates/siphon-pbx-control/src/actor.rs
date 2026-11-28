@@ -1066,6 +1066,7 @@ struct Flight {
 /// was found for a number that rang in or made for a call this PBX placed ([`run_adopted`]).
 ///
 /// `adopted` is the second kind: where its end is left, instead of a record this function writes.
+#[allow(clippy::too_many_lines)] // the one loop every call is driven by; a stage per step, in call order
 async fn run_flow(
     flight: Flight,
     control: &dyn CallControl,
@@ -4248,6 +4249,7 @@ impl Calling<'_> {
     }
 
     /// Carry out one command, saying what becomes of the rest of the batch.
+    #[allow(clippy::too_many_lines)] // a match arm per engine command, the live adapter twin of the simulator
     async fn perform(
         &mut self,
         command: &Command,

@@ -2763,6 +2763,7 @@ pub fn rendered_profile_names(teams: bool) -> Vec<&'static str> {
 }
 
 /// Render siphon-sip's configuration.
+#[allow(clippy::too_many_lines)] // renders one document: a section per listener and feature, in file order
 pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
     if telephony.digest_algorithms.is_empty() {
         return Err(RenderError::DigestAlgorithms {

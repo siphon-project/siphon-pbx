@@ -86,6 +86,9 @@ webpki-roots = "0.26.11"
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+# The floor the locked dependency graph needs (siphon-control-proto and uuid both require 1.89), the same
+# as siphon-sip and siphon-rtp. The `minimum rust` CI job builds with exactly this version.
+rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/siphon-project/siphon-pbx"
 publish = false
@@ -100,6 +103,9 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
+# Off by default (pedantic). The threshold is in clippy.toml. A function past it carries an
+# `#[allow(clippy::too_many_lines)]` naming why, and CI pins how many there are so the count only falls.
+too_many_lines = "warn"
 
 # PBKDF2 at 600 000 iterations dominates the Postgres-backed tests, and ring unoptimised in a debug
 # build makes every password hash in them cost seconds. Optimise ring alone; the code under test

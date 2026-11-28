@@ -46,10 +46,25 @@ jobs:
             exit 1
           fi
 
+  # Dependency policy before anything is published (siphon-rtp's release `deny`): bans, licenses, sources and
+  # RustSec advisories. ci.yml runs the first three on every PR and audit.yml the advisories weekly, but a tag
+  # can be cut days after either, so the release checks all four against the lockfile it is about to ship.
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - name: Install cargo-deny (pinned)
+        run: cargo install cargo-deny --version 0.19.9 --locked
+      - name: Check bans, licenses, sources and advisories
+        run: cargo deny --all-features check bans licenses sources advisories
+
   # Each platform builds on its own native runner, no emulation, and pushes its image by digest with no
   # tag. docker-merge then joins the digests into one manifest list and applies the version tags.
   docker:
-    needs: verify-version
+    needs: [verify-version, deny]
     strategy:
       fail-fast: false
       matrix:

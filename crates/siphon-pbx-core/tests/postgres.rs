@@ -7654,6 +7654,7 @@ fn attributed(
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // one scenario asserted end to end, 9 lines over
 async fn captured_sip_is_attributed_to_the_peer_it_names_and_read_back_per_peer() {
     let (test, tenant, _user) = set_up().await;
     let database = &test.database;

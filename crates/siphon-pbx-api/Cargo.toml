@@ -3,6 +3,7 @@ name = "siphon-pbx-api"
 description = "HTTP API and embedded web UI of siphon-pbx"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true

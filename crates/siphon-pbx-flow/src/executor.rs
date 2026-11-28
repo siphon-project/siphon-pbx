@@ -1635,6 +1635,7 @@ impl CallExecutor {
     // ── moving through blocks ───────────────────────────────────────────────────────────────────
 
     /// Enter `current` and keep going through instant blocks until one waits or the call ends.
+    #[allow(clippy::too_many_lines)] // the one block-stepping loop; a match arm per block kind, split would hide the order
     fn run_from(
         &mut self,
         mut current: NodeId,

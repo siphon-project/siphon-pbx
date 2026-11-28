@@ -1341,6 +1341,7 @@ fn listed(value: &str) -> Option<Vec<String>> {
 impl Config {
     /// Read the configuration: the YAML file if one is given, then the environment on top.
     /// `lookup` reads an environment variable; the binary passes `std::env::var`.
+    #[allow(clippy::too_many_lines)] // one field per setting, each read, defaulted and checked in turn
     pub fn load(
         file: Option<&Path>,
         lookup: impl Fn(&str) -> Option<String>,

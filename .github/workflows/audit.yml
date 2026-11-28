@@ -11,6 +11,7 @@ on:
       - "**/Cargo.toml"
       - "Cargo.lock"
       - "deny.toml"
+      - "web/package-lock.json"
   workflow_dispatch:
 
 permissions:
@@ -29,3 +30,17 @@ jobs:
         run: cargo install cargo-deny --version 0.19.9 --locked
       - name: Check advisories
         run: cargo deny --all-features check advisories
+
+  # The same question for the web packages built into the binary: runtime packages only, because the build
+  # tools are not in what ships. `npm audit` reads the lockfile and installs nothing.
+  web-advisories:
+    name: npm audit (web, runtime packages)
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "22"
+      - name: Audit the lockfile
+        run: npm audit --omit=dev --package-lock-only
+        working-directory: web

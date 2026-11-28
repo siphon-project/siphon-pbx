@@ -864,6 +864,7 @@ fn check_go_to_flow(
     }
 }
 
+#[allow(clippy::too_many_lines)] // one match arm per block kind, each a short rule
 fn check_block(
     node: &NodeId,
     block: &Block,
