@@ -803,12 +803,17 @@ compared in constant time. Required once `SIPHON_PBX_XCAP_LISTEN` is set. An unr
 siphon-pbx at start.
 - Default: unset. Layers: base. Read by: siphon-pbx. On change: siphon-pbx restarts.
 
-### `SIPHON_PBX_XCAP_TLS_CERT_FILE` and `SIPHON_PBX_XCAP_TLS_KEY_FILE`
-A PEM certificate chain and its PEM private key. Both set, the XCAP listener speaks TLS (1.2 and 1.3, HTTP/1.1)
-and a plain-text client is refused; neither set, it speaks plain HTTP, as before. Either one without the other,
-or either without `SIPHON_PBX_XCAP_LISTEN`, is refused naming its variable. A file that is missing, is not PEM,
-or a key that does not go with the certificate stops siphon-pbx at start. The source and token checks apply with
-TLS on exactly as without it.
+### `SIPHON_PBX_XCAP_TLS_CERT_FILE`
+A PEM certificate chain for the XCAP listener. Set together with `SIPHON_PBX_XCAP_TLS_KEY_FILE`, the listener
+speaks TLS (1.2 and 1.3, HTTP/1.1) and a plain-text client is refused; neither set, it speaks plain HTTP, as
+before. One without the other, or either without `SIPHON_PBX_XCAP_LISTEN`, is refused naming its variable. A
+missing or non-PEM file stops siphon-pbx at start. The source and token checks apply with TLS on exactly as
+without it.
+- Default: unset. Layers: base. Read by: siphon-pbx. On change: siphon-pbx restarts.
+
+### `SIPHON_PBX_XCAP_TLS_KEY_FILE`
+The PEM private key for `SIPHON_PBX_XCAP_TLS_CERT_FILE`. Needed with it and refused without it. A missing or
+non-PEM file, or a key that does not go with the certificate, stops siphon-pbx at start.
 - Default: unset. Layers: base. Read by: siphon-pbx. On change: siphon-pbx restarts.
 
 ### `SIPHON_PBX_XCAP_TLS_CLIENT_CA_FILE`
