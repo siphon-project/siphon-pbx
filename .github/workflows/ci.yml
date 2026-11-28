@@ -20,7 +20,7 @@ env:
 
 # Where the jobs run is the repository variable CI_RUNS_ON (Settings, Secrets and variables, Actions,
 # Variables), read as JSON by every job's `runs-on`:
-#   unset                      the self-hosted lab runners, ["self-hosted","pbx-lab"]
+#   unset                      GitHub-hosted runners, "ubuntu-latest" (the repository is public: never self-hosted)
 #   "ubuntu-latest"            GitHub-hosted runners (the value is a JSON string, quotes included)
 # fromJSON turns either into what `runs-on` takes, a label list or a single label.
 #
@@ -35,7 +35,7 @@ env:
 jobs:
   fmt:
     name: rustfmt
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -55,7 +55,7 @@ jobs:
   # ends up enabled and meaningless. Lower the budget when a split removes one.
   file-size:
     name: file size
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Check production lines per source file
@@ -133,7 +133,7 @@ jobs:
   # resolves them as `up` would and starts nothing (test_compose_layers.py).
   script:
     name: sip script
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       # The remote-announcement test builds a shorter Ogg Opus with ffmpeg as its control. Installed only when
@@ -149,7 +149,7 @@ jobs:
 
   clippy:
     name: clippy (-D warnings)
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -165,7 +165,7 @@ jobs:
 
   test:
     name: test
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     # The storage and API tests run against a real Postgres, never a mock: the schema, the
     # migrations and every query are part of what is under test.
     services:
@@ -221,7 +221,7 @@ jobs:
 
   web:
     name: web (types, tests, build)
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     defaults:
       run:
         working-directory: web
@@ -239,7 +239,7 @@ jobs:
 
   docs:
     name: doc
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     env:
       RUSTDOCFLAGS: -D warnings
     steps:
@@ -256,7 +256,7 @@ jobs:
   # committed lockfile. RUSTUP_TOOLCHAIN outranks rust-toolchain.toml, which pins `stable`.
   minimum-rust:
     name: minimum rust
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Read rust-version from Cargo.toml
@@ -274,7 +274,7 @@ jobs:
 
   deny:
     name: cargo-deny (bans, licenses, sources)
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -307,7 +307,7 @@ jobs:
   advisories:
     name: cargo-deny advisories (informational)
     if: github.event_name == 'pull_request'
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -330,7 +330,7 @@ jobs:
   # UI is built into the binary rather than served beside it.
   sbom:
     name: SBOM (SPDX + CycloneDX)
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -371,7 +371,7 @@ jobs:
   # copy silently drifts and a target nobody fuzzes still reports green (siphon-rtp's fuzz-targets).
   fuzz-targets:
     name: enumerate fuzz targets
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     outputs:
       targets: ${{ steps.list.outputs.targets }}
     steps:
@@ -393,7 +393,7 @@ jobs:
 
   fuzz:
     name: fuzz (${{ matrix.target }}, 30s)
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     needs: [test, fuzz-targets]
     strategy:
       # One target's crash must not cancel the others: the point is to learn which readers are broken in a
@@ -431,7 +431,7 @@ jobs:
   # tag is the run's own so that on a runner that keeps its Docker between runs, runs never share one.
   image:
     name: siphon-pbx image
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -457,7 +457,7 @@ jobs:
   # that between them they run every scenario; a part that runs none of its own fails.
   telephony:
     name: telephony stack (siphon-sip, siphon-rtp, SIPp) ${{ matrix.part }}/3
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -498,7 +498,7 @@ jobs:
   # (a second TLS listener, a client certificate) and the telephony job proves the stack without it.
   teams:
     name: teams direct routing (fake Microsoft, SIPp)
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     timeout-minutes: 30
     needs: image
     steps:
@@ -521,7 +521,7 @@ jobs:
   # told about a handed-over caller.
   ims:
     name: ims application server (fake S-CSCF, SIPp)
-    runs-on: [self-hosted, pbx-lab]
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -537,7 +537,7 @@ jobs:
   # siphon-pbx serves. The script asserts the handshakes, the cookies and the redirect.
   tls:
     name: tls proxy (Caddy, on-demand certificates)
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     timeout-minutes: 45
     needs: image
     steps:
@@ -562,7 +562,7 @@ jobs:
   # asserts. Its own job because it builds an image with a browser in it.
   browser:
     name: browser phone (Chromium, JsSIP, WebRTC legs)
-    runs-on: [self-hosted, pbx-lab]
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -592,7 +592,7 @@ jobs:
   # carries the part so two of them on one runner share no containers.
   telephony-host:
     name: telephony stack (host namespace) ${{ matrix.part }}/3
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -631,7 +631,7 @@ jobs:
   # break. Its own job because it brings up two stacks, and the jobs above prove one.
   cluster:
     name: two nodes on one database (trunk ownership)
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     timeout-minutes: 45
     needs: image
     steps:
@@ -661,7 +661,7 @@ jobs:
   # with the registrar in memory, as the control.
   cluster-valkey:
     name: two nodes on one Valkey (registrar store)
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     timeout-minutes: 45
     needs: image
     steps:
@@ -700,7 +700,7 @@ jobs:
   # lockfile and installed with no install scripts; it runs here only and is never shipped.
   mcp-client:
     name: mcp endpoint (official client)
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     services:
       postgres:
         image: postgres:17
@@ -760,7 +760,7 @@ jobs:
         browser,
         mcp-client,
       ]
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     steps:
       - name: All jobs succeeded
         run: |

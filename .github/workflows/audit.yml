@@ -21,7 +21,7 @@ permissions:
 jobs:
   advisories:
     name: cargo-deny advisories
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -45,7 +45,7 @@ jobs:
   # tools are not in what ships. `npm audit` reads the lockfile and installs nothing.
   web-advisories:
     name: npm audit (web, runtime packages)
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6

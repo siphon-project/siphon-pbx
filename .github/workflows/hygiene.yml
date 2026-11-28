@@ -22,7 +22,7 @@ permissions:
 jobs:
   deny-list:
     name: no words from the deny list
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Scan tracked files
@@ -66,7 +66,7 @@ jobs:
   # provider is left out of the pattern: it is a kind of speech and language provider this product serves.
   no-stray-local-refs:
     name: no stray local-tooling references
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Scan tracked files
@@ -83,7 +83,7 @@ jobs:
   # action (`./`) is in this repository and needs no pin.
   pinned-actions:
     name: actions pinned by SHA
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pbx-lab"]') }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Every uses is a full commit SHA
