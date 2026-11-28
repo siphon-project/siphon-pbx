@@ -384,6 +384,12 @@ api_call GET /extensions/registrations |
   jq -e '[.[] | select(.number == "203") | .contacts[].source // ""] | any(test("transport=wss?"))' >/dev/null ||
   fail "extension 203 is not registered over WebSocket: $(api_call GET /extensions/registrations)"
 
+# SIPp stands in for the organisation's carrier delivering the call, so the carrier is configured: an extension is
+# rung directly only by its organisation's own phones and trunks, and a source nobody configured is a stranger
+# (see direct_dial_carrier in telephony.sh).
+direct_trunk="$(api_call POST /trunks '{"name": "Direct-dial carrier", "direction": "inbound", "host": "127.0.0.1",
+  "port": 5090, "transport": "udp", "authentication": "ip", "source_networks": ["127.0.0.1"]}' | jq -r .id)"
+[ -n "$direct_trunk" ] && [ "$direct_trunk" != null ] || fail "the direct-dial carrier trunk was not created"
 b_call_id="e2e-browser-callee-$run@example.invalid"
 docker run --rm --network "container:$netns" --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
   -sf /scenarios/invite_answered_media_uac.xml -i 127.0.0.1 -p 5091 -mi 127.0.0.1 -mp 6091 -s 203 \
@@ -427,6 +433,7 @@ record="$(call_record "$b_call_id")"
 jq -e '.direction == "inbound" and .final_code == 200' <<<"$record" >/dev/null ||
   fail "the call to the browser was kept as $record"
 docker rm --force "$browser_b" >/dev/null 2>&1 || true
+api_call DELETE "/trunks/$direct_trunk" >/dev/null
 printf 'b: the SIP caller rang the browser, which answered over WebRTC while the caller stayed on plain RTP\n'
 
 # ── c: a browser calls a voice bot ──────────────────────────────────────────────────────────────────────────
