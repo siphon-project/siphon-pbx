@@ -549,6 +549,20 @@ fn live_call_metrics(out: &mut String, live: &siphon_pbx_core::live_calls::LiveC
             .iter()
             .map(|(reason, count)| (*reason, *count)),
     );
+    metric(
+        out,
+        "siphon_pbx_web_calls_reconciled_total",
+        "counter",
+        "Web-call tokens this node released as lost because no live call answered to them.",
+        live.web_reconciled,
+    );
+    metric(
+        out,
+        "siphon_pbx_processes_sharing_node_id",
+        "gauge",
+        "Other running processes that have shared this one's SIPHON_PBX_NODE_ID for longer than a rolling upgrade takes to drain; 0 when none.",
+        live.processes_sharing_node_id,
+    );
     labelled(
         out,
         "siphon_pbx_call_final_responses_total",
@@ -808,5 +822,32 @@ mod tests {
                 "missing {line:?} in\n{out}"
             );
         }
+    }
+
+    #[test]
+    fn reconciled_web_calls_are_counted_and_zero_before_any_is() {
+        use siphon_pbx_core::live_calls::LiveCalls;
+        let live = LiveCalls::default();
+        let mut out = String::new();
+        live_call_metrics(&mut out, &live.snapshot());
+        assert!(
+            out.lines()
+                .any(|line| line == "siphon_pbx_web_calls_reconciled_total 0")
+        );
+        live.web_calls_reconciled(2);
+        live.web_calls_reconciled(1);
+        live.set_processes_sharing_node_id(2);
+        let mut out = String::new();
+        live_call_metrics(&mut out, &live.snapshot());
+        assert!(
+            out.lines()
+                .any(|line| line == "siphon_pbx_web_calls_reconciled_total 3"),
+            "{out}"
+        );
+        assert!(
+            out.lines()
+                .any(|line| line == "siphon_pbx_processes_sharing_node_id 2"),
+            "{out}"
+        );
     }
 }

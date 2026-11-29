@@ -1119,6 +1119,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 122,
         sql: include_str!("../migrations/0123_websocket_origins.sql"),
     },
+    // Expanding: the instance (process) that spent a web-call token, a new nullable column nothing older reads.
+    // `compatible_from` stays at 122.
+    Migration {
+        version: 124,
+        name: "web call instance",
+        compatible_from: 122,
+        sql: include_str!("../migrations/0124_web_call_instance.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

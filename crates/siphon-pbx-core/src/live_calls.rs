@@ -232,6 +232,8 @@ pub struct LiveCalls {
     responses: [AtomicU64; COUNTED_CODES.len() + 1],
     unsupported: [AtomicU64; COUNTED_COMMANDS.len() + 1],
     web_refused: [AtomicU64; WebCallRefusal::ALL.len()],
+    web_reconciled: AtomicU64,
+    sharing_node_id: AtomicU64,
 }
 
 /// The counters at one moment.
@@ -252,9 +254,23 @@ pub struct LiveCallsSnapshot {
     pub unsupported: Vec<(&'static str, u64)>,
     /// Calls presenting a web-call token that were refused or dropped, by reason.
     pub web_refused: Vec<(&'static str, u64)>,
+    /// Web-call tokens this node released because no live call answered to them.
+    pub web_reconciled: u64,
+    /// Other running processes that have shared this one's node id for longer than a rolling upgrade takes.
+    pub processes_sharing_node_id: u64,
 }
 
 impl LiveCalls {
+    /// How many other processes have shared this one's node id past the drain window (0 when none).
+    pub fn set_processes_sharing_node_id(&self, count: u64) {
+        self.sharing_node_id.store(count, Ordering::Relaxed);
+    }
+
+    /// `released` web-call tokens of this node were released as lost by the periodic reconcile.
+    pub fn web_calls_reconciled(&self, released: u64) {
+        self.web_reconciled.fetch_add(released, Ordering::Relaxed);
+    }
+
     /// A call presenting a web-call token was refused or dropped for `reason`.
     pub fn web_call_refused(&self, reason: WebCallRefusal) {
         if let Some(counter) = self.web_refused.get(reason.slot()) {
@@ -353,6 +369,8 @@ impl LiveCalls {
                 .zip(&self.web_refused)
                 .map(|(reason, counter)| (reason.label(), load(counter)))
                 .collect(),
+            web_reconciled: load(&self.web_reconciled),
+            processes_sharing_node_id: load(&self.sharing_node_id),
         }
     }
 }

@@ -124,6 +124,8 @@ struct Entry {
 /// The calls on this node. Cheap to share: one per process, handed to every call's actor and to the API.
 pub struct LiveCallRegistry {
     node: NodeId,
+    /// This process's row in `instances`, when it has one: what a spent web-call token records as its owner.
+    instance: Option<String>,
     index: Mutex<HashMap<String, Entry>>,
 }
 
@@ -141,8 +143,23 @@ impl LiveCallRegistry {
     pub fn new(node: NodeId) -> Self {
         Self {
             node,
+            instance: None,
             index: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// An empty registry for the calls of process `instance` (its id in the registry of running processes),
+    /// running as `node`.
+    pub fn for_instance(node: NodeId, instance: String) -> Self {
+        Self {
+            instance: Some(instance),
+            ..Self::new(node)
+        }
+    }
+
+    /// This process's instance id, when it has one.
+    pub fn instance(&self) -> Option<&str> {
+        self.instance.as_deref()
     }
 
     /// The node whose calls these are: what every snapshot published here names.
@@ -197,6 +214,11 @@ impl LiveCallRegistry {
     /// How many calls are registered, of every organisation.
     pub fn len(&self) -> usize {
         self.lock().len()
+    }
+
+    /// Whether a call with this Call-ID is registered, of any organisation.
+    pub fn contains(&self, id: &str) -> bool {
+        self.lock().contains_key(id)
     }
 
     /// Whether no call is registered.
@@ -326,6 +348,18 @@ mod tests {
         assert_eq!(registry.len(), 50);
         drop(guards);
         assert!(registry.is_empty(), "every ended call leaves the registry");
+    }
+
+    #[test]
+    fn a_registered_call_is_found_by_its_call_id_until_its_guard_drops() {
+        let registry = Arc::new(LiveCallRegistry::new(
+            NodeId::parse("pbx-a").expect("a node id"),
+        ));
+        let (guard, _requests) = registry.register(call("one", "org-a"));
+        assert!(registry.contains("one"));
+        assert!(!registry.contains("two"));
+        drop(guard);
+        assert!(!registry.contains("one"));
     }
 
     #[test]

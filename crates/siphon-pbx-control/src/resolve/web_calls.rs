@@ -66,6 +66,7 @@ impl DatabaseResolver {
         dialled: &str,
         source: CallSource<'_>,
         node: &siphon_pbx_core::instances::NodeId,
+        instance: Option<&str>,
         sip_call_id: &str,
         now: Timestamp,
     ) -> Result<WebCallVerdict, siphon_pbx_core::Error> {
@@ -89,6 +90,7 @@ impl DatabaseResolver {
             domain_tenant.as_ref(),
             dialled,
             node,
+            instance,
             sip_call_id,
             now,
         )

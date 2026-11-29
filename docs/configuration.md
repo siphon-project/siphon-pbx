@@ -78,7 +78,11 @@ It is recorded on the node's registry row and rendered as siphon-sip's `server.i
 the media engine holds and reattaches this node's calls under, so keep it stable. Blank counts as unset.
 - Default: `siphon-pbx`. Layers: base, telephony. Read by: siphon-pbx and init-telephony. On change:
   siphon-pbx restarts and siphon-sip re-render. Changing it on a running node orphans the calls the engine
-  holds under the old one.
+  holds under the old one. Two real nodes on one database must have distinct ids.
+  An upgrade in place may briefly run the old and the new release under one id, which is fine; when another
+  running process has shared this one's id for more than 15 minutes, siphon-pbx logs a warning naming this
+  variable every minute and `siphon_pbx_processes_sharing_node_id` is above zero. Web-call tokens are released
+  by process, so they do not depend on it.
 
 ### `SIPHON_PBX_CLUSTER_ADDRESS`
 The address the other nodes on one database reach this node at, as an IP address without a port. Recorded

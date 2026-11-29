@@ -12,8 +12,15 @@
 //! browser may try again, and nothing the organisation did not allow was spent.
 //!
 //! **What counts as up** is a `used` row. The live-calls count is therefore the table itself: a call that ends
-//! releases its row, a node that restarts releases its own (`lost`), and the leader releases the rows of a node
-//! that stopped beating (`node_lost`), so a crash cannot hold an organisation's limit for ever.
+//! releases its row (retrying a failed release), every process periodically releases the rows it owns that
+//! none of its live calls answers to ([`reconcile_unattended`], `lost`), and a row whose process is no longer
+//! running is released at the next process's startup and by the leader's sweep ([`reconcile_orphans`],
+//! [`sweep`]), so neither a crash nor a release that failed can hold an organisation's limit for ever.
+//!
+//! **A row belongs to a process, not to a node.** The old and the new release of an upgrade in place run side
+//! by side under one node id, so a node id cannot say whose call a row is. The spending process's instance id
+//! is recorded with the row, and a row is released when that process stops beating, never because another
+//! process shares its node id. A row spent by a release that recorded none is judged by its node id.
 
 use std::ops::RangeInclusive;
 use std::time::Duration;
@@ -482,8 +489,8 @@ pub enum Consumption {
     FlowDeleted,
 }
 
-/// Present `presented` for a call to `domain_tenant`'s domain, arriving on `node` with the browser's `Call-ID`
-/// `sip_call_id`, at `now`; `dialled` is the user part of the Request-URI.
+/// Present `presented` for a call to `domain_tenant`'s domain, arriving on `node` (process `instance`, the id
+/// of its row in `instances`, when it has one) with the browser's `Call-ID` `sip_call_id`, at `now`; `dialled` is the user part of the Request-URI.
 ///
 /// See the module documentation for the order, which is the guarantee. `domain_tenant` is the organisation
 /// whose SIP domain the INVITE was addressed to; `None` (a domain that is nobody's) is a wrong organisation.
@@ -493,6 +500,7 @@ pub async fn consume(
     domain_tenant: Option<&TenantId>,
     dialled: &str,
     node: &NodeId,
+    instance: Option<&str>,
     sip_call_id: &str,
     now: jiff::Timestamp,
 ) -> Result<Consumption> {
@@ -564,9 +572,16 @@ pub async fn consume(
     transaction
         .execute(
             "UPDATE web_call_tokens
-             SET state = 'used', used_at = $2, node_id = $3, sip_call_id = $4
+             SET state = 'used', used_at = $2, node_id = $3, sip_call_id = $4,
+                 instance_id = $5::text::uuid
              WHERE id = $1::text::uuid",
-            &[&id, &time::system_time(now), &node.as_str(), &sip_call_id],
+            &[
+                &id,
+                &time::system_time(now),
+                &node.as_str(),
+                &sip_call_id,
+                &instance,
+            ],
         )
         .await?;
     transaction.commit().await?;
@@ -624,26 +639,117 @@ pub async fn release(
     Ok(released > 0)
 }
 
-/// Release every call this node had up when it was last running: it has just started, so none of them has an
-/// actor. Returns how many.
-pub async fn reconcile_node(
-    database: &Database,
-    node: &NodeId,
-    now: jiff::Timestamp,
-) -> Result<u64> {
+/// The SQL condition that a `used` row's call has no running process behind it. A row that names its
+/// process (`instance_id`) is orphaned when that process is not a live member. A row from a release that did
+/// not record one is judged by its node id as it always was. **Never by the node id of a row that names its
+/// process**: the old and the new release of an upgrade in place share a node id, and the old one's calls are
+/// live.
+fn orphaned() -> String {
+    format!(
+        "((instance_id IS NOT NULL AND instance_id NOT IN ({}))
+          OR (instance_id IS NULL AND (node_id IS NULL OR node_id NOT IN ({}))))",
+        instances::live_instances(),
+        instances::live_nodes()
+    )
+}
+
+/// Release every `used` row whose process is no longer running, as `lost`. Run once at startup, before a
+/// call is taken: it releases what a predecessor that stopped or crashed left, and never a live process's,
+/// whatever its node id (a process still draining after an upgrade in place is a live one). A crashed
+/// predecessor stays a live member for the liveness window, so its rows are released by the leader's
+/// [`sweep`] once it stops. Returns how many.
+pub async fn reconcile_orphans(database: &Database, now: jiff::Timestamp) -> Result<u64> {
     let connection = database.get().await?;
     Ok(connection
         .execute(
-            "UPDATE web_call_tokens
-             SET state = 'released', released_at = $2, release_reason = $3
-             WHERE state = 'used' AND node_id = $1",
-            &[
-                &node.as_str(),
-                &time::system_time(now),
-                &Release::Lost.as_str(),
-            ],
+            &format!(
+                "UPDATE web_call_tokens
+                 SET state = 'released', released_at = $1, release_reason = $2
+                 WHERE state = 'used' AND {}",
+                orphaned()
+            ),
+            &[&time::system_time(now), &Release::Lost.as_str()],
         )
         .await?)
+}
+
+/// How long a `used` row is left alone by [`reconcile_unattended`]: a call spends its token and only then
+/// reaches its actor, which registers it in the node's live-call registry after loading its directory. A
+/// row younger than this may be a call still on its way there, so it is never judged. A minute is far more
+/// than that hand-over takes and is the period the reconcile runs at, so a call whose actor is gone holds
+/// its slot for at most two periods.
+pub const RECONCILE_GRACE: Duration = Duration::from_secs(60);
+
+/// A `used` row that [`reconcile_unattended`] released because no call on this node answers to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unattended {
+    /// The token's id.
+    pub id: String,
+    pub tenant: TenantId,
+    /// The browser's Call-ID the token was spent on, when one was kept.
+    pub sip_call_id: Option<String>,
+}
+
+/// Release, as `lost`, every web call of process `instance` whose token was spent at least `grace` before `now` and
+/// whose Call-ID `attended` says no live call on this node carries. What the end-of-call release could not
+/// do: a release that kept failing, or an actor that died before reaching it, leaves a `used` row on a node
+/// that is still beating, which the leader's sweep (a node that stopped beating) never touches.
+///
+/// **Race-safe in both directions.** A row younger than `grace` is never read, so a token consumed an
+/// instant ago, whose call has not reached the registry yet, is left alone. The release itself repeats
+/// the process, the state and the age in its `WHERE`, so a row that ended, was released by its own actor, or
+/// belongs to another process between the read and the write is not touched. `attended` is asked after the
+/// rows are read, so a call that registered in between counts as attended.
+pub async fn reconcile_unattended(
+    database: &Database,
+    instance: &str,
+    attended: impl Fn(&str) -> bool,
+    now: jiff::Timestamp,
+    grace: Duration,
+) -> Result<Vec<Unattended>> {
+    let cutoff = time::system_time(
+        now - jiff::SignedDuration::from_secs(i64::try_from(grace.as_secs()).unwrap_or(i64::MAX)),
+    );
+    let connection = database.get().await?;
+    let rows = connection
+        .query(
+            "SELECT id::text, tenant_id::text, sip_call_id FROM web_call_tokens
+             WHERE state = 'used' AND instance_id = $1::text::uuid
+               AND (used_at IS NULL OR used_at <= $2)",
+            &[&instance, &cutoff],
+        )
+        .await?;
+    let mut released = Vec::new();
+    for row in rows {
+        let id: String = row.get(0);
+        let sip_call_id: Option<String> = row.get(2);
+        if sip_call_id.as_deref().is_some_and(&attended) {
+            continue;
+        }
+        let done = connection
+            .execute(
+                "UPDATE web_call_tokens
+                 SET state = 'released', released_at = $2, release_reason = $3
+                 WHERE id = $1::text::uuid AND state = 'used' AND instance_id = $4::text::uuid
+                   AND (used_at IS NULL OR used_at <= $5)",
+                &[
+                    &id,
+                    &time::system_time(now),
+                    &Release::Lost.as_str(),
+                    &instance,
+                    &cutoff,
+                ],
+            )
+            .await?;
+        if done > 0 {
+            released.push(Unattended {
+                id,
+                tenant: TenantId::new(row.get::<_, String>(1)),
+                sip_call_id,
+            });
+        }
+    }
+    Ok(released)
 }
 
 /// What one sweep did.
@@ -655,7 +761,7 @@ pub struct Swept {
     pub deleted: u64,
 }
 
-/// One sweep, as the leader: release the tokens of calls on a node that is no longer a member, and delete
+/// One sweep, as the leader: release the tokens of calls whose process is no longer a member, and delete
 /// rows past [`RETENTION`]. `None` when this process does not lead.
 pub async fn sweep(
     database: &Database,
@@ -671,8 +777,8 @@ pub async fn sweep(
             &format!(
                 "UPDATE web_call_tokens
                  SET state = 'released', released_at = $1, release_reason = $2
-                 WHERE state = 'used' AND (node_id IS NULL OR node_id NOT IN ({}))",
-                instances::live_nodes()
+                 WHERE state = 'used' AND {}",
+                orphaned()
             ),
             &[&time::system_time(now), &Release::NodeLost.as_str()],
         )

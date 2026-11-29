@@ -881,8 +881,9 @@ async fn serve(
         cluster_address = ?registration.role.cluster_address,
         "registered this node"
     );
-    // The calls this node had up when it last stopped have no actor now: release them before a call is taken.
-    web_call_sweep::reconcile(&database, &registration.node).await;
+    // The web calls of processes that are no longer running have no actor now: release them before a call is
+    // taken. Never a running process's, even one sharing this node id while an upgrade drains.
+    web_call_sweep::reconcile(&database).await;
     // Claimed once now rather than at the first beat, so a node alone on its database leads from the
     // start. A lease a predecessor still holds (one that stopped without deregistering) is taken at the
     // first beat after it runs out; the sweeps wait for that rather than skipping a period.
@@ -1006,9 +1007,20 @@ async fn serve(
         config.cluster_address.map(|_| config.node_id.clone()),
     ));
     // The calls this node carries, registered by each call's actor and read by the API. One per process.
-    let live_call_registry = Arc::new(siphon_pbx_core::live_call_registry::LiveCallRegistry::new(
-        config.node_id.clone(),
-    ));
+    let live_call_registry = Arc::new(
+        siphon_pbx_core::live_call_registry::LiveCallRegistry::for_instance(
+            config.node_id.clone(),
+            registration.id.clone(),
+        ),
+    );
+    // This node's own web calls, checked against the calls above every minute: a token whose call is gone
+    // (its release failed, or its actor died) would otherwise hold its organisation's slot until a restart.
+    let web_call_reconciling = web_call_sweep::reconcile_periodically(
+        database.clone(),
+        registration.clone(),
+        Arc::clone(&live_call_registry),
+        Arc::clone(&live_calls),
+    );
     let voice_forwarding = config.cluster_address.map(|_| {
         Arc::new(siphon_pbx_core::session_forwarding::Forwarding::new(
             config.node_id.clone(),
@@ -1497,6 +1509,7 @@ async fn serve(
     }
     heartbeat.abort();
     web_call_sweeping.abort();
+    web_call_reconciling.abort();
     if let Some(owning_trunks) = owning_trunks {
         owning_trunks.abort();
     }

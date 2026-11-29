@@ -204,6 +204,7 @@ impl FlowResolver for FakeResolver {
         _dialled: &'a str,
         _source: crate::incoming::CallSource<'a>,
         _node: &'a siphon_pbx_core::instances::NodeId,
+        _instance: Option<&'a str>,
         _sip_call_id: &'a str,
         _now: jiff::Timestamp,
     ) -> crate::resolve::WebCallFuture<'a> {

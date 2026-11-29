@@ -197,6 +197,7 @@ async fn present(
         Some(domain),
         "web-call",
         &node(node_name),
+        None,
         sip_call_id,
         now,
     )
@@ -249,6 +250,7 @@ async fn exactly_one_of_two_concurrent_presenters_of_one_token_is_admitted() {
         Some(&world.office),
         "web-call",
         &node_a,
+        None,
         "call-1",
         at(1),
     );
@@ -258,6 +260,7 @@ async fn exactly_one_of_two_concurrent_presenters_of_one_token_is_admitted() {
         Some(&world.office),
         "web-call",
         &node_b,
+        None,
         "call-2",
         at(1),
     );
@@ -328,6 +331,7 @@ async fn a_token_presented_to_another_organisations_domain_is_refused_and_not_sp
         None,
         "web-call",
         &node("a"),
+        None,
         "call-2",
         at(1),
     )
@@ -413,6 +417,7 @@ async fn the_concurrent_limit_holds_across_nodes_taking_calls_at_the_same_moment
                 Some(&office),
                 "web-call",
                 &node(name),
+                None,
                 &format!("call-{index}"),
                 at(1),
             )
@@ -790,60 +795,6 @@ async fn the_sweep_releases_the_calls_of_a_node_that_stopped_beating_and_leaves_
 }
 
 #[tokio::test]
-async fn a_restart_releases_only_its_own_nodes_calls() {
-    let world = set_up().await;
-    let database = &world.test.database;
-    let mine = issued(&world, &world.office, &for_flow(&world.flow), at(0)).await;
-    let theirs = issued(&world, &world.office, &for_flow(&world.flow), at(0)).await;
-    present(
-        &world,
-        &mine.token,
-        &world.office,
-        "node-a",
-        "call-1",
-        at(1),
-    )
-    .await;
-    present(
-        &world,
-        &theirs.token,
-        &world.office,
-        "node-b",
-        "call-2",
-        at(1),
-    )
-    .await;
-    assert_eq!(
-        web_calls::reconcile_node(database, &node("node-a"), at(5))
-            .await
-            .unwrap(),
-        1
-    );
-    assert_eq!(
-        web_calls::read(database, &world.office, &mine.id, at(6))
-            .await
-            .unwrap()
-            .state,
-        State::Ended
-    );
-    assert_eq!(
-        web_calls::read(database, &world.office, &theirs.id, at(6))
-            .await
-            .unwrap()
-            .state,
-        State::InProgress
-    );
-    // Running it again finds nothing: the first already released it.
-    assert_eq!(
-        web_calls::reconcile_node(database, &node("node-a"), at(6))
-            .await
-            .unwrap(),
-        0
-    );
-    world.test.finish().await.expect("cleanup");
-}
-
-#[tokio::test]
 async fn retention_deletes_old_finished_and_expired_rows_and_keeps_recent_and_running_ones() {
     let world = set_up().await;
     let database = &world.test.database;
@@ -1112,5 +1063,389 @@ async fn a_token_resolved_to_the_default_flow_keeps_it_when_the_default_changes_
     assert_eq!(admitted(&first).flow.flow_id, world.flow);
     let second = present(&world, &later.token, &world.office, "a", "call-2", at(2)).await;
     assert_eq!(admitted(&second).flow.flow_id, other);
+    world.test.finish().await.expect("cleanup");
+}
+
+/// Spend a token of the office on `node_name`, as process `instance` when given, as call `sip_call_id` at
+/// `now`; its id.
+async fn up(
+    world: &World,
+    node_name: &str,
+    instance: Option<&str>,
+    sip_call_id: &str,
+    now: jiff::Timestamp,
+) -> String {
+    let token = issued(world, &world.office, &for_flow(&world.flow), now).await;
+    let consumption = web_calls::consume(
+        &world.test.database,
+        &token.token,
+        Some(&world.office),
+        "web-call",
+        &node(node_name),
+        instance,
+        sip_call_id,
+        now,
+    )
+    .await
+    .expect("consume");
+    assert_eq!(admitted(&consumption).id, token.id);
+    token.id
+}
+
+async fn state_of(world: &World, id: &str, now: jiff::Timestamp) -> State {
+    web_calls::read(&world.test.database, &world.office, id, now)
+        .await
+        .unwrap()
+        .state
+}
+
+async fn registered(world: &World, name: &str) -> instances::Registration {
+    instances::register(
+        &world.test.database,
+        &node(name),
+        &instances::Role::default(),
+        "test",
+        siphon_pbx_core::migrate::latest_version(),
+    )
+    .await
+    .expect("register")
+}
+
+/// Make `registration` look like a process that stopped beating a while ago.
+async fn stopped_beating(world: &World, registration: &instances::Registration) {
+    let connection = world.test.database.get().await.unwrap();
+    connection
+        .execute(
+            "UPDATE instances SET last_seen = now() - interval '5 minutes' WHERE id = $1::text::uuid",
+            &[&registration.id],
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn the_reconcile_releases_a_stale_row_of_this_process_and_leaves_a_live_one_another_processes_and_a_fresh_one()
+ {
+    let world = set_up().await;
+    let database = &world.test.database;
+    let this = registered(&world, "node-a").await;
+    let other = registered(&world, "node-a").await;
+    let stale = up(&world, "node-a", Some(&this.id), "call-stale", at(1)).await;
+    let live = up(&world, "node-a", Some(&this.id), "call-live", at(1)).await;
+    // Another process on the SAME node id, as in a rolling upgrade: its call is not in this one's registry.
+    let elsewhere = up(&world, "node-a", Some(&other.id), "call-elsewhere", at(1)).await;
+    // Spent 30 s before the reconcile: inside the grace, its call may not have reached the registry yet.
+    let fresh = up(&world, "node-a", Some(&this.id), "call-fresh", at(70)).await;
+    let attended = |sip_call_id: &str| sip_call_id == "call-live";
+
+    let released = web_calls::reconcile_unattended(
+        database,
+        &this.id,
+        attended,
+        at(100),
+        web_calls::RECONCILE_GRACE,
+    )
+    .await
+    .unwrap();
+
+    // The positive control: the stale row is released, as lost, and says which call it was.
+    assert_eq!(released.len(), 1, "{released:?}");
+    assert_eq!(released[0].id, stale);
+    assert_eq!(released[0].sip_call_id.as_deref(), Some("call-stale"));
+    assert_eq!(state_of(&world, &stale, at(101)).await, State::Ended);
+    // The negatives, each beside it.
+    assert_eq!(state_of(&world, &live, at(101)).await, State::InProgress);
+    assert_eq!(
+        state_of(&world, &elsewhere, at(101)).await,
+        State::InProgress
+    );
+    assert_eq!(state_of(&world, &fresh, at(101)).await, State::InProgress);
+    assert_eq!(
+        web_calls::live_count(database, &world.office)
+            .await
+            .unwrap(),
+        3
+    );
+    // Run again: nothing left to find.
+    assert!(
+        web_calls::reconcile_unattended(
+            database,
+            &this.id,
+            attended,
+            at(100),
+            web_calls::RECONCILE_GRACE
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
+    world.test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_row_is_judged_only_once_its_grace_has_passed_and_then_it_is_released() {
+    let world = set_up().await;
+    let database = &world.test.database;
+    let this = registered(&world, "node-a").await;
+    let spent = up(&world, "node-a", Some(&this.id), "call-new", at(100)).await;
+    let nobody = |_: &str| false;
+    // One second short of the grace: left alone, however plainly nothing attends it.
+    let early = web_calls::reconcile_unattended(
+        database,
+        &this.id,
+        nobody,
+        at(159),
+        web_calls::RECONCILE_GRACE,
+    )
+    .await
+    .unwrap();
+    assert!(early.is_empty(), "{early:?}");
+    assert_eq!(state_of(&world, &spent, at(159)).await, State::InProgress);
+    // Exactly the grace after it was spent: judged, and released.
+    let due = web_calls::reconcile_unattended(
+        database,
+        &this.id,
+        nobody,
+        at(160),
+        web_calls::RECONCILE_GRACE,
+    )
+    .await
+    .unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(state_of(&world, &spent, at(160)).await, State::Ended);
+    world.test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_released_slot_lets_the_organisation_take_a_call_it_was_refused() {
+    let world = set_up().await;
+    let database = &world.test.database;
+    let this = registered(&world, "node-a").await;
+    web_calls::set_limits(
+        database,
+        &world.office,
+        Limits {
+            concurrent: 1,
+            per_minute: 20,
+        },
+    )
+    .await
+    .unwrap();
+    up(&world, "node-a", Some(&this.id), "call-held", at(1)).await;
+    let waiting = issued(&world, &world.office, &for_flow(&world.flow), at(2)).await;
+    assert!(matches!(
+        present(
+            &world,
+            &waiting.token,
+            &world.office,
+            "node-a",
+            "call-2",
+            at(3)
+        )
+        .await,
+        Consumption::OverLimit { .. }
+    ));
+    web_calls::reconcile_unattended(
+        database,
+        &this.id,
+        |_: &str| false,
+        at(100),
+        web_calls::RECONCILE_GRACE,
+    )
+    .await
+    .unwrap();
+    let again = issued(&world, &world.office, &for_flow(&world.flow), at(101)).await;
+    assert!(matches!(
+        present(
+            &world,
+            &again.token,
+            &world.office,
+            "node-a",
+            "call-3",
+            at(102)
+        )
+        .await,
+        Consumption::Admitted(_)
+    ));
+    world.test.finish().await.expect("cleanup");
+}
+
+/// **A rolling upgrade: the old and the new release run on one node id.** The new process's startup reconcile
+/// and its periodic reconcile must leave the old process's live call alone, however long it has been up.
+#[tokio::test]
+async fn a_new_process_on_the_same_node_id_never_releases_the_old_ones_live_call() {
+    let world = set_up().await;
+    let database = &world.test.database;
+    let old = registered(&world, "node-a").await;
+    let old_call = up(&world, "node-a", Some(&old.id), "old-call", at(1)).await;
+    // A row from a release that recorded no process, on the same live node, is the old release's too.
+    let legacy_call = up(&world, "node-a", None, "legacy-call", at(1)).await;
+    let new = registered(&world, "node-a").await;
+    let new_stale = up(&world, "node-a", Some(&new.id), "new-stale", at(1)).await;
+
+    // The new process starts: its startup reconcile frees only what no running process owns.
+    assert_eq!(
+        web_calls::reconcile_orphans(database, at(500))
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        state_of(&world, &old_call, at(501)).await,
+        State::InProgress
+    );
+    assert_eq!(
+        state_of(&world, &legacy_call, at(501)).await,
+        State::InProgress
+    );
+    // Minutes later its periodic reconcile, whose registry holds none of the old process's calls.
+    let released = web_calls::reconcile_unattended(
+        database,
+        &new.id,
+        |_: &str| false,
+        at(500),
+        web_calls::RECONCILE_GRACE,
+    )
+    .await
+    .unwrap();
+    // The positive control: it does release its own stale call, and only that.
+    assert_eq!(released.len(), 1, "{released:?}");
+    assert_eq!(released[0].id, new_stale);
+    assert_eq!(
+        state_of(&world, &old_call, at(501)).await,
+        State::InProgress
+    );
+    assert_eq!(
+        state_of(&world, &legacy_call, at(501)).await,
+        State::InProgress
+    );
+    world.test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_crashed_process_s_token_is_released_once_it_stops_beating_and_not_before() {
+    let world = set_up().await;
+    let database = &world.test.database;
+    let crashed = registered(&world, "node-a").await;
+    let call = up(&world, "node-a", Some(&crashed.id), "call-1", at(1)).await;
+    let leading = a_live_leader(&world, "node-b").await;
+    // Still inside its liveness window: neither the startup reconcile nor the sweep may take it.
+    assert_eq!(
+        web_calls::reconcile_orphans(database, at(10))
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        web_calls::sweep(database, &leading, at(10))
+            .await
+            .unwrap()
+            .unwrap()
+            .released,
+        0
+    );
+    assert_eq!(state_of(&world, &call, at(11)).await, State::InProgress);
+    // Its heartbeat stops: the next start, and the sweep, free it.
+    stopped_beating(&world, &crashed).await;
+    assert_eq!(
+        web_calls::sweep(database, &leading, at(20))
+            .await
+            .unwrap()
+            .unwrap()
+            .released,
+        1
+    );
+    assert_eq!(state_of(&world, &call, at(21)).await, State::Ended);
+    let second = up(&world, "node-a", Some(&crashed.id), "call-2", at(30)).await;
+    assert_eq!(
+        web_calls::reconcile_orphans(database, at(31))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(state_of(&world, &second, at(32)).await, State::Ended);
+    world.test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_old_process_stopping_later_has_its_own_tokens_released_by_the_sweep_and_the_new_ones_kept()
+ {
+    let world = set_up().await;
+    let database = &world.test.database;
+    let old = registered(&world, "node-a").await;
+    let new = registered(&world, "node-a").await;
+    let leading = a_live_leader(&world, "node-b").await;
+    let old_call = up(&world, "node-a", Some(&old.id), "old-call", at(1)).await;
+    let new_call = up(&world, "node-a", Some(&new.id), "new-call", at(1)).await;
+    // The old release finishes draining and leaves cleanly (its registration is removed), still holding a call
+    // whose release failed.
+    instances::deregister(database, &old).await.unwrap();
+    let swept = web_calls::sweep(database, &leading, at(20))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(swept.released, 1);
+    assert_eq!(state_of(&world, &old_call, at(21)).await, State::Ended);
+    // The new process shares its node id with nobody now, and its call stands.
+    assert_eq!(state_of(&world, &new_call, at(21)).await, State::InProgress);
+    assert_eq!(instances::sharing_node_id(database, &new).await.unwrap(), 0);
+    world.test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn processes_sharing_a_node_id_are_counted_only_while_the_other_is_beating() {
+    let world = set_up().await;
+    let database = &world.test.database;
+    let alone = registered(&world, NodeId::DEFAULT).await;
+    // A node alone on the default id shares it with nobody, and starts as it always did.
+    assert_eq!(
+        instances::sharing_node_id(database, &alone).await.unwrap(),
+        0
+    );
+    let upgrading = registered(&world, NodeId::DEFAULT).await;
+    let neighbour = registered(&world, "node-b").await;
+    assert_eq!(
+        instances::sharing_node_id(database, &alone).await.unwrap(),
+        1
+    );
+    assert_eq!(
+        instances::sharing_node_id(database, &upgrading)
+            .await
+            .unwrap(),
+        1
+    );
+    // A different node id is not sharing.
+    assert_eq!(
+        instances::sharing_node_id(database, &neighbour)
+            .await
+            .unwrap(),
+        0
+    );
+    // Once the other stops beating it no longer counts.
+    stopped_beating(&world, &upgrading).await;
+    assert_eq!(
+        instances::sharing_node_id(database, &alone).await.unwrap(),
+        0
+    );
+    world.test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_warning_and_gauge_appear_for_a_shared_node_id_only_past_the_drain_window() {
+    let world = set_up().await;
+    let database = &world.test.database;
+    let first = registered(&world, "node-a").await;
+    let _second = registered(&world, "node-a").await;
+    let window = i64::try_from(instances::SHARING_DRAIN_WINDOW.as_secs()).unwrap();
+    let mut watch = instances::SharedNodeIdWatch::default();
+    let sharing = instances::sharing_node_id(database, &first).await.unwrap();
+    assert_eq!(sharing, 1);
+    assert_eq!(
+        watch.observe(sharing, at(0)),
+        0,
+        "an upgrade has just begun"
+    );
+    assert_eq!(watch.observe(sharing, at(window - 1)), 0);
+    assert_eq!(watch.observe(sharing, at(window)), 1, "two nodes on one id");
     world.test.finish().await.expect("cleanup");
 }

@@ -20,7 +20,9 @@
 //! | the database failed | `503` |
 //!
 //! Every one is counted on `siphon_pbx_web_calls_refused_total{reason}`. The token is released when the call's
-//! actor ends, whatever way it ends.
+//! actor ends, whatever way it ends, and a release that fails is retried ([`RELEASE_BACKOFF`]).
+
+use std::time::Duration;
 
 use siphon_pbx_core::live_calls::WebCallRefusal;
 use tokio::sync::mpsc;
@@ -58,6 +60,48 @@ fn reason_of_gate(gate: &Resolution) -> WebCallRefusal {
     }
 }
 
+/// The waits between the attempts to release a token when its call ends: three attempts over four seconds.
+pub const RELEASE_BACKOFF: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(3)];
+
+/// Run `attempt` until it succeeds, waiting `backoff[n]` after the `n`th failure: `backoff.len() + 1`
+/// attempts in all. `Ok` carries the attempts it took; `Err` carries the last error and the attempts made.
+/// A failure that is retried is logged with the call's context at `warn`, so a transient fault leaves a trace
+/// without being an error; the caller logs the final one.
+pub async fn release_with_retry<F, Fut>(
+    mut attempt: F,
+    backoff: &[Duration],
+    sip_call_id: &str,
+    web_call_id: &str,
+) -> Result<u32, (siphon_pbx_core::Error, u32)>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), siphon_pbx_core::Error>>,
+{
+    let mut attempts = 0u32;
+    loop {
+        attempts += 1;
+        match attempt().await {
+            Ok(()) => return Ok(attempts),
+            Err(error) => {
+                let Some(wait) = usize::try_from(attempts - 1)
+                    .ok()
+                    .and_then(|index| backoff.get(index))
+                else {
+                    return Err((error, attempts));
+                };
+                tracing::warn!(
+                    sip_call_id,
+                    web_call = web_call_id,
+                    attempts,
+                    %error,
+                    "a web call's token could not be released; trying again"
+                );
+                tokio::time::sleep(*wait).await;
+            }
+        }
+    }
+}
+
 /// Serve the call presenting `token`: spend it into the flow it names and run that flow, or refuse the call.
 /// Every call is answered, or dropped on purpose, and a token spent is released when this returns.
 pub async fn serve(
@@ -81,6 +125,7 @@ pub async fn serve(
             &dialled,
             handover.call.source(),
             services.live_calls.node(),
+            services.live_calls.instance(),
             &sip_call_id,
             started_at,
         )
@@ -141,17 +186,27 @@ pub async fn serve(
         None,
     )
     .await;
-    if let Err(error) = services
-        .resolver
-        .release_web_call(&web_call_id, services.clock.now())
-        .await
-    {
-        // The leader's sweep releases it once this node is gone; until then the organisation's count is high.
+    // Still this call's own task, so a slow database holds up nothing else. Without the retry a release that
+    // failed once held the organisation's slot until this node restarted: the leader's sweep only releases
+    // the calls of a node that stopped beating, and the node's own reconcile catches what this gives up on.
+    let released = release_with_retry(
+        || {
+            services
+                .resolver
+                .release_web_call(&web_call_id, services.clock.now())
+        },
+        &RELEASE_BACKOFF,
+        &sip_call_id,
+        &web_call_id,
+    )
+    .await;
+    if let Err((error, attempts)) = released {
         tracing::error!(
             sip_call_id,
             web_call = web_call_id,
+            attempts,
             %error,
-            "a web call's token could not be released when its call ended"
+            "a web call's token could not be released when its call ended; this node's next reconcile releases it"
         );
     }
     summary
@@ -186,6 +241,64 @@ async fn refused(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn fails_first(times: u32, calls: &AtomicU32) -> Result<(), siphon_pbx_core::Error> {
+        if calls.fetch_add(1, Ordering::SeqCst) < times {
+            Err(siphon_pbx_core::Error::NotFound("injected"))
+        } else {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_release_that_fails_twice_succeeds_on_the_third_attempt_after_the_planned_waits() {
+        let calls = AtomicU32::new(0);
+        let started = tokio::time::Instant::now();
+        let result = release_with_retry(
+            || std::future::ready(fails_first(2, &calls)),
+            &RELEASE_BACKOFF,
+            "call",
+            "token",
+        )
+        .await;
+        assert_eq!(result.ok(), Some(3));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(started.elapsed(), Duration::from_secs(4));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_release_that_succeeds_at_once_is_not_repeated_or_waited_for() {
+        let calls = AtomicU32::new(0);
+        let started = tokio::time::Instant::now();
+        let result = release_with_retry(
+            || std::future::ready(fails_first(0, &calls)),
+            &RELEASE_BACKOFF,
+            "call",
+            "token",
+        )
+        .await;
+        assert_eq!(result.ok(), Some(1));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_release_that_never_succeeds_gives_up_after_three_attempts_with_the_last_error() {
+        let calls = AtomicU32::new(0);
+        let result = release_with_retry(
+            || std::future::ready(fails_first(u32::MAX, &calls)),
+            &RELEASE_BACKOFF,
+            "call",
+            "token",
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err((siphon_pbx_core::Error::NotFound("injected"), 3))
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
 
     #[test]
     fn each_refusal_is_answered_as_the_table_says_and_an_unknown_token_is_not_answered_at_all() {

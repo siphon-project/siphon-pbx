@@ -689,7 +689,7 @@ pub trait FlowResolver: LiveFlows {
     ) -> ResolveFuture<'a>;
     /// What a call presenting the web-call token `token` is: spent into a flow, or refused. `domain` is the
     /// Request-URI's host (which organisation the browser says it is calling), `dialled` its user part, and
-    /// `node` and `sip_call_id` are written on the token when it is spent.
+    /// `node`, `instance` (the spending process) and `sip_call_id` are written on the token when it is spent.
     ///
     /// The organisation-disabled, geo and access-rule checks apply as they do to a number's call, **before**
     /// the token is spent, and for the organisation the token was issued to. A refused call spends nothing.
@@ -701,6 +701,7 @@ pub trait FlowResolver: LiveFlows {
         dialled: &'a str,
         source: CallSource<'a>,
         node: &'a siphon_pbx_core::instances::NodeId,
+        instance: Option<&'a str>,
         sip_call_id: &'a str,
         now: Timestamp,
     ) -> WebCallFuture<'a>;
@@ -1884,10 +1885,20 @@ impl FlowResolver for DatabaseResolver {
         dialled: &'a str,
         source: CallSource<'a>,
         node: &'a siphon_pbx_core::instances::NodeId,
+        instance: Option<&'a str>,
         sip_call_id: &'a str,
         now: Timestamp,
     ) -> WebCallFuture<'a> {
-        Box::pin(self.web_call_verdict(token, domain, dialled, source, node, sip_call_id, now))
+        Box::pin(self.web_call_verdict(
+            token,
+            domain,
+            dialled,
+            source,
+            node,
+            instance,
+            sip_call_id,
+            now,
+        ))
     }
 
     fn release_web_call<'a>(&'a self, id: &'a str, now: Timestamp) -> ReleaseFuture<'a> {

@@ -1403,6 +1403,16 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A web call's token is released even when the first release fails, and by process rather than by node id.** The
+  release at the end of a call is retried (three attempts over four seconds), and every process reconciles its own
+  `used` tokens each minute against its live calls, releasing as lost any no call answers to once 60 s have passed
+  since the token was spent (`siphon_pbx_web_calls_reconciled_total`). Before, a failed release held an
+  organisation's concurrent web-call slot until the node restarted. A spent token now records the process that
+  spent it (migration 0124), and startup and the leader's sweep release only the tokens of processes that have
+  stopped, so the new release of an upgrade in place no longer releases the old release's live web calls when
+  they share a node id. Two processes sharing a node id for more than 15 minutes are reported with a warning and
+  `siphon_pbx_processes_sharing_node_id`.
+
 - **A Transcribe step after a Record step no longer starts a second recording.** The step asked the media engine
   for every attachment the call had, the recording included, so a flow that recorded and then transcribed wrote the
   same audio to two files, kept one part under the wrong position and logged `call_recordings_pkey`, losing the

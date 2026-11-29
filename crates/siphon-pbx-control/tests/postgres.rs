@@ -6703,6 +6703,7 @@ mod web_call_tokens {
                 "web-call",
                 arriving_from(source),
                 &node,
+                None,
                 "browser-call-id",
                 now(),
             )
@@ -6923,6 +6924,77 @@ mod web_call_tokens {
         );
         test.finish().await.expect("cleanup");
     }
+
+    /// **A release that fails in transit is retried, and the slot comes back.** The first two attempts fail
+    /// (injected), the third reaches the database: the organisation's slot is free again. The control
+    /// beside it: while the release keeps failing the slot stays held, and a release that gives up leaves
+    /// the row for the node's reconcile.
+    #[tokio::test]
+    async fn a_release_that_fails_twice_is_retried_and_frees_the_slot() {
+        let (test, tenant, operator) = set_up().await;
+        let database = &test.database;
+        let resolver = a_resolver(database);
+        let flow =
+            publish_claiming(database, &operator, &tenant, "Web line", Inbound::default()).await;
+        let token = a_token(database, &tenant, &flow).await;
+        let up = admitted(
+            &present(&resolver, &token, Some("office.test"), BROWSER).await,
+            &tenant,
+        );
+        let backoff = [
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_millis(10),
+        ];
+
+        let failures = std::sync::atomic::AtomicU32::new(0);
+        let gives_up = siphon_pbx_control::web_call::release_with_retry(
+            || async {
+                failures.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(siphon_pbx_core::Error::NotFound("injected"))
+            },
+            &backoff,
+            "browser-call-id",
+            &up,
+        )
+        .await;
+        assert!(gives_up.is_err());
+        assert_eq!(failures.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(
+            web_calls::live_count(database, &tenant)
+                .await
+                .expect("count"),
+            1,
+            "a release that never got through holds the slot"
+        );
+
+        let attempts = std::sync::atomic::AtomicU32::new(0);
+        let result = siphon_pbx_control::web_call::release_with_retry(
+            || {
+                let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let resolver = &resolver;
+                let up = up.clone();
+                async move {
+                    if attempt < 2 {
+                        Err(siphon_pbx_core::Error::NotFound("injected"))
+                    } else {
+                        resolver.release_web_call(&up, now()).await
+                    }
+                }
+            },
+            &backoff,
+            "browser-call-id",
+            &up,
+        )
+        .await;
+        assert_eq!(result.ok(), Some(3));
+        assert_eq!(
+            web_calls::live_count(database, &tenant)
+                .await
+                .expect("count"),
+            0
+        );
+        test.finish().await.expect("cleanup");
+    }
 }
 
 // ── a WebSocket stranger reaches no flow ───────────────────────────────────────────────────────────────────
@@ -7089,6 +7161,7 @@ mod websocket_strangers {
                 "web-call",
                 arriving_from(source),
                 &instances::NodeId::default(),
+                None,
                 "browser-call-id",
                 now(),
             )

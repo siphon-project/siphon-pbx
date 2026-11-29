@@ -248,6 +248,65 @@ pub async fn live_turn_uris(database: &Database) -> Result<Vec<Vec<String>>> {
     Ok(rows.iter().map(|row| row.get(0)).collect())
 }
 
+/// How long another process may beat under this one's node id before it is reported: the longest a rolling
+/// upgrade is expected to take to drain the old release's calls. The old and the new release share a node id
+/// while that happens, which is supported; two real nodes on one id would stay past this.
+pub const SHARING_DRAIN_WINDOW: Duration = Duration::from_secs(15 * 60);
+
+/// How many other processes are beating under this registration's node id right now: different instance id,
+/// heartbeat inside [`INSTANCE_LIVENESS`]. A rolling upgrade has one for as long as the old release drains; a
+/// crashed predecessor's row counts until it ages out, which the drain window outlasts.
+pub async fn sharing_node_id(database: &Database, registration: &Registration) -> Result<usize> {
+    let connection = database.get().await?;
+    let row = connection
+        .query_one(
+            &format!(
+                "SELECT count(*) FROM instances
+                 WHERE instances.node_id = $1 AND instances.id <> $2::text::uuid AND {}",
+                is_live("instances")
+            ),
+            &[&registration.node.as_str(), &registration.id],
+        )
+        .await?;
+    Ok(usize::try_from(row.get::<_, i64>(0)).unwrap_or(usize::MAX))
+}
+
+/// Decides when processes sharing a node id are worth shouting about: only once some have been seen
+/// continuously for [`SHARING_DRAIN_WINDOW`]. Time is passed in, so it is deterministic under test.
+#[derive(Debug, Default)]
+pub struct SharedNodeIdWatch {
+    since: Option<jiff::Timestamp>,
+}
+
+impl SharedNodeIdWatch {
+    /// Note that `sharing` other processes were seen at `now`. Returns how many to report: `sharing` once
+    /// they have been there for the whole window, otherwise 0 (a rolling upgrade clearing itself).
+    pub fn observe(&mut self, sharing: usize, now: jiff::Timestamp) -> usize {
+        if sharing == 0 {
+            self.since = None;
+            return 0;
+        }
+        let since = *self.since.get_or_insert(now);
+        let window = jiff::SignedDuration::from_secs(
+            i64::try_from(SHARING_DRAIN_WINDOW.as_secs()).unwrap_or(i64::MAX),
+        );
+        if now.duration_since(since) >= window {
+            sharing
+        } else {
+            0
+        }
+    }
+}
+
+/// A subquery naming the id of every live instance (process), for a query that keeps only what a running
+/// process owns: `... WHERE instance_id IN (<this>)`. By the same rule as [`live_nodes`].
+pub fn live_instances() -> String {
+    format!(
+        "SELECT member.id FROM instances AS member WHERE {}",
+        is_live("member")
+    )
+}
+
 /// Remove this process's registration, on a clean shutdown. The leader lease, when this process holds
 /// it, goes with the row, so another node takes over at its next beat rather than after the lease runs out.
 pub async fn deregister(database: &Database, registration: &Registration) -> Result<()> {
@@ -398,6 +457,47 @@ mod tests {
                 "{bad:?} must be refused"
             );
         }
+    }
+
+    fn at(seconds: i64) -> jiff::Timestamp {
+        "2026-11-29T09:00:00Z"
+            .parse::<jiff::Timestamp>()
+            .expect("a timestamp")
+            + jiff::SignedDuration::from_secs(seconds)
+    }
+
+    #[test]
+    fn sharing_is_reported_only_once_it_has_outlasted_the_drain_window() {
+        let window = i64::try_from(SHARING_DRAIN_WINDOW.as_secs()).expect("fits");
+        let mut watch = SharedNodeIdWatch::default();
+        assert_eq!(watch.observe(1, at(0)), 0, "just seen: an upgrade starting");
+        assert_eq!(
+            watch.observe(1, at(window - 1)),
+            0,
+            "still inside the window"
+        );
+        // The positive control: the same sighting, one second later.
+        assert_eq!(watch.observe(1, at(window)), 1);
+        assert_eq!(watch.observe(2, at(window + 60)), 2);
+    }
+
+    #[test]
+    fn a_sharing_that_clears_starts_its_window_again() {
+        let window = i64::try_from(SHARING_DRAIN_WINDOW.as_secs()).expect("fits");
+        let mut watch = SharedNodeIdWatch::default();
+        assert_eq!(watch.observe(1, at(0)), 0);
+        assert_eq!(watch.observe(0, at(window - 10)), 0, "the upgrade drained");
+        assert_eq!(
+            watch.observe(1, at(window + 10)),
+            0,
+            "a new one starts afresh"
+        );
+        assert_eq!(watch.observe(1, at(2 * window + 10)), 1);
+    }
+
+    #[test]
+    fn the_drain_window_is_far_longer_than_the_liveness_window() {
+        assert!(SHARING_DRAIN_WINDOW > INSTANCE_LIVENESS * 10);
     }
 
     #[test]

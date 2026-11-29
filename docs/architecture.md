@@ -940,6 +940,9 @@ database until the old one has finished the calls it holds.
   readiness probe times out without naming the other node. Upgrade by stopping siphon-pbx on the other
   nodes first (their calls drain first if they are stopped gracefully), or upgrade every node before
   expecting any of them to answer.
+- **They may share a node id, and web calls do not mind.** A web call's token belongs to the process that spent
+  it, so the new release's startup and reconcile never release the old release's live web calls. See the web-call
+  token lifecycle.
 - **Why not restart and resync.** The control plane hands a reconnecting controller its calls back,
   but not where each call was: which menu it was in, how long it had been queued. Finishing those
   calls in the old process is the only way to keep them whole.
@@ -1865,9 +1868,23 @@ route) and hands it to the page, which opens a WebSocket to the organisation's h
   nothing reserved for one (a call out, a feature code, a transfer or a pickup) is open to it. The calls row keeps
   `web_call_id` and `web_call_marker`, `sip_call_id` is the browser's own Call-ID, and a voice bot's brief carries
   `web_call {id, marker}` at its top level, beside `context` (`CONTEXT_VERSION` stays 1: an added optional field).
-- **A token is released when the actor ends**, whatever the way, so the concurrency count falls. A node that
-  restarts releases the calls it was carrying (`lost`) before taking another, and the leader's sweep releases those
-  of a node that stopped beating (`node_lost`) and deletes rows a week past their end or expiry.
+- **A token is released when the actor ends**, whatever the way, so the concurrency count falls. The release is
+  retried (three attempts over four seconds, in the call's own task) and logs an error with the token and Call-ID
+  only when all three fail. What the actor cannot release is caught three ways, **all by process, never by node
+  id**: a spent token records the instance id of the process that spent it (`web_call_tokens.instance_id`, the
+  process's own row in `instances`), beside the node id kept for display. Each process, each minute, releases its
+  own `used` rows that no call in its live-call registry answers to (`lost`, counted on
+  `siphon_pbx_web_calls_reconciled_total`), skipping any row spent less than 60 s ago, which is the time a call
+  needs to get from consuming its token to registering. A starting process, and the leader's sweep, release the
+  rows whose process is no longer a live member (`lost` at startup, `node_lost` in the sweep), which for a
+  crashed process is once its heartbeat has stopped for the liveness window. A row spent by a release that
+  recorded no instance is judged by its node id, as before. Because of this, the old and the new release of a
+  rolling upgrade can share a node id without the new one releasing the old one's live calls.
+- **A node id is still one node's identity** at the media engine and in the registrar, so two real nodes need
+  distinct `SIPHON_PBX_NODE_ID` values. Sharing is allowed (an upgrade in place does it while the old release
+  drains) but a process that has had another beating under its node id for longer than 15 minutes logs a
+  warning naming `SIPHON_PBX_NODE_ID` every minute and sets `siphon_pbx_processes_sharing_node_id`; a rolling
+  upgrade drains and clears it, two misconfigured nodes would not.
 - **Over WebSocket, only a registered browser or a valid token reaches a flow-claimed number.** A browser that has
   not registered and presents no token is a stranger there, and is dropped like any other source with no
   relationship to an organisation. Carriers over UDP, TCP and TLS are unchanged: a DID is still theirs to call.
