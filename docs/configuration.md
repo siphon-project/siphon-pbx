@@ -714,6 +714,12 @@ in `SIPHON_PBX_SIP_TLS_LISTEN`.
 - Default: `5061`; `5062` in tls-host. Layers: tls-host. Read by: caddy (the rendered Caddyfile). On change:
   caddy restarts.
 
+### `SIPHON_PBX_TURN_TLS_UPSTREAM`
+Where Caddy forwards the decrypted `turns:` stream: siphon-rtp's TURN TCP listener. A placeholder in the render, expanded
+from Caddy's own environment, and only rendered when `SIPHON_PBX_TURN_TLS_HOSTNAME` is set.
+- Default: `siphon-pbx:3478`; `<SIPHON_PBX_SIP_ADDRESS>:3478` in turns-host. Layers: turns-host. Read by: caddy (the
+  rendered Caddyfile). On change: caddy restarts.
+
 ### `SIPHON_PBX_SIP_WS_UPSTREAM_PORT`
 The port of siphon-sip's WebSocket listener Caddy proxies a browser's upgrade on `/sip` to. It must match
 the port in `SIPHON_PBX_SIP_WS_LISTEN`.
@@ -750,7 +756,7 @@ layer starts it (`--turn-udp` and `--turn-tcp` on 3478, never `--turn-permit-pri
 the secret and the URIs; each node writes its URIs into the instance registry with its heartbeat, and a signed-in
 user's `GET /api/v1/webrtc/ice-servers` answers one `ice_servers` entry per distinct set of live nodes' URIs,
 under a credential `<expiry>:m-<user id>` good for `SIPHON_PBX_TURN_CREDENTIAL_TTL_SECS`. Without a relay the
-list is empty. `turns:` on 443 through the TLS proxy is not part of it.
+list is empty. `turns:` on 443 through the TLS proxy is `SIPHON_PBX_TURN_TLS`'s, below.
 
 ### `SIPHON_PBX_TURN_URIS`
 The URIs a browser reaches this node's relay at, comma-separated: `stun:`, `turn:` or `turns:`, a host, an
@@ -758,6 +764,18 @@ optional port and an optional `?transport=udp` or `?transport=tcp`. In YAML a li
 `SIPHON_PBX_TURN_SECRET_FILE`. Blank is unset.
 - Default: unset; in turn, the relay on `SIPHON_PBX_SIP_ADDRESS` and `SIPHON_PBX_TURN_PORT`, over UDP and over
   TCP. Layers: turn. Read by: siphon-pbx. On change: siphon-pbx restarts.
+
+### `SIPHON_PBX_TURN_TLS`
+`true` serves `turns:` (TURN over TLS) on every organisation's own host, on the port its WebSocket address uses (443):
+a browser is handed `turns:<the host it opened /sip on>:443?transport=tcp`, filled in per answer (the ice-servers
+route and a web call's token answer), beside any `SIPHON_PBX_TURN_URIS`, or alone when that is blank, which is the
+turns-only layer. No name, DNS record or certificate of its own: the proxy's 443 becomes a layer4 server that
+terminates the TLS with the host's own certificate, sends a STUN/TURN stream to siphon-rtp's TURN listener on 3478
+(no PROXY header: siphon-rtp 0.30.1 reads none there) and everything else to the HTTPS site on loopback behind a
+PROXY v2 header. Needs `SIPHON_PBX_TURN_SECRET_FILE`. Keep 443/tcp open; in the turns-only layer 3478 is neither
+published nor listening on UDP. YAML: `turn.tls`.
+- Default: `false`; `true` in turns and turns-only. Layers: turns, turns-only. Read by: siphon-pbx and init-proxy.
+  On change: siphon-pbx restarts and the proxy takes a new render.
 
 ### `SIPHON_PBX_TURN_CREDENTIAL_TTL_SECS`
 How long a credential is good for, from 60 to 86400. A shorter one limits what a leaked credential is worth; the
@@ -987,6 +1005,11 @@ The directory holding the ETSI simservs schema `simservs_xmllint` validates the 
 The compose project name, and image tag, an end-to-end script uses, so runs can share a Docker host.
 - Default: per script (`siphon-pbx-e2e`, `siphon-pbx-tls-e2e`, `siphon-pbx-teams-e2e`,
   `siphon-pbx-ims-e2e`). Read by: `deploy/e2e/*.sh`, set per run by CI.
+
+### `SIPHON_PBX_E2E_TURN_MODE`
+`mixed` or `tls`: which TURN door `deploy/e2e/browser.sh` runs its stack with. `mixed` is the `turn` and `turns` layers
+(`turn:` on 3478 beside `turns:` on the organisation's host), and adds a browser given the `turns:` URI alone; `tls` is the `turns-only` layer.
+- Default: `mixed`. Read by: `deploy/e2e/browser.sh`, `tls` set by the turns-only CI job.
 
 ### `SIPHON_PBX_E2E_PART`
 `<part>/<parts>`, for example `2/3`: `telephony.sh` runs only that part of its scenarios, each part on a stack of its own.

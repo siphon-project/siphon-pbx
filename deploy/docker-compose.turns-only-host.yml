@@ -1,0 +1,42 @@
+# TLS-only TURN on the host's own network namespace, to pair with docker-compose.host.yml.
+#
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.telephony.yml:docker-compose.tls.yml:docker-compose.host.yml:docker-compose.tls-host.yml:docker-compose.turns-only.yml:docker-compose.turns-only-host.yml
+#
+# Name it whenever both docker-compose.turns-only.yml and docker-compose.host.yml are named, and after both.
+#
+# Why a layer of its own: the host-namespace shape's siphon-rtp command differs from the bridged one (the metrics
+# listener stays internal, the relay binds the outward-facing address, the media window is wider), and the
+# bridged layer would silently drop all three. Here the TURN listener is TCP only and on
+# SIPHON_PBX_TELEPHONY_ADDRESS (loopback by default), which is where the proxy reaches it (it maps siphon-pbx to
+# that address): the relay answers on no public interface, and only 443 is opened in the firewall. Nothing is published.
+
+services:
+  siphon-rtp:
+    command:
+      - --control
+      - ${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:8081
+      - --control-secret-file
+      - /secrets/media_engine_secret
+      - --metrics-addr
+      - ${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:9091
+      - --relay-bind-ip
+      - ${SIPHON_PBX_SIP_BIND:-0.0.0.0}
+      - --advertise-ip
+      - ${SIPHON_PBX_SIP_ADDRESS:?set SIPHON_PBX_SIP_ADDRESS to the address phones and trunks reach this machine at}
+      - --port-min
+      - ${SIPHON_PBX_MEDIA_PORT_MIN:-30000}
+      - --port-max
+      - ${SIPHON_PBX_MEDIA_PORT_MAX:-30999}
+      # A full RFC 8445 agent on ICE legs (a browser): answers checks on the advertised address, offers no
+      # a=ice-lite, and lets the engine answer a browser itself (prompts, a voice bot's WebSocket takeover).
+      - --ice-full
+      - --turn-realm
+      - siphon-pbx
+      - --turn-secret-file
+      - /secrets/turn_secret
+      # TCP only, on the stack's internal address, where the proxy (on this namespace, siphon-pbx:3478 mapped to the
+      # same address) reaches it and no outside interface does. No --turn-udp. PROXY v2 later: see the bridged layer.
+      - --turn-tcp
+      - ${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:3478
+      - --turn-relay-ip
+      - ${SIPHON_PBX_SIP_ADDRESS:?set SIPHON_PBX_SIP_ADDRESS to the address phones and trunks reach this machine at}

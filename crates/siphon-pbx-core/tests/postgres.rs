@@ -33356,6 +33356,7 @@ impl StandInCaddy {
                 master_key: Some(std::sync::Arc::new(siphon_pbx_core::seal::MasterKey::new(
                     [7; 32],
                 ))),
+                turns_on_organisation_hosts: false,
             },
             status,
             loads,

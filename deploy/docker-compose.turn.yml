@@ -33,8 +33,9 @@
 # holds in memory until each phone refreshes. Announce it. The 3478 port also has to be open in the host's
 # firewall, for UDP and for TCP.
 #
-# Not here, and not part of this layer: `turns:` (TURN over TLS) on 443 through the TLS proxy. A browser behind
-# a proxy that allows nothing but 443 needs it; this layer serves the networks that block UDP only.
+# `turns:` (TURN over TLS) on 443 through the TLS proxy, for a browser behind a network that allows nothing but 443,
+# is docker-compose.turns.yml, named after this layer; docker-compose.turns-only.yml replaces this layer for a
+# deployment with no public 3478 at all.
 
 services:
   telephony-net:

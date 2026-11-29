@@ -207,7 +207,12 @@ async fn issue(
     let ice_servers = match state.turn.as_deref() {
         Some(turn) => {
             let node_uris = instances::live_turn_uris(&state.database).await?;
-            turn.ice_servers(&node_uris, &format!("wc-{}", issued.id), now)
+            turn.ice_servers(
+                &node_uris,
+                &format!("wc-{}", issued.id),
+                now,
+                (host.as_str(), state.public_address.effective_port()),
+            )
         }
         None => Vec::new(),
     };

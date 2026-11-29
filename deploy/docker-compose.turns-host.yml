@@ -1,0 +1,14 @@
+# `turns:` on 443 on the host's own network namespace, to pair with docker-compose.host.yml.
+#
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.telephony.yml:docker-compose.tls.yml:docker-compose.host.yml:docker-compose.tls-host.yml:docker-compose.turn.yml:docker-compose.turn-host.yml:docker-compose.turns.yml:docker-compose.turns-host.yml
+#
+# Name it whenever docker-compose.turns.yml and docker-compose.host.yml are both named, and after both.
+#
+# Caddy is on the host's namespace here and siphon-rtp binds SIPHON_PBX_SIP_BIND (docker-compose.turn-host.yml), so
+# the proxy reaches the relay at SIPHON_PBX_SIP_ADDRESS, not at the internal name the bridged shape uses. Nothing is
+# published; 443 is the proxy's own port. Open 443/tcp in the host's firewall.
+
+services:
+  caddy:
+    environment:
+      SIPHON_PBX_TURN_TLS_UPSTREAM: ${SIPHON_PBX_SIP_ADDRESS:?set SIPHON_PBX_SIP_ADDRESS to the address phones and trunks reach this machine at}:3478

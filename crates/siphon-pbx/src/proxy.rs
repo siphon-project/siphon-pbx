@@ -36,6 +36,7 @@ fn proxy_at(directory: &Path, config: &Config) -> Result<Proxy, String> {
         storage: config.caddy_storage,
         issuer: config.certificate_issuer,
         master_key,
+        turns_on_organisation_hosts: config.turn.tls,
     })
 }
 

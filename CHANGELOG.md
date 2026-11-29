@@ -17,6 +17,20 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **TURN over TLS (`turns:`) on the organisation's own host, over 443.** A browser behind a network that lets out
+  only TCP 443 reaches siphon-rtp's relay as `turns:<its organisation's host>:443?transport=tcp`, the host it opens
+  `/sip` on: no TURN name, no extra DNS record, no extra certificate. `SIPHON_PBX_TURN_TLS=true` registers one URI per
+  node that each answer (`GET /api/v1/webrtc/ice-servers` and a web call's token answer) fills in with that host.
+  The proxy's 443 becomes a layer4 server that terminates the TLS with the host's own certificate, tells a STUN
+  message from HTTP by its first eight bytes (Caddy's `regexp` matcher, no new module), sends the STUN stream to
+  siphon-rtp's TURN TCP listener and everything else to the HTTPS site, now plain HTTP on loopback behind a PROXY v2
+  header, so the address rules, the rate limit and the logs keep the real client; HTTP/2, WebSocket on `/sip` and
+  certificate issuance are unchanged. Two opt-in layers: `docker-compose.turns.yml` (with `turns-host`) beside
+  `turn:` on 3478, and `docker-compose.turns-only.yml` (with `turns-only-host`, in place of the `turn` layer) with
+  no UDP listener and nothing published on 3478. siphon-rtp 0.30.1 reads no PROXY header on its TURN listener, so it
+  sees the proxy as every browser's address; turning PROXY v2 on later is two lines. Without the switch the
+  proxy's render is unchanged. The browser end to end runs section t in both modes and adds a turns-only browser
+  in the mixed one, in a second job for the turns-only stack; `tls.sh` runs again with `TURNS=1`.
 - **Recording and transcription of a call an S-CSCF hands over.** A flow that claims an IMS line's number (a
   terminating session) or a number the line dials (an originating one) can record the call and transcribe it
   like any other: the Record step answers the call on the media engine, the Transcribe step copies its audio,

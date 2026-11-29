@@ -1,0 +1,153 @@
+# The TLS proxy in front of siphon-pbx (docker-compose.tls.yml).
+#
+# siphon-pbx renders this file and Caddy runs the rendered copy: init-proxy writes it onto the proxy
+# volume before Caddy starts, and `siphon-pbx proxy apply` writes it again and loads it into the running
+# Caddy over the admin socket, with no restart. An edit by hand is replaced at the next render.
+# deploy/caddy/Caddyfile in the repository is the render for a deployment that configures nothing.
+#
+# Certificates are issued on demand, the first time a browser opens a name, and only for a name
+# siphon-pbx serves: the operator address or one of an organisation's hostnames. Caddy asks
+# siphon-pbx's internal listener before every issuance, so a hostname given to an organisation in the
+# console is served over HTTPS on its first visit, and a name someone else points at this machine gets
+# no certificate.
+#
+# SIPHON_PBX_CERTIFICATE_ISSUER says where certificates come from: acme, the default, is Let's Encrypt,
+# which checks a name over port 80 or 443; internal is Caddy's own certificate authority, for a closed
+# network, whose root is caddy/pki/authorities/local/root.crt in the caddy-data volume.
+{
+	cert_issuer {$SIPHON_PBX_CERTIFICATE_ISSUER:acme}
+	on_demand_tls {
+		ask http://siphon-pbx:9109/tls/allowed
+	}
+	# HTTP/1.1 and HTTP/2 only, so there is no UDP port to publish for HTTP/3.
+	servers {
+		protocols h1 h2
+	}
+	auto_https disable_redirects
+	servers 127.0.0.1:8480 {
+		protocols h1 h2c
+		listener_wrappers {
+			proxy_protocol {
+				allow 127.0.0.0/8
+			}
+		}
+	}
+	# The admin API, on a unix socket on the volume only siphon-pbx and this proxy mount, and never on a
+	# network. Mode 0660 with the directory's group (init-proxy gives the directory group 10001 and the
+	# setgid bit, and both containers hold that group) is what lets siphon-pbx, which runs as another user,
+	# load a render through it. A configuration posted to /load replaces this whole file, so every render
+	# restates this line: without it the API would come back up on localhost:2019.
+	admin unix//proxy/admin.sock|0660
+	# SIP over TLS for extensions (docker-compose.tls.yml publishes 5061). The layer4 app terminates the
+	# phone's TLS here — a per-SNI certificate issued on demand, through the same automation and the same
+	# on_demand_tls gate above, so an organisation's SIP domain gets its certificate on first connection —
+	# and re-encrypts the decrypted SIP onto siphon-sip's own TLS listener (on the shared network, on the
+	# same port by default — see below). Re-encrypting rather than forwarding plain TCP is what lets a
+	# phone here be rung: siphon-sip registers an inbound TLS connection for reuse and sends the INVITE
+	# back down it, whereas an inbound plain-TCP connection is not registered, so it has no route back to
+	# a phone behind this proxy. The internal certificate is a self-signed pair on a private volume, so
+	# its verification is skipped. Media (RTP/SRTP) never passes through here.
+	#
+	# The upstream port matches the port a phone dials, because siphon-sip writes the port it BOUND into
+	# the Contact and Record-Route it hands the phone — a hop on its own port would name one this proxy
+	# does not serve. Here the two are in different network namespaces, so the same number is free on
+	# both. A stack on the host's own namespace cannot do that (this proxy holds the port there) and
+	# overrides both sides together.
+	#
+	# Each connection to siphon-sip opens with a PROXY protocol v2 header naming the phone this proxy
+	# accepted, because otherwise this proxy is the source of every phone's SIP: auto-ban would score the
+	# proxy, NAT return-routing would write it into received=/rport=, the media relay would be aimed at it,
+	# and the capture and the CDR would record one address for every phone.
+	#
+	# `before_tls` is load-bearing. It writes the header to the raw connection and runs the handshake
+	# afterwards, which is where the PROXY protocol puts it and where siphon-sip reads it. Plain
+	# `proxy_protocol v2` completes the upstream handshake first and writes the header inside the TLS
+	# session, so siphon-sip sees a ClientHello, logs "first bytes are not a PROXY header" and drops the
+	# connection — every phone with it. The header is cleartext and the SIP behind it is not: this hop
+	# carries the address in front of its own ClientHello, and no hop carries cleartext SIP.
+	#
+	# siphon-sip accepts the header only from the networks its listen.tls names in proxy_protocol.from, and
+	# refuses a connection that arrives without one, so the two sides of this hop change together.
+	layer4 {
+		:5061 {
+			route {
+				tls
+				proxy {
+					proxy_protocol v2 before_tls
+					upstream siphon-pbx:{$SIPHON_PBX_SIP_TLS_UPSTREAM_PORT:5061} {
+						tls
+						tls_insecure_skip_verify
+					}
+				}
+			}
+		}
+	# HTTPS and TURN over TLS (`turns:`) on 443 (docker-compose.turns.yml). This server owns 443: it terminates
+	# the TLS with the name's own certificate, tells a TURN stream from HTTP by its first bytes, and sends the
+	# rest to the plain site below, on loopback, with a PROXY v2 header naming the client. See siphon-pbx's
+	# caddy module for why, and for what the hop to siphon-rtp does not carry.
+		:443 {
+			route {
+				tls {
+					connection_policy {
+						alpn h2 http/1.1
+					}
+				}
+				subroute {
+					@stun regexp `(?s)^[\x00\x01]...\x21\x12.\x42` 8
+					route @stun {
+						proxy {
+							upstream {$SIPHON_PBX_TURN_TLS_UPSTREAM:siphon-pbx:3478}
+						}
+					}
+					route {
+						proxy {
+							proxy_protocol v2
+							upstream 127.0.0.1:8480
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+# The site every HTTP request on 443 is handled by: plain HTTP on loopback, reached through the layer4
+# server above, which writes the PROXY header that gives it the client's address.
+http://:8480 {
+	bind 127.0.0.1
+	# SIP over WebSocket for browsers (RFC 7118): an upgrade on /sip is siphon-sip's, any other request is
+	# siphon-pbx's. The PROXY header names the browser's own address, which siphon-sip's listen.ws reads from
+	# this proxy alone, and stream_close_delay keeps a connection open through a configuration reload (one per
+	# saved address rule) for up to five minutes, the time siphon-sip closes an idle one after.
+	@sip_websocket {
+		path /sip
+		header Connection *Upgrade*
+		header Upgrade websocket
+	}
+	reverse_proxy @sip_websocket siphon-pbx:{$SIPHON_PBX_SIP_WS_UPSTREAM_PORT:5080} {
+		transport http {
+			proxy_protocol v2
+		}
+		stream_close_delay 5m
+	}
+	# The Host header goes through unchanged: it is how siphon-pbx tells its sites apart.
+	reverse_proxy siphon-pbx:8080
+	# The proxy does not name itself on a page: what a deployment is called is its brand's to say.
+	header -Server
+}
+
+# What layer4's certificates are issued by: a policy for any name, on demand, behind the same ask as ever.
+# Nothing connects to this site; it exists so the policy does.
+https://:8444 {
+	bind unix//tmp/siphon-pbx-turns-anchor.sock
+	tls {
+		on_demand
+	}
+	respond 421
+}
+
+# Port 80 sends a browser to HTTPS, as Caddy's own redirect does when it serves 443 itself; the
+# ACME HTTP challenge is answered here too.
+http:// {
+	redir https://{host}{uri} 308
+}

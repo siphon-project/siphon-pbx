@@ -35,6 +35,11 @@
 # listener and by the SBC certificate being siphon-sip's default. Microsoft's proxies are replaced by a
 # closed loopback port, so a run never reaches the internet. Not with HOST_NETWORK=1.
 #
+# TURNS=1 runs all of it with docker-compose.turns-only.yml on top: 443 is then a layer4 server that terminates
+# the TLS and tells a TURN stream from HTTP, with the HTTPS site behind it on loopback. Every step then proves
+# the console, the redirect, the certificates, the address rules, the rate limit and the WebSocket path unchanged
+# on that 443.
+#
 # A certificate from Let's Encrypt itself needs a name the internet resolves to the machine, so that is
 # checked where siphon-pbx is deployed, not here.
 #
@@ -62,6 +67,7 @@ project="${SIPHON_PBX_E2E_PROJECT:-siphon-pbx-tls-e2e}"
 # the load-bearing half — without it two proxies collide on 80, 443 and 5061 whatever the rest does.
 host_network="${HOST_NETWORK:-0}"
 teams="${TEAMS:-0}"
+turns="${TURNS:-0}"
 sipp_image="ctaloi/sipp:latest@sha256:c459f2340443ddcc159227efc798217dbdaad0dbe88b76b78b1a876aa271986a"
 
 export SIPHON_PBX_SIP_ADDRESS=127.0.0.1
@@ -108,7 +114,21 @@ fi
 if [ "$host_network" = 1 ]; then
   layers+=(-f "$deploy/docker-compose.host.yml" -f "$deploy/docker-compose.tls-host.yml")
 fi
+if [ "$turns" = 1 ]; then
+  layers+=(-f "$deploy/docker-compose.turns-only.yml")
+  if [ "$host_network" = 1 ]; then
+    layers+=(-f "$deploy/docker-compose.turns-only-host.yml")
+  fi
+fi
 image="siphon-pbx:$project"
+# The render of a deployment that configures nothing: with TURNS=1 the one that serves turns on 443, which has a
+# different file because layer4 owns 443 there (siphon-pbx-core's caddy tests hold each equal to its render).
+default_render="$deploy/caddy/Caddyfile"
+wildcard_site_line='*.wild.test {'
+if [ "$turns" = 1 ]; then
+  default_render="$deploy/caddy/Caddyfile.turns"
+  wildcard_site_line='https://*.wild.test:8444 {'
+fi
 
 compose() {
   docker compose --project-name "$project" "${layers[@]}" -f "$work/image.yml" "$@"
@@ -388,8 +408,8 @@ step "Caddy runs the configuration siphon-pbx rendered, on an admin socket only 
 # (siphon-pbx-core's caddy tests hold the two equal), so the file Caddy runs must be exactly that.
 running="$work/running.Caddyfile"
 compose exec -T caddy cat /proxy/Caddyfile >"$running" || fail "Caddy has no rendered configuration at /proxy/Caddyfile"
-cmp -s "$running" "$deploy/caddy/Caddyfile" ||
-  fail "the configuration Caddy runs is not the default render: $(diff "$deploy/caddy/Caddyfile" "$running" | head -n 20)"
+cmp -s "$running" "$default_render" ||
+  fail "the configuration Caddy runs is not the default render: $(diff "$default_render" "$running" | head -n 20)"
 # The directory is root's and the proxy group's with the setgid bit, so the socket Caddy made and the file
 # siphon-pbx writes take the group; neither is open to anyone else.
 modes="$(compose exec -T caddy stat -c '%a %g %n' /proxy /proxy/admin.sock /proxy/Caddyfile)" ||
@@ -409,7 +429,7 @@ step "proxy apply loads a render into the running Caddy, with no restart"
 # response header — so that taking it away again is something only siphon-pbx's load can do. Nothing in
 # siphon-pbx can render that header; it exists in this step only.
 started="$(caddy_started)"
-sed 's/^\theader -Server$/\theader -Server\n\theader X-E2E-Variant loaded/' "$deploy/caddy/Caddyfile" \
+sed 's/^\theader -Server$/\theader -Server\n\theader X-E2E-Variant loaded/' "$default_render" \
   >"$work/variant.Caddyfile"
 grep -q 'X-E2E-Variant' "$work/variant.Caddyfile" || fail "could not make the variant configuration"
 compose exec -T caddy sh -c 'cat > /tmp/variant.Caddyfile' <"$work/variant.Caddyfile"
@@ -431,11 +451,11 @@ if grep -qi '^x-e2e-variant' <<<"$headers"; then
   fail "Caddy still serves the variant after proxy apply: the render was not loaded"
 fi
 [ "$(caddy_started)" = "$started" ] || fail "Caddy was restarted, not reloaded"
-compose exec -T caddy cat /proxy/Caddyfile | cmp -s - "$deploy/caddy/Caddyfile" ||
+compose exec -T caddy cat /proxy/Caddyfile | cmp -s - "$default_render" ||
   fail "proxy apply left /proxy/Caddyfile different from the render"
 
 step "a configuration Caddy refuses is refused whole, and the one it had keeps serving"
-sed 's/^\theader -Server$/\theader -Server\n\tnot_a_directive at all/' "$deploy/caddy/Caddyfile" \
+sed 's/^\theader -Server$/\theader -Server\n\tnot_a_directive at all/' "$default_render" \
   >"$work/broken.Caddyfile"
 compose exec -T caddy sh -c 'cat > /tmp/broken.Caddyfile' <"$work/broken.Caddyfile"
 if compose exec -T caddy caddy reload --config /tmp/broken.Caddyfile --adapter caddyfile \
@@ -1163,7 +1183,7 @@ else
   [ "$(stranger_status pbx.test /api/v1/status)" = 200 ] || fail "the stranger is still refused on the console after proxy reset"
   operator_call GET /operator/security/addresses |
     jq -e '.rules == {allow: [], deny: [], console_allow: [], rate_limit: null}' >/dev/null || fail "proxy reset left rules stored"
-  compose exec -T caddy cat /proxy/Caddyfile | cmp -s - "$deploy/caddy/Caddyfile" ||
+  compose exec -T caddy cat /proxy/Caddyfile | cmp -s - "$default_render" ||
     fail "after proxy reset the proxy's file is not the default render"
   operator_call POST /operator/security/addresses/apply '{}' | jq -e '.configured == true' >/dev/null ||
     fail "Reload proxy was not taken"
@@ -1215,7 +1235,7 @@ jq -e '.wildcard.base == "wild.test"' <<<"$read_back" >/dev/null || fail "a read
 compose exec -T caddy caddy adapt --config /proxy/Caddyfile --adapter caddyfile --validate >"$work/adapt.log" 2>&1 ||
   { cat "$work/adapt.log" >&2; fail "Caddy's adapter refuses the render it runs"; }
 running="$(compose exec -T caddy cat /proxy/Caddyfile)"
-grep -qxF '*.wild.test {' <<<"$running" || fail "the file Caddy runs has no wildcard site"
+grep -qxF "$wildcard_site_line" <<<"$running" || fail "the file Caddy runs has no wildcard site"
 grep -qxF $'\t\tissuer internal' <<<"$running" || fail "the wildcard's site does not issue from Caddy's own authority"
 # Issued internally, the DNS provider is not used, so its token is not written at all.
 ! grep -qF "$wildcard_token" <<<"$running" || fail "the internal render carries the DNS token"
@@ -1279,13 +1299,13 @@ step "proxy reset keeps the wildcard, and removing it gives the proxy the render
 reset="$(compose exec -T siphon-pbx siphon-pbx proxy reset --as operator@example.com 2>&1)" ||
   { printf '%s\n' "$reset" >&2; fail "proxy reset failed"; }
 after_reset="$(compose exec -T caddy cat /proxy/Caddyfile)"
-grep -qxF '*.wild.test {' <<<"$after_reset" || fail "proxy reset removed the wildcard"
+grep -qxF "$wildcard_site_line" <<<"$after_reset" || fail "proxy reset removed the wildcard"
 [ "$(served_names "$https_port" team.wild.test)" = '*.wild.test' ] || fail "after proxy reset team.wild.test lost the wildcard"
 removed="$(curl --silent --output /dev/null --write-out '%{http_code}' --cacert "$root" \
   --cookie "$operator_cookies" --resolve "pbx.test:$https_port:127.0.0.1" --request DELETE \
   --header "x-requested-with: siphon-pbx" "https://pbx.test:$https_port/api/v1/operator/security/certificate" || true)"
 [ "$removed" = 204 ] || fail "removing the wildcard answered $removed"
-compose exec -T caddy cat /proxy/Caddyfile | cmp -s - "$deploy/caddy/Caddyfile" ||
+compose exec -T caddy cat /proxy/Caddyfile | cmp -s - "$default_render" ||
   fail "without a wildcard or rules the proxy's file is not the default render"
 
 # Shared certificate storage: a render with SIPHON_PBX_CADDY_STORAGE=postgresql, run by a second Caddy on the

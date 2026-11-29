@@ -1833,8 +1833,12 @@ Each node writes the URIs of its own relay (`SIPHON_PBX_TURN_URIS`) into `instan
 so a node that stops beating takes its URIs out of the answer with it. `GET /api/v1/webrtc/ice-servers` serves any
 signed-in user: it reads the live nodes' lists, drops the duplicates and gives one `iceServers` entry per distinct
 list under one credential tagged `m-<user id>`. Without a configured relay it answers an empty list. A relayed
-candidate draws its port from the media window, so a relayed call takes more of it. `turns:` on 443 through the TLS
-proxy is not part of this.
+candidate draws its port from the media window, so a relayed call takes more of it. `turns:` on 443 is served through the TLS
+proxy on each organisation's own host (`SIPHON_PBX_TURN_TLS`): the node registers a placeholder URI that each answer
+fills in with the host the browser opened its WebSocket on, and the render makes Caddy's 443 a layer4 server that
+terminates the TLS with that host's certificate, sends a STUN stream (told by its first eight bytes) to siphon-rtp's
+TURN TCP listener with no PROXY header at 0.30.1, and everything else to the HTTPS site on loopback behind a PROXY v2
+header. The turns-only layer starts no UDP listener and publishes nothing on 3478.
 
 ## Web calls: a browser calling in on a single-use token
 

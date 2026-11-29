@@ -71,7 +71,7 @@ jobs:
           crates/siphon-pbx-core/src/config.rs 2120 # one field per setting (+11: the turn section field, wiring and variables; the rest is in turn_config.rs)
           crates/siphon-pbx-control/src/live.rs 1914 # grew by accretion; split pending (+6: a web call takes the media profiles of a registered browser)
           crates/siphon-pbx-core/src/trunks.rs 1871 # grew by accretion (+25 for the lease hold served to siphon-sip, #417); split pending
-          crates/siphon-pbx/src/main.rs 1823 # grew by accretion; split pending (+8: TURN startup wiring; +5: the web-call restart reconcile and sweep, which live in web_call_sweep.rs)
+          crates/siphon-pbx/src/main.rs 1824 # grew by accretion; split pending (+1: the TURN switch handed to the proxy; +8: TURN startup wiring; +5: the web-call restart reconcile and sweep, which live in web_call_sweep.rs)
           crates/siphon-pbx-core/src/identity_providers.rs 1799 # grew by accretion; split pending
           crates/siphon-pbx-flow/src/validate.rs 1785 # one rule per block kind
           crates/siphon-pbx-flow/src/model.rs 1779 # the flow graph model, one type per block
@@ -563,6 +563,30 @@ jobs:
         if: always()
         run: deploy/e2e/teardown.sh siphon-pbx-tls-e2e-${{ github.run_id }}-${{ github.run_attempt }}
 
+  # The same script with 443 owned by layer4 (docker-compose.turns-only.yml): TLS terminated there, a TURN stream
+  # told from HTTP by its first bytes, the HTTPS site behind it on loopback behind a PROXY header. Every
+  # assertion of the job above must hold unchanged on that 443.
+  tls-turns:
+    name: tls proxy (443 shared with TURN over TLS)
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
+    timeout-minutes: 45
+    needs: image
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: siphon-pbx-image
+      - name: load the image
+        run: gunzip --stdout siphon-pbx-image.tar.gz | docker load
+      - run: deploy/e2e/tls.sh
+        env:
+          TURNS: "1"
+          SIPHON_PBX_E2E_PREBUILT_IMAGE: siphon-pbx:ci-${{ github.run_id }}-${{ github.run_attempt }}
+          SIPHON_PBX_E2E_PROJECT: siphon-pbx-tls-turns-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: tear the stack down
+        if: always()
+        run: deploy/e2e/teardown.sh siphon-pbx-tls-turns-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+
   # A browser phone end to end: headless Chromium (from Debian) running the console's pinned JsSIP registers
   # over WSS through Caddy and holds calls with a desk phone, a SIP caller and a voice bot, while tshark
   # decodes the DTLS handshake, the ICE checks and the RTP from inside the stack's network namespace. No
@@ -580,6 +604,22 @@ jobs:
       - name: tear the stack down
         if: always()
         run: deploy/e2e/teardown.sh siphon-pbx-browser-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+
+  # The same browser run with TURN served over TLS alone (docker-compose.turns-only.yml): siphon-rtp has no UDP
+  # listener, nothing publishes 3478, and a relay-only browser reaches the relay as turns: on 443 by SNI.
+  browser-turns-only:
+    name: browser phone (TURN over TLS only)
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: deploy/e2e/browser.sh
+        env:
+          SIPHON_PBX_E2E_PROJECT: siphon-pbx-browser-turns-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+          SIPHON_PBX_E2E_TURN_MODE: tls
+      - name: tear the stack down
+        if: always()
+        run: deploy/e2e/teardown.sh siphon-pbx-browser-turns-e2e-${{ github.run_id }}-${{ github.run_attempt }}
 
   # The same stack in the shape the deployment runs: every service on the host's own network namespace,
   # nothing published. Worth its own job rather than a variant of the one above: the shape that ships is
@@ -765,7 +805,9 @@ jobs:
         teams,
         ims,
         tls,
+        tls-turns,
         browser,
+        browser-turns-only,
         mcp-client,
       ]
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}

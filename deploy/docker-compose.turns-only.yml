@@ -1,0 +1,89 @@
+# TURN over TLS only: siphon-rtp's relay reached as turns:<organisation host>:443?transport=tcp, through the TLS proxy, and
+# nothing on 3478 at all, so there is no UDP reflection surface and one TLS entry point. A browser that can
+# reach UDP media still uses it through ICE: this changes the relay's door, not the media window. An opt-in layer
+# that takes the place of docker-compose.turn.yml (it restates the same flags, minus UDP and the public listener):
+#
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.telephony.yml:docker-compose.tls.yml:docker-compose.turns-only.yml
+#
+# **With `docker-compose.host.yml`, name the host variants, this layer's own last:**
+#
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.telephony.yml:docker-compose.tls.yml:docker-compose.host.yml:docker-compose.tls-host.yml:docker-compose.turns-only.yml:docker-compose.turns-only-host.yml
+#
+# Do not name docker-compose.turn.yml with it: that layer publishes 3478 and starts the UDP listener. A command is
+# a list and Compose replaces it, so this one restates siphon-rtp's whole command: keep it in step with
+# docker-compose.telephony.yml.
+#
+# What it sets up:
+#
+# - siphon-rtp listens for TURN on 3478 over TCP only (`--turn-tcp`, no `--turn-udp`), in the namespace the
+#   three services share, and nothing publishes it: the TLS proxy reaches it by siphon-pbx's name on the stack's
+#   network. The secret both sides HMAC under is `turn_secret` in the secrets volume (`init-secrets` creates it).
+# - SIPHON_PBX_TURN_TLS needs no name, no DNS record and no certificate of its own: the relay is reached on each
+#   organisation's own host. siphon-pbx registers and hands out only `turns:<host the browser opened /sip on>:443
+#   ?transport=tcp`, filled in per answer; Caddy's 443 is a layer4 server that terminates the TLS with that
+#   host's certificate (issued on demand, behind the same ask), sends a STUN/TURN stream to siphon-rtp and
+#   everything else, with the client's address in a PROXY header, to the HTTPS site on loopback. Console, WSS and
+#   HTTPS on the same host are served as before.
+# - siphon-rtp 0.30.1 reads no PROXY header on its TURN listener, so it sees the proxy as every browser's address.
+#   To turn it on once siphon-rtp reads one, two lines change together: `proxy_protocol v2` in the proxy block of
+#   the render's STUN route (siphon-pbx's caddy module) and `--turn-proxy-protocol-from` naming the proxy's address
+#   here, in the --turn-tcp part of the command below.
+# - Cross-node relay needs siphon-rtp's `--turn-cluster-peers`, which lands with its own setting
+#   when siphon-rtp 0.30.3 is pinned: not here.
+# - It never passes `--turn-permit-private-peers`; relayed media follows the media window, sized by
+#   SIPHON_PBX_MEDIA_PORT_MIN..MAX. `--turn-relay-ip` is SIPHON_PBX_SIP_ADDRESS.
+#
+# Firewall: 443/tcp (and 80/tcp for certificates) only; 3478 stays closed. No DNS record of its own: the organisation hosts are the ones already pointed here.
+#
+# **Adding this layer to a running stack recreates siphon-rtp and siphon-pbx** (and, with them, the shared
+# namespace's users), which drops every registration siphon-sip holds in memory until each phone refreshes, and
+# init-proxy re-renders the proxy's configuration. Announce it.
+
+services:
+  # init-proxy renders the proxy's configuration from the same settings siphon-pbx reads, and refuses the switch with
+  # no secret to mint under, so it is given the secret's path (the secrets volume is mounted read-only).
+  init-proxy:
+    environment:
+      SIPHON_PBX_TURN_SECRET_FILE: /secrets/turn_secret
+      SIPHON_PBX_TURN_TLS: "true"
+
+  siphon-pbx:
+    environment:
+      SIPHON_PBX_TURN_SECRET_FILE: /secrets/turn_secret
+      SIPHON_PBX_TURN_TLS: "true"
+      # Blank is unset, whatever the environment holds: the only URI a browser is told is turns:<its host>:443, so no
+      # turn: URI, and nothing on 3478, is handed out.
+      SIPHON_PBX_TURN_URIS: ""
+      SIPHON_PBX_TURN_CREDENTIAL_TTL_SECS: ${SIPHON_PBX_TURN_CREDENTIAL_TTL_SECS:-}
+
+  siphon-rtp:
+    command:
+      - --control
+      - ${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:8081
+      - --control-secret-file
+      - /secrets/media_engine_secret
+      - --metrics-addr
+      - 0.0.0.0:9091
+      - --relay-bind-ip
+      - 0.0.0.0
+      - --advertise-ip
+      - ${SIPHON_PBX_SIP_ADDRESS:?set SIPHON_PBX_SIP_ADDRESS to the address phones and trunks reach this machine at}
+      - --port-min
+      - ${SIPHON_PBX_MEDIA_PORT_MIN:-30000}
+      - --port-max
+      - ${SIPHON_PBX_MEDIA_PORT_MAX:-30063}
+      # A full RFC 8445 agent on ICE legs (a browser): answers checks on the advertised address, offers no
+      # a=ice-lite, and lets the engine answer a browser itself (prompts, a voice bot's WebSocket takeover).
+      - --ice-full
+      - --turn-realm
+      - siphon-pbx
+      - --turn-secret-file
+      - /secrets/turn_secret
+      # TCP only, and on the stack's own side of the namespace: nothing publishes this port, so only the proxy
+      # (siphon-pbx:3478 on the stack's network) reaches it. No --turn-udp: nothing here answers UDP on 3478.
+      # To read a PROXY v2 header from the proxy (siphon-rtp 0.30.3), add --turn-proxy-protocol-from with the
+      # proxy's address, and `proxy_protocol v2` in the render's turn route (siphon-pbx's caddy module): both, together.
+      - --turn-tcp
+      - 0.0.0.0:3478
+      - --turn-relay-ip
+      - ${SIPHON_PBX_SIP_ADDRESS:?set SIPHON_PBX_SIP_ADDRESS to the address phones and trunks reach this machine at}

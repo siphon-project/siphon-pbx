@@ -35,9 +35,16 @@
 #      issued and is admitted once the first call ends. An INVITE with a made-up token gets no answer and is counted
 #      unknown, where an issued token on the same path is admitted.
 #
+# SIPHON_PBX_E2E_TURN_MODE picks the TURN door the stack is run with. `mixed` (the default) is docker-compose.turn.yml
+# with docker-compose.turns.yml: turn: on 3478 and turns: on 443 side by side. `tls` is docker-compose.turns-only.yml:
+# siphon-rtp has no UDP listener, nothing publishes 3478, and the only relay a browser is told is
+# turns:office.test:443?transport=tcp, which Caddy terminates by SNI. Section t runs in either; `mixed` adds section u, a
+# browser that is given the turns: URI alone. The relay is reached on the organisation's own host (office.test), the one
+# its WebSocket uses, and in both modes the console and WSS on that host and port are asserted in the same run.
+#
 # siphon-rtp runs with --ice-full (the compose layers pass it): a browser leg gets a full RFC 8445 agent, so the
 # engine answers a browser's offer with its own credentials and no a=ice-lite. The sections run a, c, e, g, t and
-# then b. The one engine limit still open is section t's relayed media (siphon-rtp #552, due in 0.31.0, see its
+# then b. The one engine limit still open is section t's relayed media (siphon-rtp #552, fixed in 0.30.2, see its
 # KNOWN LIMIT line); it is detected from the engine's own refusal and printed, never skipped quietly.
 #
 # A browser stays registered by refreshing its registration inside siphon-sip's 300 second idle close of a
@@ -80,7 +87,12 @@ export SIPHON_PBX_PUBLIC_URL=https://pbx.test
 # media window, and the URIs a browser is told are the ones inside the shared namespace, where the browser is,
 # because the published port is not where it reaches the relay.
 export SIPHON_PBX_TURN_PORT=$((34000 + $(cksum <<<"$project" | cut -d' ' -f1) % 1000))
-export SIPHON_PBX_TURN_URIS="turn:127.0.0.1:3478,turn:127.0.0.1:3478?transport=tcp"
+turn_mode="${SIPHON_PBX_E2E_TURN_MODE:-mixed}"
+case "$turn_mode" in
+  mixed) export SIPHON_PBX_TURN_URIS="turn:127.0.0.1:3478,turn:127.0.0.1:3478?transport=tcp" ;;
+  tls) ;;
+  *) printf 'SIPHON_PBX_E2E_TURN_MODE is mixed or tls, not %s\n' "$turn_mode" >&2; exit 2 ;;
+esac
 export SIPHON_PBX_CERTIFICATE_ISSUER=internal
 
 work="$(mktemp -d)"
@@ -91,8 +103,13 @@ office_cookies="$work/office-cookies"
 https_port=""
 
 layers=(-f "$deploy/docker-compose.yml" -f "$deploy/docker-compose.telephony.yml"
-  -f "$deploy/docker-compose.turn.yml" -f "$deploy/docker-compose.build.yml" -f "$deploy/docker-compose.telephony.build.yml"
+  -f "$deploy/docker-compose.build.yml" -f "$deploy/docker-compose.telephony.build.yml"
   -f "$deploy/docker-compose.tls.yml" -f "$deploy/docker-compose.tls.build.yml")
+if [ "$turn_mode" = tls ]; then
+  layers+=(-f "$deploy/docker-compose.turns-only.yml")
+else
+  layers+=(-f "$deploy/docker-compose.turn.yml" -f "$deploy/docker-compose.turns.yml")
+fi
 # The images go by the project's name, for every service the layers build (see telephony.sh).
 image="siphon-pbx:$project"
 python3 "$here/image_override.py" --run "$project" --out "$work/image.yml" -- \
@@ -1033,9 +1050,39 @@ step "t: a browser limited to TURN relays answers a SIP caller, and its media go
 # The servers and the credential are what the API answers a signed-in user, written to a file the page is
 # handed unchanged: the one thing between the server's JSON and the browser is jq checking its shape.
 api_call GET /webrtc/ice-servers >"$work/out/ice-servers.json"
-jq -e '(.ice_servers | length) == 1 and (.ice_servers[0].urls | sort) == ["turn:127.0.0.1:3478", "turn:127.0.0.1:3478?transport=tcp"]
+if [ "$turn_mode" = tls ]; then
+  expected_uris='["turns:office.test:443?transport=tcp"]'
+else
+  expected_uris='["turn:127.0.0.1:3478", "turn:127.0.0.1:3478?transport=tcp", "turns:office.test:443?transport=tcp"]'
+fi
+jq -e --argjson uris "$expected_uris" '(.ice_servers | length) == 1 and (.ice_servers[0].urls | sort) == $uris
   and (.ice_servers[0].username | test("^[0-9]+:m-[0-9a-f-]{36}$"))' "$work/out/ice-servers.json" >/dev/null ||
-  fail "the ice-servers answer is not the one relay of this node under a member's credential: $(cat "$work/out/ice-servers.json")"
+  fail "the ice-servers answer is not the one relay of this node ($turn_mode) under a member's credential: $(cat "$work/out/ice-servers.json")"
+# The mode is what the engine really listens on, read from the namespace the media engine runs in: TCP 3478 is
+# 0D96 in /proc/net/tcp. In `tls` mode nothing answers UDP there and nothing publishes 3478 (the positive control
+# is `mixed`, which has both).
+listening() {
+  local table
+  table="$(in_namespace --rm "$browser_image" cat "/proc/net/$1")" || fail "cannot read /proc/net/$1 in the media engine's namespace"
+  [ -n "$(awk -v kind="$1" '$2 ~ /:0D96$/ && (kind == "udp" || $4 == "0A")' <<<"$table")" ]
+}
+listening tcp || fail "nothing listens on TCP 3478 in the media engine's namespace"
+if [ "$turn_mode" = tls ]; then
+  listening udp && fail "something listens on UDP 3478 in turns-only mode"
+  compose port telephony-net 3478/udp >/dev/null 2>&1 && fail "UDP 3478 is published in turns-only mode"
+  compose port telephony-net 3478/tcp >/dev/null 2>&1 && fail "TCP 3478 is published in turns-only mode"
+else
+  listening udp || fail "nothing listens on UDP 3478 in mixed mode"
+fi
+# The relay is on the organisation's own host: the handshake on 443 for that name verifies against the proxy's own
+# authority, and the console, served from the same host and port, is still answered (the positive control).
+for name in office.test; do
+  openssl s_client -connect "127.0.0.1:$https_port" -servername "$name" -CAfile "$root" -verify_hostname "$name" \
+    -verify_return_error </dev/null 2>"$work/s_client-$name.err" | grep -q 'Verify return code: 0 (ok)' ||
+    fail "the handshake on 443 for SNI $name did not verify: $(cat "$work/s_client-$name.err")"
+done
+api_call GET /extensions/registrations >/dev/null || fail "the console is not served on 443 beside the relay"
+printf 't: 443 answers SNI office.test with its certificate and serves the console beside the relay; the relay is %s\n' "$turn_mode"
 # The secret is in the volume init-secrets made. The credential the server minted is what openssl computes from
 # it, so the expired one below is built the way the real one is, and a 401 for it is the expiry's and not a
 # mistake in how it was built.
@@ -1056,14 +1103,17 @@ sed -e 's/@\[remote_ip\]:\[remote_port\]/@sip.office.test/' -e 's/@\[remote_ip\]
   "$here/invite_answered_media_uac.xml" >"$work/scenarios/invite_answered_media_domain_uac.xml"
 
 # relay_call <name> <ice servers file> <talk seconds>: a browser for extension 203 that may use only the relay
-# the file names, a SIP caller ringing it, and a watch on siphon-rtp's TURN metrics for as long as it all takes.
+# the file names. It reaches the proxy at 127.0.0.1:443, forwarded to the proxy's own address (see forward_tcp in
+# browser_run.py for why a TURN allocation over TLS needs a loopback address here); its WebSocket and the relay
+# both go through it, so the same host serves both in the same run, a SIP caller ringing it, and a watch on siphon-rtp's TURN metrics for as long as it all takes.
 # Everything it learns is in $work/<name>.json and $work/<name>-metrics.json.
 relay_call() {
   local name="$1" servers="$2" talk="$3" watcher browser
   mkdir -p "$work/out/$name"
   watcher="$(in_namespace --detach "$browser_image" python3 -I /e2e/turn_metrics.py http://127.0.0.1:9091/metrics 45)"
   browser="$(in_namespace --detach "$browser_image" python3 -I /e2e/browser_run.py \
-    --server wss://office.test/sip --realm sip.office.test --map-host "office.test=$caddy_address" \
+    --server wss://office.test/sip --realm sip.office.test --map-host "office.test=127.0.0.1" \
+    --forward "127.0.0.1:443=$caddy_address:443" \
     --spki "$spki" --owner "$(id -u):$(id -g)" --keep "/out/$name" --user 203 --password "$password_203" \
     --action answer --talk-seconds "$talk" --wait-seconds 40 \
     --ice-servers-file "$servers" --ice-transport-policy relay)"
@@ -1089,50 +1139,70 @@ relay_call() {
   docker rm --force "$browser" "$watcher" >/dev/null 2>&1 || true
 }
 
-relay_call t "/out/ice-servers.json" 6
-# KNOWN LIMIT (2026-11-28, siphon-rtp 0.30.1, upstream #552 / P18, due in 0.31.0): the relay answers 403 to the
+# assert_relay <name>: what a relay-only call of that name must show, in full once the engine relays media to its own
+# endpoints, and until then (KNOWN LIMIT below) that the credential was accepted by an allocation.
+assert_relay() {
+local name="$1" t_limited=0
+# KNOWN LIMIT (2026-11-28, siphon-rtp 0.30.1, upstream #552 / P18, fixed by `--turn-peers own-media` in 0.30.2): the relay answers 403 to the
 # browser's CreatePermission for the engine's own media address, here a loopback one, because 0.30.1 refuses
 # every loopback and private peer and has no allow-list of the node's own media. The allocation itself succeeds,
 # so the credential is accepted, but no relayed path can form and the call goes nowhere. Detected from the
 # refusal on the wire (Wireshark reads it), not assumed: when the engine permits its own media the 403 is gone
 # and every assertion below runs in full.
 t_limited=0
-if jq -e '.done.outcome == "failed" and (.wire.turn.permission_errors["403"] // 0) >= 1' "$work/t.json" >/dev/null; then
+# The call may end as `failed` or as `ended` (the caller hanging up first), so the outcome is not part of it: a
+# refused permission and no pair selected is the limit, whichever way the call then ended.
+if jq -e '(.wire.turn.permission_errors["403"] // 0) >= 1 and (.done.final.stats.selectedPair // null) == null' "$work/$name.json" >/dev/null; then
   t_limited=1
-  printf 'KNOWN LIMIT (siphon-rtp 0.30.1, upstream #552 / P18, due in 0.31.0, 2026-11-28): the relay refused CreatePermission 403 for the engine'"'"'s own media address; section t checks only that the credential was accepted\n'
-  printf 'browser: %s\n' "$(jq -c '.wire.turn' "$work/t.json")"
+  printf 'KNOWN LIMIT (siphon-rtp 0.30.1, upstream #552 / P18, fixed in 0.30.2, 2026-11-28): relay call %s: the relay refused CreatePermission 403 for the engine'"'"'s own media address; it checks only that the credential was accepted\n' "$name"
+  printf 'browser: %s\n' "$(jq -c '.wire.turn' "$work/$name.json")"
   jq -e '.wire.turn.allocate_successes >= 1 and ([.events[] | select(.event == "ice_candidate_error" and .code == 401)] | length) == 0' \
-    "$work/t.json" >/dev/null ||
-    fail "the TURN server did not accept the credential it issued: $(jq -c '[.wire.turn, .events]' "$work/t.json")"
+    "$work/$name.json" >/dev/null ||
+    fail "the TURN server did not accept the credential it issued: $(jq -c '[.wire.turn, .events]' "$work/$name.json")"
 else
-printf 'browser: %s\nturn metrics: %s\n' "$(jq -c '.done.final.stats' "$work/t.json")" "$(jq -c 'del(.first, .last)' "$work/t-metrics.json")"
-jq -e '.done.outcome == "measured" or .done.outcome == "ended"' "$work/t.json" >/dev/null ||
-  fail "the relay-only browser's call did not finish: $(jq -c '.done' "$work/t.json")"
+printf 'browser: %s\nturn metrics: %s\n' "$(jq -c '.done.final.stats' "$work/$name.json")" "$(jq -c 'del(.first, .last)' "$work/$name-metrics.json")"
+jq -e '.done.outcome == "measured" or .done.outcome == "ended"' "$work/$name.json" >/dev/null ||
+  fail "the relay-only browser's call did not finish: $(jq -c '.done' "$work/$name.json")"
 # The browser's own report of the path it took: the pair it selected has a relay candidate on its side.
 jq -e '.done.final.stats.selectedPair.local == "relay" and .done.final.stats.pairSucceeded
-  and .done.final.stats.dtlsState == "connected"' "$work/t.json" >/dev/null ||
-  fail "the browser's selected candidate was not a relay one: $(jq -c '.done.final.stats' "$work/t.json")"
+  and .done.final.stats.dtlsState == "connected"' "$work/$name.json" >/dev/null ||
+  fail "the browser's selected candidate was not a relay one: $(jq -c '.done.final.stats' "$work/$name.json")"
 jq -e '.done.final.stats.inbound.packets > 50 and .done.final.stats.outbound.packets > 50
-  and .done.final.stats.inbound.energy > 0 and (.done.final.stats.inbound.codec | ascii_downcase) == "audio/opus"' "$work/t.json" >/dev/null ||
-  fail "the media was not up both ways in Opus through the relay: $(jq -c '.done.final.stats' "$work/t.json")"
+  and .done.final.stats.inbound.energy > 0 and (.done.final.stats.inbound.codec | ascii_downcase) == "audio/opus"' "$work/$name.json" >/dev/null ||
+  fail "the media was not up both ways in Opus through the relay: $(jq -c '.done.final.stats' "$work/$name.json")"
 # The credential was accepted: no refusal from the TURN server reached the page, and Wireshark read the allocation.
-jq -e '[.events[] | select(.event == "ice_candidate_error" and .code == 401)] | length == 0' "$work/t.json" >/dev/null ||
-  fail "the TURN server refused the credential it issued: $(jq -c '.events' "$work/t.json")"
-jq -e '.wire.turn.allocate_successes >= 1' "$work/t.json" >/dev/null ||
-  fail "Wireshark read no successful TURN allocation: $(jq -c '.wire.turn' "$work/t.json")"
+jq -e '[.events[] | select(.event == "ice_candidate_error" and .code == 401)] | length == 0' "$work/$name.json" >/dev/null ||
+  fail "the TURN server refused the credential it issued: $(jq -c '.events' "$work/$name.json")"
+jq -e '.wire.turn.allocate_successes >= 1' "$work/$name.json" >/dev/null ||
+  fail "Wireshark read no successful TURN allocation: $(jq -c '.wire.turn' "$work/$name.json")"
 # siphon-rtp's own account of it, from its metrics: an allocation was alive while the call ran (the gauge is back
 # at zero after) and the bytes it relayed grew in both directions.
 jq -e '.peak_allocations >= 1 and (.relayed_bytes_after - .relayed_bytes_before) > 5000
   and .last.relayed_bytes.client_to_peer > .first.relayed_bytes.client_to_peer
-  and .last.relayed_bytes.peer_to_client > .first.relayed_bytes.peer_to_client' "$work/t-metrics.json" >/dev/null ||
-  fail "siphon-rtp's TURN metrics show no relayed media: $(cat "$work/t-metrics.json")"
+  and .last.relayed_bytes.peer_to_client > .first.relayed_bytes.peer_to_client' "$work/$name-metrics.json" >/dev/null ||
+  fail "siphon-rtp's TURN metrics show no relayed media: $(cat "$work/$name-metrics.json")"
 fi
 if [ "$t_limited" = 0 ]; then
-  printf 't: the relay-only browser selected a relay candidate and siphon-rtp relayed its media\n'
+  printf '%s: the relay-only browser selected a relay candidate and siphon-rtp relayed its media\n' "$name"
 else
-  printf 't: the credential the API issued was accepted by the relay (an allocation); the relayed media is the known siphon-rtp #552 limit (0.31.0)\n'
+  printf '%s: the credential the API issued was accepted by the relay (an allocation); the relayed media is the known siphon-rtp #552 limit (0.30.2)\n' "$name"
 fi
 
+}
+
+relay_call t "/out/ice-servers.json" 6
+assert_relay t
+
+# u: a browser given the turns: URI alone (UDP and 3478 are not among what it may try), so its allocation can only
+# have gone through TLS on 443 by SNI, through Caddy, to siphon-rtp's TCP listener. In `tls` mode that is what t is
+# already, so u is the mixed mode's.
+if [ "$turn_mode" = mixed ]; then
+  jq '.ice_servers[0].urls |= map(select(startswith("turns:")))' "$work/out/ice-servers.json" >"$work/out/ice-servers-turns.json"
+  jq -e '.ice_servers[0].urls == ["turns:office.test:443?transport=tcp"]' "$work/out/ice-servers-turns.json" >/dev/null ||
+    fail "the turns-only servers file is not the one turns: URI: $(cat "$work/out/ice-servers-turns.json")"
+  relay_call u "/out/ice-servers-turns.json" 6
+  assert_relay u
+fi
 # The negative control: the same browser and the same call with a credential that expired long ago. The server
 # answers 401, the browser gathers no relay candidate, and with nothing else allowed it has no path.
 relay_call t-expired "/out/ice-servers-expired.json" 4

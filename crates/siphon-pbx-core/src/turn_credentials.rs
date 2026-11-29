@@ -122,9 +122,26 @@ pub struct IceServer {
     pub credential: String,
 }
 
+/// The URI a node with `SIPHON_PBX_TURN_TLS` registers for `turns:` on organisation hosts. It names no host, because
+/// the host is the organisation's own and is only known per request: each answer replaces `%HOST%` with the host
+/// the browser opened its WebSocket on and `%PORT%` with the port that address uses (443).
+pub const ORGANISATION_HOST_URI: &str = "turns:%HOST%:%PORT%?transport=tcp";
+
+/// `uri` with the organisation-host placeholder filled in for `host` and `port`; any other URI as it is.
+pub fn for_host(uri: &str, host: &str, port: u16) -> String {
+    if uri == ORGANISATION_HOST_URI {
+        format!("turns:{host}:{port}?transport=tcp")
+    } else {
+        uri.to_owned()
+    }
+}
+
 /// Refuse a URI that is not `stun:`, `turn:` or `turns:` followed by a host, an optional port and an
 /// optional `?transport=udp` or `?transport=tcp` (RFC 7064, RFC 7065).
 pub fn check_uri(uri: &str) -> Result<(), TurnError> {
+    if uri == ORGANISATION_HOST_URI {
+        return Ok(());
+    }
     let refuse = |reason: &str| TurnError::Uri {
         uri: uri.to_owned(),
         reason: reason.to_owned(),
@@ -245,11 +262,15 @@ impl TurnSettings {
         node_uris: &[Vec<String>],
         tag: &str,
         now: jiff::Timestamp,
+        organisation_host: (&str, u16),
     ) -> Vec<IceServer> {
         let credential = self.mint(tag, now);
         let mut seen: Vec<Vec<String>> = Vec::new();
         for uris in node_uris {
-            let mut sorted = uris.clone();
+            let mut sorted: Vec<String> = uris
+                .iter()
+                .map(|uri| for_host(uri, organisation_host.0, organisation_host.1))
+                .collect();
             sorted.sort();
             if sorted.is_empty() || seen.contains(&sorted) {
                 continue;
@@ -439,6 +460,7 @@ mod tests {
             &[a.clone(), b.clone(), a.clone(), b_reordered, Vec::new()],
             "m-user",
             at(1_000),
+            ("office.example.com", 443),
         );
         assert_eq!(servers.len(), 2, "{servers:?}");
         assert_eq!(servers[0].urls, a);
@@ -450,6 +472,54 @@ mod tests {
             servers[0].credential,
             credential_for(&secret("static-auth-secret"), 4_600, "m-user").credential
         );
-        assert!(settings.ice_servers(&[], "m-user", at(1_000)).is_empty());
+        assert!(
+            settings
+                .ice_servers(&[], "m-user", at(1_000), ("office.example.com", 443))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_organisation_host_uri_is_filled_in_per_answer_and_nothing_else_is() {
+        let settings = TurnSettings::new(
+            secret("static-auth-secret"),
+            vec![
+                "turn:192.0.2.10:3478".to_owned(),
+                ORGANISATION_HOST_URI.to_owned(),
+            ],
+            3600,
+        )
+        .expect("the placeholder is a URI settings accept");
+        let nodes = vec![
+            vec![
+                "turn:192.0.2.10:3478".to_owned(),
+                ORGANISATION_HOST_URI.to_owned(),
+            ],
+            // A second node serving the same way is the same entry once the host is filled in.
+            vec![
+                ORGANISATION_HOST_URI.to_owned(),
+                "turn:192.0.2.10:3478".to_owned(),
+            ],
+        ];
+        let office = settings.ice_servers(&nodes, "m-user", at(1_000), ("office.example.com", 443));
+        assert_eq!(office.len(), 1, "{office:?}");
+        assert_eq!(
+            office[0].urls,
+            [
+                "turn:192.0.2.10:3478",
+                "turns:office.example.com:443?transport=tcp"
+            ]
+        );
+        // The same nodes answered on another organisation's host, and on a port the public address names.
+        let other = settings.ice_servers(&nodes, "m-user", at(1_000), ("other.example.com", 8443));
+        assert_eq!(
+            other[0].urls,
+            [
+                "turn:192.0.2.10:3478",
+                "turns:other.example.com:8443?transport=tcp"
+            ]
+        );
+        // A look-alike is not the placeholder: it is refused as the malformed URI it is.
+        assert!(check_uri("turns:%HOST%:443").is_err());
     }
 }

@@ -20,6 +20,7 @@ use siphon_pbx_core::turn_credentials::IceServer;
 use crate::AppState;
 use crate::error::ApiResult;
 use crate::session::SignedIn;
+use crate::site::RequestHost;
 
 fn no_store() -> [(HeaderName, HeaderValue); 1] {
     [(CACHE_CONTROL, HeaderValue::from_static("no-store"))]
@@ -35,6 +36,7 @@ pub struct IceServers {
 pub async fn ice_servers(
     State(state): State<AppState>,
     SignedIn(user): SignedIn,
+    RequestHost(host): RequestHost,
 ) -> ApiResult<impl IntoResponse> {
     let Some(turn) = state.turn.as_deref() else {
         return Ok((
@@ -49,6 +51,7 @@ pub async fn ice_servers(
         &node_uris,
         &format!("m-{}", user.user_id),
         jiff::Timestamp::now(),
+        (host.as_str(), state.public_address.effective_port()),
     );
     Ok((no_store(), Json(IceServers { ice_servers })))
 }

@@ -75,7 +75,11 @@ What else is in it:
   itself is not ours: siphon-pbx works with an IMS core you already have.
 - **WebRTC.** A browser can register as an extension over secure WebSocket with its own WebRTC SIP
   client (JsSIP works) and call and be called, including to prompts, voicemail and trunks. A phone built
-  into the console is not there yet, and some media pairings are still limited, see Status.
+  into the console is not there yet, and some media pairings are still limited, see Status. A browser
+  behind a network that allows only TCP 443 gets media through the built-in TURN relay over TLS
+  (`turns:`), served on its organisation's own host on 443 beside the console: `docker-compose.turns.yml` adds it
+  to the TURN layer, `docker-compose.turns-only.yml` runs it with nothing on 3478 at all. Neither needs a name or
+  a certificate of its own, only 443/tcp open.
 - **Several nodes on one database.** Each trunk registers from one node, a phone registered on another
   node still rings, a trunk's registration moves when its node dies, and siphon-sip's registrar can live
   in Redis or Valkey.

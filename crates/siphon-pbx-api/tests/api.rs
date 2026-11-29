@@ -382,6 +382,7 @@ impl App {
                 storage: siphon_pbx_core::caddy::CertificateStorage::FileSystem,
                 issuer: siphon_pbx_core::caddy::CertificateIssuer::Acme,
                 master_key: self.state.master_key.clone(),
+                turns_on_organisation_hosts: false,
             })),
             ..self.state.clone()
         };
@@ -17977,6 +17978,73 @@ async fn without_a_turn_relay_the_ice_servers_are_an_empty_list_for_a_signed_in_
     let mut stranger = office.at(&office.host.clone());
     let refused = stranger.get("/api/v1/webrtc/ice-servers").await;
     assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{}", refused.body);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_node_with_the_tls_switch_hands_out_turns_on_the_host_asked_and_one_without_does_not() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, office) = onboard(&test).await;
+    let relay = |tls: bool, uris: &[&str]| siphon_pbx_core::turn_config::TurnConfig {
+        uris: uris.iter().map(|uri| (*uri).to_owned()).collect(),
+        tls,
+        ..siphon_pbx_core::turn_config::TurnConfig::default()
+    };
+    let registered = |config: &siphon_pbx_core::turn_config::TurnConfig| config.effective_uris();
+    let urls = |answer: &Reply| -> Vec<Value> {
+        answer.body["ice_servers"]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .map(|server| server["urls"].clone())
+            .collect()
+    };
+
+    // The control: a node without the switch hands out its turn: URIs and no turns: one.
+    let plain = relay(
+        false,
+        &["turn:192.0.2.10:3478", "turn:192.0.2.10:3478?transport=tcp"],
+    );
+    let uris = registered(&plain);
+    let uris: Vec<&str> = uris.iter().map(String::as_str).collect();
+    register_node_with_relay(&test, "node-plain", &uris).await;
+    let mut member = office.with_a_turn_relay("static-auth-secret", 600);
+    let answer = member.get("/api/v1/webrtc/ice-servers").await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    assert_eq!(
+        urls(&answer),
+        [json!([
+            "turn:192.0.2.10:3478",
+            "turn:192.0.2.10:3478?transport=tcp"
+        ])]
+    );
+
+    // A node with the switch and no turn: URI at all (turns only): its one URI is the host the answer is
+    // given on, which is the host the browser opens /sip on, beside the first node's entry.
+    let only = relay(true, &[]);
+    let uris = registered(&only);
+    let uris: Vec<&str> = uris.iter().map(String::as_str).collect();
+    register_node_with_relay(&test, "node-turns", &uris).await;
+    let answer = member.get("/api/v1/webrtc/ice-servers").await;
+    let all = urls(&answer);
+    assert!(
+        all.contains(&json!([format!(
+            "turns:{}:{}?transport=tcp",
+            member.host,
+            // The port its WebSocket address uses: the public address's, which this test server has as http.
+            member.state.public_address.effective_port()
+        )])),
+        "{all:?}"
+    );
+    assert!(all.contains(&json!([
+        "turn:192.0.2.10:3478",
+        "turn:192.0.2.10:3478?transport=tcp"
+    ])));
+    assert!(
+        !answer.body.to_string().contains("%HOST%"),
+        "the placeholder never reaches a browser: {}",
+        answer.body
+    );
     test.finish().await.expect("cleanup");
 }
 

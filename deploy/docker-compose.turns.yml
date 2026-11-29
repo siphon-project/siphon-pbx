@@ -1,0 +1,46 @@
+# TURN over TLS (`turns:`) on 443, beside the plain TURN of docker-compose.turn.yml: a browser behind a network
+# that lets nothing but 443 out reaches siphon-rtp's relay as turns:<its organisation's host>:443?transport=tcp,
+# the same host and port it opens its WebSocket on, and a browser on an open network keeps using turn: on 3478. An
+# opt-in layer, named after the TLS proxy and the TURN layer:
+#
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.telephony.yml:docker-compose.tls.yml:docker-compose.turn.yml:docker-compose.turns.yml
+#
+# **With `docker-compose.host.yml`, name the host variants and this layer's own, last:**
+#
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.telephony.yml:docker-compose.tls.yml:docker-compose.host.yml:docker-compose.tls-host.yml:docker-compose.turn.yml:docker-compose.turn-host.yml:docker-compose.turns.yml:docker-compose.turns-host.yml
+#
+# For a deployment with no public 3478 at all, use docker-compose.turns-only.yml in place of docker-compose.turn.yml
+# and this layer.
+#
+# What it sets up:
+#
+# - SIPHON_PBX_TURN_TLS, which needs no name, no DNS record and no certificate of its own: the relay is reached on
+#   each organisation's own host. siphon-pbx adds one URI to what this node registers and hands out, and fills
+#   it in per answer with the host the browser opened /sip on (`GET /api/v1/webrtc/ice-servers` and a web call's
+#   token answer both). Caddy's 443 becomes a layer4 server: it terminates the TLS with that host's certificate
+#   (issued on demand, behind the same ask as ever), sends a STUN/TURN stream to siphon-rtp's TURN TCP listener
+#   and everything else, with the client's address in a PROXY header, to the HTTPS site, which is then a plain
+#   HTTP one on loopback. Same-host HTTPS, WSS and the console are served as before, over HTTP/2 or HTTP/1.1.
+# - Nothing else is published: 443 is the proxy's own port. Keep it open to everyone; 80 too, for certificates.
+# - siphon-rtp 0.30.1 does not read a PROXY header on its TURN listener, so Caddy sends none to it and siphon-rtp
+#   sees the proxy as every browser's address. To turn it on once siphon-rtp reads one, two lines change
+#   together: `proxy_protocol v2` in the proxy block of the render's STUN route (siphon-pbx's caddy module), and
+#   `--turn-proxy-protocol-from` naming the proxy's address in docker-compose.turn.yml's siphon-rtp command.
+# - Cross-node relay (a node relaying to another node's media) is not here: it needs siphon-rtp's
+#   `--turn-cluster-peers`, which lands with its own setting when siphon-rtp 0.30.3 is pinned.
+#
+# **Adding this layer recreates siphon-pbx and init-proxy, and Caddy takes the new render when init-proxy has
+# written it (a restart of the proxy, or `siphon-pbx proxy apply`).** Announce it: a restarted proxy drops
+# every connection it holds, phones' TLS and browsers' WebSockets included.
+
+services:
+  # init-proxy renders the proxy's configuration from the same settings siphon-pbx reads, and refuses the switch
+  # with no secret to mint under, so it is given the secret's path (the secrets volume is mounted read-only).
+  init-proxy:
+    environment:
+      SIPHON_PBX_TURN_SECRET_FILE: /secrets/turn_secret
+      SIPHON_PBX_TURN_TLS: "true"
+
+  siphon-pbx:
+    environment:
+      SIPHON_PBX_TURN_TLS: "true"

@@ -2850,6 +2850,82 @@ mod tests {
         }
     }
 
+    /// The switch registers the organisation-host `turns:` placeholder beside the listed URIs, or alone when none
+    /// is listed, which is how a deployment with no public 3478 runs. Each beside the switch off.
+    #[test]
+    fn the_tls_switch_adds_the_organisation_host_uri_beside_the_others_or_stands_alone() {
+        let directory =
+            std::env::temp_dir().join(format!("siphon-pbx-config-turns-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).expect("directory");
+        let secret_path = directory.join("turn_secret");
+        std::fs::write(&secret_path, "static-auth-secret").expect("secret");
+        let secret = (
+            crate::turn_config::TURN_SECRET_FILE,
+            secret_path.to_str().expect("path"),
+        );
+        let uris = (
+            crate::turn_config::TURN_URIS,
+            "turn:192.0.2.10:3478,turn:192.0.2.10:3478?transport=tcp",
+        );
+        let on = (crate::turn_config::TURN_TLS, "true");
+        let load = |pairs: &[(&str, &str)]| Config::load(None, environment(pairs));
+        let uris_of = |config: &Config| {
+            config
+                .turn()
+                .expect("turn")
+                .expect("a relay")
+                .uris()
+                .to_vec()
+        };
+
+        // Positive control: switch off, the URIs are exactly what was listed.
+        let off = load(&[secret, uris, (crate::turn_config::TURN_TLS, "false")]).expect("load");
+        assert_eq!(
+            uris_of(&off),
+            ["turn:192.0.2.10:3478", "turn:192.0.2.10:3478?transport=tcp"]
+        );
+        assert_eq!(off.turn.effective_uris(), uris_of(&off));
+
+        // Mixed: the listed ones, then the placeholder each answer fills in with the host it is given on.
+        let mixed = load(&[secret, uris, on]).expect("load");
+        let expected = [
+            "turn:192.0.2.10:3478",
+            "turn:192.0.2.10:3478?transport=tcp",
+            crate::turn_credentials::ORGANISATION_HOST_URI,
+        ];
+        assert_eq!(uris_of(&mixed), expected);
+        assert_eq!(mixed.turn.effective_uris(), expected);
+
+        // Turns only: the switch alone gives the one URI, and no UDP or plain TCP one.
+        let only = load(&[secret, on]).expect("load");
+        assert_eq!(
+            uris_of(&only),
+            [crate::turn_credentials::ORGANISATION_HOST_URI]
+        );
+        std::fs::remove_dir_all(&directory).expect("cleanup");
+    }
+
+    #[test]
+    fn the_tls_switch_needs_a_secret_and_is_true_or_false_and_nothing_else() {
+        let load = |pairs: &[(&str, &str)]| Config::load(None, environment(pairs));
+        let secret = (crate::turn_config::TURN_SECRET_FILE, "/secrets/turn_secret");
+        assert!(load(&[secret, (crate::turn_config::TURN_TLS, "true")]).is_ok());
+        assert!(
+            load(&[(crate::turn_config::TURN_TLS, "true")]).is_err(),
+            "the switch with no secret to mint under"
+        );
+        assert!(load(&[secret, (crate::turn_config::TURN_TLS, "yes")]).is_err());
+        // Blank is unset, as for every other variable of the section.
+        assert!(
+            load(&[(crate::turn_config::TURN_TLS, " ")])
+                .expect("load")
+                .turn()
+                .expect("turn")
+                .is_none()
+        );
+    }
+
     #[test]
     fn a_missing_or_empty_turn_secret_file_stops_the_process_when_the_relay_is_read() {
         let directory = std::env::temp_dir().join(format!(

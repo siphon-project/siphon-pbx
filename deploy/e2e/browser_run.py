@@ -149,6 +149,60 @@ class Collector:
                 self.condition.wait(remaining)
 
 
+def forward_tcp(listen, target):
+    """Listen on `listen` ("host:port") and relay each connection, bytes untouched, to `target`. Returns the
+    listening socket; a daemon thread accepts, and a pair of them copies each way.
+
+    A TURN allocation made over TCP or TLS leaves from the address of the network interface Chromium gathered on,
+    and in this container that includes loopback, which cannot reach the proxy's bridge address: the connection
+    from 127.0.0.1 fails with ICE error 701. So the relay-only browsers are given the proxy at a loopback address, and
+    this carries it there. TLS passes through it, so the certificate the browser checks is the proxy's own."""
+    import socket
+    import threading
+
+    def address(text):
+        host, _, port = text.rpartition(":")
+        return host, int(port)
+
+    server = socket.socket()
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(address(listen))
+    server.listen(16)
+
+    def pump(source, sink):
+        try:
+            while True:
+                data = source.recv(65536)
+                if not data:
+                    break
+                sink.sendall(data)
+        except OSError:
+            pass
+        finally:
+            for end in (source, sink):
+                try:
+                    end.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    def accept():
+        while True:
+            try:
+                client, _ = server.accept()
+            except OSError:
+                return
+            try:
+                upstream = socket.create_connection(address(target), timeout=10)
+            except OSError:
+                client.close()
+                continue
+            threading.Thread(target=pump, args=(client, upstream), daemon=True).start()
+            threading.Thread(target=pump, args=(upstream, client), daemon=True).start()
+
+    threading.Thread(target=accept, daemon=True).start()
+    return server
+
+
 def chromium_command(binary, url, profile, tone, mappings, spki, extra=()):
     """The command line of a headless Chromium that can hold a WebRTC call in a container, against a server
     whose certificate chains to the authority `spki` names."""
@@ -173,7 +227,11 @@ def chromium_command(binary, url, profile, tone, mappings, spki, extra=()):
         "--v=0",
     ]
     if mappings:
-        command.append("--host-resolver-rules=" + ",".join("MAP %s %s" % pair for pair in mappings))
+        # Each name twice, the second with the trailing dot: Chromium's own socket manager (the one that connects to
+        # a TURN server, over TLS or not) resolves the fully qualified form, "office.test.", which a rule for
+        # "office.test" does not match, and the allocation then never starts (ERR_NAME_NOT_RESOLVED, -105).
+        rules = ["MAP %s %s" % pair for pair in mappings] + ["MAP %s. %s" % pair for pair in mappings]
+        command.append("--host-resolver-rules=" + ",".join(rules))
     if spki:
         command.append("--ignore-certificate-errors-spki-list=%s" % spki)
     command += list(extra)
@@ -182,7 +240,8 @@ def chromium_command(binary, url, profile, tone, mappings, spki, extra=()):
 
 
 class Capture:
-    """tshark writing every UDP datagram the namespace sees to a file, until stopped."""
+    """tshark writing every UDP datagram the namespace sees, and the TCP of the TURN listener (3478: the plain hop
+    behind the proxy's `turns:`), to a file, until stopped."""
 
     def __init__(self, path):
         self.path = path
@@ -190,7 +249,7 @@ class Capture:
 
     def start(self):
         self.process = subprocess.Popen(
-            ["tshark", "-i", "any", "-f", "udp", "-w", self.path, "-q"],
+            ["tshark", "-i", "any", "-f", "udp or tcp port 3478", "-w", self.path, "-q"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
         )
@@ -357,6 +416,8 @@ def run(arguments):
     collector.start()
     capture = Capture(str(work / "capture.pcap"))
     capture.start()
+    for item in arguments.forward:
+        forward_tcp(*item.split("=", 1))
     log_path = work / "chromium.log"
     browser = None
     try:
@@ -459,6 +520,12 @@ def main():
         help="relay: the page may use no candidate but a TURN relay's, so a call that connects went through one",
     )
     parser.add_argument("--map-host", action="append", default=[], help="NAME=ADDRESS the browser resolves")
+    parser.add_argument(
+        "--forward",
+        action="append",
+        default=[],
+        help="LISTEN=TARGET (each HOST:PORT): relay TCP from one to the other while the browser runs",
+    )
     parser.add_argument("--spki", default="", help="base64 SHA-256 of the issuing authority's public key")
     parser.add_argument("--keep", default="", help="a directory to copy Chromium's log and the capture to")
     parser.add_argument("--owner", default="", help="UID:GID the copies are handed to")

@@ -216,11 +216,30 @@ pub fn render(
     storage: CertificateStorage,
     issuer: CertificateIssuer,
 ) -> String {
+    render_serving_turns(directory, rules, wildcard, console, storage, issuer, false)
+}
+
+/// [`render`] for a node that also serves `turns:` on every organisation's host (`SIPHON_PBX_TURN_TLS`). With `turns`
+/// set, a layer4 server owns 443: it terminates the TLS with the host's own certificate, hands a TURN stream to
+/// siphon-rtp, and sends everything else, with the client's address in a PROXY header, to the HTTPS site, which
+/// is then a plain HTTP one on loopback. Without it the render is exactly what it was.
+pub fn render_serving_turns(
+    directory: &ProxyDirectory,
+    rules: &AddressRules,
+    wildcard: Option<&Wildcard>,
+    console: &Hostname,
+    storage: CertificateStorage,
+    issuer: CertificateIssuer,
+    turns: bool,
+) -> String {
     let carries_credentials = wildcard.is_some() && issuer == CertificateIssuer::Acme;
     let mut out = String::new();
     out.push_str(HEADER);
     out.push_str("{\n");
     out.push_str(CERTIFICATES);
+    if turns {
+        out.push_str(TURNS_GLOBALS);
+    }
     out.push_str(storage_option(storage));
     if carries_credentials {
         out.push_str(NO_AUTOSAVE);
@@ -230,7 +249,15 @@ pub fn render(
     out.push_str(SIP_TLS_OPEN);
     out.push_str(&sip_tls_refusals(rules));
     out.push_str(SIP_TLS_ROUTE);
+    if turns {
+        out.push_str(&turns_server(rules));
+    }
+    out.push_str(LAYER4_CLOSE);
     out.push_str("}\n\n");
+    if turns {
+        out.push_str(&turns_sites(rules, wildcard, console, issuer));
+        return out;
+    }
     out.push_str(SITE_OPEN);
     out.push_str(&site_body(rules, console));
     if let Some(wildcard) = wildcard {
@@ -446,6 +473,122 @@ fn site_refusals(rules: &AddressRules, console: &Hostname) -> String {
     out
 }
 
+/// Where the plain HTTP site listens when 443 is layer4's: loopback only, and never published.
+pub const TURNS_HTTP_PORT: u16 = 8480;
+
+/// The port of the anchors that hold the certificate policies, which nothing connects to.
+const TURNS_ANCHOR_PORT: u16 = 8444;
+
+/// Where the anchors listen: a unix socket, because a `bind` to an address would make Caddy bind its ACME
+/// challenge solvers there as well, and a socket nothing opens listens on no interface at all.
+const TURNS_ANCHOR_SOCKET: &str = "unix//tmp/siphon-pbx-turns-anchor.sock";
+
+/// The global options for a node that serves `turns:`: the plain site takes the PROXY header layer4 writes (and
+/// from loopback only), speaks HTTP/1.1 and h2c, and Caddy's own redirect from 80 is replaced by the explicit one in
+/// [`turns_sites`], because the automatic one would send a browser to the port of the anchor.
+const TURNS_GLOBALS: &str = r#"	auto_https disable_redirects
+	servers 127.0.0.1:8480 {
+		protocols h1 h2c
+		listener_wrappers {
+			proxy_protocol {
+				allow 127.0.0.0/8
+			}
+		}
+	}
+"#;
+
+/// The layer4 server on 443 of a node that serves `turns:`, with the deployment's refusals for the TURN stream.
+///
+/// Why this shape. A TURN client opens TLS to the organisation's own host, the same host and port its WebSocket
+/// uses, and the first thing it says inside the TLS is a STUN message: a browser on a network that lets out only
+/// 443 can reach the relay with no other name and no other certificate. Only after the TLS is terminated can
+/// that be told from HTTP, so layer4 owns 443 and terminates it with the host's own certificate (issued on
+/// demand through the same gate as before; ALPN offers h2 and http/1.1). The first eight bytes tell a STUN
+/// message from anything else: type and length (the first byte is 0 or 1), then the magic cookie 0x2112A442
+/// (RFC 8489), whose third byte is not valid UTF-8, hence the `.`. No `{n}` quantifier: Caddy reads
+/// `{...}` in a pattern as a placeholder and empties it. A TURN client's first message is always STUN (an
+/// Allocate), so the connection is decided by it; ChannelData only comes after.
+///
+/// STUN goes to siphon-rtp's TURN TCP listener, in the clear, with no PROXY header: siphon-rtp 0.30.1 reads none
+/// there, so it sees this proxy as every browser's address. TURN authenticates the credential and not the address,
+/// so the relay works. To turn PROXY v2 on once siphon-rtp reads it (`--turn-proxy-protocol-from`), add
+/// `proxy_protocol v2` to that proxy block and name this proxy's address in that flag. Everything else goes to the
+/// plain site, with a PROXY v2 header naming the client, so the rules' addresses, the rate limit and the logs see
+/// who connected.
+fn turns_server(rules: &AddressRules) -> String {
+    let stun = r"regexp `(?s)^[\x00\x01]...\x21\x12.\x42` 8";
+    let mut matchers = String::new();
+    let mut routes = String::new();
+    // A refusal is scoped to the STUN stream: the site answers a refused address its own `403`.
+    if !rules.deny.is_empty() {
+        matchers.push_str(&format!(
+            "\t\t\t\t\t@stun_address_denied {{\n\t\t\t\t\t\t{stun}\n\t\t\t\t\t\tremote_ip {}\n\t\t\t\t\t}}\n",
+            ranges(&rules.deny)
+        ));
+        routes.push_str("\t\t\t\t\troute @stun_address_denied {\n\t\t\t\t\t\tclose\n\t\t\t\t\t}\n");
+    }
+    if !rules.allow.is_empty() {
+        matchers.push_str(&format!(
+            "\t\t\t\t\t@stun_address_not_allowed {{\n\t\t\t\t\t\t{stun}\n\t\t\t\t\t\tnot remote_ip {}\n\t\t\t\t\t}}\n",
+            ranges(&rules.allow)
+        ));
+        routes.push_str(
+            "\t\t\t\t\troute @stun_address_not_allowed {\n\t\t\t\t\t\tclose\n\t\t\t\t\t}\n",
+        );
+    }
+    format!(
+        "{TURNS_COMMENT}\t\t:443 {{\n\t\t\troute {{\n\t\t\t\ttls {{\n\t\t\t\t\tconnection_policy {{\n\t\t\t\t\t\talpn h2 http/1.1\n\t\t\t\t\t}}\n\t\t\t\t}}\n\t\t\t\tsubroute {{\n{matchers}\t\t\t\t\t@stun {stun}\n{routes}\t\t\t\t\troute @stun {{\n\t\t\t\t\t\tproxy {{\n\t\t\t\t\t\t\tupstream {{$SIPHON_PBX_TURN_TLS_UPSTREAM:siphon-pbx:3478}}\n\t\t\t\t\t\t}}\n\t\t\t\t\t}}\n\t\t\t\t\troute {{\n\t\t\t\t\t\tproxy {{\n\t\t\t\t\t\t\tproxy_protocol v2\n\t\t\t\t\t\t\tupstream 127.0.0.1:{TURNS_HTTP_PORT}\n\t\t\t\t\t\t}}\n\t\t\t\t\t}}\n\t\t\t\t}}\n\t\t\t}}\n\t\t}}\n"
+    )
+}
+
+/// What the 443 server is, in the file.
+const TURNS_COMMENT: &str = r#"	# HTTPS and TURN over TLS (`turns:`) on 443 (docker-compose.turns.yml). This server owns 443: it terminates
+	# the TLS with the name's own certificate, tells a TURN stream from HTTP by its first bytes, and sends the
+	# rest to the plain site below, on loopback, with a PROXY v2 header naming the client. See siphon-pbx's
+	# caddy module for why, and for what the hop to siphon-rtp does not carry.
+"#;
+
+/// The sites of a node that serves `turns:`: the plain one every request is handled by, the anchors that carry
+/// the TLS policies layer4 terminates with (nothing connects to them), and the redirect from 80.
+fn turns_sites(
+    rules: &AddressRules,
+    wildcard: Option<&Wildcard>,
+    console: &Hostname,
+    issuer: CertificateIssuer,
+) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "# The site every HTTP request on 443 is handled by: plain HTTP on loopback, reached through the layer4\n# server above, which writes the PROXY header that gives it the client's address.\nhttp://:{TURNS_HTTP_PORT} {{\n\tbind 127.0.0.1\n"
+    ));
+    out.push_str(&site_body(rules, console));
+    out.push_str(&format!(
+        "\n# What layer4's certificates are issued by: a policy for any name, on demand, behind the same ask as ever.\n# Nothing connects to this site; it exists so the policy does.\nhttps://:{TURNS_ANCHOR_PORT} {{\n\tbind {TURNS_ANCHOR_SOCKET}\n\ttls {{\n\t\ton_demand\n\t}}\n\trespond 421\n}}\n"
+    ));
+    if let Some(wildcard) = wildcard {
+        out.push('\n');
+        out.push_str(&wildcard_anchor(wildcard, issuer));
+    }
+    out.push_str(
+        "\n# Port 80 sends a browser to HTTPS, as Caddy's own redirect does when it serves 443 itself; the\n# ACME HTTP challenge is answered here too.\nhttp:// {\n\tredir https://{host}{uri} 308\n}\n",
+    );
+    out
+}
+
+/// The wildcard certificate's anchor: the site that makes Caddy obtain and keep it, and nothing more.
+fn wildcard_anchor(wildcard: &Wildcard, issuer: CertificateIssuer) -> String {
+    let site = wildcard_site(wildcard, issuer);
+    // wildcard_site opens the site at its address; the anchor keeps it off 443 and off every interface.
+    let anchored = site.replacen(
+        &format!("{} {{\n", wildcard.site()),
+        &format!(
+            "https://{}:{TURNS_ANCHOR_PORT} {{\n\tbind {TURNS_ANCHOR_SOCKET}\n",
+            wildcard.site()
+        ),
+        1,
+    );
+    format!("{anchored}\trespond 421\n}}\n")
+}
+
 /// The global `storage` option for `storage`: nothing for Caddy's own data volume, so the default render
 /// is unchanged.
 fn storage_option(storage: CertificateStorage) -> &'static str {
@@ -623,7 +766,21 @@ pub async fn apply(
     storage: CertificateStorage,
     issuer: CertificateIssuer,
 ) -> Result<Written, ProxyError> {
-    let rendered = render(directory, rules, wildcard, console, storage, issuer);
+    apply_serving_turns(directory, rules, wildcard, console, storage, issuer, false).await
+}
+
+/// [`apply`] for a node that also serves `turns:` on organisation hosts ([`render_serving_turns`]).
+pub async fn apply_serving_turns(
+    directory: &ProxyDirectory,
+    rules: &AddressRules,
+    wildcard: Option<&Wildcard>,
+    console: &Hostname,
+    storage: CertificateStorage,
+    issuer: CertificateIssuer,
+    turns: bool,
+) -> Result<Written, ProxyError> {
+    let rendered =
+        render_serving_turns(directory, rules, wildcard, console, storage, issuer, turns);
     let secrets = wildcard.map(Wildcard::secrets).unwrap_or_default();
     let socket = directory.admin_socket();
     if let Err(error) = load_carrying(&socket, &rendered, &secrets).await {
@@ -744,8 +901,10 @@ const SIP_TLS_ROUTE: &str = r#"			route {
 				}
 			}
 		}
-	}
 "#;
+
+/// The end of the layer4 app.
+const LAYER4_CLOSE: &str = "\t}\n";
 
 /// The HTTPS site, up to where it handles a request: the address rules' refusals go first.
 const SITE_OPEN: &str = r#"https:// {
@@ -921,6 +1080,111 @@ mod tests {
             .into_iter()
             .filter(|line| !line.trim_start().starts_with('#'))
             .collect()
+    }
+
+    fn render_turns(rules: &AddressRules, wildcard: Option<&Wildcard>, turns: bool) -> String {
+        render_serving_turns(
+            &stack_directory(),
+            rules,
+            wildcard,
+            &console(),
+            CertificateStorage::FileSystem,
+            CertificateIssuer::Acme,
+            turns,
+        )
+    }
+
+    fn code_lines(rendered: &str) -> String {
+        rendered
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn without_the_switch_the_render_is_the_default_and_has_no_trace_of_the_relay() {
+        let default = render(
+            &stack_directory(),
+            &AddressRules::default(),
+            None,
+            &console(),
+            CertificateStorage::FileSystem,
+            CertificateIssuer::Acme,
+        );
+        let off = render_turns(&AddressRules::default(), None, false);
+        assert_eq!(off, default);
+        let text = code_lines(&off);
+        assert!(!text.contains(":443 {"), "{off}");
+        assert!(!text.contains("regexp"), "{off}");
+        assert!(text.contains("https:// {"), "{off}");
+    }
+
+    #[test]
+    fn with_the_switch_layer4_owns_443_and_the_site_is_plain_http_on_loopback() {
+        let rendered = render_turns(&AddressRules::default(), None, true);
+        let text = code_lines(&rendered);
+        // layer4 on 443: terminate, offer h2, STUN to siphon-rtp, the rest to the plain site with PROXY v2.
+        assert!(text.contains(":443 {"), "{rendered}");
+        assert!(text.contains("alpn h2 http/1.1"), "{rendered}");
+        assert!(
+            text.contains(r"@stun regexp `(?s)^[\x00\x01]...\x21\x12.\x42` 8"),
+            "{rendered}"
+        );
+        assert!(
+            text.contains("upstream {$SIPHON_PBX_TURN_TLS_UPSTREAM:siphon-pbx:3478}"),
+            "{rendered}"
+        );
+        assert!(text.contains("upstream 127.0.0.1:8480"), "{rendered}");
+        // No `{n}` quantifier in the pattern: Caddy would read it as a placeholder.
+        let pattern = text
+            .lines()
+            .find(|line| line.contains("@stun regexp"))
+            .expect("pattern");
+        assert!(!pattern.contains("}"), "{pattern}");
+        // The STUN hop has no PROXY header (siphon-rtp 0.30.1 reads none); the HTTP hop has one.
+        let stun_route = &text[text.find("route @stun {").expect("route")..];
+        let stun_route = &stun_route[..stun_route.find("\n\t\t\t\t\troute {").expect("end")];
+        assert!(!stun_route.contains("proxy_protocol"), "{rendered}");
+        assert!(
+            text.contains("proxy_protocol v2\n\t\t\t\t\t\t\tupstream 127.0.0.1:8480"),
+            "{rendered}"
+        );
+        // The site: plain, loopback, takes the PROXY header from loopback only, h1 and h2c.
+        assert!(
+            text.contains("http://:8480 {\n\tbind 127.0.0.1"),
+            "{rendered}"
+        );
+        assert!(text.contains("servers 127.0.0.1:8480 {"), "{rendered}");
+        assert!(text.contains("protocols h1 h2c"), "{rendered}");
+        assert!(text.contains("allow 127.0.0.0/8"), "{rendered}");
+        // The on-demand policy lives on an anchor nothing connects to, and 80 redirects with 308.
+        assert!(
+            text.contains("https://:8444 {\n\tbind unix//tmp/siphon-pbx-turns-anchor.sock\n\ttls {\n\t\ton_demand"),
+            "{rendered}"
+        );
+        assert!(text.contains("redir https://{host}{uri} 308"), "{rendered}");
+        // What the site does is what it did: the WebSocket split and the proxy to siphon-pbx.
+        assert!(text.contains("reverse_proxy siphon-pbx:8080"), "{rendered}");
+        assert!(text.contains("@sip_websocket {"), "{rendered}");
+        // The old site bound 443 itself: nothing but layer4 does now.
+        assert!(!text.contains("https:// {"), "{rendered}");
+        // 5061 is unchanged.
+        assert!(text.contains(":5061 {"), "{rendered}");
+    }
+
+    #[test]
+    fn with_the_switch_a_refusing_rule_closes_the_stun_stream_and_the_site_still_answers_403() {
+        let rules = rules(&["198.51.100.0/24"], &["203.0.113.0/24"], &[]);
+        let rendered = render_turns(&rules, None, true);
+        let text = code_lines(&rendered);
+        assert!(text.contains("@stun_address_denied {"), "{rendered}");
+        assert!(text.contains("remote_ip 203.0.113.0/24"), "{rendered}");
+        assert!(text.contains("not remote_ip 198.51.100.0/24"), "{rendered}");
+        // Positive control: the site's own refusals are still a 403 for HTTP, which is not closed.
+        assert!(text.contains("respond @address_denied"), "{rendered}");
+        let without = render_turns(&rules, None, false);
+        assert!(!code_lines(&without).contains("@stun_address"), "{without}");
     }
 
     #[test]
@@ -1726,6 +1990,14 @@ mod tests {
             ),
             shipped
         );
+    }
+
+    #[test]
+    fn the_render_that_serves_turns_is_the_turns_caddyfile_in_the_repository() {
+        // What a deployment with SIPHON_PBX_TURN_TLS and no rules runs, held beside the default one: deploy/e2e/tls.sh
+        // compares the file Caddy runs with it when it is run with TURNS=1.
+        let shipped = include_str!("../../../deploy/caddy/Caddyfile.turns");
+        assert_eq!(render_turns(&AddressRules::default(), None, true), shipped);
     }
 
     #[test]

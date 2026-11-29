@@ -387,6 +387,12 @@ impl PublicAddress {
         &self.host
     }
 
+    /// The port a browser reaches this address on: the one in the URL, or the scheme's default.
+    pub fn effective_port(&self) -> u16 {
+        self.port
+            .unwrap_or(if self.scheme == "https" { 443 } else { 80 })
+    }
+
     /// A link to `path`, which starts with `/`, on `host`, with this address's scheme and port.
     pub fn link(&self, host: &Hostname, path: &str) -> String {
         match self.port {

@@ -259,6 +259,9 @@ pub struct Proxy {
     pub storage: CertificateStorage,
     pub issuer: CertificateIssuer,
     pub master_key: Option<std::sync::Arc<MasterKey>>,
+    /// Whether this node serves `turns:` on every organisation's own host on 443 (`SIPHON_PBX_TURN_TLS`): the
+    /// render then puts a layer4 server on 443 that tells a TURN stream from HTTP after the TLS is terminated.
+    pub turns_on_organisation_hosts: bool,
 }
 
 impl Proxy {
@@ -269,13 +272,14 @@ impl Proxy {
 
     /// The render of `configuration` for this proxy.
     pub fn render(&self, configuration: &ProxyConfiguration) -> String {
-        caddy::render(
+        caddy::render_serving_turns(
             &self.directory,
             &configuration.rules,
             configuration.wildcard.as_ref(),
             &self.console,
             self.storage,
             self.issuer,
+            self.turns_on_organisation_hosts,
         )
     }
 
@@ -284,13 +288,14 @@ impl Proxy {
         &self,
         configuration: &ProxyConfiguration,
     ) -> std::result::Result<Written, ProxyError> {
-        caddy::apply(
+        caddy::apply_serving_turns(
             &self.directory,
             &configuration.rules,
             configuration.wildcard.as_ref(),
             &self.console,
             self.storage,
             self.issuer,
+            self.turns_on_organisation_hosts,
         )
         .await
     }

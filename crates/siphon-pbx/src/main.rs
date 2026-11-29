@@ -869,7 +869,7 @@ async fn serve(
     let role = instances::Role {
         registers_trunks: registration_token.is_some(),
         cluster_address: config.cluster_address,
-        turn_uris: config.turn.uris.clone(),
+        turn_uris: config.turn.effective_uris(),
     };
     let registration =
         instances::register(&database, &config.node_id, &role, RELEASE, latest_version())
@@ -1319,6 +1319,7 @@ async fn serve(
                 issuer: config.certificate_issuer,
                 // The wildcard certificate's DNS credentials are opened with it for every render.
                 master_key: master_key.clone(),
+                turns_on_organisation_hosts: config.turn.tls,
             }))
         }
         None => {

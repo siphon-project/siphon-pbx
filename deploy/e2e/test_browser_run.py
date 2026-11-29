@@ -282,7 +282,11 @@ class Command(unittest.TestCase):
 
     def test_it_resolves_the_organisations_name_to_the_proxy_and_no_other_name(self):
         command = self.command(mappings=[("office.test", "192.0.2.5"), ("pbx.test", "192.0.2.5")])
-        self.assertIn("--host-resolver-rules=MAP office.test 192.0.2.5,MAP pbx.test 192.0.2.5", command)
+        self.assertIn(
+            "--host-resolver-rules=MAP office.test 192.0.2.5,MAP pbx.test 192.0.2.5,"
+            "MAP office.test. 192.0.2.5,MAP pbx.test. 192.0.2.5",
+            command,
+        )
         self.assertFalse([flag for flag in self.command(mappings=[]) if "host-resolver" in flag])
 
 
@@ -305,6 +309,34 @@ class PageConfiguration(unittest.TestCase):
         )
         values.update(overrides)
         return type("Arguments", (), values)()
+
+    def test_it_relays_bytes_untouched_from_a_loopback_address_to_the_proxy(self):
+        import socket
+        import threading
+
+        echo = socket.socket()
+        echo.bind(("127.0.0.1", 0))
+        echo.listen(1)
+
+        def serve():
+            connection, _ = echo.accept()
+            connection.sendall(connection.recv(100)[::-1])
+            connection.close()
+
+        threading.Thread(target=serve, daemon=True).start()
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        listen = "127.0.0.1:%d" % probe.getsockname()[1]
+        probe.close()
+        relay = browser_run.forward_tcp(listen, "127.0.0.1:%d" % echo.getsockname()[1])
+        try:
+            client = socket.create_connection(("127.0.0.1", int(listen.rsplit(":", 1)[1])), timeout=5)
+            client.sendall(b"\x16\x03\x01 hello")
+            self.assertEqual(client.recv(100), b"olleh \x01\x03\x16")
+            client.close()
+        finally:
+            relay.close()
+            echo.close()
 
     def test_it_asks_for_every_kind_of_candidate_and_names_no_server_unless_told_to(self):
         configuration = browser_run.page_configuration(self.arguments())

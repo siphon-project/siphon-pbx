@@ -49,6 +49,10 @@ TEAMS = ["docker-compose.teams.yml"]
 CDR = ["docker-compose.cdr.yml"]
 TURN = ["docker-compose.turn.yml"]
 TURN_HOST = ["docker-compose.turn-host.yml"]
+TURNS = ["docker-compose.turns.yml"]
+TURNS_HOST = ["docker-compose.turns-host.yml"]
+TURNS_ONLY = ["docker-compose.turns-only.yml"]
+TURNS_ONLY_HOST = ["docker-compose.turns-only-host.yml"]
 
 # Every combination the layers' own headers document, in the order they document.
 PUBLISHED = {
@@ -60,6 +64,8 @@ PUBLISHED = {
     "telephony+teams+tls": BASE + TEAMS + TLS,
     "telephony+turn": BASE + TURN,
     "telephony+tls+turn": BASE + TLS + TURN,
+    "telephony+tls+turn+turns": BASE + TLS + TURN + TURNS,
+    "telephony+tls+turns-only": BASE + TLS + TURNS_ONLY,
 }
 HOST_NAMESPACE = {
     "telephony+host": BASE + HOST,
@@ -68,6 +74,8 @@ HOST_NAMESPACE = {
     "telephony+voice+tls+host": BASE + VOICE + TLS + HOST + TLS_HOST + VOICE_HOST,
     "telephony+teams+host": BASE + TEAMS + HOST,
     "telephony+turn+host": BASE + HOST + TURN + TURN_HOST,
+    "telephony+tls+turn+turns+host": BASE + TLS + HOST + TLS_HOST + TURN + TURN_HOST + TURNS + TURNS_HOST,
+    "telephony+tls+turns-only+host": BASE + TLS + HOST + TLS_HOST + TURNS_ONLY + TURNS_ONLY_HOST,
 }
 
 TEAMS_VARIABLES = [
@@ -421,6 +429,76 @@ class Layers(unittest.TestCase):
                 # The positive control: without the layer, no flag of TURN is there.
                 self.assertFalse([flag for flag in plain if flag.startswith("--turn")])
 
+    def test_turns_only_starts_no_udp_listener_publishes_nothing_and_binds_tcp_where_only_the_proxy_reaches_it(self):
+        # The mixed mode is the positive control: it has the UDP listener, the published 3478 and the public
+        # TCP listener, and `turns-only` has none of them while keeping everything else of the command.
+        mixed = self.load("mixed", BASE + TLS + TURN + TURNS)
+        only = self.load("only", BASE + TLS + TURNS_ONLY)
+        plain = self.load("plain", BASE + TLS)
+        mixed_command = mixed["services"]["siphon-rtp"]["command"]
+        command = only["services"]["siphon-rtp"]["command"]
+        self.assertIn("--turn-udp", mixed_command)
+        self.assertNotIn("--turn-udp", command)
+        self.assertEqual(command.count("--turn-tcp"), 1)
+        self.assertEqual(command[command.index("--turn-tcp") + 1], "0.0.0.0:3478")
+        self.assertNotIn("--turn-permit-private-peers", command)
+        self.assertEqual(command[command.index("--turn-secret-file") + 1], "/secrets/turn_secret")
+        self.assertEqual(command[command.index("--turn-realm") + 1], "siphon-pbx")
+        # Nothing but the TURN flags differs from the command without any TURN layer.
+        plain_command = plain["services"]["siphon-rtp"]["command"]
+        self.assertEqual(command[: len(plain_command)], plain_command)
+        published = lambda project: {
+            (port.get("published"), port.get("protocol"))
+            for port in project["services"]["telephony-net"].get("ports") or []
+        }
+        self.assertIn(("3478", "udp"), published(mixed))
+        self.assertIn(("3478", "tcp"), published(mixed))
+        self.assertFalse({port for port in published(only) if port[0] == "3478"})
+        self.assertEqual(published(only), published(plain))
+        # What a browser is told: the one turns: URI, from the name, and no turn: URI to name.
+        environment = only["services"]["siphon-pbx"]["environment"]
+        self.assertEqual(environment["SIPHON_PBX_TURN_TLS"], "true")
+        self.assertEqual(environment.get("SIPHON_PBX_TURN_URIS"), "")
+        mixed_environment = mixed["services"]["siphon-pbx"]["environment"]
+        self.assertEqual(mixed_environment["SIPHON_PBX_TURN_TLS"], "true")
+        self.assertIn("turn:192.0.2.10:3478", mixed_environment["SIPHON_PBX_TURN_URIS"])
+        # init-proxy renders the split, so it is told the name and the secret it must be paired with.
+        for project in (only, mixed):
+            proxy = project["services"]["init-proxy"]["environment"]
+            self.assertEqual(proxy["SIPHON_PBX_TURN_TLS"], "true")
+            self.assertEqual(proxy["SIPHON_PBX_TURN_SECRET_FILE"], "/secrets/turn_secret")
+
+    def test_turns_only_in_the_host_namespace_binds_tcp_on_the_internal_address_and_nothing_else(self):
+        files = BASE + TLS + HOST + TLS_HOST + TURNS_ONLY + TURNS_ONLY_HOST
+        project = self.load("only+host", files, {"SIPHON_PBX_SIP_BIND": "192.0.2.10"})
+        command = project["services"]["siphon-rtp"]["command"]
+        self.assertNotIn("--turn-udp", command)
+        # Not the outward-facing bind address (192.0.2.10 here): the loopback default of the internal one.
+        self.assertEqual(command[command.index("--turn-tcp") + 1], "127.0.0.1:3478")
+        self.assertEqual(command[command.index("--relay-bind-ip") + 1], "192.0.2.10")
+        self.assertFalse(project["services"]["telephony-net"].get("ports"))
+        # Positive control: the mixed host shape binds the public address and lets the proxy reach it there.
+        mixed = self.load(
+            "mixed+host",
+            BASE + TLS + HOST + TLS_HOST + TURN + TURN_HOST + TURNS + TURNS_HOST,
+            {"SIPHON_PBX_SIP_BIND": "192.0.2.10"},
+        )
+        mixed_command = mixed["services"]["siphon-rtp"]["command"]
+        self.assertEqual(mixed_command[mixed_command.index("--turn-tcp") + 1], "192.0.2.10:3478")
+        self.assertEqual(
+            mixed["services"]["caddy"]["environment"]["SIPHON_PBX_TURN_TLS_UPSTREAM"], "192.0.2.10:3478"
+        )
+
+    def test_a_stack_without_the_turns_layers_carries_none_of_their_settings(self):
+        for label, files in {**PUBLISHED, **HOST_NAMESPACE}.items():
+            if "turns" in label:
+                continue
+            project = self.load(label, files)
+            for name, service in project["services"].items():
+                with self.subTest(layers=label, service=name):
+                    self.assertNotIn("SIPHON_PBX_TURN_TLS", service.get("environment") or {})
+                    self.assertNotIn("SIPHON_PBX_TURN_TLS_UPSTREAM", service.get("environment") or {})
+
     def test_every_shape_runs_the_engine_with_a_full_ice_agent(self):
         # A command is a list and compose replaces it, so each layer that restates it can drop a flag. Without
         # --ice-full the engine answers a browser as ICE-lite and refuses a prompt or a bot's WebSocket takeover
@@ -460,9 +538,10 @@ class Layers(unittest.TestCase):
             project = self.load(label, files)
             environment = project["services"]["siphon-pbx"].get("environment") or {}
             with self.subTest(layers=label):
-                if "docker-compose.turn.yml" in files:
+                if "docker-compose.turn.yml" in files or "docker-compose.turns-only.yml" in files:
                     self.assertEqual(environment["SIPHON_PBX_TURN_SECRET_FILE"], "/secrets/turn_secret")
-                    self.assertIn("transport=tcp", environment["SIPHON_PBX_TURN_URIS"])
+                    if "docker-compose.turn.yml" in files:
+                        self.assertIn("transport=tcp", environment["SIPHON_PBX_TURN_URIS"])
                 else:
                     self.assertFalse([name for name in environment if name.startswith("SIPHON_PBX_TURN_")])
                     for name, service in project["services"].items():
