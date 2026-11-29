@@ -616,8 +616,12 @@ only. Test runs set it; a deployment leaves it empty.
 ## TLS proxy (Caddy)
 
 siphon-pbx renders Caddy's configuration (`caddy/Caddyfile` is the default render). init-proxy writes it
-onto the `proxy` volume before Caddy starts, and `docker compose exec siphon-pbx siphon-pbx proxy apply
-/proxy` loads a fresh render into the running Caddy over its admin socket on that volume, with no restart.
+onto the `proxy` volume before Caddy starts, and loads it into a Caddy that is already running, over its admin
+socket on that volume, with no restart: a plain `docker compose up -d` of a new release recreates init-proxy and
+leaves Caddy up, so the release's render takes effect without a manual step. With no Caddy answering (a first
+start) it only writes the file; a Caddy that answers and refuses the render fails init-proxy, and the `up`, with
+Caddy's reason, and Caddy keeps the configuration it had. `docker compose exec siphon-pbx siphon-pbx proxy apply
+/proxy` is the same load by hand.
 `SIPHON_PBX_CERTIFICATE_ISSUER` and `SIPHON_PBX_SIP_TLS_UPSTREAM_PORT` are placeholders in that file, which
 Caddy expands from its own environment.
 

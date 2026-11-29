@@ -29,8 +29,9 @@
 # - Cross-node relay (a node relaying to another node's media) is not here: it needs siphon-rtp's
 #   `--turn-cluster-peers`, which lands with its own setting when siphon-rtp 0.30.3 is pinned.
 #
-# **Adding this layer recreates siphon-pbx and init-proxy, and Caddy takes the new render when init-proxy has
-# written it (a restart of the proxy, or `siphon-pbx proxy apply`).** Announce it: a restarted proxy drops
+# **Adding this layer recreates siphon-pbx and init-proxy, and init-proxy loads the new render into the
+# running Caddy as it starts (a reload, not a restart; a render Caddy refuses fails the `up` with its reason and
+# leaves Caddy on the old one, and then a restart of the proxy takes it).** Announce it: a restarted proxy drops
 # every connection it holds, phones' TLS and browsers' WebSockets included.
 
 services:

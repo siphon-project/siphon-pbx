@@ -15,6 +15,15 @@ All notable changes to siphon-pbx are documented here. The format follows
   browser end to end now asserts all of it with audio both ways in Opus; the one limit left, the relayed media through
   TURN (siphon-rtp 0.31.0), stays detected and dated.
 
+### Fixed
+
+- **An upgrade's `docker compose up` loads the new proxy render into the running Caddy.** init-proxy only wrote the
+  file, and an upgrade recreates it while Caddy keeps running, so the old configuration stayed live (the WebSocket
+  origin allowlist and the TURNS render were missing until someone ran `siphon-pbx proxy apply` by hand). init-proxy
+  now loads its render over the admin socket when a Caddy answers, the way `proxy apply` does. With no Caddy
+  answering (a first start) it only writes the file; a Caddy that answers and refuses the render fails init-proxy,
+  and the `up`, with Caddy's reason, and keeps the configuration it had.
+
 ### Added
 
 - **A web call that names no flow and no number enters the organisation's default flow.** `POST /web-calls` (and the

@@ -3459,7 +3459,11 @@ organisation from shutting out another.
   name two labels under it, which stay on demand. Real DNS-01 issuance is proven only on a live deployment.
 - What they are rendered into: siphon-pbx renders Caddy's whole configuration (`siphon_pbx_core::caddy`),
   `init-proxy` writes it onto the `proxy` volume before Caddy starts, and `siphon-pbx proxy apply` posts a
-  render to Caddy's `/load` and writes it to that volume once Caddy has taken it. A render Caddy refuses
+  render to Caddy's `/load` and writes it to that volume once Caddy has taken it. `init-proxy` does the same
+  load (`Proxy::apply`) when a Caddy answers on the admin socket, because an upgrade's `docker compose up`
+  recreates it and leaves Caddy running on the old render: no socket or no answer (a first start) only writes
+  the file, and a Caddy that answers and refuses fails init-proxy with Caddy's reason, so the deploy stops
+  rather than reporting a render that is not running. A render Caddy refuses
   changes nothing, in Caddy or on disk. The admin API listens on
   a unix socket on that volume only, never on a network, and every render restates it, because a load
   replaces the whole configuration. Caddy runs as root without `CAP_DAC_OVERRIDE` and siphon-pbx as uid

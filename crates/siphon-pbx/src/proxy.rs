@@ -68,13 +68,48 @@ async fn configuration_to_start_on(
         })
 }
 
-/// Make `directory` the proxy volume's: root's and the proxy group's, with the setgid bit, and write the
-/// render of the deployment's address rules into it.
+/// What init-proxy did with the render.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Installed {
+    /// A Caddy was running on the admin socket and took the render; the file now holds it too.
+    Loaded(Written),
+    /// No Caddy answered, so the render was only written: Caddy reads it when it starts.
+    FileOnly(Written),
+}
+
+/// Put `configuration`'s render where the proxy runs it: into a Caddy answering on the admin socket, and in
+/// the file a Caddy starting later reads.
+///
+/// An upgrade recreates init-proxy and leaves Caddy running on the render it had, so writing the file alone
+/// would leave the new render unused until someone ran `proxy apply`. This is that same load
+/// (`Proxy::apply`). No socket, or one nothing answers on, is a Caddy that is not up yet (a first start): the
+/// file is written and the start goes on. A Caddy that answers and refuses is an error, never a success: it
+/// keeps the configuration it had, and the deploy must stop rather than report the new one as running.
+async fn install(proxy: &Proxy, configuration: &ProxyConfiguration) -> Result<Installed, String> {
+    let write_only = || {
+        caddy::write(&proxy.directory, &proxy.render(configuration))
+            .map(Installed::FileOnly)
+            .map_err(|error| error.to_string())
+    };
+    if !proxy.directory.admin_socket().exists() {
+        return write_only();
+    }
+    match proxy.apply(configuration).await {
+        Ok(written) => Ok(Installed::Loaded(written)),
+        Err(ProxyError::Unreachable(_)) => write_only(),
+        Err(error) => Err(format!(
+            "Caddy is running and did not take the new render, so it keeps the configuration it had: {error}"
+        )),
+    }
+}
+
+/// Make `directory` the proxy volume's: root's and the proxy group's, with the setgid bit, and put the render
+/// of the deployment's address rules into it and into a running Caddy ([`install`]).
 ///
 /// Run as root, before Caddy starts. Root owns the directory because Caddy runs as root and creates the
 /// admin socket in it; the group is the one Caddy and siphon-pbx are both given, and the setgid bit is what
 /// passes it to the socket and to every file written there, so the two share them through that group alone.
-pub async fn init(directory: &Path) -> Result<Written, String> {
+pub async fn init(directory: &Path) -> Result<Installed, String> {
     let checked = ProxyDirectory::new(directory).map_err(|error| error.to_string())?;
     let config = one_shot::config()?;
     let proxy = proxy_at(directory, &config)?;
@@ -91,20 +126,32 @@ pub async fn init(directory: &Path) -> Result<Written, String> {
     })?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(caddy::DIRECTORY_MODE))
         .map_err(|error| format!("cannot set the mode of {}: {error}", path.display()))?;
-    caddy::write(&proxy.directory, &proxy.render(&configuration)).map_err(|error| error.to_string())
+    install(&proxy, &configuration).await
 }
 
 /// [`init`], said in a line.
 pub async fn run_init(directory: &Path) -> Result<Vec<String>, String> {
     let path = directory.join(caddy::CONFIG_FILE);
-    Ok(vec![match init(directory).await? {
-        Written::Created => format!("created {}", path.display()),
-        Written::Replaced => format!(
-            "replaced {}; a running Caddy takes it on `siphon-pbx proxy apply` or when it next starts",
+    Ok(vec![installed_line(init(directory).await?, &path)])
+}
+
+/// What [`install`] did, in a line.
+fn installed_line(installed: Installed, path: &Path) -> String {
+    match installed {
+        Installed::Loaded(written) => loaded(&path.display().to_string(), written),
+        Installed::FileOnly(Written::Created) => format!(
+            "created {}; no Caddy is running yet, so it reads it when it starts",
             path.display()
         ),
-        Written::Unchanged => format!("{} is up to date", path.display()),
-    }])
+        Installed::FileOnly(Written::Replaced) => format!(
+            "replaced {}; no Caddy answered on its admin socket, so it reads it when it next starts",
+            path.display()
+        ),
+        Installed::FileOnly(Written::Unchanged) => format!(
+            "{} is up to date; no Caddy answered on its admin socket",
+            path.display()
+        ),
+    }
 }
 
 /// What became of a load, in a line.
@@ -255,6 +302,169 @@ mod tests {
         ] {
             assert!(parse_reset(&arguments(refused)).is_err(), "{refused:?}");
         }
+    }
+
+    use siphon_pbx_core::caddy::{CertificateIssuer, CertificateStorage};
+    use siphon_pbx_core::hostnames::Hostname;
+
+    fn scratch(name: &str) -> Proxy {
+        let directory =
+            std::env::temp_dir().join(format!("pbx-init-proxy-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).expect("scratch directory");
+        Proxy {
+            directory: ProxyDirectory::new(directory).expect("a plain scratch path"),
+            console: Hostname::parse("pbx.example.com").expect("a hostname"),
+            storage: CertificateStorage::FileSystem,
+            issuer: CertificateIssuer::Acme,
+            master_key: None,
+            turns_on_organisation_hosts: false,
+        }
+    }
+
+    /// A stand-in for Caddy's admin API on the proxy's admin socket, answering one request with `status` and
+    /// `body`, and returning the render it was sent.
+    fn caddy_answering(
+        proxy: &Proxy,
+        status: u16,
+        body: &'static str,
+    ) -> std::thread::JoinHandle<String> {
+        use std::io::{Read as _, Write as _};
+        let listener = std::os::unix::net::UnixListener::bind(proxy.directory.admin_socket())
+            .expect("bind the socket");
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("a connection");
+            let mut bytes = Vec::new();
+            let mut buffer = [0u8; 4096];
+            loop {
+                let count = stream.read(&mut buffer).expect("the request");
+                if count == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&buffer[..count]);
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let length: usize = text[..end]
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse().ok())?
+                        })
+                        .unwrap_or(0);
+                    if bytes.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let seen = text
+                .split_once("\r\n\r\n")
+                .map(|(_, body)| body.to_owned())
+                .unwrap_or_default();
+            let answer = format!(
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(answer.as_bytes()).expect("answer");
+            seen
+        })
+    }
+
+    #[tokio::test]
+    async fn with_no_caddy_the_render_is_only_written() {
+        let proxy = scratch("none");
+        let configuration = ProxyConfiguration::default();
+        let installed = install(&proxy, &configuration).await;
+        assert_eq!(installed, Ok(Installed::FileOnly(Written::Created)));
+        assert_eq!(
+            std::fs::read_to_string(proxy.directory.config_file()).expect("the file"),
+            proxy.render(&configuration)
+        );
+        let _ = std::fs::remove_dir_all(proxy.directory.path());
+    }
+
+    #[tokio::test]
+    async fn a_socket_nothing_answers_on_is_written_to_not_failed() {
+        let proxy = scratch("stale");
+        // A socket file left behind by a Caddy that is gone: bound, then dropped.
+        drop(
+            std::os::unix::net::UnixListener::bind(proxy.directory.admin_socket())
+                .expect("bind the socket"),
+        );
+        assert!(proxy.directory.admin_socket().exists());
+        let installed = install(&proxy, &ProxyConfiguration::default()).await;
+        assert_eq!(installed, Ok(Installed::FileOnly(Written::Created)));
+        let _ = std::fs::remove_dir_all(proxy.directory.path());
+    }
+
+    #[tokio::test]
+    async fn a_running_caddy_is_sent_the_new_render_and_the_file_follows() {
+        let proxy = scratch("loaded");
+        let configuration = ProxyConfiguration::default();
+        std::fs::write(
+            proxy.directory.config_file(),
+            "the render of the last release\n",
+        )
+        .expect("the old file");
+        let caddy = caddy_answering(&proxy, 200, "");
+        let installed = install(&proxy, &configuration).await;
+        assert_eq!(installed, Ok(Installed::Loaded(Written::Replaced)));
+        let sent = caddy.join().expect("the stand-in");
+        assert_eq!(sent, proxy.render(&configuration));
+        assert_eq!(
+            std::fs::read_to_string(proxy.directory.config_file()).expect("the file"),
+            sent
+        );
+        let _ = std::fs::remove_dir_all(proxy.directory.path());
+    }
+
+    #[tokio::test]
+    async fn a_caddy_that_refuses_the_render_fails_init_with_its_reason() {
+        let proxy = scratch("refused");
+        std::fs::write(proxy.directory.config_file(), "what Caddy is running\n")
+            .expect("the old file");
+        let caddy = caddy_answering(
+            &proxy,
+            400,
+            r#"{"error":"adapting config using caddyfile: unrecognized directive: nonsense"}"#,
+        );
+        let installed = install(&proxy, &ProxyConfiguration::default()).await;
+        caddy.join().expect("the stand-in");
+        let message = installed.expect_err("a refusal is not a success");
+        assert!(message.contains("unrecognized directive"), "{message}");
+        assert!(
+            message.contains("keeps the configuration it had"),
+            "{message}"
+        );
+        // Caddy is still on the old render, and so is the file it would restart on.
+        assert_eq!(
+            std::fs::read_to_string(proxy.directory.config_file()).expect("the file"),
+            "what Caddy is running\n"
+        );
+        let _ = std::fs::remove_dir_all(proxy.directory.path());
+    }
+
+    #[test]
+    fn each_outcome_is_said_in_its_own_line() {
+        let path = Path::new("/proxy/Caddyfile");
+        let lines: Vec<String> = [
+            Installed::Loaded(Written::Replaced),
+            Installed::Loaded(Written::Unchanged),
+            Installed::FileOnly(Written::Created),
+            Installed::FileOnly(Written::Replaced),
+            Installed::FileOnly(Written::Unchanged),
+        ]
+        .into_iter()
+        .map(|installed| installed_line(installed, path))
+        .collect();
+        assert!(lines[0].starts_with("Caddy took the rendered"), "{lines:?}");
+        assert!(lines[1].contains("already held it"), "{lines:?}");
+        for other in &lines[2..] {
+            assert!(other.contains("no Caddy"), "{other}");
+        }
+        let distinct: std::collections::BTreeSet<_> = lines.iter().collect();
+        assert_eq!(distinct.len(), lines.len());
     }
 
     #[tokio::test]

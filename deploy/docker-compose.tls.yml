@@ -14,7 +14,14 @@
 # closed network and for deploy/e2e/tls.sh.
 #
 # siphon-pbx renders Caddy's configuration. init-proxy writes it onto the proxy volume before Caddy
-# starts, and Caddy runs that file. To load a fresh render into the running Caddy, with no restart:
+# starts, and Caddy runs that file. Upgrading needs nothing more than `docker compose up -d`: a new release
+# recreates init-proxy and leaves Caddy running, and init-proxy then loads its render into that running Caddy
+# over the admin socket on the volume (Caddy waits for init-proxy to finish on a start, and keeps running
+# through an `up`, so the socket is there). On a first start no Caddy answers yet and it only writes the file.
+# A render the running Caddy refuses fails init-proxy, and so the `up`, with Caddy's reason; Caddy stays on the
+# configuration it had.
+#
+# The same load by hand, with no restart, when the render changed some other way:
 #
 #   docker compose exec siphon-pbx siphon-pbx proxy apply /proxy
 #

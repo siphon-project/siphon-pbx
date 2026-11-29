@@ -239,7 +239,9 @@ fi
 # which, and names the fields). A restart drops its registrations until phones
 # refresh, and calls in progress. A file the SIP service refuses as invalid fails
 # apply-telephony, and the readiness wait below with it, with the service left
-# running on what it read before.
+# running on what it read before. The TLS proxy needs no step of its own: when
+# init-proxy is recreated by the new release it loads its render into the running
+# Caddy, and a render Caddy refuses fails the `up` below.
 # ---------------------------------------------------------------------------
 say "starting"
 ssh "$TARGET" "cd $REMOTE_DIR/deploy && $COMPOSE_REMOTE up -d --no-build"

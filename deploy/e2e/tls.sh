@@ -13,6 +13,8 @@
 #   plain HTTP is redirected to HTTPS
 #   Caddy runs the configuration siphon-pbx rendered, and `siphon-pbx proxy apply` loads a render into it
 #     with no restart, while a configuration Caddy refuses leaves the old one serving
+#   a plain `docker compose up` of a new release (init-proxy recreated, Caddy not) loads the new render into
+#     the running Caddy by itself: no `proxy apply`, no restart
 #   a phone registers over SIP/TLS through the proxy and is rung back down that connection
 #   siphon-sip records the phone's own address for that REGISTER, not the proxy's (PROXY protocol on the
 #     hop), and takes a header from — and exempts — the proxy's network alone
@@ -493,6 +495,62 @@ applied="$(compose exec -T siphon-pbx siphon-pbx proxy apply /proxy 2>&1)" || {
   printf '%s\n' "$applied" >&2
   fail "the admin socket did not come back with Caddy"
 }
+
+step "a plain compose up of a new release loads its render into the running Caddy, with no proxy apply and no restart"
+# What an upgrade does: the release's image changes, so compose recreates init-proxy and leaves Caddy alone,
+# still running the render of the release before. Nothing here runs `proxy apply`; init-proxy has to load it.
+# The old release is stood in for by the default render plus a response header (nothing in siphon-pbx renders
+# that header), loaded into Caddy and written as the file; the new release by the same image under another
+# tag, which is all that makes compose recreate init-proxy.
+docker tag "$image" "$image-next" || fail "could not tag the next release's image"
+printf 'services:\n  init-proxy:\n    image: %s\n' "$image-next" >"$work/next-release.yml"
+compose_next() { compose -f "$work/next-release.yml" "$@"; }
+sed 's/^\theader -Server$/\theader -Server\n\theader X-E2E-Variant previous-release/' "$default_render" \
+  >"$work/previous-release.Caddyfile"
+grep -q 'X-E2E-Variant' "$work/previous-release.Caddyfile" || fail "could not make the previous release's render"
+compose exec -T caddy sh -c 'cat > /tmp/previous-release.Caddyfile' <"$work/previous-release.Caddyfile"
+compose exec -T caddy caddy reload --config /tmp/previous-release.Caddyfile --adapter caddyfile \
+  --address unix//proxy/admin.sock >"$work/reload-previous.log" 2>&1 || {
+  cat "$work/reload-previous.log" >&2
+  fail "Caddy did not take the previous release's render"
+}
+compose exec -T caddy sh -c 'cat > /proxy/Caddyfile' <"$work/previous-release.Caddyfile"
+# The positive control: before the upgrade the live Caddy and its file are on the previous render, so the
+# assertions after it can only pass if the upgrade changed them.
+office_headers | grep -qi '^x-e2e-variant: previous-release' ||
+  fail "the previous release's render is not what office.test is served with before the upgrade"
+compose exec -T caddy grep -q 'X-E2E-Variant previous-release' /proxy/Caddyfile ||
+  fail "the previous release's render is not the proxy's file before the upgrade"
+started="$(caddy_started)"
+init_before="$(compose ps --all --quiet init-proxy)"
+compose_next up --detach --no-build >"$work/upgrade-up.log" 2>&1 || {
+  cat "$work/upgrade-up.log" >&2
+  fail "docker compose up of the next release failed"
+}
+init_after="$(compose_next ps --all --quiet init-proxy)"
+[ -n "$init_after" ] && [ "$init_after" != "$init_before" ] ||
+  fail "compose did not recreate init-proxy for the new image, so this is not an upgrade: $(cat "$work/upgrade-up.log")"
+[ "$(docker inspect --format '{{.Config.Image}}' "$init_after")" = "$image-next" ] ||
+  fail "init-proxy was recreated on another image than the next release's"
+upgraded=""
+for _ in $(seq 30); do
+  if ! office_headers | grep -qi '^x-e2e-variant'; then
+    upgraded=1
+    break
+  fi
+  sleep 1
+done
+[ -n "$upgraded" ] ||
+  fail "after docker compose up Caddy still serves the previous release's render: $(compose_next logs --no-color init-proxy)"
+[ "$(caddy_started)" = "$started" ] || fail "Caddy was restarted by the upgrade: it has to be reloaded by init-proxy"
+compose exec -T caddy cat /proxy/Caddyfile | cmp -s - "$default_render" ||
+  fail "init-proxy left /proxy/Caddyfile different from the new render"
+init_log="$(compose_next logs --no-color --no-log-prefix init-proxy 2>&1)"
+grep -q 'Caddy took the rendered configuration' <<<"$init_log" ||
+  fail "init-proxy did not say it loaded the render into the running Caddy: $init_log"
+[ "$(docker inspect --format '{{.State.ExitCode}}' "$init_after")" = 0 ] || fail "init-proxy did not exit 0"
+printf '%s\n' "$init_log"
+office_headers >/dev/null || fail "office.test is not served after the upgrade"
 
 step "SIP over TLS reaches siphon-sip through the front: the SIP domain's certificate is issued on demand and a REGISTER is challenged"
 # A SIP domain that is deliberately not one of the organisation's web hostnames: nothing visits it over
@@ -1175,7 +1233,7 @@ else
   # Run again now, it renders what the database holds: the file Caddy runs is already exactly that, which a
   # render without the rules would not be.
   rendered_again="$(compose run --rm --no-deps init-proxy 2>&1)" || { printf '%s\n' "$rendered_again" >&2; fail "init-proxy failed"; }
-  grep -q 'is up to date' <<<"$rendered_again" ||
+  grep -q 'already held it' <<<"$rendered_again" ||
     fail "init-proxy did not render the rules the proxy runs: $rendered_again"
   compose restart caddy >/dev/null
   published="$(compose port caddy 443)"
@@ -1222,7 +1280,7 @@ else
 
   step "init-proxy renders the stored rate limit"
   rendered_again="$(compose run --rm --no-deps init-proxy 2>&1)" || { printf '%s\n' "$rendered_again" >&2; fail "init-proxy failed"; }
-  grep -q 'is up to date' <<<"$rendered_again" ||
+  grep -q 'already held it' <<<"$rendered_again" ||
     fail "init-proxy did not render the rate limit the proxy runs: $rendered_again"
 
   step "clearing the rate limit serves the address it refused, in the same window"
