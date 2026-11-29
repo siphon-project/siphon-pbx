@@ -5105,6 +5105,12 @@
                     "ttl_secs": 30
                   }
                 },
+                "default": {
+                  "summary": "Into the organisation's default flow, naming no target",
+                  "value": {
+                    "marker": "visit-1234"
+                  }
+                },
                 "number": {
                   "summary": "To a number the organisation's flows claim",
                   "value": {
@@ -5234,7 +5240,7 @@
             }
           },
           "409": {
-            "description": "The flow has no published version (`conflict`), or the organisation has no SIP domain (`no_sip_domain`), so there is nothing for a browser to call.",
+            "description": "The flow has no published version (`conflict`), or the organisation has no SIP domain (`no_sip_domain`), so there is nothing for a browser to call. For a request naming neither `flow` nor `number`: the organisation has no default flow (`no_default_flow`), more than one flow carries default-flow provenance and none is picked (`ambiguous_default_flow`), the default flow has no published version (`default_flow_unpublished`) or is not an inbound flow (`default_flow_not_inbound`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -5256,7 +5262,11 @@
                           "type": "string",
                           "enum": [
                             "conflict",
-                            "no_sip_domain"
+                            "no_sip_domain",
+                            "no_default_flow",
+                            "ambiguous_default_flow",
+                            "default_flow_unpublished",
+                            "default_flow_not_inbound"
                           ]
                         },
                         "message": {
@@ -5270,7 +5280,7 @@
             }
           },
           "422": {
-            "description": "The body is refused: not JSON of this shape, neither or both of `flow` and `number`, a number that is not one, a marker or caller name outside its bounds, or a `ttl_secs` outside 10 to 120.",
+            "description": "The body is refused: not JSON of this shape, both `flow` and `number`, a number that is not one, a marker or caller name outside its bounds, or a `ttl_secs` outside 10 to 120.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5508,7 +5518,7 @@
           "organisations"
         ],
         "operationId": "post_operator_organisations_id_web_calls",
-        "description": "As `POST /web-calls`, for an organisation the operator names. The browser is sent to the organisation's first hostname. Needs the `calls:web` scope, which no other scope implies. 409 `no_hostname` when the organisation has none.",
+        "description": "As `POST /web-calls`, for an organisation the operator names (including the default flow when no target is named). The browser is sent to the organisation's first hostname. Needs the `calls:web` scope, which no other scope implies. 409 `no_hostname` when the organisation has none.",
         "security": [
           {
             "operatorToken": [
@@ -8743,12 +8753,12 @@
       "WebCallRequest": {
         "type": "object",
         "additionalProperties": false,
-        "description": "A web-call token to ask for: exactly one of `flow` and `number`.",
+        "description": "A web-call token to ask for: a `flow`, or a `number`, or neither, which is the organisation's default flow. Both is refused 422.",
         "properties": {
           "flow": {
             "type": "string",
             "format": "uuid",
-            "description": "The id of one of the organisation's flows, entered at its live version."
+            "description": "The id of one of the organisation's flows, entered at its live version. With no `number` either, the call enters the organisation's default flow."
           },
           "number": {
             "type": "string",

@@ -1061,3 +1061,56 @@ async fn a_web_calls_record_names_its_token_and_the_token_reads_back_the_record(
     assert_eq!(ordinary[0].web_call, None);
     world.test.finish().await.expect("cleanup");
 }
+
+#[tokio::test]
+async fn a_token_resolved_to_the_default_flow_keeps_it_when_the_default_changes_later() {
+    let world = set_up().await;
+    let database = &world.test.database;
+    let connection = database.get().await.unwrap();
+    let stamp =
+        "UPDATE flows SET default_flow_version = 'plain/1', default_flow_sha256 = '\\x00'::bytea
+                 WHERE id = $1::text::uuid";
+    let unstamp = "UPDATE flows SET default_flow_version = NULL, default_flow_sha256 = NULL
+                   WHERE id = $1::text::uuid";
+    // Before the organisation has a default, there is none to resolve to.
+    assert_eq!(
+        web_calls::default_flow(database, &world.office)
+            .await
+            .unwrap(),
+        web_calls::DefaultFlow::Missing
+    );
+    connection
+        .execute(stamp, &[&world.flow.as_str()])
+        .await
+        .unwrap();
+    let resolved = match web_calls::default_flow(database, &world.office)
+        .await
+        .unwrap()
+    {
+        web_calls::DefaultFlow::Found(flow) => flow,
+        other => panic!("expected the default flow, got {other:?}"),
+    };
+    assert_eq!(resolved, world.flow);
+    let token = issued(&world, &world.office, &for_flow(&resolved), at(0)).await;
+    // The default moves to another flow after the token was issued.
+    let other = publish(database, &world.operator, &world.office, "Other line", &[]).await;
+    connection
+        .execute(unstamp, &[&world.flow.as_str()])
+        .await
+        .unwrap();
+    connection.execute(stamp, &[&other.as_str()]).await.unwrap();
+    assert_eq!(
+        web_calls::default_flow(database, &world.office)
+            .await
+            .unwrap(),
+        web_calls::DefaultFlow::Found(other.clone())
+    );
+    // The positive control: a token asked for now would run the new default, and the earlier one still runs
+    // the flow it was issued for.
+    let later = issued(&world, &world.office, &for_flow(&other), at(1)).await;
+    let first = present(&world, &token.token, &world.office, "a", "call-1", at(2)).await;
+    assert_eq!(admitted(&first).flow.flow_id, world.flow);
+    let second = present(&world, &later.token, &world.office, "a", "call-2", at(2)).await;
+    assert_eq!(admitted(&second).flow.flow_id, other);
+    world.test.finish().await.expect("cleanup");
+}

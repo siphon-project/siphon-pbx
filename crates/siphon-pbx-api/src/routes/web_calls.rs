@@ -29,7 +29,7 @@ use siphon_pbx_core::audit::{self, Actor};
 use siphon_pbx_core::hostnames::{self, Hostname};
 use siphon_pbx_core::operators::SessionOperator;
 use siphon_pbx_core::turn_credentials::IceServer;
-use siphon_pbx_core::web_calls::{self, Issuance, Limits, NewWebCall, Target};
+use siphon_pbx_core::web_calls::{self, DefaultFlow, Issuance, Limits, NewWebCall, Target};
 use siphon_pbx_core::{FlowId, TenantId, instances, tenants};
 
 use super::extensions::organisation;
@@ -43,11 +43,12 @@ fn no_store() -> [(HeaderName, HeaderValue); 1] {
     [(CACHE_CONTROL, HeaderValue::from_static("no-store"))]
 }
 
-/// A web-call token to ask for: exactly one of a flow and a number.
+/// A web-call token to ask for: a flow or a number, or neither, which is the organisation's default flow.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewWebCallRequest {
-    /// The id of one of the organisation's flows, entered at its live version.
+    /// The id of one of the organisation's flows, entered at its live version. With no `number` either, the
+    /// call enters the organisation's default flow.
     #[serde(default)]
     flow: Option<String>,
     /// A number one of the organisation's published flows claims, entered as a call to that number is.
@@ -92,12 +93,14 @@ enum By<'a> {
     Operator(&'a SessionOperator),
 }
 
-fn target_of(request: &NewWebCallRequest) -> ApiResult<Target> {
+/// What the request names: `Some` for a flow or a number, `None` for neither, which asks for the default flow.
+/// Both is refused.
+fn target_of(request: &NewWebCallRequest) -> ApiResult<Option<Target>> {
     match (&request.flow, &request.number) {
         (Some(flow), None) => {
             let flow = flow.trim();
             if siphon_pbx_core::is_uuid(flow) {
-                Ok(Target::Flow(FlowId::new(flow)))
+                Ok(Some(Target::Flow(FlowId::new(flow))))
             } else {
                 Err(ApiError::invalid("flow is a flow's id"))
             }
@@ -105,16 +108,53 @@ fn target_of(request: &NewWebCallRequest) -> ApiResult<Target> {
         (None, Some(number)) => {
             let number = number.trim();
             if siphon_pbx_flow::validate::is_dialable(number) {
-                Ok(Target::Number(number.to_owned()))
+                Ok(Some(Target::Number(number.to_owned())))
             } else {
                 Err(ApiError::invalid(
                     "number is a number: an optional + and up to 32 digits",
                 ))
             }
         }
-        _ => Err(ApiError::invalid(
-            "name exactly one target: flow (an id) or number",
+        (None, None) => Ok(None),
+        (Some(_), Some(_)) => Err(ApiError::invalid(
+            "name at most one target: flow (an id) or number, or neither for the default flow",
         )),
+    }
+}
+
+/// The flow a web call with no named target enters: the organisation's default flow, resolved now so the
+/// token is pinned to it. See [`web_calls::default_flow`] for what the default is and why two are refused.
+async fn default_target(state: &AppState, tenant: &TenantId) -> ApiResult<Target> {
+    let refuse = |code: &'static str, message: String| {
+        tracing::info!(organisation = %tenant, code, "a web call with no target could not enter the default flow");
+        Err(ApiError::new(StatusCode::CONFLICT, code, message))
+    };
+    match web_calls::default_flow(&state.database, tenant).await? {
+        DefaultFlow::Found(flow) => Ok(Target::Flow(flow)),
+        DefaultFlow::Missing => refuse(
+            "no_default_flow",
+            "the organisation has no default flow, so a web call must name a flow or a number"
+                .to_owned(),
+        ),
+        DefaultFlow::Ambiguous(flows) => refuse(
+            "ambiguous_default_flow",
+            format!(
+                "the organisation has {} flows made from the default flow, so which one is meant is not known: name a flow",
+                flows.len()
+            ),
+        ),
+        DefaultFlow::Unpublished(flow) => refuse(
+            "default_flow_unpublished",
+            format!(
+                "the default flow {flow} has no published version, so it cannot take a call: publish it or name a flow"
+            ),
+        ),
+        DefaultFlow::NotInbound(flow) => refuse(
+            "default_flow_not_inbound",
+            format!(
+                "the default flow {flow} is not an inbound flow, so a browser's call cannot enter it: name a flow"
+            ),
+        ),
     }
 }
 
@@ -142,7 +182,7 @@ async fn issue(
     request: NewWebCallRequest,
     by: By<'_>,
 ) -> ApiResult<Response> {
-    let target = target_of(&request)?;
+    let named = target_of(&request)?;
     // The SIP URI names the organisation's own domain: without one, nothing a browser could call is
     // addressed to the organisation, so the token would be useless and is not issued.
     let Some(sip_domain) = tenants::sip_domain(&state.database, tenant).await? else {
@@ -151,6 +191,10 @@ async fn issue(
             "no_sip_domain",
             "the organisation has no SIP domain, so there is nothing for a browser to call: the operator sets one",
         ));
+    };
+    let target = match named {
+        Some(target) => target,
+        None => default_target(state, tenant).await?,
     };
     let now = jiff::Timestamp::now();
     let new = NewWebCall {
@@ -239,12 +283,12 @@ async fn issue(
 fn read_request(body: &[u8]) -> ApiResult<NewWebCallRequest> {
     serde_json::from_slice(body).map_err(|error| {
         ApiError::invalid(format!(
-            "the request is {{\"flow\": \"<id>\"}} or {{\"number\": \"<number>\"}}, with an optional marker, caller_name and ttl_secs: {error}"
+            "the request is {{\"flow\": \"<id>\"}} or {{\"number\": \"<number>\"}}, or neither for the default flow, with an optional marker, caller_name and ttl_secs: {error}"
         ))
     })
 }
 
-/// `POST /web-calls`: a token for one call into a flow or number of the organisation.
+/// `POST /web-calls`: a token for one call into a flow or number of the organisation, or its default flow.
 pub async fn create(
     State(state): State<AppState>,
     TenantSite(tenant): TenantSite,
@@ -379,5 +423,37 @@ mod tests {
             websocket_address("http://office.test:8080"),
             "ws://office.test:8080/sip"
         );
+    }
+
+    fn request(flow: Option<&str>, number: Option<&str>) -> NewWebCallRequest {
+        NewWebCallRequest {
+            flow: flow.map(str::to_owned),
+            number: number.map(str::to_owned),
+            marker: None,
+            caller_name: None,
+            ttl_secs: None,
+        }
+    }
+
+    const FLOW: &str = "5b0c3f7e-2a4d-4e0f-9a4b-1c2d3e4f5a6b";
+
+    #[test]
+    fn a_flow_a_number_and_neither_each_parse_to_their_target() {
+        assert_eq!(
+            target_of(&request(Some(FLOW), None)).unwrap(),
+            Some(Target::Flow(FlowId::new(FLOW)))
+        );
+        assert_eq!(
+            target_of(&request(None, Some(" +15550100 "))).unwrap(),
+            Some(Target::Number("+15550100".to_owned()))
+        );
+        assert_eq!(target_of(&request(None, None)).unwrap(), None);
+    }
+
+    #[test]
+    fn both_a_flow_and_a_number_are_refused_and_so_are_values_that_are_neither() {
+        assert!(target_of(&request(Some(FLOW), Some("+15550100"))).is_err());
+        assert!(target_of(&request(Some("not-an-id"), None)).is_err());
+        assert!(target_of(&request(None, Some("not a number"))).is_err());
     }
 }

@@ -27,6 +27,7 @@ use crate::error::{Error, Result, parse_stored};
 use crate::flows::{self, LiveFlow};
 use crate::instances::{self, NodeId, Registration};
 use crate::{FlowId, TenantId, is_uuid, password, time};
+use siphon_pbx_flow::model::FlowDirection;
 
 /// The INVITE header the token rides in. Read only on a call that arrived over WebSocket.
 pub const HEADER: &str = "X-Siphon-Web-Call-Token";
@@ -67,6 +68,62 @@ pub enum Target {
     Flow(FlowId),
     /// A number one of the organisation's published flows claims, entered as a call to that number is.
     Number(String),
+}
+
+/// What an organisation's default flow is, as far as a web call with no named target goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DefaultFlow {
+    /// The one flow carrying default-flow provenance, with a live version and an inbound entry.
+    Found(FlowId),
+    /// No flow of the organisation carries default-flow provenance: it was never made, or was deleted.
+    Missing,
+    /// More than one flow carries provenance. Nothing says which one a caller means, so none is chosen.
+    Ambiguous(Vec<FlowId>),
+    /// The flow exists and has no published version, so it cannot take a call.
+    Unpublished(FlowId),
+    /// The flow's live version is an outbound flow, which a browser's call cannot enter.
+    NotInbound(FlowId),
+}
+
+/// Find the organisation's default flow: the inbound flow siphon-pbx made from the deployment's default
+/// flow for it, which is the flow with default-flow provenance (`default_flow_sha256` set, migration 0114).
+///
+/// **Provenance, not the name.** A flow named like the default but with no provenance may be anybody's, and a
+/// default provisioned before provenance was kept has none, so neither is guessed at.
+///
+/// **More than one is refused, never picked.** The model allows it (the name is unique but a renamed default
+/// can be provisioned again, and the catch-all can move to another flow), and no rule would be right for
+/// every organisation: the newest, the oldest and the one holding the catch-all each answer a different
+/// question. The caller is told and names a flow.
+///
+/// A flow with provenance that is unpublished or outbound is reported as such, not skipped for another: the
+/// default is whatever siphon-pbx made, and a caller is told what is wrong with it.
+pub async fn default_flow(database: &Database, tenant: &TenantId) -> Result<DefaultFlow> {
+    let connection = database.get().await?;
+    let ids: Vec<FlowId> = connection
+        .query(
+            "SELECT id::text FROM flows
+             WHERE tenant_id = $1::text::uuid AND default_flow_sha256 IS NOT NULL
+             ORDER BY created_at, id",
+            &[&tenant.as_str()],
+        )
+        .await?
+        .iter()
+        .map(|row| FlowId::new(row.get::<_, String>(0)))
+        .collect();
+    let flow = match <[FlowId; 1]>::try_from(ids) {
+        Ok([flow]) => flow,
+        Err(ids) if ids.is_empty() => return Ok(DefaultFlow::Missing),
+        Err(ids) => return Ok(DefaultFlow::Ambiguous(ids)),
+    };
+    Ok(match flow_state(&*connection, tenant, &flow).await? {
+        FlowState::Gone => DefaultFlow::Missing,
+        FlowState::Unpublished => DefaultFlow::Unpublished(flow),
+        FlowState::Live(live) if live.document.direction() == Some(FlowDirection::Inbound) => {
+            DefaultFlow::Found(flow)
+        }
+        FlowState::Live(_) => DefaultFlow::NotInbound(flow),
+    })
 }
 
 /// An organisation's limits on web calls.

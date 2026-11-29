@@ -47216,3 +47216,167 @@ mod simservs_store {
         test.finish().await.expect("cleanup");
     }
 }
+
+// ── the default flow a web call with no target enters ────────────────────────────────────────────────────
+
+mod web_call_default_flow {
+    use super::*;
+    use siphon_pbx_core::web_calls::{self, DefaultFlow};
+
+    async fn execute(test: &TestDatabase, statement: &str, flow: &FlowId) {
+        test.database
+            .get()
+            .await
+            .expect("connection")
+            .execute(statement, &[&flow.as_str()])
+            .await
+            .expect("statement");
+    }
+
+    #[tokio::test]
+    async fn the_flow_with_default_provenance_is_the_default_and_an_organisation_without_one_has_none()
+     {
+        let (test, _, _) = set_up().await;
+        let database = &test.database;
+        let operator = the_operator(&test).await;
+        let key = MasterKey::new([0x5a; 32]);
+        bot_with_notice(&test, &operator, &key).await;
+        let (tenant, flow) =
+            organisation_with_default_flow(&test, &operator, "Default Office").await;
+        // The positive control: the organisation that was given one has it.
+        assert_eq!(
+            web_calls::default_flow(database, &tenant)
+                .await
+                .expect("default"),
+            DefaultFlow::Found(flow.clone())
+        );
+        // Deleted, or never made: none.
+        let bare = tenants::create(database, &operator, &amsterdam("Bare Office"), &a_plan())
+            .await
+            .expect("created");
+        connection_clear_flows(database, &bare).await;
+        assert_eq!(
+            web_calls::default_flow(database, &bare)
+                .await
+                .expect("default"),
+            DefaultFlow::Missing
+        );
+        // A flow with the default's name and no provenance is not the default: provenance is the record.
+        execute(
+            &test,
+            "UPDATE flows SET default_flow_version = NULL, default_flow_sha256 = NULL WHERE id = $1::text::uuid",
+            &flow,
+        )
+        .await;
+        assert_eq!(
+            web_calls::default_flow(database, &tenant)
+                .await
+                .expect("default"),
+            DefaultFlow::Missing
+        );
+        test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn a_default_flow_with_no_live_version_is_unpublished_and_is_found_again_once_it_is_live()
+    {
+        let (test, _, _) = set_up().await;
+        let database = &test.database;
+        let operator = the_operator(&test).await;
+        let key = MasterKey::new([0x5a; 32]);
+        bot_with_notice(&test, &operator, &key).await;
+        let (tenant, flow) =
+            organisation_with_default_flow(&test, &operator, "Default Office").await;
+        execute(
+            &test,
+            "UPDATE flows SET live_version = NULL WHERE id = $1::text::uuid",
+            &flow,
+        )
+        .await;
+        assert_eq!(
+            web_calls::default_flow(database, &tenant)
+                .await
+                .expect("default"),
+            DefaultFlow::Unpublished(flow.clone())
+        );
+        execute(
+            &test,
+            "UPDATE flows SET live_version = 1 WHERE id = $1::text::uuid",
+            &flow,
+        )
+        .await;
+        assert_eq!(
+            web_calls::default_flow(database, &tenant)
+                .await
+                .expect("default"),
+            DefaultFlow::Found(flow)
+        );
+        test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn a_default_flow_whose_live_version_is_outbound_is_not_inbound() {
+        let (test, _, _) = set_up().await;
+        let database = &test.database;
+        let operator = the_operator(&test).await;
+        let key = MasterKey::new([0x5a; 32]);
+        bot_with_notice(&test, &operator, &key).await;
+        let (tenant, flow) =
+            organisation_with_default_flow(&test, &operator, "Default Office").await;
+        assert_eq!(
+            web_calls::default_flow(database, &tenant)
+                .await
+                .expect("default"),
+            DefaultFlow::Found(flow.clone())
+        );
+        execute(
+            &test,
+            "UPDATE flow_versions SET document = replace(document::text, '\"type\": \"inbound\"', '\"type\": \"outbound\"')::jsonb
+             WHERE flow_id = $1::text::uuid",
+            &flow,
+        )
+        .await;
+        assert_eq!(
+            web_calls::default_flow(database, &tenant)
+                .await
+                .expect("default"),
+            DefaultFlow::NotInbound(flow)
+        );
+        test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn two_flows_with_default_provenance_are_ambiguous_and_neither_is_picked() {
+        let (test, _, _) = set_up().await;
+        let database = &test.database;
+        let operator = the_operator(&test).await;
+        let key = MasterKey::new([0x5a; 32]);
+        bot_with_notice(&test, &operator, &key).await;
+        let (tenant, first) =
+            organisation_with_default_flow(&test, &operator, "Default Office").await;
+        let second = flows::create(
+            database,
+            Actor::Operator(&operator),
+            &tenant,
+            "Provisioned again",
+            siphon_pbx_flow::model::FlowDirection::Inbound,
+        )
+        .await
+        .expect("second flow")
+        .summary
+        .id;
+        execute(
+            &test,
+            "UPDATE flows SET default_flow_version = 'plain/1', default_flow_sha256 = '\\x00'::bytea WHERE id = $1::text::uuid",
+            &second,
+        )
+        .await;
+        assert_eq!(
+            web_calls::default_flow(database, &tenant)
+                .await
+                .expect("default"),
+            DefaultFlow::Ambiguous(vec![first, second])
+        );
+        test.finish().await.expect("cleanup");
+    }
+}

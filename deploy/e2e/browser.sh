@@ -33,7 +33,8 @@
 #      bot ended it. A browser that hangs up itself is recorded as the caller's end, a flow that runs out as the flow's.
 #      With the organisation's concurrent limit at 1 a second web call is refused 486 and counted, its token stays
 #      issued and is admitted once the first call ends. An INVITE with a made-up token gets no answer and is counted
-#      unknown, where an issued token on the same path is admitted.
+#      unknown, where an issued token on the same path is admitted. A web call naming no flow or number enters the
+#      organisation's default flow (409 `no_default_flow` where it has none), and its record names that flow.
 #
 # SIPHON_PBX_E2E_TURN_MODE picks the TURN door the stack is run with. `mixed` (the default) is docker-compose.turn.yml
 # with docker-compose.turns.yml: turn: on 3478 and turns: on 443 side by side. `tls` is docker-compose.turns-only.yml:
@@ -912,6 +913,53 @@ jq -e --arg marker "$operator_marker" --arg id "$operator_web_call_id" --arg flo
   <<<"$record" >/dev/null ||
   fail "the record of the web call to the operator's bot does not name the bot, the marker and the bot as the end: $record"
 docker rm --force "$operator_bot_container" "$browser_operator" >/dev/null 2>&1 || true
+# g1b: a web call that names no target enters the organisation's default flow. The positive control comes first: the
+# organisation has none yet, so the very same request is refused 409 `no_default_flow`, and is issued once the
+# operator has given it one. The flow hands the call to the operator's bot, whose brief names the marker.
+default_marker="default-e2e-$run"
+default_ask="$(jq -cn --arg marker "$default_marker" '{marker: $marker, ttl_secs: 60}')"
+refused="$(bearer_call other.test "$other_backend" POST /web-calls "$default_ask" || true)"
+[ "${refused%%$'\n'*}" = 409 ] && jq -e '.error.code == "no_default_flow"' <<<"${refused#*$'\n'}" >/dev/null ||
+  fail "a web call with no target was not refused 409 no_default_flow by an organisation with no default flow: $refused"
+default_applied="$(operator_call POST "/operator/organisations/$other_organisation/default-flow")"
+default_flow_id="$(jq -r .flow_id <<<"$default_applied")"
+[ -n "$default_flow_id" ] && [ "$default_flow_id" != null ] || fail "the default flow was not applied: $default_applied"
+minted="$(mint_web_call other.test "$other_backend" "$default_ask")"
+default_web_call_id="$(jq -r .id <<<"$minted")"
+jq -e --arg flow "$default_flow_id" --arg marker "$default_marker" \
+  '.flow == $flow and .number == null and .marker == $marker' <<<"$minted" >/dev/null ||
+  fail "a web call with no target was not issued for the default flow $default_flow_id: $(jq -c '.token = "…"' <<<"$minted")"
+default_bot_container="$(in_namespace --detach "$browser_image" python3 -I /e2e/stub_bot.py \
+  --host 127.0.0.1 --port "$BOT_PORT" --pbx http://127.0.0.1:8080 --secret "$operator_bot_secret" \
+  --finish --listen-secs 6 --linger-secs 1 --calls 1)"
+helpers="$helpers $default_bot_container"
+wait_logged "$default_bot_container" 'is listening on' "the stub standing in for the operator's bot did not start listening" 30
+browser_default="$(web_call_start g-default "$(jq -r .wss_url <<<"$minted")" "$(jq -r .sip_uri <<<"$minted")" "$(jq -r .token <<<"$minted")" \
+  --talk-seconds 30 --wait-seconds 40)"
+helpers="$helpers $browser_default"
+web_call_result g-default "$browser_default"
+timeout 40 docker wait "$default_bot_container" >/dev/null 2>&1 || true
+docker logs "$default_bot_container" >"$work/g-default-bot.log" 2>&1 || true
+sed -n 's/^served: //p' "$work/g-default-bot.log" | tail -n 1 >"$work/g-default-bot.json"
+[ -s "$work/g-default-bot.json" ] || fail "the stub standing in for the operator's bot said nothing about the default-flow web call"
+jq -e --arg marker "$default_marker" --arg id "$default_web_call_id" \
+  '.brief.web_call.marker == $marker and .brief.web_call.id == $id and .brief_status == 200' "$work/g-default-bot.json" >/dev/null ||
+  fail "the brief of the default-flow web call does not name its marker: $(jq -c '.brief' "$work/g-default-bot.json")"
+default_call_id="$(page_call_id g-default)"
+default_record="$(request other.test "$work/other-cookies" GET "/calls?call_id=$(uri_encoded "$default_call_id")" | jq -c '.[0] // empty')"
+[ -n "$default_record" ] || fail "no record of the default-flow web call: $default_call_id"
+jq -e --arg marker "$default_marker" --arg id "$default_web_call_id" --arg flow "$default_flow_id" \
+  '.web_call.marker == $marker and .web_call.id == $id and .flow_id == $flow' <<<"$default_record" >/dev/null ||
+  fail "the default-flow web call did not run the default flow $default_flow_id: $default_record"
+docker rm --force "$default_bot_container" "$browser_default" >/dev/null 2>&1 || true
+# Taken away again, the organisation is as it was and the same request is refused as at the start.
+other_call DELETE "/flows/$default_flow_id" >/dev/null || fail "the default flow could not be deleted"
+refused="$(bearer_call other.test "$other_backend" POST /web-calls "$default_ask" || true)"
+[ "${refused%%$'\n'*}" = 409 ] && jq -e '.error.code == "no_default_flow"' <<<"${refused#*$'\n'}" >/dev/null ||
+  fail "a web call with no target was not refused 409 no_default_flow once the default flow was deleted: $refused"
+printf 'g1b: a web call naming no target entered the default flow %s, whose brief names %s; refused 409 no_default_flow without one\n' \
+  "$default_flow_id" "$default_marker"
+
 # The operator's bot is set back, so nothing after this runs with a bot the deployment did not have.
 operator_call DELETE /operator/voice-bot >/dev/null || fail "the operator's voice bot was not removed"
 operator_call GET /operator/voice-bot | jq -e '. == null' >/dev/null || fail "the operator's voice bot is still set"

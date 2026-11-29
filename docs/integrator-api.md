@@ -666,14 +666,18 @@ organisation's first hostname. Both answers are `no-store`, and both are describ
 
 ### `POST /web-calls` and `POST /operator/organisations/{organisation}/web-calls`
 
-Exactly one target, and three optional fields:
+At most one target, and three optional fields (with none, the call enters the organisation's default flow):
 
 ```json
 { "flow": "5b0c3f7e-2a4d-4e0f-9a4b-1c2d3e4f5a6b", "marker": "order-1234", "caller_name": "Website visitor", "ttl_secs": 30 }
 ```
 
 - `flow`: one of the organisation's flows, entered at its **live** version. Or `number`: a number one of its
-  published flows claims, entered as a call to that number is.
+  published flows claims, entered as a call to that number is. **Name neither and the call enters the
+  organisation's default flow** at its live version: the inbound flow siphon-pbx made from the deployment's default
+  flow for it (the flow that carries default-flow provenance; a flow merely named like it is not one). It is
+  resolved when the token is asked for and its id is kept in the token, so the answer's `flow` names it and a later
+  change of the default does not alter a token already issued. Naming both is 422.
 - `marker`: your own label for the call (1 to 64 of letters, digits and `. _ : -`). It is kept on the call's
   record and is told to a voice bot in its brief, at `web_call.marker` beside `web_call.id`.
 - `caller_name`: the name the call is shown as, in place of what the browser sends.
@@ -704,9 +708,12 @@ tagged `wc-<id>`, so the relay's log says which web call an allocation is.
 - 403 `forbidden`: no credential at all on a changing request, or a request from a browser (an `Origin`).
   `insufficient_scope`: the token lacks `calls:web`. (Operator routes: `missing_scope`.)
 - 404 `not_found`: the flow is not the organisation's, or no published flow of it claims the number.
-- 409 `conflict`: the flow has no published version. 409 `no_sip_domain`: the organisation has no SIP domain, so
+- 409 `conflict`: the flow has no published version. With no target named, 409 `no_default_flow` (the
+  organisation has none: never made, or deleted), `default_flow_unpublished` (it has no published version),
+  `default_flow_not_inbound` (its live version is an outbound flow) and `ambiguous_default_flow` (more than one flow
+  carries default-flow provenance, and none is picked: name a flow). 409 `no_sip_domain`: the organisation has no SIP domain, so
   there is nothing to call. 409 `no_hostname` (operator route): the organisation has no hostname.
-- 422 `invalid`: neither or both of `flow` and `number`, a value outside its bounds, an unknown field.
+- 422 `invalid`: both `flow` and `number`, a value outside its bounds, an unknown field.
 - 429 `rate_limited` with `Retry-After`: the organisation has been issued as many tokens as it may in the last
   minute (20 unless set). Nothing was issued.
 - 503 `database`: repeat it.

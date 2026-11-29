@@ -17,6 +17,12 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A web call that names no flow and no number enters the organisation's default flow.** `POST /web-calls` (and the
+  operator's form) resolves the flow siphon-pbx made from the default flow for the organisation, at its live version,
+  when the token is asked for, and pins its id in the token, so a later change of the default leaves issued tokens
+  alone. Naming both is still 422. The default is found by its provenance, never by its name; where it cannot be used
+  the answer is 409 `no_default_flow`, `default_flow_unpublished`, `default_flow_not_inbound`, or
+  `ambiguous_default_flow` when more than one flow carries the provenance (none is guessed).
 - **TURN over TLS (`turns:`) on the organisation's own host, over 443.** A browser behind a network that lets out
   only TCP 443 reaches siphon-rtp's relay as `turns:<its organisation's host>:443?transport=tcp`, the host it opens
   `/sip` on: no TURN name, no extra DNS record, no extra certificate. `SIPHON_PBX_TURN_TLS=true` registers one URI per

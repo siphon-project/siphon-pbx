@@ -39731,6 +39731,209 @@ mod web_calls {
         world.test.finish().await.expect("cleanup");
     }
 
+    /// Record, as the provisioning of a default flow does, that `flow` is the organisation's default.
+    async fn make_default(world: &Fixture, flow: &str) {
+        world
+            .test
+            .database
+            .get()
+            .await
+            .expect("connection")
+            .execute(
+                "UPDATE flows SET default_flow_version = 'plain/1', default_flow_sha256 = '\\x00'::bytea
+                 WHERE id = $1::text::uuid",
+                &[&flow],
+            )
+            .await
+            .expect("provenance");
+    }
+
+    async fn forget_default(world: &Fixture, flow: &str) {
+        world
+            .test
+            .database
+            .get()
+            .await
+            .expect("connection")
+            .execute(
+                "UPDATE flows SET default_flow_version = NULL, default_flow_sha256 = NULL
+                 WHERE id = $1::text::uuid",
+                &[&flow],
+            )
+            .await
+            .expect("provenance");
+    }
+
+    /// The flow a token was issued for, as the table holds it.
+    async fn token_flow(world: &Fixture, id: &str) -> Option<String> {
+        world
+            .test
+            .database
+            .get()
+            .await
+            .expect("connection")
+            .query_one(
+                "SELECT flow_id::text FROM web_call_tokens WHERE id = $1::text::uuid",
+                &[&id],
+            )
+            .await
+            .expect("token")
+            .get(0)
+    }
+
+    #[tokio::test]
+    async fn a_web_call_naming_no_target_enters_the_default_flow_and_keeps_it_when_the_default_changes()
+     {
+        let mut world = fixture().await;
+        let flow = world.flow.clone();
+        make_default(&world, &flow).await;
+        let issued = ask(
+            &mut world.office,
+            Some(&world.token),
+            json!({ "marker": "visit-1" }),
+        )
+        .await;
+        assert_eq!(issued.status, StatusCode::CREATED, "{}", issued.body);
+        assert_eq!(issued.body["flow"], json!(flow));
+        assert_eq!(issued.body["number"], Value::Null);
+        assert_eq!(issued.body["marker"], "visit-1");
+        let id = issued.body["id"].as_str().expect("id").to_owned();
+        // The token stores the flow id, as if it had been named, and reads back as a token waiting to be used.
+        assert_eq!(
+            token_flow(&world, &id).await.as_deref(),
+            Some(flow.as_str())
+        );
+        let read = world
+            .office
+            .as_a_backend(
+                "GET",
+                &format!("/api/v1/web-calls/{id}"),
+                Some(&world.token),
+                None,
+            )
+            .await;
+        assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+        assert_eq!(read.body["state"], "issued");
+        assert_eq!(read.body["marker"], "visit-1");
+        // The default changes afterwards: the issued token is unchanged, and a new ask follows the change.
+        let other = publish_line(&mut world.office, "Other line", &[]).await;
+        forget_default(&world, &flow).await;
+        make_default(&world, &other).await;
+        assert_eq!(
+            token_flow(&world, &id).await.as_deref(),
+            Some(flow.as_str())
+        );
+        let later = ask(&mut world.office, Some(&world.token), json!({})).await;
+        assert_eq!(later.status, StatusCode::CREATED, "{}", later.body);
+        assert_eq!(later.body["flow"], json!(other));
+        world.test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn without_a_default_flow_the_answer_is_no_default_flow_until_the_organisation_has_one() {
+        let mut world = fixture().await;
+        let refused = ask(&mut world.office, Some(&world.token), json!({})).await;
+        assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+        assert_eq!(refused.body["error"]["code"], "no_default_flow");
+        // A flow that merely exists, with no provenance, is not a default.
+        let flow = world.flow.clone();
+        let still = ask(
+            &mut world.office,
+            Some(&world.token),
+            json!({ "marker": "m" }),
+        )
+        .await;
+        assert_eq!(
+            still.body["error"]["code"], "no_default_flow",
+            "{}",
+            still.body
+        );
+        // The positive control: the same organisation, once it has one, is issued a token.
+        make_default(&world, &flow).await;
+        let issued = ask(&mut world.office, Some(&world.token), json!({})).await;
+        assert_eq!(issued.status, StatusCode::CREATED, "{}", issued.body);
+        assert_eq!(issued.body["flow"], json!(flow));
+        world.test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn a_default_flow_that_is_unpublished_outbound_or_one_of_two_is_refused_by_what_is_wrong_with_it()
+     {
+        let mut world = fixture().await;
+        let flow = world.flow.clone();
+        // Unpublished: a default that was never published.
+        let draft = create_flow(&mut world.office, "Draft default", "inbound").await;
+        make_default(&world, &draft).await;
+        let unpublished = ask(&mut world.office, Some(&world.token), json!({})).await;
+        assert_eq!(
+            unpublished.status,
+            StatusCode::CONFLICT,
+            "{}",
+            unpublished.body
+        );
+        assert_eq!(
+            unpublished.body["error"]["code"],
+            "default_flow_unpublished"
+        );
+        assert!(
+            unpublished.body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(&draft),
+            "{}",
+            unpublished.body
+        );
+        // Two flows with provenance: neither is picked.
+        make_default(&world, &flow).await;
+        let ambiguous = ask(&mut world.office, Some(&world.token), json!({})).await;
+        assert_eq!(ambiguous.status, StatusCode::CONFLICT, "{}", ambiguous.body);
+        assert_eq!(ambiguous.body["error"]["code"], "ambiguous_default_flow");
+        // The positive control: with only the published one left, it is issued.
+        forget_default(&world, &draft).await;
+        let issued = ask(&mut world.office, Some(&world.token), json!({})).await;
+        assert_eq!(issued.status, StatusCode::CREATED, "{}", issued.body);
+        // Outbound: a browser's call cannot enter it.
+        world
+            .test
+            .database
+            .get()
+            .await
+            .expect("connection")
+            .execute(
+                "UPDATE flow_versions SET document = replace(document::text, '\"type\": \"inbound\"', '\"type\": \"outbound\"')::jsonb
+                 WHERE flow_id = $1::text::uuid",
+                &[&flow],
+            )
+            .await
+            .expect("outbound");
+        let outbound = ask(&mut world.office, Some(&world.token), json!({})).await;
+        assert_eq!(outbound.status, StatusCode::CONFLICT, "{}", outbound.body);
+        assert_eq!(outbound.body["error"]["code"], "default_flow_not_inbound");
+        world.test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn naming_both_a_flow_and_a_number_stays_refused_even_where_a_default_flow_exists() {
+        let mut world = fixture().await;
+        let flow = world.flow.clone();
+        make_default(&world, &flow).await;
+        let both = ask(
+            &mut world.office,
+            Some(&world.token),
+            json!({ "flow": flow, "number": "+15550100" }),
+        )
+        .await;
+        assert_eq!(
+            both.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            both.body
+        );
+        let neither = ask(&mut world.office, Some(&world.token), json!({})).await;
+        assert_eq!(neither.status, StatusCode::CREATED, "{}", neither.body);
+        world.test.finish().await.expect("cleanup");
+    }
+
     #[tokio::test]
     async fn without_a_relay_the_ice_servers_are_empty_and_the_token_is_still_issued() {
         let mut world = fixture().await;
@@ -39861,7 +40064,6 @@ mod web_calls {
 
         // 422: the body is not a request for one target, or a value is outside its bounds.
         let bad = [
-            ("neither a flow nor a number", json!({})),
             ("both", json!({ "flow": flow, "number": "+15550100" })),
             ("a flow that is not an id", json!({ "flow": "main-line" })),
             ("a number that is not one", json!({ "number": "call me" })),
