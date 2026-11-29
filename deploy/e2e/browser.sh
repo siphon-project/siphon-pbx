@@ -28,8 +28,15 @@
 #      organisation's address, unspent, and admitted at its own; a WebSocket INVITE with no token gets no answer and
 #      is counted dropped. A web call into the voice-bot flow adds the bot's brief naming the marker.
 #
+#   g  web calls past the happy path. An organisation with no bot of its own reaches the bot the operator set for the
+#      deployment, the bot's brief names the web call and the browser and the bot hear each other, and the record says the
+#      bot ended it. A browser that hangs up itself is recorded as the caller's end, a flow that runs out as the flow's.
+#      With the organisation's concurrent limit at 1 a second web call is refused 486 and counted, its token stays
+#      issued and is admitted once the first call ends. An INVITE with a made-up token gets no answer and is counted
+#      unknown, where an issued token on the same path is admitted.
+#
 # siphon-rtp runs with --ice-full (the compose layers pass it): a browser leg gets a full RFC 8445 agent, so the
-# engine answers a browser's offer with its own credentials and no a=ice-lite. The sections run a, c, e, t and
+# engine answers a browser's offer with its own credentials and no a=ice-lite. The sections run a, c, e, g, t and
 # then b. The one engine limit still open is section t's relayed media (siphon-rtp #552, due in 0.31.0, see its
 # KNOWN LIMIT line); it is detected from the engine's own refusal and printed, never skipped quietly.
 #
@@ -808,6 +815,217 @@ jq -e '(.done.outcome == "ended" or .done.outcome == "measured") and .done.final
   fail "the web call to the bot did not finish with the bot heard: $(jq -c '.done' "$work/e-bot.json")"
 printf 'e5: the web call reached the voice bot, whose brief names %s, and each heard the other\n' "$bot_marker"
 docker rm --force "$bot_container" >/dev/null 2>&1 || true
+
+# ── g: web calls to the deployment's bot, who hangs up, the limit and a token nobody issued ───────────────────
+
+step "g: a web call reaches the operator's bot, either end can hang up, the limit answers 486 and a made-up token is dropped"
+
+# web_call_id_of <name>: the Call-ID the page placed its call under.
+page_call_id() {
+  local call_id
+  call_id="$(jq -r '[.events[] | select(.event == "session")][0].call_id' "$work/$1.json")"
+  [ -n "$call_id" ] && [ "$call_id" != null ] || fail "the page did not report the Call-ID of $1"
+  printf '%s' "$call_id"
+}
+
+# g1 and g3: an organisation with no bot of its own, a flow whose voice block names none, and the operator's bot set
+# for the whole deployment. The stub finishes the conversation, so the bot is also the end that hangs up (g3).
+[ "$(other_call GET /voice-bots | jq 'length')" = 0 ] || fail "the second organisation has a voice bot of its own"
+operator_bot_secret="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+operator_call PUT /operator/voice-bot "$(jq -cn --arg endpoint "ws://127.0.0.1:$BOT_PORT/stream" --arg secret "$operator_bot_secret" \
+  '{name: "Operator receptionist", endpoint: $endpoint, secret: $secret}')" |
+  jq -e '.name == "Operator receptionist"' >/dev/null || fail "the operator's voice bot was not set"
+acting=other_call
+operator_bot_flow="$(publish_flow '{
+  "name": "Unnamed assistant web line",
+  "nodes": [
+    {"id": "inbound", "position": {"x": 0, "y": 0}, "block": {"type": "inbound", "numbers": ["+15550113"]}},
+    {"id": "ask", "position": {"x": 200, "y": 0}, "block": {"type": "voice_bot",
+      "instructions": "Answer questions about opening hours.", "max_secs": 30}},
+    {"id": "done", "position": {"x": 400, "y": 0}, "block": {"type": "hang_up"}},
+    {"id": "no-bot", "position": {"x": 400, "y": 100}, "block": {"type": "hang_up"}}
+  ],
+  "edges": [
+    {"from": "inbound", "port": "next", "to": "ask"},
+    {"from": "ask", "port": "completed", "to": "done"},
+    {"from": "ask", "port": "unavailable", "to": "no-bot"}
+  ]
+}')"
+acting=api_call
+operator_marker="operator-bot-e2e-$run"
+minted="$(mint_web_call other.test "$other_backend" "$(jq -cn --arg flow "$operator_bot_flow" --arg marker "$operator_marker" \
+  '{flow: $flow, marker: $marker, ttl_secs: 60}')")"
+operator_web_call_id="$(jq -r .id <<<"$minted")"
+operator_bot_container="$(in_namespace --detach "$browser_image" python3 -I /e2e/stub_bot.py \
+  --host 127.0.0.1 --port "$BOT_PORT" --pbx http://127.0.0.1:8080 --secret "$operator_bot_secret" \
+  --finish --listen-secs 6 --linger-secs 1 --calls 1)"
+helpers="$helpers $operator_bot_container"
+wait_logged "$operator_bot_container" 'is listening on' "the stub standing in for the operator's bot did not start listening" 30
+browser_operator="$(web_call_start g-operator "$(jq -r .wss_url <<<"$minted")" "$(jq -r .sip_uri <<<"$minted")" "$(jq -r .token <<<"$minted")" \
+  --talk-seconds 30 --wait-seconds 40)"
+helpers="$helpers $browser_operator"
+web_call_result g-operator "$browser_operator"
+timeout 40 docker wait "$operator_bot_container" >/dev/null 2>&1 || true
+docker logs "$operator_bot_container" >"$work/g-operator-bot.log" 2>&1 || true
+sed -n 's/^served: //p' "$work/g-operator-bot.log" | tail -n 1 >"$work/g-operator-bot.json"
+[ -s "$work/g-operator-bot.json" ] || fail "the stub standing in for the operator's bot said nothing about the web call"
+printf 'browser: %s\nbot: %s\n' "$(jq -c '.done | del(.final)' "$work/g-operator.json")" \
+  "$(jq -c '{audio_frames_in, audio_frames_out, report_status}' "$work/g-operator-bot.json")"
+operator_call_id="$(page_call_id g-operator)"
+jq -e --arg marker "$operator_marker" --arg id "$operator_web_call_id" \
+  '.brief.web_call.marker == $marker and .brief.web_call.id == $id' "$work/g-operator-bot.json" >/dev/null ||
+  fail "the operator's bot's brief does not name the web call and its marker: $(jq -c '.brief' "$work/g-operator-bot.json")"
+jq -e '.audio_frames_in > 25 and .audio_frames_out > 25 and .brief_status == 200 and .report_status == 204' \
+  "$work/g-operator-bot.json" >/dev/null ||
+  fail "the operator's bot's socket did not carry the web call's audio both ways: $(cat "$work/g-operator-bot.json")"
+jq -e '(.done.outcome == "ended" or .done.outcome == "measured") and .done.final.stats.inbound.packets > 25
+  and .done.final.stats.inbound.energy > 0' "$work/g-operator.json" >/dev/null ||
+  fail "the browser did not hear the operator's bot: $(jq -c '.done' "$work/g-operator.json")"
+jq -e --arg call_id "$operator_call_id" --arg marker "$operator_marker" \
+  '.state == "ended" and .sip_call_id == $call_id and .marker == $marker' \
+  <<<"$(web_call_state other.test "$other_backend" "$operator_web_call_id")" >/dev/null ||
+  fail "the web call to the operator's bot did not end under the browser's Call-ID $operator_call_id"
+record="$(request other.test "$work/other-cookies" GET "/calls?call_id=$(uri_encoded "$operator_call_id")" | jq -c '.[0] // empty')"
+[ -n "$record" ] || fail "no record of the web call to the operator's bot: $operator_call_id"
+# g3: the bot finished and the flow hung up on that report, so the bot is the end that is recorded. The record
+# names the operator's bot, which is in no organisation's list, and the web call it came in on.
+jq -e --arg marker "$operator_marker" --arg id "$operator_web_call_id" --arg flow "$operator_bot_flow" \
+  '.web_call.marker == $marker and .web_call.id == $id and .flow_id == $flow and .ended_by == "bot"
+   and (.voice_bots | map(.name) == ["Operator receptionist"]) and .voice_bots[0].report == {kind: "finished"}' \
+  <<<"$record" >/dev/null ||
+  fail "the record of the web call to the operator's bot does not name the bot, the marker and the bot as the end: $record"
+docker rm --force "$operator_bot_container" "$browser_operator" >/dev/null 2>&1 || true
+# The operator's bot is set back, so nothing after this runs with a bot the deployment did not have.
+operator_call DELETE /operator/voice-bot >/dev/null || fail "the operator's voice bot was not removed"
+operator_call GET /operator/voice-bot | jq -e '. == null' >/dev/null || fail "the operator's voice bot is still set"
+printf 'g1: the web call reached the operator'"'"'s bot, whose brief names %s, and each heard the other\n' "$operator_marker"
+printf 'g3: the bot finished, and the record says the bot ended the call\n'
+
+# g2: the browser hangs up. Its talk time is far inside the eight-second announcement, so the flow is still playing
+# when the browser sends BYE. The page reports "measured" only from the line just before it terminates the call itself,
+# and only if nothing ended the call first, so that event is what tells the browser's hang-up from the flow's.
+hangup_marker="hangup-e2e-$run"
+minted="$(mint_web_call office.test "$web_backend" "$(jq -cn --arg flow "$announcement_flow" --arg marker "$hangup_marker" \
+  '{flow: $flow, marker: $marker, ttl_secs: 60}')")"
+hangup_web_call_id="$(jq -r .id <<<"$minted")"
+browser_hangup="$(web_call_start g-hangup "$(jq -r .wss_url <<<"$minted")" "$(jq -r .sip_uri <<<"$minted")" "$(jq -r .token <<<"$minted")" \
+  --talk-seconds 3 --wait-seconds 40)"
+helpers="$helpers $browser_hangup"
+web_call_result g-hangup "$browser_hangup"
+jq -e '([.events[] | select(.event == "measured")] | length) == 1 and .done.final.stats.inbound.packets > 25' \
+  "$work/g-hangup.json" >/dev/null ||
+  fail "the browser did not hang up the call itself while the announcement played: $(jq -c '.done | del(.final)' "$work/g-hangup.json")"
+hangup_call_id="$(page_call_id g-hangup)"
+jq -e --arg call_id "$hangup_call_id" --arg marker "$hangup_marker" \
+  '.state == "ended" and .sip_call_id == $call_id and .marker == $marker' \
+  <<<"$(web_call_state office.test "$web_backend" "$hangup_web_call_id")" >/dev/null ||
+  fail "the web call the browser hung up did not end under its Call-ID $hangup_call_id"
+record="$(call_record "$hangup_call_id")"
+jq -e --arg marker "$hangup_marker" --arg id "$hangup_web_call_id" \
+  '.web_call.marker == $marker and .web_call.id == $id and .ended_by == "caller"' <<<"$record" >/dev/null ||
+  fail "the record of the web call the browser hung up does not name the caller as the end: $record"
+printf 'g2: the browser sent BYE during the announcement; the token ended under its Call-ID and the record says the caller ended it\n'
+
+# g4: the limit. One web call at once; the first is a flow of three announcements (24 seconds), long enough that it
+# is still up when the second browser's INVITE arrives.
+original_limits="$(operator_call GET "/operator/organisations/$organisation/web-call-limits")"
+jq -e '.concurrent >= 1 and .per_minute >= 1' <<<"$original_limits" >/dev/null || fail "the limits read as $original_limits"
+operator_call PUT "/operator/organisations/$organisation/web-call-limits" \
+  "$(jq -c '.concurrent = 1' <<<"$original_limits")" | jq -e '.concurrent == 1' >/dev/null ||
+  fail "the concurrent limit was not set to 1"
+long_flow="$(publish_flow "$(jq -cn --arg prompt "$announcement_prompt" '{
+  name: "Long web call line",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550112"]}},
+    {id: "one", position: {x: 200, y: 0}, block: {type: "announcement", prompt: $prompt}},
+    {id: "two", position: {x: 400, y: 0}, block: {type: "announcement", prompt: $prompt}},
+    {id: "three", position: {x: 600, y: 0}, block: {type: "announcement", prompt: $prompt}},
+    {id: "bye", position: {x: 800, y: 0}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "one"},
+    {from: "one", port: "next", to: "two"},
+    {from: "two", port: "next", to: "three"},
+    {from: "three", port: "next", to: "bye"}
+  ]}')")"
+first="$(mint_web_call office.test "$web_backend" "$(jq -cn --arg flow "$long_flow" '{flow: $flow, ttl_secs: 120}')")"
+first_id="$(jq -r .id <<<"$first")"
+second="$(mint_web_call office.test "$web_backend" "$(jq -cn --arg flow "$announcement_flow" '{flow: $flow, ttl_secs: 120}')")"
+second_id="$(jq -r .id <<<"$second")"
+over_before="$(counter 'siphon_pbx_web_calls_refused_total{reason="over_limit"}')"
+browser_first="$(web_call_start g-first "$(jq -r .wss_url <<<"$first")" "$(jq -r .sip_uri <<<"$first")" "$(jq -r .token <<<"$first")" \
+  --talk-seconds 60 --wait-seconds 40)"
+helpers="$helpers $browser_first"
+state=""
+for _ in $(seq 60); do
+  state="$(web_call_state office.test "$web_backend" "$first_id" | jq -r .state)"
+  [ "$state" = in_progress ] && break
+  [ -z "$(docker ps --quiet --filter "id=$browser_first")" ] && break
+  sleep 1
+done
+[ "$state" = in_progress ] || fail "the first web call was never in progress (state $state), so the limit was not tested"
+browser_second="$(web_call_start g-second "$(jq -r .wss_url <<<"$second")" "$(jq -r .sip_uri <<<"$second")" "$(jq -r .token <<<"$second")" \
+  --talk-seconds 2 --wait-seconds 20)"
+helpers="$helpers $browser_second"
+web_call_result g-second "$browser_second"
+jq -e '.done.outcome == "failed" and .done.status == 486' "$work/g-second.json" >/dev/null ||
+  fail "a web call over the limit was not refused 486: $(jq -c '.done | del(.final)' "$work/g-second.json")"
+[ "$(counter 'siphon_pbx_web_calls_refused_total{reason="over_limit"}')" -gt "$over_before" ] ||
+  fail "the refusal over the limit was not counted"
+jq -e '.state == "issued" and .sip_call_id == null' <<<"$(web_call_state office.test "$web_backend" "$second_id")" >/dev/null ||
+  fail "the token refused over the limit was spent: $(web_call_state office.test "$web_backend" "$second_id")"
+# The first call is still up: the limit refused the second and touched nothing else.
+[ -n "$(docker ps --quiet --filter "id=$browser_first")" ] &&
+  jq -e '.state == "in_progress"' <<<"$(web_call_state office.test "$web_backend" "$first_id")" >/dev/null ||
+  fail "the refusal over the limit disturbed the first web call"
+web_call_result g-first "$browser_first"
+first_call_id="$(page_call_id g-first)"
+jq -e --arg call_id "$first_call_id" '.state == "ended" and .sip_call_id == $call_id' \
+  <<<"$(web_call_state office.test "$web_backend" "$first_id")" >/dev/null ||
+  fail "the first web call did not end under its Call-ID"
+# The flow ran out and hung up, which the record says as the flow's end: a third value beside g2's caller and g3's bot.
+jq -e '.ended_by == "flow"' <<<"$(call_record "$first_call_id")" >/dev/null ||
+  fail "the record of the web call the flow ended is not the flow's: $(call_record "$first_call_id")"
+# The positive control: the very token the limit refused is admitted once the first call is gone.
+browser_third="$(web_call_start g-third "$(jq -r .wss_url <<<"$second")" "$(jq -r .sip_uri <<<"$second")" "$(jq -r .token <<<"$second")" \
+  --talk-seconds 20 --wait-seconds 40)"
+helpers="$helpers $browser_third"
+web_call_result g-third "$browser_third"
+jq -e '.done.outcome == "ended"' "$work/g-third.json" >/dev/null ||
+  fail "the token the limit refused was not admitted once the first call ended: $(jq -c '.done | del(.final)' "$work/g-third.json")"
+jq -e --arg call_id "$(page_call_id g-third)" '.state == "ended" and .sip_call_id == $call_id' \
+  <<<"$(web_call_state office.test "$web_backend" "$second_id")" >/dev/null ||
+  fail "the token the limit refused did not end under the call it was finally admitted for"
+operator_call PUT "/operator/organisations/$organisation/web-call-limits" "$original_limits" |
+  jq -e --argjson limits "$original_limits" '. == $limits' >/dev/null || fail "the limits were not put back"
+printf 'g4: a second web call over a limit of one got 486 and was counted, its token stayed issued, and the same token was admitted once the first ended\n'
+
+# g5: a token nobody issued. It has the header and the prefix and is in no row: no answer at all, counted as unknown.
+# The positive control is a token that was issued, on the same WebSocket and the same request address.
+unknown_before="$(counter 'siphon_pbx_web_calls_refused_total{reason="unknown"}')"
+garbage="swc_$(openssl rand -hex 32)"
+browser_garbage="$(web_call_start g-garbage "$(jq -r .wss_url <<<"$second")" "$(jq -r .sip_uri <<<"$second")" "$garbage" \
+  --talk-seconds 2 --wait-seconds 8)"
+helpers="$helpers $browser_garbage"
+web_call_result g-garbage "$browser_garbage"
+printf 'made-up token: %s\n' "$(jq -c '.done | del(.final)' "$work/g-garbage.json")"
+jq -e '(.done.status // null) == null and .done.outcome != "ended" and .done.outcome != "measured"
+  and ([.events[] | select(.event == "confirmed")] | length) == 0' "$work/g-garbage.json" >/dev/null ||
+  fail "an INVITE with a made-up token got an answer: $(jq -c '.done' "$work/g-garbage.json")"
+for _ in $(seq 20); do
+  [ "$(counter 'siphon_pbx_web_calls_refused_total{reason="unknown"}')" -gt "$unknown_before" ] && break
+  sleep 0.5
+done
+[ "$(counter 'siphon_pbx_web_calls_refused_total{reason="unknown"}')" -gt "$unknown_before" ] ||
+  fail "the INVITE with a made-up token was not counted as an unknown token"
+minted="$(mint_web_call office.test "$web_backend" "$(jq -cn --arg flow "$announcement_flow" '{flow: $flow, ttl_secs: 60}')")"
+browser_control="$(web_call_start g-valid "$(jq -r .wss_url <<<"$minted")" "$(jq -r .sip_uri <<<"$minted")" "$(jq -r .token <<<"$minted")" \
+  --talk-seconds 20 --wait-seconds 40)"
+helpers="$helpers $browser_control"
+web_call_result g-valid "$browser_control"
+jq -e '.done.outcome == "ended"' "$work/g-valid.json" >/dev/null ||
+  fail "an issued token was not admitted on the path the made-up one was dropped on: $(jq -c '.done | del(.final)' "$work/g-valid.json")"
+printf 'g5: an INVITE with a made-up token got no final response and was counted unknown; an issued token on the same path was admitted\n'
 
 # ── t: a browser that can only use a TURN relay ─────────────────────────────────────────────────────────────
 
