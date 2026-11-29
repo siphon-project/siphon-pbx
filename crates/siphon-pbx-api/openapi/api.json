@@ -3677,6 +3677,135 @@
         }
       }
     },
+    "/operator/organisations/{id}/websocket-origins": {
+      "get": {
+        "summary": "Read the WebSocket origins",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "get_operator_organisations_id_websocket_origins",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebsocketOrigins"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "description": "The origins that may open the organisation's WebSocket SIP (`/sip`) from a browser. Empty means nothing is enforced."
+      },
+      "put": {
+        "summary": "Replace the WebSocket origins",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "put_operator_organisations_id_websocket_origins",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WebsocketOrigins"
+              },
+              "example": {
+                "origins": [
+                  "https://shop.example.com",
+                  "https://app.example.net:8443"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebsocketOrigins"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "description": "Replaces the whole list. An upgrade on `/sip` whose Origin is not the organisation's own hostname or in the list is refused 403 by the TLS proxy; an upgrade with no Origin is let through. Defence in depth against other websites driving a visitor's browser, not access control: a client that is not a browser can send any Origin. An empty list enforces nothing."
+      }
+    },
     "/operator/organisations/{id}/teams-label": {
       "put": {
         "summary": "Give the organisation its Teams subdomain label",
@@ -8943,6 +9072,23 @@
             "description": "How many web-call tokens it may be issued in a minute: 1 to 6000. 20 until set."
           }
         }
+      },
+      "WebsocketOrigins": {
+        "type": "object",
+        "properties": {
+          "origins": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "description": "An exact origin: `https://host` or `https://host:port`, lower case, no path, query or wildcard. `http://` is taken for localhost and loopback addresses only."
+            },
+            "description": "At most 32. Empty means nothing is enforced."
+          }
+        },
+        "required": [
+          "origins"
+        ],
+        "additionalProperties": false
       }
     },
     "responses": {

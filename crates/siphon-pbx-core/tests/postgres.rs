@@ -1832,7 +1832,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
             89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
-            108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
+            108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123,
         ]
     );
     drop(connection);
@@ -3903,7 +3903,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
                 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
                 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
-                108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
+                108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123,
             ]
         );
     }
@@ -41766,7 +41766,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
         report.applied,
         vec![
             105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
-            122,
+            122, 123,
         ]
     );
     drop(connection);
@@ -42167,7 +42167,8 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
     assert_eq!(
         report.applied,
         vec![
-            106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122
+            106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
+            123
         ]
     );
     assert_eq!(report.schema_version, latest_version());
@@ -42192,6 +42193,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
     expected.insert("simservs_barring".to_owned(), 0);
     expected.insert("web_call_tokens".to_owned(), 0);
     expected.insert("tenant_web_call_limits".to_owned(), 0);
+    expected.insert("tenant_websocket_origins".to_owned(), 0);
     assert_eq!(row_counts(&*connection, "siphon_pbx").await, expected);
     let partitions: i64 = connection
         .query_one(
@@ -47379,4 +47381,66 @@ mod web_call_default_flow {
         );
         test.finish().await.expect("cleanup");
     }
+}
+
+#[tokio::test]
+async fn the_websocket_origin_table_holds_only_normalised_origins_once_each_and_goes_with_its_organisation()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let connection = test.database.get().await.expect("connection");
+    let tenant: String = connection
+        .query_one(
+            "INSERT INTO tenants (name, time_zone) VALUES ('Example Office', 'UTC') RETURNING id::text",
+            &[],
+        )
+        .await
+        .expect("organisation")
+        .get(0);
+    let insert =
+        "INSERT INTO tenant_websocket_origins (tenant_id, origin) VALUES ($1::text::uuid, $2)";
+    // The positive control: the stored form is taken.
+    for origin in [
+        "https://shop.example.com",
+        "https://app.example.net:8443",
+        "http://localhost:3000",
+    ] {
+        connection
+            .execute(insert, &[&tenant, &origin])
+            .await
+            .unwrap_or_else(|error| panic!("{origin}: {error}"));
+    }
+    // What the application never writes, the table refuses: a wildcard, a path, upper case, another scheme.
+    for origin in [
+        "https://*.example.com",
+        "https://shop.example.com/",
+        "https://Shop.example.com",
+        "wss://shop.example.com",
+        "null",
+    ] {
+        assert!(
+            connection
+                .execute(insert, &[&tenant, &origin])
+                .await
+                .is_err(),
+            "{origin} was stored"
+        );
+    }
+    assert!(
+        connection
+            .execute(insert, &[&tenant, &"https://shop.example.com"])
+            .await
+            .is_err(),
+        "an origin was stored twice"
+    );
+    connection
+        .execute("DELETE FROM tenants WHERE id = $1::text::uuid", &[&tenant])
+        .await
+        .expect("delete the organisation");
+    let left: i64 = connection
+        .query_one("SELECT count(*) FROM tenant_websocket_origins", &[])
+        .await
+        .expect("count")
+        .get(0);
+    assert_eq!(left, 0);
+    test.finish().await.expect("cleanup");
 }

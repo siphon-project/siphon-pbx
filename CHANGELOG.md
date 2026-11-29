@@ -23,6 +23,15 @@ All notable changes to siphon-pbx are documented here. The format follows
   alone. Naming both is still 422. The default is found by its provenance, never by its name; where it cannot be used
   the answer is 409 `no_default_flow`, `default_flow_unpublished`, `default_flow_not_inbound`, or
   `ambiguous_default_flow` when more than one flow carries the provenance (none is guessed).
+- **An organisation can name the origins that may open its WebSocket SIP.** A browser page on another website could
+  open WSS to an organisation's `/sip` and nothing checked its `Origin`. With a list set
+  (`GET`/`PUT /api/v1/organisation/websocket-origins`, and the operator's
+  `/api/v1/operator/organisations/{id}/websocket-origins`), the TLS proxy asks siphon-pbx's internal `/ws/allowed`
+  for every upgrade that carries an `Origin` and refuses `403` one that is neither listed nor the organisation's own
+  hostname, `null` included. An upgrade with no `Origin` (not a browser) is never asked about, and an empty list, the
+  default, enforces nothing. Exact origins only, no wildcard, at most 32; refusals are counted in
+  `siphon_pbx_websocket_origin_refused_total`. Defence in depth against other websites driving a visitor's browser,
+  not access control: `Origin` is forgeable by a program, the web-call token is what gates the call. Migration 123.
 - **TURN over TLS (`turns:`) on the organisation's own host, over 443.** A browser behind a network that lets out
   only TCP 443 reaches siphon-rtp's relay as `turns:<its organisation's host>:443?transport=tcp`, the host it opens
   `/sip` on: no TURN name, no extra DNS record, no extra certificate. `SIPHON_PBX_TURN_TLS=true` registers one URI per

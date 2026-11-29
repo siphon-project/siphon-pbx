@@ -931,6 +931,14 @@ const SITE_REFUSALS_COMMENT: &str = r#"	# The deployment's address rules (siphon
 /// upgrade is a connection of its own to siphon-sip, never returned to the transport's pool, so one
 /// browser's header cannot be reused for another.
 ///
+/// **The origin gate.** A browser's upgrade carries an Origin, and `forward_auth` asks siphon-pbx's internal
+/// listener (`/ws/allowed`, the listener `on_demand_tls` asks too) whether the organisation the Host names
+/// lists it: 2xx lets the upgrade through, anything else is the browser's answer (403). It is matched on an
+/// Origin being present, so a client with none (every one that is not a browser) never makes the
+/// subrequest and does not depend on it. It is in a `route` with the proxy so that it runs first, and on the
+/// `/sip` upgrade only: a plain request is siphon-pbx's own, and the STUN of the TURNS render is layer4, which
+/// never reaches this site. Not cached: a removed origin is refused from the next upgrade on.
+///
 /// `stream_close_delay`: Caddy closes a WebSocket when it loads a configuration, and siphon-pbx loads one
 /// for every address rule saved, which would drop every connected browser each time. With the delay the
 /// connection outlives the reload by up to five minutes, the time siphon-sip itself closes an idle one
@@ -945,11 +953,25 @@ const SITE_WEBSOCKET: &str = r#"	# SIP over WebSocket for browsers (RFC 7118): a
 		header Connection *Upgrade*
 		header Upgrade websocket
 	}
-	reverse_proxy @sip_websocket siphon-pbx:{$SIPHON_PBX_SIP_WS_UPSTREAM_PORT:5080} {
-		transport http {
-			proxy_protocol v2
+	# A browser sends an Origin and is asked about it first: siphon-pbx's internal listener answers 200 or 403
+	# from the organisation's list of origins (empty means no enforcement), and the 403 goes to the browser.
+	# An upgrade with no Origin is not a browser and is not asked about, so it needs nothing of siphon-pbx.
+	@sip_websocket_with_origin {
+		path /sip
+		header Connection *Upgrade*
+		header Upgrade websocket
+		header Origin *
+	}
+	route @sip_websocket {
+		forward_auth @sip_websocket_with_origin siphon-pbx:9109 {
+			uri /ws/allowed
 		}
-		stream_close_delay 5m
+		reverse_proxy siphon-pbx:{$SIPHON_PBX_SIP_WS_UPSTREAM_PORT:5080} {
+			transport http {
+				proxy_protocol v2
+			}
+			stream_close_delay 5m
+		}
 	}
 "#;
 
@@ -1455,11 +1477,22 @@ mod tests {
                 "\t\theader Connection *Upgrade*",
                 "\t\theader Upgrade websocket",
                 "\t}",
-                "\treverse_proxy @sip_websocket siphon-pbx:{$SIPHON_PBX_SIP_WS_UPSTREAM_PORT:5080} {",
-                "\t\ttransport http {",
-                "\t\t\tproxy_protocol v2",
+                "\t@sip_websocket_with_origin {",
+                "\t\tpath /sip",
+                "\t\theader Connection *Upgrade*",
+                "\t\theader Upgrade websocket",
+                "\t\theader Origin *",
+                "\t}",
+                "\troute @sip_websocket {",
+                "\t\tforward_auth @sip_websocket_with_origin siphon-pbx:9109 {",
+                "\t\t\turi /ws/allowed",
                 "\t\t}",
-                "\t\tstream_close_delay 5m",
+                "\t\treverse_proxy siphon-pbx:{$SIPHON_PBX_SIP_WS_UPSTREAM_PORT:5080} {",
+                "\t\t\ttransport http {",
+                "\t\t\t\tproxy_protocol v2",
+                "\t\t\t}",
+                "\t\t\tstream_close_delay 5m",
+                "\t\t}",
                 "\t}",
                 "\treverse_proxy siphon-pbx:8080",
                 "\theader -Server"
@@ -1494,22 +1527,44 @@ mod tests {
                 "\t}",
             ]
         );
+        // The same matcher with an Origin required: the one the origin gate is asked on, so an upgrade with no
+        // Origin (a client that is not a browser) is never asked about.
         assert_eq!(
-            lines[matcher + 5],
-            "\treverse_proxy @sip_websocket siphon-pbx:{$SIPHON_PBX_SIP_WS_UPSTREAM_PORT:5080} {"
+            &lines[matcher + 5..matcher + 11],
+            [
+                "\t@sip_websocket_with_origin {",
+                "\t\tpath /sip",
+                "\t\theader Connection *Upgrade*",
+                "\t\theader Upgrade websocket",
+                "\t\theader Origin *",
+                "\t}",
+            ]
         );
-        assert!(lines.contains(&"\t\t\tproxy_protocol v2"), "{rendered}");
-        assert!(lines.contains(&"\t\tstream_close_delay 5m"), "{rendered}");
+        assert_eq!(
+            &lines[matcher + 11..matcher + 15],
+            [
+                "\troute @sip_websocket {",
+                "\t\tforward_auth @sip_websocket_with_origin siphon-pbx:9109 {",
+                "\t\t\turi /ws/allowed",
+                "\t\t}",
+            ]
+        );
+        assert_eq!(
+            lines[matcher + 15],
+            "\t\treverse_proxy siphon-pbx:{$SIPHON_PBX_SIP_WS_UPSTREAM_PORT:5080} {"
+        );
+        assert!(lines.contains(&"\t\t\t\tproxy_protocol v2"), "{rendered}");
+        assert!(lines.contains(&"\t\t\tstream_close_delay 5m"), "{rendered}");
         // The negative: every other request, whatever its path, is siphon-pbx's, with no PROXY header and
         // no matcher, and it comes after the upgrade's so the upgrade is not taken by it.
         let plain = lines
             .iter()
             .position(|line| *line == "\treverse_proxy siphon-pbx:8080")
             .expect("the plain proxy");
-        assert!(plain > matcher + 5, "{rendered}");
+        assert!(plain > matcher + 15, "{rendered}");
         assert_eq!(
             lines.iter().filter(|line| line.contains("path ")).count(),
-            1
+            2
         );
         let directives: Vec<&str> = rendered
             .lines()
@@ -1528,7 +1583,7 @@ mod tests {
                 .iter()
                 .filter(|line| line.starts_with("path "))
                 .count(),
-            1
+            2
         );
     }
 
@@ -1542,25 +1597,31 @@ mod tests {
         let rendered = with_wildcard(&every, &cloudflare_wildcard(), CertificateIssuer::Acme);
         // Both sites: the on-demand one and the wildcard's.
         assert_eq!(
-            rendered.matches("reverse_proxy @sip_websocket").count(),
+            rendered.matches("route @sip_websocket {").count(),
             2,
             "{rendered}"
         );
         for site in rendered
             .split("\n\n")
-            .filter(|part| part.contains("reverse_proxy @sip_websocket"))
+            .filter(|part| part.contains("route @sip_websocket {"))
         {
             let at = |needle: &str| {
                 site.find(needle)
                     .unwrap_or_else(|| panic!("{needle} in {site}"))
             };
             assert!(at("respond @address_denied") < at("rate_limit {"), "{site}");
+            assert!(at("rate_limit {") < at("route @sip_websocket {"), "{site}");
+            // The origin gate is asked before the upgrade is proxied, and both come before siphon-pbx's own proxy.
             assert!(
-                at("rate_limit {") < at("reverse_proxy @sip_websocket"),
+                at("route @sip_websocket {") < at("forward_auth @sip_websocket_with_origin"),
                 "{site}"
             );
             assert!(
-                at("reverse_proxy @sip_websocket") < at("reverse_proxy siphon-pbx:8080"),
+                at("forward_auth @sip_websocket_with_origin") < at("transport http {"),
+                "{site}"
+            );
+            assert!(
+                at("transport http {") < at("reverse_proxy siphon-pbx:8080"),
                 "{site}"
             );
         }
@@ -1579,6 +1640,57 @@ mod tests {
         let before_site = &rendered[..rendered.find("\nhttps:// {\n").expect("site")];
         assert!(!before_site.contains("sip_websocket"), "{before_site}");
         assert!(before_site.contains("proxy_protocol v2 before_tls"));
+    }
+
+    #[test]
+    fn the_origin_gate_is_asked_only_of_an_upgrade_with_an_origin_and_in_every_render_that_serves_the_upgrade()
+     {
+        let default = render(
+            &stack_directory(),
+            &AddressRules::default(),
+            None,
+            &console(),
+            CertificateStorage::FileSystem,
+            CertificateIssuer::Acme,
+        );
+        let turns = render_turns(&AddressRules::default(), None, true);
+        let limited_wildcard = with_wildcard(
+            &limited(rules(&[], &["203.0.113.0/24"], &[]), 300, 60),
+            &cloudflare_wildcard(),
+            CertificateIssuer::Acme,
+        );
+        for (name, rendered, sites) in [
+            ("default", &default, 1),
+            ("turns", &turns, 1),
+            ("rate limited, with a wildcard", &limited_wildcard, 2),
+        ] {
+            assert_eq!(
+                rendered.matches("forward_auth ").count(),
+                sites,
+                "{name}: {rendered}"
+            );
+            // Asked on the matcher that requires an Origin and never on the plain upgrade matcher, which a
+            // client with no Origin matches: that one would make every such client depend on this call.
+            assert_eq!(
+                rendered
+                    .matches("forward_auth @sip_websocket_with_origin siphon-pbx:9109 {")
+                    .count(),
+                sites,
+                "{name}: {rendered}"
+            );
+            assert!(!rendered.contains("forward_auth @sip_websocket "), "{name}");
+            assert_eq!(rendered.matches("uri /ws/allowed").count(), sites, "{name}");
+            // The gate is only ever on the HTTPS site, never in the layer4 app that carries SIPS and STUN.
+            let site = rendered
+                .find("\nhttps:// {\n")
+                .or_else(|| rendered.find("\nhttp://:"))
+                .expect("site");
+            assert!(
+                !rendered[..site].contains("forward_auth"),
+                "{name}: {}",
+                &rendered[..site]
+            );
+        }
     }
 
     #[test]
@@ -1610,11 +1722,22 @@ mod tests {
                 "\t\t\theader Connection *Upgrade*",
                 "\t\t\theader Upgrade websocket",
                 "\t\t}",
-                "\t\treverse_proxy @sip_websocket siphon-pbx:{$SIPHON_PBX_SIP_WS_UPSTREAM_PORT:5080} {",
-                "\t\t\ttransport http {",
-                "\t\t\t\tproxy_protocol v2",
+                "\t\t@sip_websocket_with_origin {",
+                "\t\t\tpath /sip",
+                "\t\t\theader Connection *Upgrade*",
+                "\t\t\theader Upgrade websocket",
+                "\t\t\theader Origin *",
+                "\t\t}",
+                "\t\troute @sip_websocket {",
+                "\t\t\tforward_auth @sip_websocket_with_origin siphon-pbx:9109 {",
+                "\t\t\t\turi /ws/allowed",
                 "\t\t\t}",
-                "\t\t\tstream_close_delay 5m",
+                "\t\t\treverse_proxy siphon-pbx:{$SIPHON_PBX_SIP_WS_UPSTREAM_PORT:5080} {",
+                "\t\t\t\ttransport http {",
+                "\t\t\t\t\tproxy_protocol v2",
+                "\t\t\t\t}",
+                "\t\t\t\tstream_close_delay 5m",
+                "\t\t\t}",
                 "\t\t}",
                 "\t\treverse_proxy siphon-pbx:8080",
                 "\t}",
@@ -1664,11 +1787,22 @@ mod tests {
                 "\t\t\theader Connection *Upgrade*",
                 "\t\t\theader Upgrade websocket",
                 "\t\t}",
-                "\t\treverse_proxy @sip_websocket siphon-pbx:{$SIPHON_PBX_SIP_WS_UPSTREAM_PORT:5080} {",
-                "\t\t\ttransport http {",
-                "\t\t\t\tproxy_protocol v2",
+                "\t\t@sip_websocket_with_origin {",
+                "\t\t\tpath /sip",
+                "\t\t\theader Connection *Upgrade*",
+                "\t\t\theader Upgrade websocket",
+                "\t\t\theader Origin *",
+                "\t\t}",
+                "\t\troute @sip_websocket {",
+                "\t\t\tforward_auth @sip_websocket_with_origin siphon-pbx:9109 {",
+                "\t\t\t\turi /ws/allowed",
                 "\t\t\t}",
-                "\t\t\tstream_close_delay 5m",
+                "\t\t\treverse_proxy siphon-pbx:{$SIPHON_PBX_SIP_WS_UPSTREAM_PORT:5080} {",
+                "\t\t\t\ttransport http {",
+                "\t\t\t\t\tproxy_protocol v2",
+                "\t\t\t\t}",
+                "\t\t\t\tstream_close_delay 5m",
+                "\t\t\t}",
                 "\t\t}",
                 "\t\treverse_proxy siphon-pbx:8080",
                 "\t}",
@@ -1803,11 +1937,22 @@ mod tests {
                 "\t\theader Connection *Upgrade*",
                 "\t\theader Upgrade websocket",
                 "\t}",
-                "\treverse_proxy @sip_websocket siphon-pbx:{$SIPHON_PBX_SIP_WS_UPSTREAM_PORT:5080} {",
-                "\t\ttransport http {",
-                "\t\t\tproxy_protocol v2",
+                "\t@sip_websocket_with_origin {",
+                "\t\tpath /sip",
+                "\t\theader Connection *Upgrade*",
+                "\t\theader Upgrade websocket",
+                "\t\theader Origin *",
+                "\t}",
+                "\troute @sip_websocket {",
+                "\t\tforward_auth @sip_websocket_with_origin siphon-pbx:9109 {",
+                "\t\t\turi /ws/allowed",
                 "\t\t}",
-                "\t\tstream_close_delay 5m",
+                "\t\treverse_proxy siphon-pbx:{$SIPHON_PBX_SIP_WS_UPSTREAM_PORT:5080} {",
+                "\t\t\ttransport http {",
+                "\t\t\t\tproxy_protocol v2",
+                "\t\t\t}",
+                "\t\t\tstream_close_delay 5m",
+                "\t\t}",
                 "\t}",
                 "\treverse_proxy siphon-pbx:8080",
                 "\theader -Server",

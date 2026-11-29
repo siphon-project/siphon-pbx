@@ -22,7 +22,7 @@
 //! | [`Recordings`]   | `/calls/{id}/recording*`, `/recordings*` (members' own routes, widened to every recording) |
 //! | [`FeatureCodes`] | `/feature-codes*` |
 //! | [`Trunks`]       | `/trunks*` |
-//! | [`Settings`]     | `/organisation`, `/organisation/default-locale`, `/organisation/dialling-plan(s)`, `/organisation/outbound-flow`, `/system`, `/mail*` |
+//! | [`Settings`]     | `/organisation`, `/organisation/default-locale`, `/organisation/dialling-plan(s)`, `/organisation/outbound-flow`, `/organisation/websocket-origins`, `/system`, `/mail*` |
 //! | [`Integrations`] | `/teams*`, `/settings/transfer-destinations` |
 //! | [`DataSharing`]  | `/ai/*`, `/voice-bots*`, `/voice-runtime`, `/provided-voice-bot`, `/provided-announcement-endpoint`, `/voice-bot-*`, `/announcement-endpoints*`, `/transcriber`, `/translator`, `/recording-delivery*`, `/recording-deliveries*`, `/siprec` |
 //! | [`AdminOnly`]    | `/users*`, `/tokens*`, `/settings/access*`, `/audit`, `/captures*`, `/identity-provider`, and the permission groups themselves |

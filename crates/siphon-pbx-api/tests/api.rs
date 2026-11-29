@@ -37253,6 +37253,24 @@ async fn every_answer_of_an_operator_route_fits_the_schema_the_document_gives_it
         200,
     )
     .await;
+    api.call(
+        &mut operator,
+        "PUT",
+        &format!("{by_id}/websocket-origins"),
+        &me,
+        Some(json!({ "origins": ["https://shop.example.com", "https://app.example.net:8443"] })),
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "GET",
+        &format!("{by_id}/websocket-origins"),
+        &me,
+        None,
+        200,
+    )
+    .await;
     api.call(&mut operator, "PUT", &format!("{by_id}/siprec"), &me, Some(json!({ "enabled": true, "sources": [{ "network": "198.51.100.0/24", "note": "Recorder" }] })), 200).await;
     api.call(
         &mut operator,
@@ -40493,4 +40511,415 @@ mod web_calls {
         assert_eq!(error_code(&refused), "no_hostname");
         test.finish().await.expect("cleanup");
     }
+}
+
+// ── WebSocket origins ────────────────────────────────────────────────────────────────────────────────
+
+/// What the internal listener answers the TLS proxy for an upgrade sent to `host` with `origin` (`None`: no
+/// Origin header at all).
+async fn upgrade_allowed(app: &App, host: &str, origin: Option<&str>) -> StatusCode {
+    let mut request = Request::builder()
+        .method("GET")
+        .uri("/ws/allowed")
+        .header("host", host);
+    if let Some(origin) = origin {
+        request = request.header("origin", origin);
+    }
+    siphon_pbx_api::metrics_router(app.state.clone())
+        .oneshot(request.body(Body::empty()).unwrap())
+        .await
+        .expect("response")
+        .status()
+}
+
+async fn websocket_origin_refusals(app: &App) -> u64 {
+    let request = Request::builder()
+        .method("GET")
+        .uri("/metrics")
+        .body(Body::empty())
+        .unwrap();
+    let response = siphon_pbx_api::metrics_router(app.state.clone())
+        .oneshot(request)
+        .await
+        .expect("response");
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let text = String::from_utf8(bytes.to_vec()).expect("text");
+    text.lines()
+        .find_map(|line| line.strip_prefix("siphon_pbx_websocket_origin_refused_total "))
+        .unwrap_or_else(|| panic!("no refusal counter in {text}"))
+        .trim()
+        .parse()
+        .expect("a number")
+}
+
+#[tokio::test]
+async fn an_organisation_names_the_origins_that_may_open_its_websocket_and_the_gate_follows_the_list()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (_other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+
+    // No list: nothing is enforced, whatever the Origin (today's behaviour, and the control for the refusals).
+    assert_eq!(
+        office
+            .get("/api/v1/organisation/websocket-origins")
+            .await
+            .body,
+        json!({ "origins": [] })
+    );
+    for origin in [None, Some("https://anywhere.example"), Some("null")] {
+        assert_eq!(
+            upgrade_allowed(&office, "office.test", origin).await,
+            StatusCode::OK,
+            "{origin:?}"
+        );
+    }
+    assert_eq!(websocket_origin_refusals(&office).await, 0);
+
+    let set = office
+        .json(
+            "PUT",
+            "/api/v1/organisation/websocket-origins",
+            json!({ "origins": ["https://Shop.example.com", "https://app.example.net:8443"] }),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    // Stored and shown in the normalised form, sorted.
+    assert_eq!(
+        set.body,
+        json!({ "origins": ["https://app.example.net:8443", "https://shop.example.com"] })
+    );
+
+    // Allowed: listed (the positive control beside the refusals), no Origin, the organisation's own hostname.
+    for origin in [
+        None,
+        Some("https://shop.example.com"),
+        Some("https://app.example.net:8443"),
+        Some("https://office.test"),
+        Some("https://office.test:8443"),
+    ] {
+        assert_eq!(
+            upgrade_allowed(&office, "office.test", origin).await,
+            StatusCode::OK,
+            "{origin:?}"
+        );
+    }
+    assert_eq!(websocket_origin_refusals(&office).await, 0);
+    // Refused: anything else, null and a lookalike included, and each is counted.
+    let mut refused = 0;
+    for origin in [
+        "https://evil.example",
+        "null",
+        "http://shop.example.com",
+        "https://shop.example.com.evil.example",
+        "https://app.example.net",
+        "https://other.test",
+    ] {
+        assert_eq!(
+            upgrade_allowed(&office, "office.test", Some(origin)).await,
+            StatusCode::FORBIDDEN,
+            "{origin}"
+        );
+        refused += 1;
+        assert_eq!(
+            websocket_origin_refusals(&office).await,
+            refused,
+            "{origin}"
+        );
+    }
+    // The host is compared in its stored form, with a port or a trailing dot.
+    assert_eq!(
+        upgrade_allowed(&office, "Office.Test:8443", Some("https://evil.example")).await,
+        StatusCode::FORBIDDEN
+    );
+
+    // The list is the organisation's own: another organisation has none, and so enforces none, and the host
+    // that is no organisation's (the operator console, a name nobody has) is let through as before.
+    for host in ["other.test", "pbx.test", "unknown.test"] {
+        assert_eq!(
+            upgrade_allowed(&office, host, Some("https://evil.example")).await,
+            StatusCode::OK,
+            "{host}"
+        );
+    }
+
+    // A removal takes effect on the next question: nothing is cached.
+    let cleared = office
+        .json(
+            "PUT",
+            "/api/v1/organisation/websocket-origins",
+            json!({ "origins": ["https://app.example.net:8443"] }),
+        )
+        .await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
+    assert_eq!(
+        upgrade_allowed(&office, "office.test", Some("https://shop.example.com")).await,
+        StatusCode::FORBIDDEN
+    );
+    let emptied = office
+        .json(
+            "PUT",
+            "/api/v1/organisation/websocket-origins",
+            json!({ "origins": [] }),
+        )
+        .await;
+    assert_eq!(emptied.status, StatusCode::OK, "{}", emptied.body);
+    assert_eq!(
+        upgrade_allowed(&office, "office.test", Some("https://evil.example")).await,
+        StatusCode::OK
+    );
+
+    // Every replace is in the organisation's own audit log, with the list it left.
+    let log = office.get("/api/v1/audit").await;
+    let replaced: Vec<&Value> = log
+        .body
+        .as_array()
+        .expect("a log")
+        .iter()
+        .filter(|entry| entry["action"] == "websocket-origins.replaced")
+        .collect();
+    assert_eq!(replaced.len(), 3, "{}", log.body);
+    assert!(
+        replaced
+            .iter()
+            .any(|entry| entry["subject"]
+                == "https://shop.example.com, https://app.example.net:8443"),
+        "{}",
+        log.body
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_websocket_origin_list_refuses_what_is_not_an_origin_and_changes_nothing() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let good = json!({ "origins": ["https://shop.example.com"] });
+    let set = office
+        .json(
+            "PUT",
+            "/api/v1/organisation/websocket-origins",
+            good.clone(),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+
+    let too_many: Vec<String> = (0..33)
+        .map(|index| format!("https://site{index}.example.com"))
+        .collect();
+    for (what, body) in [
+        (
+            "a path",
+            json!({ "origins": ["https://shop.example.com/"] }),
+        ),
+        (
+            "a wildcard",
+            json!({ "origins": ["https://*.example.com"] }),
+        ),
+        ("null", json!({ "origins": ["null"] })),
+        (
+            "plain http",
+            json!({ "origins": ["http://shop.example.com"] }),
+        ),
+        ("no scheme", json!({ "origins": ["shop.example.com"] })),
+        (
+            "a duplicate",
+            json!({ "origins": ["https://a.example.com", "https://A.example.com:443"] }),
+        ),
+        ("past the cap", json!({ "origins": too_many })),
+        (
+            "a field it does not know",
+            json!({ "origins": [], "extra": 1 }),
+        ),
+    ] {
+        let refused = office
+            .json("PUT", "/api/v1/organisation/websocket-origins", body)
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{what}: {}",
+            refused.body
+        );
+    }
+    // The control: loopback over http, and exactly the cap, are taken. Then the list is as the good write left it.
+    let at_the_cap: Vec<String> = (0..32)
+        .map(|index| format!("https://site{index}.example.com"))
+        .collect();
+    for body in [
+        json!({ "origins": ["http://localhost:3000"] }),
+        json!({ "origins": at_the_cap }),
+    ] {
+        let taken = office
+            .json("PUT", "/api/v1/organisation/websocket-origins", body)
+            .await;
+        assert_eq!(taken.status, StatusCode::OK, "{}", taken.body);
+    }
+    let restored = office
+        .json(
+            "PUT",
+            "/api/v1/organisation/websocket-origins",
+            good.clone(),
+        )
+        .await;
+    assert_eq!(restored.body, good);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn only_an_administrator_reads_or_sets_the_websocket_origins_unless_a_group_grants_settings()
+{
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let mut member = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+    let body = json!({ "origins": ["https://shop.example.com"] });
+    for reply in [
+        member.get("/api/v1/organisation/websocket-origins").await,
+        member
+            .json(
+                "PUT",
+                "/api/v1/organisation/websocket-origins",
+                body.clone(),
+            )
+            .await,
+    ] {
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.body);
+        assert_eq!(error_code(&reply), "section_required");
+    }
+    // The control: the administrator is not refused, and the member's attempt changed nothing.
+    assert_eq!(
+        office
+            .get("/api/v1/organisation/websocket-origins")
+            .await
+            .body,
+        json!({ "origins": [] })
+    );
+    let set = office
+        .json("PUT", "/api/v1/organisation/websocket-origins", body)
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+
+    // A group that grants settings lets a member read and write it.
+    let sam = user_id(&mut office, "sam@example.com").await;
+    permission_group(&mut office, "Settings", &["settings"], &[&sam]).await;
+    assert_eq!(
+        member
+            .get("/api/v1/organisation/websocket-origins")
+            .await
+            .status,
+        StatusCode::OK
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_sets_an_organisations_websocket_origins_and_it_is_audited_as_the_operator() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let path = format!(
+        "/api/v1/operator/organisations/{}/websocket-origins",
+        tenant.as_str()
+    );
+    assert_eq!(operator.get(&path).await.body, json!({ "origins": [] }));
+    let set = operator
+        .json(
+            "PUT",
+            &path,
+            json!({ "origins": ["https://shop.example.com"] }),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    assert_eq!(
+        office
+            .get("/api/v1/organisation/websocket-origins")
+            .await
+            .body,
+        json!({ "origins": ["https://shop.example.com"] })
+    );
+    assert_eq!(
+        upgrade_allowed(&office, "office.test", Some("https://evil.example")).await,
+        StatusCode::FORBIDDEN
+    );
+    let refused = operator
+        .json(
+            "PUT",
+            &path,
+            json!({ "origins": ["https://x.example.com/path"] }),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let missing = operator
+        .get(
+            "/api/v1/operator/organisations/00000000-0000-4000-8000-0000000000ff/websocket-origins",
+        )
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND, "{}", missing.body);
+    let log = office.get("/api/v1/audit").await;
+    assert!(
+        log.body.as_array().expect("a log").iter().any(|entry| {
+            entry["action"] == "websocket-origins.replaced" && entry["actor_kind"] == "operator"
+        }),
+        "{}",
+        log.body
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn in_single_organisation_mode_the_gate_is_served_and_decides_for_the_one_organisation() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let mut operator = App::new(&test);
+    let created = operator
+        .json("POST", "/api/v1/operator/setup", operator_setup(CODE))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let (token, _id) = operator_token(&mut operator, "provisioning", &EVERY_OPERATOR_SCOPE).await;
+    let one = operator.serving_one("install-0042");
+    let id = one.provision_by_reference(&token, "install-0042").await;
+
+    // The certificate gate is not mounted in this mode and the origin gate is: the same listener, one of each.
+    let certificate = {
+        let request = Request::builder()
+            .method("GET")
+            .uri("/tls/allowed?domain=office.test")
+            .body(Body::empty())
+            .unwrap();
+        siphon_pbx_api::metrics_router(one.state.clone())
+            .oneshot(request)
+            .await
+            .expect("response")
+            .status()
+    };
+    assert_eq!(certificate, StatusCode::NOT_FOUND);
+    // No list yet: every host and Origin passes.
+    assert_eq!(
+        upgrade_allowed(&one, "embedded.test", Some("https://evil.example")).await,
+        StatusCode::OK
+    );
+    let set = operator
+        .json(
+            "PUT",
+            &format!("/api/v1/operator/organisations/{id}/websocket-origins"),
+            json!({ "origins": ["https://portal.example.com"] }),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    // Whatever the Host, the organisation is the one: its list holds.
+    for host in ["embedded.test", "pbx.test", "unknown.test"] {
+        assert_eq!(
+            upgrade_allowed(&one, host, Some("https://portal.example.com")).await,
+            StatusCode::OK,
+            "{host}"
+        );
+        assert_eq!(
+            upgrade_allowed(&one, host, Some("https://evil.example")).await,
+            StatusCode::FORBIDDEN,
+            "{host}"
+        );
+        assert_eq!(upgrade_allowed(&one, host, None).await, StatusCode::OK);
+    }
+    test.finish().await.expect("cleanup");
 }

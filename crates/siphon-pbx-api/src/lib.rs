@@ -29,6 +29,7 @@ mod simulation;
 mod single_organisation;
 mod site;
 mod ui;
+mod websocket_gate;
 mod xcap;
 
 use std::sync::{Arc, Mutex};
@@ -663,6 +664,13 @@ pub fn router(state: AppState) -> Router {
             "/operator/organisations/{id}/transfer-destinations",
             get(routes::transfer::operator_get).put(routes::transfer::operator_put),
         )
+        // The origins that may open an organisation's WebSocket SIP from a browser, set from a provisioning
+        // system as the organisation's administrators set them.
+        .route(
+            "/operator/organisations/{id}/websocket-origins",
+            get(routes::websocket_origins::operator_get)
+                .put(routes::websocket_origins::operator_put),
+        )
         // Whether an organisation takes SIPREC recording sessions and from which networks, which the operator
         // can always set; and whether organisations may set it themselves, for all of them at once.
         .route(
@@ -920,6 +928,12 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/organisation/default-locale",
             put(routes::system::set_default_locale),
+        )
+        // The origins that may open the organisation's WebSocket SIP from a browser, checked by the TLS proxy
+        // through the internal listener's `/ws/allowed`. Defence in depth: an empty list enforces nothing.
+        .route(
+            "/organisation/websocket-origins",
+            get(routes::websocket_origins::get).put(routes::websocket_origins::put),
         )
         .route(
             "/organisation/dialling-plans",

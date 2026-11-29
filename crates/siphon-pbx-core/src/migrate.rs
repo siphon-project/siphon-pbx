@@ -1111,6 +1111,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 122,
         sql: include_str!("../migrations/0122_web_call_tokens.sql"),
     },
+    // Expanding: the origins an organisation allows to open WebSocket SIP, a new table nothing older reads.
+    // `compatible_from` stays at 122.
+    Migration {
+        version: 123,
+        name: "websocket origins",
+        compatible_from: 122,
+        sql: include_str!("../migrations/0123_websocket_origins.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

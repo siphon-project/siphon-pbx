@@ -90,6 +90,12 @@ impl Hostname {
         self.0.starts_with('[') || self.0.parse::<Ipv4Addr>().is_ok()
     }
 
+    /// Whether this is `localhost` or a loopback address: the one place a page served over plain `http` is
+    /// still its own machine's.
+    pub fn is_loopback(&self) -> bool {
+        self.0 == "localhost" || crate::voice_bots::is_loopback(&self.0)
+    }
+
     /// The hostname a request was sent to, from its authority: `host` or `host:port`, an IPv6 address
     /// in brackets. The port is dropped, since a hostname on any port is one site, as cookies see it.
     /// `None` for anything that is not a plain host, so such a request is served as no site at all.

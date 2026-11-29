@@ -198,6 +198,18 @@ pub const ROUTES: &[Route] = &[
     ),
     // Whether it takes SIPREC recording sessions and from where: part of setting it up, which a provisioning
     // system does from its own records.
+    // The origins that may open its WebSocket SIP from a browser: part of setting it up for web calls from its
+    // own site, which a provisioning system does from its own records.
+    route(
+        "GET",
+        "/operator/organisations/{id}/websocket-origins",
+        READ,
+    ),
+    route(
+        "PUT",
+        "/operator/organisations/{id}/websocket-origins",
+        WRITE,
+    ),
     route("GET", "/operator/organisations/{id}/siprec", READ),
     route("PUT", "/operator/organisations/{id}/siprec", WRITE),
     route("POST", "/operator/organisations/{id}/invite", WRITE),

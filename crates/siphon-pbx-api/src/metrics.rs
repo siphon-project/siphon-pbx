@@ -40,6 +40,7 @@ pub struct Metrics {
     flows_published: AtomicU64,
     simulations_total: AtomicU64,
     mcp_rate_limited: AtomicU64,
+    websocket_origin_refused: AtomicU64,
     captured_total: AtomicU64,
     capture_refused: AtomicU64,
     capture_filtered: AtomicU64,
@@ -85,6 +86,12 @@ impl Metrics {
     /// An MCP request was refused because its token had sent its limit.
     pub fn mcp_rate_limited(&self) {
         self.mcp_rate_limited.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A WebSocket upgrade was refused because its Origin is not one its organisation lists.
+    pub fn websocket_origin_refused(&self) {
+        self.websocket_origin_refused
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// A HEP packet arrived; `kept` says whether it was one this can file under a call.
@@ -214,6 +221,14 @@ pub async fn render(state: &AppState) -> String {
         "counter",
         "MCP requests refused because their API token had sent its limit.",
         load(&metrics.mcp_rate_limited),
+    );
+
+    metric(
+        &mut out,
+        "siphon_pbx_websocket_origin_refused_total",
+        "counter",
+        "WebSocket upgrades on /sip refused because their Origin is not one the organisation lists.",
+        load(&metrics.websocket_origin_refused),
     );
 
     metric(
@@ -572,15 +587,18 @@ async fn healthy() -> &'static str {
 }
 
 /// The internal listener: `/metrics` for Prometheus, `/healthz` for a container check, and
-/// `/tls/allowed` for the TLS proxy to ask before it issues a certificate (`certificates.rs`). None of
-/// it is published or proxied.
+/// `/tls/allowed` for the TLS proxy to ask before it issues a certificate (`certificates.rs`), and
+/// `/ws/allowed` for it to ask before it lets a browser's WebSocket upgrade through (`websocket_gate.rs`).
+/// None of it is published or proxied.
 ///
-/// In single-organisation mode there is no proxy to ask and no hostname to allow, so `/tls/allowed` is not
-/// mounted and answers 404 as any unknown route does.
+/// In single-organisation mode there is no hostname to allow a certificate for, so `/tls/allowed` is not
+/// mounted and answers 404 as any unknown route does; `/ws/allowed` is, since the proxy in front of that
+/// mode's organisation gates its upgrades the same way.
 pub fn router(state: AppState) -> Router {
     let router = Router::new()
         .route("/metrics", get(serve))
-        .route("/healthz", get(healthy));
+        .route("/healthz", get(healthy))
+        .route("/ws/allowed", get(crate::websocket_gate::allowed));
     let router = if state.single_organisation.is_some() {
         router
     } else {

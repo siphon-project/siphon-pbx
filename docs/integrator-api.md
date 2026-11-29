@@ -785,6 +785,37 @@ What became of one of the organisation's tokens:
 id of the call's record once it is written, which the call history and its recording are read by. 404 `not_found`
 for another organisation's token and for one that was deleted after a week.
 
+### Web calls from your own website: the WebSocket origins
+
+The page that makes a web call is on **your** website, so its `Origin` (`https://shop.example.com`) is not the
+PBX's. By default nothing checks it, and any website could ask a visitor's browser to open WebSocket SIP to your
+organisation's `/sip`. An organisation can name the origins that may, and then the TLS proxy refuses an upgrade
+from any other with `403` before it reaches the SIP stack:
+
+| Header on the upgrade | List empty (the default) | List set |
+| --- | --- | --- |
+| No `Origin` (a program, not a browser) | let through | let through |
+| One of the list | let through | let through |
+| `https://<one of the organisation's own hostnames>`, with or without a port | let through | let through |
+| Any other, `null` included | let through | `403` |
+
+The list is exact origins: `https://host` or `https://host:port`, lower case, no path, no query, no trailing slash
+and **no wildcard** (`https://*.example.com` is refused, list each site). An explicit default port is dropped
+(`https://example.com:443` is `https://example.com`). `http://` is accepted for `localhost` and loopback addresses
+only, so an integration can be built against a local page. At most 32 entries, none twice.
+
+`GET` and `PUT /api/v1/organisation/websocket-origins` (an administrator, or a member whose group grants
+*settings*) and `GET` and `PUT /api/v1/operator/organisations/{organisation}/websocket-origins` (`organisations:read`
+and `organisations:write`) read and replace the whole list: `{ "origins": ["https://shop.example.com"] }`. A
+refused entry or a list over the cap is `422` and changes nothing. Every replace is in the organisation's audit log
+(`websocket-origins.replaced`). A change takes effect on the next upgrade, nothing is cached; a WebSocket that is
+already open stays open. The refusals are counted in `siphon_pbx_websocket_origin_refused_total`.
+
+**This is defence in depth, not access control.** `Origin` is set by the browser and cannot be changed by the page,
+so the list stops other websites from driving a visitor's browser into your SIP. A program that is not a browser
+sends any `Origin` it likes, or none, so the list says nothing about who may call: that is what the single-use
+web-call token, or a registered phone's credentials, are for.
+
 ### `GET` and `PUT /operator/organisations/{organisation}/web-call-limits`
 
 `GET` needs `organisations:read` and `PUT` `organisations:write`. The body is `{ "concurrent": 5, "per_minute": 20 }`:

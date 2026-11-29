@@ -315,6 +315,9 @@ mod tests {
             ("PUT", "/operator/organisations/{id}/transfer-destinations") => {
                 reads_as::<TransferSettings>
             }
+            ("PUT", "/operator/organisations/{id}/websocket-origins") => {
+                reads_as::<siphon_pbx_core::websocket_origins::Origins>
+            }
             ("PUT", "/operator/organisations/{id}/siprec") => reads_as::<OrganisationSettings>,
             ("POST", "/operator/organisations/{id}/invite") => {
                 reads_as::<operator::OrganisationInvite>

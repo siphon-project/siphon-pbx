@@ -47,6 +47,16 @@ class Handshake(unittest.TestCase):
             self.assertIn("\r\n%s\r\n" % line, text)
         self.assertTrue(text.endswith("\r\n\r\n"))
 
+    def test_the_upgrade_carries_an_origin_only_when_one_is_given(self):
+        without = ws_phone.upgrade_request("office.example.com", "/sip", "k").decode()
+        self.assertNotIn("Origin", without)
+        for origin in ["https://shop.example.com", "null"]:
+            with_origin = ws_phone.upgrade_request(
+                "office.example.com", "/sip", "k", origin=origin
+            ).decode()
+            self.assertIn("\r\nOrigin: %s\r\n" % origin, with_origin)
+            self.assertTrue(with_origin.endswith("\r\n\r\n"))
+
     def test_what_follows_the_handshake_is_kept_for_the_first_frame(self):
         data = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n\x81\x02ab"
         head, rest = ws_phone.read_handshake_response(reader_over(data, 65536).receive)

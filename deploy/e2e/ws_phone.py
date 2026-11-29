@@ -21,7 +21,10 @@ It prints one marker per line, so a caller can assert exactly how far the exchan
 
 Usage:
   ws_phone.py --host H --port P --server-name NAME --cacert FILE --user 202 --realm sip.example.test \
-              --password SECRET [--path /sip] [--hold 60]
+              --password SECRET [--path /sip] [--hold 60] [--origin https://shop.example.com]
+
+`--origin` sends an Origin header on the upgrade, as a browser does (`null` is a valid value: a sandboxed page
+sends it); without it no Origin is sent, as a program that is not a browser does not.
 """
 
 import argparse
@@ -57,17 +60,19 @@ def accept_key(key):
     return base64.b64encode(digest).decode()
 
 
-def upgrade_request(host, path, key, subprotocol="sip"):
-    """The client's opening handshake (RFC 6455 section 4.1, RFC 7118 section 5)."""
+def upgrade_request(host, path, key, subprotocol="sip", origin=None):
+    """The client's opening handshake (RFC 6455 section 4.1, RFC 7118 section 5), with an Origin when given."""
+    origin_line = "Origin: %s\r\n" % origin if origin is not None else ""
     return (
         "GET %s HTTP/1.1\r\n"
         "Host: %s\r\n"
         "Upgrade: websocket\r\n"
         "Connection: Upgrade\r\n"
+        "%s"
         "Sec-WebSocket-Key: %s\r\n"
         "Sec-WebSocket-Version: 13\r\n"
         "Sec-WebSocket-Protocol: %s\r\n"
-        "\r\n" % (path, host, key, subprotocol)
+        "\r\n" % (path, host, origin_line, key, subprotocol)
     ).encode()
 
 
@@ -203,7 +208,9 @@ def open_connection(arguments):
     local_address = raw.getsockname()[0]
     sock = context.wrap_socket(raw, server_hostname=arguments.server_name)
     key = base64.b64encode(secrets.token_bytes(16)).decode()
-    sock.sendall(upgrade_request(arguments.server_name, arguments.path, key))
+    sock.sendall(
+        upgrade_request(arguments.server_name, arguments.path, key, origin=arguments.origin)
+    )
     head, rest = read_handshake_response(sock.recv)
     status = int(head.split(" ", 2)[1]) if head.startswith("HTTP/") else 0
     subprotocol = header(head, "Sec-WebSocket-Protocol") or "-"
@@ -233,6 +240,7 @@ def main():
     parser.add_argument("--realm", required=True)
     parser.add_argument("--password", required=True)
     parser.add_argument("--hold", type=float, default=0.0)
+    parser.add_argument("--origin", default=None)
     arguments = parser.parse_args()
 
     try:

@@ -859,14 +859,15 @@ if [ "$host_network" = 1 ]; then
   printf 'the WebSocket steps place clients on the stack network; skipped with HOST_NETWORK=1\n'
 else
   websocket_image="python:3.13-alpine@sha256:79e7a9b9ff1cbceff819f856fb374477792a5967759d94df266de7b7b4120e6f"
-  # ws_phone <docker flags> <extension> <password> <seconds to hold the connection>: one browser phone, on the
-  # stack network, reaching the proxy by its own address with the organisation's name as SNI and Host.
+  # ws_phone <docker flags> <extension> <password> <seconds to hold the connection> [origin]: one browser phone,
+  # on the stack network, reaching the proxy by its own address with the organisation's name as SNI and Host,
+  # sending an Origin header when one is given and none otherwise.
   ws_phone() {
     # shellcheck disable=SC2086  # the flags are a word list on purpose
     docker run $1 --network "$stack_network" --volume "$here:/e2e:ro" --volume "$root:/root.crt:ro" \
       "$websocket_image" python3 -I /e2e/ws_phone.py --host "$caddy_address" --port 443 \
       --server-name office.test --cacert /root.crt --user "$2" --realm sip.office.test \
-      --password "$3" --hold "$4"
+      --password "$3" --hold "$4" ${5:+--origin "$5"}
   }
   fail_ws() { printf '%s\n' "$1" >&2; fail "$2"; }
   # ws_value <output> <marker>: the first word after the marker's name on its line.
@@ -975,6 +976,65 @@ else
     docker rm --force "$container" >/dev/null 2>&1 || true
   done
   websocket_containers=""
+
+  step "the organisation's list of origins gates the upgrade in the real proxy, and a browser with no Origin never asks"
+  # forward_auth on the /sip upgrade route: a browser's upgrade carries an Origin, and Caddy asks siphon-pbx's
+  # internal /ws/allowed before it proxies the upgrade. A 2xx must let the 101 through and a refusal must reach
+  # the browser as the gate's 403, with siphon-sip never seeing it. An upgrade with no Origin skips the question.
+  # Every refusal sits beside the same upgrade being let through in the same step, so it is the list's doing.
+  refused_total() {
+    docker run --rm --network "$stack_network" "$websocket_image" python3 -I -c \
+      'import urllib.request
+for line in urllib.request.urlopen("http://siphon-pbx:9109/metrics").read().decode().splitlines():
+    if line.startswith("siphon_pbx_websocket_origin_refused_total "):
+        print(line.split()[1])' ||
+      fail "could not read siphon_pbx_websocket_origin_refused_total"
+  }
+  # upgrade_status <origin, or - for none>: what the upgrade on /sip is answered with (101 or the refusal).
+  upgrade_status() {
+    local origin="" out=""
+    if [ "$1" != "-" ]; then origin="$1"; fi
+    out="$(ws_phone --rm 202 "$password_202" 0 "$origin")" || true
+    ws_value "$out" UPGRADE
+  }
+  [ "$(api_call GET /organisation/websocket-origins | jq -c .)" = '{"origins":[]}' ] ||
+    fail "the organisation starts with origins listed"
+  counter_before="$(refused_total)"
+  [ "$counter_before" = 0 ] || fail "siphon_pbx_websocket_origin_refused_total is $counter_before before any list is set"
+
+  # An empty list enforces nothing: today's behaviour, whatever the Origin.
+  for origin in "https://shop.example.com" "https://evil.example" null; do
+    [ "$(upgrade_status "$origin")" = 101 ] || fail "with no list, an upgrade with Origin $origin was not 101"
+  done
+  [ "$(refused_total)" = 0 ] || fail "an upgrade was counted refused while no list was set"
+  printf 'with no list, an upgrade is 101 whatever its Origin (the gate answered 200 through forward_auth)\n'
+
+  [ "$(api_call PUT /organisation/websocket-origins '{"origins":["https://shop.example.com"]}' | jq -c .)" = \
+    '{"origins":["https://shop.example.com"]}' ] || fail "the origin list was not stored"
+  # The positive controls: a listed origin, no Origin at all, and the organisation's own hostname.
+  for origin in "https://shop.example.com" - "https://office.test"; do
+    [ "$(upgrade_status "$origin")" = 101 ] || fail "with a list set, an upgrade with Origin $origin was not 101"
+  done
+  [ "$(refused_total)" = 0 ] || fail "an upgrade that the list allows was counted refused"
+  # The refusals, each counted: another site, and null (a sandboxed frame).
+  expected=0
+  for origin in "https://evil.example" null "http://shop.example.com"; do
+    [ "$(upgrade_status "$origin")" = 403 ] || fail "with a list set, an upgrade with Origin $origin was not refused with 403"
+    expected=$((expected + 1))
+    [ "$(refused_total)" = "$expected" ] ||
+      fail "siphon_pbx_websocket_origin_refused_total is $(refused_total), not $expected, after refusing $origin"
+  done
+  # What the proxy refused is in siphon-pbx's log with the origin that was refused.
+  pbx_log="$(compose logs --no-color siphon-pbx 2>&1)"
+  grep -F 'https://evil.example' <<<"$pbx_log" | grep -qi 'websocket upgrade' ||
+    fail "siphon-pbx logged no refused websocket upgrade for https://evil.example"
+  grep -F 'a websocket upgrade from an origin the organisation does not list was refused' <<<"$pbx_log" | tail -n 2
+  printf 'with a list set: a listed Origin, none and the organisation own hostname are 101; another site, null and http are 403, counted\n'
+
+  # A removal takes effect on the next upgrade, and the empty list is today's behaviour again.
+  api_call PUT /organisation/websocket-origins '{"origins":[]}' >/dev/null || fail "the origin list was not cleared"
+  [ "$(upgrade_status "https://evil.example")" = 101 ] || fail "an upgrade was refused after the origin list was cleared"
+  printf 'the origin list is restored empty, and an upgrade with any Origin is 101 again\n'
 fi
 
 # The deployment's address rules, which siphon-pbx renders into this proxy. Two addresses, both read from

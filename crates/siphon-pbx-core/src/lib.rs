@@ -138,6 +138,7 @@ pub mod voicemail_email;
 pub mod wav;
 pub mod web_calls;
 pub mod webauthn;
+pub mod websocket_origins;
 pub mod wildcard_certificate;
 pub mod xcap_tls;
 

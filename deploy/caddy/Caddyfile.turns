@@ -124,11 +124,25 @@ http://:8480 {
 		header Connection *Upgrade*
 		header Upgrade websocket
 	}
-	reverse_proxy @sip_websocket siphon-pbx:{$SIPHON_PBX_SIP_WS_UPSTREAM_PORT:5080} {
-		transport http {
-			proxy_protocol v2
+	# A browser sends an Origin and is asked about it first: siphon-pbx's internal listener answers 200 or 403
+	# from the organisation's list of origins (empty means no enforcement), and the 403 goes to the browser.
+	# An upgrade with no Origin is not a browser and is not asked about, so it needs nothing of siphon-pbx.
+	@sip_websocket_with_origin {
+		path /sip
+		header Connection *Upgrade*
+		header Upgrade websocket
+		header Origin *
+	}
+	route @sip_websocket {
+		forward_auth @sip_websocket_with_origin siphon-pbx:9109 {
+			uri /ws/allowed
 		}
-		stream_close_delay 5m
+		reverse_proxy siphon-pbx:{$SIPHON_PBX_SIP_WS_UPSTREAM_PORT:5080} {
+			transport http {
+				proxy_protocol v2
+			}
+			stream_close_delay 5m
+		}
 	}
 	# The Host header goes through unchanged: it is how siphon-pbx tells its sites apart.
 	reverse_proxy siphon-pbx:8080

@@ -60,7 +60,9 @@ makes the session cookies secure. `tls` requires it. `deploy/deploy-remote.sh` r
 
 ### `SIPHON_PBX_METRICS_LISTEN`
 Where Prometheus metrics and the health check are served. Kept off the API's address so only the monitoring
-stack needs to reach it.
+stack needs to reach it. It also serves the two questions the TLS proxy asks before it acts: `/tls/allowed`
+(may a certificate be issued for a name) and `/ws/allowed` (may this browser's WebSocket upgrade on `/sip` go through,
+by the organisation's list of origins), so the proxy must reach it.
 - Default: unset (not served) in the binary; `0.0.0.0:9109` in `base`, the internal address on 9109 in
   `host`. Layers: base, host. Read by: siphon-pbx. On change: siphon-pbx restarts.
 
@@ -133,7 +135,8 @@ Not served, each answering 404 as an unknown route does: the operator console (i
 setup, invites, passkeys and every operator route a token may not use, so an operator token is the only way in);
 an organisation's hostnames (`POST` and `DELETE` of one through the operator API); invites, `/join`, `/view` and the
 organisation setup page, in the API and the UI; Teams routes of the operator API; and `/tls/allowed`, the
-certificate gate the TLS proxy asks. Still served: the operator API under `/api/v1/operator/*` to a bearer token on a
+certificate gate the TLS proxy asks (`/ws/allowed`, the origin gate for WebSocket upgrades, is served in this mode and
+decides for the one organisation whatever the Host). Still served: the operator API under `/api/v1/operator/*` to a bearer token on a
 route tokens may use, `/api/v1/openapi.json`, `/internal/*`, voice sessions, provisioning links, metrics and the
 organisation's own console and `/api/v1` routes.
 

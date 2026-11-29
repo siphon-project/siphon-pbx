@@ -46,3 +46,4 @@ pub mod users;
 pub mod voice;
 pub mod web_calls;
 pub mod webrtc;
+pub mod websocket_origins;
