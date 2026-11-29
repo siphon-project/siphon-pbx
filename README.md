@@ -44,8 +44,14 @@ Bjorn.
   for it to stop rather than breaking it.
 - **Voice AI is native.** AI agent blocks connect a call to a local GPU agent or a pipecat bot and exit
   back into the flow. A bot can transfer the caller (cold, warm or by REFER) and place a call back.
-  Calls can be transcribed and summarised. A copilot drafts and explains flows, always as a reviewable,
-  simulated draft.
+  Calls can be transcribed and summarised, and prompts can be written as text and spoken by a voice. A
+  copilot drafts and explains flows, always as a reviewable, simulated draft.
+- **Bring your own AI provider, or run it on your own GPU.** siphon-pbx ships no AI service of its own.
+  Each organisation connects the providers it chooses (OpenAI, Anthropic, Deepgram, Cartesia, or anything
+  that speaks the OpenAI-compatible API) for speech, transcription, summaries and the copilot. A provider
+  marked as your own hardware stays on your network, so a sovereign setup is a local GPU behind an
+  OpenAI-compatible endpoint. An operator can give every organisation the deployment's own voice bot and
+  stop them adding their own.
 - **Clone, `docker compose up`, finish setup in the browser.** No config files to edit to get a
   working system; secrets are generated on first start.
 
