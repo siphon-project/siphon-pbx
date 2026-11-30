@@ -152,7 +152,8 @@ cp "$here/fake_registrar.py" "$work/scenarios/fake_registrar.py"
 for scenario in register_uac.xml invite_out_nat_uac.xml phone_answers_uas.xml \
   phone_rings_on_connecting_uas.xml invite_ring_answered_uac.xml invite_dropped_uac.xml voicemail.pcap \
   invite_ring_answered_held_uac.xml phone_answers_ended_uas.xml \
-  invite_final_uac.xml stub_bot.py invite_voice_bot_uac.xml invite_contact_answered_uac.xml; do
+  invite_final_uac.xml stub_bot.py invite_voice_bot_uac.xml invite_contact_answered_uac.xml \
+  stub_translator.py stub_transcriber.py; do
   cp "$here/$scenario" "$work/scenarios/$scenario"
 done
 sipp_image="ctaloi/sipp:latest@sha256:c459f2340443ddcc159227efc798217dbdaad0dbe88b76b78b1a876aa271986a"
@@ -879,6 +880,125 @@ done
 jq -e '.ended_by == "flow" and (.trace | last | .step == "note" and (.text | startswith("ended by ")))' \
   <<<"$record" >/dev/null || fail "the call ended from the second node was kept as $record"
 step "a call is listed and ended from whichever node is asked: passed"
+
+step "B2c: a call the first node owns, connected to 202 on the second, is switched to a translator and back through the second node's API"
+# The owning node's actor does it, and the second node only carries the request there, signed under the cluster
+# key: so the split and its end are logged by the first node and by the first node alone, and a refusal (a call
+# that is not translated cannot be switched off) comes back through the hop with its status and code. The
+# translator is a stub the first node's engine dials. 202 is a phone behind SRTP, which SIPp cannot speak, so
+# what this asserts is the control path across nodes; the audio of a split is the single-node step's.
+translator_address="$first_prefix.4"
+translator_port=9201
+translator_secret="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+api_call PUT /translator "$(jq -cn --arg endpoint "ws://$translator_address:$translator_port/calls" \
+  --arg secret "$translator_secret" '{endpoint: $endpoint, secret: $secret}')" |
+  jq -e '.translator.has_secret == true' >/dev/null || fail "the translator was not configured"
+translator_container="$(docker run --detach --network host --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+  python /scenarios/stub_translator.py --host "$translator_address" --port "$translator_port" \
+  --pbx "http://$first_address:$port" --secret "$translator_secret" \
+  --connections 1 --max-secs 30 --accept-secs 60)"
+phone_containers+=("$translator_container")
+listening=""
+for _ in $(seq 40); do
+  [ "$(docker logs "$translator_container" 2>&1 | grep -c "is listening on" || true)" -ge 1 ] && listening=1 && break
+  sleep 0.25
+done
+[ -n "$listening" ] || fail "the stub translator did not start listening"
+# switch_translation <node address> <method> <call id> [json body]: the status on the first line, the body after.
+switch_translation() {
+  local address="$1" method="$2" call="$3" body="${4:-}" answer
+  local arguments=(--silent --write-out '\n%{http_code}' --cookie "$office_cookies"
+    --resolve "office.test:$port:$address" --request "$method" --header "x-requested-with: siphon-pbx")
+  if [ -n "$body" ]; then
+    arguments+=(--header "content-type: application/json" --data "$body")
+  fi
+  answer="$(curl "${arguments[@]}" --output - \
+    "http://office.test:$port/api/v1/calls/live/$(jq -rn --arg value "$call" '$value | @uri')/translation")"
+  printf '%s\n%s' "$(tail -n 1 <<<"$answer")" "$(head -n -1 <<<"$answer")"
+}
+phone="$(sipp_detached -sf /scenarios/phone_answers_ended_uas.xml \
+  -i "$second_address" -p 5081 -mi "$second_address" -mp 6081 -m 1 -timeout 120s)"
+call_id="cluster-translated-$(date +%s%N)@example.invalid"
+caller="$(sipp_detached -sf /scenarios/invite_ring_answered_held_uac.xml \
+  -i "$first_address" -p 5087 -mi "$first_address" -mp 6087 \
+  -s +15550114 -cid_str "$call_id" -m 1 -timeout 100s -timeout_error "$first_address:5060")"
+listed=""
+for _ in $(seq 80); do
+  listed="$(request "$second_address" office.test "$office_cookies" GET /calls/live |
+    jq -c --arg id "$call_id" --arg node "$first_node" \
+      'first(.calls[] | select(.id == $id and .node == $node and .connected_to == "202" and .translation == "off")) // empty')"
+  [ -n "$listed" ] && break
+  sleep 0.5
+done
+[ -n "$listed" ] || {
+  request "$second_address" office.test "$office_cookies" GET /calls/live >&2 || true
+  docker logs "$caller" 2>&1 | tail -n 30 >&2 || true
+  fail "the second node's live calls do not list the first node's connected call as untranslated"
+}
+request "$second_address" office.test "$office_cookies" GET /calls/live | jq -e '.translator_available == true' >/dev/null ||
+  fail "the live calls do not say the organisation has a translator"
+switched_on_before="$(first logs --no-color siphon-pbx | grep -c "translation was switched on mid-call and the engine split the call" || true)"
+switched_off_before="$(first logs --no-color siphon-pbx | grep -c "translation was switched off and the parties hear each other directly" || true)"
+# Not translated yet: switching off is refused through the hop, beside the switch-on that is not.
+answer="$(switch_translation "$second_address" DELETE "$call_id")"
+[ "$(head -n 1 <<<"$answer")" = 409 ] && tail -n +2 <<<"$answer" | jq -e '.error.code == "not_translating"' >/dev/null ||
+  fail "switching off a call that is not translated was answered $answer through the second node"
+# 202 has no user with a spoken language here, so the request names the two.
+languages='{"caller_language": "en", "callee_language": "nl"}'
+answer=""
+for _ in $(seq 40); do
+  answer="$(switch_translation "$second_address" POST "$call_id" "$languages")"
+  [ "$(head -n 1 <<<"$answer")" = 204 ] && break
+  sleep 0.5
+done
+[ "$(head -n 1 <<<"$answer")" = 204 ] || {
+  printf '%s\n' "$answer" >&2
+  first logs --no-color siphon-pbx 2>&1 | grep -E "translat|split" | tail -n 20 >&2 || true
+  fail "the first node's call was not switched to the translator through the second node: $answer"
+}
+on=""
+for _ in $(seq 40); do
+  on="$(request "$second_address" office.test "$office_cookies" GET /calls/live |
+    jq -r --arg id "$call_id" 'first(.calls[] | select(.id == $id) | .translation) // empty')"
+  [ "$on" = on ] && break
+  sleep 0.25
+done
+[ "$on" = on ] || fail "the second node's live calls say the translation is '$on', not on"
+[ "$(first logs --no-color siphon-pbx | grep -c "translation was switched on mid-call and the engine split the call" || true)" -gt "$switched_on_before" ] ||
+  fail "the first node, which owns the call, did not report splitting it"
+[ "$(second logs --no-color siphon-pbx | grep -c "translation was switched on mid-call" || true)" = 0 ] ||
+  fail "the second node, which does not own the call, reported splitting it"
+# Already on: refused through the hop.
+answer="$(switch_translation "$second_address" POST "$call_id" "$languages")"
+[ "$(head -n 1 <<<"$answer")" = 409 ] && tail -n +2 <<<"$answer" | jq -e '.error.code == "already_translating"' >/dev/null ||
+  fail "switching on a call that is translated was answered $answer through the second node"
+answer="$(switch_translation "$second_address" DELETE "$call_id")"
+[ "$(head -n 1 <<<"$answer")" = 204 ] || fail "the translated call was not switched off through the second node: $answer"
+off=""
+for _ in $(seq 40); do
+  off="$(request "$second_address" office.test "$office_cookies" GET /calls/live |
+    jq -r --arg id "$call_id" 'first(.calls[] | select(.id == $id) | .translation) // empty')"
+  [ "$off" = off ] && break
+  sleep 0.25
+done
+[ "$off" = off ] || fail "the second node's live calls say the translation is '$off', not off"
+[ "$(first logs --no-color siphon-pbx | grep -c "translation was switched off and the parties hear each other directly" || true)" -gt "$switched_off_before" ] ||
+  fail "the first node, which owns the call, did not report taking the split down"
+api_call GET /audit | jq -e --arg call "$call_id" \
+  'any(.[]; .action == "call.translation_on" and .subject == $call and .actor == "Alex Morgan")
+   and any(.[]; .action == "call.translation_off" and .subject == $call)' >/dev/null ||
+  fail "switching the call's translation through the second node was not audited"
+# The call is still up and still the first node's to end: through the second node, as B2b does.
+request "$second_address" office.test "$office_cookies" POST \
+  "/calls/live/$(jq -rn --arg value "$call_id" '$value | @uri')/hang-up" >/dev/null ||
+  fail "the call that was switched to the translator and back was not ended through the second node"
+[ "$(timeout 60 docker wait "$caller" 2>/dev/null || echo "did not finish")" = 0 ] || {
+  docker logs "$caller" 2>&1 | tail -n 40 >&2 || true
+  fail "the caller on the first node was not sent a BYE naming why"
+}
+phone_passed "$phone" "202 is sent a BYE when the call that was switched to the translator and back is ended"
+docker rm --force "$translator_container" >/dev/null 2>&1 || true
+step "a call is switched to the translator and back from whichever node is asked: passed"
 
 step "B3: a hop header from outside the cluster network and one with a bad MAC are dropped and counted"
 refused_before="$(metric second "$second_address" 'siphon_pbx_calls_ended_total{outcome="cluster_hop_refused"}')"
