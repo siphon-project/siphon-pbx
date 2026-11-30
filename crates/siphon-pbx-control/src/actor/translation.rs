@@ -346,6 +346,66 @@ impl Calling<'_> {
         }
     }
 
+    /// Split the call at a connecting dial's answer, which is the only event that says its two parties exist.
+    ///
+    /// siphon-sip publishes `ChannelBridged` for a bridge (a dial placed for a caller the flow had already
+    /// answered, a transfer) and not for a dial that connects a caller nothing had answered: there the pair
+    /// is an ordinary two-leg call from the answer on, and `DialAnswered` is all there is. Without this a
+    /// Translate step before a ring would never start. A bridging dial is left to `media_session_replaced`,
+    /// which `answer_event` knows by the caller having been anchored.
+    pub(super) async fn start_the_split_at_the_answer(&mut self, services: &Services) {
+        if !std::mem::take(&mut self.pair_formed_without_a_bridge_event)
+            || self.media.translation.is_none()
+        {
+            return;
+        }
+        self.prepare_the_translation(services).await;
+        match self.media.start_split(self.control).await {
+            Some(media_intent::Reattached::Translation) => tracing::info!(
+                sip_call_id = self.sip_call_id,
+                "the dial was answered, so its two parties are handed to the translator"
+            ),
+            Some(media_intent::Reattached::Lost { what, reason }) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    what,
+                    reason,
+                    "the call is NOT being translated: the engine would not split it once it was answered"
+                );
+                self.translation_refused();
+            }
+            _ => {}
+        }
+    }
+
+    /// Split the call again after a transfer, which siphon-sip announces as `PeerReplaced` and not as a bridge.
+    ///
+    /// It detaches a split before it re-bridges (reported as `detached`, which leaves nobody isolated), so what
+    /// is attached has to be asked for again against the new pairing, and the callee named in the brief is now
+    /// the party the caller was handed to.
+    pub(super) async fn start_the_split_after_a_replacement(&mut self, services: &Services) {
+        if self.media.translation.is_none() {
+            return;
+        }
+        self.prepare_the_translation(services).await;
+        match self.media.start_split(self.control).await {
+            Some(media_intent::Reattached::Translation) => tracing::info!(
+                sip_call_id = self.sip_call_id,
+                "the call's leg was replaced, so its two parties are handed to the translator again"
+            ),
+            Some(media_intent::Reattached::Lost { what, reason }) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    what,
+                    reason,
+                    "the call is NOT translated after the transfer: the engine would not split it again"
+                );
+                self.translation_refused();
+            }
+            _ => {}
+        }
+    }
+
     /// A translation that was asked for and never ran is on the record as refused, so the call's history does
     /// not read as one that was never meant to be translated.
     pub(super) fn translation_refused(&mut self) {

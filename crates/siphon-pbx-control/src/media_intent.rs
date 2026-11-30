@@ -324,6 +324,14 @@ impl MediaIntents {
         Some(reattach_tee(tee, control).await)
     }
 
+    /// Start the translator's split, and only that: a connecting dial's answer is the first moment its two
+    /// parties exist, and nothing else on the call has been taken off the relay. See [`Self::start_recording`]
+    /// for why this is not [`Self::reattach`].
+    pub async fn start_split(&mut self, control: &dyn CallControl) -> Option<Reattached> {
+        let translation = self.translation.as_mut()?;
+        Some(reattach_translation(translation, control).await)
+    }
+
     /// Start the copy a flow asked for before the call had any audio, now that it has.
     ///
     /// `None` when nothing is waiting, which is every call but the one whose Transcribe step ran before

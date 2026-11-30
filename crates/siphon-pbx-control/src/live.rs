@@ -1096,6 +1096,9 @@ pub(crate) fn input_for(event: &CallEvent, channel: &str) -> Option<CallInput> {
             frames_sent: tee.frames_sent.unwrap_or_default(),
             frames_dropped: tee.frames_dropped.unwrap_or_default(),
         }),
+        // A transfer completing. siphon-sip sends this and no `ChannelBridged` for it, so nothing else tells
+        // a call that its pair was re-formed.
+        SipEvent::PeerReplaced => Some(CallInput::PeerReplaced),
         // The split's two events. Typed by the SDK, so nothing here parses JSON by hand: `channels` is the
         // only place anything says which SIP party is on which side of the stereo stream, and `isolated` is
         // the engine's own word for whether the call is now silent.
@@ -3651,6 +3654,25 @@ mod tests {
                 })
             );
         }
+    }
+
+    /// A transfer completing is announced as `PeerReplaced` and not as a bridge (siphon-sip 1.21.0,
+    /// `src/dispatcher/b2bua/transfer.rs`), so it has its own input: it is what tells a call whose split
+    /// siphon-sip took down that its pair is re-formed. Driven through `input_for` for the usual reason.
+    #[test]
+    fn a_completed_transfer_reaches_the_adapter_as_its_own_input() {
+        let replaced = event(
+            "PeerReplaced",
+            serde_json::json!({
+                "target_sip_call_id": "target-leg@siphon",
+                "replaced_leg_released": true,
+                "origin": "refer",
+            }),
+        );
+        assert_eq!(
+            input_for(&replaced, "channel-1"),
+            Some(CallInput::PeerReplaced)
+        );
     }
 
     #[test]

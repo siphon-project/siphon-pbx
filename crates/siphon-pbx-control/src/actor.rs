@@ -226,6 +226,10 @@ pub enum CallInput {
         /// transcript with holes in it is explained by this and by nothing else on the call.
         frames_dropped: u64,
     },
+    /// A leg of the call was replaced and the new party is bridged: a REFER-driven transfer completing.
+    /// siphon-sip publishes this and **no** `ChannelBridged` for it, and it detaches a split before it
+    /// re-bridges, so it is what says the translator has to be asked for again.
+    PeerReplaced,
     /// The media engine has the translator's socket open and has split the call: both parties now speak to
     /// and hear only the translator. Not a flow event: the flow was told the translation started when the
     /// verb was accepted.
@@ -1219,6 +1223,7 @@ pub(crate) async fn run_flow(
         answered_at: None,
         bridged: false,
         transferred_to: None,
+        pair_formed_without_a_bridge_event: false,
         ended_as_reported: None,
         bot_had_the_last_word: false,
         anchored: false,
@@ -1496,6 +1501,12 @@ pub(crate) async fn run_flow(
                     // against the session so the translator's brief can say which party is on which channel,
                     // and the start of the stretch kept so the call's record can say how long it was
                     // translated. Not a flow event.
+                    // A transfer completed and the survivor is bridged to somebody new. Nothing for the flow:
+                    // what it means for the call is that a split siphon-sip took down has to be asked for again.
+                    Some(CallInput::PeerReplaced) => {
+                        calling.start_the_split_after_a_replacement(services).await;
+                        continue;
+                    }
                     Some(CallInput::TranslationStarted { ref stream_id, ref channels }) => {
                         calling.translation_started(stream_id, channels, services).await;
                         continue;
@@ -1618,6 +1629,7 @@ pub(crate) async fn run_flow(
         // executor's own wait for the media path, which fires before the first prompt, and a dial's answer
         // is the event in hand.
         calling.start_a_waiting_copy().await;
+        calling.start_the_split_at_the_answer(services).await;
         let commands = executor.handle(services.clock.now(), event, directory.as_ref());
         calling
             .carry_out(
@@ -1821,6 +1833,9 @@ struct Calling<'a> {
     /// and is not one of this call's branches, so [`Legs::answered_extension`] still names the phone that
     /// transferred; this is what names the party the caller is talking to now.
     transferred_to: Option<String>,
+    /// Set by a dial's answer when no `ChannelBridged` will follow it, and taken by the call's loop, which
+    /// then starts what the call asked to have attached to a pair that now exists.
+    pair_formed_without_a_bridge_event: bool,
     /// Who siphon-sip's own end of the call says ended it, read from the `StasisEnd` this actor received.
     /// `None` while the call ends some other way, which is the flow's own hang-up.
     ended_as_reported: Option<EndedBy>,
@@ -4033,6 +4048,12 @@ impl Calling<'_> {
     /// Named against the phone that actually answered when the control plane says which — a ring group
     /// answered by its third phone used to be recorded against its first.
     fn answer_event(&mut self) -> Event {
+        // A dial that answers a caller nothing had answered is a connecting one, and siphon-sip publishes
+        // no `ChannelBridged` for it: its answer is the only moment the pair exists. A bridging dial (the
+        // caller already anchored) is followed by that event, which is what puts attachments back.
+        if !self.dial_answer_reported {
+            self.pair_formed_without_a_bridge_event = !self.anchored;
+        }
         self.answered = true;
         self.bridged = true;
         self.dial_answer_reported = true;
@@ -8104,11 +8125,13 @@ impl Calling<'_> {
             }
             // The same for a translation: its start and end are handled where they arrive, and an end
             // that leaves the call isolated is acted on there, never by the flow.
-            Some(CallInput::TranslationStarted { .. } | CallInput::TranslationEnded { .. }) => {
-                Event::CommandFailed {
-                    reason: "unexpected translation notification".to_owned(),
-                }
-            }
+            Some(
+                CallInput::PeerReplaced
+                | CallInput::TranslationStarted { .. }
+                | CallInput::TranslationEnded { .. },
+            ) => Event::CommandFailed {
+                reason: "unexpected translation notification".to_owned(),
+            },
             // Everything a queue asks of a caller is carried out where it arrives, beside the flow — the
             // arms above this in `run` intercept all four unconditionally. Reaching here is therefore an
             // invariant broken rather than something to absorb, and loud for the same reason the two
@@ -13353,12 +13376,12 @@ pub(crate) mod tests {
         }
     }
 
-    /// A phone answers and the bridge forms: what the wire sends before anything can be split.
+    /// A phone answers a ring that connects a caller nothing had answered: **no `ChannelBridged` follows**, because
+    /// siphon-sip publishes that only for a bridge. The answer is all the wire sends before the pair exists.
     fn a_phone_answers_and_is_bridged() -> Vec<CallInput> {
         vec![
             branch_created("leg-1", "sip:201@office.test"),
             branch_ended("leg-1", "sip:201@office.test", LegOutcome::Answered, 200),
-            CallInput::MediaSessionReplaced { anchored: false },
         ]
     }
 
@@ -13795,6 +13818,104 @@ pub(crate) mod tests {
             vec![("fr", Some("201")), ("de", Some("202"))],
             "{:?}",
             finished.verbs
+        );
+    }
+
+    /// A greeting answers the caller first, so the ring bridges a phone onto it and siphon-sip publishes
+    /// `ChannelBridged`: the split is started by that event and not also by the answer, which would split the
+    /// call twice. The control for the connecting shape the other tests here run.
+    #[tokio::test(start_paused = true)]
+    async fn a_bridging_dial_is_split_once_by_its_bridge_and_not_also_by_its_answer() {
+        let mut flow = translate_then_ring(&["201"], dutch());
+        flow.nodes.push(node(
+            "welcome",
+            Block::Announcement(Announcement {
+                prompt: PromptId::from("welcome"),
+            }),
+        ));
+        flow.edges
+            .retain(|edge| !(edge.from.as_str() == "inbound" && edge.port.as_str() == port::NEXT));
+        flow.edges.push(edge("inbound", port::NEXT, "welcome"));
+        flow.edges.push(edge("welcome", port::NEXT, "translate"));
+        let mut bridged = a_phone_answers_and_is_bridged();
+        bridged.push(CallInput::MediaSessionReplaced { anchored: true });
+        let finished = run_call(
+            Lookup::Live(flow),
+            handover(Some(NUMBER)),
+            Plan {
+                branches: bridged,
+                ..translated_call(vec![the_conversation_is_split()])
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(
+            matches!(splits(&finished).as_slice(), [Verb::AttachSplit(..)]),
+            "{:?}",
+            finished.verbs
+        );
+    }
+
+    /// A transfer on a call that a connecting dial connected: siphon-sip detaches the split, re-bridges, and
+    /// announces `PeerReplaced`, never `ChannelBridged`. The split has to be asked for again from that, with
+    /// the target as the callee. The control is the same transfer with no `PeerReplaced`, which leaves the call
+    /// untranslated after it, so the event is what does it.
+    #[tokio::test(start_paused = true)]
+    async fn a_transfer_is_split_again_from_the_event_that_announces_it() {
+        let answering_user = siphon_pbx_flow::model::CalleeLanguage::AnsweringUser {
+            fallback: "en".parse().expect("language"),
+        };
+        let script = |announced: bool| {
+            let mut events = vec![
+                the_conversation_is_split(),
+                pressed_transfer_from_the_leg("leg-1", "sip:202@office.test"),
+                the_split_ended("detached", false),
+            ];
+            if announced {
+                events.push(CallInput::PeerReplaced);
+                events.push(the_conversation_is_split());
+            }
+            events
+        };
+        let mut finished = Vec::new();
+        for announced in [true, false] {
+            finished.push(
+                run_call_with(
+                    FakeResolver::new(Lookup::Live(translate_then_ring(
+                        &["201"],
+                        answering_user.clone(),
+                    )))
+                    .placed_by("201"),
+                    handover(Some(NUMBER)),
+                    Plan {
+                        holders: vec![("202", "Eli Example", Some("de"))],
+                        ..translated_call(script(announced))
+                    },
+                    FakeHistory::default(),
+                )
+                .await,
+            );
+        }
+        assert!(
+            matches!(
+                splits(&finished[0]).as_slice(),
+                [Verb::AttachSplit(..), Verb::AttachSplit(..)]
+            ),
+            "{:?}",
+            finished[0].verbs
+        );
+        assert_eq!(
+            finished[0]
+                .translation
+                .callees
+                .last()
+                .map(|callee| callee.language.as_str()),
+            Some("de")
+        );
+        assert!(
+            matches!(splits(&finished[1]).as_slice(), [Verb::AttachSplit(..)]),
+            "without the event nothing asks again: {:?}",
+            finished[1].verbs
         );
     }
 
