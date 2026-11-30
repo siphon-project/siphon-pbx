@@ -2383,22 +2383,22 @@ unfinished="$(docker run --detach $(sipp_network) \
   -cid_str "e2e-leak-unfinished-$run@example.invalid" \
   -m 1 -timeout 60s -timeout_error "$stack_address:5060")"
 leak_up=""
-for _ in $(seq 40); do
+for _ in $(seq 60); do
   leak_reading >"$work/leak-up.json"
-  if python3 -I "$leak_gate" stuck "$work/leak-baseline.json" "$work/leak-up.json" >"$work/leak-up.txt"; then
-    sleep 0.25
-  else
+  # Not merely any registry: the call reaches siphon-pbx before it reaches the engine, so the engine's own
+  # session gauge is what has to rise, and that is what a media leak would leave behind.
+  if ! python3 -I "$leak_gate" stuck "$work/leak-baseline.json" "$work/leak-up.json" >"$work/leak-up.txt" &&
+    grep -q '^siphon_rtp_sessions' "$work/leak-up.txt"; then
     leak_up=yes
     break
   fi
+  sleep 0.25
 done
 if [ -z "$leak_up" ]; then
   docker rm --force "$unfinished" >/dev/null 2>&1 || true
-  fail "a call held up on purpose left every registry at its baseline, so the gate cannot see a live call: $(cat "$work/leak-up.json")"
+  fail "a call held up on purpose never showed in the engine's session gauge, so the gate cannot see a live call: $(cat "$work/leak-up.json")"
 fi
-printf '   a call kept up is seen: %s\n' "$(cat "$work/leak-up.txt")"
-grep -q 'siphon_rtp_sessions' "$work/leak-up.txt" ||
-  { docker rm --force "$unfinished" >/dev/null 2>&1 || true; fail "the held call is not in the engine's session gauge: $(cat "$work/leak-up.txt")"; }
+printf '   a call kept up is seen: %s\n' "$(tr '\n' ';' <"$work/leak-up.txt")"
 phone_passed "$unfinished" "a caller that waited out the menu and was hung up on by the flow"
 docker rm --force "$unfinished" >/dev/null 2>&1 || true
 leak_drained "$work/leak-baseline.json" "the held call has ended"
