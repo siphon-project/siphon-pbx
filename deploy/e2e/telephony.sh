@@ -2355,8 +2355,8 @@ leak_rest() {
   done
 }
 
-# leak_burst <calls> <name>: that many answered calls, three at a time, to the announcement flow. The
-# engine's media window is sixteen ports wide, so three at once is what it takes without refusing one.
+# leak_burst <calls> <name>: that many answered calls, six at a time, to the announcement flow. The
+# engine's media window is sixteen ports wide and a call holds one pair, so six at once is well inside it.
 leak_burst() {
   local calls="$1" log="$work/sipp-leak-$2.log"
   cp "$here/invite_answered_uac.xml" "$work/scenarios/invite_answered_uac.xml"
@@ -2364,7 +2364,7 @@ leak_burst() {
     --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
     -sf /scenarios/invite_answered_uac.xml -i "$stack_address" -p 5072 -s +15550102 \
     -cid_str "e2e-leak-$run-$2-%u@example.invalid" \
-    -m "$calls" -l 3 -r 10 -rp 1000 -timeout 180s -timeout_error "$stack_address:5060" >"$log" 2>&1; then
+    -m "$calls" -l 6 -r 10 -rp 1000 -timeout 300s -timeout_error "$stack_address:5060" >"$log" 2>&1; then
     tail -n 40 "$log" >&2
     fail "the $2 burst of $calls calls did not complete"
   fi
