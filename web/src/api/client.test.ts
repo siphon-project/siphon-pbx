@@ -3,6 +3,7 @@ import { ApiError, api, whenUnauthorized } from "./client";
 import templateFixture from "./default-flow-template.fixture.json";
 import iceServersFixture from "./ice-servers.fixture.json";
 import teamsFixture from "./teams.fixture.json";
+import originsFixture from "./websocket-origins.fixture.json";
 import type { Prompt } from "./types";
 
 const prompt: Prompt = {
@@ -266,5 +267,42 @@ describe("the ICE servers API", () => {
     expect(fetch.mock.calls[0]?.[0]).toBe("/api/v1/webrtc/ice-servers");
     expect(answered.ice_servers[0]?.urls[0]).toBe("turn:192.0.2.10:3478");
     expect(answered.ice_servers[0]?.username).toMatch(/^\d+:m-/);
+  });
+
+  it("reads and replaces the allowed web origins, as the organisation and as the operator", async () => {
+    const fetch = vi.fn<(url: string, init: RequestInit) => Promise<Response>>(
+      async () => new Response(JSON.stringify(originsFixture.listed), { status: 200 }),
+    );
+    vi.stubGlobal("fetch", fetch);
+    const id = "00000000-0000-4000-8000-000000000001";
+
+    await expect(api.websocketOrigins.get()).resolves.toEqual(originsFixture.listed);
+    expect(fetch.mock.lastCall?.[0]).toBe("/api/v1/organisation/websocket-origins");
+
+    await api.websocketOrigins.set(originsFixture.empty);
+    expect(fetch).toHaveBeenLastCalledWith("/api/v1/organisation/websocket-origins", {
+      method: "PUT",
+      headers: { "X-Requested-With": "siphon-pbx", "Content-Type": "application/json" },
+      body: JSON.stringify({ origins: [] }),
+      credentials: "same-origin",
+    });
+
+    await api.operator.organisations.websocketOrigins(id);
+    expect(fetch.mock.lastCall?.[0]).toBe(`/api/v1/operator/organisations/${id}/websocket-origins`);
+    await api.operator.organisations.setWebsocketOrigins(id, originsFixture.listed);
+    expect(fetch.mock.lastCall?.[0]).toBe(`/api/v1/operator/organisations/${id}/websocket-origins`);
+    expect(fetch.mock.lastCall?.[1].method).toBe("PUT");
+  });
+
+  it("carries the server's refusal of an entry to the caller verbatim", async () => {
+    const message = '"https://shop.example.com/" is not an origin: write the scheme, host and port only, with no path, query or trailing slash';
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({ error: { code: "invalid", message } }), { status: 422 })),
+    );
+    const refused = await failure(api.websocketOrigins.set({ origins: ["https://shop.example.com/"] }));
+    expect(refused).toBeInstanceOf(ApiError);
+    expect((refused as ApiError).status).toBe(422);
+    expect((refused as ApiError).message).toBe(message);
   });
 });

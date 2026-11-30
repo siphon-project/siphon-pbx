@@ -24,6 +24,7 @@ import { ImsCard } from "./ImsCard";
 import { TeamsCard } from "./TeamsCard";
 import { OperatorRetentionCard } from "./RetentionCard";
 import { OperatorSiprecCard } from "./SiprecCard";
+import { OperatorWebOriginsCard } from "./WebOriginsCard";
 
 const EMAIL = /^[^@\s]+@[^@\s]+$/;
 
@@ -402,6 +403,7 @@ export function OrganisationPage({ id }: { id: string }) {
             <TeamsCard id={id} record={record} onRecord={show} />
             <AccessCard id={id} />
             <OperatorSiprecCard id={id} domain={record.sip_domain} />
+            <OperatorWebOriginsCard id={id} />
             <OperatorRetentionCard id={id} />
             <SignInCard id={id} />
           </div>

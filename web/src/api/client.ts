@@ -15,6 +15,7 @@ import type {
   SiprecPolicy,
   SiprecSettings,
   SiprecView,
+  WebsocketOrigins,
   TransferPolicy,
   TransferSettings,
   TransferSettingsView,
@@ -430,6 +431,12 @@ export const api = {
     setDiallingPlan: (plan: NumberPlan) =>
       put<DiallingPlanState>("/organisation/dialling-plan", { plan }),
   },
+  /** The websites allowed to open the organisation's browser SIP connection. A write replaces the whole list and
+   *  is a 422 for an entry that is not an origin the list takes, a list over 32 or one naming an origin twice. */
+  websocketOrigins: {
+    get: () => get<WebsocketOrigins>("/organisation/websocket-origins"),
+    set: (written: WebsocketOrigins) => put<WebsocketOrigins>("/organisation/websocket-origins", written),
+  },
   system: () => get<OrganisationSystem>("/system"),
 
   /** The operator address only. */
@@ -554,6 +561,11 @@ export const api = {
       siprec: (id: string) => get<SiprecView>(`/operator/organisations/${segment(id)}/siprec`),
       setSiprec: (id: string, settings: SiprecSettings) =>
         put<SiprecView>(`/operator/organisations/${segment(id)}/siprec`, settings),
+      /** Its allowed web origins, recorded in its own audit log as the operator. */
+      websocketOrigins: (id: string) =>
+        get<WebsocketOrigins>(`/operator/organisations/${segment(id)}/websocket-origins`),
+      setWebsocketOrigins: (id: string, written: WebsocketOrigins) =>
+        put<WebsocketOrigins>(`/operator/organisations/${segment(id)}/websocket-origins`, written),
       /** Its value for a kind, which the operator can always set, within the range. */
       setRetention: (id: string, kind: RetentionKind, days: number) =>
         put<OrganisationRetention>(`/operator/organisations/${segment(id)}/retention/${segment(kind)}`, { days }),

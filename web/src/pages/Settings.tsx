@@ -9,6 +9,7 @@ import type {
   OrganisationMail,
   OrganisationRetention,
   OrganisationSystem,
+  WebsocketOrigins,
 } from "../api/types";
 import { useBrand } from "../brand";
 import { Confirm } from "../components/Modal";
@@ -20,6 +21,7 @@ import { MailServer } from "../components/MailServer";
 import { RetentionCard } from "../components/RetentionCard";
 import { Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
+import { WebOriginsCard } from "../components/WebOriginsCard";
 import { TransferDestinationsCard } from "../components/TransferDestinationsCard";
 import { type Locale, LOCALES, isLocale, t } from "../i18n";
 import { describeInstanceDefault } from "../mail";
@@ -97,6 +99,8 @@ export function Settings({ me, onDefaultLocale }: { me: Me; onDefaultLocale: (lo
             {access.administrator ? <AccessCard /> : null}
 
             {access.administrator ? <IdentityProviderCard /> : null}
+
+            <OwnWebOrigins />
 
             {holds(access, "integrations") ? <TransferDestinationsCard /> : null}
 
@@ -426,6 +430,37 @@ function OwnRetention() {
       onClear={async (kind) => {
         await api.retention.clear(kind);
         setView(await api.retention.get());
+      }}
+    />
+  );
+}
+
+/** The websites allowed to open the organisation's browser SIP connection. */
+function OwnWebOrigins() {
+  const [view, setView] = useState<WebsocketOrigins | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    api.websocketOrigins.get().then(
+      (loaded) => {
+        if (active) setView(loaded);
+      },
+      (error) => {
+        if (active) toastError(error);
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  return (
+    <WebOriginsCard
+      view={view}
+      onSave={async (written) => {
+        const saved = await api.websocketOrigins.set(written);
+        setView(saved);
+        return saved;
       }}
     />
   );

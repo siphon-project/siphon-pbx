@@ -1,0 +1,11 @@
+{
+  "empty": {
+    "origins": []
+  },
+  "listed": {
+    "origins": [
+      "https://app.example.net:8443",
+      "https://shop.example.com"
+    ]
+  }
+}

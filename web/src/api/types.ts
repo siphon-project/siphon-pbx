@@ -2899,6 +2899,12 @@ export interface SiprecSettings {
   sources: { network: string; note: string }[];
 }
 
+/** The origins an organisation allows to open its browser SIP connection, as the API reads and writes them: the
+ *  whole list. Empty enforces nothing. Each is `https://host[:port]`, or `http://` for localhost. */
+export interface WebsocketOrigins {
+  origins: string[];
+}
+
 /** Whether organisations may manage their own SIPREC settings: one setting for all of them. */
 export interface SiprecPolicy {
   organisations_may_manage_their_own: boolean;
