@@ -7,5 +7,11 @@
       "https://app.example.net:8443",
       "https://shop.example.com"
     ]
+  },
+  "refused": {
+    "error": {
+      "code": "invalid",
+      "message": "\"https://shop.example.com/\" is not an origin: write the scheme, host and port only, with no path, query or trailing slash"
+    }
   }
 }

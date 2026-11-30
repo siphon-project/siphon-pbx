@@ -295,11 +295,8 @@ describe("the ICE servers API", () => {
   });
 
   it("carries the server's refusal of an entry to the caller verbatim", async () => {
-    const message = '"https://shop.example.com/" is not an origin: write the scheme, host and port only, with no path, query or trailing slash';
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => new Response(JSON.stringify({ error: { code: "invalid", message } }), { status: 422 })),
-    );
+    const message = originsFixture.refused.error.message;
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(originsFixture.refused), { status: 422 })));
     const refused = await failure(api.websocketOrigins.set({ origins: ["https://shop.example.com/"] }));
     expect(refused).toBeInstanceOf(ApiError);
     expect((refused as ApiError).status).toBe(422);

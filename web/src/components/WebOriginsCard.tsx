@@ -4,11 +4,22 @@
 
 import { useEffect, useState } from "react";
 import type { WebsocketOrigins } from "../api/types";
-import { addProblem, describeOrigins, MAX_ORIGINS, sameOrigins, withOrigin } from "../webOrigins";
 import { unavailable, useViewing } from "../view";
 import { Field } from "./Fields";
 import { Icon } from "./Icon";
 import { toast } from "./Toasts";
+
+/** What the list does, in one sentence. */
+export function describeOrigins(origins: string[]): string {
+  return origins.length === 0
+    ? "No list: any website may open this organisation's browser SIP connection."
+    : "Only this organisation's own addresses and the origins below may open a browser SIP connection; any other website gets a 403. A client that is not a browser is not affected.";
+}
+
+/** Whether two lists hold the same entries, whatever order they were written in. */
+export function sameOrigins(left: string[], right: string[]): boolean {
+  return left.length === right.length && [...left].sort().join("\n") === [...right].sort().join("\n");
+}
 
 export function WebOriginsCard({
   view,
@@ -27,12 +38,12 @@ export function WebOriginsCard({
     if (view) setOrigins(view.origins);
   }, [view]);
 
-  const problem = typed.trim() === "" ? null : addProblem(typed, origins);
   const changed = view !== null && !sameOrigins(origins, view.origins);
 
   const add = () => {
-    if (typed.trim() === "" || problem) return;
-    setOrigins(withOrigin(origins, typed));
+    // Nothing else is checked here: the server judges what an origin is and says why it refuses one.
+    if (typed.trim() === "") return;
+    setOrigins([...origins, typed.trim()]);
     setTyped("");
     setError(null);
   };
@@ -77,8 +88,8 @@ export function WebOriginsCard({
                 </tr>
               </thead>
               <tbody>
-                {origins.map((origin) => (
-                  <tr key={origin}>
+                {origins.map((origin, index) => (
+                  <tr key={index}>
                     <td className="mono">{origin}</td>
                     <td style={{ textAlign: "right" }}>
                       <button
@@ -86,7 +97,7 @@ export function WebOriginsCard({
                         type="button"
                         aria-label={`Remove ${origin}`}
                         title="Remove"
-                        onClick={() => setOrigins(origins.filter((other) => other !== origin))}
+                        onClick={() => setOrigins(origins.filter((_, at) => at !== index))}
                       >
                         <Icon name="trash" />
                       </button>
@@ -106,21 +117,20 @@ export function WebOriginsCard({
           >
             <Field
               label="Origin"
-              hint={`https://host or https://host:port, with no path. http only for localhost. At most ${MAX_ORIGINS}.`}
+              hint="https://host or https://host:port, with no path. http only for localhost. At most 32."
             >
               <input
-                className={problem ? "input mono invalid" : "input mono"}
+                className="input mono"
                 value={typed}
                 placeholder="https://shop.example.com"
                 spellCheck={false}
                 onChange={(event) => setTyped(event.target.value)}
               />
             </Field>
-            <button className="btn" type="submit" disabled={typed.trim() === "" || problem !== null}>
+            <button className="btn" type="submit" disabled={typed.trim() === ""}>
               <Icon name="plus" /> Add origin
             </button>
           </form>
-          {problem ? <span className="faint" style={{ fontSize: 12.5 }}>{problem}</span> : null}
           {error ? <div className="notice danger">{error}</div> : null}
           <div className="panel-foot">
             <button

@@ -28,8 +28,8 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 - **The console manages the WebSocket origin allowlist.** An "Allowed web origins" card in the organisation's
   Settings, and on the operator's page for one organisation, lists, adds and removes the origins that may open the
-  browser SIP connection. An entry is checked in the form the server takes before it is added (`https://host[:port]`,
-  `http://` for localhost only), the server's refusal is shown as it words it, and an empty list is described as
+  browser SIP connection. The server judges each entry (`https://host[:port]`, `http://` for localhost only) and its
+  refusal is shown as it words it; an empty list is described as
   enforcing nothing.
 
 - **A web call that names no flow and no number enters the organisation's default flow.** `POST /web-calls` (and the

@@ -40692,6 +40692,59 @@ async fn an_organisation_names_the_origins_that_may_open_its_websocket_and_the_g
     test.finish().await.expect("cleanup");
 }
 
+/// The JSON the routes emit for the origin list, read back from real responses and pinned to
+/// `web/src/api/websocket-origins.fixture.json`: the console's tests read that same file, so its types are held
+/// to what the server writes rather than to a hand-written copy. Regenerate with SIPHON_PBX_WRITE_FIXTURES=1.
+#[tokio::test]
+async fn the_json_the_console_reads_for_the_websocket_origins_is_pinned_to_a_fixture_the_server_wrote()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let empty = office.get("/api/v1/organisation/websocket-origins").await;
+    assert_eq!(empty.status, StatusCode::OK, "{}", empty.body);
+    let set = office
+        .json(
+            "PUT",
+            "/api/v1/organisation/websocket-origins",
+            json!({ "origins": ["https://Shop.example.com", "https://app.example.net:8443"] }),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    let listed = office.get("/api/v1/organisation/websocket-origins").await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    let refused = office
+        .json(
+            "PUT",
+            "/api/v1/organisation/websocket-origins",
+            json!({ "origins": ["https://shop.example.com/"] }),
+        )
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    test.finish().await.expect("cleanup");
+
+    let served = json!({
+        "empty": empty.body,
+        "listed": listed.body,
+        "refused": refused.body,
+    });
+    let expected = format!("{}\n", serde_json::to_string_pretty(&served).expect("json"));
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api/websocket-origins.fixture.json");
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "web/src/api/websocket-origins.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+    );
+}
+
 #[tokio::test]
 async fn a_websocket_origin_list_refuses_what_is_not_an_origin_and_changes_nothing() {
     let test = TestDatabase::migrated().await.expect("test database");

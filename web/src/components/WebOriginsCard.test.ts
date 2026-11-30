@@ -4,7 +4,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import originsFixture from "../api/websocket-origins.fixture.json";
-import { WebOriginsCard } from "./WebOriginsCard";
+import { describeOrigins, sameOrigins, WebOriginsCard } from "./WebOriginsCard";
 
 function card(view: { origins: string[] } | null): string {
   return renderToStaticMarkup(createElement(WebOriginsCard, { view, onSave: async (written) => written }));
@@ -31,5 +31,21 @@ describe("the allowed web origins card", () => {
     const loading = card(null);
     expect(loading).toContain("Loading");
     expect(loading).not.toContain("Add origin");
+  });
+  it("disables adding until something is typed, and leaves what an origin is to the server", () => {
+    expect(card(originsFixture.empty)).toMatch(/<button[^>]*disabled[^>]*type="submit"|<button[^>]*type="submit"[^>]*disabled/);
+  });
+});
+
+describe("describeOrigins and sameOrigins", () => {
+  it("says an empty list enforces nothing, and a list refuses every other website", () => {
+    expect(describeOrigins(originsFixture.empty.origins)).toMatch(/any website may open/);
+    expect(describeOrigins(originsFixture.listed.origins)).toMatch(/any other website gets a 403/);
+  });
+
+  it("compares lists without regard to order", () => {
+    const [first, second] = ["https://app.example.net:8443", "https://shop.example.com"];
+    expect(sameOrigins([first, second], [second, first])).toBe(true);
+    expect(sameOrigins([first], [])).toBe(false);
   });
 });
