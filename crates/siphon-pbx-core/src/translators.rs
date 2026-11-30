@@ -70,6 +70,25 @@ pub enum ProvidedBy {
     Deployment,
 }
 
+impl ProvidedBy {
+    /// How it is stored on a translation session.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProvidedBy::Organisation => "organisation",
+            ProvidedBy::Deployment => "deployment",
+        }
+    }
+
+    /// The reverse of [`Self::as_str`].
+    pub fn parse(stored: &str) -> Option<Self> {
+        match stored {
+            "organisation" => Some(ProvidedBy::Organisation),
+            "deployment" => Some(ProvidedBy::Deployment),
+            _ => None,
+        }
+    }
+}
+
 /// Where a call's translator is, and how it is spoken to: what resolving the translator answers with.
 ///
 /// The address only, never the secret: nothing on the path that decides which translator a call reaches
@@ -472,6 +491,70 @@ pub async fn reach(database: &Database, tenant: &TenantId) -> Result<Option<Reac
             })
         })
         .transpose()
+}
+
+/// The secret a translator of `provided_by`'s kind proves itself with for `tenant`'s calls, opened.
+///
+/// `None` where there is nothing to check a credential against: the organisation has no translator of its
+/// own, or it has one with no secret stored (which authenticates nothing and is refused rather than
+/// treated as open), or there is no operator's translator. The routes that call this answer all of those
+/// the way they answer a wrong secret, so a service learns nothing about what exists.
+pub async fn authentication(
+    database: &Database,
+    key: Option<&MasterKey>,
+    tenant: &TenantId,
+    provided_by: ProvidedBy,
+) -> Result<Option<BotSecret>> {
+    let connection = database.get().await?;
+    let (sealed, table, row_id) = match provided_by {
+        ProvidedBy::Organisation => {
+            let Some(row) = connection
+                .query_opt(
+                    "SELECT secret FROM translators WHERE tenant_id = $1::text::uuid",
+                    &[&tenant.as_str()],
+                )
+                .await?
+            else {
+                return Ok(None);
+            };
+            (
+                row.get::<_, Option<Vec<u8>>>(0),
+                ORGANISATION_TABLE,
+                tenant.as_str().to_owned(),
+            )
+        }
+        ProvidedBy::Deployment => {
+            let Some(row) = connection
+                .query_opt("SELECT secret, id::text FROM deployment_translator", &[])
+                .await?
+            else {
+                return Ok(None);
+            };
+            (
+                row.get::<_, Option<Vec<u8>>>(0),
+                DEPLOYMENT_TABLE,
+                row.get::<_, String>(1),
+            )
+        }
+    };
+    let Some(sealed) = sealed else {
+        return Ok(None);
+    };
+    let opened = seal::open(
+        sealing_key(key)?,
+        &Context::new(table, SEALED_COLUMN, &row_id),
+        &sealed,
+    )
+    .map_err(|error| Error::Corrupt {
+        what: "translator secret",
+        reason: format!("it will not open: {error}"),
+    })?;
+    Ok(Some(BotSecret::new(String::from_utf8(opened).map_err(
+        |_| Error::Corrupt {
+            what: "translator secret",
+            reason: "it is not text".to_owned(),
+        },
+    )?)))
 }
 
 // ── the translator the operator provides ─────────────────────────────────────────────────────────────

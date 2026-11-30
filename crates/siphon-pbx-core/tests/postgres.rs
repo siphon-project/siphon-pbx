@@ -4403,11 +4403,12 @@ async fn publish_claiming(
     }
 }
 
-/// A flow holding a Translate step can be drawn and saved, but publishing it is refused while translation
-/// runs in the simulator only; the same flow without the step publishes, so the refusal is the step's.
+/// A flow holding a Translate step that connects nobody can be drawn and saved, but publishing it is refused
+/// because there is nobody to translate to; the same flow without the step publishes, so the refusal is the
+/// step's. (One that connects a second party publishes: see the simulation suite's validator tests.)
 #[tokio::test]
-async fn publishing_a_flow_with_a_translate_step_is_refused_and_the_same_flow_without_it_publishes()
-{
+async fn publishing_a_translate_step_that_connects_nobody_is_refused_and_the_same_flow_without_it_publishes()
+ {
     use siphon_pbx_flow::model::{CalleeLanguage, Translate};
     use siphon_pbx_flow::validate::IssueCode;
 
@@ -4465,7 +4466,7 @@ async fn publishing_a_flow_with_a_translate_step_is_refused_and_the_same_flow_wi
         .expect("publish answered")
     {
         PublishOutcome::Refused { validation } => assert_eq!(
-            validation.with_code(IssueCode::TranslateNotYetLive).count(),
+            validation.with_code(IssueCode::TranslatesNothing).count(),
             1,
             "{:?}",
             validation.issues
@@ -29524,6 +29525,10 @@ async fn a_call_keeps_the_facts_a_recordings_receiver_needs_and_reads_each_back(
         ],
         web_call: None,
         recorded_parts: 0,
+        translation: Some(calls::TranslationRecord {
+            secs: 95,
+            end_reason: Some("ws_closed".to_owned()),
+        }),
     };
     calls::record(
         database,
@@ -29542,6 +29547,8 @@ async fn a_call_keeps_the_facts_a_recordings_receiver_needs_and_reads_each_back(
     assert_eq!(call.ended_by, Some(EndedBy::Bot));
     assert_eq!(call.direction, Some(FlowDirection::Inbound));
     assert_eq!(call.caller_withheld, Some(true));
+    assert_eq!(call.translated_secs, Some(95));
+    assert_eq!(call.translation_end_reason.as_deref(), Some("ws_closed"));
     assert_eq!(call.trunk_id.as_deref(), Some(trunk.id.as_str()));
     assert_eq!(call.trunk_name.as_deref(), Some("Carrier"));
     // A call that arrived over SIP, which is what tells this trunk from one a call left through.
@@ -29575,6 +29582,7 @@ async fn a_call_keeps_the_facts_a_recordings_receiver_needs_and_reads_each_back(
         voice_bots: Vec::new(),
         web_call: None,
         recorded_parts: 0,
+        translation: None,
     };
     calls::record(
         database,
@@ -29590,6 +29598,8 @@ async fn a_call_keeps_the_facts_a_recordings_receiver_needs_and_reads_each_back(
     assert_eq!(call.ended_by, Some(EndedBy::Caller));
     assert_eq!(call.direction, Some(FlowDirection::Outbound));
     assert_eq!(call.caller_withheld, Some(false));
+    assert_eq!(call.translated_secs, None, "never translated is not zero");
+    assert_eq!(call.translation_end_reason, None);
     assert_eq!(call.trunk_id, None);
     assert_eq!(call.voice_bots, Some(Vec::new()));
 
@@ -44972,6 +44982,132 @@ fn deployment_translator_settings(
 
 const TRANSLATOR_SECRET: &str = "the-translators-own-secret";
 const DEPLOYMENT_TRANSLATOR_SECRET: &str = "the-operators-translator-secret";
+
+/// A translation session carries the parties and the channel mapping a translator reads, expires like every
+/// session here, and the secret it is read with is the one of whichever translator the call reached.
+#[tokio::test]
+async fn a_translation_session_holds_the_brief_and_the_secret_that_opens_it_is_the_translators_own()
+{
+    use siphon_pbx_core::translation_sessions::{self, Channel, Party, Role};
+    use siphon_pbx_core::translators::{self, ProvidedBy};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([0x5a; 32]);
+    translators::set(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &organisation_translator(
+            "wss://translate.example.com/calls",
+            Some(TRANSLATOR_SECRET),
+            None,
+        ),
+    )
+    .await
+    .expect("set");
+    let now: jiff::Timestamp = "2026-11-30T09:00:00Z".parse().expect("time");
+    let caller = Party {
+        role: Role::Caller,
+        name: None,
+        number: Some("+15550142".to_owned()),
+        language: "en".to_owned(),
+        sip_call_id: Some("caller@example.invalid".to_owned()),
+    };
+    let token = translation_sessions::open(
+        database,
+        &tenant,
+        "caller@example.invalid",
+        ProvidedBy::Organisation,
+        &caller,
+        now,
+    )
+    .await
+    .expect("open");
+    let fresh = translation_sessions::session(database, &token, now)
+        .await
+        .expect("read")
+        .expect("named");
+    assert_eq!(fresh.brief.caller, caller);
+    assert_eq!(fresh.brief.callee, None);
+    assert_eq!(fresh.brief.channels, None, "nothing is split yet");
+    assert_eq!(fresh.provided_by, ProvidedBy::Organisation);
+
+    let channels = vec![Channel {
+        channel: 0,
+        party: "offerer".to_owned(),
+        role: Some(Role::Caller),
+        sip_call_id: Some("caller@example.invalid".to_owned()),
+    }];
+    translation_sessions::set_channels(database, &token, Some(&channels))
+        .await
+        .expect("channels");
+    let split = translation_sessions::session(database, &token, now)
+        .await
+        .expect("read")
+        .expect("named");
+    assert_eq!(split.brief.channels, Some(channels));
+    translation_sessions::set_channels(database, &token, None)
+        .await
+        .expect("cleared");
+    assert_eq!(
+        translation_sessions::session(database, &token, now)
+            .await
+            .expect("read")
+            .expect("named")
+            .brief
+            .channels,
+        None
+    );
+
+    // Past its expiry it names nothing, and opening another sweeps it.
+    let later = now
+        .checked_add(jiff::SignedDuration::from_secs(9 * 60 * 60))
+        .expect("time");
+    assert!(
+        translation_sessions::session(database, &token, later)
+            .await
+            .expect("read")
+            .is_none()
+    );
+    translation_sessions::open(
+        database,
+        &tenant,
+        "second@example.invalid",
+        ProvidedBy::Organisation,
+        &caller,
+        later,
+    )
+    .await
+    .expect("open again");
+    assert_eq!(
+        translation_sessions::open_sessions(database, &tenant)
+            .await
+            .expect("count"),
+        1,
+        "the expired session was swept"
+    );
+
+    // The secret that opens the brief: the organisation's own, and nothing for a kind that is not set.
+    let secret =
+        translators::authentication(database, Some(&key), &tenant, ProvidedBy::Organisation)
+            .await
+            .expect("read")
+            .expect("a secret");
+    assert!(secret.matches(TRANSLATOR_SECRET));
+    assert!(!secret.matches("not-the-secret-at-all"));
+    assert!(
+        translators::authentication(database, Some(&key), &tenant, ProvidedBy::Deployment)
+            .await
+            .expect("read")
+            .is_none(),
+        "the operator provides none, so there is nothing to open a deployment session with"
+    );
+    test.finish().await.expect("cleanup");
+}
 
 #[tokio::test]
 async fn a_translator_is_set_read_back_without_its_secret_and_sealed_in_the_table() {

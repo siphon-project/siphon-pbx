@@ -1135,6 +1135,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 125,
         sql: include_str!("../migrations/0125_operator_bot_scope.sql"),
     },
+    // Expanding: the sessions that name a translated call to its translator, and what the call record keeps of the
+    // translation. A new table and two nullable columns nothing older reads. `compatible_from` stays at 125.
+    Migration {
+        version: 126,
+        name: "translation sessions",
+        compatible_from: 125,
+        sql: include_str!("../migrations/0126_translation_sessions.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

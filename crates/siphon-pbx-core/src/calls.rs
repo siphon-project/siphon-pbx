@@ -84,6 +84,19 @@ pub struct CallDetails {
     /// [`crate::recording_upload`] waits for. Zero for a call that recorded nothing, which sends nothing.
     /// Not stored on the call: it is the outbox row's `expected_parts`, written in the same transaction.
     pub recorded_parts: u32,
+    /// What the call's translation came to, when a translator was attached to it at any point. `None` for a
+    /// call that never was, which is not the same as one translated for no time.
+    pub translation: Option<TranslationRecord>,
+}
+
+/// What a call's translation came to, as the call's record keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranslationRecord {
+    /// Whole seconds the parties were translated, summed over every stretch the call had.
+    pub secs: u32,
+    /// Why the last stretch ended, as the media engine said it (`ws_closed`, `detached`, `call_deleted`),
+    /// or a reason of this PBX's own where the engine said none.
+    pub end_reason: Option<String>,
 }
 
 /// The web-call token a call came in on: what its record and a voice bot's brief say of it.
@@ -324,6 +337,13 @@ pub struct Call {
     /// The web-call token the call came in on, with the backend's marker: left out of a call that did not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub web_call: Option<WebCallRef>,
+    /// Seconds the call spent translated, left out of a call that never was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub translated_secs: Option<i32>,
+    /// Why the last translated stretch ended (`ws_closed`, `detached`, `call_deleted`, ...), left out of a
+    /// call that never was translated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub translation_end_reason: Option<String>,
 }
 
 /// A voice bot a call was handed to, as the record kept it.
@@ -360,7 +380,8 @@ fn select_calls(member: usize) -> String {
                 calls.caller_extension, {}, calls.api_token_id::text, calls.api_token_name,
                 calls.trunk_id::text, trunks.name, calls.answered_at, calls.ended_by, calls.direction,
                 calls.caller_withheld, calls.voice_bots::text, calls.siprec::text, calls.legal_hold_by,
-                calls.web_call_id::text, calls.web_call_marker
+                calls.web_call_id::text, calls.web_call_marker, calls.translated_secs,
+                calls.translation_end_reason
          FROM calls
          LEFT JOIN flows ON flows.tenant_id = calls.tenant_id AND flows.id = calls.flow_id
          LEFT JOIN trunks ON trunks.tenant_id = calls.tenant_id AND trunks.id = calls.trunk_id",
@@ -567,6 +588,17 @@ async fn insert_row(
         .web_call
         .as_ref()
         .and_then(|web| web.marker.as_deref());
+    let translated_secs = row
+        .details
+        .translation
+        .as_ref()
+        .map(|translation| i32::try_from(translation.secs).unwrap_or(i32::MAX));
+    let translation_end_reason = row
+        .details
+        .translation
+        .as_ref()
+        .and_then(|translation| translation.end_reason.as_deref())
+        .map(|reason| reason.chars().take(64).collect::<String>());
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
     let voice_bots = stored_voice_bots(&transaction, row.tenant, &row.details.voice_bots).await?;
@@ -576,14 +608,14 @@ async fn insert_row(
                                 flow_id, flow_version, started_at, ended_at, final_code, outcome, trace,
                                 caller_extension, api_token_id, api_token_name, trunk_id, node_id,
                                 answered_at, ended_by, direction, caller_withheld, voice_bots, siprec,
-                                web_call_id, web_call_marker)
+                                web_call_id, web_call_marker, translated_secs, translation_end_reason)
              VALUES (coalesce($14::text::uuid, gen_random_uuid()), $1::text::uuid, $2, $3, $4, $5,
                      $6::text::uuid, $7, $8, $9, $10, $11::text::jsonb, $12::text::jsonb, $13,
                      (SELECT id FROM api_tokens WHERE tenant_id = $1::text::uuid AND id = $15::text::uuid),
                      $16,
                      (SELECT id FROM trunks WHERE tenant_id = $1::text::uuid AND id = $17::text::uuid),
                      $18, $19, $20, $21, $22, $23::text::jsonb, $24::text::jsonb,
-                     $25::text::uuid, $26)
+                     $25::text::uuid, $26, $27, $28)
              RETURNING id::text",
             &[
                 &row.tenant.as_str(),
@@ -612,6 +644,8 @@ async fn insert_row(
                 &row.siprec,
                 &web_call_id,
                 &web_call_marker,
+                &translated_secs,
+                &translation_end_reason,
             ],
         )
         .await?
@@ -981,6 +1015,8 @@ fn from_row(row: &tokio_postgres::Row) -> Result<Call> {
         marker: row.get(27),
     });
     Ok(Call {
+        translated_secs: row.get(28),
+        translation_end_reason: row.get(29),
         legal_hold,
         web_call,
         origin: if api_token.is_some() {
