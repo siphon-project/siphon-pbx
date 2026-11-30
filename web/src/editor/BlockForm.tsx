@@ -618,8 +618,8 @@ function TranslateSettings({
         <span>
           Once the call connects, <b>both sides of the conversation are sent to the translator</b> this
           organisation has set up, and each party hears only its translation. This step is the consent: a call
-          that does not reach it is not translated. <b>It runs in the simulator only for now</b>, so a flow
-          holding it cannot be published yet.
+          that does not reach it is not translated. If the organisation has no translator, the call connects
+          directly and leaves by the step's failed port.
         </span>
       </div>
       <LanguageInput

@@ -120,7 +120,6 @@ Known limits:
 - Transfers through Microsoft Teams are not supported.
 - Voicemail is emailed with or without the recording, and calls can be transcribed, but a voicemail
   message is not transcribed yet.
-- A Translate flow step exists in the simulator only and cannot be published.
 - The siphon-rtp media engine publishes amd64 images only, so the telephony stack does not run on arm64.
 
 ## Running it

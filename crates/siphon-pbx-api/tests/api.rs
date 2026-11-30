@@ -4213,6 +4213,7 @@ async fn a_call_carries_the_facts_it_kept_and_null_for_the_ones_it_did_not() {
                     }),
                 }],
                 recorded_parts: 0,
+                translation: None,
             },
         ),
     )
@@ -20145,6 +20146,10 @@ async fn a_members_call_log_is_the_shape_the_web_app_reads() {
                     }),
                 }],
                 recorded_parts: 0,
+                translation: Some(siphon_pbx_core::calls::TranslationRecord {
+                    secs: 42,
+                    end_reason: Some("ws_closed".to_owned()),
+                }),
             },
             tenant: tenant.clone(),
             sip_call_id: "bot@example.invalid".to_owned(),
@@ -39681,6 +39686,141 @@ async fn in_single_organisation_mode_the_operators_api_still_works_with_a_token_
         .expect("deleted");
     let gone = elsewhere.get("/api/v1/status").await;
     assert_eq!(gone.body["site"], json!("unknown"), "{}", gone.body);
+    test.finish().await.expect("cleanup");
+}
+
+// ── what a translator reads about the call it holds a session for ───────────────────────────────────
+
+/// The brief names both parties and which is on which channel, and only to the translator whose secret opens
+/// that session. Every refusal sits beside the success on the same path, because a refusal here is a bare 404
+/// that reads the same as a route that was never mounted.
+#[tokio::test]
+async fn a_translator_reads_the_brief_of_its_own_call_with_the_mapping_and_nobody_else_can() {
+    use siphon_pbx_core::translation_sessions::{self, Channel, Party, Role};
+    use siphon_pbx_core::translators::ProvidedBy;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut app) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let our_secret = "the-offices-translator-secret";
+    let their_secret = "the-other-organisations-translator";
+    for (organisation, secret) in [(&mut app, our_secret), (&mut other, their_secret)] {
+        let saved = organisation
+            .json(
+                "PUT",
+                "/api/v1/translator",
+                json!({"endpoint": "wss://translate.example.com/calls", "secret": secret}),
+            )
+            .await;
+        assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    }
+    let caller = Party {
+        role: Role::Caller,
+        name: Some("Test Caller".to_owned()),
+        number: Some("+15550142".to_owned()),
+        language: "en".to_owned(),
+        sip_call_id: Some("caller-leg@example.invalid".to_owned()),
+    };
+    let database = &app.state.database.clone();
+    let token = translation_sessions::open(
+        database,
+        &tenant,
+        "caller-leg@example.invalid",
+        ProvidedBy::Organisation,
+        &caller,
+        jiff::Timestamp::now(),
+    )
+    .await
+    .expect("session");
+    translation_sessions::set_callee(
+        database,
+        &token,
+        &Party {
+            role: Role::Callee,
+            name: Some("Dana Example".to_owned()),
+            number: Some("201".to_owned()),
+            language: "nl".to_owned(),
+            sip_call_id: None,
+        },
+    )
+    .await
+    .expect("callee");
+    translation_sessions::set_channels(
+        database,
+        &token,
+        Some(&[
+            Channel {
+                channel: 0,
+                party: "offerer".to_owned(),
+                role: Some(Role::Caller),
+                sip_call_id: Some("caller-leg@example.invalid".to_owned()),
+            },
+            Channel {
+                channel: 1,
+                party: "answerer".to_owned(),
+                role: Some(Role::Callee),
+                sip_call_id: Some("carrier-leg@example.invalid".to_owned()),
+            },
+        ]),
+    )
+    .await
+    .expect("channels");
+
+    let path = format!("/translation/sessions/{token}");
+    let brief = app.as_a_bot(&path, Some(our_secret), false).await;
+    assert_eq!(brief.status, StatusCode::OK, "{}", brief.body);
+    assert_eq!(brief.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(brief.body["call_id"], "caller-leg@example.invalid");
+    assert_eq!(brief.body["caller"]["role"], "caller");
+    assert_eq!(brief.body["caller"]["language"], "en");
+    assert_eq!(brief.body["callee"]["name"], "Dana Example");
+    assert_eq!(brief.body["callee"]["language"], "nl");
+    assert_eq!(brief.body["channels"][0]["role"], "caller");
+    assert_eq!(brief.body["channels"][1]["party"], "answerer");
+    assert_eq!(
+        brief.body["channels"][1]["sip_call_id"],
+        "carrier-leg@example.invalid"
+    );
+
+    for (what, credential, origin) in [
+        ("no credential", None, false),
+        ("a wrong secret", Some("not-the-secret-at-all"), false),
+        ("another organisation's secret", Some(their_secret), false),
+        ("a request from a browser", Some(our_secret), true),
+    ] {
+        let refused = app.as_a_bot(&path, credential, origin).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::NOT_FOUND,
+            "{what}: {}",
+            refused.body
+        );
+    }
+    assert_eq!(
+        app.as_a_bot(
+            "/translation/sessions/0000000000000000000000000000000000000000000000000000000000000000",
+            Some(our_secret),
+            false
+        )
+        .await
+        .status,
+        StatusCode::NOT_FOUND
+    );
+
+    // A split that has not started: the brief waits for the mapping and then answers without it, rather
+    // than not at all, so a translator is never held for a split that is not coming.
+    translation_sessions::set_channels(database, &token, None)
+        .await
+        .expect("cleared");
+    let started = std::time::Instant::now();
+    let waited = app.as_a_bot(&path, Some(our_secret), false).await;
+    assert_eq!(waited.status, StatusCode::OK, "{}", waited.body);
+    assert!(waited.body.get("channels").is_none(), "{}", waited.body);
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(1_900),
+        "it waited for the mapping: {:?}",
+        started.elapsed()
+    );
     test.finish().await.expect("cleanup");
 }
 

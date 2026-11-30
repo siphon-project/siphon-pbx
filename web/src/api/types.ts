@@ -2577,6 +2577,12 @@ export interface CallRecord {
   /** Who holds the call against deletion by age, or null when nobody does. An organisation cannot lift the
    *  operator's hold. */
   legal_hold: CallHolder | null;
+  /** Whole seconds the call spent translated. Left out of a call that was never translated, which is not the same
+   *  as zero: a translation that was asked for and refused reads 0 with a `translation_end_reason`. */
+  translated_secs?: number;
+  /** Why the last translated stretch ended, as the media engine said it (`ws_closed`, `detached`,
+   *  `call_deleted`), or `refused` when the engine would not start it. Left out of a call never translated. */
+  translation_end_reason?: string;
 }
 
 /** Who placed a call's legal hold. */

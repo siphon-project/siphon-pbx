@@ -542,7 +542,16 @@ describe("the facts a call kept for a recording's receiver", () => {
       { label: "Answered", value: "after 2 s" },
       { label: "Ended by", value: "the voice bot" },
       { label: "Voice bot", value: "a bot that is gone failed: the bot closed its connection" },
+      { label: "Translated", value: "for 42 s, ended: ws_closed" },
     ]);
+  });
+
+  it("shows a call that was never translated with no translation fact at all", () => {
+    expect(callFacts(record()).some((fact) => fact.label === "Translated")).toBe(false);
+    expect(callFacts(record({ translated_secs: 0, translation_end_reason: "refused" }))).toContainEqual({
+      label: "Translated",
+      value: "for 0 s, ended: refused",
+    });
   });
 });
 

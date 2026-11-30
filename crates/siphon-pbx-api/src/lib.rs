@@ -1528,11 +1528,19 @@ pub fn router(state: AppState) -> Router {
             routes::transcription::MAX_TRANSCRIPT_BYTES,
         ));
 
+    // What a translator reads about the call it holds a session for. Its own router for the reason the
+    // transcriber's is: outside `/api/v1`, outside the gate, authenticated by the translator's own secret.
+    let translation = Router::new().route(
+        "/translation/sessions/{token}",
+        get(routes::translation_session::brief),
+    );
+
     let mut top = Router::new()
         .nest("/api/v1", api)
         .merge(voice)
         .merge(cluster_calls_router())
         .merge(transcription)
+        .merge(translation)
         .merge(mcp)
         .merge(well_known)
         .merge(provisioning);

@@ -389,6 +389,13 @@ export function callFacts(call: CallRecord): CallFact[] {
   for (const bot of call.voice_bots ?? []) {
     facts.push({ label: "Voice bot", value: `${bot.name ?? "a bot that is gone"} ${botReportWords(bot.report)}` });
   }
+  if (call.translated_secs !== undefined) {
+    const length = duration(call.translated_secs * 1000);
+    facts.push({
+      label: "Translated",
+      value: call.translation_end_reason ? `for ${length}, ended: ${call.translation_end_reason}` : `for ${length}`,
+    });
+  }
   for (const participant of call.siprec?.participants ?? []) {
     facts.push({
       label: "Participant",

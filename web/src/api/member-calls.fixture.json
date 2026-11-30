@@ -104,6 +104,8 @@
     "siprec": null,
     "started_at": "2026-09-29T09:00:00Z",
     "trace": [],
+    "translated_secs": 42,
+    "translation_end_reason": "ws_closed",
     "trunk_id": null,
     "trunk_name": null,
     "voice_bots": [

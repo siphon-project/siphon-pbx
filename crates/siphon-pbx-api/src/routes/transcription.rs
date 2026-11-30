@@ -33,7 +33,7 @@ use crate::session::{Acting, ApiJson, Destroying};
 /// can be stored and far under anything that would matter to hold in memory. Over it is not a transcript.
 pub const MAX_TRANSCRIPT_BYTES: usize = 2 * 1024 * 1024;
 
-fn no_store() -> [(HeaderName, HeaderValue); 1] {
+pub(crate) fn no_store() -> [(HeaderName, HeaderValue); 1] {
     [(CACHE_CONTROL, HeaderValue::from_static("no-store"))]
 }
 
@@ -196,17 +196,17 @@ pub async fn remove(
 /// malformed body, an organisation with no transcriber, and a call the Call-ID names nothing for.
 /// Distinguishing them would hand a service a way to find out which tokens exist and which organisations
 /// are on this instance.
-fn nothing() -> Response {
+pub(crate) fn nothing() -> Response {
     StatusCode::NOT_FOUND.into_response()
 }
 
 /// Whether a request came from a page in a browser, which a transcriber's never does.
-fn from_a_browser(headers: &HeaderMap) -> bool {
+pub(crate) fn from_a_browser(headers: &HeaderMap) -> bool {
     headers.contains_key(axum::http::header::ORIGIN)
 }
 
 /// The bearer credential a request presents, if it presents one.
-fn bearer(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
