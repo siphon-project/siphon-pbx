@@ -10,7 +10,7 @@ import { Confirm } from "../components/Modal";
 import { Empty, Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
 import { useDirectory } from "../directory";
-import { callAge, callParty, callPlace, unreachableWords } from "../liveCalls";
+import { callAge, callParty, callPlace, canTranslate, translationLabel, translationRequest, unreachableWords } from "../liveCalls";
 import { navigate } from "../router";
 
 /** How often the list is read again, in milliseconds. */
@@ -71,6 +71,28 @@ export function LiveCalls({ member = false }: { member?: boolean }) {
     );
   };
 
+  const translate = (call: LiveCallView) => {
+    const on = translationRequest(call);
+    if (on === null) return;
+    api.calls.translateLive(call.id, on).then(
+      () => {
+        toast(on ? "The call is being translated" : "Translation was switched off");
+        load();
+      },
+      (error) => {
+        if (error instanceof ApiError && (error.status === 404 || error.status === 410)) {
+          toast("That call was already over");
+          load();
+          return;
+        }
+        // The server says why in plain words: no translator, a person with no spoken language, the call not
+        // being connected to a second party yet.
+        toastError(error);
+        load();
+      },
+    );
+  };
+
   const unreachable = list ? unreachableWords(list.unreachable_nodes) : null;
 
   return (
@@ -103,7 +125,7 @@ export function LiveCalls({ member = false }: { member?: boolean }) {
                   <th>Call</th>
                   {member ? null : <th>Flow</th>}
                   <th>With</th>
-                  <th style={{ width: 90 }} />
+                  <th style={{ width: list.translator_available ? 230 : 90 }} />
                 </tr>
               </thead>
               <tbody>
@@ -124,10 +146,24 @@ export function LiveCalls({ member = false }: { member?: boolean }) {
                     {member ? null : <td>{callPlace(call)}</td>}
                     <td>{callParty(call, directory)}</td>
                     <td>
-                      <button className="btn small" type="button" onClick={() => setEnding(call)}>
-                        <Icon name="hangup" size={13} strokeWidth={1.8} />
-                        End call
-                      </button>
+                      <span className="row" style={{ gap: 6, justifyContent: "flex-end" }}>
+                        {canTranslate(call, list.translator_available) ? (
+                          <button
+                            className={`btn small${call.translation === "on" ? " active" : ""}`}
+                            type="button"
+                            aria-pressed={call.translation === "on"}
+                            disabled={call.translation === "ending"}
+                            onClick={() => translate(call)}
+                          >
+                            <Icon name="translate" size={13} strokeWidth={1.8} />
+                            {translationLabel(call)}
+                          </button>
+                        ) : null}
+                        <button className="btn small" type="button" onClick={() => setEnding(call)}>
+                          <Icon name="hangup" size={13} strokeWidth={1.8} />
+                          End call
+                        </button>
+                      </span>
                     </td>
                   </tr>
                 ))}

@@ -1,7 +1,15 @@
 import { describe, expect, it } from "vitest";
 import fixture from "./api/live-calls.fixture.json";
 import type { LiveCallList, LiveCallView } from "./api/types";
-import { callAge, callParty, callPlace, unreachableWords } from "./liveCalls";
+import {
+  callAge,
+  callParty,
+  callPlace,
+  canTranslate,
+  translationLabel,
+  translationRequest,
+  unreachableWords,
+} from "./liveCalls";
 import type { Directory } from "./directory";
 
 // What the server really sent, written by the API's own test (`the_live_calls_are_the_shape_the_web_app_reads`).
@@ -53,6 +61,34 @@ describe("the live calls the server sends", () => {
     expect(callAge(ringing, started + 3_909_000)).toBe("1:05:09");
     // A clock a little behind the server's is not a negative age.
     expect(callAge(ringing, started - 5_000)).toBe("0:00");
+  });
+});
+
+describe("the translate toggle", () => {
+  it("is read from what the server sent: the connected call is being translated and the ringing one is not", () => {
+    expect(ringing.translation).toBe("off");
+    expect(connected.translation).toBe("on");
+    expect(sent.translator_available).toBe(false);
+  });
+
+  it("is offered only for a call connected to an extension, and only where there is a translator", () => {
+    expect(canTranslate(connected, true)).toBe(true);
+    // Each refusal beside the case that is offered: the same call with no translator, and a call nobody answered.
+    expect(canTranslate(connected, false)).toBe(false);
+    expect(canTranslate(ringing, true)).toBe(false);
+    expect(canTranslate({ ...connected, connected_to: null }, true)).toBe(false);
+  });
+
+  it("asks to switch on a call that is off, off one that is on, and nothing while one is ending", () => {
+    expect(translationRequest(ringing)).toBe(true);
+    expect(translationRequest(connected)).toBe(false);
+    expect(translationRequest({ ...connected, translation: "ending" })).toBeNull();
+  });
+
+  it("labels each state", () => {
+    expect(translationLabel(ringing)).toBe("Translate");
+    expect(translationLabel(connected)).toBe("Translating");
+    expect(translationLabel({ ...connected, translation: "ending" })).toBe("Stopping…");
   });
 });
 

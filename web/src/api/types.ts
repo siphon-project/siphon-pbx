@@ -1203,7 +1203,12 @@ export interface TrunkHealth {
 }
 
 /** What an API token may do. */
-export type ApiTokenScope = "flows:read" | "calls:originate" | "recordings:read" | "calls:web";
+export type ApiTokenScope =
+  | "flows:read"
+  | "calls:originate"
+  | "recordings:read"
+  | "calls:web"
+  | "calls:translate";
 
 /** An API token as the list shows it: never the token itself. */
 export interface ApiToken {
@@ -2581,7 +2586,7 @@ export interface CallRecord {
    *  as zero: a translation that was asked for and refused reads 0 with a `translation_end_reason`. */
   translated_secs?: number;
   /** Why the last translated stretch ended, as the media engine said it (`ws_closed`, `detached`,
-   *  `call_deleted`), or `refused` when the engine would not start it. Left out of a call never translated. */
+   *  `call_deleted`), `switched_off` when somebody switched it off, or `refused` when the engine would not start it. Left out of a call never translated. */
   translation_end_reason?: string;
 }
 
@@ -2631,12 +2636,20 @@ export interface LiveCallView {
   connected_to: string | null;
   started_at: string;
   answered_at: string | null;
+  /** Whether the two parties are being translated: `ending` while the media engine has not yet said a
+   *  switched-off split is over. */
+  translation: TranslationState;
 }
+
+/** Where a live call's translation stands. */
+export type TranslationState = "off" | "on" | "ending";
 
 /** The calls that are up, and the nodes that did not answer (so their calls may be missing). */
 export interface LiveCallList {
   calls: LiveCallView[];
   unreachable_nodes: string[];
+  /** Whether the organisation has a translator to switch a call to, its own or the operator's. */
+  translator_available: boolean;
 }
 
 /** A voice bot a call was handed to, and what it reported. */

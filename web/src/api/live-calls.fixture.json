@@ -18,7 +18,8 @@
         "201",
         "202"
       ],
-      "started_at": "2026-09-16T15:28:00Z"
+      "started_at": "2026-09-16T15:28:00Z",
+      "translation": "off"
     },
     {
       "answered_at": "2026-09-16T15:29:04Z",
@@ -35,8 +36,10 @@
       "id": "connected@example.invalid",
       "node": "siphon-pbx",
       "ringing": [],
-      "started_at": "2026-09-16T15:29:00Z"
+      "started_at": "2026-09-16T15:29:00Z",
+      "translation": "on"
     }
   ],
+  "translator_available": false,
   "unreachable_nodes": []
 }

@@ -1112,6 +1112,11 @@ export const api = {
     live: () => get<LiveCallList>("/calls/live"),
     /** End a call that is up, by its SIP Call-ID. Answered once the call's own actor has hung it up. */
     endLive: (callId: string) => post<null>(`/calls/live/${segment(callId)}/hang-up`),
+    /** Switch a live call's translation on or off. Answered once the media engine has accepted the split or
+     *  taken it down; refused with 409 when the call is not connected two-party (or is already in that state,
+     *  or the engine said no) and 422 when the organisation has no translator or a party has no spoken language. */
+    translateLive: (callId: string, on: boolean) =>
+      on ? post<null>(`/calls/live/${segment(callId)}/translation`) : remove(`/calls/live/${segment(callId)}/translation`),
     /** Hold a call: nothing about it is deleted by age until it is released. */
     hold: (id: string) => put<CallHold>(`/calls/${segment(id)}/legal-hold`, {}),
     /** Release a hold the organisation placed. Refused (409) for one the operator placed. */

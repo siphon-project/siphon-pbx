@@ -8,12 +8,14 @@ describe("TOKEN_SCOPES", () => {
       "calls:originate",
       "recordings:read",
       "calls:web",
+      "calls:translate",
     ]);
     expect(TOKEN_SCOPES.map((each) => scopeSummary(each.scope))).toEqual([
       "reads flows",
       "places calls",
       "reads recordings",
       "asks for web-call tokens",
+      "switches call translation",
     ]);
   });
 });

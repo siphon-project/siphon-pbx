@@ -35,6 +35,38 @@ export function callAge(call: LiveCallView, now: number = Date.now()): string {
   return hours ? `${hours}:${String(minutes).padStart(2, "0")}:${seconds}` : `${minutes}:${seconds}`;
 }
 
+/** Whether the page offers a translate toggle for the call: the organisation has a translator and the call is
+ *  connected to one of its extensions, which is where there are two parties to translate between. The server
+ *  still decides (a party with no spoken language is refused with the reason). */
+export function canTranslate(call: LiveCallView, translatorAvailable: boolean): boolean {
+  return translatorAvailable && call.connected_to !== null;
+}
+
+/** What pressing the toggle asks for: switching translation on for a call that is not translated, off for one
+ *  that is, and nothing while a switched-off split is still being taken down. */
+export function translationRequest(call: LiveCallView): boolean | null {
+  switch (call.translation) {
+    case "off":
+      return true;
+    case "on":
+      return false;
+    case "ending":
+      return null;
+  }
+}
+
+/** The toggle's label for the call's translation state. */
+export function translationLabel(call: LiveCallView): string {
+  switch (call.translation) {
+    case "off":
+      return "Translate";
+    case "on":
+      return "Translating";
+    case "ending":
+      return "Stopping…";
+  }
+}
+
 /** What the page says when some node could not be asked, so its calls may be missing. */
 export function unreachableWords(nodes: string[]): string | null {
   if (nodes.length === 0) return null;
