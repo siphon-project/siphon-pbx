@@ -660,7 +660,7 @@
     },
     "Translate": {
       "type": "object",
-      "description": "Translate the call between its two parties, from the moment it connects: a bot sits between them and each hears only its translation. The call carries straight on and the translation takes effect once a ring, a queue or a dial after this step connects. This step is the consent. Cannot be published yet: it runs in the simulator only in this release. Output ports: next, failed.",
+      "description": "Translate the call between its two parties, from the moment it connects: a bot sits between them and each hears only its translation. The call carries straight on and the translation takes effect once a ring, a queue or a dial after this step connects. This step is the consent. Output ports: next, failed.",
       "required": ["type", "caller_language", "callee_language"],
       "additionalProperties": false,
       "properties": {

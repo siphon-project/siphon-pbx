@@ -147,10 +147,6 @@ pub enum IssueCode {
     /// A Translate step's callee language is fixed and is the caller's own, so there is nothing to
     /// translate.
     SameTranslationLanguage,
-    /// The flow holds a Translate step, which runs in the simulator only in this release. An error, so
-    /// the flow can be drawn, saved and simulated but not published or made live: nothing live can
-    /// reach a step the live path cannot carry out.
-    TranslateNotYetLive,
     QueuePositionIsNotSpoken,
     /// A voice block narrows its bot to a transfer destination the organisation does not list.
     UnknownTransferDestination,
@@ -734,14 +730,6 @@ fn check_translate_steps(
                     .to_owned(),
             );
         }
-        validation.error(
-            IssueCode::TranslateNotYetLive,
-            Some(&node.id),
-            None,
-            "translation runs in the simulator only in this release: a flow with a Translate step \
-             can be drawn and simulated but cannot be published yet"
-                .to_owned(),
-        );
     }
 }
 

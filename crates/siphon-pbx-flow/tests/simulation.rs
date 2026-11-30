@@ -10553,19 +10553,16 @@ fn translate_to_fixed(caller: &str, callee: &str) -> Block {
     })
 }
 
-/// Finish a flow holding a Translate step. The validator refuses to publish one in this release, so this
-/// asserts that is the **only** thing wrong with it: the rest of the flow is held to the same bar as any
-/// other test flow.
+/// Finish a flow holding a Translate step, held to the same bar as any other test flow: it validates.
 fn finish_with_a_translate_step(build: &mut Build) -> Arc<Flow> {
     let flow = build.finish_without_validating();
     let validation = validate(&flow, &directory());
     assert!(
-        validation
+        !validation
             .issues
             .iter()
-            .filter(|issue| issue.severity == Severity::Error)
-            .all(|issue| issue.code == IssueCode::TranslateNotYetLive),
-        "test flow must validate apart from not being publishable yet: {:#?}",
+            .any(|issue| issue.severity == Severity::Error),
+        "test flow must validate: {:#?}",
         validation.issues
     );
     Arc::new(flow)
@@ -10855,15 +10852,12 @@ fn a_dial_out_connects_after_a_translate() {
     );
 }
 
-fn errors_other_than_not_yet_live(
-    validation: &siphon_pbx_flow::validate::Validation,
-) -> Vec<IssueCode> {
+fn errors_of(validation: &siphon_pbx_flow::validate::Validation) -> Vec<IssueCode> {
     validation
         .issues
         .iter()
         .filter(|issue| issue.severity == Severity::Error)
         .map(|issue| issue.code)
-        .filter(|code| *code != IssueCode::TranslateNotYetLive)
         .collect()
 }
 
@@ -10922,7 +10916,7 @@ fn a_voice_block_on_the_translate_steps_failed_port_is_allowed() {
         let flow = translate_and_a_bot(bot, port::FAILED);
         let validation = validate(&flow, &with_trunk());
         assert_eq!(
-            errors_other_than_not_yet_live(&validation),
+            errors_of(&validation),
             Vec::<IssueCode>::new(),
             "{name}: {:#?}",
             validation.issues
@@ -10945,7 +10939,7 @@ fn a_voice_block_before_a_translate_is_allowed() {
     let flow = build.finish_without_validating();
     let validation = validate(&flow, &with_trunk());
     assert_eq!(
-        errors_other_than_not_yet_live(&validation),
+        errors_of(&validation),
         Vec::<IssueCode>::new(),
         "{:#?}",
         validation.issues
@@ -11021,7 +11015,7 @@ fn a_translate_that_can_reach_a_ring_a_queue_a_dial_out_or_a_divert_translates_s
             .wire("greeting", port::NEXT, "connect");
         let validation = validate(&build.finish_without_validating(), &with_trunk());
         assert_eq!(
-            errors_other_than_not_yet_live(&validation),
+            errors_of(&validation),
             Vec::<IssueCode>::new(),
             "{name}: {:#?}",
             validation.issues
@@ -11059,7 +11053,7 @@ fn a_fixed_callee_language_that_is_the_callers_own_is_refused() {
             .wire("translate", port::NEXT, "desk");
         let validation = validate(&build.finish_without_validating(), &with_trunk());
         assert_eq!(
-            errors_other_than_not_yet_live(&validation),
+            errors_of(&validation),
             Vec::<IssueCode>::new(),
             "{caller} to {callee}: {:#?}",
             validation.issues
@@ -11067,11 +11061,12 @@ fn a_fixed_callee_language_that_is_the_callers_own_is_refused() {
     }
 }
 
-/// A flow with a Translate step simulates (every test above runs one) and validates apart from one
-/// thing: publishing it is refused, because the live call path cannot carry the step out yet. The same
-/// flow without the step publishes, so the refusal is the step's and not the flow's.
+/// A flow with a Translate step that connects a second party publishes; the same step with nothing after it
+/// that connects anybody is refused, so the first half is the step being allowed and not the validator
+/// being silent about it.
 #[test]
-fn a_flow_with_a_translate_step_is_refused_publishing_and_the_same_flow_without_it_publishes() {
+fn a_flow_with_a_translate_step_publishes_when_it_connects_somebody_and_is_refused_when_it_does_not()
+ {
     let mut with_step = Build::new();
     with_step
         .node("translate", translate_to_the_answering_user())
@@ -11079,27 +11074,19 @@ fn a_flow_with_a_translate_step_is_refused_publishing_and_the_same_flow_without_
         .wire("in", port::NEXT, "translate")
         .wire("translate", port::NEXT, "desk");
     let validation = validate(&with_step.finish_without_validating(), &with_trunk());
-    let refusals: Vec<&str> = validation
-        .with_code(IssueCode::TranslateNotYetLive)
-        .map(|issue| issue.message.as_str())
-        .collect();
-    assert_eq!(refusals.len(), 1, "{:#?}", validation.issues);
-    assert!(refusals[0].contains("simulator only"), "{}", refusals[0]);
+    assert!(validation.is_publishable(), "{:#?}", validation.issues);
+    assert_eq!(errors_of(&validation), Vec::<IssueCode>::new());
+
+    let mut nobody = Build::new();
+    nobody
+        .node("translate", translate_to_the_answering_user())
+        .node("bye", Block::HangUp)
+        .wire("in", port::NEXT, "translate")
+        .wire("translate", port::NEXT, "bye");
+    let validation = validate(&nobody.finish_without_validating(), &with_trunk());
     assert!(!validation.is_publishable());
     assert_eq!(
-        errors_other_than_not_yet_live(&validation),
-        Vec::<IssueCode>::new(),
-        "it is the only thing wrong with the flow"
-    );
-
-    let mut without_step = Build::new();
-    without_step
-        .node("desk", ring_block("201", 20))
-        .wire("in", port::NEXT, "desk");
-    let validation = validate(&without_step.finish_without_validating(), &with_trunk());
-    assert!(validation.is_publishable(), "{:#?}", validation.issues);
-    assert_eq!(
-        validation.with_code(IssueCode::TranslateNotYetLive).count(),
-        0
+        validation.with_code(IssueCode::TranslatesNothing).count(),
+        1
     );
 }
