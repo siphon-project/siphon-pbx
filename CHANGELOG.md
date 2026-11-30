@@ -67,7 +67,7 @@ All notable changes to siphon-pbx are documented here. The format follows
   settled when the dial is answered, from the user who answered. The split is started again after every re-bridge,
   such as a transfer. A translator that stops or fails leaves both parties isolated and the call silent, so the PBX
   stops the split at once and the call carries on untranslated; if that cannot be sent the call is ended with a cause.
-  The call record gains `translated_secs` and `translation_end_reason` (migration 0125), shown on the call. The step
+  The call record gains `translated_secs` and `translation_end_reason` (migration 0126), shown on the call. The step
   now publishes (`translate_not_yet_live` is gone), and an organisation with no translator takes `failed` and
   connects direct. The telephony end to end covers a translated call, a translator that hangs up mid-call, and the
   same flow for an organisation with none.
