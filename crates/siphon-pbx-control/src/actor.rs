@@ -1215,6 +1215,7 @@ pub(crate) async fn run_flow(
         answered: false,
         answered_at: None,
         bridged: false,
+        transferred_to: None,
         ended_as_reported: None,
         bot_had_the_last_word: false,
         anchored: false,
@@ -1813,6 +1814,10 @@ struct Calling<'a> {
     /// the call one of two parties' rather than certainly the caller's. Never goes back to false: a bridge
     /// that forms ends with the call.
     bridged: bool,
+    /// The extension a transfer handed the caller to, once one has. A transfer's leg is placed by siphon-sip
+    /// and is not one of this call's branches, so [`Legs::answered_extension`] still names the phone that
+    /// transferred; this is what names the party the caller is talking to now.
+    transferred_to: Option<String>,
     /// Who siphon-sip's own end of the call says ended it, read from the `StasisEnd` this actor received.
     /// `None` while the call ends some other way, which is the flow's own hang-up.
     ended_as_reported: Option<EndedBy>,
@@ -2976,7 +2981,14 @@ impl Calling<'_> {
             .accept_refer_to_aor(aor.clone(), presented)
             .await
         {
-            Ok(()) => None,
+            Ok(()) => {
+                // When the caller is the party that stays, the extension is who they are now talking to, which
+                // is what a translated call's brief has to name once the pair is split again.
+                if !self.caller_number.is_empty() && survivor.0 == self.caller_number {
+                    self.transferred_to = Some(extension.as_str().to_owned());
+                }
+                None
+            }
             Err(error) => {
                 tracing::info!(
                     sip_call_id = self.sip_call_id,
@@ -6479,7 +6491,10 @@ impl Calling<'_> {
         let Some(translation) = &self.translation else {
             return;
         };
-        let number = self.legs.answered_extension().map(str::to_owned);
+        let number = self
+            .transferred_to
+            .clone()
+            .or_else(|| self.legs.answered_extension().map(str::to_owned));
         let holder = match &number {
             Some(number) => match services
                 .translation
@@ -14101,6 +14116,48 @@ pub(crate) mod tests {
         )
         .await;
         assert_eq!(plain.records[0].details.translation, None);
+    }
+
+    /// After a transfer the caller is talking to somebody else, and the translator's brief has to say so: the
+    /// phone that transferred is still the leg that answered, so the callee is read from where the caller was
+    /// handed. Both halves, so a brief that never moved off the first phone fails the second.
+    #[tokio::test(start_paused = true)]
+    async fn after_a_transfer_the_translator_is_told_who_the_caller_is_talking_to_now() {
+        let answering_user = siphon_pbx_flow::model::CalleeLanguage::AnsweringUser {
+            fallback: "en".parse().expect("language"),
+        };
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(translate_then_ring(&["201"], answering_user)))
+                .placed_by("201"),
+            handover(Some(NUMBER)),
+            Plan {
+                holders: vec![
+                    ("201", "Dana Example", Some("fr")),
+                    ("202", "Eli Example", Some("de")),
+                ],
+                ..translated_call(vec![
+                    the_conversation_is_split(),
+                    pressed_transfer_from_the_leg("leg-1", "sip:202@office.test"),
+                    the_split_ended("detached", false),
+                    CallInput::MediaSessionReplaced { anchored: false },
+                    the_conversation_is_split(),
+                ])
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let languages: Vec<(&str, Option<&str>)> = finished
+            .translation
+            .callees
+            .iter()
+            .map(|callee| (callee.language.as_str(), callee.number.as_deref()))
+            .collect();
+        assert_eq!(
+            languages,
+            vec![("fr", Some("201")), ("de", Some("202"))],
+            "{:?}",
+            finished.verbs
+        );
     }
 
     /// A split the engine refuses leaves the parties talking directly, loudly, and on the record as refused.
