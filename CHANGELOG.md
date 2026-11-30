@@ -17,6 +17,9 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **`operator-create` pulls the released image like every other one-shot.** It named the local tag and carried its own build
+  section, so the first step of the documented bootstrap built siphon-pbx from source on a host that runs released images.
+  The build layer now builds it alongside the others.
 - **A console page with a long table scrolls instead of cutting its rows off.** On a page laid out as a stack (the AI providers page with five providers at 1080 px, and every other page of stacked cards), a table card shrank to the window height and clipped the rows past the fold. The children of a stacked page now keep their height and the page scrolls.
 - **An upgrade's `docker compose up` loads the new proxy render into the running Caddy.** init-proxy only wrote the
   file, and an upgrade recreates it while Caddy keeps running, so the old configuration stayed live (the WebSocket

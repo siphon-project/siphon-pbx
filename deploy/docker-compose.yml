@@ -378,10 +378,7 @@ services:
   # audit log against the account itself, as the console records the first operator's.
   operator-create:
     logging: *logging
-    build:
-      context: ..
-      dockerfile: Dockerfile
-    image: siphon-pbx:local
+    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.0}
     user: "0:0"
     profiles: ["operator-create"]
     command:

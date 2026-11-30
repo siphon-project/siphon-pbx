@@ -173,6 +173,13 @@ class Layers(unittest.TestCase):
                 self.assertIn("siphon-pbx", ours)
                 for name, service in ours.items():
                     self.assertNotIn("build", service, f"{name} builds instead of pulling")
+                # Selecting by the published image alone misses a one-shot that names the local tag
+                # instead (operator-create once did, so step 1 of the bootstrap built from source on a host
+                # that runs released images). Nothing in the base files may run the local tag at all.
+                local = sorted(
+                    name for name, service in project["services"].items() if service.get("image") == "siphon-pbx:local"
+                )
+                self.assertEqual(local, [], f"these run the local tag without the build layers: {local}")
 
     def test_the_build_layers_build_every_service_that_runs_the_pbx_image_and_nothing_else(self):
         # The positive control for the test above: the same services, with the build layers, do build, and

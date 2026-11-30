@@ -57,6 +57,11 @@ services:
       dockerfile: Dockerfile
     image: siphon-pbx:local
 
+  operator-create:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: siphon-pbx:local
   operator-token:
     build:
       context: ..
