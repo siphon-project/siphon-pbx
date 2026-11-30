@@ -23,6 +23,11 @@ pub(super) struct TranslationCall {
     /// The SIP Call-ID of the party the caller is connected to now, from siphon-sip's own events: the dial's
     /// answered branch, and after a transfer the leg that took the transferor's place.
     connected_leg: Option<String>,
+    /// The split running now, as the engine named it. `None` while none is.
+    current_stream: Option<String>,
+    /// The split most recently closed here. An end for it that arrives later is the engine catching up, and
+    /// must not touch whatever replaced it.
+    last_closed_stream: Option<String>,
 }
 
 impl Calling<'_> {
@@ -110,6 +115,8 @@ impl Calling<'_> {
             secs: 0,
             end_reason: None,
             connected_leg: None,
+            current_stream: None,
+            last_closed_stream: None,
         });
         tracing::info!(
             sip_call_id = self.sip_call_id,
@@ -231,6 +238,7 @@ impl Calling<'_> {
         };
         translation.stretch_started = Some(services.clock.now());
         translation.end_reason = None;
+        translation.current_stream = Some(stream_id.to_owned());
         let own = self.sip_call_id;
         let mut mapping: Vec<siphon_pbx_core::translation_sessions::Channel> = channels
             .iter()
@@ -321,16 +329,35 @@ impl Calling<'_> {
     /// (`Some(event)` for the flow, which ends it); a call that is already gone needs nothing.
     pub(super) async fn translation_ended(
         &mut self,
+        stream_id: &str,
         reason: &str,
         isolated: bool,
         services: &Services,
     ) -> Option<Event> {
         let now = services.clock.now();
         if let Some(translation) = &mut self.translation {
+            // **An end is matched to the split it ends.** A transfer deletes the engine call the split was on,
+            // and its end can reach this call after the next split has started (or, when siphon-sip loses its
+            // own race, never). An end for a split already closed here, or for one that is not the current
+            // one, says nothing about the current split: it must not end, detach or recount it.
+            let is_current = translation.current_stream.as_deref() == Some(stream_id);
+            let stale = !is_current
+                && (translation.last_closed_stream.as_deref() == Some(stream_id)
+                    || translation.current_stream.is_some());
+            if stale {
+                tracing::info!(
+                    sip_call_id = self.sip_call_id,
+                    stream_id,
+                    reason,
+                    "a split that was already replaced ended; the call's current split is untouched"
+                );
+                return None;
+            }
             if let Some(started) = translation.stretch_started.take() {
                 translation.secs += now.duration_since(started).as_secs().max(0);
             }
             translation.end_reason = Some(reason.to_owned());
+            translation.last_closed_stream = translation.current_stream.take();
         }
         if let Some(intent) = &mut self.media.translation {
             intent.attached = false;
@@ -421,10 +448,23 @@ impl Calling<'_> {
         if self.media.translation.is_none() {
             return;
         }
+        let now = services.clock.now();
         if let Some(translation) = &mut self.translation {
             translation.connected_leg = Some(target_sip_call_id)
                 .filter(|id| !id.is_empty())
                 .map(str::to_owned);
+            // A transfer replaces the leg, which deletes the engine call the split was on. If its end never
+            // arrived the split is closed here: its seconds count up to now, its reason is `call_deleted`, and
+            // **nothing is detached**, because the engine call is gone and a detach would fail, which hangs
+            // the call up.
+            if let Some(started) = translation.stretch_started.take() {
+                translation.secs += now.duration_since(started).as_secs().max(0);
+                translation.end_reason = Some("call_deleted".to_owned());
+                translation.last_closed_stream = translation.current_stream.take();
+                if let Some(intent) = &mut self.media.translation {
+                    intent.attached = false;
+                }
+            }
         }
         self.prepare_the_translation(services).await;
         match self.media.start_split(self.control).await {

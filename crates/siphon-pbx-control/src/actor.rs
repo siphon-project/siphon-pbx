@@ -245,6 +245,9 @@ pub enum CallInput {
     /// `detached` and `call_deleted` the parties are still cut off from each other and the call is silent
     /// until the split is stopped, which is the actor's to do at once.
     TranslationEnded {
+        /// The split this ended, as `TranslationStarted` named it. A transfer replaces the engine call, so an
+        /// end can arrive for a split that is no longer the call's current one, after the next has started.
+        stream_id: String,
         /// The engine's own reason, verbatim: `detached`, `ws_closed`, `ws_stopped`, `ws_error`,
         /// `call_deleted`, `renegotiated` or `restored`.
         reason: String,
@@ -1521,8 +1524,8 @@ pub(crate) async fn run_flow(
                     // detach before anything else is read. Only a detach that cannot be sent reaches the
                     // flow, as the failure that ends the call with a cause rather than leaving a line
                     // that is open and silent.
-                    Some(CallInput::TranslationEnded { ref reason, isolated }) => {
-                        match calling.translation_ended(reason, isolated, services).await {
+                    Some(CallInput::TranslationEnded { ref stream_id, ref reason, isolated }) => {
+                        match calling.translation_ended(stream_id, reason, isolated, services).await {
                             Some(event) => event,
                             None => continue,
                         }
@@ -13429,7 +13432,12 @@ pub(crate) mod tests {
     }
 
     fn the_split_ended(reason: &str, isolated: bool) -> CallInput {
+        the_split_ended_for("split-1", reason, isolated)
+    }
+
+    fn the_split_ended_for(stream_id: &str, reason: &str, isolated: bool) -> CallInput {
         CallInput::TranslationEnded {
+            stream_id: stream_id.to_owned(),
             reason: reason.to_owned(),
             isolated,
         }
@@ -14033,6 +14041,112 @@ pub(crate) mod tests {
         assert_eq!(
             second[1].sip_call_id.as_deref(),
             Some("target-leg@example.invalid")
+        );
+    }
+
+    /// A transfer deletes the engine call the split was on, so its end can arrive after the next split has
+    /// started. That late end belongs to the first split: it must not end, detach or recount the second. The
+    /// control is the same end for the stream that is current, which does end it.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_end_of_a_replaced_split_leaves_the_current_split_alone() {
+        let second = |stream: &str| match the_conversation_is_split() {
+            CallInput::TranslationStarted { channels, .. } => CallInput::TranslationStarted {
+                stream_id: stream.to_owned(),
+                channels,
+            },
+            other => other,
+        };
+        let run = |ended_stream: &'static str| {
+            let second = second("split-2");
+            async move {
+                run_call_with(
+                    FakeResolver::new(Lookup::Live(translate_then_ring(&["201"], dutch())))
+                        .placed_by("201"),
+                    handover(Some(NUMBER)),
+                    translated_call(vec![
+                        the_conversation_is_split(),
+                        pressed_transfer_from_the_leg("leg-1", "sip:202@office.test"),
+                        CallInput::PeerReplaced {
+                            target_sip_call_id: "target-leg@example.invalid".to_owned(),
+                        },
+                        second,
+                        the_split_ended_for(ended_stream, "ws_closed", true),
+                    ]),
+                    FakeHistory::default(),
+                )
+                .await
+            }
+        };
+        let late = run("split-1").await;
+        assert!(
+            !late.verbs.contains(&Verb::DetachSplit),
+            "the first split's late end must not detach the second: {:?}",
+            late.verbs
+        );
+        let record = late.records[0]
+            .details
+            .translation
+            .clone()
+            .expect("translated");
+        assert_eq!(
+            record.end_reason.as_deref(),
+            Some("call_ended"),
+            "the second split was still running when the call ended: {record:?}"
+        );
+
+        let current = run("split-2").await;
+        assert!(
+            matches!(
+                splits(&current).as_slice(),
+                [
+                    Verb::AttachSplit(..),
+                    Verb::AttachSplit(..),
+                    Verb::DetachSplit
+                ]
+            ),
+            "{:?}",
+            current.verbs
+        );
+    }
+
+    /// When the first split's end never arrives (siphon-sip can lose it) a transfer's `PeerReplaced` closes
+    /// its bookkeeping: counted up to the replacement, ended `call_deleted`, and **not detached**, because the
+    /// engine call is gone and a detach would fail and hang the call up.
+    #[tokio::test(start_paused = true)]
+    async fn a_split_whose_end_never_arrived_is_closed_at_the_replacement_without_a_detach() {
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(translate_then_ring(&["201"], dutch())))
+                .placed_by("201"),
+            handover(Some(NUMBER)),
+            Plan {
+                // A detach would fail, as it does against an engine call that no longer exists.
+                detach_split: Some(VerbError::Gone),
+                ..translated_call(vec![
+                    the_conversation_is_split(),
+                    pressed_transfer_from_the_leg("leg-1", "sip:202@office.test"),
+                    CallInput::PeerReplaced {
+                        target_sip_call_id: "target-leg@example.invalid".to_owned(),
+                    },
+                ])
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(
+            matches!(
+                splits(&finished).as_slice(),
+                [Verb::AttachSplit(..), Verb::AttachSplit(..)]
+            ),
+            "no detach for a split whose engine call is gone: {:?}",
+            finished.verbs
+        );
+        assert!(
+            !finished
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::Hangup | Verb::HangupWithReason(_))),
+            "{:?}",
+            finished.verbs
         );
     }
 

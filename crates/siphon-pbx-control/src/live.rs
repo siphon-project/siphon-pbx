@@ -1117,6 +1117,7 @@ pub(crate) fn input_for(event: &CallEvent, channel: &str) -> Option<CallInput> {
         SipEvent::WsSplitEnded => event
             .ws_split_ended()
             .map(|split| CallInput::TranslationEnded {
+                stream_id: split.stream_id,
                 reason: split.reason,
                 isolated: split.isolated,
             }),
@@ -3653,6 +3654,7 @@ mod tests {
             assert_eq!(
                 input_for(&ended, "channel-1"),
                 Some(CallInput::TranslationEnded {
+                    stream_id: "split-pair-1".to_owned(),
                     reason: reason.to_owned(),
                     isolated,
                 })

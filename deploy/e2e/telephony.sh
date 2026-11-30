@@ -8796,8 +8796,8 @@ if step 3 "a translated call is transferred: the split ends detached and is star
 #
 # The shape is the step above with a Translate step in front of the ring: a carrier caller that stays, a
 # transferor the flow rings and which REFERs, and a target. The call is split when the transferor answers;
-# the transfer re-bridges the caller onto the target, siphon-sip detaches the split first (`detached`, which
-# leaves nobody isolated, so nothing of ours stops it), and the split has to be asked for again on the new
+# the transfer replaces the leg and so deletes the engine call the split was on (the split ends `CallDeleted`,
+# which leaves nobody isolated, so nothing of ours stops it), and the split has to be asked for again on the new
 # pairing. The assertions that matter are the second connection and what its brief says: the channel that was
 # the transferor's leg is now another Call-ID, and it is the target's.
 cp "$here/stub_translator.py" "$work/scenarios/stub_translator.py"
@@ -8867,7 +8867,7 @@ target_container="$(docker run --detach $(sipp_network) \
 call_id="e2e-translated-transfer-$run@example.invalid"
 splits_before="$(logged siphon-pbx "the media engine split the call")"
 handed_before="$(logged siphon-pbx "its two parties are handed to the translator")"
-detached_before="$(logged siphon-pbx "the translation ended and the parties can hear each other")"
+translated_transfer_engine_lines="$(engine_log | wc -l)"
 if ! docker run --rm $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
   -sf /scenarios/invite_transferred_uac.xml \
@@ -8921,8 +8921,16 @@ $(jq -c '[.streams[].brief.callee]' <<<"$transfer_saw")"
   fail "siphon-pbx did not report the engine splitting the call twice"
 [ "$(($(logged siphon-pbx "its two parties are handed to the translator") - handed_before))" -ge 2 ] ||
   fail "siphon-pbx did not report handing the parties to the translator again after the transfer"
-[ "$(logged siphon-pbx "the translation ended and the parties can hear each other")" -gt "$detached_before" ] ||
-  fail "siphon-pbx did not record the first split ending detached"
+# **The engine's own word that nobody was left isolated.** A REFER transfer replaces the leg, which deletes the
+# engine call the first split was on, so that split ends `CallDeleted` (not `detached`, which this step first
+# assumed), and the second split is attached on a different engine call. Read from siphon-rtp's log and not
+# from siphon-pbx's, whose delivery of that first end is not guaranteed: siphon-sip routes it by the engine
+# call id, which can already be released when the end is published.
+transfer_split_lines="$(engine_log | tail -n +"$((translated_transfer_engine_lines + 1))" | grep -F "ws split" || true)"
+printf '%s\n' "$transfer_split_lines" | grep -F "ws split ended" | grep -qF "reason=CallDeleted" ||
+  fail "the engine did not end the first split because its call was deleted: $transfer_split_lines"
+[ "$(printf '%s\n' "$transfer_split_lines" | grep -o 'call_id="[^"]*"' | sort -u | grep -c "")" -ge 2 ] ||
+  fail "the second split was not attached on a different engine call: $transfer_split_lines"
 translated_transfer_record="$(call_record "$call_id")"
 jq -e --arg flow "$translated_transfer_flow" --arg from "$translated_from" \
   '.flow_id == $flow and .final_code == 200
