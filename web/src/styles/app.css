@@ -1625,6 +1625,13 @@ a.account-action:hover {
   padding: 18px 22px 40px;
 }
 
+/* `.page` is the scroll container and `.stack` makes it a flex column. A flex item's automatic minimum height is
+   its content, except when it clips (`overflow: hidden`, as `.table-card` does), where it is 0, so the item
+   shrank to the viewport and cut its own rows off. Children keep their natural height and the page scrolls. */
+.page.stack > * {
+  flex-shrink: 0;
+}
+
 .split {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 380px;
