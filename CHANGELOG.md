@@ -59,7 +59,18 @@ All notable changes to siphon-pbx are documented here. The format follows
   browser SIP connection. The server judges each entry (`https://host[:port]`, `http://` for localhost only) and its
   refusal is shown as it words it; an empty list is described as
   enforcing nothing.
-
+- **A Translate step translates a live call.** When the second party connects, the media engine splits the call to the
+  organisation's translator over one duplex stereo socket (channel 0 the caller, channel 1 the party reached), and each
+  party hears only what the translator sends for them. The translator reads its brief from
+  `GET /translation/sessions/{token}` with its own secret: the call, both parties (role, name, number, language,
+  Call-ID) and which of them is on which channel, which the brief waits up to two seconds for. The callee's language is
+  settled when the dial is answered, from the user who answered. The split is started again after every re-bridge,
+  such as a transfer. A translator that stops or fails leaves both parties isolated and the call silent, so the PBX
+  stops the split at once and the call carries on untranslated; if that cannot be sent the call is ended with a cause.
+  The call record gains `translated_secs` and `translation_end_reason` (migration 0125), shown on the call. The step
+  now publishes (`translate_not_yet_live` is gone), and an organisation with no translator takes `failed` and
+  connects direct. The telephony end to end covers a translated call, a translator that hangs up mid-call, and the
+  same flow for an organisation with none.
 - **A web call that names no flow and no number enters the organisation's default flow.** `POST /web-calls` (and the
   operator's form) resolves the flow siphon-pbx made from the default flow for the organisation, at its live version,
   when the token is asked for, and pins its id in the token, so a later change of the default leaves issued tokens
