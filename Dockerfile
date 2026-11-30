@@ -9,7 +9,7 @@ RUN npm ci --ignore-scripts --no-audit --no-fund
 COPY web/ ./
 RUN npm run build
 
-FROM rust:1.98.1-bookworm AS build
+FROM rust:1.99.1-bookworm AS build
 WORKDIR /src
 # Fetch dependencies against the lockfile first, so a source-only change reuses this layer.
 COPY Cargo.toml Cargo.lock rust-toolchain.toml clippy.toml ./
