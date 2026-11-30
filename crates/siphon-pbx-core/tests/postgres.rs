@@ -42198,6 +42198,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
     expected.insert("tenant_retention".to_owned(), 0);
     expected.insert("storage_measurements".to_owned(), 0);
     expected.insert("deployment_default_flow_template".to_owned(), 0);
+    expected.insert("translation_sessions".to_owned(), 0);
     expected.insert("translators".to_owned(), 0);
     expected.insert("deployment_translator".to_owned(), 0);
     expected.insert("simservs_rules".to_owned(), 0);
