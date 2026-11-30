@@ -145,6 +145,20 @@ impl Legs {
             .and_then(|leg| leg.extension_number.as_deref())
     }
 
+    /// The SIP Call-ID of the leg that answered, when one has: the dialog siphon-sip made for the party the
+    /// caller was connected to, as its `DialBranch` named it.
+    pub fn answered_sip_call_id(&self) -> Option<&str> {
+        self.order
+            .iter()
+            .filter_map(|leg_id| self.legs.get(leg_id))
+            .find(|leg| {
+                leg.ended
+                    .as_ref()
+                    .is_some_and(|ended| ended.outcome == LegOutcome::Answered)
+            })
+            .map(|leg| leg.sip_call_id.as_str())
+    }
+
     /// The address-of-record of the leg that answered, when one has.
     pub fn answered_aor(&self) -> Option<&str> {
         self.order

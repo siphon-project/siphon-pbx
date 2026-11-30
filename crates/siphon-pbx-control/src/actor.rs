@@ -229,7 +229,10 @@ pub enum CallInput {
     /// A leg of the call was replaced and the new party is bridged: a REFER-driven transfer completing.
     /// siphon-sip publishes this and **no** `ChannelBridged` for it, and it detaches a split before it
     /// re-bridges, so it is what says the translator has to be asked for again.
-    PeerReplaced,
+    PeerReplaced {
+        /// The SIP Call-ID of the leg that took the replaced party's place.
+        target_sip_call_id: String,
+    },
     /// The media engine has the translator's socket open and has split the call: both parties now speak to
     /// and hear only the translator. Not a flow event: the flow was told the translation started when the
     /// verb was accepted.
@@ -1503,8 +1506,10 @@ pub(crate) async fn run_flow(
                     // translated. Not a flow event.
                     // A transfer completed and the survivor is bridged to somebody new. Nothing for the flow:
                     // what it means for the call is that a split siphon-sip took down has to be asked for again.
-                    Some(CallInput::PeerReplaced) => {
-                        calling.start_the_split_after_a_replacement(services).await;
+                    Some(CallInput::PeerReplaced { ref target_sip_call_id }) => {
+                        calling
+                            .start_the_split_after_a_replacement(target_sip_call_id, services)
+                            .await;
                         continue;
                     }
                     Some(CallInput::TranslationStarted { ref stream_id, ref channels }) => {
@@ -8126,7 +8131,7 @@ impl Calling<'_> {
             // The same for a translation: its start and end are handled where they arrive, and an end
             // that leaves the call isolated is acted on there, never by the flow.
             Some(
-                CallInput::PeerReplaced
+                CallInput::PeerReplaced { .. }
                 | CallInput::TranslationStarted { .. }
                 | CallInput::TranslationEnded { .. },
             ) => Event::CommandFailed {
@@ -13405,6 +13410,24 @@ pub(crate) mod tests {
         }
     }
 
+    /// The split as siphon-sip 1.21.0 reports it for a dial that connects a caller nothing had answered: the
+    /// answerer's Call-ID is null (it fills it only for a bridged pair).
+    fn the_conversation_is_split_with_no_answerer_named() -> CallInput {
+        match the_conversation_is_split() {
+            CallInput::TranslationStarted {
+                stream_id,
+                mut channels,
+            } => {
+                channels[1].sip_call_id = None;
+                CallInput::TranslationStarted {
+                    stream_id,
+                    channels,
+                }
+            }
+            other => other,
+        }
+    }
+
     fn the_split_ended(reason: &str, isolated: bool) -> CallInput {
         CallInput::TranslationEnded {
             reason: reason.to_owned(),
@@ -13872,7 +13895,9 @@ pub(crate) mod tests {
                 the_split_ended("detached", false),
             ];
             if announced {
-                events.push(CallInput::PeerReplaced);
+                events.push(CallInput::PeerReplaced {
+                    target_sip_call_id: "target-leg@example.invalid".to_owned(),
+                });
                 events.push(the_conversation_is_split());
             }
             events
@@ -13916,6 +13941,98 @@ pub(crate) mod tests {
             matches!(splits(&finished[1]).as_slice(), [Verb::AttachSplit(..)]),
             "without the event nothing asks again: {:?}",
             finished[1].verbs
+        );
+    }
+
+    /// siphon-sip leaves the answerer's Call-ID null on a connecting dial, so the mapping is filled from what
+    /// it told this PBX itself: the answered branch. The control is a Call-ID siphon-sip did give, which is
+    /// kept as it is, and the last case is neither known, which stays empty rather than being guessed.
+    #[tokio::test(start_paused = true)]
+    async fn an_answerer_siphon_sip_left_unnamed_is_named_from_the_answered_branch_and_a_named_one_is_kept()
+     {
+        let mapping_of = |plan: Plan| async move {
+            let finished = run_call(
+                Lookup::Live(translate_then_ring(&["201"], dutch())),
+                handover(Some(NUMBER)),
+                plan,
+                FakeHistory::default(),
+            )
+            .await;
+            finished
+                .translation
+                .channels
+                .into_iter()
+                .flatten()
+                .next_back()
+                .expect("a mapping was written")
+        };
+        let filled = mapping_of(translated_call(vec![
+            the_conversation_is_split_with_no_answerer_named(),
+        ]))
+        .await;
+        assert_eq!(
+            filled[1].sip_call_id.as_deref(),
+            Some("b2b-leg-1@example.invalid")
+        );
+        assert_eq!(
+            filled[1].role,
+            Some(siphon_pbx_core::translation_sessions::Role::Callee)
+        );
+
+        let mut given = the_conversation_is_split();
+        if let CallInput::TranslationStarted { channels, .. } = &mut given {
+            channels[1].sip_call_id = Some("siphon-gave-this@siphon".to_owned());
+        }
+        let kept = mapping_of(translated_call(vec![given])).await;
+        assert_eq!(
+            kept[1].sip_call_id.as_deref(),
+            Some("siphon-gave-this@siphon")
+        );
+
+        let unknown = mapping_of(Plan {
+            branches: vec![branch_created("leg-1", "sip:201@office.test")],
+            ..translated_call(vec![the_conversation_is_split_with_no_answerer_named()])
+        })
+        .await;
+        assert_eq!(unknown[1].sip_call_id, None, "never invented");
+    }
+
+    /// After a transfer the second mapping names the leg `PeerReplaced` announced and not the transferor's.
+    #[tokio::test(start_paused = true)]
+    async fn after_a_transfer_the_second_mapping_names_the_leg_that_replaced_the_transferor() {
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(translate_then_ring(&["201"], dutch())))
+                .placed_by("201"),
+            handover(Some(NUMBER)),
+            translated_call(vec![
+                the_conversation_is_split_with_no_answerer_named(),
+                pressed_transfer_from_the_leg("leg-1", "sip:202@office.test"),
+                the_split_ended("detached", false),
+                CallInput::PeerReplaced {
+                    target_sip_call_id: "target-leg@example.invalid".to_owned(),
+                },
+                the_conversation_is_split_with_no_answerer_named(),
+            ]),
+            FakeHistory::default(),
+        )
+        .await;
+        let written: Vec<Vec<_>> = finished
+            .translation
+            .channels
+            .iter()
+            .flatten()
+            .cloned()
+            .collect();
+        let [first, second] = written.as_slice() else {
+            panic!("expected two mappings: {:?}", finished.translation.channels);
+        };
+        assert_eq!(
+            first[1].sip_call_id.as_deref(),
+            Some("b2b-leg-1@example.invalid")
+        );
+        assert_eq!(
+            second[1].sip_call_id.as_deref(),
+            Some("target-leg@example.invalid")
         );
     }
 

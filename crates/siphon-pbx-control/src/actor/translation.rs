@@ -20,6 +20,9 @@ pub(super) struct TranslationCall {
     secs: i64,
     /// Why the last stretch ended, as the engine said it, or this PBX's own word where it said none.
     end_reason: Option<String>,
+    /// The SIP Call-ID of the party the caller is connected to now, from siphon-sip's own events: the dial's
+    /// answered branch, and after a transfer the leg that took the transferor's place.
+    connected_leg: Option<String>,
 }
 
 impl Calling<'_> {
@@ -106,6 +109,7 @@ impl Calling<'_> {
             stretch_started: None,
             secs: 0,
             end_reason: None,
+            connected_leg: None,
         });
         tracing::info!(
             sip_call_id = self.sip_call_id,
@@ -137,9 +141,16 @@ impl Calling<'_> {
     /// The callee's language is settled here rather than when the step ran, because which user answers is
     /// known only now: a ring group's answerer is whoever picked up, and a transfer changes it.
     pub(super) async fn prepare_the_translation(&mut self, services: &Services) {
-        let Some(translation) = &self.translation else {
+        // Who the caller is connected to, for the brief's channel mapping: the dial's answered branch, unless a
+        // transfer has already named the party that replaced it.
+        let answered_leg = self.legs.answered_sip_call_id().map(str::to_owned);
+        let Some(translation) = &mut self.translation else {
             return;
         };
+        if translation.connected_leg.is_none() {
+            translation.connected_leg = answered_leg;
+        }
+        let translation = &*translation;
         let number = self
             .transferred_to
             .clone()
@@ -252,6 +263,25 @@ impl Calling<'_> {
             };
             for entry in mapping.iter_mut().filter(|entry| entry.role.is_none()) {
                 entry.role = Some(other);
+            }
+        }
+        // siphon-sip leaves the answerer's Call-ID null for a dial that connects a caller nothing had answered
+        // (`split_channels` in src/rtpengine/session.rs, v1.21.0: it fills it only for a bridged pair), but it
+        // told this PBX who answered in its own events, `DialAnswered` and, after a transfer, `PeerReplaced`.
+        // Only a gap is filled and only on a two-party split whose other side is the call's own dialog; a
+        // value siphon-sip gave always wins, and nothing is invented where neither event said.
+        if let Some(entry) = mapping.iter_mut().find(|entry| {
+            entry.sip_call_id.is_none()
+                && entry.role == Some(siphon_pbx_core::translation_sessions::Role::Callee)
+        }) {
+            match &translation.connected_leg {
+                Some(leg) => entry.sip_call_id = Some(leg.clone()),
+                None => tracing::warn!(
+                    sip_call_id = self.sip_call_id,
+                    stream_id,
+                    "the engine named no Call-ID for the party the caller is connected to and no event said \
+                     who it is, so the translator's brief leaves it out"
+                ),
             }
         }
         if mapping.iter().any(|entry| entry.role.is_none()) {
@@ -383,9 +413,18 @@ impl Calling<'_> {
     /// It detaches a split before it re-bridges (reported as `detached`, which leaves nobody isolated), so what
     /// is attached has to be asked for again against the new pairing, and the callee named in the brief is now
     /// the party the caller was handed to.
-    pub(super) async fn start_the_split_after_a_replacement(&mut self, services: &Services) {
+    pub(super) async fn start_the_split_after_a_replacement(
+        &mut self,
+        target_sip_call_id: &str,
+        services: &Services,
+    ) {
         if self.media.translation.is_none() {
             return;
+        }
+        if let Some(translation) = &mut self.translation {
+            translation.connected_leg = Some(target_sip_call_id)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
         }
         self.prepare_the_translation(services).await;
         match self.media.start_split(self.control).await {

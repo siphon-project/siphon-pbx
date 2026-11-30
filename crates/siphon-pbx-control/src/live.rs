@@ -1098,7 +1098,11 @@ pub(crate) fn input_for(event: &CallEvent, channel: &str) -> Option<CallInput> {
         }),
         // A transfer completing. siphon-sip sends this and no `ChannelBridged` for it, so nothing else tells
         // a call that its pair was re-formed.
-        SipEvent::PeerReplaced => Some(CallInput::PeerReplaced),
+        SipEvent::PeerReplaced => event
+            .peer_replaced()
+            .map(|replaced| CallInput::PeerReplaced {
+                target_sip_call_id: replaced.target_sip_call_id,
+            }),
         // The split's two events. Typed by the SDK, so nothing here parses JSON by hand: `channels` is the
         // only place anything says which SIP party is on which side of the stereo stream, and `isolated` is
         // the engine's own word for whether the call is now silent.
@@ -3671,7 +3675,9 @@ mod tests {
         );
         assert_eq!(
             input_for(&replaced, "channel-1"),
-            Some(CallInput::PeerReplaced)
+            Some(CallInput::PeerReplaced {
+                target_sip_call_id: "target-leg@siphon".to_owned()
+            })
         );
     }
 
