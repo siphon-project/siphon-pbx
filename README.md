@@ -11,6 +11,14 @@ visual call flows, with voice AI as a first-class building block rather than an 
 office or many organisations on a single deployment, and it can sit behind an IMS core as an
 application server.
 
+<p align="center">
+  <a href="https://youtu.be/TqtzLoOu5FE">
+    <img src="https://img.youtube.com/vi/TqtzLoOu5FE/maxresdefault.jpg" alt="Watch the five-minute tour of siphon-pbx on YouTube" width="720">
+  </a>
+  <br>
+  <a href="https://youtu.be/TqtzLoOu5FE">Watch the five-minute tour</a>
+</p>
+
 ```
 browser ──HTTPS/WSS──▶ siphon-pbx ──control plane──▶ siphon-sip ──▶ siphon-rtp
                         ├─ flow engine        versioned call flows, live or on a simulated clock
