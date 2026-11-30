@@ -6,29 +6,33 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
-### Added
+## [1.0.0] - 2026-12-01
 
-- **Switch a live call to the translator, and back, while it is up.** `POST /calls/live/{id}/translation` hands both
-  parties of a connected call to the organisation's translator and `DELETE` takes the split down, for a session (an
-  administrator, or a member on their own calls, from a Translate button beside End call on the live calls page) or an
-  API token with the new `calls:translate` scope. The answer is the media engine's: `204` once it accepted or took down
-  the split, `409` when the call is not connected to a second party, is already (or not) translated or the engine
-  refused (its reason in the message), `422` when the organisation has no translator or a party has no spoken
-  language, `410` for a call over meanwhile. Each party speaks what the user holding their extension has said; a body
-  naming `caller_language` and `callee_language` covers a party with no such user, a carrier call. Switching off clears
-  the intent, so a later transfer does not split the call again, and a split that cannot be taken down ends the call
-  rather than leave it silent. It works across nodes: the node asked hands the request to the node that owns the call.
-  Each use is audited, the call list says where each call stands (`off`, `on`, `ending`) and whether the organisation
-  has a translator, and the call's record keeps `switched_off` as how the translation ended. Migration 0127 adds the
-  scope.
+The first release. What follows the highlights is the full list of changes since the project started.
 
-- **An operator API for an organisation's own voice bots.** `GET /operator/organisations/{id}/voice-bots`,
-  `PUT .../voice-bots/by-name/{name}` (201 created, 200 set, idempotent by name) and `DELETE .../voice-bots/{bot_id}`,
-  under a new secret-bearing scope `organisations:bots` that reaches neither the deployment's own bot nor any flow. The
-  write is the organisation route's own (endpoint screening, write-only sealed secret, media and audio checks, the
-  flow-reference guard on delete) and is audited in the organisation's log as the operator. An organisation holds one
-  bot this way: a second of another name is a 409, because a second bot makes a voice block that names none ambiguous.
-  Writing a bot changes where the next call goes with no restart, since each call reads the organisation's bots afresh.
+### Highlights
+
+- **A PBX that drives siphon-sip and siphon-rtp over one control plane.** siphon-sip runs from its stock release
+  image with no routing script, siphon-rtp 1.0.0 is the media engine behind it, and siphon-pbx is the controller.
+- **Multi-tenant from the start.** Many organisations on one deployment, each on its own hostname with its own
+  extensions, numbers, trunks, flows and settings. Or one organisation, with no hostnames to manage.
+- **Call flows are versioned data, not a dialplan.** Drawn on a canvas from blocks (schedules with holidays, menus,
+  spoken menus, ring groups, queues, voicemail, park and pick up, record, webhook, go to flow, voice bots). A call
+  pins the version it entered on, and the simulator runs any flow on a logical clock before a phone rings.
+- **Voice AI you bring yourself.** Voice bots built on pipecat-siphon or any WebSocket endpoint, prompts spoken by
+  the organisation's own provider (OpenAI, Anthropic, Deepgram, Cartesia and others) or any OpenAI-compatible
+  endpoint on your own hardware, transcripts, and a copilot that drafts flows for review. An operator can give every
+  organisation its bot and lock it.
+- **The PBX basics.** Extensions, ring groups, queues, IVR, voicemail with message waiting, call pickup, park,
+  forwarding and do not disturb (also from a desk phone), trunks with failover, call recording with delivery,
+  SIPREC, feature codes, per-section permissions and sign-in through an organisation's identity provider.
+- **In the browser.** WebRTC legs with TURN over TLS on 443, and web calls: a single-use token lets a browser call
+  into one flow, with per-organisation limits and an origin allowlist.
+- **Behind an IMS core.** The application server and the media resource in one: call diversion, number privacy,
+  anonymous call rejection and handset settings over XCAP, announcements, menus and voicemail, and recording and
+  transcription of VoLTE and VoNR calls.
+- **Microsoft Teams Direct Routing**, and deployment branding (one brand per deployment, set in the console).
+- **Shipped as a compose stack.** Clone, `docker compose up`, finish setup in the browser.
 
 ### Changed
 
@@ -81,6 +85,27 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **Switch a live call to the translator, and back, while it is up.** `POST /calls/live/{id}/translation` hands both
+  parties of a connected call to the organisation's translator and `DELETE` takes the split down, for a session (an
+  administrator, or a member on their own calls, from a Translate button beside End call on the live calls page) or an
+  API token with the new `calls:translate` scope. The answer is the media engine's: `204` once it accepted or took down
+  the split, `409` when the call is not connected to a second party, is already (or not) translated or the engine
+  refused (its reason in the message), `422` when the organisation has no translator or a party has no spoken
+  language, `410` for a call over meanwhile. Each party speaks what the user holding their extension has said; a body
+  naming `caller_language` and `callee_language` covers a party with no such user, a carrier call. Switching off clears
+  the intent, so a later transfer does not split the call again, and a split that cannot be taken down ends the call
+  rather than leave it silent. It works across nodes: the node asked hands the request to the node that owns the call.
+  Each use is audited, the call list says where each call stands (`off`, `on`, `ending`) and whether the organisation
+  has a translator, and the call's record keeps `switched_off` as how the translation ended. Migration 0127 adds the
+  scope.
+
+- **An operator API for an organisation's own voice bots.** `GET /operator/organisations/{id}/voice-bots`,
+  `PUT .../voice-bots/by-name/{name}` (201 created, 200 set, idempotent by name) and `DELETE .../voice-bots/{bot_id}`,
+  under a new secret-bearing scope `organisations:bots` that reaches neither the deployment's own bot nor any flow. The
+  write is the organisation route's own (endpoint screening, write-only sealed secret, media and audio checks, the
+  flow-reference guard on delete) and is audited in the organisation's log as the operator. An organisation holds one
+  bot this way: a second of another name is a 409, because a second bot makes a voice block that names none ambiguous.
+  Writing a bot changes where the next call goes with no restart, since each call reads the organisation's bots afresh.
 - **The console manages the WebSocket origin allowlist.** An "Allowed web origins" card in the organisation's
   Settings, and on the operator's page for one organisation, lists, adds and removes the origins that may open the
   browser SIP connection. The server judges each entry (`https://host[:port]`, `http://` for localhost only) and its
