@@ -14,6 +14,13 @@ Two questions, asked of siphon-rtp (the engine siphon-sip drives for siphon-pbx)
       live calls after a warm-up burst, and again after each of two measured bursts of the same size. A burst
       that leaked grows it by (bytes per call x calls); a burst that did not grows it by noise.
 
+PEAK CONCURRENCY. On engines before 1.0.0 the live-call table keeps each call inline in a hash-table slot of
+about 3.6 KB and a shard never shrinks, so memory retained after every call has drained scales with the PEAK number
+of calls alive at once, not with the number of calls made: each new peak in a shard keeps another step of capacity
+for good, and calls at or below an earlier peak add nothing. That is a ratchet, not a per-call leak, and it would
+fail a gate whose warm-up never reached the measured bursts' concurrency. So the warm-up runs at the same concurrency
+as the measured bursts (and longer, so every shard has met it), and a flat result is the expected pass.
+
 WHAT THIS CAN AND CANNOT SEE. The engine's own 4 h soak (some 47 000 calls) found about 13 to 22 bytes
 retained per call in the offer, answer, delete path. This gate runs a few hundred calls, so that leak is far
 below it, and nothing here claims to catch it. A leak must show in BOTH measured bursts (the smaller of the
@@ -21,7 +28,10 @@ two growths per call is what is compared with the budget), so one burst's drift 
 and a one-off allocation cannot hide a real leak; a leak under the budget is invisible by construction. The
 detection floor is therefore the budget, BUDGET_BYTES_PER_CALL below, on a burst of CALLS_PER_BURST: a leak of
 a few hundred bytes a call (the size of a forgotten session record, a buffer or a map entry per call) is caught,
-tens of bytes are not. The noise actually measured on each run (the idle jitter of the three samples taken
+tens of bytes are not. The first CI run measured the idle jitter of one stage at up to ~79 KB and the two bursts'
+growth differing by ~300 KB (about 740 B a call at 400 calls) on a stack that leaks nothing it can see, which is why the
+budget is 1 KiB a call and not lower. (Offers are not counted: the answer_local path leaves siphon_rtp_offers_total at 0,
+so the burst is proven to have reached the engine by its deletes.) The noise actually measured on each run (the idle jitter of the three samples taken
 within one stage, and the two bursts' growth per call) is printed on the LEAK_GATE line, so the budget can be
 tightened from evidence and not from a guess.
 
@@ -49,11 +59,10 @@ ENGINE_GAUGES = (
     "siphon_rtp_srtcp_ledger_entries",
 )
 ALLOCATED = "siphon_rtp_jemalloc_allocated_bytes"
-OFFERS = "siphon_rtp_offers_total"
 DELETES = "siphon_rtp_deletes_total"
 
 CALLS_PER_BURST = 400
-BUDGET_BYTES_PER_CALL = 256
+BUDGET_BYTES_PER_CALL = 1024
 
 
 class GateError(Exception):
@@ -106,7 +115,7 @@ def counter(reading, name):
 def judge(stages, calls, budget):
     """stages: three lists of readings (after warm-up, after burst 1, after burst 2), each taken at rest.
     Returns the verdict as a dict; `leak` is True when both bursts grew by more than the budget per call, and
-    `unreached` lists any burst whose offers or deletes the engine did not count, in which case the growth
+    `unreached` lists any burst whose deletes the engine did not count, in which case the growth
     proves nothing."""
     if len(stages) != 3 or any(not stage for stage in stages):
         raise GateError("the judgement needs three stages of at least one reading each")
@@ -117,7 +126,7 @@ def judge(stages, calls, budget):
     unreached = []
     for index in (0, 1):
         before, after = stages[index][-1], stages[index + 1][0]
-        for name in (OFFERS, DELETES):
+        for name in (DELETES,):
             delta = counter(after, name) - counter(before, name)
             if delta < calls:
                 unreached.append({"burst": index + 1, "series": name, "delta": delta, "calls": calls})

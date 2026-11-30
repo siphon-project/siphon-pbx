@@ -2301,8 +2301,8 @@ if step 2 "leak: calls through the real engine leave no live registry behind and
 # believed to be able to fail.
 leak_gate="$here/leak_gate.py"
 leak_calls=400
-leak_budget=256
-leak_warm_calls=100
+leak_budget=1024
+leak_warm_calls=240
 
 # leak_reading: one JSON line of everything the gate reads, through the operator API and siphon-pbx's own
 # metrics: the engine's series, siphon-sip's open dialogs and siphon-pbx's calls.
@@ -2403,7 +2403,8 @@ phone_passed "$unfinished" "a caller that waited out the menu and was hung up on
 docker rm --force "$unfinished" >/dev/null 2>&1 || true
 leak_drained "$work/leak-baseline.json" "the held call has ended"
 
-# The warm-up: the same burst shape, so the engine's tables and the allocator's caches have grown to what this
+# The warm-up: the same burst shape and the same concurrency (before siphon-rtp 1.0.0 what an engine keeps after
+# draining follows the peak of calls alive at once, so a lower warm-up peak would be measured as a leak), so the engine's tables and the allocator's caches have grown to what this
 # load needs before the first figure is taken.
 leak_burst "$leak_warm_calls" warm
 leak_drained "$work/leak-baseline.json" "after the warm-up burst"

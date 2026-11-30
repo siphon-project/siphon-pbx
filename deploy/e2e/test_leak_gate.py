@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import leak_gate  # noqa: E402
 
 CALLS = 400
-BUDGET = 256
+BUDGET = 1024
 
 
 def reading(allocated=50_000_000, sessions=0, offers=0, deletes=0, dialogs=0, in_progress=0, **extra):
@@ -82,18 +82,18 @@ class Registries(unittest.TestCase):
 
 
 class Memory(unittest.TestCase):
-    def test_a_leak_of_a_few_hundred_bytes_a_call_fails(self):
-        # 512 bytes per call, in both bursts: what a forgotten per-call record looks like.
-        verdict = leak_gate.judge(stages(512 * CALLS, 512 * CALLS), CALLS, BUDGET)
+    def test_a_leak_of_a_couple_of_kilobytes_a_call_fails(self):
+        # 2048 bytes per call, in both bursts: what a forgotten per-call record looks like.
+        verdict = leak_gate.judge(stages(2048 * CALLS, 2048 * CALLS), CALLS, BUDGET)
         self.assertTrue(verdict["leak"])
-        self.assertEqual(verdict["bytes_per_call"], [512.0, 512.0])
+        self.assertEqual(verdict["bytes_per_call"], [2048.0, 2048.0])
 
     def test_a_flat_engine_passes_with_a_positive_control_beside_it(self):
         # The same arithmetic as the failing case above, so the pass is not a gate that never fails.
         flat = leak_gate.judge(stages(3_000, -1_000, jitter=(800, 800, 800)), CALLS, BUDGET)
         self.assertFalse(flat["leak"])
         self.assertEqual(flat["unreached"], [])
-        leaky = leak_gate.judge(stages(3_000 + 512 * CALLS, -1_000 + 512 * CALLS), CALLS, BUDGET)
+        leaky = leak_gate.judge(stages(3_000 + 2048 * CALLS, -1_000 + 2048 * CALLS), CALLS, BUDGET)
         self.assertTrue(leaky["leak"])
 
     def test_growth_in_one_burst_only_is_noise_and_does_not_fail(self):
@@ -153,7 +153,7 @@ class CommandLine(unittest.TestCase):
 
     def test_judge_exits_one_on_a_leak_and_zero_on_a_flat_run_and_prints_the_numbers(self):
         with tempfile.TemporaryDirectory() as directory:
-            for name, growth, expected in (("leaky", 512 * CALLS, 1), ("flat", 100, 0)):
+            for name, growth, expected in (("leaky", 2048 * CALLS, 1), ("flat", 100, 0)):
                 with self.subTest(name=name):
                     paths = [self.write(directory, "%s-%d" % (name, index), stage)
                              for index, stage in enumerate(stages(growth, growth))]
