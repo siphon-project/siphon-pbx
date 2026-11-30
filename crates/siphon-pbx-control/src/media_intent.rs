@@ -192,6 +192,36 @@ impl Tee {
     }
 }
 
+/// The translator both parties of the call are handed to, once the flow has asked for one.
+///
+/// **A split can only ever start at a bridge, so there is no "waiting for audio" state to carry** the way
+/// [`Tee`] has: the engine refuses one on an unanswered call and on a call a bot or an announcement answered
+/// (`ws-split-answer-local`), and the call has two parties only once something has bridged them. The Translate
+/// step records the intent, and [`MediaIntents::reattach`] starts it at the bridge, which is also what
+/// re-applies it after a transfer: siphon-sip detaches a split before any re-bridge and reports `detached`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Translation {
+    /// The address the engine dials, kept for the whole call. The same session token either side of a
+    /// re-bridge, deliberately: the translation belongs to the call, and a second session would hand the
+    /// translator two briefs for one conversation.
+    pub ws_uri: String,
+    /// The translator's wire rate in hertz, one of the four the engine takes.
+    pub sample_rate: u32,
+    /// Whether this side believes a split is on the call right now. Cleared by the engine's own end event,
+    /// so a re-issue after a re-bridge does not detach a split the engine already took down.
+    pub attached: bool,
+}
+
+impl Translation {
+    pub fn new(ws_uri: String, sample_rate: u32) -> Self {
+        Self {
+            ws_uri,
+            sample_rate,
+            attached: false,
+        }
+    }
+}
+
 /// Everything attached to one call's audio at the media engine.
 ///
 /// Held by the call's actor. See the module documentation for why this exists and how to add to it.
@@ -201,6 +231,8 @@ pub struct MediaIntents {
     pub recording: Option<Recording>,
     /// The transcript's copy of the call's audio. `None` when the flow never asked for one.
     pub tee: Option<Tee>,
+    /// The translator both parties are handed to. `None` when the flow never asked for one.
+    pub translation: Option<Translation>,
 }
 
 /// What re-attaching needs from the rest of the adapter.
@@ -223,6 +255,8 @@ pub enum Reattached {
     Recording { position: i32 },
     /// The copy of the call's audio is streaming again, now the two parties are joined.
     Tee,
+    /// The two parties are split to the translator.
+    Translation,
     /// It could not be started again, and this is why. The call is unaffected.
     Lost { what: &'static str, reason: String },
 }
@@ -232,7 +266,7 @@ type ReattachFuture<'a> = Pin<Box<dyn Future<Output = Vec<Reattached>> + Send + 
 impl MediaIntents {
     /// Whether anything at all is attached, and so whether a replaced session needs acting on.
     pub fn any(&self) -> bool {
-        self.recording.is_some() || self.tee.is_some()
+        self.recording.is_some() || self.tee.is_some() || self.translation.is_some()
     }
 
     /// Ask the media engine for every attachment this call wants, against whatever session it has now.
@@ -258,6 +292,12 @@ impl MediaIntents {
             }
             if let Some(tee) = &mut self.tee {
                 outcomes.push(reattach_tee(tee, control).await);
+            }
+            // Last, so a recording and a transcript are on the relay before the parties are split: they
+            // keep the original voices (the engine taps before the split), and starting them after would
+            // leave a stretch of the call outside both.
+            if let Some(translation) = &mut self.translation {
+                outcomes.push(reattach_translation(translation, control).await);
             }
             outcomes
         })
@@ -406,6 +446,40 @@ async fn reattach_tee(tee: &mut Tee, control: &dyn CallControl) -> Reattached {
     }
 }
 
+/// Split the two parties to the translator, now they are joined.
+///
+/// Detaches first whenever this side believes a split is on, for the reason [`reattach_tee`] does and with
+/// the same tolerance: the detach exists to make room for the attach and is never fatal. A refused attach
+/// leaves the parties talking to each other directly, which is the safe way for it to fail; what it must not
+/// do is go unsaid, so it comes back as [`Reattached::Lost`] for the caller to log and record.
+async fn reattach_translation(
+    translation: &mut Translation,
+    control: &dyn CallControl,
+) -> Reattached {
+    if translation.attached {
+        if let Err(error) = control.detach_split().await {
+            tracing::warn!(
+                %error,
+                "the previous split could not be stopped before the next one was asked for"
+            );
+        }
+        translation.attached = false;
+    }
+    match control
+        .attach_split(translation.ws_uri.clone(), translation.sample_rate)
+        .await
+    {
+        Ok(()) => {
+            translation.attached = true;
+            Reattached::Translation
+        }
+        Err(error) => Reattached::Lost {
+            what: "the translation of the call",
+            reason: describe(&error),
+        },
+    }
+}
+
 /// Why the media engine would not record, in words an operator reading the call afterwards can act on.
 ///
 /// **The refusal this was written for cannot happen at the pinned engine any more.** A call whose two
@@ -480,7 +554,7 @@ mod tests {
     fn a_report_for_a_part_that_is_not_the_open_one_is_ignored() {
         let mut intents = MediaIntents {
             recording: Some(Recording::new(60)),
-            tee: None,
+            ..MediaIntents::default()
         };
         // Nothing open: a late report from a part already closed must not invent one.
         assert!(!intents.recording_part_finished("r9", 500));
@@ -511,14 +585,26 @@ mod tests {
         assert!(
             MediaIntents {
                 recording: Some(Recording::new(60)),
-                tee: None,
+                ..MediaIntents::default()
             }
             .any()
         );
         assert!(
             MediaIntents {
-                recording: None,
                 tee: Some(Tee::new("wss://transcribe.example.com/calls".to_owned())),
+                ..MediaIntents::default()
+            }
+            .any()
+        );
+        // And a translation on its own does, which is what makes a bridge act for a call whose only
+        // attachment is the split.
+        assert!(
+            MediaIntents {
+                translation: Some(Translation::new(
+                    "wss://translate.example.com/call".to_owned(),
+                    16_000
+                )),
+                ..MediaIntents::default()
             }
             .any()
         );
@@ -560,7 +646,7 @@ mod tests {
         fn recording_part_finished_for_test(&mut self, id: &str, duration_ms: u64) -> bool {
             let mut intents = MediaIntents {
                 recording: Some(std::mem::replace(self, Recording::new(0))),
-                tee: None,
+                ..MediaIntents::default()
             };
             let answered = intents.recording_part_finished(id, duration_ms);
             *self = intents.recording.expect("recording");

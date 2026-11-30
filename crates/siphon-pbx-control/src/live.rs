@@ -3,7 +3,9 @@
 use siphon_control_client::proto::sip::{
     BridgeRole, SipEvent, TransferOutcomePayload, TransferStage,
 };
-use siphon_control_client::sip::{PlayRepeat, TransferDial, TransferTarget};
+use siphon_control_client::sip::{
+    PlayRepeat, StreamMode, StreamOptions, TransferDial, TransferTarget,
+};
 use siphon_control_client::{
     Call, CallEvent, ControlError, ControlErrorCode, PlayOptions, PlaySource,
 };
@@ -465,6 +467,24 @@ impl CallControl for LiveCall {
                 .command("stream_stop", serde_json::json!({ "mode": "tee" }))
                 .await
                 .map(|_reply| ())
+                .map_err(verb_error)
+        })
+    }
+
+    fn attach_split(&self, ws_uri: String, sample_rate: u32) -> VerbFuture<'_> {
+        Box::pin(async move {
+            self.call
+                .stream_start_with(&ws_uri, StreamOptions::split().sample_rate(sample_rate))
+                .await
+                .map_err(verb_error)
+        })
+    }
+
+    fn detach_split(&self) -> VerbFuture<'_> {
+        Box::pin(async move {
+            self.call
+                .stream_stop_with(StreamMode::Split)
+                .await
                 .map_err(verb_error)
         })
     }
@@ -1076,6 +1096,23 @@ pub(crate) fn input_for(event: &CallEvent, channel: &str) -> Option<CallInput> {
             frames_sent: tee.frames_sent.unwrap_or_default(),
             frames_dropped: tee.frames_dropped.unwrap_or_default(),
         }),
+        // The split's two events. Typed by the SDK, so nothing here parses JSON by hand: `channels` is the
+        // only place anything says which SIP party is on which side of the stereo stream, and `isolated` is
+        // the engine's own word for whether the call is now silent.
+        SipEvent::WsSplitStarted => {
+            event
+                .ws_split_started()
+                .map(|split| CallInput::TranslationStarted {
+                    stream_id: split.stream_id,
+                    channels: split.channels,
+                })
+        }
+        SipEvent::WsSplitEnded => event
+            .ws_split_ended()
+            .map(|split| CallInput::TranslationEnded {
+                reason: split.reason,
+                isolated: split.isolated,
+            }),
         SipEvent::Other(name) if name == "RecordingFinished" => {
             Some(CallInput::RecordingFinished {
                 recording_id: event
@@ -3555,6 +3592,65 @@ mod tests {
             }),
             "a copy that ended unexpectedly with no counts reads as zero frames, not as unknown"
         );
+    }
+
+    /// The split's events are driven through `input_for` for the reason the tee's are: the actor tests script
+    /// `CallInput::TranslationStarted` / `TranslationEnded` straight into the mailbox and would pass with both
+    /// arms deleted. The payloads are the shapes siphon-sip publishes, and `isolated` is carried as the engine
+    /// said it because it decides whether the call is silent.
+    #[test]
+    fn the_split_events_reach_the_adapter_with_the_mapping_and_the_isolation_flag() {
+        let started = event(
+            "WsSplitStarted",
+            serde_json::json!({
+                "from_tag": "1SIPpTag001",
+                "stream_id": "split-pair-1",
+                "ws_uri": "wss://translate.example.com/call",
+                "sample_rate": 16000,
+                "channels": [
+                    {"channel": 0, "party": "offerer", "sip_call_id": "caller@example.com"},
+                    {"channel": 1, "party": "answerer", "sip_call_id": "carrier-leg@siphon"},
+                ],
+            }),
+        );
+        let Some(CallInput::TranslationStarted {
+            stream_id,
+            channels,
+        }) = input_for(&started, "channel-1")
+        else {
+            panic!("a WsSplitStarted must reach the adapter");
+        };
+        assert_eq!(stream_id, "split-pair-1");
+        assert_eq!(channels.len(), 2);
+        assert_eq!(channels[0].party, "offerer");
+        assert_eq!(
+            channels[0].sip_call_id.as_deref(),
+            Some("caller@example.com")
+        );
+        assert_eq!(
+            channels[1].sip_call_id.as_deref(),
+            Some("carrier-leg@siphon")
+        );
+
+        // Both sides of the flag, so a mapping that read it as constant would fail one of them.
+        for (reason, isolated) in [("ws_closed", true), ("detached", false)] {
+            let ended = event(
+                "WsSplitEnded",
+                serde_json::json!({
+                    "from_tag": "1SIPpTag001",
+                    "stream_id": "split-pair-1",
+                    "reason": reason,
+                    "isolated": isolated,
+                }),
+            );
+            assert_eq!(
+                input_for(&ended, "channel-1"),
+                Some(CallInput::TranslationEnded {
+                    reason: reason.to_owned(),
+                    isolated,
+                })
+            );
+        }
     }
 
     #[test]

@@ -557,6 +557,19 @@ pub trait CallControl: Send + Sync + 'static {
     /// reason [`Self::detach_bot`] is: a verb whose no-op case a flow relies on is a verb whose failure
     /// nobody notices.
     fn detach_tee(&self) -> VerbFuture<'_>;
+    /// Hand both parties of this answered two-party call to the translator at `ws_uri`: `stream_start` with
+    /// `mode: split`. The engine streams both legs to one duplex stereo socket (channel 0 the offerer,
+    /// channel 1 the answerer) and **isolates the parties from each other**, so each hears only what the
+    /// translator sends for them. `sample_rate` is the translator's own, one of the four the engine takes.
+    ///
+    /// Refused on a call nothing has answered, on one a bot or an announcement answered
+    /// (`ws-split-answer-local`), while a bridge or another split holds the call, and on one already in a
+    /// split. **A split that ends for any reason but `detached` or `call_deleted` leaves the call silent**
+    /// until [`Self::detach_split`] is sent, which is why the actor sends it at once on such an end.
+    fn attach_split(&self, ws_uri: String, sample_rate: u32) -> VerbFuture<'_>;
+    /// Take the split off and let the parties hear each other again: `stream_stop` with `mode: split`.
+    /// Idempotent in the engine. Also what lifts the isolation a failed translator left behind.
+    fn detach_split(&self) -> VerbFuture<'_>;
     /// Hand a call an S-CSCF handed over back to it unchanged, through the Route it arrived with, and let
     /// go of it: siphon-sip places the one leg and owns the call from there, and this process is told so by
     /// the call's end (`StasisEnd` with `routed`).

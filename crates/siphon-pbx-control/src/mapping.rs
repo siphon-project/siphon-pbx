@@ -190,11 +190,13 @@ pub enum Action {
     StartTranscription {
         summarise: bool,
     },
-    /// A Translate step ran. **Not carried out on a live call in this release**: the validator refuses
-    /// to publish a flow holding the step, so a live call cannot reach it, and the actor answers it
-    /// with the step's `failed` port and an error naming the call rather than pretend to translate.
-    /// Carries nothing because nothing consumes it yet.
-    StartTranslation,
+    /// A Translate step ran: record that the call is to be translated once it connects, and open the session
+    /// that names it to the organisation's translator. The split itself starts at the bridge. Both languages
+    /// travel with the action because the brief the translator reads is built from them.
+    StartTranslation {
+        caller_language: siphon_pbx_flow::ids::LanguageTag,
+        callee_language: siphon_pbx_flow::model::CalleeLanguage,
+    },
     /// End the call: hang up if it was answered, else reject with this final response.
     End {
         unanswered_code: u16,
@@ -389,7 +391,13 @@ pub fn translate(command: &Command) -> Action {
         Command::StartTranscription { summarise } => Action::StartTranscription {
             summarise: *summarise,
         },
-        Command::StartTranslation { .. } => Action::StartTranslation,
+        Command::StartTranslation {
+            caller_language,
+            callee_language,
+        } => Action::StartTranslation {
+            caller_language: caller_language.clone(),
+            callee_language: callee_language.clone(),
+        },
         Command::StartVoiceBot {
             bot,
             instructions,
@@ -722,9 +730,10 @@ mod tests {
         }
     }
 
-    /// A Translate step reaches the adapter as its own action, which the actor answers honestly. It is
-    /// asserted not to be `Nothing` or `Unsupported`: the first would swallow the step silently and the
-    /// second would end the call, where the step's contract is its `failed` port.
+    /// A Translate step reaches the adapter as its own action carrying both languages, which are what the
+    /// translator's brief is built from. It is asserted not to be `Nothing` or `Unsupported`: the first would
+    /// swallow the step silently and the second would end the call, where the step's contract is its
+    /// `failed` port.
     #[test]
     fn translating_maps_to_its_own_action_and_is_neither_swallowed_nor_a_call_ender() {
         let action = translate(&Command::StartTranslation {
@@ -733,7 +742,15 @@ mod tests {
                 language: "nl".parse().expect("language"),
             },
         });
-        assert_eq!(action, Action::StartTranslation);
+        assert_eq!(
+            action,
+            Action::StartTranslation {
+                caller_language: "en".parse().expect("language"),
+                callee_language: siphon_pbx_flow::model::CalleeLanguage::Fixed {
+                    language: "nl".parse().expect("language"),
+                },
+            }
+        );
         assert_ne!(action, Action::Nothing);
     }
 

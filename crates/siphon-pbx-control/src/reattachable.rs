@@ -185,6 +185,14 @@ impl CallControl for Reattachable {
         let handle = self.handle();
         Box::pin(async move { handle.detach_tee().await })
     }
+    fn attach_split(&self, ws_uri: String, sample_rate: u32) -> VerbFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move { handle.attach_split(ws_uri, sample_rate).await })
+    }
+    fn detach_split(&self) -> VerbFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move { handle.detach_split().await })
+    }
     fn continue_session(&self, onward: ImsLeg) -> VerbFuture<'_> {
         let handle = self.handle();
         Box::pin(async move { handle.continue_session(onward).await })
@@ -272,6 +280,8 @@ mod tests {
             detach_bot() -> VerbFuture<'_>;
             attach_tee(ws_uri: String) -> VerbFuture<'_>;
             detach_tee() -> VerbFuture<'_>;
+            attach_split(ws_uri: String, sample_rate: u32) -> VerbFuture<'_>;
+            detach_split() -> VerbFuture<'_>;
             continue_session(onward: ImsLeg) -> VerbFuture<'_>;
         }
     }

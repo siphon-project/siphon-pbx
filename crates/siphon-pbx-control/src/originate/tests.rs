@@ -776,6 +776,12 @@ impl CallControl for FakeControl {
     fn detach_tee(&self) -> VerbFuture<'_> {
         self.other("detach_tee")
     }
+    fn attach_split(&self, _ws_uri: String, _sample_rate: u32) -> VerbFuture<'_> {
+        self.other("attach_split")
+    }
+    fn detach_split(&self) -> VerbFuture<'_> {
+        self.other("detach_split")
+    }
     fn continue_session(&self, _onward: ImsLeg) -> VerbFuture<'_> {
         self.other("continue_session")
     }
