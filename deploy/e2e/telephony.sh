@@ -2286,6 +2286,141 @@ done
 [ "$listed" = "$expected" ] || fail "the call log lists $listed, not $expected"
 
 fi
+if step 2 "leak: calls through the real engine leave no live registry behind and no memory in it"; then
+# The media-engine leak gate (deploy/e2e/leak_gate.py says what it can and cannot see: a leak of a few hundred
+# bytes a call, not the ~20 B the engine's own four-hour soak found). Placed in part 2 for its headroom, and
+# after the call-log step because that one lists every call the stack has kept and would see these.
+#
+#   (a) registries: after a burst, every engine gauge of what is alive, siphon-sip's open dialogs and
+#       siphon-pbx's calls in progress are back at their baseline within a deadline.
+#   (b) memory: siphon-rtp's jemalloc `stats.allocated` at rest after a warm-up burst, after a measured burst
+#       and after a second one. A leak must grow it in both, by more than the budget a call.
+#
+# The positive control comes first: a call kept up on purpose (the menu waits for a key nobody presses) must
+# put the registries above their baseline, and the drain check must refuse it, before any of the below can be
+# believed to be able to fail.
+leak_gate="$here/leak_gate.py"
+leak_calls=400
+leak_budget=256
+leak_warm_calls=100
+
+# leak_reading: one JSON line of everything the gate reads, through the operator API and siphon-pbx's own
+# metrics: the engine's series, siphon-sip's open dialogs and siphon-pbx's calls.
+leak_reading() {
+  local engine_state sip_state in_progress
+  engine_state="$(operator_call GET /operator/system/media)" || fail "the media engine's state could not be read"
+  sip_state="$(operator_call GET /operator/system/sip)" || fail "siphon-sip's state could not be read"
+  in_progress="$(metric siphon_pbx_calls_in_progress)"
+  [[ "$in_progress" =~ ^[0-9]+$ ]] || fail "siphon-pbx's calls in progress did not read: '$in_progress'"
+  jq -cn --argjson engine_state "$engine_state" --argjson sip_state "$sip_state" --argjson in_progress "$in_progress" \
+    '{engine: $engine_state.state.value.series, sip_dialogs: $sip_state.metrics.value.sip.dialogs_active,
+      calls_in_progress: $in_progress}'
+}
+
+# leak_drained <baseline file> <what>: waits until every registry is back at its baseline, or fails naming
+# the ones that are not.
+leak_drained() {
+  local reason="" _
+  for _ in $(seq 60); do
+    leak_reading >"$work/leak-now.json"
+    if reason="$(python3 -I "$leak_gate" stuck "$1" "$work/leak-now.json")"; then
+      return 0
+    fi
+    sleep 1
+  done
+  fail "$2: still live a minute later: $reason (now $(cat "$work/leak-now.json"))"
+}
+
+# leak_rest <stage file>: waits until the stack is at rest (no call, registries unchanged for three seconds),
+# then reads three times two seconds apart into the stage file, which is what a memory figure is taken from.
+leak_rest() {
+  local _ settled=0
+  leak_reading >"$work/leak-before.json"
+  for _ in $(seq 90); do
+    sleep 1
+    leak_reading >"$work/leak-now.json"
+    if python3 -I "$leak_gate" same "$work/leak-before.json" "$work/leak-now.json"; then
+      settled=$((settled + 1))
+    else
+      settled=0
+    fi
+    cp "$work/leak-now.json" "$work/leak-before.json"
+    [ "$settled" -ge 3 ] && break
+  done
+  [ "$settled" -ge 3 ] || fail "the stack never came to rest: $(cat "$work/leak-now.json")"
+  : >"$1"
+  for _ in 1 2 3; do
+    leak_reading >>"$1"
+    sleep 2
+  done
+}
+
+# leak_burst <calls> <name>: that many answered calls, three at a time, to the announcement flow. The
+# engine's media window is sixteen ports wide, so three at once is what it takes without refusing one.
+leak_burst() {
+  local calls="$1" log="$work/sipp-leak-$2.log"
+  cp "$here/invite_answered_uac.xml" "$work/scenarios/invite_answered_uac.xml"
+  if ! docker run --rm $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf /scenarios/invite_answered_uac.xml -i "$stack_address" -p 5072 -s +15550102 \
+    -cid_str "e2e-leak-$run-$2-%u@example.invalid" \
+    -m "$calls" -l 3 -r 10 -rp 1000 -timeout 180s -timeout_error "$stack_address:5060" >"$log" 2>&1; then
+    tail -n 40 "$log" >&2
+    fail "the $2 burst of $calls calls did not complete"
+  fi
+}
+
+leak_rest "$work/leak-baseline.jsonl"
+tail -n 1 "$work/leak-baseline.jsonl" >"$work/leak-baseline.json"
+printf '   at rest: %s\n' "$(cat "$work/leak-baseline.json")"
+
+# The positive control. The menu plays three seconds and then waits for a key for several more: the call is
+# up for many seconds, answered, with media allocated. It is started detached and not waited for.
+cp "$here/invite_answered_uac.xml" "$work/scenarios/invite_answered_uac.xml"
+unfinished="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_answered_uac.xml -i "$stack_address" -p 5073 -s +15550104 \
+  -cid_str "e2e-leak-unfinished-$run@example.invalid" \
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060")"
+leak_up=""
+for _ in $(seq 40); do
+  leak_reading >"$work/leak-up.json"
+  if python3 -I "$leak_gate" stuck "$work/leak-baseline.json" "$work/leak-up.json" >"$work/leak-up.txt"; then
+    sleep 0.25
+  else
+    leak_up=yes
+    break
+  fi
+done
+if [ -z "$leak_up" ]; then
+  docker rm --force "$unfinished" >/dev/null 2>&1 || true
+  fail "a call held up on purpose left every registry at its baseline, so the gate cannot see a live call: $(cat "$work/leak-up.json")"
+fi
+printf '   a call kept up is seen: %s\n' "$(cat "$work/leak-up.txt")"
+grep -q 'siphon_rtp_sessions' "$work/leak-up.txt" ||
+  { docker rm --force "$unfinished" >/dev/null 2>&1 || true; fail "the held call is not in the engine's session gauge: $(cat "$work/leak-up.txt")"; }
+phone_passed "$unfinished" "a caller that waited out the menu and was hung up on by the flow"
+docker rm --force "$unfinished" >/dev/null 2>&1 || true
+leak_drained "$work/leak-baseline.json" "the held call has ended"
+
+# The warm-up: the same burst shape, so the engine's tables and the allocator's caches have grown to what this
+# load needs before the first figure is taken.
+leak_burst "$leak_warm_calls" warm
+leak_drained "$work/leak-baseline.json" "after the warm-up burst"
+leak_rest "$work/leak-stage-0.jsonl"
+for burst in 1 2; do
+  leak_burst "$leak_calls" "measured-$burst"
+  leak_drained "$work/leak-baseline.json" "after measured burst $burst"
+  leak_rest "$work/leak-stage-$burst.jsonl"
+done
+leak_verdict="$(python3 -I "$leak_gate" judge "$leak_calls" "$leak_budget" \
+  "$work/leak-stage-0.jsonl" "$work/leak-stage-1.jsonl" "$work/leak-stage-2.jsonl")" || {
+  printf '%s\n' "$leak_verdict" >&2
+  fail "the media engine kept memory across the bursts, or a burst never reached it (see LEAK_GATE above)"
+}
+printf '   %s\n' "$leak_verdict"
+
+fi
 if step 1 "a call to the DID without its leading + still reaches the flow that claims the + form"; then
 # The hang-up flow claims +15550100; a carrier delivering 15550100 (no +) must reach it, not 404.
 call_id="e2e-noplus-$run@example.invalid"
