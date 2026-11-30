@@ -63,7 +63,7 @@ jobs:
           threshold=1500
           # path  max production lines  # why
           allowlist='
-          crates/siphon-pbx-control/src/actor.rs 8824 # the per-call actor and the execution of its commands (+15: the web-call routing and the brief and record facts it carries; +105: the two translation call inputs and their arms, the split applied at each bridge, at the answer of a connecting dial and after a transfer, and the dispatch of the Translate action; the rest is in actor/translation.rs)
+          crates/siphon-pbx-control/src/actor.rs 8844 # the per-call actor and the execution of its commands (+15: the web-call routing and the brief and record facts it carries; +105: the two translation call inputs and their arms, the split applied at each bridge, at the answer of a connecting dial and after a transfer, and the dispatch of the Translate action; +20: the arm that takes a request to switch translation from the registry mailbox and the flag that holds a split back until a bridging dial has bridged; the rest is in actor/translation.rs)
           crates/siphon-pbx-flow/src/executor.rs 5097 # the flow executor, one function per block kind
           crates/siphon-pbx-core/src/siphon_sip.rs 3181 # renders siphon-sip configuration, one section per feature
           crates/siphon-pbx-control/src/resolve.rs 2478 # grew by accretion; split pending (+20: the release of a refused reattached web call token, its trait method and implementation; +11: the spending process on the web-call method; +74: the stranger gate over WebSocket, the gate every call passes, now shared with web calls, and their two trait methods; the rest is in resolve/web_calls.rs)
@@ -78,7 +78,7 @@ jobs:
           crates/siphon-pbx-flow/src/sim.rs 1727 # the simulator, one arm per engine command
           crates/siphon-pbx-core/src/ai/providers.rs 1726 # grew by accretion; split pending
           crates/siphon-pbx-control/src/originate.rs 1688 # grew by accretion; split pending (+2: a placed call carries no web call)
-          crates/siphon-pbx-api/src/lib.rs 1630 # the route table (+4: the ice-servers route and its state field; +17: the web-call routes; +14: the websocket origin routes, one pair for the organisation and one for the operator; +14: the operator voice bot routes; +8: the translator brief route and its router)
+          crates/siphon-pbx-api/src/lib.rs 1640 # the route table (+4: the ice-servers route and its state field; +17: the web-call routes; +14: the websocket origin routes, one pair for the organisation and one for the operator; +14: the operator voice bot routes; +8: the translator brief route and its router; +10: the mid-call translation routes and the cluster route that carries them)
           crates/siphon-pbx-core/src/extensions.rs 1561 # grew by accretion; split pending
           '
           status=0

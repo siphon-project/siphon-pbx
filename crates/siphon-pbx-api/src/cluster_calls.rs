@@ -23,7 +23,9 @@ use siphon_pbx_core::TenantId;
 use siphon_pbx_core::cluster_request::{self, RequestKey};
 use siphon_pbx_core::https;
 use siphon_pbx_core::instances::{self, Instance, NodeId};
-use siphon_pbx_core::live_call_registry::{EndError, LiveCall};
+use siphon_pbx_core::live_call_registry::{
+    EndError, LiveCall, TranslationError, TranslationLanguages, TranslationRefusal,
+};
 
 use crate::AppState;
 
@@ -31,11 +33,16 @@ use crate::AppState;
 const LIST_TARGET: &str = "/cluster/calls/live";
 /// Where a node is asked to end one.
 const END_TARGET: &str = "/cluster/calls/live/end";
+/// Where a node is asked to switch a call's translation on or off.
+const TRANSLATE_TARGET: &str = "/cluster/calls/live/translation";
 
 /// How long one node may take to answer. A list is a read of memory, and an end is one control-plane verb.
 const LIST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3);
 const END_DEADLINE: std::time::Duration = std::time::Duration::from_secs(
     siphon_pbx_core::live_call_registry::END_ANSWER_DEADLINE.as_secs() + 3,
+);
+const TRANSLATE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(
+    siphon_pbx_core::live_call_registry::TRANSLATION_ANSWER_DEADLINE.as_secs() + 3,
 );
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
@@ -52,6 +59,23 @@ struct EndBody {
     tenant: TenantId,
     id: String,
     by: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct TranslateBody {
+    tenant: TenantId,
+    id: String,
+    by: String,
+    on: bool,
+    #[serde(default)]
+    languages: TranslationLanguages,
+}
+
+/// What a node answers when it refused to switch a translation: the refusal itself, so the node that was asked
+/// can answer its own caller exactly as the owning node would have.
+#[derive(Debug, Serialize, Deserialize)]
+struct RefusedBody {
+    refusal: TranslationRefusal,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -233,6 +257,63 @@ pub async fn end_on(
     }
 }
 
+/// Ask `node`, which carries the call, to switch its translation on or off, `by` being who asked. The answer is the
+/// owning node's actor's, refusals included.
+pub async fn translate_on(
+    state: &AppState,
+    node: &str,
+    tenant: &TenantId,
+    id: &str,
+    on: bool,
+    languages: TranslationLanguages,
+    by: &str,
+) -> Result<(), TranslationError> {
+    let unreachable =
+        |reason: String| TranslationError::Refused(TranslationRefusal::Failed { reason });
+    let node = NodeId::parse(node).map_err(|_| TranslationError::NotFound)?;
+    let Some(peers) = peers(state).await else {
+        return Err(unreachable(
+            "the node that carries the call cannot be reached from here".to_owned(),
+        ));
+    };
+    let body = serde_json::to_vec(&TranslateBody {
+        tenant: tenant.clone(),
+        id: id.to_owned(),
+        by: by.to_owned(),
+        on,
+        languages,
+    })
+    .map_err(|error| unreachable(error.to_string()))?;
+    let response = ask(
+        state,
+        &peers,
+        &node,
+        "POST",
+        TRANSLATE_TARGET,
+        body,
+        TRANSLATE_DEADLINE,
+    )
+    .await
+    .map_err(|reason| {
+        tracing::warn!(%node, %reason, "the node carrying a call could not be asked to switch its translation");
+        unreachable(format!("node {node} could not be reached"))
+    })?;
+    match response.status {
+        204 => Ok(()),
+        404 => Err(TranslationError::NotFound),
+        410 => Err(TranslationError::Gone),
+        status => {
+            if let Ok(RefusedBody { refusal }) = serde_json::from_slice(&response.body) {
+                return Err(TranslationError::Refused(refusal));
+            }
+            let reason = serde_json::from_slice::<FailedBody>(&response.body)
+                .map(|body| body.reason)
+                .unwrap_or_else(|_| format!("node {node} answered {status}"));
+            Err(unreachable(reason))
+        }
+    }
+}
+
 /// The node that signed `headers`' request, when it is a live member other than this one and the
 /// signature covers exactly this request. Everything else is answered `404`, as a route that is not there.
 async fn from_a_node(
@@ -312,6 +393,56 @@ pub async fn end_here(
             }),
         )),
     }
+}
+
+/// Another node asks this one's actor to switch a call's translation.
+pub async fn translate_here(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, (StatusCode, Json<TranslateRefusalOut>)> {
+    let refuse = |status: StatusCode| (status, Json(TranslateRefusalOut::default()));
+    from_a_node(&state, &headers, "POST", TRANSLATE_TARGET, &body)
+        .await
+        .map_err(refuse)?;
+    let request: TranslateBody =
+        serde_json::from_slice(&body).map_err(|_| refuse(StatusCode::BAD_REQUEST))?;
+    match state
+        .live_call_registry
+        .translate(
+            &request.tenant,
+            &request.id,
+            request.on,
+            request.languages,
+            &request.by,
+        )
+        .await
+    {
+        Ok(()) => Ok(StatusCode::NO_CONTENT),
+        Err(TranslationError::NotFound) => Err(refuse(StatusCode::NOT_FOUND)),
+        Err(TranslationError::Gone) => Err(refuse(StatusCode::GONE)),
+        Err(TranslationError::Refused(refusal)) => Err((
+            crate::routes::live_calls::refusal_status(&refusal),
+            Json(TranslateRefusalOut {
+                refusal: Some(refusal),
+            }),
+        )),
+        Err(error @ TranslationError::TimedOut) => Err((
+            StatusCode::BAD_GATEWAY,
+            Json(TranslateRefusalOut {
+                refusal: Some(TranslationRefusal::Failed {
+                    reason: error.to_string(),
+                }),
+            }),
+        )),
+    }
+}
+
+/// The refusal a node gives for a translation it did not switch; empty for a status that says it all.
+#[derive(Debug, Default, Serialize)]
+pub struct TranslateRefusalOut {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refusal: Option<TranslationRefusal>,
 }
 
 /// The reason a node gives for an end it could not carry out.

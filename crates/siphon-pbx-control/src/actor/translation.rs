@@ -6,6 +6,9 @@
 //! call's audio, and re-attached after every bridge, is [`crate::media_intent::Translation`].
 
 use super::*;
+use siphon_pbx_core::live_call_registry::{
+    Side, TranslationLanguages, TranslationRefusal, TranslationReply, TranslationState,
+};
 
 /// A call's translation as the call's actor keeps it.
 pub(super) struct TranslationCall {
@@ -28,6 +31,9 @@ pub(super) struct TranslationCall {
     /// The split most recently closed here. An end for it that arrives later is the engine catching up, and
     /// must not touch whatever replaced it.
     last_closed_stream: Option<String>,
+    /// The split a switch-off took down, until the engine's own end for it arrives (or a new split, or a
+    /// transfer, makes it irrelevant). What the console reads as "ending".
+    awaiting_end: Option<String>,
 }
 
 impl Calling<'_> {
@@ -117,6 +123,7 @@ impl Calling<'_> {
             connected_leg: None,
             current_stream: None,
             last_closed_stream: None,
+            awaiting_end: None,
         });
         tracing::info!(
             sip_call_id = self.sip_call_id,
@@ -236,6 +243,17 @@ impl Calling<'_> {
             );
             return;
         };
+        if self.media.translation.is_none() {
+            // Switched off before the engine's start arrived: the split it announces was detached already,
+            // and counting it would put seconds on a call that was no longer translated.
+            tracing::info!(
+                sip_call_id = self.sip_call_id,
+                stream_id,
+                "the engine announced a split that was switched off meanwhile; ignoring it"
+            );
+            return;
+        }
+        translation.awaiting_end = None;
         translation.stretch_started = Some(services.clock.now());
         translation.end_reason = None;
         translation.current_stream = Some(stream_id.to_owned());
@@ -341,10 +359,16 @@ impl Calling<'_> {
             // own race, never). An end for a split already closed here, or for one that is not the current
             // one, says nothing about the current split: it must not end, detach or recount it.
             let is_current = translation.current_stream.as_deref() == Some(stream_id);
+            // After a switch-off no intent is left, so an end that is not the current split's can only be one
+            // that was taken down on purpose.
             let stale = !is_current
                 && (translation.last_closed_stream.as_deref() == Some(stream_id)
-                    || translation.current_stream.is_some());
+                    || translation.current_stream.is_some()
+                    || self.media.translation.is_none());
             if stale {
+                if translation.awaiting_end.as_deref() == Some(stream_id) {
+                    translation.awaiting_end = None;
+                }
                 tracing::info!(
                     sip_call_id = self.sip_call_id,
                     stream_id,
@@ -453,6 +477,7 @@ impl Calling<'_> {
             translation.connected_leg = Some(target_sip_call_id)
                 .filter(|id| !id.is_empty())
                 .map(str::to_owned);
+            translation.awaiting_end = None;
             // A transfer replaces the leg, which deletes the engine call the split was on. If its end never
             // arrived the split is closed here: its seconds count up to now, its reason is `call_deleted`, and
             // **nothing is detached**, because the engine call is gone and a detach would fail, which hangs
@@ -514,5 +539,321 @@ impl Calling<'_> {
             secs: u32::try_from(secs).unwrap_or(u32::MAX),
             end_reason,
         })
+    }
+
+    /// Where this call's translation stands, as the registry tells the console.
+    pub(super) fn translation_state(&self) -> TranslationState {
+        if self
+            .media
+            .translation
+            .as_ref()
+            .is_some_and(|intent| intent.attached)
+        {
+            TranslationState::On
+        } else if self
+            .translation
+            .as_ref()
+            .is_some_and(|translation| translation.awaiting_end.is_some())
+        {
+            TranslationState::Ending
+        } else {
+            TranslationState::Off
+        }
+    }
+
+    /// Carry out a request to switch the call's translation and answer it. The one thing it can hand the flow is
+    /// the event that ends the call, when a switch-off could not take the split down.
+    pub(super) async fn answer_a_translation_request(
+        &mut self,
+        request: siphon_pbx_core::live_call_registry::TranslationRequest,
+        caller_extension: Option<&ExtensionId>,
+        services: &Services,
+        tenant: &TenantId,
+    ) -> Option<Event> {
+        let (reply, event) = self
+            .switch_translation(
+                request.on,
+                request.languages,
+                &request.by,
+                caller_extension,
+                services,
+                tenant,
+            )
+            .await;
+        let _ = request.reply.send(reply);
+        event
+    }
+
+    /// Switch the call's translation on or off because somebody asked, and say how it went.
+    ///
+    /// **The reply is the engine's answer, not a promise.** It is sent only after the split was accepted or
+    /// refused, and a refusal leaves the call exactly as it was: direct, with no intent left behind that a later
+    /// bridge would act on. A switch-off that cannot be carried out is the one case that gives the flow an
+    /// event, because a split whose state is unknown is not something a call can be left in (see
+    /// [`Self::translation_ended`], which ends the call for the same reason).
+    async fn switch_translation(
+        &mut self,
+        on: bool,
+        languages: TranslationLanguages,
+        by: &str,
+        caller_extension: Option<&ExtensionId>,
+        services: &Services,
+        tenant: &TenantId,
+    ) -> (TranslationReply, Option<Event>) {
+        if on {
+            let reply = self
+                .switch_translation_on(languages, by, caller_extension, services, tenant)
+                .await;
+            (reply, None)
+        } else {
+            self.switch_translation_off(by, services).await
+        }
+    }
+
+    async fn switch_translation_on(
+        &mut self,
+        languages: TranslationLanguages,
+        by: &str,
+        caller_extension: Option<&ExtensionId>,
+        services: &Services,
+        tenant: &TenantId,
+    ) -> TranslationReply {
+        let refused = |refusal| TranslationReply::Refused(refusal);
+        // Not connected until the pair is on the engine: an answered dial placed for a caller already anchored is
+        // followed by the bridge, whose re-attach would take down a split asked for in between.
+        if !self.bridged || self.awaiting_the_bridge {
+            return refused(TranslationRefusal::NotConnected);
+        }
+        if self.bot_attached || self.consult.is_some() {
+            return refused(TranslationRefusal::NotTwoParty);
+        }
+        if self
+            .media
+            .translation
+            .as_ref()
+            .is_some_and(|intent| intent.attached)
+        {
+            return refused(TranslationRefusal::AlreadyOn);
+        }
+        // A Translate step already opened this call's session, and its split was refused or has ended: asking
+        // again uses the session it has. Otherwise a session is opened now, from the languages the two
+        // extensions' users have said (there is no step to name them).
+        let previous = if self.media.translation.is_some() && self.translation.is_some() {
+            None
+        } else {
+            match self
+                .open_a_session_mid_call(languages, caller_extension, services, tenant)
+                .await
+            {
+                Ok(previous) => Some(previous),
+                Err(refusal) => return refused(refusal),
+            }
+        };
+        self.prepare_the_translation(services).await;
+        match self.media.start_split(self.control).await {
+            Some(media_intent::Reattached::Translation) => {
+                tracing::info!(
+                    sip_call_id = self.sip_call_id,
+                    by,
+                    "translation was switched on mid-call and the engine split the call"
+                );
+                TranslationReply::Switched
+            }
+            Some(media_intent::Reattached::Lost { what, reason }) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    by,
+                    what,
+                    reason,
+                    "translation was asked for mid-call and the engine would not split the call; it stays direct"
+                );
+                if let Some(previous) = previous {
+                    // Nothing was started: no intent for a later bridge to act on, and the record as it was.
+                    self.media.translation = None;
+                    self.translation = previous;
+                } else {
+                    self.translation_refused();
+                }
+                refused(TranslationRefusal::Engine { reason })
+            }
+            _ => refused(TranslationRefusal::Failed {
+                reason: "the call carries no translation to start".to_owned(),
+            }),
+        }
+    }
+
+    /// Open the session a mid-call switch-on needs and record the intent, or say why it cannot. Returns what
+    /// the call kept of an earlier translation (switched off since), so a refused split can put it back.
+    async fn open_a_session_mid_call(
+        &mut self,
+        languages: TranslationLanguages,
+        caller_extension: Option<&ExtensionId>,
+        services: &Services,
+        tenant: &TenantId,
+    ) -> Result<Option<TranslationCall>, TranslationRefusal> {
+        let failed = |what: &str, error: &siphon_pbx_core::Error| TranslationRefusal::Failed {
+            reason: format!("{what}: {error}"),
+        };
+        match services.translation.available(tenant).await {
+            Ok(true) => {}
+            Ok(false) => return Err(TranslationRefusal::NoTranslator),
+            Err(error) => {
+                tracing::error!(sip_call_id = self.sip_call_id, %error, "the organisation's translator could not be looked up");
+                return Err(failed("the translator could not be looked up", &error));
+            }
+        }
+        let caller_holder = match caller_extension.filter(|_| languages.caller.is_none()) {
+            Some(extension) => services
+                .translation
+                .holder_of(tenant, extension.as_str())
+                .await
+                .map_err(|error| failed("the caller's user could not be looked up", &error))?,
+            None => None,
+        };
+        let callee_number = self
+            .transferred_to
+            .clone()
+            .or_else(|| self.legs.answered_extension().map(str::to_owned));
+        let callee_holder = match callee_number
+            .as_ref()
+            .filter(|_| languages.callee.is_none())
+        {
+            Some(number) => services
+                .translation
+                .holder_of(tenant, number)
+                .await
+                .map_err(|error| failed("the callee's user could not be looked up", &error))?,
+            None => None,
+        };
+        let spoken = |holder: Option<&siphon_pbx_core::translation_sessions::Holder>, side| {
+            holder
+                .and_then(|holder| holder.language.as_deref())
+                .ok_or(TranslationRefusal::LanguageUnknown { side })
+                .and_then(|tag| {
+                    siphon_pbx_flow::ids::LanguageTag::parse(tag).map_err(|error| {
+                        TranslationRefusal::Failed {
+                            reason: error.to_string(),
+                        }
+                    })
+                })
+        };
+        // What the request names wins over what a user has said; only a party it leaves out is looked up.
+        let caller_language = match languages.caller {
+            Some(language) => language,
+            None => spoken(caller_holder.as_ref(), Side::Caller)?,
+        };
+        let (callee_language, callee_named) = match languages.callee {
+            Some(language) => (language, true),
+            None => (spoken(callee_holder.as_ref(), Side::Callee)?, false),
+        };
+        let caller = siphon_pbx_core::translation_sessions::Party {
+            role: siphon_pbx_core::translation_sessions::Role::Caller,
+            name: Some(self.caller_name.clone()).filter(|name| !name.is_empty()),
+            number: Some(self.caller_number.clone()).filter(|number| !number.is_empty()),
+            language: caller_language.to_string(),
+            sip_call_id: Some(self.sip_call_id.to_owned()),
+        };
+        let opened = match services
+            .translation
+            .open(tenant, self.sip_call_id, &caller)
+            .await
+        {
+            Ok(Some(opened)) => opened,
+            Ok(None) => return Err(TranslationRefusal::NoTranslator),
+            Err(error) => {
+                tracing::error!(sip_call_id = self.sip_call_id, %error, "a translation session could not be opened mid-call");
+                return Err(failed("a translation session could not be opened", &error));
+            }
+        };
+        let previous = self.translation.take();
+        let carried = previous.as_ref();
+        self.media.translation = Some(media_intent::Translation::new(
+            opened.ws_uri,
+            opened.sample_rate,
+        ));
+        self.translation = Some(TranslationCall {
+            tenant: tenant.clone(),
+            token: opened.token,
+            // A language the request named is the callee's whoever answers; one found on the answering user is
+            // looked for again after a transfer, with this as what is spoken until it is found.
+            callee_language: if callee_named {
+                siphon_pbx_flow::model::CalleeLanguage::Fixed {
+                    language: callee_language,
+                }
+            } else {
+                siphon_pbx_flow::model::CalleeLanguage::AnsweringUser {
+                    fallback: callee_language,
+                }
+            },
+            stretch_started: None,
+            secs: carried.map_or(0, |earlier| earlier.secs),
+            end_reason: None,
+            connected_leg: None,
+            current_stream: None,
+            last_closed_stream: carried.and_then(|earlier| earlier.last_closed_stream.clone()),
+            awaiting_end: None,
+        });
+        Ok(previous)
+    }
+
+    async fn switch_translation_off(
+        &mut self,
+        by: &str,
+        services: &Services,
+    ) -> (TranslationReply, Option<Event>) {
+        let Some(attached) = self
+            .media
+            .translation
+            .as_ref()
+            .map(|intent| intent.attached)
+        else {
+            return (
+                TranslationReply::Refused(TranslationRefusal::AlreadyOff),
+                None,
+            );
+        };
+        let now = services.clock.now();
+        if attached {
+            match self.control.detach_split().await {
+                Ok(()) => {}
+                Err(VerbError::Gone) => return (TranslationReply::AlreadyGone, None),
+                Err(error) => {
+                    tracing::error!(
+                        sip_call_id = self.sip_call_id,
+                        by,
+                        %error,
+                        "the split could not be stopped, so the parties cannot hear each other and nothing \
+                         can fix that; ending the call"
+                    );
+                    return (
+                        TranslationReply::Refused(TranslationRefusal::Failed {
+                            reason: error.to_string(),
+                        }),
+                        Some(Event::CommandFailed {
+                            reason: format!(
+                                "translation was switched off and the call could not be made audible again: {error}"
+                            ),
+                        }),
+                    );
+                }
+            }
+        }
+        // Whatever was waiting for a bridge is cancelled with it: with no intent left, a re-bridge or a
+        // transfer does not split the call again.
+        self.media.translation = None;
+        if let Some(translation) = &mut self.translation {
+            if let Some(started) = translation.stretch_started.take() {
+                translation.secs += now.duration_since(started).as_secs().max(0);
+            }
+            translation.end_reason = Some("switched_off".to_owned());
+            translation.last_closed_stream = translation.current_stream.take();
+            translation.awaiting_end = translation.last_closed_stream.clone();
+        }
+        tracing::info!(
+            sip_call_id = self.sip_call_id,
+            by,
+            "translation was switched off and the parties hear each other directly"
+        );
+        (TranslationReply::Switched, None)
     }
 }

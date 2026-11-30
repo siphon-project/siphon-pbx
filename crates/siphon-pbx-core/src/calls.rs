@@ -94,7 +94,7 @@ pub struct CallDetails {
 pub struct TranslationRecord {
     /// Whole seconds the parties were translated, summed over every stretch the call had.
     pub secs: u32,
-    /// Why the last stretch ended, as the media engine said it (`ws_closed`, `detached`, `call_deleted`),
+    /// Why the last stretch ended, as the media engine said it (`ws_closed`, `detached`, `call_deleted`, `switched_off`),
     /// or a reason of this PBX's own where the engine said none.
     pub end_reason: Option<String>,
 }

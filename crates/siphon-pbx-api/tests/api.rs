@@ -15672,10 +15672,16 @@ fn member_route(method: &str, path: &str) -> bool {
         "DELETE" => {
             path == message
                 || path == "/api/v1/calls/00000000-0000-4000-8000-000000000000/recording"
+                // Switching a call's translation off, as on.
+                || path == "/api/v1/calls/live/00000000-0000-4000-8000-000000000000/translation"
         }
         // A member ends a call that is up on one of their own extensions, and the route says for itself
         // which those are.
-        "POST" => path == "/api/v1/calls/live/00000000-0000-4000-8000-000000000000/hang-up",
+        "POST" => {
+            path == "/api/v1/calls/live/00000000-0000-4000-8000-000000000000/hang-up"
+                // And switches translation on one of them, on the same terms.
+                || path == "/api/v1/calls/live/00000000-0000-4000-8000-000000000000/translation"
+        }
         // A member sets do-not-disturb and the forwards of the extensions they hold, and the route says
         // for itself which those are.
         "PUT" => {
@@ -32263,6 +32269,7 @@ fn a_live_call(
         connected_to: None,
         started_at: "2026-09-16T15:28:00Z".parse().expect("timestamp"),
         answered_at: None,
+        translation: siphon_pbx_core::live_call_registry::TranslationState::Off,
     }
 }
 
@@ -32275,7 +32282,11 @@ fn an_actor_for(
 ) -> tokio::task::JoinHandle<Option<String>> {
     let (guard, mut requests) = registry.register(call);
     tokio::spawn(async move {
-        let request = requests.recv().await?;
+        let Some(siphon_pbx_core::live_call_registry::LiveRequest::End(request)) =
+            requests.recv().await
+        else {
+            return None;
+        };
         let by = request.by.clone();
         if let Some(reply) = reply {
             let _ = request.reply.send(reply);
@@ -32535,6 +32546,630 @@ async fn a_member_sees_and_ends_only_the_calls_on_their_own_extensions() {
     test.finish().await.expect("cleanup");
 }
 
+/// Register `call` in `registry` and stand in for its actor: it answers each request to switch the call's
+/// translation with the next of `replies`, then the call is over. Returns what it was asked, as (on, by, languages).
+fn a_translating_actor_for(
+    registry: &Arc<siphon_pbx_core::live_call_registry::LiveCallRegistry>,
+    call: siphon_pbx_core::live_call_registry::LiveCall,
+    replies: Vec<siphon_pbx_core::live_call_registry::TranslationReply>,
+) -> tokio::task::JoinHandle<
+    Vec<(
+        bool,
+        String,
+        siphon_pbx_core::live_call_registry::TranslationLanguages,
+    )>,
+> {
+    use siphon_pbx_core::live_call_registry::LiveRequest;
+    let (guard, mut requests) = registry.register(call);
+    tokio::spawn(async move {
+        let mut asked = Vec::new();
+        for reply in replies {
+            let Some(LiveRequest::Translation(request)) = requests.recv().await else {
+                break;
+            };
+            asked.push((request.on, request.by.clone(), request.languages.clone()));
+            let _ = request.reply.send(reply);
+        }
+        drop(guard);
+        asked
+    })
+}
+
+fn asked_without_languages(
+    asked: Vec<(
+        bool,
+        String,
+        siphon_pbx_core::live_call_registry::TranslationLanguages,
+    )>,
+) -> Vec<(bool, String)> {
+    asked.into_iter().map(|(on, by, _)| (on, by)).collect()
+}
+
+fn translation_path(id: &str) -> String {
+    format!("/api/v1/calls/live/{id}/translation")
+}
+
+#[tokio::test]
+async fn an_organisation_switches_translation_on_and_off_on_its_own_call_and_never_on_anothers() {
+    use siphon_pbx_core::live_call_registry::TranslationReply::Switched;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let office_tenant = tenant_of(&test, "office.test").await;
+    let other_tenant = tenant_of(&test, "other.test").await;
+    let registry = Arc::clone(&office.state.live_call_registry);
+    let ours = a_translating_actor_for(
+        &registry,
+        a_live_call(&office_tenant, "siphon-pbx", "ours@example.invalid", &[]),
+        vec![Switched, Switched],
+    );
+    let theirs = a_translating_actor_for(
+        &registry,
+        a_live_call(&other_tenant, "siphon-pbx", "theirs@example.invalid", &[]),
+        vec![Switched],
+    );
+
+    // Another organisation's call is not found from here, and its actor is never asked.
+    let refused = office
+        .json(
+            "POST",
+            &translation_path("theirs@example.invalid"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.body);
+    let refused = office
+        .json(
+            "DELETE",
+            &translation_path("theirs@example.invalid"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.body);
+    assert!(
+        !theirs.is_finished(),
+        "the other organisation's actor was asked"
+    );
+    // The control beside it: its own organisation switches it.
+    let on_theirs = other
+        .json(
+            "POST",
+            &translation_path("theirs@example.invalid"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(
+        on_theirs.status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        on_theirs.body
+    );
+    let asked = theirs.await.expect("the actor");
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0].0);
+
+    // Its own: on, then off, each through its actor and each audited.
+    for (method, expected_on) in [("POST", true), ("DELETE", false)] {
+        let switched = office
+            .json(method, &translation_path("ours@example.invalid"), json!({}))
+            .await;
+        assert_eq!(switched.status, StatusCode::NO_CONTENT, "{}", switched.body);
+        let action = if expected_on {
+            "call.translation_on"
+        } else {
+            "call.translation_off"
+        };
+        let log = office.get("/api/v1/audit").await;
+        assert!(
+            log.body.as_array().expect("entries").iter().any(|entry| {
+                entry["action"] == action
+                    && entry["subject"] == "ours@example.invalid"
+                    && entry["actor"] == "Alex Morgan"
+            }),
+            "{action}: {}",
+            log.body
+        );
+    }
+    assert_eq!(
+        asked_without_languages(ours.await.expect("the actor")),
+        vec![
+            (true, "Alex Morgan".to_owned()),
+            (false, "Alex Morgan".to_owned())
+        ]
+    );
+    // A call that is not up is not found.
+    let none = office
+        .json(
+            "POST",
+            &translation_path("nobody@example.invalid"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(none.status, StatusCode::NOT_FOUND, "{}", none.body);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn every_refusal_of_a_translation_switch_has_its_status_and_code_and_leaves_no_audit_entry() {
+    use siphon_pbx_core::live_call_registry::{
+        Side, TranslationRefusal as Refusal,
+        TranslationReply::{self, AlreadyGone, Refused, Switched},
+    };
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let registry = Arc::clone(&office.state.live_call_registry);
+    let cases: Vec<(&str, TranslationReply, StatusCode, &str)> = vec![
+        ("accepted", Switched, StatusCode::NO_CONTENT, ""),
+        (
+            "not-connected",
+            Refused(Refusal::NotConnected),
+            StatusCode::CONFLICT,
+            "not_connected",
+        ),
+        (
+            "not-two-party",
+            Refused(Refusal::NotTwoParty),
+            StatusCode::CONFLICT,
+            "not_two_party",
+        ),
+        (
+            "already-on",
+            Refused(Refusal::AlreadyOn),
+            StatusCode::CONFLICT,
+            "already_translating",
+        ),
+        (
+            "already-off",
+            Refused(Refusal::AlreadyOff),
+            StatusCode::CONFLICT,
+            "not_translating",
+        ),
+        (
+            "engine",
+            Refused(Refusal::Engine {
+                reason: "ws-split-seated".to_owned(),
+            }),
+            StatusCode::CONFLICT,
+            "engine_refused",
+        ),
+        (
+            "no-translator",
+            Refused(Refusal::NoTranslator),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "no_translator",
+        ),
+        (
+            "no-language",
+            Refused(Refusal::LanguageUnknown { side: Side::Callee }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "language_unknown",
+        ),
+        (
+            "failed",
+            Refused(Refusal::Failed {
+                reason: "the session store is away".to_owned(),
+            }),
+            StatusCode::BAD_GATEWAY,
+            "translation_failed",
+        ),
+        ("gone", AlreadyGone, StatusCode::GONE, "call_over"),
+    ];
+    for (name, reply, status, code) in cases {
+        let id = format!("{name}@example.invalid");
+        let _actor = a_translating_actor_for(
+            &registry,
+            a_live_call(&tenant, "siphon-pbx", &id, &[]),
+            vec![reply],
+        );
+        let answered = office.json("POST", &translation_path(&id), json!({})).await;
+        assert_eq!(answered.status, status, "{name}: {}", answered.body);
+        if status != StatusCode::NO_CONTENT {
+            assert_eq!(error_code(&answered), code, "{name}");
+        }
+    }
+    // The refusals say why in the message, the engine's own words included.
+    let id = "engine-again@example.invalid";
+    let _actor = a_translating_actor_for(
+        &registry,
+        a_live_call(&tenant, "siphon-pbx", id, &[]),
+        vec![Refused(Refusal::Engine {
+            reason: "ws-split-seated".to_owned(),
+        })],
+    );
+    let answered = office.json("POST", &translation_path(id), json!({})).await;
+    assert!(
+        answered.body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("ws-split-seated")),
+        "{}",
+        answered.body
+    );
+    // Only the accepted switch is in the audit log.
+    let log = office.get("/api/v1/audit").await;
+    let switched: Vec<&Value> = log
+        .body
+        .as_array()
+        .expect("entries")
+        .iter()
+        .filter(|entry| {
+            entry["action"]
+                .as_str()
+                .is_some_and(|a| a.starts_with("call.translation_"))
+        })
+        .collect();
+    assert_eq!(switched.len(), 1, "{}", log.body);
+    assert_eq!(switched[0]["subject"], "accepted@example.invalid");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_languages_a_request_names_reach_the_actor_and_a_body_that_is_not_languages_is_refused()
+{
+    use siphon_pbx_core::live_call_registry::TranslationReply::Switched;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let registry = Arc::clone(&office.state.live_call_registry);
+    let actor = a_translating_actor_for(
+        &registry,
+        a_live_call(&tenant, "siphon-pbx", "named@example.invalid", &[]),
+        vec![Switched, Switched],
+    );
+    let path = translation_path("named@example.invalid");
+    // Refused before the actor is asked: not languages, a language that is not one, and a field nobody reads.
+    for body in [
+        json!({ "caller_language": "english please" }),
+        json!({ "callee_language": 3 }),
+        json!({ "caller": "en" }),
+    ] {
+        let refused = office.json("POST", &path, body.clone()).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{body}: {}",
+            refused.body
+        );
+        assert_eq!(error_code(&refused), "invalid");
+    }
+    assert!(
+        !actor.is_finished(),
+        "the actor was asked for a body that was refused"
+    );
+    // The control: the languages a program names, and the console's request with none at all.
+    let named = office
+        .json(
+            "POST",
+            &path,
+            json!({ "caller_language": "en", "callee_language": "nl-NL" }),
+        )
+        .await;
+    assert_eq!(named.status, StatusCode::NO_CONTENT, "{}", named.body);
+    let plain = office.json("POST", &path, json!({})).await;
+    assert_eq!(plain.status, StatusCode::NO_CONTENT, "{}", plain.body);
+    let asked = actor.await.expect("the actor");
+    assert_eq!(
+        asked[0].2.caller.as_ref().map(ToString::to_string),
+        Some("en".to_owned())
+    );
+    assert_eq!(
+        asked[0].2.callee.as_ref().map(ToString::to_string),
+        Some("nl-NL".to_owned())
+    );
+    assert_eq!(
+        asked[1].2,
+        siphon_pbx_core::live_call_registry::TranslationLanguages::default()
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_member_switches_translation_only_on_calls_on_their_own_extensions() {
+    use siphon_pbx_core::live_call_registry::TranslationReply::Switched;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let mut sam = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+    let holder = user_id(&mut office, "sam@example.com").await;
+    let held = office
+        .json(
+            "PUT",
+            "/api/v1/extensions/202/holder",
+            json!({ "holder": holder }),
+        )
+        .await;
+    assert_eq!(held.status, StatusCode::OK, "{}", held.body);
+    let tenant = tenant_of(&test, "office.test").await;
+    let registry = Arc::clone(&office.state.live_call_registry);
+    let mine = a_translating_actor_for(
+        &registry,
+        a_live_call(&tenant, "siphon-pbx", "mine@example.invalid", &["202"]),
+        vec![Switched],
+    );
+    let colleagues = a_translating_actor_for(
+        &registry,
+        a_live_call(
+            &tenant,
+            "siphon-pbx",
+            "colleagues@example.invalid",
+            &["201"],
+        ),
+        vec![Switched],
+    );
+    let refused = sam
+        .json(
+            "POST",
+            &translation_path("colleagues@example.invalid"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.body);
+    assert!(!colleagues.is_finished());
+    let switched = sam
+        .json("POST", &translation_path("mine@example.invalid"), json!({}))
+        .await;
+    assert_eq!(switched.status, StatusCode::NO_CONTENT, "{}", switched.body);
+    assert_eq!(
+        asked_without_languages(mine.await.expect("the actor")),
+        vec![(true, "Sam Carter".to_owned())]
+    );
+    colleagues.abort();
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_token_with_the_translate_scope_switches_translation_and_every_other_credential_is_refused()
+ {
+    use siphon_pbx_core::live_call_registry::TranslationReply::Switched;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let registry = Arc::clone(&office.state.live_call_registry);
+    let translator = token_with(&mut office, "Desk", json!(["calls:translate"])).await;
+    let placer = token_with(&mut office, "Placer", json!(["calls:originate"])).await;
+    let theirs = token_with(&mut other, "Their desk", json!(["calls:translate"])).await;
+    let actor = a_translating_actor_for(
+        &registry,
+        a_live_call(&tenant, "siphon-pbx", "ours@example.invalid", &[]),
+        vec![Switched],
+    );
+    let path = translation_path("ours@example.invalid");
+
+    // The scope is exactly `calls:translate`: another scope, no token and a token of another organisation are
+    // all turned away, and the actor is never asked.
+    let wrong_scope = office
+        .as_a_backend("POST", &path, Some(&placer), None)
+        .await;
+    assert_eq!(
+        wrong_scope.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        wrong_scope.body
+    );
+    assert_eq!(error_code(&wrong_scope), "insufficient_scope");
+    let unknown = office
+        .as_a_backend("POST", &path, Some("spbx_0000000000000000"), None)
+        .await;
+    assert_eq!(unknown.status, StatusCode::UNAUTHORIZED, "{}", unknown.body);
+    let elsewhere = office
+        .as_a_backend("POST", &path, Some(&theirs), None)
+        .await;
+    assert_eq!(
+        elsewhere.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        elsewhere.body
+    );
+    // A page in a browser cannot use a token it holds.
+    let from_a_browser = office
+        .send(
+            office
+                .builder("POST", &path)
+                .header(header::AUTHORIZATION, format!("Bearer {translator}"))
+                .header(header::ORIGIN, "https://evil.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(
+        from_a_browser.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        from_a_browser.body
+    );
+    assert!(!actor.is_finished());
+
+    // The control: the token that has the scope switches it, and the audit log says it was a token.
+    let switched = office
+        .as_a_backend("POST", &path, Some(&translator), None)
+        .await;
+    assert_eq!(switched.status, StatusCode::NO_CONTENT, "{}", switched.body);
+    assert_eq!(
+        asked_without_languages(actor.await.expect("the actor")),
+        vec![(true, "API token Desk".to_owned())]
+    );
+    let log = office.get("/api/v1/audit").await;
+    assert!(
+        log.body
+            .as_array()
+            .expect("entries")
+            .iter()
+            .any(|entry| entry["action"] == "call.translation_on"
+                && entry["subject"] == "ours@example.invalid"),
+        "{}",
+        log.body
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn translation_is_switched_on_a_call_another_node_carries_and_its_refusals_come_back_as_they_were()
+ {
+    use siphon_pbx_core::live_call_registry::{
+        LiveCallRegistry, TranslationRefusal as Refusal,
+        TranslationReply::{Refused, Switched},
+    };
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, office) = onboard(&test).await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let mut node_a = office.as_a_node("node-a", 0, CLUSTER_NETWORK);
+    node_a.state.live_call_registry = Arc::new(LiveCallRegistry::new(node_a.state.node.clone()));
+    node_a.router = router(node_a.state.clone());
+    let port = listening(siphon_pbx_api::cluster_router(node_a.state.clone())).await;
+    let mut node_b = office.as_a_node("node-b", port, CLUSTER_NETWORK);
+    node_b.state.live_call_registry = Arc::new(LiveCallRegistry::new(node_b.state.node.clone()));
+    node_b.router = router(node_b.state.clone());
+    a_live_member(&test, "node-a", "127.0.0.1").await;
+    a_live_member(&test, "node-b", "127.0.0.1").await;
+    let on_a = a_translating_actor_for(
+        &node_a.state.live_call_registry,
+        a_live_call(&tenant, "node-a", "on-a@example.invalid", &[]),
+        vec![
+            Switched,
+            Refused(Refusal::NoTranslator),
+            Refused(Refusal::AlreadyOff),
+        ],
+    );
+
+    // Accepted on the other node, with who asked.
+    let on = node_b
+        .json("POST", &translation_path("on-a@example.invalid"), json!({}))
+        .await;
+    assert_eq!(on.status, StatusCode::NO_CONTENT, "{}", on.body);
+    // Its refusals reach the caller as the owning node's actor gave them, status and code and all.
+    let none = node_b
+        .json("POST", &translation_path("on-a@example.invalid"), json!({}))
+        .await;
+    assert_eq!(
+        none.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        none.body
+    );
+    assert_eq!(error_code(&none), "no_translator");
+    let off = node_b
+        .json(
+            "DELETE",
+            &translation_path("on-a@example.invalid"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(off.status, StatusCode::CONFLICT, "{}", off.body);
+    assert_eq!(error_code(&off), "not_translating");
+    assert_eq!(
+        asked_without_languages(on_a.await.expect("the actor")),
+        vec![
+            (true, "Alex Morgan".to_owned()),
+            (true, "Alex Morgan".to_owned()),
+            (false, "Alex Morgan".to_owned())
+        ]
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_cluster_request_to_switch_translation_that_is_not_a_nodes_is_not_found_and_changes_nothing()
+ {
+    use siphon_pbx_core::live_call_registry::{LiveCallRegistry, TranslationReply::Switched};
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, office) = onboard(&test).await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let mut node_a = office.as_a_node("node-a", 0, CLUSTER_NETWORK);
+    node_a.state.live_call_registry = Arc::new(LiveCallRegistry::new(node_a.state.node.clone()));
+    let actor = a_translating_actor_for(
+        &node_a.state.live_call_registry,
+        a_live_call(&tenant, "node-a", "kept@example.invalid", &[]),
+        vec![Switched],
+    );
+    a_live_member(&test, "node-a", "127.0.0.1").await;
+    a_live_member(&test, "node-b", "127.0.0.1").await;
+    let cluster = siphon_pbx_api::cluster_router(node_a.state.clone());
+    let body = json!({ "tenant": tenant.as_str(), "id": "kept@example.invalid", "by": "Mallory", "on": true })
+        .to_string();
+    let target = "/cluster/calls/live/translation";
+    let request = |signature: Option<String>| {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri(target)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(signature) = signature {
+            builder = builder.header(siphon_pbx_core::cluster_request::HEADER, signature);
+        }
+        builder.body(Body::from(body.clone())).unwrap()
+    };
+    let key = siphon_pbx_core::cluster_request::RequestKey::derive(
+        node_a.state.master_key.as_deref().expect("a master key"),
+    );
+    let now = jiff::Timestamp::now().as_second();
+    let node = |text: &str| siphon_pbx_core::instances::NodeId::parse(text).expect("node id");
+    let other_body = key
+        .sign(&node("node-b"), "POST", target, b"{}", now)
+        .expect("signed");
+    let from_itself = key
+        .sign(&node("node-a"), "POST", target, body.as_bytes(), now)
+        .expect("signed");
+    for signature in [None, Some(other_body), Some(from_itself)] {
+        let answered = cluster
+            .clone()
+            .oneshot(connected(request(signature)))
+            .await
+            .expect("answered");
+        assert_eq!(answered.status(), StatusCode::NOT_FOUND);
+    }
+    assert!(!actor.is_finished(), "the call was left alone");
+    // The control: another live member's signature over exactly this request is carried out.
+    let genuine = key
+        .sign(&node("node-b"), "POST", target, body.as_bytes(), now)
+        .expect("signed");
+    let answered = cluster
+        .clone()
+        .oneshot(connected(request(Some(genuine))))
+        .await
+        .expect("answered");
+    assert_eq!(answered.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        asked_without_languages(actor.await.expect("the actor")),
+        vec![(true, "Mallory".to_owned())]
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_live_list_says_where_each_calls_translation_stands_and_whether_there_is_a_translator()
+{
+    use siphon_pbx_core::live_call_registry::TranslationState;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let registry = Arc::clone(&office.state.live_call_registry);
+    let mut on = a_live_call(&tenant, "siphon-pbx", "on@example.invalid", &[]);
+    on.translation = TranslationState::On;
+    let mut ending = a_live_call(&tenant, "siphon-pbx", "ending@example.invalid", &[]);
+    ending.translation = TranslationState::Ending;
+    ending.started_at = "2026-09-16T15:29:00Z".parse().expect("timestamp");
+    let _on = an_actor_for(&registry, on, None);
+    let _ending = an_actor_for(&registry, ending, None);
+    let listed = office.get("/api/v1/calls/live").await;
+    assert_eq!(
+        listed.body["calls"][0]["translation"], "on",
+        "{}",
+        listed.body
+    );
+    assert_eq!(listed.body["calls"][1]["translation"], "ending");
+    assert_eq!(listed.body["translator_available"], false);
+    let stored = office
+        .json(
+            "PUT",
+            "/api/v1/translator",
+            json!({ "endpoint": "wss://translate.example.com/calls", "secret": "a-translator-secret-value" }),
+        )
+        .await;
+    assert_eq!(stored.status, StatusCode::OK, "{}", stored.body);
+    let listed = office.get("/api/v1/calls/live").await;
+    assert_eq!(listed.body["translator_available"], true);
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn two_nodes_list_each_others_calls_and_a_hang_up_reaches_the_node_that_owns_the_call() {
     use siphon_pbx_core::live_call_registry::{EndReply, LiveCallRegistry};
@@ -32703,6 +33338,7 @@ async fn the_live_calls_are_the_shape_the_web_app_reads() {
     connected.caller_extension = Some("203".to_owned());
     connected.direction = "outbound".to_owned();
     connected.connected_to = Some("201".to_owned());
+    connected.translation = siphon_pbx_core::live_call_registry::TranslationState::On;
     connected.block = None;
     connected.started_at = "2026-09-16T15:29:00Z".parse().expect("timestamp");
     connected.answered_at = Some("2026-09-16T15:29:04Z".parse().expect("timestamp"));
@@ -38558,7 +39194,7 @@ async fn every_operation_of_the_document_is_a_route_the_router_serves_with_that_
         );
         organisation_walked += 1;
     }
-    assert_eq!(organisation_walked, 3);
+    assert_eq!(organisation_walked, 5);
     // The positive control: a method the router does not serve on a documented path is not a route.
     let absent = operator
         .as_a_program("PATCH", "/api/v1/operator/organisations", &token, None)
@@ -38570,6 +39206,112 @@ async fn every_operation_of_the_document_is_a_route_the_router_serves_with_that_
         absent.status,
         absent.body
     );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn every_answer_of_switching_translation_fits_the_schema_the_document_gives_its_status() {
+    use siphon_pbx_core::live_call_registry::{
+        TranslationRefusal as Refusal,
+        TranslationReply::{AlreadyGone, Refused, Switched},
+    };
+    use std::collections::BTreeSet;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let registry = Arc::clone(&office.state.live_call_registry);
+    let token = token_with(&mut office, "Desk", json!(["calls:translate"])).await;
+    let placer = token_with(&mut office, "Placer", json!(["calls:originate"])).await;
+    let mut api = Documented::new(token.clone());
+    let template = "/calls/live/{id}/translation";
+    let mut walked: BTreeSet<(String, u16)> = BTreeSet::new();
+    let mut step = |method: &str, reply: &Reply| {
+        api.hold(method, template, reply.status.as_u16(), reply);
+        walked.insert((method.to_owned(), reply.status.as_u16()));
+    };
+    let answers = [
+        ("POST", Switched, "a"),
+        ("DELETE", Switched, "b"),
+        ("POST", Refused(Refusal::NotConnected), "c"),
+        ("DELETE", Refused(Refusal::AlreadyOff), "d"),
+        ("POST", Refused(Refusal::NoTranslator), "e"),
+        (
+            "POST",
+            Refused(Refusal::Failed {
+                reason: "away".to_owned(),
+            }),
+            "f",
+        ),
+        ("POST", AlreadyGone, "g"),
+        ("DELETE", AlreadyGone, "h"),
+        (
+            "DELETE",
+            Refused(Refusal::Failed {
+                reason: "away".to_owned(),
+            }),
+            "i",
+        ),
+    ];
+    for (method, answer, name) in answers {
+        let id = format!("{name}@example.invalid");
+        let _actor = a_translating_actor_for(
+            &registry,
+            a_live_call(&tenant, "siphon-pbx", &id, &[]),
+            vec![answer],
+        );
+        let reply = office
+            .as_a_backend(method, &translation_path(&id), Some(&token), None)
+            .await;
+        step(method, &reply);
+    }
+    for method in ["POST", "DELETE"] {
+        let path = translation_path("nobody@example.invalid");
+        step(
+            method,
+            &office.as_a_backend(method, &path, Some(&token), None).await,
+        );
+        step(
+            method,
+            &office
+                .as_a_backend(method, &path, Some(&placer), None)
+                .await,
+        );
+        step(
+            method,
+            &office
+                .as_a_backend(method, &path, Some("spbx_0000000000000000"), None)
+                .await,
+        );
+    }
+    // Every status the document gives, but the two that need a rate limit or a database that is away.
+    let document = openapi_support::document();
+    for (method, found, operation) in openapi_support::operations(&document) {
+        if found != template {
+            continue;
+        }
+        let documented: BTreeSet<u16> = operation["responses"]
+            .as_object()
+            .expect("responses")
+            .keys()
+            .filter_map(|status| status.parse().ok())
+            .filter(|status| ![429, 503].contains(status))
+            .collect();
+        let seen: BTreeSet<u16> = walked
+            .iter()
+            .filter(|(walked_method, _)| *walked_method == method)
+            .map(|(_, status)| *status)
+            .collect();
+        assert_eq!(
+            seen.difference(&documented).collect::<Vec<_>>(),
+            Vec::<&u16>::new(),
+            "{method} answered what it does not document"
+        );
+        let missing: Vec<&u16> = documented.difference(&seen).collect();
+        assert!(
+            missing.is_empty(),
+            "{method} {template} documents {missing:?} and no test walked it"
+        );
+    }
     test.finish().await.expect("cleanup");
 }
 
@@ -38817,6 +39559,7 @@ async fn an_organisation_token_route_needs_exactly_the_scope_its_table_row_names
         "calls:originate",
         "recordings:read",
         "calls:web",
+        "calls:translate",
     ];
     let body = json!({ "to": "+15550100", "destination": { "voice_bot": bot } });
 

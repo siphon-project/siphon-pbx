@@ -45,6 +45,10 @@ pub enum Scope {
     /// backend hands out, so no other scope implies it.
     #[serde(rename = "calls:web")]
     CallsWeb,
+    /// Switch a live call's translation on and off. It puts both parties' voices in front of the
+    /// organisation's translator, so no other scope implies it.
+    #[serde(rename = "calls:translate")]
+    CallsTranslate,
 }
 
 impl Scope {
@@ -54,6 +58,7 @@ impl Scope {
             Self::CallsOriginate => "calls:originate",
             Self::RecordingsRead => "recordings:read",
             Self::CallsWeb => "calls:web",
+            Self::CallsTranslate => "calls:translate",
         }
     }
 
@@ -63,6 +68,7 @@ impl Scope {
             "calls:originate" => Some(Self::CallsOriginate),
             "recordings:read" => Some(Self::RecordingsRead),
             "calls:web" => Some(Self::CallsWeb),
+            "calls:translate" => Some(Self::CallsTranslate),
             _ => None,
         }
     }
@@ -418,6 +424,7 @@ mod tests {
             Scope::CallsOriginate,
             Scope::RecordingsRead,
             Scope::CallsWeb,
+            Scope::CallsTranslate,
         ] {
             assert_eq!(
                 serde_json::to_string(&scope).expect("json"),
@@ -432,12 +439,13 @@ mod tests {
     fn every_scope_this_release_issues_is_one_the_database_allows() {
         // The column's CHECK lists them; a scope added here and not there is a token that fails to be
         // issued, with a constraint violation in place of the reason.
-        let allowed = include_str!("../migrations/0122_web_call_tokens.sql");
+        let allowed = include_str!("../migrations/0127_translate_scope.sql");
         for scope in [
             Scope::FlowsRead,
             Scope::CallsOriginate,
             Scope::RecordingsRead,
             Scope::CallsWeb,
+            Scope::CallsTranslate,
         ] {
             assert!(
                 allowed.contains(&format!("'{}'", scope.as_str())),

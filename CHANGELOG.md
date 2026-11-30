@@ -8,6 +8,20 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **Switch a live call to the translator, and back, while it is up.** `POST /calls/live/{id}/translation` hands both
+  parties of a connected call to the organisation's translator and `DELETE` takes the split down, for a session (an
+  administrator, or a member on their own calls, from a Translate button beside End call on the live calls page) or an
+  API token with the new `calls:translate` scope. The answer is the media engine's: `204` once it accepted or took down
+  the split, `409` when the call is not connected to a second party, is already (or not) translated or the engine
+  refused (its reason in the message), `422` when the organisation has no translator or a party has no spoken
+  language, `410` for a call over meanwhile. Each party speaks what the user holding their extension has said; a body
+  naming `caller_language` and `callee_language` covers a party with no such user, a carrier call. Switching off clears
+  the intent, so a later transfer does not split the call again, and a split that cannot be taken down ends the call
+  rather than leave it silent. It works across nodes: the node asked hands the request to the node that owns the call.
+  Each use is audited, the call list says where each call stands (`off`, `on`, `ending`) and whether the organisation
+  has a translator, and the call's record keeps `switched_off` as how the translation ended. Migration 0127 adds the
+  scope.
+
 - **An operator API for an organisation's own voice bots.** `GET /operator/organisations/{id}/voice-bots`,
   `PUT .../voice-bots/by-name/{name}` (201 created, 200 set, idempotent by name) and `DELETE .../voice-bots/{bot_id}`,
   under a new secret-bearing scope `organisations:bots` that reaches neither the deployment's own bot nor any flow. The

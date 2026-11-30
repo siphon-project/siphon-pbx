@@ -46,7 +46,8 @@ pub struct TokenRoute {
 /// The scope placing a call, and reading back a call a token placed, needs.
 const REQUIRED_SCOPE: Scope = Scope::CallsOriginate;
 
-/// Every route at an organisation's hostname that takes an API token and no session at all.
+/// Every route at an organisation's hostname that takes an API token: all of them and no session, except the two
+/// translation routes, which the console reaches with a session as well.
 pub const ROUTES: &[TokenRoute] = &[
     TokenRoute {
         method: "POST",
@@ -67,6 +68,17 @@ pub const ROUTES: &[TokenRoute] = &[
         method: "GET",
         path: "/web-calls/{id}",
         scope: Scope::CallsWeb,
+    },
+    // These two also take a session, as the console's own: see `live_calls::Translating`.
+    TokenRoute {
+        method: "POST",
+        path: "/calls/live/{id}/translation",
+        scope: Scope::CallsTranslate,
+    },
+    TokenRoute {
+        method: "DELETE",
+        path: "/calls/live/{id}/translation",
+        scope: Scope::CallsTranslate,
     },
 ];
 

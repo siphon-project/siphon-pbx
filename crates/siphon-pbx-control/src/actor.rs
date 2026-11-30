@@ -12,7 +12,7 @@ use std::time::Duration;
 use siphon_pbx_core::TenantId;
 use siphon_pbx_core::call_context::{self, BotContext, CallFacts};
 use siphon_pbx_core::calls::{CallDetails, CallRecord, EndedBy};
-use siphon_pbx_core::live_call_registry::{EndReply, LiveCall, LiveCallRegistry};
+use siphon_pbx_core::live_call_registry::{EndReply, LiveCall, LiveCallRegistry, LiveRequest};
 use siphon_pbx_core::trunks::{DiversionHeaders, Identification};
 use siphon_pbx_core::voice_bot_media::BotMedia;
 use siphon_pbx_core::voice_sessions::{
@@ -1230,6 +1230,7 @@ pub(crate) async fn run_flow(
         bridged: false,
         transferred_to: None,
         pair_formed_without_a_bridge_event: false,
+        awaiting_the_bridge: false,
         ended_as_reported: None,
         bot_had_the_last_word: false,
         anchored: false,
@@ -1290,14 +1291,26 @@ pub(crate) async fn run_flow(
             // with its flow still driving it, instead of finishing a flow whose call is still up. Only a
             // hang-up that went through (or found the call already gone) ends the flow, as the caller's
             // own would.
-            Some(request) = end_requests.recv() => {
-                let reply = calling.end_from_the_console(&request.by).await;
-                let carried_out = !matches!(reply, EndReply::Failed(_));
-                let _ = request.reply.send(reply);
-                if !carried_out {
-                    continue;
+            Some(request) = end_requests.recv() => match request {
+                LiveRequest::End(request) => {
+                    let reply = calling.end_from_the_console(&request.by).await;
+                    let carried_out = !matches!(reply, EndReply::Failed(_));
+                    let _ = request.reply.send(reply);
+                    if !carried_out {
+                        continue;
+                    }
+                    Event::CallerHungUp
                 }
-                Event::CallerHungUp
+                // Translation switched on or off from outside, answered once the engine has said yes or no.
+                LiveRequest::Translation(request) => {
+                    match calling
+                        .answer_a_translation_request(request, caller_extension.as_ref(), services, &tenant)
+                        .await
+                    {
+                        Some(event) => event,
+                        None => continue,
+                    }
+                }
             },
             input = mailbox.recv() => {
                 // **One hook for "the ring is over", before anything that might `continue` past it.**
@@ -1844,6 +1857,10 @@ struct Calling<'a> {
     /// Set by a dial's answer when no `ChannelBridged` will follow it, and taken by the call's loop, which
     /// then starts what the call asked to have attached to a pair that now exists.
     pair_formed_without_a_bridge_event: bool,
+    /// Set by a bridging dial's answer (the caller was already anchored) until siphon-sip says the bridge has
+    /// formed with `ChannelBridged`. Until then the pair is not yet on the media engine, so a split asked for
+    /// now would be undone by the re-attach that follows the bridge.
+    awaiting_the_bridge: bool,
     /// Who siphon-sip's own end of the call says ended it, read from the `StasisEnd` this actor received.
     /// `None` while the call ends some other way, which is the flow's own hang-up.
     ended_as_reported: Option<EndedBy>,
@@ -2015,6 +2032,7 @@ impl LiveFacts {
             connected_to,
             started_at: self.started_at,
             answered_at: calling.answered_at,
+            translation: calling.translation_state(),
         }
     }
 }
@@ -4061,6 +4079,7 @@ impl Calling<'_> {
         // caller already anchored) is followed by that event, which is what puts attachments back.
         if !self.dial_answer_reported {
             self.pair_formed_without_a_bridge_event = !self.anchored;
+            self.awaiting_the_bridge = self.anchored;
         }
         self.answered = true;
         self.bridged = true;
@@ -4188,6 +4207,7 @@ impl Calling<'_> {
     /// not a part of it. A refusal is logged loudly, remembered as why the recording stops short, and
     /// the call carries on.
     async fn media_session_replaced(&mut self, anchored: bool, services: &Services) {
+        self.awaiting_the_bridge = false;
         if !self.media.any() {
             // The ordinary case by far: nothing is attached, so a bridge costs nothing.
             tracing::debug!(
@@ -9464,6 +9484,12 @@ pub(crate) mod tests {
         while_connected: Vec<CallInput>,
         /// Somebody ends the call from the console, by this name, once its phones are ringing.
         console_end_by: Option<&'static str>,
+        /// Somebody switches the call's translation on (`true`) or off (`false`) from the console, in this order,
+        /// once a phone has answered. The call is held up until every request has been answered and then the
+        /// caller hangs up, so each answer is the call's own and not a race against its end.
+        console_translation: Vec<ConsoleStep>,
+        /// The steps start while the phones are still ringing, before anyone has answered.
+        console_translation_while_ringing: bool,
         /// The rail refuses to carry the decline of a transfer. Its own field because the call must
         /// survive it: the phone goes unanswered by us and siphon-sip's own deadline answers it, which
         /// is not the call's problem and must not be made into one.
@@ -9641,6 +9667,8 @@ pub(crate) mod tests {
         branches: Vec<CallInput>,
         while_the_phones_ring: Vec<CallInput>,
         while_connected: Vec<CallInput>,
+        /// The caller never hangs up: the plan's console steps end the call.
+        hold_open: bool,
         reject_refer: Result<(), VerbError>,
         accept_refer: Result<(), VerbError>,
         answer_with_bot: Result<(), VerbError>,
@@ -9724,6 +9752,7 @@ pub(crate) mod tests {
                 branches: plan.branches.clone(),
                 while_the_phones_ring: plan.while_the_phones_ring.clone(),
                 while_connected: plan.while_connected.clone(),
+                hold_open: !plan.console_translation.is_empty(),
                 reject_refer: plan.reject_refer.clone().map_or(Ok(()), Err),
                 accept_refer: plan.accept_refer.clone().map_or(Ok(()), Err),
                 answer_with_bot: plan.answer_with_bot.clone().map_or(Ok(()), Err),
@@ -10354,7 +10383,9 @@ pub(crate) mod tests {
                         // Then whatever the two parties do while they are talking, before the caller
                         // hangs up. A transfer lands here and nowhere else.
                         follow.extend(self.while_connected.clone());
-                        follow.push(bye());
+                        if !self.hold_open {
+                            follow.push(bye());
+                        }
                     }
                     Some(other) => follow.push(other.input()),
                     None => {}
@@ -10637,6 +10668,20 @@ pub(crate) mod tests {
     }
 
     impl crate::translation::Translation for FakeTranslation {
+        fn available<'a>(
+            &'a self,
+            _tenant: &'a TenantId,
+        ) -> crate::translation::TranslationFuture<'a, bool> {
+            Box::pin(async move {
+                if self.fails {
+                    return Err(siphon_pbx_core::Error::Invalid(
+                        "the database is away".to_owned(),
+                    ));
+                }
+                Ok(self.endpoint.is_some())
+            })
+        }
+
         fn open<'a>(
             &'a self,
             _tenant: &'a TenantId,
@@ -13475,6 +13520,405 @@ pub(crate) mod tests {
             .collect()
     }
 
+    // ── switching translation on and off from the console ───────────────────────────────────────
+
+    use siphon_pbx_core::live_call_registry::{
+        Side, TranslationError, TranslationRefusal, TranslationState,
+    };
+
+    /// A call that rings 201 with no Translate step anywhere, answered, then held up while the console acts.
+    /// 200 placed it and speaks English, 201 answered and speaks Dutch.
+    fn a_direct_call_switched_from_the_console(steps: Vec<ConsoleStep>) -> Plan {
+        Plan {
+            translator: Some(TRANSLATOR),
+            ring: Some(RingResult::Answered),
+            branches: a_phone_answers_and_is_bridged(),
+            console_translation: steps,
+            holders: vec![
+                ("200", "Alex Example", Some("en")),
+                ("201", "Dana Example", Some("nl")),
+            ],
+            clock_step_ms: 10_000,
+            ..Plan::default()
+        }
+    }
+
+    async fn run_switched(plan: Plan) -> Finished {
+        run_call_with(
+            dialled_by_a_phone_of_ours(ring_flow(), "200"),
+            handover(Some(NUMBER)),
+            plan,
+            FakeHistory::default(),
+        )
+        .await
+    }
+
+    fn translation_refusal_of(switched: &Switched) -> Option<&TranslationRefusal> {
+        match &switched.answer {
+            Err(TranslationError::Refused(refusal)) => Some(refusal),
+            _ => None,
+        }
+    }
+
+    /// The accepted case, which is every refusal's twin: a direct call is split, shows `on`, is switched off
+    /// and is direct again, with the two languages in the session and the stretch on the record.
+    #[tokio::test(start_paused = true)]
+    async fn a_direct_call_is_switched_on_split_and_switched_off_again() {
+        let finished = run_switched(a_direct_call_switched_from_the_console(vec![
+            ConsoleStep::Switch(true),
+            ConsoleStep::Engine(the_conversation_is_split()),
+            ConsoleStep::Switch(false),
+            ConsoleStep::Engine(the_split_ended("detached", false)),
+            ConsoleStep::Switch(false),
+        ]))
+        .await;
+        let [on, off, again] = finished.switched.as_slice() else {
+            panic!("three answers expected");
+        };
+        assert_eq!(on.answer, Ok(()));
+        assert_eq!(on.state, TranslationState::On);
+        assert_eq!(off.answer, Ok(()));
+        assert_eq!(
+            off.state,
+            TranslationState::Ending,
+            "the engine has not yet said the split is over"
+        );
+        assert_eq!(
+            translation_refusal_of(again),
+            Some(&TranslationRefusal::AlreadyOff)
+        );
+        assert_eq!(again.state, TranslationState::Off);
+        assert!(
+            matches!(
+                splits(&finished).as_slice(),
+                [Verb::AttachSplit(..), Verb::DetachSplit]
+            ),
+            "{:?}",
+            finished.verbs
+        );
+        assert_eq!(
+            finished.translation.sessions,
+            vec![("e2e-1@example.invalid".to_owned(), "en".to_owned())]
+        );
+        let [callee] = finished.translation.callees.as_slice() else {
+            panic!(
+                "the callee is told once: {:?}",
+                finished.translation.callees
+            );
+        };
+        assert_eq!(callee.language, "nl");
+        assert_eq!(callee.name.as_deref(), Some("Dana Example"));
+        let record = finished.records[0]
+            .details
+            .translation
+            .clone()
+            .expect("translated for a while");
+        assert_eq!(record.end_reason.as_deref(), Some("switched_off"));
+        assert!(record.secs > 0, "the stretch was counted: {record:?}");
+        assert_eq!(finished.live_calls_left, 0);
+    }
+
+    /// Off takes the intent with it: a re-bridge afterwards does not split the call again. The control is the
+    /// existing re-bridge test, where the intent stands and the call is split again.
+    #[tokio::test(start_paused = true)]
+    async fn after_switching_off_a_rebridge_does_not_split_the_call_again() {
+        let finished = run_switched(a_direct_call_switched_from_the_console(vec![
+            ConsoleStep::Switch(true),
+            ConsoleStep::Engine(the_conversation_is_split()),
+            ConsoleStep::Switch(false),
+            ConsoleStep::Engine(CallInput::MediaSessionReplaced { anchored: false }),
+            ConsoleStep::Engine(CallInput::PeerReplaced {
+                target_sip_call_id: "b2b-leg-2@example.invalid".to_owned(),
+            }),
+        ]))
+        .await;
+        assert!(
+            matches!(
+                splits(&finished).as_slice(),
+                [Verb::AttachSplit(..), Verb::DetachSplit]
+            ),
+            "{:?}",
+            finished.verbs
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn switching_on_for_an_organisation_with_no_translator_is_refused_and_splits_nothing() {
+        let refused = run_switched(Plan {
+            translator: None,
+            ..a_direct_call_switched_from_the_console(vec![ConsoleStep::Switch(true)])
+        })
+        .await;
+        assert_eq!(
+            translation_refusal_of(&refused.switched[0]),
+            Some(&TranslationRefusal::NoTranslator)
+        );
+        assert_eq!(refused.switched[0].state, TranslationState::Off);
+        assert!(splits(&refused).is_empty());
+        assert!(refused.translation.sessions.is_empty());
+        // The twin is the accepted switch-on above, whose only difference is that the organisation has one.
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_party_with_no_spoken_language_cannot_be_translated_and_the_one_who_has_one_can() {
+        for (holders, missing) in [
+            (vec![("201", "Dana Example", Some("nl"))], Side::Caller),
+            (vec![("200", "Alex Example", Some("en"))], Side::Callee),
+            (
+                vec![
+                    ("200", "Alex Example", None),
+                    ("201", "Dana Example", Some("nl")),
+                ],
+                Side::Caller,
+            ),
+        ] {
+            let refused = run_switched(Plan {
+                holders,
+                ..a_direct_call_switched_from_the_console(vec![ConsoleStep::Switch(true)])
+            })
+            .await;
+            assert_eq!(
+                translation_refusal_of(&refused.switched[0]),
+                Some(&TranslationRefusal::LanguageUnknown { side: missing })
+            );
+            assert!(splits(&refused).is_empty());
+            assert!(
+                refused.translation.sessions.is_empty(),
+                "no session is minted for a call that cannot be translated"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn switching_on_twice_is_refused_the_second_time() {
+        let finished = run_switched(a_direct_call_switched_from_the_console(vec![
+            ConsoleStep::Switch(true),
+            ConsoleStep::Switch(true),
+        ]))
+        .await;
+        assert_eq!(finished.switched[0].answer, Ok(()));
+        assert_eq!(
+            translation_refusal_of(&finished.switched[1]),
+            Some(&TranslationRefusal::AlreadyOn)
+        );
+        assert_eq!(finished.switched[1].state, TranslationState::On);
+        assert_eq!(
+            splits(&finished).len(),
+            1,
+            "a live split is never asked for over"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn switching_off_a_call_that_is_not_translated_is_refused() {
+        let finished = run_switched(a_direct_call_switched_from_the_console(vec![
+            ConsoleStep::Switch(false),
+        ]))
+        .await;
+        assert_eq!(
+            translation_refusal_of(&finished.switched[0]),
+            Some(&TranslationRefusal::AlreadyOff)
+        );
+        assert!(!finished.verbs.contains(&Verb::DetachSplit));
+    }
+
+    /// Before anyone has answered there is no second party: refused, and the same request after the answer
+    /// (every accepted test above) is not.
+    #[tokio::test(start_paused = true)]
+    async fn switching_on_before_the_call_is_connected_is_refused() {
+        let finished = run_switched(Plan {
+            ring: None,
+            branches: Vec::new(),
+            console_translation_while_ringing: true,
+            ..a_direct_call_switched_from_the_console(vec![ConsoleStep::Switch(true)])
+        })
+        .await;
+        assert_eq!(
+            translation_refusal_of(&finished.switched[0]),
+            Some(&TranslationRefusal::NotConnected)
+        );
+        assert!(splits(&finished).is_empty());
+    }
+
+    /// The engine's refusal comes back in its own words and leaves the call direct, with nothing for a later
+    /// bridge to act on. The control: the same call with the engine accepting is the first test.
+    #[tokio::test(start_paused = true)]
+    async fn a_split_the_engine_refuses_mid_call_is_reported_and_not_retried_at_the_next_bridge() {
+        let finished = run_switched(Plan {
+            attach_split: Some(VerbError::Refused {
+                code: "InvalidState".to_owned(),
+                message: "ws-split-seated".to_owned(),
+            }),
+            ..a_direct_call_switched_from_the_console(vec![
+                ConsoleStep::Switch(true),
+                ConsoleStep::Engine(CallInput::MediaSessionReplaced { anchored: false }),
+            ])
+        })
+        .await;
+        let Some(TranslationRefusal::Engine { reason }) =
+            translation_refusal_of(&finished.switched[0])
+        else {
+            panic!("{:?}", finished.switched[0].answer);
+        };
+        assert!(reason.contains("ws-split-seated"), "{reason}");
+        assert_eq!(finished.switched[0].state, TranslationState::Off);
+        assert_eq!(
+            splits(&finished).len(),
+            1,
+            "one attempt, and the bridge afterwards asked for nothing: {:?}",
+            finished.verbs
+        );
+        assert_eq!(finished.records[0].details.translation, None);
+    }
+
+    /// A carrier's call has no user holding either party's extension, so nothing says what they speak: the
+    /// request does. The same call asked with no languages is refused, which is what the names are for.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_with_no_users_is_switched_on_when_the_request_names_the_languages() {
+        let carrier_call = |steps| Plan {
+            holders: Vec::new(),
+            ..a_direct_call_switched_from_the_console(steps)
+        };
+        let refused = run_switched(carrier_call(vec![ConsoleStep::Switch(true)])).await;
+        assert_eq!(
+            translation_refusal_of(&refused.switched[0]),
+            Some(&TranslationRefusal::LanguageUnknown { side: Side::Caller })
+        );
+        assert!(splits(&refused).is_empty());
+
+        let named = run_switched(carrier_call(vec![ConsoleStep::SwitchOnNamed(
+            Some("en"),
+            Some("nl"),
+        )]))
+        .await;
+        assert_eq!(named.switched[0].answer, Ok(()));
+        assert_eq!(named.switched[0].state, TranslationState::On);
+        assert_eq!(
+            named.translation.sessions,
+            vec![("e2e-1@example.invalid".to_owned(), "en".to_owned())]
+        );
+        assert_eq!(named.translation.callees[0].language, "nl");
+    }
+
+    /// What the request names wins over what the users have said, and a party it leaves out is looked up.
+    #[tokio::test(start_paused = true)]
+    async fn a_language_the_request_names_wins_over_the_users_and_one_it_leaves_out_is_looked_up() {
+        let finished = run_switched(Plan {
+            holders: vec![
+                ("200", "Alex Example", Some("fr")),
+                ("201", "Dana Example", Some("de")),
+            ],
+            ..a_direct_call_switched_from_the_console(vec![ConsoleStep::SwitchOnNamed(
+                Some("en"),
+                None,
+            )])
+        })
+        .await;
+        assert_eq!(finished.switched[0].answer, Ok(()));
+        assert_eq!(finished.translation.sessions[0].1, "en");
+        assert_eq!(finished.translation.callees[0].language, "de");
+    }
+
+    /// A dial placed for a caller the flow had already answered is not a pair on the engine until the bridge has
+    /// formed, and a split asked for before that would be taken down by the re-attach that follows it.
+    #[tokio::test(start_paused = true)]
+    async fn a_split_is_refused_until_the_bridge_of_a_bridging_dial_has_formed_and_accepted_after()
+    {
+        let finished = run_call(
+            Lookup::Live(greeting_then_ring_group(&["201"])),
+            handover(Some(NUMBER)),
+            a_direct_call_switched_from_the_console(vec![
+                ConsoleStep::SwitchOnNamed(Some("en"), None),
+                ConsoleStep::Engine(CallInput::MediaSessionReplaced { anchored: true }),
+                ConsoleStep::SwitchOnNamed(Some("en"), None),
+            ]),
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            translation_refusal_of(&finished.switched[0]),
+            Some(&TranslationRefusal::NotConnected)
+        );
+        assert_eq!(finished.switched[1].answer, Ok(()));
+        assert_eq!(
+            splits(&finished).len(),
+            1,
+            "one split, asked for once the bridge had formed: {:?}",
+            finished.verbs
+        );
+    }
+
+    /// A split that cannot be stopped must not be left up: the call is ended with a cause and the request is
+    /// told it failed. The control: a call that is already gone is reported as gone and is not hung up by us.
+    #[tokio::test(start_paused = true)]
+    async fn a_switch_off_that_cannot_stop_the_split_ends_the_call_and_one_for_a_gone_call_does_not()
+     {
+        let steps = vec![
+            ConsoleStep::Switch(true),
+            ConsoleStep::Engine(the_conversation_is_split()),
+            ConsoleStep::Switch(false),
+        ];
+        let failed = run_switched(Plan {
+            detach_split: Some(VerbError::Connection(
+                "the control connection failed".to_owned(),
+            )),
+            ..a_direct_call_switched_from_the_console(steps.clone())
+        })
+        .await;
+        assert!(matches!(
+            translation_refusal_of(&failed.switched[1]),
+            Some(TranslationRefusal::Failed { .. })
+        ));
+        assert!(
+            failed
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::Hangup | Verb::HangupWithReason(_))),
+            "{:?}",
+            failed.verbs
+        );
+        let gone = run_switched(Plan {
+            detach_split: Some(VerbError::Gone),
+            ..a_direct_call_switched_from_the_console(steps)
+        })
+        .await;
+        assert_eq!(gone.switched[1].answer, Err(TranslationError::Gone));
+        assert!(
+            !gone
+                .records
+                .iter()
+                .any(|record| format!("{:?}", record.trace).contains("audible again")),
+            "a call that is already gone is nothing to end"
+        );
+    }
+
+    /// A late end for a split switched off meanwhile must not undo what the switch-off recorded.
+    #[tokio::test(start_paused = true)]
+    async fn the_engines_late_end_for_a_split_switched_off_leaves_the_record_as_switched_off() {
+        let finished = run_switched(a_direct_call_switched_from_the_console(vec![
+            ConsoleStep::Switch(true),
+            ConsoleStep::Engine(the_conversation_is_split()),
+            ConsoleStep::Switch(false),
+            ConsoleStep::Engine(the_split_ended("ws_closed", true)),
+        ]))
+        .await;
+        assert!(
+            !finished
+                .verbs
+                .iter()
+                .skip_while(|verb| **verb != Verb::DetachSplit)
+                .skip(1)
+                .any(|verb| *verb == Verb::DetachSplit),
+            "a stale end does not detach again"
+        );
+        let record = finished.records[0]
+            .details
+            .translation
+            .clone()
+            .expect("recorded");
+        assert_eq!(record.end_reason.as_deref(), Some("switched_off"));
+    }
+
     /// The negative half of the pair: an organisation with no translator takes `failed`, says why, and
     /// rings nobody. Beside the positive control below, which is what makes it a statement about the
     /// translator and not about the flow.
@@ -15387,6 +15831,23 @@ pub(crate) mod tests {
 
     /// What a test that ends a call from the console saw: the call as it was listed while its phones rang, what
     /// another organisation's attempt to end it was answered, and what the organisation's own was.
+    /// One thing somebody does to a connected call from the console.
+    #[derive(Clone)]
+    enum ConsoleStep {
+        /// Switch translation on (`true`) or off (`false`), naming no language.
+        Switch(bool),
+        /// Switch translation on, naming what the caller and the callee speak.
+        SwitchOnNamed(Option<&'static str>, Option<&'static str>),
+        /// The media engine says something about the call, as it does after each of those.
+        Engine(CallInput),
+    }
+
+    /// What one switch was answered, and where the call said its translation stood just after.
+    struct Switched {
+        answer: Result<(), siphon_pbx_core::live_call_registry::TranslationError>,
+        state: siphon_pbx_core::live_call_registry::TranslationState,
+    }
+
     struct ConsoleEnd {
         listed: LiveCall,
         by_another_organisation: Result<(), siphon_pbx_core::live_call_registry::EndError>,
@@ -15461,6 +15922,8 @@ pub(crate) mod tests {
         pickups_found_at_reject: Vec<bool>,
         /// What ending the call from the console saw and was answered, when the plan did.
         console_end: Option<ConsoleEnd>,
+        /// What each switch of translation from the console was answered, in order.
+        switched: Vec<Switched>,
         /// How many calls the registry still held once the call was over and its actor had returned.
         live_calls_left: usize,
         /// Every voice bot's transfer written to an audit log, in order.
@@ -15486,6 +15949,89 @@ pub(crate) mod tests {
         history: FakeHistory,
     ) -> Finished {
         run_call_with(FakeResolver::new(lookup), handover, plan, history).await
+    }
+
+    /// The somebody at the console who switches a connected call's translation, as the plan scripts them.
+    fn spawn_console_translation(
+        plan: &Plan,
+        live_calls: &Arc<LiveCallRegistry>,
+        sender: &mpsc::Sender<CallInput>,
+        handover: &Handover,
+    ) -> Option<tokio::task::JoinHandle<Vec<Switched>>> {
+        let sip_call_id = &handover.sip_call_id;
+        (!plan.console_translation.is_empty()).then(|| {
+            let registry = Arc::clone(live_calls);
+            let inputs = sender.clone();
+            let id = sip_call_id.to_owned();
+            let steps = plan.console_translation.clone();
+            let while_ringing = plan.console_translation_while_ringing;
+            tokio::spawn(async move {
+                let tenant = TenantId::new(TENANT);
+                // Until a phone has answered and the call says who it is connected to (or, for the one
+                // case that asks too early, until its phones are ringing).
+                while !registry.list(&tenant).iter().any(|call| {
+                    if while_ringing {
+                        !call.ringing.is_empty()
+                    } else {
+                        call.connected_to.is_some()
+                    }
+                }) {
+                    // A sleep and not a yield: a task that is always ready keeps the paused clock from
+                    // advancing, and the greeting before the ring is waiting on it.
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let mut switched = Vec::new();
+                for step in steps {
+                    match step {
+                        step @ (ConsoleStep::Switch(_) | ConsoleStep::SwitchOnNamed(..)) => {
+                            let (on, languages) = match step {
+                                ConsoleStep::SwitchOnNamed(caller, callee) => (
+                                    true,
+                                    siphon_pbx_core::live_call_registry::TranslationLanguages {
+                                        caller: caller.map(|tag| tag.parse().expect("language")),
+                                        callee: callee.map(|tag| tag.parse().expect("language")),
+                                    },
+                                ),
+                                ConsoleStep::Switch(on) => (on, Default::default()),
+                                ConsoleStep::Engine(_) => unreachable!("matched above"),
+                            };
+                            let answer = registry
+                                .translate(&tenant, &id, on, languages, "Alex")
+                                .await;
+                            // The actor publishes what it now is at the top of its next pass.
+                            for _ in 0..8 {
+                                tokio::task::yield_now().await;
+                            }
+                            let state = registry
+                                .list(&tenant)
+                                .first()
+                                .map_or(Default::default(), |call| call.translation);
+                            switched.push(Switched { answer, state });
+                        }
+                        ConsoleStep::Engine(input) => {
+                            let _ = inputs.send(input).await;
+                            for _ in 0..8 {
+                                tokio::task::yield_now().await;
+                            }
+                        }
+                    }
+                }
+                let _ = inputs
+                    .send(CallInput::Ended {
+                        reason: "bye".to_owned(),
+                    })
+                    .await;
+                switched
+            })
+        })
+    }
+
+    /// What a console task saw, once the call is over; `None` for a plan that had no such task.
+    async fn joined<T>(task: Option<tokio::task::JoinHandle<T>>) -> Option<T> {
+        match task {
+            Some(task) => Some(task.await.unwrap_or_else(|error| panic!("{error}"))),
+            None => None,
+        }
     }
 
     async fn run_call_with(
@@ -15715,11 +16261,10 @@ pub(crate) mod tests {
                 }
             })
         });
+        let switching = spawn_console_translation(&plan, &live_calls, &sender, &handover);
         let summary = run(handover, &control, mailbox, sender.clone(), &services).await;
-        let console_end = match console {
-            Some(task) => Some(task.await.unwrap_or_else(|error| panic!("{error}"))),
-            None => None,
-        };
+        let switched = joined(switching).await.unwrap_or_default();
+        let console_end = joined(console).await;
         drop(sender);
         // The notice that a call is not coming is sent from a task of its own, so it has had its turn by the
         // time the call's own record is read.
@@ -15819,6 +16364,7 @@ pub(crate) mod tests {
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone(),
             console_end,
+            switched,
             live_calls_left: live_calls.len(),
         }
     }

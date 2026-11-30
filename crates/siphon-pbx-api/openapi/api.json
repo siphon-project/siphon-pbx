@@ -3,7 +3,7 @@
   "info": {
     "title": "siphon-pbx API",
     "version": "1",
-    "description": "Two parts. The operator API: how a system you run provisions organisations on a siphon-pbx deployment with no browser session, with an operator token. Every `/operator/...` route is on the deployment's operator address, never on an organisation's own hostname. An operator issues a token at the console's API tokens page; it acts as that operator within its scopes. Routes not listed here (the console's own, and anything an operator token may not use) answer 403 `session_only` to a token. And the organisation routes `POST /calls` (an organisation's own backend asks its PBX to place a call) and `POST /web-calls` (it asks for a single-use token that lets a browser call into one flow). They are on the organisation's own hostname and take an organisation API token with the `calls:originate` or `calls:web` scope, never an operator token. Every error is `{\"error\": {\"code\", \"message\"}}`; branch on `code`."
+    "description": "Two parts. The operator API: how a system you run provisions organisations on a siphon-pbx deployment with no browser session, with an operator token. Every `/operator/...` route is on the deployment's operator address, never on an organisation's own hostname. An operator issues a token at the console's API tokens page; it acts as that operator within its scopes. Routes not listed here (the console's own, and anything an operator token may not use) answer 403 `session_only` to a token. And the organisation routes `POST /calls` (an organisation's own backend asks its PBX to place a call) and `POST /web-calls` (it asks for a single-use token that lets a browser call into one flow), and `POST` and `DELETE /calls/live/{id}/translation` (it switches a live call's translation on and off). They are on the organisation's own hostname and take an organisation API token with the `calls:originate`, `calls:web` or `calls:translate` scope, never an operator token. Every error is `{\"error\": {\"code\", \"message\"}}`; branch on `code`."
   },
   "servers": [
     {
@@ -6157,6 +6157,645 @@
           }
         }
       }
+    },
+    "/calls/live/{id}/translation": {
+      "post": {
+        "summary": "Switch a live call's translation on",
+        "tags": [
+          "calls"
+        ],
+        "operationId": "post_calls_live_id_translation",
+        "description": "Hands both parties of a call that is up and connected to a second party to the organisation's translator: from then on each speaks to and hears only the translator, in the language their user has set. The caller's language is that of the user holding the extension that placed the call, the callee's that of the user holding the extension that answered, so a call from or to a number with no user (a carrier call) answers `422 language_unknown` unless the body names that party's language: `caller_language` and `callee_language`, either or both, win over what a user has said. A body is optional. The answer is the media engine's: `204` only once it accepted the split, and a refusal leaves the call as it was, speaking directly. The translator is the organisation's own, else the deployment's. It puts both parties' voices in front of a third party, so `calls:translate` is a scope of its own that no other scope implies. A call the translation was switched on for by its flow is switched off, and on again, the same way. The console's own use of this route is with a session on the same terms as ending a call: a member reaches only the calls on their own extensions, and a token reaches every call of the organisation. Each use is recorded in the audit log.",
+        "security": [
+          {
+            "apiToken": [
+              "calls:translate"
+            ]
+          }
+        ],
+        "servers": [
+          {
+            "url": "/api/v1",
+            "description": "The organisation's own hostname, for example https://office.example.com/api/v1, never the operator address."
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The call's SIP Call-ID, as `GET /calls/live` lists it.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The engine accepted the split: the call is translated."
+          },
+          "401": {
+            "description": "No token of this organisation (unknown, revoked, expired, or another organisation's).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "unauthorized"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`forbidden`: a request from a browser (an `Origin` header) presenting a token. `insufficient_scope`: the token lacks `calls:translate`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "forbidden",
+                            "insufficient_scope"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such call is up for this organisation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "not_found"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The call is not connected to a second party yet (`not_connected`), has a bot or announcement on one side (`not_two_party`), is already being translated (`already_translating`), or the media engine refused the split (`engine_refused`, with the engine's own reason in the message).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "not_connected",
+                            "not_two_party",
+                            "already_translating",
+                            "engine_refused"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "The call was over before its actor could answer.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "call_over"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The organisation has no translator, and the deployment provides none (`no_translator`), or a party has no spoken language on record and the body does not name it (`language_unknown`), or the body is not languages (`invalid`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "no_translator",
+                            "language_unknown",
+                            "invalid"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "The token has sent too many requests (`rate_limited`); `Retry-After` says when to try again.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "rate_limited"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "This side could not carry it out (`translation_failed`: the session could not be written, or a split could not be stopped, in which case the call is ended rather than left silent), or the call may be on a node that did not answer (`node_unreachable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "translation_failed",
+                            "node_unreachable"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TranslationLanguages"
+              },
+              "examples": {
+                "carrier": {
+                  "summary": "A carrier's call, which no user's extension says the languages of",
+                  "value": {
+                    "caller_language": "en",
+                    "callee_language": "nl"
+                  }
+                },
+                "users": {
+                  "summary": "The languages the users holding the two extensions have said (no body at all does the same)",
+                  "value": {}
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Switch a live call's translation off",
+        "tags": [
+          "calls"
+        ],
+        "operationId": "delete_calls_live_id_translation",
+        "description": "Takes the split off the call: the two parties hear each other directly again, and the call carries on. The translation is not started again by a later transfer or re-bridge. `204` only once the split was taken down. If the media engine cannot take it down the call is ended with a cause rather than left with a line nobody can hear on (`502 translation_failed`). Credentials and visibility are as for `POST`. Each use is recorded in the audit log.",
+        "security": [
+          {
+            "apiToken": [
+              "calls:translate"
+            ]
+          }
+        ],
+        "servers": [
+          {
+            "url": "/api/v1",
+            "description": "The organisation's own hostname, for example https://office.example.com/api/v1, never the operator address."
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The call's SIP Call-ID, as `GET /calls/live` lists it.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The split is down: the parties hear each other directly."
+          },
+          "401": {
+            "description": "No token of this organisation (unknown, revoked, expired, or another organisation's).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "unauthorized"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`forbidden`: a request from a browser (an `Origin` header) presenting a token. `insufficient_scope`: the token lacks `calls:translate`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "forbidden",
+                            "insufficient_scope"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such call is up for this organisation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "not_found"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The call is not being translated (`not_translating`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "not_translating"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "The call was over before its actor could answer.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "call_over"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "The token has sent too many requests (`rate_limited`); `Retry-After` says when to try again.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "rate_limited"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "This side could not carry it out (`translation_failed`: the session could not be written, or a split could not be stopped, in which case the call is ended rather than left silent), or the call may be on a node that did not answer (`node_unreachable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "translation_failed",
+                            "node_unreachable"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -6169,7 +6808,7 @@
       "apiToken": {
         "type": "http",
         "scheme": "bearer",
-        "description": "An organisation's API token (`spbx_...`), issued by an administrator of the organisation at the console's API tokens page, with the scopes it is given: calls:originate (place calls, and read back a call the token placed), calls:web (ask for web-call tokens and read back what became of them), flows:read, recordings:read. It is sent as `Authorization: Bearer` from a program: no cookie, no `Origin` and no `X-Requested-With`. It is checked against the organisation whose hostname the request was sent to, so one organisation's token is no token at another's hostname. An operator token is not accepted here."
+        "description": "An organisation's API token (`spbx_...`), issued by an administrator of the organisation at the console's API tokens page, with the scopes it is given: calls:originate (place calls, and read back a call the token placed), calls:web (ask for web-call tokens and read back what became of them), calls:translate (switch a live call's translation on and off), flows:read, recordings:read. It is sent as `Authorization: Bearer` from a program: no cookie, no `Origin` and no `X-Requested-With`. It is checked against the organisation whose hostname the request was sent to, so one organisation's token is no token at another's hostname. An operator token is not accepted here."
       }
     },
     "schemas": {
@@ -9479,6 +10118,20 @@
           "endpoint"
         ],
         "additionalProperties": false
+      },
+      "TranslationLanguages": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "caller_language": {
+            "type": "string",
+            "description": "A BCP 47 language: two or three letters, then optionally a script and a region (`en`, `zh-Hant`, `nl-NL`, `es-419`). What the caller speaks."
+          },
+          "callee_language": {
+            "type": "string",
+            "description": "The same, for the callee."
+          }
+        }
       }
     },
     "responses": {

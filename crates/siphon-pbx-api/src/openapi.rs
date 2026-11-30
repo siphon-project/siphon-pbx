@@ -358,6 +358,9 @@ mod tests {
                 reads_as::<numbers::ReplaceDefaultFlow>
             }
             ("POST", "/calls") => reads_as::<placed_calls::NewCall>,
+            ("POST", "/calls/live/{id}/translation") => {
+                reads_as::<siphon_pbx_core::live_call_registry::TranslationLanguages>
+            }
             ("POST", "/web-calls") | ("POST", "/operator/organisations/{id}/web-calls") => {
                 reads_as::<web_calls::NewWebCallRequest>
             }

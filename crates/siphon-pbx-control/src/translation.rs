@@ -31,6 +31,11 @@ pub type TranslationFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>
 
 /// How a call's translation is started and kept told about its parties.
 pub trait Translation: Send + Sync + 'static {
+    /// Whether the organisation has a translator to reach, its own or the deployment's. Asked before anything
+    /// else when a call is switched to translation mid-call, so an organisation with none is told so rather than
+    /// being asked for languages first.
+    fn available<'a>(&'a self, tenant: &'a TenantId) -> TranslationFuture<'a, bool>;
+
     /// Open a session naming `sip_call_id` and `caller` to the organisation's translator, or `None` where it
     /// has none (and the deployment provides none), which is the ordinary state and not a failure.
     fn open<'a>(
@@ -70,6 +75,10 @@ impl DatabaseTranslation {
 }
 
 impl Translation for DatabaseTranslation {
+    fn available<'a>(&'a self, tenant: &'a TenantId) -> TranslationFuture<'a, bool> {
+        Box::pin(async move { Ok(translators::reach(&self.database, tenant).await?.is_some()) })
+    }
+
     fn open<'a>(
         &'a self,
         tenant: &'a TenantId,

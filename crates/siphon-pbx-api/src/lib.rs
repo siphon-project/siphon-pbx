@@ -270,6 +270,10 @@ fn cluster_calls_router() -> Router<AppState> {
     Router::new()
         .route("/cluster/calls/live", get(cluster_calls::list_here))
         .route("/cluster/calls/live/end", post(cluster_calls::end_here))
+        .route(
+            "/cluster/calls/live/translation",
+            post(cluster_calls::translate_here),
+        )
         .layer(DefaultBodyLimit::max(4 * 1024))
 }
 
@@ -1381,6 +1385,12 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/calls/live/{id}/hang-up",
             post(routes::live_calls::hang_up),
+        )
+        // Translation switched on and off mid-call: a session as for the hang-up, or a token with
+        // `calls:translate` for a program.
+        .route(
+            "/calls/live/{id}/translation",
+            post(routes::live_calls::translate_on).delete(routes::live_calls::translate_off),
         )
         .route("/calls/{id}", get(routes::placed_calls::placed))
         // A token for one browser call into a flow or number, for an organisation's own backend (`calls:web`).
