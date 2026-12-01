@@ -10,11 +10,11 @@ import { ORGANISATION_TRANSLATORS_HINT, providedNotice } from "./Translator";
 const STORED = fixture.operator_translator as DeploymentTranslator;
 
 describe("the operator's translator page", () => {
-  it("says nothing is set, and names the host once one is, without claiming anything translates yet", () => {
+  it("says nothing is set, and names the host once one is, and says whose voices it hears", () => {
     expect(providedNotice(null)).toContain("None is set");
     const notice = providedNotice(STORED);
     expect(notice).toContain("operators-translate.example.com");
-    expect(notice).toContain("Once something uses it");
+    expect(notice).toContain("every translated call that reaches it");
   });
 
   it("says what turning the setting off does, including that an organisation's own is kept", () => {

@@ -319,6 +319,7 @@ pub(crate) fn refusal_status(refusal: &TranslationRefusal) -> StatusCode {
         | TranslationRefusal::NotTwoParty
         | TranslationRefusal::AlreadyOn
         | TranslationRefusal::AlreadyOff
+        | TranslationRefusal::LimitReached(_)
         | TranslationRefusal::Engine { .. } => StatusCode::CONFLICT,
         TranslationRefusal::NoTranslator | TranslationRefusal::LanguageUnknown { .. } => {
             StatusCode::UNPROCESSABLE_ENTITY
@@ -333,6 +334,7 @@ fn refusal_code(refusal: &TranslationRefusal) -> &'static str {
         TranslationRefusal::NotTwoParty => "not_two_party",
         TranslationRefusal::AlreadyOn => "already_translating",
         TranslationRefusal::AlreadyOff => "not_translating",
+        TranslationRefusal::LimitReached(_) => "translation_limit_reached",
         TranslationRefusal::Engine { .. } => "engine_refused",
         TranslationRefusal::NoTranslator => "no_translator",
         TranslationRefusal::LanguageUnknown { .. } => "language_unknown",

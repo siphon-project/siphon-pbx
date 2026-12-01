@@ -409,6 +409,15 @@ pub const ROUTES: &[Route] = &[
     route("GET", "/operator/translator", VOICE_BOT),
     route("PUT", "/operator/translator", VOICE_BOT),
     route("DELETE", "/operator/translator", VOICE_BOT),
+    // The caps on how many calls may be translated at once, beside the translator they limit and under the same
+    // scope: a token that may point every organisation's calls at a translator may bound how many are sent.
+    route("GET", "/operator/translation-limits", VOICE_BOT),
+    route("PUT", "/operator/translation-limits", VOICE_BOT),
+    route(
+        "PUT",
+        "/operator/organisations/{id}/translation-limit",
+        VOICE_BOT,
+    ),
     // Bringing the organisations that exist up to the current default flow (or listing what it would do): the
     // operator's, beside the bot it is a default of, and a request nothing else makes.
     route("POST", "/operator/voice-bot/default-flow", VOICE_BOT),

@@ -10,8 +10,11 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use siphon_pbx_core::db::Database;
+use siphon_pbx_core::live_calls::LiveCalls;
+use siphon_pbx_core::translation_limits::{self, Owner, Reached};
 use siphon_pbx_core::translation_sessions::{self, Channel, Holder, Party};
 use siphon_pbx_core::translators;
 use siphon_pbx_core::{Error, TenantId};
@@ -27,6 +30,17 @@ pub struct Opened {
     pub token: String,
 }
 
+/// What asking for a session came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Opening {
+    /// The organisation has no translator, and the deployment provides none. The ordinary state.
+    NoTranslator,
+    /// The operator's cap on translated calls is reached. Nothing was opened and no slot taken.
+    LimitReached(Reached),
+    /// The session is open and its call holds a translation slot until it is released.
+    Opened(Opened),
+}
+
 pub type TranslationFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'a>>;
 
 /// How a call's translation is started and kept told about its parties.
@@ -36,14 +50,24 @@ pub trait Translation: Send + Sync + 'static {
     /// being asked for languages first.
     fn available<'a>(&'a self, tenant: &'a TenantId) -> TranslationFuture<'a, bool>;
 
-    /// Open a session naming `sip_call_id` and `caller` to the organisation's translator, or `None` where it
-    /// has none (and the deployment provides none), which is the ordinary state and not a failure.
+    /// Open a session naming `sip_call_id` and `caller` to the organisation's translator, taking a slot under
+    /// the operator's caps for the process `owner` names. [`Opening::NoTranslator`] where it has none (and the
+    /// deployment provides none), which is the ordinary state and not a failure; [`Opening::LimitReached`]
+    /// where a cap is.
     fn open<'a>(
         &'a self,
         tenant: &'a TenantId,
         sip_call_id: &'a str,
         caller: &'a Party,
-    ) -> TranslationFuture<'a, Option<Opened>>;
+        owner: Owner<'a>,
+    ) -> TranslationFuture<'a, Opening>;
+
+    /// Let go of the slot the session `token` holds: its call ended or its translation was switched off.
+    fn release<'a>(&'a self, token: &'a str) -> TranslationFuture<'a, ()>;
+
+    /// A translated stretch of a call of `tenant` closed after `seconds`: counted on
+    /// `siphon_pbx_translation_seconds_total`.
+    fn metered(&self, tenant: &TenantId, seconds: u64);
 
     /// Who holds extension `number`, for the callee's name and language.
     fn holder_of<'a>(
@@ -66,11 +90,13 @@ pub trait Translation: Send + Sync + 'static {
 /// Reads the translator and writes the session against the database.
 pub struct DatabaseTranslation {
     database: Database,
+    /// Where translated seconds are counted for the metrics.
+    live: Arc<LiveCalls>,
 }
 
 impl DatabaseTranslation {
-    pub fn new(database: Database) -> Self {
-        Self { database }
+    pub fn new(database: Database, live: Arc<LiveCalls>) -> Self {
+        Self { database, live }
     }
 }
 
@@ -84,28 +110,46 @@ impl Translation for DatabaseTranslation {
         tenant: &'a TenantId,
         sip_call_id: &'a str,
         caller: &'a Party,
-    ) -> TranslationFuture<'a, Option<Opened>> {
+        owner: Owner<'a>,
+    ) -> TranslationFuture<'a, Opening> {
         Box::pin(async move {
             // How it is reached first: an organisation with no translator is answered before a session is
             // minted, so a call that is never going to be translated leaves no row behind.
             let Some(reach) = translators::reach(&self.database, tenant).await? else {
-                return Ok(None);
+                return Ok(Opening::NoTranslator);
             };
-            let token = translation_sessions::open(
+            match translation_sessions::open(
                 &self.database,
                 tenant,
                 sip_call_id,
                 reach.provided_by,
                 caller,
+                owner,
                 jiff::Timestamp::now(),
             )
-            .await?;
-            Ok(Some(Opened {
-                ws_uri: reach.endpoint.for_call(&token),
-                sample_rate: reach.sample_rate,
-                token,
-            }))
+            .await?
+            {
+                translation_sessions::Opening::LimitReached(reached) => {
+                    Ok(Opening::LimitReached(reached))
+                }
+                translation_sessions::Opening::Opened(token) => Ok(Opening::Opened(Opened {
+                    ws_uri: reach.endpoint.for_call(&token),
+                    sample_rate: reach.sample_rate,
+                    token,
+                })),
+            }
         })
+    }
+
+    fn release<'a>(&'a self, token: &'a str) -> TranslationFuture<'a, ()> {
+        Box::pin(async move {
+            translation_limits::release(&self.database, token, jiff::Timestamp::now()).await?;
+            Ok(())
+        })
+    }
+
+    fn metered(&self, tenant: &TenantId, seconds: u64) {
+        self.live.translated(tenant.as_str(), seconds);
     }
 
     fn holder_of<'a>(

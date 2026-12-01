@@ -219,6 +219,10 @@ pub enum TranslationRefusal {
         "the {side:?} has no spoken language on record, so the translator cannot be told what they speak"
     )]
     LanguageUnknown { side: Side },
+    /// The operator's cap on translated calls is reached, the organisation's or the deployment's. The call is
+    /// as it was.
+    #[error("{0}")]
+    LimitReached(crate::translation_limits::Reached),
     /// The media engine refused the split, in its own words (which carry its refusal token).
     #[error("the media engine refused to split the call: {reason}")]
     Engine { reason: String },
@@ -842,6 +846,10 @@ mod tests {
             TranslationRefusal::Engine {
                 reason: "ws-split-seated".to_owned(),
             },
+            TranslationRefusal::LimitReached(crate::translation_limits::Reached {
+                scope: crate::translation_limits::Scope::Deployment,
+                limit: 4,
+            }),
         ] {
             let wire = serde_json::to_string(&refusal).expect("serialises");
             assert_eq!(

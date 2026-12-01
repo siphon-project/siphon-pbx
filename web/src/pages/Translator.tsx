@@ -98,9 +98,8 @@ export function TranslatorPage() {
           <div className="notice info">
             <Icon name="speech" />
             <span>
-              <b>Nothing translates a call yet.</b> A translator is a service the media engine will dial with both
-              parties of a connected call. This page only sets where it is; the flow step that starts one comes
-              later.
+              A translator is a service the media engine dials with both parties of a connected call. A flow's
+              Translate step, or switching a live call to the translator, sends their voices to it.
             </span>
           </div>
           {read ? <span className="hint">{whoseTranslator(stored, provided)}</span> : null}
@@ -150,7 +149,7 @@ export function TranslatorPage() {
           confirm="Remove"
           onClose={() => setRemoving(false)}
           onConfirm={() => void remove()}
-          message="Its address and secret are deleted. Nothing translates a call yet, so no call changes."
+          message="Its address and secret are deleted. Calls that would be translated then connect directly."
         />
       ) : null}
     </>

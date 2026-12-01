@@ -4,12 +4,13 @@
 
 import { useEffect, useState } from "react";
 import { api } from "../api/client";
-import type { StorageKindEntry, StorageView as StorageViewData } from "../api/types";
+import type { StorageKindEntry, StorageView as StorageViewData, TranslationUsage as TranslationUsageData } from "../api/types";
 import { Empty, Topbar } from "../components/Page";
 import { toastError } from "../components/Toasts";
 import { ago } from "../format";
 import { Link } from "../router";
 import { dueNote, formatBytes, oldestNote, storageKindLabel, windowsNote } from "../storage";
+import { formatTranslated, monthOf } from "../translationLimits";
 
 function Rows({ kinds, now }: { kinds: StorageKindEntry[]; now: Date }) {
   return (
@@ -90,12 +91,75 @@ export function StorageView({ view, now = new Date() }: { view: StorageViewData;
   );
 }
 
+/**
+ * Translated time per organisation over a calendar month, for billing: the seconds of calls that ended in it.
+ * Its own component so it can be read without a server.
+ */
+export function TranslationUsage({
+  usage,
+  month,
+  onMonth,
+}: {
+  usage: TranslationUsageData;
+  month: string;
+  onMonth: (month: string) => void;
+}) {
+  return (
+    <div className="card panel stack" style={{ maxWidth: 920 }}>
+      <div className="panel-head">
+        <h2>Translated time</h2>
+        <input
+          className="input mono"
+          type="month"
+          value={month}
+          aria-label="Month"
+          onChange={(event) => event.target.value && onMonth(event.target.value)}
+        />
+        <span className="mono muted">{formatTranslated(usage.translated_secs)}</span>
+      </div>
+      <span className="faint" style={{ fontSize: 12.5 }}>
+        Seconds the parties of a call were translated, counted for the calls that ended in the month (UTC), as far
+        back as the call history is kept. A call still up is counted when it ends.
+      </span>
+      <table className="table">
+        <thead>
+          <tr>
+            <th>Organisation</th>
+            <th style={{ textAlign: "right" }}>Translated</th>
+            <th style={{ textAlign: "right" }}>Seconds</th>
+            <th style={{ textAlign: "right" }}>Calls</th>
+          </tr>
+        </thead>
+        <tbody>
+          {usage.organisations.map((organisation) => (
+            <tr key={organisation.id}>
+              <td>
+                <Link to={`/organisations/${organisation.id}`}>{organisation.name}</Link>
+              </td>
+              <td className="mono" style={{ textAlign: "right" }}>
+                {formatTranslated(organisation.translated_secs)}
+              </td>
+              <td className="mono" style={{ textAlign: "right" }}>
+                {organisation.translated_secs.toLocaleString("en")}
+              </td>
+              <td className="mono" style={{ textAlign: "right" }}>
+                {organisation.translated_calls.toLocaleString("en")}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 export function StoragePage() {
   const [view, setView] = useState<StorageViewData | null>(null);
+  const [month, setMonth] = useState(() => monthOf(new Date()));
 
   useEffect(() => {
     let active = true;
-    api.operator.storage.get().then(
+    api.operator.storage.get(month).then(
       (loaded) => {
         if (active) setView(loaded);
       },
@@ -106,12 +170,21 @@ export function StoragePage() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [month]);
 
   return (
     <>
       <Topbar title="Storage" />
-      <div className="page stack">{view ? <StorageView view={view} /> : <div className="loading">Loading…</div>}</div>
+      <div className="page stack">
+        {view ? (
+          <>
+            <StorageView view={view} />
+            <TranslationUsage usage={view.translation} month={month} onMonth={setMonth} />
+          </>
+        ) : (
+          <div className="loading">Loading…</div>
+        )}
+      </div>
     </>
   );
 }

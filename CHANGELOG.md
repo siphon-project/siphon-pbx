@@ -15,6 +15,17 @@ All notable changes to siphon-pbx are documented here. The format follows
   (a session an earlier build remembered is still finished, without one), and returned as `siprec_source` on the
   call and on the call of a recording. A session whose metadata names nobody with a number reads "recorded by
   192.0.2.20" in the calls and recordings lists, and the call detail lists the address as "Recorded by".
+- **Cap and meter translated calls.** The operator can limit how many calls may be translated at once, for the whole
+  deployment and for each organisation (none means unlimited, 0 allows none), from the Translator page of the console
+  or with `GET`/`PUT /operator/translation-limits` and `PUT /operator/organisations/{id}/translation-limit` (an operator
+  session, or a token with the `voice-bot:write` scope); each change is in the audit log. A call holds a slot from the
+  moment its translation is set up until it ends or translation is switched off, counted in the database so the cap
+  holds across nodes (the check and the insert are one step under a lock) and a node that stops running stops counting.
+  Past a cap a flow's Translate step takes its `failed` port, logging which limit it was, and the call connects
+  directly; a switch-on during a call is answered `409 translation_limit_reached` naming the limit. Translated seconds
+  are counted per organisation on `siphon_pbx_translation_seconds_total{organisation}` as each translated stretch
+  closes, and the Storage page shows them per organisation for a chosen month (`GET /operator/storage?month=YYYY-MM`),
+  counted from the calls that ended in it, for billing.
 
 ### Fixed
 

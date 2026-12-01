@@ -6,6 +6,7 @@
 //! call's audio, and re-attached after every bridge, is [`crate::media_intent::Translation`].
 
 use super::*;
+use crate::translation::Opening;
 use siphon_pbx_core::live_call_registry::{
     Side, TranslationLanguages, TranslationRefusal, TranslationReply, TranslationState,
 };
@@ -21,6 +22,9 @@ pub(super) struct TranslationCall {
     stretch_started: Option<jiff::Timestamp>,
     /// Whole seconds of every stretch that has finished.
     secs: i64,
+    /// How many of this call's translated seconds have been counted on the metrics, so each is counted once
+    /// however many times a stretch closes. See [`Calling::meter_the_translation`].
+    metered_secs: i64,
     /// Why the last stretch ended, as the engine said it, or this PBX's own word where it said none.
     end_reason: Option<String>,
     /// The SIP Call-ID of the party the caller is connected to now, from siphon-sip's own events: the dial's
@@ -78,11 +82,11 @@ impl Calling<'_> {
         };
         let opened = match services
             .translation
-            .open(tenant, self.sip_call_id, &caller)
+            .open(tenant, self.sip_call_id, &caller, self.slot_owner(services))
             .await
         {
-            Ok(Some(opened)) => opened,
-            Ok(None) => {
+            Ok(Opening::Opened(opened)) => opened,
+            Ok(Opening::NoTranslator) => {
                 tracing::info!(
                     sip_call_id = self.sip_call_id,
                     "the organisation has no translator, so the call is not translated and the step \
@@ -90,6 +94,22 @@ impl Calling<'_> {
                 );
                 return self.not_translated(
                     "no translator is configured for the organisation",
+                    executor,
+                    services,
+                    directory,
+                );
+            }
+            Ok(Opening::LimitReached(reached)) => {
+                tracing::warn!(
+                    sip_call_id = self.sip_call_id,
+                    organisation = %tenant,
+                    scope = ?reached.scope,
+                    limit = reached.limit,
+                    "{reached}, so the call is not translated: the step takes its failed port and the \
+                     call connects directly"
+                );
+                return self.not_translated(
+                    &format!("translation is not available: {reached}"),
                     executor,
                     services,
                     directory,
@@ -119,6 +139,7 @@ impl Calling<'_> {
             callee_language,
             stretch_started: None,
             secs: 0,
+            metered_secs: 0,
             end_reason: None,
             connected_leg: None,
             current_stream: None,
@@ -383,6 +404,7 @@ impl Calling<'_> {
             translation.end_reason = Some(reason.to_owned());
             translation.last_closed_stream = translation.current_stream.take();
         }
+        self.meter_the_translation(services);
         if let Some(intent) = &mut self.media.translation {
             intent.attached = false;
         }
@@ -491,6 +513,7 @@ impl Calling<'_> {
                 }
             }
         }
+        self.meter_the_translation(services);
         self.prepare_the_translation(services).await;
         match self.media.start_split(self.control).await {
             Some(media_intent::Reattached::Translation) => tracing::info!(
@@ -515,6 +538,76 @@ impl Calling<'_> {
     pub(super) fn translation_refused(&mut self) {
         if let Some(translation) = &mut self.translation {
             translation.end_reason = Some("refused".to_owned());
+        }
+    }
+
+    /// Who holds the call's translation slot: this process, which the cluster counts only while it beats, so a
+    /// node that dies does not leave its calls counted. See [`siphon_pbx_core::translation_limits`].
+    fn slot_owner<'a>(
+        &self,
+        services: &'a Services,
+    ) -> siphon_pbx_core::translation_limits::Owner<'a> {
+        siphon_pbx_core::translation_limits::Owner {
+            node: services.live_calls.node(),
+            instance: services.live_calls.instance(),
+        }
+    }
+
+    /// Count the translated seconds that have not been counted yet, for the organisation, on
+    /// `siphon_pbx_translation_seconds_total`. Called wherever a stretch closes, and once more as the call
+    /// ends for one still running; a second call with nothing new adds nothing.
+    fn meter_the_translation(&mut self, services: &Services) {
+        let now = services.clock.now();
+        let Some(translation) = &mut self.translation else {
+            return;
+        };
+        let running = translation
+            .stretch_started
+            .map_or(0, |started| now.duration_since(started).as_secs().max(0));
+        let total = translation.secs + running;
+        let new = total - translation.metered_secs;
+        if new > 0 {
+            services
+                .translation
+                .metered(&translation.tenant, u64::try_from(new).unwrap_or(0));
+            translation.metered_secs = total;
+        }
+    }
+
+    /// Let go of the slot `token`'s session holds. A failure is loud and not fatal to the call: the slot is
+    /// bounded by the session's own expiry and by its process's liveness, so it cannot be held for ever.
+    async fn release_the_translation_slot(&self, token: &str, services: &Services) {
+        if let Err(error) = services.translation.release(token).await {
+            tracing::error!(
+                sip_call_id = self.sip_call_id,
+                %error,
+                "the call's translation slot could not be released; it frees when the session expires"
+            );
+        }
+    }
+
+    /// The call is over: count a stretch still running and let go of the slot, whichever way the call ended.
+    /// Idempotent, as the other ways to release are.
+    pub(super) async fn finish_the_translation(&mut self, services: &Services) {
+        // A stretch still running ends with the call, here, so the seconds the record keeps and the seconds
+        // counted on the metrics are one number read at one moment (the record reads this and not the clock).
+        let now = services.clock.now();
+        if let Some(translation) = &mut self.translation
+            && let Some(started) = translation.stretch_started.take()
+        {
+            translation.secs += now.duration_since(started).as_secs().max(0);
+            translation
+                .end_reason
+                .get_or_insert_with(|| "call_ended".to_owned());
+            translation.last_closed_stream = translation.current_stream.take();
+        }
+        self.meter_the_translation(services);
+        if let Some(token) = self
+            .translation
+            .as_ref()
+            .map(|translation| translation.token.clone())
+        {
+            self.release_the_translation_slot(&token, services).await;
         }
     }
 
@@ -669,6 +762,11 @@ impl Calling<'_> {
                 );
                 if let Some(previous) = previous {
                     // Nothing was started: no intent for a later bridge to act on, and the record as it was.
+                    // The session opened for this attempt is let go of with its slot.
+                    if let Some(attempt) = self.translation.take() {
+                        self.release_the_translation_slot(&attempt.token, services)
+                            .await;
+                    }
                     self.media.translation = None;
                     self.translation = previous;
                 } else {
@@ -755,11 +853,21 @@ impl Calling<'_> {
         };
         let opened = match services
             .translation
-            .open(tenant, self.sip_call_id, &caller)
+            .open(tenant, self.sip_call_id, &caller, self.slot_owner(services))
             .await
         {
-            Ok(Some(opened)) => opened,
-            Ok(None) => return Err(TranslationRefusal::NoTranslator),
+            Ok(Opening::Opened(opened)) => opened,
+            Ok(Opening::NoTranslator) => return Err(TranslationRefusal::NoTranslator),
+            Ok(Opening::LimitReached(reached)) => {
+                tracing::warn!(
+                    sip_call_id = self.sip_call_id,
+                    organisation = %tenant,
+                    scope = ?reached.scope,
+                    limit = reached.limit,
+                    "{reached}, so translation was not switched on mid-call: the call stays direct"
+                );
+                return Err(TranslationRefusal::LimitReached(reached));
+            }
             Err(error) => {
                 tracing::error!(sip_call_id = self.sip_call_id, %error, "a translation session could not be opened mid-call");
                 return Err(failed("a translation session could not be opened", &error));
@@ -787,6 +895,7 @@ impl Calling<'_> {
             },
             stretch_started: None,
             secs: carried.map_or(0, |earlier| earlier.secs),
+            metered_secs: carried.map_or(0, |earlier| earlier.metered_secs),
             end_reason: None,
             connected_leg: None,
             current_stream: None,
@@ -848,6 +957,16 @@ impl Calling<'_> {
             translation.end_reason = Some("switched_off".to_owned());
             translation.last_closed_stream = translation.current_stream.take();
             translation.awaiting_end = translation.last_closed_stream.clone();
+        }
+        self.meter_the_translation(services);
+        // Switched off, the call no longer holds a slot: the organisation's next call may be translated. A
+        // switch-on asks for one again, under the caps as they are then.
+        if let Some(token) = self
+            .translation
+            .as_ref()
+            .map(|translation| translation.token.clone())
+        {
+            self.release_the_translation_slot(&token, services).await;
         }
         tracing::info!(
             sip_call_id = self.sip_call_id,

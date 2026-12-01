@@ -4467,8 +4467,24 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "month",
+            "in": "query",
+            "required": false,
+            "description": "The calendar month (UTC) translated time is summed over, as YYYY-MM. The current month when left out.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}$"
+            }
+          }
+        ],
+        "description": "The last measurement of what each organisation stores, and, over a calendar month, the seconds each organisation had calls translated, for billing. Translated time is counted from the calls that ended in the month, so a call still up is not in it, and it reaches back as far as the call history is kept."
       }
     },
     "/operator/teams": {
@@ -6301,7 +6317,7 @@
             }
           },
           "409": {
-            "description": "The call is not connected to a second party yet (`not_connected`), has a bot or announcement on one side (`not_two_party`), is already being translated (`already_translating`), or the media engine refused the split (`engine_refused`, with the engine's own reason in the message).",
+            "description": "The call is not connected to a second party yet (`not_connected`), has a bot or announcement on one side (`not_two_party`), is already being translated (`already_translating`), the operator's cap on translated calls is reached (`translation_limit_reached`; the message says whether it is the organisation's or the deployment's, and how many calls it allows, and the call stays direct), or the media engine refused the split (`engine_refused`, with the engine's own reason in the message).",
             "content": {
               "application/json": {
                 "schema": {
@@ -6325,6 +6341,7 @@
                             "not_connected",
                             "not_two_party",
                             "already_translating",
+                            "translation_limit_reached",
                             "engine_refused"
                           ]
                         },
@@ -6790,6 +6807,177 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/translation-limits": {
+      "get": {
+        "summary": "Read the caps on translated calls",
+        "tags": [
+          "operator"
+        ],
+        "operationId": "get_operator_translation_limits",
+        "description": "How many calls may be translated at once, for the whole deployment and for each organisation, with how many are translated now. A cap that is reached makes a flow's Translate step take its `failed` port, and the mid-call switch-on answer `409 translation_limit_reached`; the call is never left silent and connects directly. None means unlimited. A call counts from the moment its translation is set up until the call ends or translation is switched off, and a node that stops running stops counting.",
+        "security": [
+          {
+            "operatorToken": [
+              "voice-bot:write"
+            ]
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The deployment's cap and every organisation's, each with what is in use now. Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TranslationLimits"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "put": {
+        "summary": "Set or clear the deployment's cap on translated calls",
+        "tags": [
+          "operator"
+        ],
+        "operationId": "put_operator_translation_limits",
+        "description": "Caps every organisation's translated calls together. `null` clears it. The change is in the audit log.",
+        "security": [
+          {
+            "operatorToken": [
+              "voice-bot:write"
+            ]
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TranslationLimit"
+              },
+              "example": {
+                "concurrent": 20
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The caps as they now stand. Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TranslationLimits"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/translation-limit": {
+      "put": {
+        "summary": "Set or clear an organisation's cap on translated calls",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "put_operator_organisations_id_translation_limit",
+        "description": "Caps the organisation's own translated calls. `null` clears it. The change is in the audit log, against the organisation.",
+        "security": [
+          {
+            "operatorToken": [
+              "voice-bot:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TranslationLimit"
+              },
+              "example": {
+                "concurrent": 2
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The caps as they now stand. Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TranslationLimits"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
@@ -8531,12 +8719,75 @@
               ],
               "additionalProperties": false
             }
+          },
+          "translation": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "month",
+              "from",
+              "until",
+              "translated_secs",
+              "translated_calls",
+              "organisations"
+            ],
+            "properties": {
+              "month": {
+                "type": "string",
+                "description": "YYYY-MM."
+              },
+              "from": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "until": {
+                "type": "string",
+                "format": "date-time",
+                "description": "The first instant of the next month; calls that ended before it, and not before `from`, are counted."
+              },
+              "translated_secs": {
+                "type": "integer",
+                "description": "Every organisation's, summed."
+              },
+              "translated_calls": {
+                "type": "integer"
+              },
+              "organisations": {
+                "type": "array",
+                "description": "Every organisation, those with no translated time included, by name.",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "id",
+                    "name",
+                    "translated_secs",
+                    "translated_calls"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "translated_secs": {
+                      "type": "integer"
+                    },
+                    "translated_calls": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
           }
         },
         "required": [
           "measured_at",
           "organisations",
-          "totals"
+          "totals",
+          "translation"
         ],
         "additionalProperties": false
       },
@@ -10130,6 +10381,86 @@
           "callee_language": {
             "type": "string",
             "description": "The same, for the callee."
+          }
+        }
+      },
+      "TranslationLimit": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "concurrent"
+        ],
+        "properties": {
+          "concurrent": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The most calls that may be translated at once, 0 to 100000, or null for no limit. 0 allows none. The field is required: a body that names none is refused, so a typo cannot lift a cap."
+          }
+        }
+      },
+      "TranslationLimits": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "deployment",
+          "organisations"
+        ],
+        "properties": {
+          "deployment": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "limit",
+              "in_use"
+            ],
+            "properties": {
+              "limit": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "description": "The cap on every organisation's translated calls together; null while there is none."
+              },
+              "in_use": {
+                "type": "integer",
+                "description": "Calls translated now, across every organisation."
+              }
+            }
+          },
+          "organisations": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "id",
+                "name",
+                "limit",
+                "in_use"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "limit": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "description": "The organisation's own cap; null while it has none."
+                },
+                "in_use": {
+                  "type": "integer",
+                  "description": "Calls of the organisation translated now."
+                }
+              }
+            }
           }
         }
       }

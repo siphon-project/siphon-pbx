@@ -121,6 +121,7 @@ pub mod totp;
 pub mod transcribers;
 pub mod transcripts;
 pub mod transfer_destinations;
+pub mod translation_limits;
 pub mod translation_sessions;
 pub mod translators;
 pub mod trunk_hosts;

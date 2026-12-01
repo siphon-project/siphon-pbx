@@ -1,0 +1,30 @@
+{
+  "limited": {
+    "deployment": {
+      "in_use": 0,
+      "limit": 20
+    },
+    "organisations": [
+      {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "in_use": 0,
+        "limit": 3,
+        "name": "Example Office"
+      }
+    ]
+  },
+  "unlimited": {
+    "deployment": {
+      "in_use": 0,
+      "limit": null
+    },
+    "organisations": [
+      {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "in_use": 0,
+        "limit": null,
+        "name": "Example Office"
+      }
+    ]
+  }
+}

@@ -1184,6 +1184,7 @@ async fn serve(
                 ),
                 translation: Arc::new(siphon_pbx_control::translation::DatabaseTranslation::new(
                     database.clone(),
+                    Arc::clone(&live_calls),
                 )),
                 // One per process, shared by every call's actor: a queue is the one piece of flow state
                 // several calls are in at once, so it is held here rather than built per call.

@@ -12,6 +12,7 @@ import type {
   RetentionPolicy,
   RetentionPolicyView,
   StorageView,
+  TranslationLimits,
   SiprecPolicy,
   SiprecSettings,
   SiprecView,
@@ -666,7 +667,17 @@ export const api = {
     },
     /** What each organisation stores, from the leader's last measurement. */
     storage: {
-      get: () => get<StorageView>("/operator/storage"),
+      /** `month` is `YYYY-MM`, the month translated time is summed over; this month when left out. */
+      get: (month?: string) => get<StorageView>(month ? `/operator/storage?month=${segment(month)}` : "/operator/storage"),
+    },
+    /** How many calls may be translated at once, for the deployment and for each organisation, with what is in
+     *  use. `null` clears a cap (unlimited); every change answers the caps as they now stand. */
+    translationLimits: {
+      get: () => get<TranslationLimits>("/operator/translation-limits"),
+      setDeployment: (concurrent: number | null) =>
+        put<TranslationLimits>("/operator/translation-limits", { concurrent }),
+      setOrganisation: (id: string, concurrent: number | null) =>
+        put<TranslationLimits>(`/operator/organisations/${segment(id)}/translation-limit`, { concurrent }),
     },
     /** Whether organisations may manage their own SIPREC settings: one setting for all of them. */
     siprecPolicy: {

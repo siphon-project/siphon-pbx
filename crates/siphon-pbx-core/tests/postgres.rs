@@ -1833,7 +1833,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
             89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
             108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
-            125, 126, 127, 128,
+            125, 126, 127, 128, 129,
         ]
     );
     drop(connection);
@@ -3905,7 +3905,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
                 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
                 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123,
-                124, 125, 126, 127, 128,
+                124, 125, 126, 127, 128, 129,
             ]
         );
     }
@@ -41832,7 +41832,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
         report.applied,
         vec![
             105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
-            122, 123, 124, 125, 126, 127, 128,
+            122, 123, 124, 125, 126, 127, 128, 129,
         ]
     );
     drop(connection);
@@ -42234,7 +42234,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
         report.applied,
         vec![
             106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
-            123, 124, 125, 126, 127, 128
+            123, 124, 125, 126, 127, 128, 129
         ]
     );
     assert_eq!(report.schema_version, latest_version());
@@ -42253,6 +42253,8 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
     expected.insert("storage_measurements".to_owned(), 0);
     expected.insert("deployment_default_flow_template".to_owned(), 0);
     expected.insert("translation_sessions".to_owned(), 0);
+    expected.insert("deployment_translation_limit".to_owned(), 0);
+    expected.insert("tenant_translation_limits".to_owned(), 0);
     expected.insert("translators".to_owned(), 0);
     expected.insert("deployment_translator".to_owned(), 0);
     expected.insert("simservs_rules".to_owned(), 0);
@@ -45043,7 +45045,8 @@ const DEPLOYMENT_TRANSLATOR_SECRET: &str = "the-operators-translator-secret";
 #[tokio::test]
 async fn a_translation_session_holds_the_brief_and_the_secret_that_opens_it_is_the_translators_own()
 {
-    use siphon_pbx_core::translation_sessions::{self, Channel, Party, Role};
+    use siphon_pbx_core::translation_limits;
+    use siphon_pbx_core::translation_sessions::{self, Channel, Opening, Party, Role};
     use siphon_pbx_core::translators::{self, ProvidedBy};
 
     let (test, tenant, _) = set_up().await;
@@ -45072,16 +45075,24 @@ async fn a_translation_session_holds_the_brief_and_the_secret_that_opens_it_is_t
         language: "en".to_owned(),
         sip_call_id: Some("caller@example.invalid".to_owned()),
     };
-    let token = translation_sessions::open(
+    let holder = node(database, "pbx-node-a").await;
+    let owner = translation_limits::Owner {
+        node: &holder.node,
+        instance: Some(&holder.id),
+    };
+    let Opening::Opened(token) = translation_sessions::open(
         database,
         &tenant,
         "caller@example.invalid",
         ProvidedBy::Organisation,
         &caller,
+        owner,
         now,
     )
     .await
-    .expect("open");
+    .expect("open") else {
+        panic!("no limit is set, so the session opens");
+    };
     let fresh = translation_sessions::session(database, &token, now)
         .await
         .expect("read")
@@ -45134,6 +45145,7 @@ async fn a_translation_session_holds_the_brief_and_the_secret_that_opens_it_is_t
         "second@example.invalid",
         ProvidedBy::Organisation,
         &caller,
+        owner,
         later,
     )
     .await
@@ -47635,5 +47647,441 @@ async fn the_websocket_origin_table_holds_only_normalised_origins_once_each_and_
         .expect("count")
         .get(0);
     assert_eq!(left, 0);
+    test.finish().await.expect("cleanup");
+}
+
+// ── caps on translated calls ─────────────────────────────────────────────────────────────────────────────
+
+/// Open a translation session for `tenant`, held by `holder`.
+async fn translation_slot(
+    database: &siphon_pbx_core::db::Database,
+    tenant: &TenantId,
+    holder: &instances::Registration,
+    call: &str,
+) -> siphon_pbx_core::translation_sessions::Opening {
+    use siphon_pbx_core::translation_limits::Owner;
+    use siphon_pbx_core::translation_sessions::{self, Party, Role};
+    use siphon_pbx_core::translators::ProvidedBy;
+
+    let caller = Party {
+        role: Role::Caller,
+        name: None,
+        number: Some("+15550142".to_owned()),
+        language: "en".to_owned(),
+        sip_call_id: Some(call.to_owned()),
+    };
+    translation_sessions::open(
+        database,
+        tenant,
+        call,
+        ProvidedBy::Organisation,
+        &caller,
+        Owner {
+            node: &holder.node,
+            instance: Some(&holder.id),
+        },
+        jiff::Timestamp::now(),
+    )
+    .await
+    .expect("open")
+}
+
+fn slot_token(opening: siphon_pbx_core::translation_sessions::Opening) -> String {
+    match opening {
+        siphon_pbx_core::translation_sessions::Opening::Opened(token) => token,
+        other => panic!("the session should have opened, got {other:?}"),
+    }
+}
+
+/// An organisation's cap and the deployment's each refuse the call that would pass them, name whose cap it is,
+/// and each refusal has its accepted twin: the call one below the cap opens, and so does one of an
+/// organisation the cap is not on.
+#[tokio::test]
+async fn a_cap_on_translated_calls_refuses_the_call_past_it_and_accepts_the_one_below_it() {
+    use siphon_pbx_core::translation_limits::{self, Reached, Scope};
+    use siphon_pbx_core::translation_sessions::Opening;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
+        .await
+        .expect("second organisation");
+    let holder = node(database, "pbx-node-a").await;
+
+    // No cap anywhere: nothing is refused however many are held.
+    let first =
+        slot_token(translation_slot(database, &tenant, &holder, "one@example.invalid").await);
+    slot_token(translation_slot(database, &tenant, &holder, "two@example.invalid").await);
+    slot_token(translation_slot(database, &tenant, &holder, "three@example.invalid").await);
+
+    // A cap the organisation is already at refuses the next, and names itself.
+    translation_limits::set_organisation(database, &operator, &tenant, Some(3))
+        .await
+        .expect("cap");
+    assert_eq!(
+        translation_slot(database, &tenant, &holder, "four@example.invalid").await,
+        Opening::LimitReached(Reached {
+            scope: Scope::Organisation,
+            limit: 3
+        })
+    );
+    // The accepted twin: letting one go makes room for exactly one, and another organisation, with no cap of its
+    // own, is not touched by this one's.
+    assert!(
+        translation_limits::release(database, &first, jiff::Timestamp::now())
+            .await
+            .expect("release")
+    );
+    assert!(
+        !translation_limits::release(database, &first, jiff::Timestamp::now())
+            .await
+            .expect("release again"),
+        "a slot is let go once"
+    );
+    slot_token(translation_slot(database, &tenant, &holder, "four@example.invalid").await);
+    assert!(matches!(
+        translation_slot(database, &tenant, &holder, "five@example.invalid").await,
+        Opening::LimitReached(_)
+    ));
+    slot_token(translation_slot(database, &other, &holder, "theirs-1@example.invalid").await);
+
+    // The deployment's cap counts every organisation together: 3 here and 1 there is 4.
+    translation_limits::set_organisation(database, &operator, &tenant, None)
+        .await
+        .expect("cleared");
+    translation_limits::set_deployment(database, &operator, Some(4))
+        .await
+        .expect("deployment cap");
+    assert_eq!(
+        translation_slot(database, &other, &holder, "theirs-2@example.invalid").await,
+        Opening::LimitReached(Reached {
+            scope: Scope::Deployment,
+            limit: 4
+        })
+    );
+    translation_limits::set_deployment(database, &operator, Some(5))
+        .await
+        .expect("raised");
+    slot_token(translation_slot(database, &other, &holder, "theirs-2@example.invalid").await);
+
+    // Zero is a cap: nothing of the organisation may be translated.
+    translation_limits::set_deployment(database, &operator, None)
+        .await
+        .expect("cleared");
+    translation_limits::set_organisation(database, &operator, &other, Some(0))
+        .await
+        .expect("zero");
+    assert!(matches!(
+        translation_slot(database, &other, &holder, "theirs-3@example.invalid").await,
+        Opening::LimitReached(Reached {
+            scope: Scope::Organisation,
+            limit: 0
+        })
+    ));
+
+    let overview = translation_limits::overview(database, jiff::Timestamp::now())
+        .await
+        .expect("overview");
+    assert_eq!(overview.deployment.limit, None);
+    assert_eq!(overview.deployment.in_use, 5);
+    let by_name = |name: &str| {
+        overview
+            .organisations
+            .iter()
+            .find(|entry| entry.name == name)
+            .cloned()
+            .expect("listed")
+    };
+    assert_eq!(by_name("Example Office").in_use, 3);
+    assert_eq!(by_name("Other Office").limit, Some(0));
+    assert_eq!(by_name("Other Office").in_use, 2);
+    test.finish().await.expect("cleanup");
+}
+
+/// Eight nodes' worth of calls open a session at the same instant against a cap of three. The check and the
+/// insert are one step under the lock, so exactly three open however the tasks interleave.
+#[tokio::test]
+async fn concurrent_translated_calls_cannot_open_past_a_cap_together() {
+    use siphon_pbx_core::translation_limits;
+    use siphon_pbx_core::translation_sessions::Opening;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    translation_limits::set_organisation(database, &operator, &tenant, Some(3))
+        .await
+        .expect("cap");
+    let holders = [
+        node(database, "pbx-node-a").await,
+        node(database, "pbx-node-b").await,
+    ];
+    let mut attempts = Vec::new();
+    for attempt in 0..8 {
+        let (database, tenant) = (database.clone(), tenant.clone());
+        let holder = holders[attempt % 2].clone();
+        attempts.push(tokio::spawn(async move {
+            translation_slot(
+                &database,
+                &tenant,
+                &holder,
+                &format!("racing-{attempt}@example.invalid"),
+            )
+            .await
+        }));
+    }
+    let mut accepted = 0;
+    let mut refused = 0;
+    for attempt in attempts {
+        match attempt.await.expect("task") {
+            Opening::Opened(_) => accepted += 1,
+            Opening::LimitReached(_) => refused += 1,
+        }
+    }
+    assert_eq!((accepted, refused), (3, 5));
+    let overview = translation_limits::overview(database, jiff::Timestamp::now())
+        .await
+        .expect("overview");
+    assert_eq!(overview.deployment.in_use, 3);
+    test.finish().await.expect("cleanup");
+}
+
+/// A node that dies stops counting when it stops beating, so its calls cannot hold an organisation at its cap
+/// for ever, and a live node's do (the positive control).
+#[tokio::test]
+async fn a_node_that_stops_beating_stops_holding_translation_slots() {
+    use siphon_pbx_core::translation_limits;
+    use siphon_pbx_core::translation_sessions::Opening;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    translation_limits::set_organisation(database, &operator, &tenant, Some(1))
+        .await
+        .expect("cap");
+    let dying = node(database, "pbx-node-a").await;
+    let living = node(database, "pbx-node-b").await;
+    slot_token(translation_slot(database, &tenant, &dying, "doomed@example.invalid").await);
+    assert!(
+        matches!(
+            translation_slot(database, &tenant, &living, "refused@example.invalid").await,
+            Opening::LimitReached(_)
+        ),
+        "while its process beats, a call holds its slot"
+    );
+
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE instances SET last_seen = now() - interval '1 hour' WHERE id = $1::text::uuid",
+            &[&dying.id],
+        )
+        .await
+        .expect("it stopped beating");
+    slot_token(translation_slot(database, &tenant, &living, "after@example.invalid").await);
+    let overview = translation_limits::overview(database, jiff::Timestamp::now())
+        .await
+        .expect("overview");
+    assert_eq!(
+        overview.deployment.in_use, 1,
+        "only the live node's call is counted"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// The cap is bounded, an organisation that does not exist is not found, and every change is in the audit log
+/// with the operator who made it.
+#[tokio::test]
+async fn setting_a_translation_cap_is_checked_and_audited() {
+    use siphon_pbx_core::translation_limits::{self, MAX_LIMIT};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    assert!(matches!(
+        translation_limits::set_organisation(database, &operator, &tenant, Some(MAX_LIMIT + 1))
+            .await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        translation_limits::set_deployment(database, &operator, Some(MAX_LIMIT + 1)).await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        translation_limits::set_organisation(
+            database,
+            &operator,
+            &TenantId::new("00000000-0000-4000-8000-0000000000aa"),
+            Some(1)
+        )
+        .await,
+        Err(Error::NotFound(_))
+    ));
+    translation_limits::set_organisation(database, &operator, &tenant, Some(2))
+        .await
+        .expect("set");
+    translation_limits::set_deployment(database, &operator, Some(10))
+        .await
+        .expect("set");
+    translation_limits::set_organisation(database, &operator, &tenant, None)
+        .await
+        .expect("cleared");
+    assert_eq!(
+        translation_limits::organisation(&*database.get().await.expect("connection"), &tenant)
+            .await
+            .expect("read"),
+        None
+    );
+    let log = audit::list(database, AuditScope::Everything, None, 20)
+        .await
+        .expect("audit");
+    let entries: Vec<(&str, &str, bool)> = log
+        .iter()
+        .filter(|entry| entry.action.contains("translation_limit"))
+        .map(|entry| {
+            (
+                entry.action.as_str(),
+                entry.subject.as_str(),
+                entry.organisation_id.is_none(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        vec![
+            ("translation_limit.set", "unlimited", false),
+            ("deployment_translation_limit.set", "10 at once", true),
+            ("translation_limit.set", "2 at once", false),
+        ]
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// Translated seconds per organisation over a month, counted from the calls that ended in it. A call of another
+/// month, one never translated and another organisation's are each not in the sum (the last is its own row).
+#[tokio::test]
+async fn translated_seconds_are_summed_per_organisation_over_the_calls_that_ended_in_the_month() {
+    use siphon_pbx_core::translation_limits::{self, Usage};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
+        .await
+        .expect("second organisation");
+    let node = siphon_pbx_core::instances::NodeId::default();
+    let record = |tenant: &TenantId, call: &str, secs: Option<u32>| {
+        call_with(
+            tenant,
+            call,
+            calls::CallDetails {
+                translation: secs.map(|secs| calls::TranslationRecord {
+                    secs,
+                    end_reason: Some("call_ended".to_owned()),
+                }),
+                ..Default::default()
+            },
+        )
+    };
+    for (tenant, call, secs, ended) in [
+        (
+            &tenant,
+            "a@example.invalid",
+            Some(60),
+            "2026-11-03T10:00:00Z",
+        ),
+        (
+            &tenant,
+            "b@example.invalid",
+            Some(30),
+            "2026-11-30T23:59:59Z",
+        ),
+        (
+            &tenant,
+            "c@example.invalid",
+            Some(500),
+            "2026-12-01T00:00:00Z",
+        ),
+        (
+            &tenant,
+            "d@example.invalid",
+            Some(700),
+            "2026-10-31T23:59:59Z",
+        ),
+        (&tenant, "e@example.invalid", None, "2026-11-10T10:00:00Z"),
+        (&other, "f@example.invalid", Some(7), "2026-11-15T10:00:00Z"),
+    ] {
+        calls::record(database, &node, &record(tenant, call, secs))
+            .await
+            .expect("record");
+        database
+            .get()
+            .await
+            .expect("connection")
+            .execute(
+                "UPDATE calls SET started_at = $2::text::timestamptz - interval '1 minute',
+                                  ended_at = $2::text::timestamptz
+                 WHERE sip_call_id = $1",
+                &[&call, &ended],
+            )
+            .await
+            .expect("moved to its day");
+    }
+    let (from, until) = translation_limits::parse_month("2026-11").expect("month");
+    let usage = translation_limits::usage(&*database.get().await.expect("connection"), from, until)
+        .await
+        .expect("usage");
+    assert_eq!(
+        usage.get(tenant.as_str()),
+        Some(&Usage {
+            translated_secs: 90,
+            translated_calls: 2
+        })
+    );
+    assert_eq!(
+        usage.get(other.as_str()),
+        Some(&Usage {
+            translated_secs: 7,
+            translated_calls: 1
+        })
+    );
+
+    // The report names every organisation, those with nothing too, and defaults to the month it is in.
+    let connection = database.get().await.expect("connection");
+    let in_november: jiff::Timestamp = "2026-11-20T12:00:00Z".parse().expect("time");
+    let report = translation_limits::report(&*connection, None, in_november)
+        .await
+        .expect("report");
+    assert_eq!(report.month, "2026-11");
+    assert_eq!((report.translated_secs, report.translated_calls), (97, 3));
+    let listed: Vec<(&str, u64, u64)> = report
+        .organisations
+        .iter()
+        .map(|entry| {
+            (
+                entry.name.as_str(),
+                entry.translated_secs,
+                entry.translated_calls,
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        vec![("Example Office", 90, 2), ("Other Office", 7, 1)]
+    );
+    let october = translation_limits::report(&*connection, Some("2026-10"), in_november)
+        .await
+        .expect("report");
+    assert_eq!(
+        (october.translated_secs, october.translated_calls),
+        (700, 1)
+    );
+    assert!(
+        translation_limits::report(&*connection, Some("november"), in_november)
+            .await
+            .is_err()
+    );
     test.finish().await.expect("cleanup");
 }

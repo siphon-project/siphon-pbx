@@ -3255,11 +3255,56 @@ export interface IceServers {
   ice_servers: IceServer[];
 }
 
-/** `GET /operator/storage`: the leader's last measurement, never a live scan. */
+/** One organisation's translated time over the month the Storage page asked for. */
+export interface OrganisationTranslationUsage {
+  id: string;
+  name: string;
+  translated_secs: number;
+  translated_calls: number;
+}
+
+/** Translated seconds per organisation over one calendar month (UTC), for the reseller to bill by. Counted from
+ *  the calls that ended in the month, so a call still up is not in it. */
+export interface TranslationUsage {
+  /** `YYYY-MM`. */
+  month: string;
+  from: string;
+  /** The first instant of the next month. */
+  until: string;
+  translated_secs: number;
+  translated_calls: number;
+  /** Every organisation, those with nothing included, by name. */
+  organisations: OrganisationTranslationUsage[];
+}
+
+/** `GET /operator/storage`: the leader's last measurement, never a live scan, and the month's translated time. */
 export interface StorageView {
   /** Null before the first measurement. */
   measured_at: string | null;
   /** The deployment's totals, captured SIP and system audit rows included. */
   totals: StorageKindEntry[];
   organisations: OrganisationStorage[];
+  translation: TranslationUsage;
+}
+
+/** The cap on translated calls at once for the deployment, with what is in use against it. */
+export interface DeploymentTranslationLimit {
+  /** Null while there is none, which is unlimited. */
+  limit: number | null;
+  in_use: number;
+}
+
+/** An organisation's cap on translated calls at once, with what it is using. */
+export interface OrganisationTranslationLimit {
+  id: string;
+  name: string;
+  /** Null while it has none of its own. */
+  limit: number | null;
+  in_use: number;
+}
+
+/** `GET /operator/translation-limits`, and what each change answers. */
+export interface TranslationLimits {
+  deployment: DeploymentTranslationLimit;
+  organisations: OrganisationTranslationLimit[];
 }

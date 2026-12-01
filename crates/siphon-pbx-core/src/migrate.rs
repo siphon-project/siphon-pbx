@@ -1159,6 +1159,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 127,
         sql: include_str!("../migrations/0128_siprec_source.sql"),
     },
+    // Expanding: the caps on translated calls and the slot a translated call's session holds. Two new tables
+    // and three nullable columns nothing older reads. `compatible_from` stays at 127, where 0127 and 0128 left it.
+    Migration {
+        version: 129,
+        name: "translation limits",
+        compatible_from: 127,
+        sql: include_str!("../migrations/0129_translation_limits.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

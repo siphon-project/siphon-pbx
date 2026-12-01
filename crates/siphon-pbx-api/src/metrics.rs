@@ -556,6 +556,16 @@ fn live_call_metrics(out: &mut String, live: &siphon_pbx_core::live_calls::LiveC
         "Web-call tokens this node released as lost because no live call answered to them.",
         live.web_reconciled,
     );
+    labelled(
+        out,
+        "siphon_pbx_translation_seconds_total",
+        "counter",
+        "Seconds of translated calls this process has counted, by organisation id, as each translated stretch closed.",
+        "organisation",
+        live.translation_seconds
+            .iter()
+            .map(|(organisation, seconds)| (organisation.as_str(), *seconds)),
+    );
     metric(
         out,
         "siphon_pbx_processes_sharing_node_id",
@@ -849,5 +859,36 @@ mod tests {
                 .any(|line| line == "siphon_pbx_processes_sharing_node_id 2"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn translated_seconds_are_a_counter_per_organisation_and_declared_before_any_is_counted() {
+        use siphon_pbx_core::live_calls::LiveCalls;
+        let live = LiveCalls::default();
+        let mut out = String::new();
+        live_call_metrics(&mut out, &live.snapshot());
+        assert!(
+            out.lines()
+                .any(|line| line == "# TYPE siphon_pbx_translation_seconds_total counter"),
+            "{out}"
+        );
+        assert!(
+            !out.contains("siphon_pbx_translation_seconds_total{"),
+            "no organisation has had a call translated, so none has a series"
+        );
+        live.translated("00000000-0000-4000-8000-000000000001", 40);
+        live.translated("00000000-0000-4000-8000-000000000002", 5);
+        live.translated("00000000-0000-4000-8000-000000000001", 20);
+        let mut out = String::new();
+        live_call_metrics(&mut out, &live.snapshot());
+        for line in [
+            "siphon_pbx_translation_seconds_total{organisation=\"00000000-0000-4000-8000-000000000001\"} 60",
+            "siphon_pbx_translation_seconds_total{organisation=\"00000000-0000-4000-8000-000000000002\"} 5",
+        ] {
+            assert!(
+                out.lines().any(|candidate| candidate == line),
+                "missing {line:?} in\n{out}"
+            );
+        }
     }
 }

@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::TenantId;
 use crate::db::Database;
 use crate::error::{Error, Result};
+use crate::translation_limits::{self, Owner, Reached};
 use crate::translators::ProvidedBy;
 
 /// How long a session names its call after it was opened. A bound rather than a target: it has to cover a
@@ -108,7 +109,19 @@ fn parsed<T: serde::de::DeserializeOwned>(what: &'static str, stored: &str) -> R
     })
 }
 
-/// Open a session naming `sip_call_id` and `caller` to `tenant`'s translator, and answer the token.
+/// What opening a session came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Opening {
+    /// The session is open and its call holds a translation slot. This is its token.
+    Opened(String),
+    /// A cap on translated calls is reached, so no session was opened and no slot taken.
+    LimitReached(Reached),
+}
+
+/// Open a session naming `sip_call_id` and `caller` to `tenant`'s translator, holding a translation slot for
+/// the process `owner` names, and answer the token. A cap on translated calls that is already reached opens
+/// nothing ([`Opening::LimitReached`]); see [`crate::translation_limits`] for why the check and the insert
+/// cannot race past it.
 ///
 /// Expired rows are swept in the same statement, the housekeeping every session table here has.
 pub async fn open(
@@ -117,8 +130,9 @@ pub async fn open(
     sip_call_id: &str,
     provided_by: ProvidedBy,
     caller: &Party,
+    owner: Owner<'_>,
     now: jiff::Timestamp,
-) -> Result<String> {
+) -> Result<Opening> {
     let token = crate::password::random_hex(SESSION_TOKEN_BYTES)?;
     let expires_at = now
         .checked_add(
@@ -140,11 +154,17 @@ pub async fn open(
             &[&now.to_string()],
         )
         .await?;
+    if let Some(reached) = translation_limits::check_and_hold(&transaction, tenant, now).await? {
+        // Nothing was written but the sweep, which is harmless to keep.
+        transaction.commit().await?;
+        return Ok(Opening::LimitReached(reached));
+    }
     transaction
         .execute(
             "INSERT INTO translation_sessions
-                 (token, tenant_id, sip_call_id, provided_by, caller, expires_at)
-             VALUES ($1, $2::text::uuid, $3, $4, $5::text::jsonb, $6::text::timestamptz)",
+                 (token, tenant_id, sip_call_id, provided_by, caller, expires_at, node_id, instance_id)
+             VALUES ($1, $2::text::uuid, $3, $4, $5::text::jsonb, $6::text::timestamptz, $7,
+                     $8::text::uuid)",
             &[
                 &token,
                 &tenant.as_str(),
@@ -152,6 +172,8 @@ pub async fn open(
                 &provided_by.as_str(),
                 &caller,
                 &expires_at.to_string(),
+                &owner.node.as_str(),
+                &owner.instance,
             ],
         )
         .await?;
@@ -159,7 +181,7 @@ pub async fn open(
     if swept > 0 {
         tracing::debug!(swept, "expired translation sessions were swept");
     }
-    Ok(token)
+    Ok(Opening::Opened(token))
 }
 
 /// Record who answered, replacing whoever was recorded before (a transfer changes it).

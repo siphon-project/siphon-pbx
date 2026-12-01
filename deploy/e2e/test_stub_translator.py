@@ -11,8 +11,11 @@ proving nothing:
   (stride de-interleaving, silence is not speech) holds here by construction; this checks the tone survives it.
 """
 
+import argparse
 import math
+import socket
 import struct
+import threading
 import unittest
 
 import stub_translator as stub
@@ -56,6 +59,51 @@ class StereoTone(unittest.TestCase):
         values = struct.unpack(f"<{len(frame) // 2}h", frame)
         self.assertNotEqual(values[0::2], values[1::2])
         self.assertTrue(math.isclose(stub.TONES_HZ[1], stub.TONES_HZ[0] * 2))
+
+
+class ConcurrentStreams(unittest.TestCase):
+    """Two calls translated at once are two streams served at once, which is what a cap above one lets happen."""
+
+    def serve(self, connections: int, clients: int, accept_secs: float = 5.0):
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(4)
+        arguments = argparse.Namespace(connections=connections, accept_secs=accept_secs)
+        # Each stream waits for the others to be in, so streams served one after another could never finish:
+        # the barrier is what makes this a statement about concurrency and not about order.
+        barrier = threading.Barrier(clients, timeout=3)
+
+        def serve_one(connection: socket.socket, _arguments: argparse.Namespace) -> dict:
+            barrier.wait()
+            return {"channels": 2, "served": connection.recv(8).decode()}
+
+        results: list[list[dict]] = []
+        server = threading.Thread(
+            target=lambda: results.append(stub.serve_streams(listener, arguments, serve_one)), daemon=True
+        )
+        server.start()
+        port = listener.getsockname()[1]
+        peers = []
+        for index in range(clients):
+            peer = socket.create_connection(("127.0.0.1", port), timeout=3)
+            peer.sendall(f"stream-{index}".encode())
+            peers.append(peer)
+        server.join(timeout=10)
+        for peer in peers:
+            peer.close()
+        listener.close()
+        self.assertFalse(server.is_alive(), "the server did not finish")
+        return results[0]
+
+    def test_two_streams_are_served_at_the_same_time_and_reported_in_the_order_accepted(self) -> None:
+        streams = self.serve(connections=2, clients=2)
+        self.assertEqual([stream["served"] for stream in streams], ["stream-0", "stream-1"])
+
+    def test_a_second_stream_that_never_comes_leaves_one_served_and_the_server_finishes(self) -> None:
+        # The positive control beside the one above: with only one client the barrier is of one, and the server
+        # gives up on the stream that never came instead of waiting for ever.
+        streams = self.serve(connections=2, clients=1, accept_secs=0.5)
+        self.assertEqual([stream["served"] for stream in streams], ["stream-0"])
 
 
 if __name__ == "__main__":

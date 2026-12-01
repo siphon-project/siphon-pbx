@@ -37799,9 +37799,10 @@ async fn the_storage_view_is_the_shape_the_web_app_reads_and_only_an_operator_re
     let test = TestDatabase::migrated().await.expect("test database");
     let (mut operator, mut office) = onboard(&test).await;
     let tenant = tenant_of(&test, "office.test").await;
-    let before = operator.get("/api/v1/operator/storage").await;
+    let before = operator.get("/api/v1/operator/storage?month=2026-11").await;
     assert_eq!(before.status, StatusCode::OK, "{}", before.body);
     assert_eq!(before.body["measured_at"], Value::Null);
+    assert_eq!(before.body["translation"]["translated_secs"], 0);
 
     let mailbox = office
         .json("POST", "/api/v1/mailboxes", json!({"name":"Inbox"}))
@@ -37868,9 +37869,81 @@ async fn the_storage_view_is_the_shape_the_web_app_reads_and_only_an_operator_re
         .await
         .expect("measure")
         .expect("the leader measures");
-    let after = operator.get("/api/v1/operator/storage").await;
+    // A call translated for 125 s that ended in November, one never translated, and one translated in October:
+    // only the first is in November's translated time.
+    for (call, secs, ended) in [
+        (
+            "november@example.invalid",
+            Some(125),
+            "2026-11-12T10:00:00Z",
+        ),
+        ("direct@example.invalid", None, "2026-11-12T11:00:00Z"),
+        ("october@example.invalid", Some(900), "2026-10-31T23:00:00Z"),
+    ] {
+        let ended_at: jiff::Timestamp = ended.parse().expect("timestamp");
+        siphon_pbx_core::calls::record(
+            &test.database,
+            &siphon_pbx_core::instances::NodeId::default(),
+            &siphon_pbx_core::calls::CallRecord {
+                details: siphon_pbx_core::calls::CallDetails {
+                    translation: secs.map(|secs| siphon_pbx_core::calls::TranslationRecord {
+                        secs,
+                        end_reason: Some("call_ended".to_owned()),
+                    }),
+                    ..Default::default()
+                },
+                tenant: tenant.clone(),
+                sip_call_id: call.to_owned(),
+                dialled_number: "+15550100".to_owned(),
+                caller_number: "+15550142".to_owned(),
+                caller_name: String::new(),
+                caller_extension: None,
+                flow_id: None,
+                flow_version: 0,
+                started_at: ended_at,
+                ended_at,
+                final_code: Some(200),
+                outcome: siphon_pbx_flow::executor::Outcome::Answered {
+                    by: siphon_pbx_flow::ids::ExtensionId::from("201"),
+                },
+                trace: Vec::new(),
+                legs: Vec::new(),
+            },
+        )
+        .await
+        .expect("record the call");
+    }
+    let after = operator.get("/api/v1/operator/storage?month=2026-11").await;
     assert_eq!(after.status, StatusCode::OK, "{}", after.body);
     assert_eq!(after.body["measured_at"], "2026-09-17T06:00:00Z");
+    assert_eq!(after.body["translation"]["month"], "2026-11");
+    assert_eq!(after.body["translation"]["translated_secs"], 125);
+    assert_eq!(after.body["translation"]["translated_calls"], 1);
+    assert_eq!(
+        after.body["translation"]["organisations"][0]["translated_secs"],
+        125
+    );
+    // The month is asked for or defaults to this one, and something that is not a month is refused.
+    let october = operator.get("/api/v1/operator/storage?month=2026-10").await;
+    assert_eq!(october.body["translation"]["translated_secs"], 900);
+    let current = operator.get("/api/v1/operator/storage").await;
+    assert_eq!(current.status, StatusCode::OK, "{}", current.body);
+    assert_eq!(
+        current.body["translation"]["month"],
+        jiff::Timestamp::now()
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .strftime("%Y-%m")
+            .to_string()
+    );
+    let nonsense = operator
+        .get("/api/v1/operator/storage?month=november")
+        .await;
+    assert_eq!(
+        nonsense.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        nonsense.body
+    );
     let voicemail = after.body["organisations"][0]["kinds"]
         .as_array()
         .expect("kinds")
@@ -37890,12 +37963,17 @@ async fn the_storage_view_is_the_shape_the_web_app_reads_and_only_an_operator_re
     let (read, _) = operator_token(&mut operator, "Reads", &["organisations:read"]).await;
     let (write_only, _) = operator_token(&mut operator, "Writes", &["organisations:write"]).await;
     let by_token = operator
-        .as_a_program("GET", "/api/v1/operator/storage", &read, None)
+        .as_a_program("GET", "/api/v1/operator/storage?month=2026-11", &read, None)
         .await;
     assert_eq!(by_token.status, StatusCode::OK, "{}", by_token.body);
     assert_eq!(by_token.body, after.body);
     let refused = operator
-        .as_a_program("GET", "/api/v1/operator/storage", &write_only, None)
+        .as_a_program(
+            "GET",
+            "/api/v1/operator/storage?month=2026-11",
+            &write_only,
+            None,
+        )
         .await;
     assert_eq!(
         (refused.status, error_code(&refused)),
@@ -37919,6 +37997,8 @@ async fn the_storage_view_is_the_shape_the_web_app_reads_and_only_an_operator_re
     // The organisation's id is random per run, and not what the fixture is about.
     for key in ["before", "measured"] {
         fixture[key]["organisations"][0]["id"] = json!("00000000-0000-4000-8000-000000000001");
+        fixture[key]["translation"]["organisations"][0]["id"] =
+            json!("00000000-0000-4000-8000-000000000001");
     }
     let expected = format!(
         "{}\n",
@@ -38425,6 +38505,33 @@ async fn every_answer_of_an_operator_route_fits_the_schema_the_document_gives_it
     .await;
     api.call(&mut operator, "GET", "/operator/storage", &[], None, 200)
         .await;
+    api.call(
+        &mut operator,
+        "GET",
+        "/operator/translation-limits",
+        &[],
+        None,
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "PUT",
+        "/operator/translation-limits",
+        &[],
+        Some(json!({ "concurrent": 20 })),
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "PUT",
+        &format!("{by_id}/translation-limit"),
+        &[("id", &id)],
+        Some(json!({ "concurrent": null })),
+        200,
+    )
+    .await;
     api.call(
         &mut operator,
         "POST",
@@ -39400,6 +39507,16 @@ async fn every_answer_of_switching_translation_fits_the_schema_the_document_give
         ),
         ("POST", AlreadyGone, "g"),
         ("DELETE", AlreadyGone, "h"),
+        (
+            "POST",
+            Refused(Refusal::LimitReached(
+                siphon_pbx_core::translation_limits::Reached {
+                    scope: siphon_pbx_core::translation_limits::Scope::Organisation,
+                    limit: 1,
+                },
+            )),
+            "j",
+        ),
         (
             "DELETE",
             Refused(Refusal::Failed {
@@ -40621,16 +40738,22 @@ async fn a_translator_reads_the_brief_of_its_own_call_with_the_mapping_and_nobod
         sip_call_id: Some("caller-leg@example.invalid".to_owned()),
     };
     let database = &app.state.database.clone();
-    let token = translation_sessions::open(
+    let translation_sessions::Opening::Opened(token) = translation_sessions::open(
         database,
         &tenant,
         "caller-leg@example.invalid",
         ProvidedBy::Organisation,
         &caller,
+        siphon_pbx_core::translation_limits::Owner {
+            node: &app.state.node,
+            instance: None,
+        },
         jiff::Timestamp::now(),
     )
     .await
-    .expect("session");
+    .expect("session") else {
+        panic!("no cap is set, so the session opens");
+    };
     translation_sessions::set_callee(
         database,
         &token,
@@ -42639,5 +42762,284 @@ async fn in_single_organisation_mode_the_gate_is_served_and_decides_for_the_one_
         );
         assert_eq!(upgrade_allowed(&one, host, None).await, StatusCode::OK);
     }
+    test.finish().await.expect("cleanup");
+}
+
+// ── caps on translated calls ─────────────────────────────────────────────────────────────────────────────
+
+/// A call switched on past the operator's cap is answered `409 translation_limit_reached`, the message names
+/// whose cap it is and how many it allows, and the audit log does not say the call was switched. The accepted
+/// twin is the same call and route answered `204` by an actor with room.
+#[tokio::test]
+async fn switching_translation_on_past_a_cap_is_a_409_naming_the_limit_and_one_below_it_is_accepted()
+ {
+    use siphon_pbx_core::live_call_registry::{TranslationRefusal, TranslationReply};
+    use siphon_pbx_core::translation_limits::{Reached, Scope};
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let registry = Arc::clone(&office.state.live_call_registry);
+    for (scope, limit, said) in [
+        (
+            Scope::Organisation,
+            1,
+            "the organisation's limit of 1 translated call at once is reached",
+        ),
+        (
+            Scope::Deployment,
+            20,
+            "the deployment's limit of 20 translated calls at once is reached",
+        ),
+    ] {
+        let id = format!("{scope:?}@example.invalid").to_lowercase();
+        let _actor = a_translating_actor_for(
+            &registry,
+            a_live_call(&tenant, "siphon-pbx", &id, &[]),
+            vec![TranslationReply::Refused(TranslationRefusal::LimitReached(
+                Reached { scope, limit },
+            ))],
+        );
+        let refused = office.json("POST", &translation_path(&id), json!({})).await;
+        assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+        assert_eq!(error_code(&refused), "translation_limit_reached");
+        assert_eq!(refused.body["error"]["message"], said);
+    }
+    let _actor = a_translating_actor_for(
+        &registry,
+        a_live_call(&tenant, "siphon-pbx", "below@example.invalid", &[]),
+        vec![TranslationReply::Switched],
+    );
+    let accepted = office
+        .json(
+            "POST",
+            &translation_path("below@example.invalid"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(accepted.status, StatusCode::NO_CONTENT, "{}", accepted.body);
+    let log = office.get("/api/v1/audit").await;
+    let switched: Vec<&str> = log
+        .body
+        .as_array()
+        .expect("entries")
+        .iter()
+        .filter(|entry| entry["action"] == "call.translation_on")
+        .filter_map(|entry| entry["subject"].as_str())
+        .collect();
+    assert_eq!(
+        switched,
+        vec!["below@example.invalid"],
+        "only the call that was switched is audited as switched"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// The operator reads and sets both caps by session and by a token with the voice-bot scope, sees what is in
+/// use against them, and every change is audited. A token without the scope, an organisation's own session, a
+/// body that names no cap, a cap past the bound and an organisation that does not exist are each refused, each
+/// beside the accepted change.
+#[tokio::test]
+async fn the_operator_sets_the_caps_on_translated_calls_by_session_or_token_and_each_change_is_audited()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+
+    let none = operator.get("/api/v1/operator/translation-limits").await;
+    assert_eq!(none.status, StatusCode::OK, "{}", none.body);
+    assert_eq!(
+        none.body["deployment"],
+        json!({ "limit": null, "in_use": 0 })
+    );
+    assert_eq!(none.body["organisations"][0]["limit"], Value::Null);
+    assert_eq!(none.body["organisations"][0]["in_use"], 0);
+
+    // Accepted: a session sets each.
+    let set = operator
+        .json(
+            "PUT",
+            &format!("/api/v1/operator/organisations/{id}/translation-limit"),
+            json!({ "concurrent": 2 }),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    assert_eq!(set.body["organisations"][0]["limit"], 2);
+    let set = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/translation-limits",
+            json!({ "concurrent": 20 }),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    assert_eq!(set.body["deployment"]["limit"], 20);
+    assert_eq!(
+        set.body["organisations"][0]["limit"], 2,
+        "the other is kept"
+    );
+
+    // Accepted: a token with the voice-bot scope reads and sets. Refused: one without it.
+    let (bot, _) = operator_token(&mut operator, "Reseller", &["voice-bot:write"]).await;
+    let (other, _) = operator_token(&mut operator, "Reads", &["organisations:read"]).await;
+    let read = operator
+        .as_a_program("GET", "/api/v1/operator/translation-limits", &bot, None)
+        .await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    assert_eq!(read.body["deployment"]["limit"], 20);
+    let by_token = operator
+        .as_a_program(
+            "PUT",
+            &format!("/api/v1/operator/organisations/{id}/translation-limit"),
+            &bot,
+            Some(json!({ "concurrent": 3 })),
+        )
+        .await;
+    assert_eq!(by_token.status, StatusCode::OK, "{}", by_token.body);
+    assert_eq!(by_token.body["organisations"][0]["limit"], 3);
+    for (method, path, body) in [
+        (
+            "GET",
+            "/api/v1/operator/translation-limits".to_owned(),
+            None,
+        ),
+        (
+            "PUT",
+            "/api/v1/operator/translation-limits".to_owned(),
+            Some(json!({ "concurrent": 1 })),
+        ),
+        (
+            "PUT",
+            format!("/api/v1/operator/organisations/{id}/translation-limit"),
+            Some(json!({ "concurrent": 1 })),
+        ),
+    ] {
+        let refused = operator.as_a_program(method, &path, &other, body).await;
+        assert_eq!(
+            (refused.status, error_code(&refused)),
+            (StatusCode::FORBIDDEN, "missing_scope"),
+            "{method} {path}: {}",
+            refused.body
+        );
+    }
+
+    // An organisation's own host does not serve the operator's routes.
+    let theirs = office
+        .json(
+            "PUT",
+            "/api/v1/operator/translation-limits",
+            json!({ "concurrent": 1000 }),
+        )
+        .await;
+    assert!(
+        matches!(
+            theirs.status,
+            StatusCode::NOT_FOUND | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ),
+        "{} {}",
+        theirs.status,
+        theirs.body
+    );
+
+    // Refused: no cap named (which must not read as "unlimited"), past the bound, a stray field, no such
+    // organisation. Nothing changed by any of them.
+    for (path, body) in [
+        ("/api/v1/operator/translation-limits".to_owned(), json!({})),
+        (
+            "/api/v1/operator/translation-limits".to_owned(),
+            json!({ "concurrent": 100001 }),
+        ),
+        (
+            "/api/v1/operator/translation-limits".to_owned(),
+            json!({ "concurrent": -1 }),
+        ),
+        (
+            "/api/v1/operator/translation-limits".to_owned(),
+            json!({ "concurrent": 1, "organisation": "x" }),
+        ),
+        (
+            format!("/api/v1/operator/organisations/{id}/translation-limit"),
+            json!({}),
+        ),
+    ] {
+        let refused = operator.json("PUT", &path, body.clone()).await;
+        assert!(
+            refused.status == StatusCode::BAD_REQUEST
+                || refused.status == StatusCode::UNPROCESSABLE_ENTITY,
+            "{path} {body}: {} {}",
+            refused.status,
+            refused.body
+        );
+    }
+    let missing = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/organisations/00000000-0000-4000-8000-0000000000aa/translation-limit",
+            json!({ "concurrent": 1 }),
+        )
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND, "{}", missing.body);
+    let unchanged = operator.get("/api/v1/operator/translation-limits").await;
+    assert_eq!(unchanged.body["deployment"]["limit"], 20);
+    assert_eq!(unchanged.body["organisations"][0]["limit"], 3);
+
+    // Cleared with null, both.
+    let cleared = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/translation-limits",
+            json!({ "concurrent": null }),
+        )
+        .await;
+    assert_eq!(cleared.body["deployment"]["limit"], Value::Null);
+    let cleared = operator
+        .json(
+            "PUT",
+            &format!("/api/v1/operator/organisations/{id}/translation-limit"),
+            json!({ "concurrent": null }),
+        )
+        .await;
+    assert_eq!(cleared.body["organisations"][0]["limit"], Value::Null);
+
+    // What the console reads, pinned to `web/src/api/translation-limits.fixture.json`: the console's tests read
+    // that same file, so the shape they are written against is the one this server emits. Regenerate with
+    // SIPHON_PBX_WRITE_FIXTURES=1.
+    let mut fixture = json!({ "unlimited": none.body, "limited": by_token.body });
+    for key in ["unlimited", "limited"] {
+        fixture[key]["organisations"][0]["id"] = json!("00000000-0000-4000-8000-000000000001");
+    }
+    let expected = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&fixture).expect("json")
+    );
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api/translation-limits.fixture.json");
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "web/src/api/translation-limits.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+    );
+
+    // Audited: the organisation's own change in its log, the deployment's in the operator's.
+    let log = office.get("/api/v1/audit").await;
+    let entries: Vec<(String, String)> = log
+        .body
+        .as_array()
+        .expect("entries")
+        .iter()
+        .filter(|entry| entry["action"] == "translation_limit.set")
+        .map(|entry| {
+            (
+                entry["subject"].as_str().unwrap_or_default().to_owned(),
+                entry["actor"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(entries.len(), 3, "{entries:?}");
+    assert!(entries.iter().any(|(subject, _)| subject == "2 at once"));
+    assert!(entries.iter().any(|(subject, _)| subject == "3 at once"));
+    assert!(entries.iter().any(|(subject, _)| subject == "unlimited"));
     test.finish().await.expect("cleanup");
 }

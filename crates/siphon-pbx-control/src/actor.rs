@@ -1678,6 +1678,9 @@ pub(crate) async fn run_flow(
     // caller it ends with the caller's call anyway; this is the backstop that leaves no destination on a line
     // to a caller who has gone, and no consult session behind.
     calling.end_the_consult(services).await;
+    // And the translation's slot under the operator's caps, and the seconds of a stretch still running: a
+    // call that ends translated, on any path, gives its slot back and has every second counted once.
+    calling.finish_the_translation(services).await;
     // The same, one level up, and for a sharper reason: a queue holds the caller's own mailbox, so a
     // caller left in a line is one the queue goes on offering to agents after the call is over. Two
     // paths reach here without the executor having pushed `LeaveQueue` — a connected call, where this
@@ -8889,8 +8892,11 @@ pub(crate) mod tests {
             translation: Arc::new(FakeTranslation {
                 endpoint: None,
                 fails: false,
+                limit: None,
                 holders: Vec::new(),
                 opened: Mutex::new(Vec::new()),
+                released: Mutex::new(Vec::new()),
+                metered: Mutex::new(Vec::new()),
                 callees: Mutex::new(Vec::new()),
                 channels: Mutex::new(Vec::new()),
             }),
@@ -9514,6 +9520,9 @@ pub(crate) mod tests {
         translator: Option<&'static str>,
         /// The translator is configured but a session cannot be opened for it (the database is away).
         translator_fails: bool,
+        /// The operator's cap on translated calls is already reached, for this call's organisation or for the
+        /// deployment: every session asked for is refused with it.
+        translation_limit: Option<siphon_pbx_core::translation_limits::Reached>,
         attach_split: Option<VerbError>,
         detach_split: Option<VerbError>,
         /// The users who hold extensions, as (extension, name, spoken language).
@@ -10604,9 +10613,14 @@ pub(crate) mod tests {
     struct FakeTranslation {
         endpoint: Option<&'static str>,
         fails: bool,
+        limit: Option<siphon_pbx_core::translation_limits::Reached>,
         holders: Vec<(&'static str, &'static str, Option<&'static str>)>,
         /// Every session opened, as (the call it names, the caller's language).
         opened: Mutex<Vec<(String, String)>>,
+        /// The token of every slot let go of.
+        released: Mutex<Vec<String>>,
+        /// Every stretch counted for the metrics, as (the organisation, the seconds).
+        metered: Mutex<Vec<(String, u64)>>,
         /// Every callee the session was told of.
         callees: Mutex<Vec<siphon_pbx_core::translation_sessions::Party>>,
         /// Every write of the channel mapping, `None` being the clear before a split is asked for again.
@@ -10617,6 +10631,10 @@ pub(crate) mod tests {
     struct TranslationSeen {
         /// Every session opened, as (the call it names, the caller's language).
         sessions: Vec<(String, String)>,
+        /// The token of every slot let go of.
+        released: Vec<String>,
+        /// Every stretch counted for the metrics, as (the organisation, the seconds).
+        metered: Vec<(String, u64)>,
         /// Every callee the session was told of.
         callees: Vec<siphon_pbx_core::translation_sessions::Party>,
         /// Every write of the channel mapping, `None` being a clear.
@@ -10628,8 +10646,11 @@ pub(crate) mod tests {
             Self {
                 endpoint: plan.translator,
                 fails: plan.translator_fails,
+                limit: plan.translation_limit,
                 holders: plan.holders.clone(),
                 opened: Mutex::new(Vec::new()),
+                released: Mutex::new(Vec::new()),
+                metered: Mutex::new(Vec::new()),
                 callees: Mutex::new(Vec::new()),
                 channels: Mutex::new(Vec::new()),
             }
@@ -10638,6 +10659,16 @@ pub(crate) mod tests {
         fn seen(&self) -> TranslationSeen {
             TranslationSeen {
                 sessions: self.opened(),
+                released: self
+                    .released
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone(),
+                metered: self
+                    .metered
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone(),
                 callees: self.callees(),
                 channels: self.channel_writes(),
             }
@@ -10687,7 +10718,8 @@ pub(crate) mod tests {
             _tenant: &'a TenantId,
             sip_call_id: &'a str,
             caller: &'a siphon_pbx_core::translation_sessions::Party,
-        ) -> crate::translation::TranslationFuture<'a, Option<crate::translation::Opened>> {
+            _owner: siphon_pbx_core::translation_limits::Owner<'a>,
+        ) -> crate::translation::TranslationFuture<'a, crate::translation::Opening> {
             Box::pin(async move {
                 if self.fails {
                     return Err(siphon_pbx_core::Error::Invalid(
@@ -10695,20 +10727,42 @@ pub(crate) mod tests {
                     ));
                 }
                 let Some(endpoint) = self.endpoint else {
-                    return Ok(None);
+                    return Ok(crate::translation::Opening::NoTranslator);
                 };
+                if let Some(reached) = self.limit {
+                    return Ok(crate::translation::Opening::LimitReached(reached));
+                }
                 self.opened
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .push((sip_call_id.to_owned(), caller.language.clone()));
-                Ok(Some(crate::translation::Opened {
-                    ws_uri: format!(
-                        "{endpoint}?call={{call_id}}&session=session-for-{sip_call_id}"
-                    ),
-                    sample_rate: 16_000,
-                    token: format!("session-for-{sip_call_id}"),
-                }))
+                Ok(crate::translation::Opening::Opened(
+                    crate::translation::Opened {
+                        ws_uri: format!(
+                            "{endpoint}?call={{call_id}}&session=session-for-{sip_call_id}"
+                        ),
+                        sample_rate: 16_000,
+                        token: format!("session-for-{sip_call_id}"),
+                    },
+                ))
             })
+        }
+
+        fn release<'a>(&'a self, token: &'a str) -> crate::translation::TranslationFuture<'a, ()> {
+            Box::pin(async move {
+                self.released
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(token.to_owned());
+                Ok(())
+            })
+        }
+
+        fn metered(&self, tenant: &TenantId, seconds: u64) {
+            self.metered
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((tenant.as_str().to_owned(), seconds));
         }
 
         fn holder_of<'a>(
@@ -13966,6 +14020,178 @@ pub(crate) mod tests {
         assert_eq!(finished.prompts_played, vec![PromptId::from("welcome")]);
         assert!(finished.dials.is_empty());
         assert!(splits(&finished).is_empty());
+    }
+
+    fn reached(
+        scope: siphon_pbx_core::translation_limits::Scope,
+        limit: u32,
+    ) -> siphon_pbx_core::translation_limits::Reached {
+        siphon_pbx_core::translation_limits::Reached { scope, limit }
+    }
+
+    /// Past the operator's cap the step takes `failed` with the limit named in the trace, and nothing is
+    /// opened or split. The twin is the same flow under no cap, which opens a session and splits the call.
+    #[tokio::test(start_paused = true)]
+    async fn a_translate_step_past_a_cap_takes_its_failed_port_naming_the_limit_and_one_below_it_is_translated()
+     {
+        use siphon_pbx_core::translation_limits::Scope;
+        for (scope, said) in [
+            (
+                Scope::Organisation,
+                "the organisation's limit of 1 translated call at once is reached",
+            ),
+            (
+                Scope::Deployment,
+                "the deployment's limit of 1 translated call at once is reached",
+            ),
+        ] {
+            let refused = run_call(
+                Lookup::Live(translate_then_ring(&["201"], dutch())),
+                handover(Some(NUMBER)),
+                Plan {
+                    translation_limit: Some(reached(scope, 1)),
+                    ..translated_call(vec![the_conversation_is_split()])
+                },
+                FakeHistory::default(),
+            )
+            .await;
+            assert_eq!(refused.prompts_played, vec![PromptId::from("welcome")]);
+            assert!(refused.dials.is_empty(), "{:?}", refused.dials);
+            assert!(refused.translation.sessions.is_empty());
+            assert!(splits(&refused).is_empty(), "{:?}", refused.verbs);
+            let [record] = refused.records.as_slice() else {
+                panic!("expected one record, got {:?}", refused.records);
+            };
+            assert!(
+                format!("{:?}", record.trace).contains(said),
+                "{:#?}",
+                record.trace
+            );
+            assert_eq!(record.details.translation, None);
+            assert!(
+                refused.translation.released.is_empty(),
+                "a session that never opened has no slot to release"
+            );
+        }
+        let accepted = run_call(
+            Lookup::Live(translate_then_ring(&["201"], dutch())),
+            handover(Some(NUMBER)),
+            translated_call(vec![the_conversation_is_split()]),
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(accepted.translation.sessions.len(), 1);
+        assert!(matches!(
+            splits(&accepted).as_slice(),
+            [Verb::AttachSplit(..)]
+        ));
+    }
+
+    /// A call that ends translated gives its slot back, and every translated second is counted for its
+    /// organisation exactly as the call's record says, once.
+    #[tokio::test(start_paused = true)]
+    async fn a_translated_call_releases_its_slot_and_counts_its_seconds_once_when_it_ends() {
+        let finished = run_call(
+            Lookup::Live(translate_then_ring(&["201"], dutch())),
+            handover(Some(NUMBER)),
+            translated_call(vec![the_conversation_is_split()]),
+            FakeHistory::default(),
+        )
+        .await;
+        let record = finished.records[0]
+            .details
+            .translation
+            .clone()
+            .expect("translated");
+        assert!(record.secs > 0, "{record:?}");
+        assert_eq!(
+            finished.translation.released,
+            vec!["session-for-e2e-1@example.invalid".to_owned()]
+        );
+        let counted: u64 = finished
+            .translation
+            .metered
+            .iter()
+            .map(|(_, secs)| secs)
+            .sum();
+        assert_eq!(counted, u64::from(record.secs));
+        assert!(
+            finished
+                .translation
+                .metered
+                .iter()
+                .all(|(organisation, _)| organisation == finished.records[0].tenant.as_str()),
+            "{:?}",
+            finished.translation.metered
+        );
+        // The control: a call that was never translated holds nothing and counts nothing.
+        let direct = run_switched(a_direct_call_switched_from_the_console(Vec::new())).await;
+        assert!(direct.translation.released.is_empty());
+        assert!(direct.translation.metered.is_empty());
+    }
+
+    /// Switching translation off lets go of the slot at once, not when the call ends, and counts the stretch
+    /// then; the call's end adds nothing a second time.
+    #[tokio::test(start_paused = true)]
+    async fn switching_translation_off_releases_the_slot_and_counts_the_stretch_once() {
+        let finished = run_switched(a_direct_call_switched_from_the_console(vec![
+            ConsoleStep::Switch(true),
+            ConsoleStep::Engine(the_conversation_is_split()),
+            ConsoleStep::Switch(false),
+            ConsoleStep::Engine(the_split_ended("detached", false)),
+        ]))
+        .await;
+        let record = finished.records[0]
+            .details
+            .translation
+            .clone()
+            .expect("translated for a while");
+        assert!(record.secs > 0, "{record:?}");
+        assert!(
+            finished
+                .translation
+                .released
+                .contains(&"session-for-e2e-1@example.invalid".to_owned()),
+            "{:?}",
+            finished.translation.released
+        );
+        let counted: u64 = finished
+            .translation
+            .metered
+            .iter()
+            .map(|(_, secs)| secs)
+            .sum();
+        assert_eq!(counted, u64::from(record.secs));
+    }
+
+    /// A switch-on past the cap is refused with its own refusal naming the limit and the call stays direct. The
+    /// twin is the accepted switch-on below, with the same call and no cap.
+    #[tokio::test(start_paused = true)]
+    async fn switching_on_past_a_cap_is_refused_naming_the_limit_and_one_below_it_is_accepted() {
+        use siphon_pbx_core::translation_limits::Scope;
+        let limit = reached(Scope::Organisation, 2);
+        let refused = run_switched(Plan {
+            translation_limit: Some(limit),
+            ..a_direct_call_switched_from_the_console(vec![ConsoleStep::Switch(true)])
+        })
+        .await;
+        assert_eq!(
+            translation_refusal_of(&refused.switched[0]),
+            Some(&TranslationRefusal::LimitReached(limit))
+        );
+        assert_eq!(refused.switched[0].state, TranslationState::Off);
+        assert!(splits(&refused).is_empty());
+        assert!(refused.translation.sessions.is_empty());
+        assert!(refused.translation.released.is_empty());
+        assert_eq!(refused.records[0].details.translation, None);
+
+        let accepted = run_switched(a_direct_call_switched_from_the_console(vec![
+            ConsoleStep::Switch(true),
+            ConsoleStep::Engine(the_conversation_is_split()),
+        ]))
+        .await;
+        assert_eq!(accepted.switched[0].answer, Ok(()));
+        assert_eq!(accepted.switched[0].state, TranslationState::On);
     }
 
     /// The positive control: the same flow with a translator rings the phone, and when the bridge forms

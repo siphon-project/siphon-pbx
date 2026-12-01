@@ -1,7 +1,7 @@
 // The translator the deployment provides for every organisation: what a call reaches in an organisation that
 // has none of its own. An organisation's own always comes first, unless the operator turns that off here.
 //
-// **Nothing translates a call yet.** This only sets where the translator is. Reached at an endpoint, with a
+// Where the translator is: reached at an endpoint, with a
 // secret that is required the first time and write-only after, because it serves every organisation's calls.
 // An organisation sees whether it may add its own, and not where this one is.
 
@@ -14,6 +14,7 @@ import { Confirm } from "../components/Modal";
 import { Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
 import { TranslatorFields } from "../components/TranslatorFields";
+import { TranslationLimitsCard } from "./TranslationLimits";
 import {
   SAMPLE_RATES,
   type DeploymentTranslatorForm,
@@ -58,7 +59,7 @@ export function TranslatorPage() {
   return (
     <>
       <Topbar title="Translator" note={stored ? stored.host : stored === null ? "Not set up" : undefined} />
-      <div className="page">
+      <div className="page stack">
         {stored === undefined ? (
           <div className="loading">Loading…</div>
         ) : (
@@ -69,12 +70,13 @@ export function TranslatorPage() {
             <div className="notice info">
               <Icon name="speech" />
               <span>
-                <b>Nothing translates a call yet.</b> {providedNotice(stored)}
+                {providedNotice(stored)}
               </span>
             </div>
             <TranslatorForm stored={stored} onSaved={setStored} onRemove={stored ? () => setRemoving(true) : null} />
           </div>
         )}
+        <TranslationLimitsCard />
       </div>
       {removing ? (
         <Confirm
@@ -94,7 +96,7 @@ export function providedNotice(stored: DeploymentTranslator | null): string {
   const rule =
     "An organisation's own translator comes first while it may have one; this one is reached when it has none. An organisation sees whether it may add its own, and not where this one is.";
   if (stored === null) return `None is set. ${rule}`;
-  return `Once something uses it, both parties' voices on every call that reaches it are heard at ${stored.host}, whichever organisation they called. ${rule}`;
+  return `Both parties' voices on every translated call that reaches it are heard at ${stored.host}, whichever organisation they called. ${rule}`;
 }
 
 function TranslatorForm({

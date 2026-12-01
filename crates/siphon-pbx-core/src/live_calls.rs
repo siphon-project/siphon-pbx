@@ -234,6 +234,8 @@ pub struct LiveCalls {
     web_refused: [AtomicU64; WebCallRefusal::ALL.len()],
     web_reconciled: AtomicU64,
     sharing_node_id: AtomicU64,
+    /// Seconds translated, per organisation, counted as each translated stretch closes.
+    translation_seconds: std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
 }
 
 /// The counters at one moment.
@@ -258,12 +260,31 @@ pub struct LiveCallsSnapshot {
     pub web_reconciled: u64,
     /// Other running processes that have shared this one's node id for longer than a rolling upgrade takes.
     pub processes_sharing_node_id: u64,
+    /// Seconds this process has had calls translated for, by organisation id, counted as each translated
+    /// stretch closes. One entry per organisation that has had any.
+    pub translation_seconds: Vec<(String, u64)>,
 }
 
 impl LiveCalls {
     /// How many other processes have shared this one's node id past the drain window (0 when none).
     pub fn set_processes_sharing_node_id(&self, count: u64) {
         self.sharing_node_id.store(count, Ordering::Relaxed);
+    }
+
+    /// A translated stretch of a call of `organisation` closed after `seconds`.
+    ///
+    /// Counted per organisation because that is what a reseller bills by. A counter that only rises, as a
+    /// Prometheus counter must: nothing here ever subtracts.
+    pub fn translated(&self, organisation: &str, seconds: u64) {
+        if seconds == 0 {
+            return;
+        }
+        let mut totals = self
+            .translation_seconds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let total = totals.entry(organisation.to_owned()).or_insert(0);
+        *total = total.saturating_add(seconds);
     }
 
     /// `released` web-call tokens of this node were released as lost by the periodic reconcile.
@@ -371,6 +392,13 @@ impl LiveCalls {
                 .collect(),
             web_reconciled: load(&self.web_reconciled),
             processes_sharing_node_id: load(&self.sharing_node_id),
+            translation_seconds: self
+                .translation_seconds
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .map(|(organisation, seconds)| (organisation.clone(), *seconds))
+                .collect(),
         }
     }
 }
@@ -384,6 +412,21 @@ mod tests {
             .iter()
             .find(|(label, _)| *label == key)
             .map_or(0, |(_, value)| *value)
+    }
+
+    #[test]
+    fn translated_seconds_add_up_per_organisation_and_a_zero_stretch_adds_nothing() {
+        let live = LiveCalls::default();
+        assert!(live.snapshot().translation_seconds.is_empty());
+        live.translated("org-a", 30);
+        live.translated("org-b", 5);
+        live.translated("org-a", 12);
+        live.translated("org-c", 0);
+        assert_eq!(
+            live.snapshot().translation_seconds,
+            vec![("org-a".to_owned(), 42), ("org-b".to_owned(), 5)],
+            "an organisation with no translated time has no entry"
+        );
     }
 
     #[test]

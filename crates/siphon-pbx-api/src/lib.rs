@@ -720,6 +720,15 @@ pub fn router(state: AppState) -> Router {
         // What is stored, per organisation and kind, from the leader's last measurement.
         .route("/operator/storage", get(routes::storage::operator_get))
         .route(
+            "/operator/translation-limits",
+            get(routes::translation_limits::operator_get)
+                .put(routes::translation_limits::operator_set_deployment),
+        )
+        .route(
+            "/operator/organisations/{id}/translation-limit",
+            put(routes::translation_limits::operator_set_organisation),
+        )
+        .route(
             "/operator/organisations/{id}/retention/{kind}",
             put(routes::retention::operator_put_value)
                 .delete(routes::retention::operator_delete_value),

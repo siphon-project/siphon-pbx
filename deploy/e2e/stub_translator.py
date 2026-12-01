@@ -180,6 +180,46 @@ def serve_one_connection(connection: socket.socket, arguments: argparse.Namespac
     return seen
 
 
+def serve_streams(listener: socket.socket, arguments: argparse.Namespace, serve) -> list[dict]:
+    """Accept up to `--connections` split streams and serve each on a thread of its own, in the order accepted.
+
+    **Concurrently, because the calls it serves are.** A translator serving two calls at once is the case a cap
+    on translated calls is about: a second stream that waited for the first to end would be dialled by the
+    engine and not answered until the first call was over, which reads as the second call failing to split.
+    """
+    listener.settimeout(arguments.accept_secs)
+    streams: list[dict] = []
+    workers: list[threading.Thread] = []
+
+    def serve_into(connection: socket.socket, slot: int) -> None:
+        with connection:
+            try:
+                streams[slot] = serve(connection, arguments)
+            except (ConnectionError, OSError, ValueError) as error:
+                print(f"a split stream could not be served: {error}", file=sys.stderr, flush=True)
+                streams[slot] = {"error": str(error)}
+        print(f"stream: {json.dumps(streams[slot])}", flush=True)
+
+    for _ in range(arguments.connections):
+        try:
+            connection, _peer = listener.accept()
+        except (TimeoutError, socket.timeout):
+            print(
+                f"no further stream arrived within {arguments.accept_secs}s; "
+                f"{len(streams)} of {arguments.connections} served",
+                file=sys.stderr,
+                flush=True,
+            )
+            break
+        streams.append({})
+        worker = threading.Thread(target=serve_into, args=(connection, len(streams) - 1), daemon=True)
+        worker.start()
+        workers.append(worker)
+    for worker in workers:
+        worker.join()
+    return streams
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1")
@@ -203,26 +243,7 @@ def main() -> int:
     listener.bind((arguments.host, arguments.port))
     listener.listen(4)
     print(f"the stub translator is listening on ws://{arguments.host}:{arguments.port}/", flush=True)
-    listener.settimeout(arguments.accept_secs)
-    streams: list[dict] = []
-    for _ in range(arguments.connections):
-        try:
-            connection, _peer = listener.accept()
-        except (TimeoutError, socket.timeout):
-            print(
-                f"no further stream arrived within {arguments.accept_secs}s; "
-                f"{len(streams)} of {arguments.connections} served",
-                file=sys.stderr,
-                flush=True,
-            )
-            break
-        with connection:
-            try:
-                streams.append(serve_one_connection(connection, arguments))
-            except (ConnectionError, OSError, ValueError) as error:
-                print(f"a split stream could not be served: {error}", file=sys.stderr, flush=True)
-                streams.append({"error": str(error)})
-        print(f"stream: {json.dumps(streams[-1])}", flush=True)
+    streams = serve_streams(listener, arguments, serve_one_connection)
     print(f"summary: {json.dumps({'streams': streams})}", flush=True)
     return 0
 

@@ -1150,11 +1150,11 @@ said() {
 # nothing), so what these steps assert is what the stub measured on each channel, what it was told in its brief,
 # and what the call kept. The shape is the transcription step's: a greeting, the step, and a dial out to the
 # plain-RTP fake carrier that streams, which is the only far end here with audio of its own to translate.
-translate_call() { # <number> <call id>: the caller's half, so the three steps place it identically
+translate_call() { # <number> <call id> [sip port] [media port]: the caller's half, so the steps place it identically
   docker run --rm $(sipp_network) \
     --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
     -sf /scenarios/invite_transcribed_uac.xml \
-    -i "$stack_address" -p 5076 -mi "$stack_address" -mp 6076 \
+    -i "$stack_address" -p "${3:-5076}" -mi "$stack_address" -mp "${4:-6076}" \
     -s "$1" -cid_str "$2" \
     -m 1 -timeout 90s -timeout_error "$stack_address:5060" >"$work/sipp-$2.log" 2>&1
 }
@@ -1247,6 +1247,109 @@ wait_for_translation_listed() {
     sleep 0.25
   done
   fail "the live calls say the call's translation is $(translation_listed "$1"), not $2"
+}
+
+# translation_cap_pair <label> <streams the translator should see>: two calls of the organisation at once, under
+# whatever cap on translated calls the organisation has now.
+#
+#   * The lead call is a plain two-party call (no Translate step in its flow) that is switched to the translator
+#     through the API as soon as it is connected, and stays translated for the rest of its twelve seconds. It is
+#     what holds a slot.
+#   * The second call enters a flow whose Translate step sends BOTH ports to the dial out, so the call connects
+#     whether or not it is translated: the difference between the two runs is only whether the translator saw it.
+#     Once connected it is also asked to be switched on through the API, which is the mid-call refusal.
+#
+# Prints nothing and fails on the first thing that is not so; the caller's own assertions are about the cap.
+translation_cap_pair() {
+  local label="$1" streams="$2" lead_id second_id lead_container second_container answer
+  local languages='{"caller_language": "en", "callee_language": "nl"}'
+  lead_id="e2e-cap-$label-lead-$run@example.invalid"
+  second_id="e2e-cap-$label-second-$run@example.invalid"
+  translator_container="$(start_translator_stub --connections 2 --max-secs 40 --accept-secs 25)"
+  translated_carrier="$(docker run --detach $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf /scenarios/carrier_answers_bridged_uas.xml \
+    -i "$stack_address" -p 5090 -mi "$stack_address" -mp 6091 \
+    -m 10 -l 10 -timeout 120s)"
+  lead_container="$(docker run --detach $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf /scenarios/invite_translated_midcall_uac.xml \
+    -i "$stack_address" -p 5076 -mi "$stack_address" -mp 6076 \
+    -s +15550195 -cid_str "$lead_id" \
+    -m 1 -timeout 90s -timeout_error "$stack_address:5060")"
+  for _ in $(seq 120); do
+    [ "$(translation_listed "$lead_id")" = off ] && break
+    sleep 0.25
+  done
+  [ "$(translation_listed "$lead_id")" = off ] || {
+    docker logs "$lead_container" 2>&1 | tail -n 30 >&2 || true
+    fail "the lead call is not in the organisation's live calls as untranslated ($label)"
+  }
+  # The accepted twin of every refusal below: this switch-on is below the cap, and is answered 204.
+  answer="$(switch_translation_on_when_connected "$lead_id" "$languages")"
+  [ "$(head -n 1 <<<"$answer")" = 204 ] || {
+    printf '%s\n' "$answer" >&2
+    fail "the lead call was not switched to the translator ($label): $answer"
+  }
+  wait_for_translation_listed "$lead_id" on
+  second_container="$(docker run --detach $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf /scenarios/invite_transcribed_uac.xml \
+    -i "$stack_address" -p 5077 -mi "$stack_address" -mp 6077 \
+    -s +15550194 -cid_str "$second_id" \
+    -m 1 -timeout 90s -timeout_error "$stack_address:5060")"
+  for _ in $(seq 120); do
+    [ "$(translation_listed "$second_id")" != "not listed" ] && break
+    sleep 0.25
+  done
+  [ "$(translation_listed "$second_id")" != "not listed" ] || {
+    docker logs "$second_container" 2>&1 | tail -n 30 >&2 || true
+    fail "the second call never reached the organisation's live calls ($label)"
+  }
+  if [ "$streams" = 1 ]; then
+    # At the cap: asked to translate mid-call, the second call is refused with its own code, and the message names
+    # which limit it is and how many it allows.
+    answer="$(switch_translation_on_when_connected "$second_id" "$languages")"
+    [ "$(head -n 1 <<<"$answer")" = 409 ] &&
+      tail -n +2 <<<"$answer" | jq -e '.error.code == "translation_limit_reached"
+        and (.error.message | contains("the organisation'"'"'s limit of 1 translated call at once"))' >/dev/null || {
+      printf '%s\n' "$answer" >&2
+      fail "switching a second call on at the cap was not refused with translation_limit_reached: $answer"
+    }
+    [ "$(translation_listed "$second_id")" = off ] ||
+      fail "the call refused its translation is listed as $(translation_listed "$second_id")"
+  else
+    wait_for_translation_listed "$second_id" on
+  fi
+  for container in "$second_container" "$lead_container"; do
+    if ! timeout 90 docker wait "$container" | grep -q '^0$'; then
+      docker logs "$container" 2>&1 | tail -n 40 >&2 || true
+      docker rm --force "$translator_container" "$translated_carrier" "$second_container" "$lead_container" >/dev/null 2>&1 || true
+      fail "a call of the capped pair did not run to its end ($label)"
+    fi
+  done
+  docker rm --force "$second_container" "$lead_container" >/dev/null 2>&1 || true
+  wait_for_stub "$translator_container"
+  docker logs "$translator_container" >"$work/translator-cap-$label-$run.log" 2>&1 || true
+  docker rm --force "$translator_container" "$translated_carrier" >/dev/null 2>&1 || true
+  cap_saw="$(grep -F 'summary: ' "$work/translator-cap-$label-$run.log" | tail -n 1 | cut -d' ' -f2- || true)"
+  [ -n "$cap_saw" ] || {
+    tail -n 40 "$work/translator-cap-$label-$run.log" >&2
+    fail "the stub translator printed no summary ($label)"
+  }
+  jq -e --argjson streams "$streams" '.streams | length == $streams' <<<"$cap_saw" >/dev/null || {
+    printf '%s\n' "$cap_saw" >&2
+    fail "the translator saw $(jq -r '.streams | length' <<<"$cap_saw") stream(s), not $streams ($label)"
+  }
+  # Each stream it saw carried both parties, so a stream that was only opened and never fed is not counted.
+  jq -e '[.streams[] | .channels == 2 and .frames > 0 and .spoke == [true, true]] | all' <<<"$cap_saw" >/dev/null || {
+    printf '%s\n' "$cap_saw" >&2
+    fail "a stream the translator saw did not carry both parties ($label)"
+  }
+  cap_lead_record="$(call_record "$lead_id")"
+  cap_second_record="$(call_record "$second_id")"
+  jq -e '.translated_secs > 0' <<<"$cap_lead_record" >/dev/null ||
+    fail "the lead call was kept as $cap_lead_record ($label)"
 }
 
 # wait_for_logged <service> <text> <count>: waits until the text has been logged that many times.
@@ -7203,6 +7306,119 @@ jq -e '.streams | length == 0' <<<"${none_saw:-null}" >/dev/null ||
 [ "$(translation_listed "$call_id")" != on ] || fail "the refused call is listed as translated"
 jq -e '(.translated_secs // null) == null' <<<"$(call_record "$call_id")" >/dev/null ||
   fail "the refused call was kept as translated"
+
+fi
+if step 2 "a cap on translated calls: past it the Translate step takes failed and the call connects direct, a switch-on mid-call is refused 409, and below it the same calls are translated"; then
+cp "$here/stub_translator.py" "$work/scenarios/stub_translator.py"
+cp "$here/stub_transcriber.py" "$work/scenarios/stub_transcriber.py"
+cp "$here/invite_transcribed_uac.xml" "$work/scenarios/invite_transcribed_uac.xml"
+cp "$here/invite_translated_midcall_uac.xml" "$work/scenarios/invite_translated_midcall_uac.xml"
+cp "$here/carrier_answers_bridged_uas.xml" "$work/scenarios/carrier_answers_bridged_uas.xml"
+cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
+translator_secret="a-translator-secret-for-this-run"
+translator_port=9201
+api_call PUT /translator "$(jq -cn --arg host "$stack_address" --arg port "$translator_port" \
+  --arg secret "$translator_secret" \
+  '{endpoint: ("ws://" + $host + ":" + $port + "/calls"), secret: $secret}')" |
+  jq -e '.translator.has_secret == true' >/dev/null || fail "the translator was not configured"
+# Two flows. Both ports of the Translate step reach the dial out in the first, so the call connects whether or not
+# it is translated; the second has no Translate step at all, so a split on it is the API's doing.
+capped_flow="$(publish_flow "$(jq -cn --arg prompt "$prompt_id" --arg trunk "$carrier_trunk" '{
+  name: "Translated conversation under a cap",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550194"]}},
+    {id: "greeting", position: {x: 200, y: 0}, block: {type: "announcement", prompt: $prompt}},
+    {id: "translate", position: {x: 400, y: 0}, block: {type: "translate", caller_language: "en",
+      callee_language: {kind: "fixed", language: "nl"}}},
+    {id: "onward", position: {x: 600, y: 0}, block: {type: "dial_out", trunks: [$trunk],
+      number: {form: "e164"}, caller_id: {from: "trunk"}, ring_secs: 30}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "greeting"},
+    {from: "greeting", port: "next", to: "translate"},
+    {from: "translate", port: "next", to: "onward"},
+    {from: "translate", port: "failed", to: "onward"}
+  ]
+}')")"
+lead_flow="$(publish_flow "$(jq -cn --arg prompt "$prompt_id" --arg trunk "$carrier_trunk" '{
+  name: "Direct conversation that holds a translation slot",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550195"]}},
+    {id: "greeting", position: {x: 200, y: 0}, block: {type: "announcement", prompt: $prompt}},
+    {id: "onward", position: {x: 400, y: 0}, block: {type: "dial_out", trunks: [$trunk],
+      number: {form: "e164"}, caller_id: {from: "trunk"}, ring_secs: 30}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "greeting"},
+    {from: "greeting", port: "next", to: "onward"}
+  ]
+}')")"
+seconds_before="$(metric "siphon_pbx_translation_seconds_total{organisation=\"$organisation\"}")"
+seconds_before="${seconds_before:-0}"
+
+# **At a cap of one**: the lead call holds the slot, so the second call's Translate step takes failed (and the
+# flow dials out regardless, so it connects direct), and a switch-on of it mid-call is refused 409.
+refused_before="$(logged siphon-pbx "so the call is not translated: the step takes its failed port")"
+operator_call PUT "/operator/organisations/$organisation/translation-limit" '{"concurrent": 1}' |
+  jq -e --arg id "$organisation" 'any(.organisations[]; .id == $id and .limit == 1)' >/dev/null ||
+  fail "the organisation's cap was not set to one"
+translation_cap_pair capped 1
+# One stream only (asserted by the helper): the second call was never translated, and connected direct.
+jq -e '(.translated_secs // null) == null
+  and (.trace | any(.node == "translate" and .step == "left" and .port == "failed"))
+  and (.trace | any(.node == "onward" and .step == "entered"))
+  and (.trace | tostring | contains("the organisation'"'"'s limit of 1 translated call at once is reached"))' \
+  <<<"$cap_second_record" >/dev/null ||
+  fail "the second call did not take the step's failed port naming the limit and connect direct: $cap_second_record"
+jq -e '.final_code == 200' <<<"$cap_second_record" >/dev/null ||
+  fail "the second call, refused its translation, was not connected: $cap_second_record"
+[ "$(logged siphon-pbx "so the call is not translated: the step takes its failed port")" -gt "$refused_before" ] ||
+  fail "siphon-pbx did not log the limit that sent the step to its failed port"
+# The slot is given back when the lead call ends: nothing is in use now.
+operator_call GET /operator/translation-limits |
+  jq -e --arg id "$organisation" 'any(.organisations[]; .id == $id and .in_use == 0) and .deployment.in_use == 0' >/dev/null ||
+  fail "the translation slots were not given back when the calls ended: $(operator_call GET /operator/translation-limits)"
+
+# **The positive control, one above**: the same two calls, the same flows and the same translator, with the cap
+# raised to two. The second call is now translated, and the translator saw both.
+operator_call PUT "/operator/organisations/$organisation/translation-limit" '{"concurrent": 2}' |
+  jq -e --arg id "$organisation" 'any(.organisations[]; .id == $id and .limit == 2)' >/dev/null ||
+  fail "the organisation's cap was not raised to two"
+translation_cap_pair raised 2
+jq -e '.translated_secs > 0 and (.trace | any(.node == "translate" and .step == "left" and .port == "next"))' \
+  <<<"$cap_second_record" >/dev/null ||
+  fail "the second call, below the cap, was not translated: $cap_second_record"
+
+# The deployment's cap counts every organisation together, and is named as such. The organisation has none of its
+# own now, so it is the deployment's that refuses.
+operator_call PUT "/operator/organisations/$organisation/translation-limit" '{"concurrent": null}' >/dev/null ||
+  fail "the organisation's cap was not cleared"
+operator_call PUT /operator/translation-limits '{"concurrent": 1}' |
+  jq -e '.deployment.limit == 1' >/dev/null || fail "the deployment's cap was not set to one"
+translation_cap_pair deployment 1
+jq -e '(.translated_secs // null) == null
+  and (.trace | tostring | contains("the deployment'"'"'s limit of 1 translated call at once is reached"))' \
+  <<<"$cap_second_record" >/dev/null ||
+  fail "the deployment's cap did not send the second call's step to failed, named: $cap_second_record"
+operator_call PUT /operator/translation-limits '{"concurrent": null}' >/dev/null ||
+  fail "the deployment's cap was not cleared"
+
+# Metering: what was translated is counted per organisation on the metrics, and is on the Storage page's usage
+# for the month, which is what a reseller bills by.
+seconds_after="$(metric "siphon_pbx_translation_seconds_total{organisation=\"$organisation\"}")"
+[ -n "$seconds_after" ] && [ "$seconds_after" -gt "$seconds_before" ] ||
+  fail "siphon_pbx_translation_seconds_total did not rise for the organisation (was $seconds_before, is ${seconds_after:-absent})"
+usage="$(operator_call GET "/operator/storage?month=$(date -u +%Y-%m)")"
+jq -e --arg id "$organisation" '.translation.translated_secs > 0
+  and any(.translation.organisations[]; .id == $id and .translated_secs > 0 and .translated_calls > 0)' \
+  <<<"$usage" >/dev/null || fail "the Storage page's translated time is empty after translated calls: $(jq -c .translation <<<"$usage")"
+# The metric and the page count the same seconds, up to calls still to be written: the calls of this step are over.
+printf '   (the cap held a second call off the translator at one and let it through at two; counted %s s, the page says %s s)\n' \
+  "$seconds_after" "$(jq -r --arg id "$organisation" '.translation.organisations[] | select(.id == $id) | .translated_secs' <<<"$usage")"
+# The audit log names who changed each cap.
+api_call GET /audit | jq -e 'any(.[]; .action == "translation_limit.set")' >/dev/null ||
+  fail "changing the cap was not written to the audit log"
+api_call DELETE /translator >/dev/null || fail "the translator was not removed"
 
 fi
 if step 2 "a block of numbers, claimed without a row per number: a number inside it reaches the flow, one outside it does not"; then

@@ -105,7 +105,22 @@
         ],
         "rows": 0
       }
-    ]
+    ],
+    "translation": {
+      "from": "2026-11-01T00:00:00Z",
+      "month": "2026-11",
+      "organisations": [
+        {
+          "id": "00000000-0000-4000-8000-000000000001",
+          "name": "Example Office",
+          "translated_calls": 0,
+          "translated_secs": 0
+        }
+      ],
+      "translated_calls": 0,
+      "translated_secs": 0,
+      "until": "2026-12-01T00:00:00Z"
+    }
   },
   "measured": {
     "measured_at": "2026-09-17T06:00:00Z",
@@ -300,6 +315,21 @@
         ],
         "rows": 0
       }
-    ]
+    ],
+    "translation": {
+      "from": "2026-11-01T00:00:00Z",
+      "month": "2026-11",
+      "organisations": [
+        {
+          "id": "00000000-0000-4000-8000-000000000001",
+          "name": "Example Office",
+          "translated_calls": 1,
+          "translated_secs": 125
+        }
+      ],
+      "translated_calls": 1,
+      "translated_secs": 125,
+      "until": "2026-12-01T00:00:00Z"
+    }
   }
 }

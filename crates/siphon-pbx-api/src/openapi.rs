@@ -364,6 +364,10 @@ mod tests {
             ("POST", "/web-calls") | ("POST", "/operator/organisations/{id}/web-calls") => {
                 reads_as::<web_calls::NewWebCallRequest>
             }
+            ("PUT", "/operator/translation-limits")
+            | ("PUT", "/operator/organisations/{id}/translation-limit") => {
+                reads_as::<crate::routes::translation_limits::Limit>
+            }
             ("PUT", "/operator/organisations/{id}/web-call-limits") => {
                 reads_as::<siphon_pbx_core::web_calls::Limits>
             }
