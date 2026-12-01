@@ -314,11 +314,9 @@ def main():
             respond("SIP/2.0 200 OK", with_sdp=True)
             record(args.result, "ANSWERED")
 
-            # The dialog's remote target, reported so a run shows which address siphon-sip told this
-            # phone to send in-dialog requests to. Behind the proxy that is siphon-sip's own internal
-            # hop -- the port it bound, not the port the phone dialled, because a listener's
-            # `advertise` sets the host only -- so nothing the phone sends there would arrive. What
-            # makes a BYE work is connection reuse, which is what --hangup below proves.
+            # The dialog's remote target and route set, reported so the run can check which port siphon-sip
+            # told this phone to send in-dialog requests to: the port the proxy serves, 5061, on every shape
+            # of the stack. --hangup below proves the other path, a BYE up the reused connection.
             remote_target = uri_of(header(message, "Contact"))
             route_set = [uri_of(value) for value in all_headers(message, "Record-Route")]
             print("REMOTE_TARGET %s" % (remote_target or "none"), flush=True)

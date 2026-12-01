@@ -64,6 +64,11 @@ The first release. What follows the highlights is the full list of changes since
 
 ### Fixed
 
+- **On the host's namespace, siphon-sip's Contact over TLS names the port the proxy serves.** The internal TLS hop
+  binds a loopback port of its own there (5062), and siphon-sip wrote that port into the Contact and Record-Route of
+  every TLS dialog, including the SIPREC server's 200 OK. A phone or a recording client that opens a new connection
+  for its ACK or BYE reached nothing. The hop now advertises the advertised address on 5061, and the TLS end to end
+  runs on the host's namespace too and asserts the port.
 - **A siphon-pbx restart no longer stops siphon-sip registering every trunk.** siphon-pbx asked siphon-sip to re-read
   its trunks and carriers before its own HTTP listener was bound, so that read failed; siphon-sip counts a failed read
   toward its registrant `hold_secs`, and after a restart long enough to pass it, it stopped registering every trunk

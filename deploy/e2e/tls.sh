@@ -753,16 +753,22 @@ case "$result" in
     ;;
 esac
 printf 'the phone behind the proxy was rung over the re-encrypted hop: %s\n' "$result"
-# The address siphon-sip gave the phone for in-dialog requests, for the record: behind the proxy it
-# names the internal hop's own port, which is not the port the phone dialled.
+step "siphon-sip hands the phone the port the proxy serves, not its internal hop's"
+# The Contact and every Record-Route siphon-sip wrote on the ring name where a peer opens a NEW connection for
+# an in-dialog request. On the host's namespace the hop binds a loopback port of its own, so without the
+# listener's `advertise` they named that port, which nothing outside reaches: a phone, or a recording client
+# answered by the SIPREC server, that does not reuse the connection could never send its ACK or BYE. On the
+# compose network the hop binds 5061 itself, so this holds there with no advertise at all.
 grep -E '^(REMOTE_TARGET|ROUTE) ' "$work/phone.log" || true
+advertised_ports="$(grep -E '^(REMOTE_TARGET|ROUTE) ' "$work/phone.log" |
+  sed -E 's/^[A-Z_]+ sips?:([^@]*@)?(\[[^]]*\]|[^:;>]*)(:([0-9]+))?.*/\4/' | sort -u | tr '\n' ' ')"
+[ "$advertised_ports" = "5061 " ] ||
+  fail "siphon-sip advertised port(s) \"$advertised_ports\" to the phone; only 5061, the port the proxy serves, is reachable"
 
 step "the phone can hang the call up itself, over the connection the ring arrived on"
 # The other half of the re-encrypted hop, and the half a ring does not prove. siphon-sip writes the
-# port it BOUND into the Contact and Record-Route it sends a phone (this hop's listener advertises no
-# port, `SendSocket::via_sent_by`), and behind this proxy that is the internal hop's port, not the 5061 the
-# phone dialled -- so a request sent to the address it was handed would arrive nowhere. A BYE gets
-# through only because the phone reuses the connection the INVITE came down. If that ever regresses,
+# port it BOUND into the Contact and Record-Route it sends a phone unless the listener advertises one, and
+# a phone that reuses the connection the INVITE came down does not depend on that at all. If that ever regresses,
 # a phone can answer a call but never end one, and the leg stays up with nothing driving it.
 if [ "$result" != HUNGUP ]; then
   printf -- '--- phone log ---\n' >&2

@@ -413,11 +413,10 @@ pub struct Telephony {
     /// On the compose network the proxy reaches it across the bridge, so it binds every interface, **on
     /// the same port a phone dials** — siphon-sip writes the port it bound into the Contact and
     /// Record-Route it hands the phone unless the listener's `advertise` names another (it takes a port
-    /// since 1.15.0; this listener renders none), so a port of its own would name one the proxy does not
-    /// serve. Being in separate namespaces, the number is free on both sides. On
-    /// the host's own namespace the proxy is the same machine and holds that port, so this binds
-    /// loopback on a port of its own and the phone can reach it only by reusing the connection its ring
-    /// arrived on; the proxy's upstream must be overridden to match.
+    /// since 1.15.0). Being in separate namespaces, the number is free on both sides. On the host's own
+    /// namespace the proxy is the same machine and holds that port, so this binds loopback on a port of its
+    /// own, the proxy's upstream is overridden to match, and the listener advertises the advertised address
+    /// with the port the proxy serves, so a new connection to the Contact still reaches the proxy.
     pub tls_listen: String,
     /// Where siphon-sip serves SIP over WebSocket (RFC 7118) to a browser, for the TLS-terminating proxy
     /// to reach: the proxy takes the browser's `wss://` on 443 and sends the upgrade here in the clear,
@@ -780,6 +779,31 @@ pub enum RenderError {
     TeamsNetwork { value: String },
     #[error("{variable}: {reason}", variable = DIGEST_ALGORITHMS_VARIABLE)]
     DigestAlgorithms { reason: String },
+}
+
+/// The port the TLS proxy serves SIP over TLS on, to phones and to recording clients alike: [`crate::caddy`]
+/// renders its `layer4` listener on it and `docker-compose.tls.yml` publishes it.
+const PUBLIC_SIP_TLS_PORT: u16 = 5061;
+
+/// What the proxy's re-encrypted hop advertises in the Contact and Record-Route siphon-sip writes on it.
+///
+/// siphon-sip writes the port a listener bound unless the listener's `advertise` names another. Where the hop
+/// binds the public port (the compose network, the proxy in a namespace of its own) that is already right, and
+/// nothing is rendered. Where it binds a port of its own (the host's namespace, where the proxy holds 5061 on
+/// the same machine) the bound port is one only loopback reaches: a phone, or a recording client answered by
+/// the SIPREC server, that opens a new connection to the Contact for an ACK or a BYE reached nothing. There the
+/// hop advertises the advertised address with the port the proxy serves.
+fn tls_hop_advertise(tls_listen: &str, advertised_address: &str) -> Option<String> {
+    let bound = tls_listen.parse::<std::net::SocketAddr>().ok()?;
+    if bound.port() == PUBLIC_SIP_TLS_PORT {
+        return None;
+    }
+    let host = if advertised_address.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{advertised_address}]")
+    } else {
+        advertised_address.to_owned()
+    };
+    Some(format!("{host}:{PUBLIC_SIP_TLS_PORT}"))
 }
 
 /// Why siphon-sip would refuse `value` as its `advertised_address`, or `None` if it would take it.
@@ -2946,7 +2970,7 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
     }
     let mut tls_listeners = vec![TlsListener {
         address: &telephony.tls_listen,
-        advertise: None,
+        advertise: tls_hop_advertise(&telephony.tls_listen, &telephony.advertised_address),
         proxy_protocol: Some(ProxyProtocol {
             from: proxy_networks.clone(),
         }),
@@ -5349,9 +5373,8 @@ mod tests {
     #[test]
     fn the_internal_hop_shares_the_port_a_phone_reaches_by_default() {
         // Deliberate, and the reason it is asserted: siphon-sip writes the port it BOUND into the
-        // Contact and Record-Route it hands a phone — unless `advertise` names a port, which it can from
-        // 1.15.0 and which this hop does not render — so a hop on a port of its own tells the phone to
-        // send in-dialog requests where the proxy does not listen.
+        // Contact and Record-Route it hands a phone unless `advertise` names a port, which this hop renders
+        // only when it binds another port than the proxy serves.
         // On the compose network the proxy is in another namespace, so the same number is free on both
         // and the phone is handed a port that is really served. Only a stack sharing the host's
         // namespace has to diverge, and then both sides move together (the test below).
@@ -5363,12 +5386,19 @@ mod tests {
             .map(|entry| text(&entry["address"]))
             .collect();
         assert_eq!(listeners, vec!["0.0.0.0:5061"]);
+        // The port it bound is the one the proxy serves, so nothing else is advertised.
+        assert!(
+            config["listen"]["tls"][0].get("advertise").is_none(),
+            "{:?}",
+            config["listen"]["tls"][0]
+        );
     }
 
     #[test]
     fn a_stack_on_the_host_namespace_keeps_the_internal_hop_to_loopback() {
-        // There the proxy holds 5061 on this very machine, so the hop takes a port of its own and a
-        // phone can reach it only by reusing the connection its ring arrived on (upstream P23).
+        // There the proxy holds 5061 on this very machine, so the hop takes a port of its own. It advertises
+        // the port the proxy serves, so a peer that opens a new connection to the Contact (an ACK or a BYE
+        // from a recording client, an in-dialog request from a phone) reaches the proxy and not loopback.
         let mut telephony = telephony();
         telephony.tls_listen = "127.0.0.1:5062".to_owned();
         let config: Value = serde_saphyr::from_str(&render(&telephony).expect("render"))
@@ -5377,8 +5407,25 @@ mod tests {
             text(&config["listen"]["tls"][0]["address"]),
             "127.0.0.1:5062"
         );
+        assert_eq!(
+            text(&config["listen"]["tls"][0]["advertise"]),
+            "192.0.2.10:5061"
+        );
         // The hop still takes the PROXY header, whichever port it is on.
         assert_eq!(proxy_protocol_from(&config), vec!["192.0.2.7/32"]);
+    }
+
+    #[test]
+    fn the_hop_advertises_an_ipv6_address_in_brackets_with_the_public_port() {
+        assert_eq!(
+            tls_hop_advertise("[::1]:5062", "2001:db8::10").as_deref(),
+            Some("[2001:db8::10]:5061")
+        );
+        assert_eq!(
+            tls_hop_advertise("127.0.0.1:5062", "pbx.example.com").as_deref(),
+            Some("pbx.example.com:5061")
+        );
+        assert_eq!(tls_hop_advertise("0.0.0.0:5061", "192.0.2.10"), None);
     }
 
     #[test]

@@ -65,7 +65,7 @@ jobs:
           allowlist='
           crates/siphon-pbx-control/src/actor.rs 8844 # the per-call actor and the execution of its commands (+15: the web-call routing and the brief and record facts it carries; +105: the two translation call inputs and their arms, the split applied at each bridge, at the answer of a connecting dial and after a transfer, and the dispatch of the Translate action; +20: the arm that takes a request to switch translation from the registry mailbox and the flag that holds a split back until a bridging dial has bridged; the rest is in actor/translation.rs)
           crates/siphon-pbx-flow/src/executor.rs 5097 # the flow executor, one function per block kind
-          crates/siphon-pbx-core/src/siphon_sip.rs 3181 # renders siphon-sip configuration, one section per feature
+          crates/siphon-pbx-core/src/siphon_sip.rs 3205 # renders siphon-sip configuration, one section per feature (+24: the TLS hop advertising the public port)
           crates/siphon-pbx-control/src/resolve.rs 2478 # grew by accretion; split pending (+20: the release of a refused reattached web call token, its trait method and implementation; +11: the spending process on the web-call method; +74: the stranger gate over WebSocket, the gate every call passes, now shared with web calls, and their two trait methods; the rest is in resolve/web_calls.rs)
           crates/siphon-pbx-core/src/voice_bots.rs 2553 # grew by accretion; split pending (+206: the operator by-name write with its authority and one-bot rule)
           crates/siphon-pbx-core/src/config.rs 2120 # one field per setting (+11: the turn section field, wiring and variables; the rest is in turn_config.rs)
@@ -563,6 +563,30 @@ jobs:
         if: always()
         run: deploy/e2e/teardown.sh siphon-pbx-tls-e2e-${{ github.run_id }}-${{ github.run_attempt }}
 
+  # The same script on the host's namespace (docker-compose.host.yml + docker-compose.tls-host.yml): the proxy
+  # holds 5061 on the machine itself, so siphon-sip's internal TLS hop binds a loopback port of its own and must
+  # advertise 5061 for a peer that opens a new connection to its Contact.
+  tls-host:
+    name: tls proxy (host namespace)
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
+    timeout-minutes: 45
+    needs: image
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: siphon-pbx-image
+      - name: load the image
+        run: gunzip --stdout siphon-pbx-image.tar.gz | docker load
+      - run: deploy/e2e/tls.sh
+        env:
+          HOST_NETWORK: "1"
+          SIPHON_PBX_E2E_PREBUILT_IMAGE: siphon-pbx:ci-${{ github.run_id }}-${{ github.run_attempt }}
+          SIPHON_PBX_E2E_PROJECT: siphon-pbx-tls-host-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: tear the stack down
+        if: always()
+        run: deploy/e2e/teardown.sh siphon-pbx-tls-host-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+
   # The same script with 443 owned by layer4 (docker-compose.turns-only.yml): TLS terminated there, a TURN stream
   # told from HTTP by its first bytes, the HTTPS site behind it on loopback behind a PROXY header. Every
   # assertion of the job above must hold unchanged on that 443.
@@ -805,6 +829,7 @@ jobs:
         teams,
         ims,
         tls,
+        tls-host,
         tls-turns,
         browser,
         browser-turns-only,
