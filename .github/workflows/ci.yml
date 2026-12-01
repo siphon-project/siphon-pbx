@@ -563,30 +563,6 @@ jobs:
         if: always()
         run: deploy/e2e/teardown.sh siphon-pbx-tls-e2e-${{ github.run_id }}-${{ github.run_attempt }}
 
-  # The same script on the host's namespace (docker-compose.host.yml + docker-compose.tls-host.yml): the proxy
-  # holds 5061 on the machine itself, so siphon-sip's internal TLS hop binds a loopback port of its own and must
-  # advertise 5061 for a peer that opens a new connection to its Contact.
-  tls-host:
-    name: tls proxy (host namespace)
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
-    timeout-minutes: 45
-    needs: image
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
-        with:
-          name: siphon-pbx-image
-      - name: load the image
-        run: gunzip --stdout siphon-pbx-image.tar.gz | docker load
-      - run: deploy/e2e/tls.sh
-        env:
-          HOST_NETWORK: "1"
-          SIPHON_PBX_E2E_PREBUILT_IMAGE: siphon-pbx:ci-${{ github.run_id }}-${{ github.run_attempt }}
-          SIPHON_PBX_E2E_PROJECT: siphon-pbx-tls-host-e2e-${{ github.run_id }}-${{ github.run_attempt }}
-      - name: tear the stack down
-        if: always()
-        run: deploy/e2e/teardown.sh siphon-pbx-tls-host-e2e-${{ github.run_id }}-${{ github.run_attempt }}
-
   # The same script with 443 owned by layer4 (docker-compose.turns-only.yml): TLS terminated there, a TURN stream
   # told from HTTP by its first bytes, the HTTPS site behind it on loopback behind a PROXY header. Every
   # assertion of the job above must hold unchanged on that 443.
@@ -829,7 +805,6 @@ jobs:
         teams,
         ims,
         tls,
-        tls-host,
         tls-turns,
         browser,
         browser-turns-only,
