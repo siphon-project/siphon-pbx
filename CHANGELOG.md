@@ -32,6 +32,9 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Changed
 
+- **siphon-rtp 1.0.0.** The telephony layer pins the first stable media engine: its control wire, CLI and config are
+  held until 2.0.0. Over 0.30.3 it holds each live call behind a pointer, so the call table no longer keeps memory at
+  its peak concurrency, and can hold, split and seat a call bridged between DTLS-SRTP and SDES.
 - **The telephony stack runs siphon-rtp 0.30.3 (was 0.30.1), so a browser that may use only the relay gets audio and the relay sees who it is.**
   0.30.2 relays to the engine's own media endpoints by default (`--turn-peers own-media`) and lets an SDES-SRTP desk
   phone call a DTLS-SRTP browser; 0.30.3 answers a browser's connectivity checks that arrive before the engine's
