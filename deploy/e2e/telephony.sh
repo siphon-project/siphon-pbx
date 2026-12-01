@@ -1309,10 +1309,13 @@ translation_cap_pair() {
   if [ "$streams" = 1 ]; then
     # At the cap: asked to translate mid-call, the second call is refused with its own code, and the message names
     # which limit it is and how many it allows.
+    # The deployment run is refused by the deployment's cap, every other run by the organisation's.
+    local holder="organisation"
+    [ "$label" = deployment ] && holder="deployment"
     answer="$(switch_translation_on_when_connected "$second_id" "$languages")"
     [ "$(head -n 1 <<<"$answer")" = 409 ] &&
-      tail -n +2 <<<"$answer" | jq -e '.error.code == "translation_limit_reached"
-        and (.error.message | contains("the organisation'"'"'s limit of 1 translated call at once"))' >/dev/null || {
+      tail -n +2 <<<"$answer" | jq -e --arg expected "the $holder's limit of 1 translated call at once" \
+        '.error.code == "translation_limit_reached" and (.error.message | contains($expected))' >/dev/null || {
       printf '%s\n' "$answer" >&2
       fail "switching a second call on at the cap was not refused with translation_limit_reached: $answer"
     }
