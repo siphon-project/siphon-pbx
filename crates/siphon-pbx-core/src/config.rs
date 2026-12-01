@@ -132,6 +132,12 @@ pub struct Config {
     /// here continuously, so any call can be read back afterwards.
     #[serde(default)]
     pub hep_listen: Option<SocketAddr>,
+    /// Where siphon-sip's TLS listener binds (`SIPHON_PBX_SIP_TLS_LISTEN`, the value `init-telephony`
+    /// renders it from), so a captured TLS leg can show the PBX's public side instead of the proxy's
+    /// internal hop. Unset, or binding every interface, shows the packets as siphon-sip reported them.
+    /// See [`crate::capture::hop::TlsHop`].
+    #[serde(default)]
+    pub sip_tls_listen: Option<String>,
     /// A HEP authenticate key senders must carry, when one is configured.
     #[serde(default)]
     pub hep_key: Option<String>,
@@ -1141,6 +1147,7 @@ impl Default for Config {
             public_url: None,
             metrics_listen: None,
             hep_listen: None,
+            sip_tls_listen: None,
             hep_key: None,
             capture_retention_days: default_retention_days(),
             recording_retention_days: default_recording_retention_days(),
@@ -1301,6 +1308,8 @@ pub mod environment {
     pub const ISC_UNKNOWN_SERVED_USER: &str = "SIPHON_PBX_ISC_UNKNOWN_SERVED_USER";
     /// The host phones, trunks and the S-CSCF reach this machine at. See `IscConfig::sip_address`.
     pub const SIP_ADDRESS: &str = "SIPHON_PBX_SIP_ADDRESS";
+    /// Where siphon-sip's TLS listener binds. See `Config::sip_tls_listen`.
+    pub const SIP_TLS_LISTEN: &str = "SIPHON_PBX_SIP_TLS_LISTEN";
     /// This process's node id. Blank is unset, so a compose variable passed through empty takes the
     /// default. See `Config::node_id`.
     pub const NODE_ID: &str = "SIPHON_PBX_NODE_ID";
@@ -1384,6 +1393,11 @@ impl Config {
                 variable: environment::HEP_LISTEN,
                 reason: format!("{error}"),
             })?);
+        }
+        if let Some(listen) =
+            lookup(environment::SIP_TLS_LISTEN).filter(|listen| !listen.trim().is_empty())
+        {
+            config.sip_tls_listen = Some(listen);
         }
         if let Some(key) = lookup(environment::HEP_KEY) {
             config.hep_key = Some(key);
@@ -3089,6 +3103,7 @@ mod tests {
                 (environment::DATABASE_PASSWORD_FILE, "/run/secrets/db"),
                 (environment::METRICS_LISTEN, "0.0.0.0:9109"),
                 (environment::HEP_LISTEN, "0.0.0.0:9060"),
+                (environment::SIP_TLS_LISTEN, "127.0.0.1:5062"),
                 // Not the default, so this proves the override rather than agreeing with it.
                 (environment::CAPTURE_RETENTION_DAYS, "14"),
             ]),
@@ -3103,6 +3118,7 @@ mod tests {
         assert_eq!(config.database.pool_size, 4);
         assert_eq!(config.metrics_listen, "0.0.0.0:9109".parse().ok());
         assert_eq!(config.hep_listen, "0.0.0.0:9060".parse().ok());
+        assert_eq!(config.sip_tls_listen.as_deref(), Some("127.0.0.1:5062"));
         assert_eq!(config.capture_retention_days, 14);
         assert!(config.secure_cookies());
         assert_eq!(config.base_url(), "https://pbx.example.com");

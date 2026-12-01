@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use siphon_pbx_api::Metrics;
 use siphon_pbx_core::capture::attribution::{self, Directory};
+use siphon_pbx_core::capture::hop::TlsHop;
 use siphon_pbx_core::capture::{self, NotFiled, Packet, hep};
 use siphon_pbx_core::db::Database;
 use tokio::net::UdpSocket;
@@ -41,6 +42,7 @@ pub async fn collect(
     database: Database,
     address: SocketAddr,
     key: Option<String>,
+    tls_hop: Option<TlsHop>,
     retention_days: u16,
     metrics: Arc<Metrics>,
 ) -> Result<Vec<tokio::task::JoinHandle<()>>, String> {
@@ -58,7 +60,12 @@ pub async fn collect(
     let (sender, receiver) = mpsc::channel::<Packet>(QUEUE);
     Ok(vec![
         tokio::spawn(receive(socket, key, sender, Arc::clone(&metrics))),
-        tokio::spawn(write(database.clone(), receiver, Arc::clone(&metrics))),
+        tokio::spawn(write(
+            database.clone(),
+            receiver,
+            tls_hop,
+            Arc::clone(&metrics),
+        )),
         tokio::spawn(partitions(database.clone())),
     ])
 }
@@ -114,7 +121,12 @@ struct Peers {
     read_at: Instant,
 }
 
-async fn write(database: Database, mut receiver: mpsc::Receiver<Packet>, metrics: Arc<Metrics>) {
+async fn write(
+    database: Database,
+    mut receiver: mpsc::Receiver<Packet>,
+    tls_hop: Option<TlsHop>,
+    metrics: Arc<Metrics>,
+) {
     let mut batch: Vec<Packet> = Vec::with_capacity(BATCH);
     let mut peers: Option<Peers> = None;
     loop {
@@ -125,15 +137,15 @@ async fn write(database: Database, mut receiver: mpsc::Receiver<Packet>, metrics
                 Some(packet) => {
                     batch.push(packet);
                     if batch.len() >= BATCH {
-                        flush(&database, &mut batch, &mut peers, &metrics).await;
+                        flush(&database, &mut batch, &mut peers, tls_hop.as_ref(), &metrics).await;
                     }
                 }
                 None => {
-                    flush(&database, &mut batch, &mut peers, &metrics).await;
+                    flush(&database, &mut batch, &mut peers, tls_hop.as_ref(), &metrics).await;
                     return;
                 }
             },
-            () = &mut deadline => flush(&database, &mut batch, &mut peers, &metrics).await,
+            () = &mut deadline => flush(&database, &mut batch, &mut peers, tls_hop.as_ref(), &metrics).await,
         }
     }
 }
@@ -142,12 +154,20 @@ async fn flush(
     database: &Database,
     batch: &mut Vec<Packet>,
     peers: &mut Option<Peers>,
+    tls_hop: Option<&TlsHop>,
     metrics: &Metrics,
 ) {
     if batch.is_empty() {
         return;
     }
     attribute(database, batch, peers).await;
+    // After attribution, which reads the peers' real addresses; before the store, so the rows, the page
+    // and the pcap all show the PBX's public side.
+    if let Some(hop) = tls_hop {
+        for packet in batch.iter_mut() {
+            packet.present_tls_hop(hop);
+        }
+    }
     match capture::store(database, batch).await {
         Ok(written) => metrics.capture_stored(written),
         Err(error) => {

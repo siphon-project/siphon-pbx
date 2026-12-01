@@ -8,6 +8,13 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A SIP-over-TLS leg through the TLS proxy is captured at the PBX's public address.** siphon-sip reports the local
+  end of the proxy's re-encrypted hop, so on the host-namespace layout a proxied phone's leg showed the internal
+  address and port 5062 as the PBX in the capture page and the pcap. The collector now rewrites that one end (exact
+  match on the `SIPHON_PBX_SIP_TLS_LISTEN` address and port, TCP SIP only) to `SIPHON_PBX_SIP_ADDRESS` and port 5061
+  before the packet is stored, so rows, page and pcap agree. A phone's, a trunk's or a UDP leg is untouched, and a
+  listener bound to every interface (the compose network) is left as reported. Packets stored earlier keep their
+  address. The host layer now passes `SIPHON_PBX_SIP_TLS_LISTEN` to siphon-pbx.
 - **On the host's namespace, siphon-sip's Contact over TLS names the port the proxy serves.** The internal TLS hop
   binds a loopback port of its own there (5062), and siphon-sip wrote that port into the Contact and Record-Route of
   every TLS dialog, including the SIPREC server's 200 OK. A phone or a recording client that opens a new connection

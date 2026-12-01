@@ -177,6 +177,9 @@ services:
       SIPHON_PBX_LISTEN: ${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:8080
       SIPHON_PBX_METRICS_LISTEN: ${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:9109
       SIPHON_PBX_HEP_LISTEN: ${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:9060
+      # The hop siphon-sip reports a proxied phone's TLS leg on: the capture shows the PBX's public address
+      # and port 5061 in its place. The same value init-telephony renders siphon-sip's listener from.
+      SIPHON_PBX_SIP_TLS_LISTEN: ${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:5062
     extra_hosts:
       - "postgres:${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}"
       # The System view reads its rates from Prometheus, which is on this machine here and binds the

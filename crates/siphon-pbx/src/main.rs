@@ -1457,6 +1457,10 @@ async fn serve(
                 database.clone(),
                 address,
                 config.hep_key.clone(),
+                siphon_pbx_core::capture::hop::TlsHop::new(
+                    config.sip_tls_listen.as_deref(),
+                    config.isc.sip_address.as_deref(),
+                ),
                 config.capture_retention_days,
                 Arc::clone(&state.metrics),
             )

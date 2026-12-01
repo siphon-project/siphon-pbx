@@ -16,6 +16,7 @@
 
 pub mod attribution;
 pub mod hep;
+pub mod hop;
 pub mod pcap;
 pub mod rtcp;
 

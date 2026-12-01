@@ -782,8 +782,10 @@ pub enum RenderError {
 }
 
 /// The port the TLS proxy serves SIP over TLS on, to phones and to recording clients alike: [`crate::caddy`]
-/// renders its `layer4` listener on it and `docker-compose.tls.yml` publishes it.
-const PUBLIC_SIP_TLS_PORT: u16 = 5061;
+/// renders its `layer4` listener on it and `docker-compose.tls.yml` publishes it. siphon-sip's own TLS listener
+/// may sit on another (the host's namespace binds it to a port of its own), so anything shown to an operator
+/// as the PBX's side of a TLS leg names this one.
+pub const PUBLIC_SIP_TLS_PORT: u16 = 5061;
 
 /// What the proxy's re-encrypted hop advertises in the Contact and Record-Route siphon-sip writes on it.
 ///
