@@ -71,7 +71,7 @@ jobs:
           crates/siphon-pbx-core/src/config.rs 2120 # one field per setting (+11: the turn section field, wiring and variables; the rest is in turn_config.rs)
           crates/siphon-pbx-control/src/live.rs 1959 # grew by accretion; split pending (+6: a web call takes the media profiles of a registered browser; +45: the two split verbs, its two events and the completed transfer event, with their tests)
           crates/siphon-pbx-core/src/trunks.rs 1871 # grew by accretion (+25 for the lease hold served to siphon-sip, #417); split pending
-          crates/siphon-pbx/src/main.rs 1840 # grew by accretion; split pending (+13: the periodic web-call reconcile task, which lives in web_call_sweep.rs, and the instance id the live-call registry carries; +1: the TURN switch handed to the proxy; +8: TURN startup wiring; +5: the web-call restart reconcile and sweep, which live in web_call_sweep.rs; +3: the translation session store wired into the call actors)
+          crates/siphon-pbx/src/main.rs 1846 # grew by accretion; split pending (+6: the trunk refresh held until the HTTP listener is bound; +13: the periodic web-call reconcile task, which lives in web_call_sweep.rs, and the instance id the live-call registry carries; +1: the TURN switch handed to the proxy; +8: TURN startup wiring; +5: the web-call restart reconcile and sweep, which live in web_call_sweep.rs; +3: the translation session store wired into the call actors)
           crates/siphon-pbx-core/src/identity_providers.rs 1799 # grew by accretion; split pending
           crates/siphon-pbx-flow/src/validate.rs 1773 # one rule per block kind
           crates/siphon-pbx-flow/src/model.rs 1779 # the flow graph model, one type per block

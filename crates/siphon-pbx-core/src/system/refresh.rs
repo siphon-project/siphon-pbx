@@ -28,7 +28,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 
 use super::sip_admin::{RefreshReport, SipAdmin, SipAdminError};
 
@@ -70,9 +70,27 @@ impl ProvisioningRefresh {
 
 /// Ask siphon-sip to re-read both answers whenever a trunk changes, for as long as this runs.
 ///
-/// Never returns. Nothing here is fatal: every outcome is logged and the next nudge is waited for, since
-/// the poll is what guarantees the change lands and this only makes it sooner.
-pub async fn keep_fresh(admin: Arc<SipAdmin>, refresh: Arc<ProvisioningRefresh>) {
+/// Nothing is asked until `listening` fires, which is when siphon-pbx has bound the address siphon-sip
+/// reads from. A refresh makes siphon-sip read siphon-pbx at once, so one sent earlier (the first ownership
+/// beat raises a nudge during start-up) is a read that fails. siphon-sip counts that as its source being
+/// unreadable, and once that has lasted longer than its registrant `hold_secs` it stops registering every
+/// trunk until its next poll succeeds: a restart cost every carrier registration for about 40 s that way.
+/// The nudges raised meanwhile are kept, so the first pass after `listening` covers them.
+///
+/// If `listening` is dropped unfired, siphon-pbx never served, and this returns without asking anything.
+/// Otherwise it never returns. Nothing here is fatal: every outcome is logged and the next nudge is waited
+/// for, since the poll is what guarantees the change lands and this only makes it sooner.
+pub async fn keep_fresh(
+    admin: Arc<SipAdmin>,
+    refresh: Arc<ProvisioningRefresh>,
+    listening: oneshot::Receiver<()>,
+) {
+    if listening.await.is_err() {
+        tracing::debug!(
+            "siphon-pbx never listened, so siphon-sip is not asked to re-read anything"
+        );
+        return;
+    }
     loop {
         refresh.wait_for_a_nudge().await;
         refresh.attempted.fetch_add(1, Ordering::Relaxed);
@@ -177,6 +195,76 @@ mod tests {
         )
         .await
         .expect("a nudge raised before the wait is still delivered");
+    }
+
+    /// Counts the connections made to a stand-in for siphon-sip's admin API. Each one is answered with a
+    /// 503 and closed: only whether siphon-sip was asked matters here, not what it said.
+    async fn counting_admin() -> (Arc<SipAdmin>, Arc<AtomicU64>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a port");
+        let address = listener.local_addr().expect("its address");
+        let connections = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&connections);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let mut buffer = [0u8; 4096];
+                let _ = stream.read(&mut buffer).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+        let admin = SipAdmin::new(&format!("http://{address}"), "s3cret").expect("a client");
+        (Arc::new(admin), connections)
+    }
+
+    #[tokio::test]
+    async fn nothing_is_asked_of_siphon_sip_before_siphon_pbx_listens() {
+        let (admin, connections) = counting_admin().await;
+        let refresh = Arc::new(ProvisioningRefresh::default());
+        // What the first ownership beat does during start-up, before the HTTP listener is bound.
+        refresh.refresh_soon();
+        let (listening_sender, listening) = oneshot::channel();
+        let task = tokio::spawn(keep_fresh(admin, Arc::clone(&refresh), listening));
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            0,
+            "a refresh sent before siphon-pbx listens is a failed read that can cost every trunk registration"
+        );
+        assert_eq!(refresh.attempted(), 0);
+        // Positive control: the same nudge is answered once siphon-pbx listens, so the silence above is the
+        // wait and not a task that never asks.
+        listening_sender.send(()).expect("the task is waiting");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while connections.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the nudge raised before listening is answered after it");
+        assert_eq!(refresh.attempted(), 1);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_process_that_never_listened_asks_nothing_and_ends_the_task() {
+        let (admin, connections) = counting_admin().await;
+        let refresh = Arc::new(ProvisioningRefresh::default());
+        refresh.refresh_soon();
+        let (listening_sender, listening) = oneshot::channel::<()>();
+        drop(listening_sender);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            keep_fresh(admin, Arc::clone(&refresh), listening),
+        )
+        .await
+        .expect("the task ends rather than waiting forever");
+        assert_eq!(connections.load(Ordering::SeqCst), 0);
+        assert_eq!(refresh.attempted(), 0);
     }
 
     #[tokio::test]

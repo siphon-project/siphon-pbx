@@ -1269,6 +1269,9 @@ async fn serve(
     // The refresh nudges are answered by a task of its own. Without the admin API there is nothing to ask,
     // so no task is started and the nudges are simply counted: siphon-sip's own poll still applies the
     // change, a little later.
+    // Fired once the HTTP listener is bound: a refresh makes siphon-sip read siphon-pbx at once, so one sent
+    // before then is a failed read, and enough of those make siphon-sip stop registering every trunk.
+    let (listening_sender, listening) = tokio::sync::oneshot::channel();
     let refreshing = sip_admin.clone().map(|admin| {
         tracing::info!(
             "a trunk change will be applied at once, by asking siphon-sip to re-read what siphon-pbx serves it"
@@ -1276,6 +1279,7 @@ async fn serve(
         tokio::spawn(system::refresh::keep_fresh(
             admin,
             Arc::clone(&provisioning_refresh),
+            listening,
         ))
     });
     if refreshing.is_none() {
@@ -1478,6 +1482,8 @@ async fn serve(
         .await
         .map_err(|error| format!("cannot listen on {}: {error}", config.listen))?;
     tracing::info!("listening on {}", config.listen);
+    // Without the admin API nothing waits on this, and an unanswered send is the expected outcome.
+    let _ = listening_sender.send(());
     // With the connecting address, which is what a request's client is told from (`ClientAddress`): the
     // sign-in throttle counts per client, and without it every request would be one address's.
     let served = axum::serve(
