@@ -179,6 +179,24 @@ npm run build
 npm run dev       # on its own port, with /api proxied to a siphon-pbx on 127.0.0.1:8080
 ```
 
+## Partners and sponsors
+
+<p align="center">
+  <a href="https://cellact.nl/"><img src="docs/assets/partners/cellact-arnacon.png" alt="Cellact and Arnacon, SIPhon Platform Partner" height="80"></a>
+  &nbsp;&nbsp;&nbsp;&nbsp;
+  <a href="https://sainer.nl/"><img src="docs/assets/partners/sainer.png" alt="Sainer, SIPhon sponsor" height="80"></a>
+</p>
+
+SIPhon's continued development, siphon-pbx included, is backed by **[Cellact](https://cellact.nl/)** and its
+Web3 telecom project **[Arnacon](https://www.arnacon.com/)** as a **Platform Partner**. Arnacon is their
+decentralized take on telephony: encrypted calls and messaging tied to an identity you own instead of a
+carrier-issued number.
+
+**[Sainer](https://sainer.nl/)** sponsors SIPhon. Sainer builds an AI phone agent that answers, handles and
+escalates calls in a natural voice, around the clock.
+
+Their support helps drive the SIPhon roadmap forward.
+
 ## Commercial support
 
 Real Time Telecom B.V. ([realtime-telecom.nl](https://realtime-telecom.nl)) offers support contracts for
