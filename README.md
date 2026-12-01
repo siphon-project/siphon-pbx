@@ -103,7 +103,7 @@ What else is in it:
 
 ## Status
 
-Approaching 1.0.0. siphon-pbx runs a production office PBX, and the stack described below is the one
+Released (1.0.1). siphon-pbx runs a production office PBX, and the stack described below is the one
 that runs it. Flows, the simulator, extensions, trunks, queues, voicemail, recordings, multi-tenancy,
 sign-in, the API and the upgrade path are what the project is held to: each has tests, and the
 telephony features are checked with SIPp against the real compose stack.
@@ -130,7 +130,7 @@ docker compose up -d
 docker compose logs siphon-pbx | grep setup    # the one-time link to create the operator account
 ```
 
-That pulls the published image, `ghcr.io/siphon-project/siphon-pbx:1.0.0` (linux/amd64 and linux/arm64;
+That pulls the published image, `ghcr.io/siphon-project/siphon-pbx:1.0.1` (linux/amd64 and linux/arm64;
 `X.Y.Z`, `X.Y`, `X` and `latest` tags), and never builds. `SIPHON_PBX_IMAGE` names another one. To build the
 image from your checkout instead, add the build layer, which tags the result `siphon-pbx:local`:
 

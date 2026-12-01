@@ -6,6 +6,8 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-01
+
 ### Added
 
 - **A SIPREC call keeps the address of the recording client that sent it.** It is stored on the call
