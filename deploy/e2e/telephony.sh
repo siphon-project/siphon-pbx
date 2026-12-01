@@ -1275,7 +1275,7 @@ translation_cap_pair() {
     --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
     -sf /scenarios/invite_translated_midcall_uac.xml \
     -i "$stack_address" -p 5076 -mi "$stack_address" -mp 6076 \
-    -s +15550195 -cid_str "$lead_id" \
+    -s +15550135 -cid_str "$lead_id" \
     -m 1 -timeout 90s -timeout_error "$stack_address:5060")"
   for _ in $(seq 120); do
     [ "$(translation_listed "$lead_id")" = off ] && break
@@ -1296,7 +1296,7 @@ translation_cap_pair() {
     --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
     -sf /scenarios/invite_transcribed_uac.xml \
     -i "$stack_address" -p 5077 -mi "$stack_address" -mp 6077 \
-    -s +15550194 -cid_str "$second_id" \
+    -s +15550136 -cid_str "$second_id" \
     -m 1 -timeout 90s -timeout_error "$stack_address:5060")"
   for _ in $(seq 120); do
     [ "$(translation_listed "$second_id")" != "not listed" ] && break
@@ -7329,7 +7329,7 @@ api_call PUT /translator "$(jq -cn --arg host "$stack_address" --arg port "$tran
 capped_flow="$(publish_flow "$(jq -cn --arg prompt "$prompt_id" --arg trunk "$carrier_trunk" '{
   name: "Translated conversation under a cap",
   nodes: [
-    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550194"]}},
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550136"]}},
     {id: "greeting", position: {x: 200, y: 0}, block: {type: "announcement", prompt: $prompt}},
     {id: "translate", position: {x: 400, y: 0}, block: {type: "translate", caller_language: "en",
       callee_language: {kind: "fixed", language: "nl"}}},
@@ -7346,7 +7346,7 @@ capped_flow="$(publish_flow "$(jq -cn --arg prompt "$prompt_id" --arg trunk "$ca
 lead_flow="$(publish_flow "$(jq -cn --arg prompt "$prompt_id" --arg trunk "$carrier_trunk" '{
   name: "Direct conversation that holds a translation slot",
   nodes: [
-    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550195"]}},
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550135"]}},
     {id: "greeting", position: {x: 200, y: 0}, block: {type: "announcement", prompt: $prompt}},
     {id: "onward", position: {x: 400, y: 0}, block: {type: "dial_out", trunks: [$trunk],
       number: {form: "e164"}, caller_id: {from: "trunk"}, ring_secs: 30}}
