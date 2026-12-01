@@ -219,7 +219,7 @@ pub fn parse(payload: &serde_json::Value) -> Result<IncomingCall, IncomingError>
             (name.eq_ignore_ascii_case("from") || name.eq_ignore_ascii_case("f")).then_some(value)
         })
         .ok_or(IncomingError::NoFrom)?;
-    let (caller_name, from_uri) = name_addr(from);
+    let (caller_name, from_uri) = siphon_pbx_core::name_addr::split(from);
     let caller_number = uri_user(from_uri).flatten().unwrap_or_default();
     let caller_withheld = siphon_pbx_core::call_context::withheld(
         header_values(invite, &["Privacy"]),
@@ -477,43 +477,6 @@ pub(crate) fn uri_user(uri: &str) -> Option<Option<String>> {
     // user carries its own `;` parameters.
     let user = userinfo.split([';', ':']).next().unwrap_or_default();
     Some((!user.is_empty()).then(|| percent_decode(user)))
-}
-
-/// Split a From value into its display name and URI (RFC 3261 §20.10: name-addr or addr-spec).
-fn name_addr(value: &str) -> (String, &str) {
-    let value = value.trim();
-    let (name, rest) = match value.strip_prefix('"') {
-        Some(quoted) => quoted_string(quoted),
-        None => match value.find('<') {
-            Some(open) => (value[..open].trim().to_owned(), &value[open..]),
-            // An addr-spec: the URI runs to the first header parameter.
-            None => return (String::new(), value.split(';').next().unwrap_or(value)),
-        },
-    };
-    let rest = rest.trim_start();
-    match rest.strip_prefix('<') {
-        Some(inner) => (name, inner.split('>').next().unwrap_or(inner)),
-        None => (name, rest.split(';').next().unwrap_or(rest)),
-    }
-}
-
-/// A quoted string's content up to its closing quote, with backslash escapes undone, and what
-/// follows it.
-fn quoted_string(text: &str) -> (String, &str) {
-    let mut name = String::new();
-    let mut characters = text.char_indices();
-    while let Some((index, character)) = characters.next() {
-        match character {
-            '\\' => {
-                if let Some((_, escaped)) = characters.next() {
-                    name.push(escaped);
-                }
-            }
-            '"' => return (name, &text[index + 1..]),
-            other => name.push(other),
-        }
-    }
-    (name, "")
 }
 
 fn percent_decode(text: &str) -> String {

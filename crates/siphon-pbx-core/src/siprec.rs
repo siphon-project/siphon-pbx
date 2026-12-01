@@ -454,21 +454,63 @@ pub fn sides(metadata: &serde_json::Value) -> Sides {
     Sides { left, right }
 }
 
+/// One participant of the metadata, read leniently, or `None` for one that names nobody.
+///
+/// RFC 7865 gives `nameID aor` as a bare URI, but a recording client that writes a name-addr there
+/// (`"Alice" <sip:alice@example.com>`) still names a party: its URI is the address, and its display name
+/// stands in for a `name` the client left out. A participant with neither an address nor a name says nothing
+/// about who took part, so it is not one.
 fn participant(value: &serde_json::Value) -> Option<Participant> {
-    Some(Participant {
-        participant_id: value.get("participant_id")?.as_str()?.to_owned(),
-        aor: value
+    let participant_id = value.get("participant_id")?.as_str()?.to_owned();
+    let (display, uri) = crate::name_addr::split(
+        value
             .get("aor")
             .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
-        name: value
-            .get("name")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned),
+            .unwrap_or_default(),
+    );
+    let name = value
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .or_else(|| (!display.is_empty()).then_some(display));
+    let aor = uri.trim().to_owned();
+    if aor.is_empty() && name.is_none() {
+        return None;
+    }
+    Some(Participant {
+        participant_id,
+        aor,
+        name,
     })
+}
+
+/// `metadata` with its participants as [`sides`] reads them: each address a bare URI, a display name standing
+/// in for a missing name, and a participant naming nobody left out. Every other field is kept as the recording
+/// client sent it. What a recording session's call shows and lists, so a client's sloppy metadata reads the
+/// same as a careful one's, for a session stored before this reading too.
+pub fn tidy(mut metadata: serde_json::Value) -> serde_json::Value {
+    if let Some(listed) = metadata
+        .get_mut("participants")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        listed.retain_mut(|value| match participant(value) {
+            Some(read) => {
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("aor".to_owned(), serde_json::Value::String(read.aor));
+                    object.insert(
+                        "name".to_owned(),
+                        read.name
+                            .map_or(serde_json::Value::Null, serde_json::Value::String),
+                    );
+                }
+                true
+            }
+            None => false,
+        });
+    }
+    metadata
 }
 
 /// The `siprec` block of a recording upload's metadata: who took part, which side of the recording each is
@@ -612,6 +654,58 @@ mod tests {
             sides.right.map(|right| right.name),
             Some(Some("Bob".to_owned()))
         );
+    }
+
+    #[test]
+    fn a_name_addr_aor_is_read_as_its_uri_with_its_display_name_standing_in() {
+        let mut metadata = two_party();
+        metadata["participants"][1]["aor"] = serde_json::json!("\"Alice\" <sip:610@192.0.2.20>");
+        metadata["participants"][1]["name"] = serde_json::Value::Null;
+        let left = sides(&metadata).left.expect("alice is still the left side");
+        assert_eq!(left.aor, "sip:610@192.0.2.20");
+        assert_eq!(left.name.as_deref(), Some("Alice"));
+        // A name the client did give wins over the display name.
+        metadata["participants"][1]["name"] = serde_json::json!("Alice Smith");
+        assert_eq!(
+            sides(&metadata).left.and_then(|left| left.name).as_deref(),
+            Some("Alice Smith")
+        );
+    }
+
+    #[test]
+    fn a_participant_naming_nobody_is_not_a_side_and_is_left_out_of_what_is_shown() {
+        let mut metadata = two_party();
+        // Bob names nobody; Alice is unchanged, the positive control that the others are kept.
+        metadata["participants"][0]["aor"] = serde_json::json!("  ");
+        metadata["participants"][0]["name"] = serde_json::Value::Null;
+        let read = sides(&metadata);
+        assert_eq!(
+            read.left.map(|left| left.participant_id).as_deref(),
+            Some("p-a")
+        );
+        assert_eq!(read.right, None);
+        let shown = tidy(metadata);
+        assert_eq!(
+            shown["participants"],
+            serde_json::json!([
+                {"participant_id": "p-a", "aor": "sip:+15550100001@example.test", "name": "Alice"},
+            ])
+        );
+        // Everything else is as the client sent it.
+        assert_eq!(
+            shown["participant_stream"],
+            two_party()["participant_stream"]
+        );
+    }
+
+    #[test]
+    fn careful_metadata_is_shown_as_it_was_sent() {
+        let shown = tidy(two_party());
+        assert_eq!(
+            shown["participants"][0],
+            serde_json::json!({"participant_id": "p-b", "aor": "sip:+15550100002@example.test", "name": "Bob"})
+        );
+        assert_eq!(shown["streams"], two_party()["streams"]);
     }
 
     #[test]

@@ -11,6 +11,7 @@ import type { Recording, RecordingSource } from "../api/types";
 import { Empty, Topbar } from "../components/Page";
 import { toastError } from "../components/Toasts";
 import { ago, duration } from "../format";
+import { RECORDED_ELSEWHERE, callLine } from "../callLog";
 import {
   NO_FILTER,
   type RecordingFilter,
@@ -180,7 +181,11 @@ export function RecordingTable({
             <td>
               <span className="stack-tight" style={{ gap: 2 }}>
                 <span className="mono">
-                  {recording.call.caller_number} → {recording.call.called_number}
+                  {callLine(
+                    recording.call.caller_number ||
+                      (recording.source === "siprec" ? RECORDED_ELSEWHERE : "unknown"),
+                    recording.call.called_number,
+                  )}
                 </span>
                 {recording.call.caller_name ? <span className="faint">{recording.call.caller_name}</span> : null}
               </span>

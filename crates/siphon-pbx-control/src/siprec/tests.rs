@@ -494,6 +494,36 @@ async fn the_final_metadata_is_what_is_kept_not_what_was_offered() {
 }
 
 #[tokio::test]
+async fn a_participant_named_as_a_name_addr_still_gives_its_number_and_an_empty_one_is_skipped() {
+    // A recording client that writes `nameID aor` as a name-addr rather than the bare URI RFC 7865 asks for,
+    // and leaves its other participant with no address and no name. The empty one is not a side, so the
+    // number goes to the caller and the dialled side stays empty rather than an empty participant.
+    let world = world(record(), FakeHistory::default());
+    let control = FakeControl::default();
+    let mut sloppy = session_metadata();
+    sloppy["participants"] = serde_json::json!([
+        {"participant_id": "p-a", "aor": "", "name": null},
+        {"participant_id": "p-b", "aor": " \"Front desk\" <sip:610@192.0.2.20> ", "name": null},
+    ]);
+
+    session(
+        &world,
+        &control,
+        &["s-0.opus"],
+        in_directory(&["s-0.opus"]),
+        sloppy.clone(),
+    )
+    .await;
+
+    let call = world.history.calls.lock().unwrap()[0].clone();
+    assert_eq!(call.caller_number, "610");
+    assert_eq!(call.caller_name, "Front desk");
+    assert_eq!(call.dialled_number, "");
+    // What the client sent is what is kept; the reading is done when the call is shown.
+    assert_eq!(call.metadata, sloppy);
+}
+
+#[tokio::test]
 async fn a_file_reported_outside_the_sessions_directory_is_never_read() {
     let world = world(record(), FakeHistory::default());
     let control = FakeControl::default();

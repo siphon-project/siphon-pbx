@@ -20066,6 +20066,57 @@ async fn an_administrator_gives_a_shared_mailbox_to_members_and_takes_it_back() 
     test.finish().await.expect("cleanup");
 }
 
+/// A recording client that names a participant as a name-addr, and another not at all, is shown as a careful
+/// one would be: the call lists each named party by its bare address, takes a display name for a missing name,
+/// and leaves out the participant that named nobody. What was stored is the client's own metadata.
+#[tokio::test]
+async fn a_siprec_call_shows_its_participants_read_leniently() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let at: jiff::Timestamp = "2026-09-29T09:00:00Z".parse().expect("time");
+    siphon_pbx_core::calls::record_siprec(
+        &test.database,
+        &siphon_pbx_core::instances::NodeId::default(),
+        &siphon_pbx_core::calls::SiprecCall {
+            tenant,
+            sip_call_id: "sloppy@example.invalid".to_owned(),
+            caller_number: "610".to_owned(),
+            caller_name: "Front desk".to_owned(),
+            dialled_number: String::new(),
+            started_at: at,
+            ended_at: at
+                .checked_add(jiff::SignedDuration::from_secs(30))
+                .expect("time"),
+            recorded_parts: 0,
+            metadata: json!({
+                "session_id": "c2Vzc2lvbg==",
+                "participants": [
+                    {"participant_id": "p-a", "aor": "", "name": null},
+                    {"participant_id": "p-b", "aor": "\"Front desk\" <sip:610@192.0.2.20>", "name": null},
+                    {"participant_id": "p-c", "aor": "sip:611@192.0.2.20", "name": "Back office"},
+                ],
+                "streams": [],
+                "participant_stream": [],
+            }),
+        },
+    )
+    .await
+    .expect("record the recording session");
+    let reply = office
+        .get("/api/v1/calls?call_id=sloppy@example.invalid")
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(
+        reply.body[0]["siprec"]["participants"],
+        json!([
+            {"participant_id": "p-b", "aor": "sip:610@192.0.2.20", "name": "Front desk"},
+            {"participant_id": "p-c", "aor": "sip:611@192.0.2.20", "name": "Back office"},
+        ])
+    );
+    test.finish().await.expect("cleanup");
+}
+
 /// A member's call log as the web app reads it, pinned to `web/src/api/member-calls.fixture.json`: one call
 /// the member placed, and one that rang them in a group while a colleague answered, so the calling extension,
 /// the missed mark and a member's own legs all reach the client as the server emits them.

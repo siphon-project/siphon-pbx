@@ -25,6 +25,7 @@ import {
   missedByThem,
   outcomeSentence,
   outcomeView,
+  callLine,
   placedBy,
   stepLabel,
 } from "../callLog";
@@ -137,7 +138,7 @@ export function Calls({ member = false }: { member?: boolean }) {
                       <td>
                         <span className="stack-tight" style={{ gap: 2 }}>
                           <span className="mono">
-                            {placedBy(call)} → {call.dialled_number}
+                            {callLine(placedBy(call), call.dialled_number)}
                           </span>
                           {call.caller_name ? <span className="faint">{call.caller_name}</span> : null}
                         </span>
@@ -179,6 +180,8 @@ function OutcomePill({ call }: { call: CallRecord }) {
 
 /** The flow under the name it has now, and the version the call entered. */
 function FlowName({ call }: { call: CallRecord }) {
+  // A recording session another PBX sent ran no flow here.
+  if (call.origin === "siprec") return <span className="faint">none</span>;
   // A version-0 call with no flow entered no stored flow: it is an internal call to an extension,
   // rung directly by an auto-generated flow (which is not stored, so it has no name or version).
   if (call.flow_id === null && call.flow_version === 0) {
@@ -215,14 +218,14 @@ function CallDetail({
           {call.caller_name ? ` ${call.caller_name}` : ""}
         </dd>
         <dt>Dialled</dt>
-        <dd className="mono">{call.dialled_number}</dd>
+        <dd className="mono">{call.dialled_number || <span className="faint">not named</span>}</dd>
         {call.origin === "api" ? (
           <>
             <dt>Trunk</dt>
             <dd>{call.trunk_name ?? <span className="faint">none reached</span>}</dd>
           </>
         ) : null}
-        {member ? null : (
+        {member || call.origin === "siprec" ? null : (
           <>
             <dt>Flow</dt>
             <dd>

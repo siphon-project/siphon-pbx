@@ -68,6 +68,7 @@ pub mod mailboxes;
 pub mod message_waiting;
 pub mod migrate;
 pub mod multipart;
+pub mod name_addr;
 pub mod new_organisation_flow;
 pub mod numbers;
 pub mod ogg_opus;

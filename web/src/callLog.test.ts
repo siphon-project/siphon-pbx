@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { CallLeg, CallRecord, LegOutcome, RecordedTraceEntry } from "./api/types";
 import memberCalls from "./api/member-calls.fixture.json";
 import handedOver from "./api/handed-over-trace.fixture.json";
-import { botReportWords, callFacts, callLegs, callLength, endedByWords, callPath, flowVersionKey, legOutcome, missedByThem, outcomeSentence, outcomeView, placedBy, stepLabel } from "./callLog";
+import { RECORDED_ELSEWHERE, botReportWords, callFacts, callLine, callLegs, callLength, endedByWords, callPath, flowVersionKey, legOutcome, missedByThem, outcomeSentence, outcomeView, placedBy, stepLabel } from "./callLog";
 import type { Directory } from "./directory";
 import type { Flow } from "./flow/model";
 
@@ -455,6 +455,38 @@ describe("a member's call log", () => {
     expect(missedByThem(record())).toBe(false);
     expect(missedByThem(record({ missed: false }))).toBe(false);
     expect(placedBy(record({ caller_number: "" }))).toBe("unknown");
+  });
+});
+
+describe("a recording session another PBX sent", () => {
+  it("names its caller, or says it was recorded elsewhere rather than unknown", () => {
+    expect(placedBy(record({ origin: "siprec", caller_number: "610" }))).toBe("610");
+    expect(placedBy(record({ origin: "siprec", caller_number: "" }))).toBe(RECORDED_ELSEWHERE);
+  });
+
+  it("draws no arrow to a party nobody named, and keeps the arrow when one was", () => {
+    expect(callLine("610", "")).toBe("610");
+    expect(callLine("610", "611")).toBe("610 → 611");
+  });
+
+  it("shows a participant by whatever it named and skips one that named nothing", () => {
+    const session = record({
+      origin: "siprec",
+      siprec: {
+        session_id: "c2Vzc2lvbg==",
+        participants: [
+          { participant_id: "p-a", aor: "", name: null },
+          { participant_id: "p-b", aor: "sip:610@example.test", name: null },
+          { participant_id: "p-c", aor: "", name: "Front desk" },
+        ],
+        streams: [],
+        participant_stream: [],
+      },
+    });
+    expect(callFacts(session).filter((fact) => fact.label === "Participant")).toEqual([
+      { label: "Participant", value: "sip:610@example.test" },
+      { label: "Participant", value: "Front desk" },
+    ]);
   });
 });
 

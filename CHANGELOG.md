@@ -13,6 +13,13 @@ All notable changes to siphon-pbx are documented here. The format follows
   every TLS dialog, including the SIPREC server's 200 OK. A phone or a recording client that opens a new connection
   for its ACK or BYE reached nothing. The hop now advertises the advertised address on 5061, and the TLS end to end
   asserts the port the phone is handed.
+- **A SIPREC recording whose client wrote sloppy metadata is shown as a careful one would be.** A participant's
+  `aor` written as a name-addr (`"Name" <sip:...>`) rather than the bare URI RFC 7865 asks for now gives its number
+  and display name, and a participant with no address and no name is no longer a side or a row. A recording
+  session's call shows no flow (it ran none here), the calls and recordings lists drop the arrow when no dialled party
+  was named, and a session that named nobody with a number reads "recorded by another PBX" instead of "unknown".
+  Stored metadata is kept as the client sent it and read this way when shown, so sessions stored earlier are shown
+  the same way. The From of an incoming call and SIPREC participants now share one name-addr reading.
 
 ## [1.0.0] - 2026-12-01
 

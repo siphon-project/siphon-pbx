@@ -1000,7 +1000,8 @@ fn from_row(row: &tokio_postgres::Row) -> Result<Call> {
     let siprec = row
         .get::<_, Option<String>>(24)
         .map(|stored| parse_stored::<serde_json::Value>("SIPREC session metadata", &stored))
-        .transpose()?;
+        .transpose()?
+        .map(crate::siprec::tidy);
     let legal_hold = row
         .get::<_, Option<String>>(25)
         .map(|stored| {
