@@ -6,6 +6,8 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-02
+
 ### Fixed
 
 - **With TURN over TLS on, a new hostname gets its certificate.** The site that holds the on-demand certificate
