@@ -13839,7 +13839,7 @@ cp "$here/invite_contact_hung_up_uac.xml" "$work/scenarios/invite_contact_hung_u
 docker run --rm $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
   -sf /scenarios/invite_contact_hung_up_uac.xml -i "$stack_address" -p 5098 -mi "$stack_address" -mp 6098 \
-  -s "+15550123" -key request_uri "$number_contact" -cid_str "$number_call_id" -trace_msg \
+  -s "+15550123" -key request_uri "$number_contact" -cid_str "$number_call_id" \
   -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$number_call_id.log" 2>&1 || {
   tail -n 40 "$work/sipp-$number_call_id.log" >&2
   fail "the carrier's call to the REGISTER's Contact $number_contact did not complete"
