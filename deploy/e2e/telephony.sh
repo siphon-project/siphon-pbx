@@ -13835,6 +13835,7 @@ number_contact="$(grep -iE '^(Contact|m):.*<?sip:\+15550123@' <<<"$number_receiv
   sed -E 's/^[^:]+:[[:space:]]*<?//; s/[>[:space:]].*$//')"
 [ -n "$number_contact" ] || fail "no Contact with the registration number to call: $number_received"
 docker rm --force "$number_registrar" >/dev/null 2>&1 || true
+cp "$here/invite_contact_hung_up_uac.xml" "$work/scenarios/invite_contact_hung_up_uac.xml"
 docker run --rm $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
   -sf /scenarios/invite_contact_hung_up_uac.xml -i "$stack_address" -p 5098 -mi "$stack_address" -mp 6098 \
