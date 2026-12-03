@@ -92,6 +92,7 @@ pub mod recording_delivery;
 pub mod recording_delivery_apply;
 pub mod recording_upload;
 pub mod references;
+pub mod registration_user;
 pub mod registrations;
 pub mod remote_audio;
 pub mod retention;
