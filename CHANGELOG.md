@@ -6,6 +6,8 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.3] - 2026-12-03
+
 ### Added
 
 - **A trunk can register under a number of its own.** A carrier that answers a REGISTER with 404 because the
