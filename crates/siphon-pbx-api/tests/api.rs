@@ -43432,6 +43432,7 @@ async fn a_registration_number_is_the_aor_user_served_and_looked_up_and_the_user
         )
         .await;
     assert_eq!(found.status, StatusCode::OK, "{}", found.body);
+    assert!(found.body.get("contact_user").is_none(), "{}", found.body);
 
     let mut numbered = numbered_trunk("Carrier", Some(" +15550123 "));
     numbered["password"] = Value::Null;
@@ -43466,6 +43467,9 @@ async fn a_registration_number_is_the_aor_user_served_and_looked_up_and_the_user
     assert_eq!(by_number.status, StatusCode::OK, "{}", by_number.body);
     assert_eq!(by_number.body["aor"], "sip:+15550123@carrier.invalid");
     assert_eq!(by_number.body["username"], "office-pbx");
+    // The number is the Contact's user too, in the list and in the lookup.
+    assert_eq!(rows[0]["contact_user"], "+15550123");
+    assert_eq!(by_number.body["contact_user"], "+15550123");
     let by_username = server
         .fetch(
             &lookup_path("sip:office-pbx@carrier.invalid"),

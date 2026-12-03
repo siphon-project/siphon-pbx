@@ -863,6 +863,12 @@ struct RegistrantRow {
     /// has one, so every other row is exactly what it was before the field existed.
     #[serde(skip_serializing_if = "Option::is_none")]
     proxy: Option<String>,
+    /// The user part of the REGISTER's Contact: the trunk's registration number, so a call the carrier sends
+    /// to the Contact it was given arrives for the number a flow claims. siphon-sip keeps its own address,
+    /// transport and token. Written only for a trunk that has a number: without one the key is absent and
+    /// siphon-sip builds the Contact from the username, as before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    contact_user: Option<String>,
 }
 
 impl std::fmt::Debug for RegistrantRow {
@@ -879,6 +885,7 @@ impl std::fmt::Debug for RegistrantRow {
             .field("enabled", &self.enabled)
             .field("hold_secs", &self.hold_secs)
             .field("proxy", &self.proxy)
+            .field("contact_user", &self.contact_user)
             .finish()
     }
 }
@@ -973,7 +980,7 @@ pub async fn registrants(
 /// A trunk as the row siphon-sip reads: the one shape the list and the lookup both answer in.
 ///
 /// No `contact`: siphon-sip fills it with its own advertised address, as it did when these were written
-/// into its configuration file. No `gateway` either, at v1.11.1 a registrant row's `gateway` is parsed and
+/// into its configuration file; `contact_user` alone says whose user part it carries. No `gateway` either, at v1.11.1 a registrant row's `gateway` is parsed and
 /// then read by nothing. The gateway destination does not link back to this row either: it carries its own
 /// credential (see `GatewayRow`).
 fn registrant_row(trunk: trunks::RegisteringTrunk) -> RegistrantRow {
@@ -983,6 +990,7 @@ fn registrant_row(trunk: trunks::RegisteringTrunk) -> RegistrantRow {
             trunk.registration_user.as_deref(),
             &trunk.host,
         ),
+        contact_user: trunk.registration_user.clone(),
         registrar: format!("sip:{}", trunks::sip_authority(&trunk.host, trunk.port)),
         username: trunk.username,
         password: trunk.password,
@@ -1132,6 +1140,7 @@ mod tests {
             enabled: true,
             hold_secs: None,
             proxy: None,
+            contact_user: None,
         };
         let printed = format!("{row:?}");
         assert!(
@@ -1165,6 +1174,7 @@ mod tests {
                 enabled: true,
                 hold_secs: Some(25),
                 proxy: None,
+                contact_user: None,
             }],
         };
         let body = serde_json::to_string(&list).expect("a row of strings and numbers serialises");
@@ -1239,6 +1249,20 @@ mod tests {
             serde_json::to_value(registrant_row(registering_trunk(None))).expect("serialises");
         assert_eq!(row["aor"], "sip:office-pbx@carrier.invalid");
         assert_eq!(row["username"], "office-pbx");
+    }
+
+    /// The number is the REGISTER's Contact user too, so a call the carrier sends to that Contact arrives for the
+    /// number a flow claims; siphon-sip keeps its own address, transport and token.
+    #[test]
+    fn a_registrant_row_asks_for_the_registration_number_as_the_contact_user() {
+        let mut trunk = registering_trunk(None);
+        trunk.registration_user = Some("+15550123".to_owned());
+        let row = serde_json::to_value(registrant_row(trunk)).expect("serialises");
+        assert_eq!(row["contact_user"], "+15550123");
+        // The control: with no number the key is absent, and siphon-sip builds its Contact as before.
+        let row =
+            serde_json::to_value(registrant_row(registering_trunk(None))).expect("serialises");
+        assert!(row.get("contact_user").is_none(), "{row}");
     }
 
     /// The control beside it: with no proxy the key is not there at all, so a siphon-sip that predates the

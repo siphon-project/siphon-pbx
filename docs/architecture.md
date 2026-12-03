@@ -189,7 +189,10 @@ Every other package is answered `489 Bad Event`, with `Allow-Events` naming the 
   The address of record is what siphon-sip keys registrations on, so two trunks on one domain with the same
   effective user collide, as two with one username always did (nothing prevents it). Changing the number
   moves the credential to another address of record, so it needs the secrets authority a change of host does.
-  It does not change the Contact, which siphon-sip builds from the auth username.
+  The number is also served as the registrant row's `contact_user`, the user part of the REGISTER's Contact
+  (siphon-sip keeps its own address, transport and token), so a call the carrier sends to that Contact
+  arrives for the number and resolves to the flow that owns it (`flows::live_for_number`, which matches with
+  or without a leading `+`). A trunk without a number leaves the key out and the Contact is the username's.
 - siphon-sip reads secrets only literally or from its environment, so the **control token and the
   engine secret are in that file**. It is readable by root alone, on a volume only siphon-sip mounts.
 - **SIP credentials** live in siphon-pbx's Postgres. siphon-sip reads them for REGISTER through a
