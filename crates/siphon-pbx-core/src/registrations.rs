@@ -132,7 +132,7 @@ impl TrunkState {
 /// What siphon-sip reported about one outbound registration, by its AoR.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrunkReport {
-    /// The registration's AoR, which names the trunk by its username and carrier host.
+    /// The registration's AoR, which names the trunk by its registration number or username and its carrier host.
     pub aor: String,
     /// The settled state it is in, or `None` while an attempt is in flight.
     pub state: Option<TrunkState>,
@@ -463,8 +463,9 @@ pub async fn list_extensions(
     Ok(registrations)
 }
 
-/// The organisation and trunk a carrier registration belongs to, matched by the username and host of
-/// its address-of-record against the registering trunks. `None` when no registering trunk matches.
+/// The organisation and trunk a carrier registration belongs to, matched by the user and host of its
+/// address-of-record against the registering trunks: a trunk's user is its registration number if it has
+/// one, else its username ([`crate::trunks::registration_aor`]). `None` when no registering trunk matches.
 pub async fn trunk_for(
     database: &Database,
     username: &str,
@@ -474,7 +475,7 @@ pub async fn trunk_for(
     let rows = connection
         .query(
             "SELECT tenant_id::text, id::text FROM trunks
-             WHERE registers = true AND username = $1 AND host = $2",
+             WHERE registers = true AND coalesce(registration_user, username) = $1 AND host = $2",
             &[&username, &host.as_str()],
         )
         .await?;

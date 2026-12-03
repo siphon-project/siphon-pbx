@@ -21,6 +21,7 @@
   "realm": null,
   "registers": true,
   "registration_interval_secs": 3600,
+  "registration_user": null,
   "source_networks": [],
   "transport": "udp",
   "updated_at": "2026-12-01T10:00:00Z",

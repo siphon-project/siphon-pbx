@@ -128,7 +128,8 @@ trunk name in a path (`Main carrier` is `Main%20carrier`).
   "preferred_node": null,
   "outbound_via_owner": false,
   "carries_extensions": false,
-  "proxy": null
+  "proxy": null,
+  "registration_user": null
 }
 ```
 
@@ -161,6 +162,7 @@ may be left out.
 | `outbound_via_owner` | boolean | Optional, false. Only for a trunk that registers. |
 | `carries_extensions` | boolean | Optional, false. Not for an `inbound` trunk. |
 | `proxy` | string | Optional outbound proxy: a SIP URI such as `sip:sbc.example.com:5060;transport=udp` (`sips:` is TLS), no user part, no parameter but `transport`. Every request of the trunk is sent there while `host` stays the registrar and account domain, for a carrier whose domain has no DNS record. Resolved by A/AAAA, never SRV: with no port it goes to 5060 (5061 over TLS), so give a port when the carrier's is not that. Empty or null: none. Changing it on a trunk that holds a password needs `trunks:secrets`. |
+| `registration_user` | string | Optional registration number: the user part of the address of record the trunk registers under (`sip:<registration number>@<host>`, the To and From of its REGISTER), for a carrier that wants a phone number there while `username` is used only in the Digest `Authorization`. A SIP user part of at most 64 characters: letters, digits, ``-_.!~*'()&=+$,?/`` and `%HH` escapes (a leading `+` is fine); no `@`, `:`, `;` or whitespace. Empty or null: the `username` is the user part. Not for an `ip` trunk. Changing it on a trunk that holds a password needs `trunks:secrets`. |
 
 **The password.** A `digest` trunk needs one when it is created. On a change, a body with no `password` (or an
 empty one) keeps the stored password. A body with a `password` replaces it. A change to `ip` authentication clears

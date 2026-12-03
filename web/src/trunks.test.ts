@@ -2,6 +2,7 @@ import { createElement, type ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import trunkProxyFixture from "./api/trunk-proxy.fixture.json";
+import trunkRegistrationNumberFixture from "./api/trunk-registration-number.fixture.json";
 import type { Reading, Trunk, TrunkHealth, TrunkRegistration } from "./api/types";
 import { clearDirectory, emptyDirectory, refresh, useDirectory } from "./directory";
 import {
@@ -71,6 +72,7 @@ const storedRegistrar: Trunk = {
   carries_extensions: true,
   presented_number: null,
   proxy: null,
+  registration_user: null,
 };
 
 describe("a trunk form as settings", () => {
@@ -102,6 +104,7 @@ describe("a trunk form as settings", () => {
       outbound_via_owner: false,
       carries_extensions: false,
       proxy: null,
+      registration_user: null,
     });
   });
 
@@ -136,6 +139,37 @@ describe("a trunk form as settings", () => {
     expect(trunkForm(emitted).proxy).toBe("sip:other-sbc.example.com");
     expect(trunkSettings(trunkForm(emitted)).proxy).toBe("sip:other-sbc.example.com");
     expect(trunkSettings(trunkForm(emitted)).host).toBe("carrier.invalid");
+  });
+
+  it("sends the registration number trimmed, blank as none, only for a digest trunk, and keeps a stored one through an edit", () => {
+    expect(trunkSettings({ ...digestForm, registrationUser: " +15550123 " }).registration_user).toBe("+15550123");
+    // Blank is none: it is what puts the username back as the address of record's user.
+    expect(trunkSettings({ ...digestForm, registrationUser: "   " }).registration_user).toBeNull();
+    expect(trunkSettings(blankTrunkForm()).registration_user).toBeNull();
+    // A trunk known by its addresses does not register, and the server refuses a number on one.
+    expect(trunkSettings({ ...addressForm, registrationUser: "+15550123" }).registration_user).toBeNull();
+    const stored: Trunk = { ...storedRegistrar, registration_user: "+15550123" };
+    expect(trunkForm(stored).registrationUser).toBe("+15550123");
+    expect(trunkSettings(trunkForm(stored)).registration_user).toBe("+15550123");
+    expect(trunkForm(storedRegistrar).registrationUser).toBe("");
+  });
+
+  it("refuses a registration number the server would", () => {
+    expect(trunkProblems({ ...digestForm, registrationUser: "+15550123" }, null)).toEqual([]);
+    expect(trunkProblems({ ...digestForm, registrationUser: "" }, null)).toEqual([]);
+    for (const refused of ["5550123@carrier.invalid", "555:0123", "555;0123", "555 0123", "a%2", "7".repeat(65)]) {
+      const problems = trunkProblems({ ...digestForm, registrationUser: refused }, null);
+      expect(problems.some((problem) => problem.includes("registration number")), refused).toBe(true);
+    }
+  });
+
+  it("reads a trunk with a registration number as the server emitted it (api/trunk-registration-number.fixture.json) and sends it back", () => {
+    const emitted = trunkRegistrationNumberFixture as Trunk;
+    expect(emitted.registration_user).toBe("+15550124");
+    expect(emitted.username).toBe("office-pbx");
+    expect(trunkForm(emitted).registrationUser).toBe("+15550124");
+    expect(trunkSettings(trunkForm(emitted)).registration_user).toBe("+15550124");
+    expect(trunkSettings(trunkForm(emitted)).username).toBe("office-pbx");
   });
 
   it("sends calls out from the registering node only for a trunk that registers", () => {
@@ -228,6 +262,7 @@ describe("a stored trunk as a form", () => {
       outboundViaOwner: true,
       carriesExtensions: true,
       proxy: "",
+      registrationUser: "",
     });
   });
 
@@ -287,6 +322,7 @@ describe("a stored trunk as a form", () => {
       outbound_via_owner: true,
       carries_extensions: true,
       proxy: null,
+      registration_user: null,
     });
   });
 

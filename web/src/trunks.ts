@@ -191,6 +191,9 @@ export interface TrunkForm {
   carriesExtensions: boolean;
   /** An outbound proxy, a SIP URI; blank for none. */
   proxy: string;
+  /** The registration number, the user part of the address of record when it is not the username; blank for
+   *  none. */
+  registrationUser: string;
 }
 
 /** A host with a port after it: a name or an IPv4 address, or an IPv6 address in brackets. */
@@ -198,6 +201,11 @@ const HOST_WITH_PORT = /^([^\s:[\]]+|\[[^\]]*\]):\d+$/;
 /** What an outbound proxy looks like at a glance: a `sip:` or `sips:` URI with something after it. The server
  *  checks the host, the port and the transport. */
 const PROXY_SHAPE = /^sips?:\S+$/i;
+/** What a registration number may hold, as the server checks it: a SIP user part (RFC 3261 section 25.1) without
+ *  `;`, so `@`, `:`, `;`, spaces and anything outside the set are refused. */
+const REGISTRATION_USER_SHAPE = /^([A-Za-z0-9_.!~*'()&=+$,?/-]|%[0-9A-Fa-f]{2})+$/;
+/** The longest registration number the server takes. */
+const MAX_REGISTRATION_USER = 64;
 /** What a network looks like at a glance: address characters, then perhaps a prefix. Whether it is
  *  one is the server's to say. */
 const NETWORK_SHAPE = /^[0-9a-f.:]+(\/\d{1,3})?$/i;
@@ -223,6 +231,7 @@ export function blankTrunkForm(): TrunkForm {
     outboundViaOwner: false,
     carriesExtensions: false,
     proxy: "",
+    registrationUser: "",
   };
 }
 
@@ -250,6 +259,7 @@ export function trunkForm(trunk: Trunk): TrunkForm {
     outboundViaOwner: trunk.outbound_via_owner,
     carriesExtensions: trunk.carries_extensions,
     proxy: trunk.proxy ?? "",
+    registrationUser: trunk.registration_user ?? "",
   };
 }
 
@@ -324,6 +334,9 @@ export function trunkSettings(form: TrunkForm): TrunkSettings {
     carries_extensions: form.direction !== "inbound" && form.carriesExtensions,
     // Blank is none, which clears a proxy the trunk had.
     proxy: filled(form.proxy),
+    // Blank is none, which puts the username back as the address of record's user. A trunk known by its
+    // addresses does not register, and the server refuses a number on one.
+    registration_user: digest ? filled(form.registrationUser) : null,
   };
 }
 
@@ -338,6 +351,14 @@ export function trunkProblems(form: TrunkForm, stored: Trunk | null): string[] {
   const proxy = form.proxy.trim();
   if (proxy && !PROXY_SHAPE.test(proxy)) {
     problems.push("Give the outbound proxy as a SIP URI, such as sip:sbc.example.com:5060;transport=udp.");
+  }
+  const registrationUser = form.authentication === "digest" ? form.registrationUser.trim() : "";
+  if (registrationUser && !REGISTRATION_USER_SHAPE.test(registrationUser)) {
+    problems.push(
+      "The registration number is a SIP user part: letters, digits and -_.!~*'()&=+$,?/ (a leading + is fine), with no @, : or ; and no spaces.",
+    );
+  } else if (registrationUser.length > MAX_REGISTRATION_USER) {
+    problems.push(`The registration number may have at most ${MAX_REGISTRATION_USER} characters.`);
   }
   const port = wholeNumber(form.port);
   if (form.port.trim() && (port === null || port < 1 || port > 65_535)) {

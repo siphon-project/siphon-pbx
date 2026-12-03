@@ -1109,6 +1109,11 @@ export interface TrunkSettings {
    *  found by A/AAAA, never SRV, so a URI with no port is sent to 5060 (5061 over TLS). Null, empty or left out:
    *  requests go to the host. */
   proxy?: string | null;
+  /** The registration number: the user part of the address of record the trunk registers under
+   *  (`sip:<number>@<host>`), for a carrier that wants a phone number there while `username` is used only in the
+   *  Digest `Authorization`. A SIP user part of at most 64 characters, such as `+15550123`. Null, empty or left
+   *  out: the username is the user part. Digest trunks only. */
+  registration_user?: string | null;
 }
 
 /** A trunk as read back: whether it has a password, never the password. */
@@ -1152,6 +1157,9 @@ export interface Trunk {
   /** The outbound proxy the trunk's requests are sent to, as the server normalised it; null sends them to the
    *  host. */
   proxy: string | null;
+  /** The registration number the trunk registers under instead of its username; null registers under the
+   *  username. */
+  registration_user: string | null;
 }
 
 /** A number the organisation owns, or a block of consecutive numbers (`from` and `to` are the same for a single

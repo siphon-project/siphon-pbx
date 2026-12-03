@@ -9094,6 +9094,13 @@
               "null"
             ],
             "description": "The SIP URI every request of the trunk is sent to, such as sip:sbc.example.com:5060;transport=udp (sips: is TLS), while host stays the registrar and address-of-record domain. The proxy host is resolved by A/AAAA records, never SRV: a URI with no port is sent to 5060 (5061 over TLS), so give a port when the carrier's is not that. Null sends them to the host."
+          },
+          "registration_user": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The registration number: the user part of the address of record the trunk registers under (sip:<registration number>@<host>), when it is not the username. Null registers under the username."
           }
         },
         "required": [
@@ -9119,6 +9126,7 @@
           "realm",
           "registers",
           "registration_interval_secs",
+          "registration_user",
           "source_networks",
           "transport",
           "updated_at",
@@ -9240,6 +9248,13 @@
               "null"
             ],
             "description": "An outbound proxy: a SIP URI such as sip:sbc.example.com:5060;transport=udp (sips: is TLS), with no user part and no parameter but transport. Every request of the trunk is sent to it while host stays the registrar and address-of-record domain, for a carrier whose domain has no DNS record. The proxy host is resolved by A/AAAA records, never SRV: a URI with no port is sent to 5060 (5061 for sips: or transport=tls), so give a port when the carrier's is not that. Empty or null: requests go to the host."
+          },
+          "registration_user": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The registration number: the user part of the address of record the trunk registers under (sip:<registration number>@<host>, the To and From of its REGISTER), for a carrier that wants a phone number there while username is used only in the Digest Authorization. A SIP user part of at most 64 characters: letters, digits, -_.!~*'()&=+$,?/ and %HH escapes, so a leading + is fine; no @, :, ; or whitespace. Empty or null: the username is the user part. Only for a digest trunk. Changing it on a trunk that holds a password needs trunks:secrets."
           }
         },
         "required": [

@@ -978,7 +978,11 @@ pub async fn registrants(
 /// credential (see `GatewayRow`).
 fn registrant_row(trunk: trunks::RegisteringTrunk) -> RegistrantRow {
     RegistrantRow {
-        aor: trunks::registration_aor(&trunk.username, &trunk.host),
+        aor: trunks::registration_aor(
+            &trunk.username,
+            trunk.registration_user.as_deref(),
+            &trunk.host,
+        ),
         registrar: format!("sip:{}", trunks::sip_authority(&trunk.host, trunk.port)),
         username: trunk.username,
         password: trunk.password,
@@ -1005,8 +1009,9 @@ pub struct RegistrantLookupQuery {
 /// no longer serves, and needs that trunk's credential to do it.
 ///
 /// **The row is the list's own** ([`registrant_row`]), as exactly one object, not a list, and is matched on
-/// the AoR the list derives ([`siphon_pbx_core::trunks::registration_aor`]): `sip:username@host`, the
-/// host as stored (lower case), compared exactly. The same bearer token as the list, refused the same way.
+/// the AoR the list derives ([`siphon_pbx_core::trunks::registration_aor`]): `sip:user@host`, the user
+/// being the trunk's registration number if it has one and its username if not, the host as stored (lower
+/// case), compared exactly. The same bearer token as the list, refused the same way.
 ///
 /// **Whichever node owns the trunk, and whether or not it is still set to register**: what siphon-sip no
 /// longer serves is what it asks about. A trunk no longer set to register answers with `enabled: false`.
@@ -1186,6 +1191,7 @@ mod tests {
             interval_secs: 3600,
             contact_user: "0123456789abcdef0123456789abcdef".to_owned(),
             proxy: proxy.map(str::to_owned),
+            registration_user: None,
             registers: true,
             hold_secs: None,
         }
@@ -1218,6 +1224,21 @@ mod tests {
         assert_eq!(row["proxy"], "sip:sbc.example.com:5060;transport=udp");
         assert_eq!(row["registrar"], "sip:carrier.invalid");
         assert_eq!(row["aor"], "sip:office-pbx@carrier.invalid");
+    }
+
+    /// A registration number is the address-of-record's user; the Digest username stays the account's.
+    #[test]
+    fn a_registrant_row_registers_under_the_number_and_authenticates_as_the_username() {
+        let mut trunk = registering_trunk(None);
+        trunk.registration_user = Some("+15550123".to_owned());
+        let row = serde_json::to_value(registrant_row(trunk)).expect("serialises");
+        assert_eq!(row["aor"], "sip:+15550123@carrier.invalid");
+        assert_eq!(row["username"], "office-pbx");
+        // The control: with no number the username is the user part, as before.
+        let row =
+            serde_json::to_value(registrant_row(registering_trunk(None))).expect("serialises");
+        assert_eq!(row["aor"], "sip:office-pbx@carrier.invalid");
+        assert_eq!(row["username"], "office-pbx");
     }
 
     /// The control beside it: with no proxy the key is not there at all, so a siphon-sip that predates the

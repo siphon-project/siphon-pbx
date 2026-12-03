@@ -179,6 +179,17 @@ Every other package is answered `489 Bad Event`, with `Allow-Events` naming the 
   proxies are two groups and two registrations, never merged (siphon-sip fails over between them), but two
   that share a username as well as a domain share an address of record, which siphon-sip keys its
   registrations on, so give each of them its own account.
+- **A trunk may register under a number of its own** (`registration_user`, the console's "Registration number"):
+  the user part of the address of record, for a carrier that wants `sip:<number>@<registrar>` in the To and
+  From of the REGISTER while the account `username` is used only in the Digest `Authorization`. It is one
+  function, `registration_aor`, that forms the address (the number when set, else the username), so the
+  registrant row's `aor`, the by-address lookup siphon-sip uses to de-register a registration it holds but
+  no longer serves, and the match of a reported registration state back to its trunk cannot disagree. The
+  row's `username` stays the account's. It is a SIP user part, validated on write and by a CHECK constraint.
+  The address of record is what siphon-sip keys registrations on, so two trunks on one domain with the same
+  effective user collide, as two with one username always did (nothing prevents it). Changing the number
+  moves the credential to another address of record, so it needs the secrets authority a change of host does.
+  It does not change the Contact, which siphon-sip builds from the auth username.
 - siphon-sip reads secrets only literally or from its environment, so the **control token and the
   engine secret are in that file**. It is readable by root alone, on a volume only siphon-sip mounts.
 - **SIP credentials** live in siphon-pbx's Postgres. siphon-sip reads them for REGISTER through a

@@ -13747,6 +13747,67 @@ api_call DELETE "/trunks/$proxy_trunk" >/dev/null || fail "the trunk with a prox
 docker rm --force "$proxy_sbc" >/dev/null 2>&1 || true
 
 fi
+if step 2 "a trunk with a registration number registers as the number in the Request-URI's domain, To and From, and answers the challenge with its username"; then
+# The carrier keys its accounts by phone number: a REGISTER whose To and From carry the Digest username is
+# answered 404. The trunk's account is `office-pbx`, its registration number `+15550123` (a documentation
+# number), and its host `carrier.invalid`, a name nothing resolves (RFC 6761), so the SIPp registrar below,
+# the trunk's `proxy`, is the only place a request can go. What the registrar received is asserted line by
+# line, because a REGISTER that merely arrived would pass for one that still named the username.
+cp "$here/register_challenge_uas.xml" "$work/scenarios/register_challenge_uas.xml"
+mkdir -p "$work/number-registrar"
+rm -f "$work"/number-registrar/register_challenge_uas_*_messages.log
+cp "$here/register_challenge_uas.xml" "$work/number-registrar/register_challenge_uas.xml"
+# `-m 10` as the other carriers here: siphon-sip may probe the destination with an OPTIONS on this port, which
+# SIPp aborts a call instance for rather than answering.
+number_registrar="$(docker run --detach $(sipp_network) \
+  --volume "$work/number-registrar:/carrier" --workdir /carrier \
+  "$sipp_image" -sf /carrier/register_challenge_uas.xml \
+  -i "$stack_address" -p 5098 -mi "$stack_address" -mp 6098 -m 10 -timeout 180s -trace_msg)"
+number_trunk="$(api_call POST /trunks "$(jq -cn --arg proxy "sip:$stack_address:5098;transport=udp" '{
+  name: "Carrier that registers by number",
+  direction: "outbound",
+  host: "carrier.invalid",
+  transport: "udp",
+  authentication: "digest",
+  username: "office-pbx",
+  registration_user: "+15550123",
+  password: "carrier secret for the office",
+  realm: "carrier.invalid",
+  registers: true,
+  proxy: $proxy,
+  source_networks: []
+}')" | jq -r .id)"
+[ -n "$number_trunk" ] && [ "$number_trunk" != null ] || fail "the trunk with a registration number was not created"
+api_call GET "/trunks/$number_trunk" |
+  jq -e '.username == "office-pbx" and .registration_user == "+15550123"' >/dev/null ||
+  fail "the trunk was not stored with its username and its registration number"
+# Both REGISTERs reach the registrar: the one it challenges and the authorised retry.
+number_received=""
+for _ in $(seq 60); do
+  number_received="$(cat "$work"/number-registrar/register_challenge_uas_*_messages.log 2>/dev/null | tr -d '\r' || true)"
+  [ "$(grep -c '^REGISTER ' <<<"$number_received")" -ge 2 ] && break
+  sleep 2
+done
+[ "$(grep -c '^REGISTER ' <<<"$number_received")" -ge 2 ] || {
+  docker logs "$number_registrar" 2>&1 | tail -n 20 >&2 || true
+  compose logs --no-color siphon-sip | tail -n 30 >&2 || true
+  fail "the REGISTER was not retried with credentials after the registrar's 401: $number_received"
+}
+grep -q '^REGISTER sip:carrier.invalid' <<<"$number_received" ||
+  fail "the REGISTER's Request-URI is not the registrar domain: $number_received"
+grep -qiE '^(To|t):.*sip:\+15550123@carrier.invalid' <<<"$number_received" ||
+  fail "the REGISTER's To does not carry the registration number: $number_received"
+grep -qiE '^(From|f):.*sip:\+15550123@carrier.invalid' <<<"$number_received" ||
+  fail "the REGISTER's From does not carry the registration number: $number_received"
+! grep -qiE '^(To|t|From|f):.*sip:office-pbx@carrier.invalid' <<<"$number_received" ||
+  fail "a REGISTER still names the username in its To or From: $number_received"
+grep -qiE '^Authorization:.*username="office-pbx"' <<<"$number_received" ||
+  fail "the retried REGISTER's Authorization does not carry the account username: $number_received"
+printf '   (the REGISTER named the number in To and From, and the Authorization answered as the username)\n'
+api_call DELETE "/trunks/$number_trunk" >/dev/null || fail "the trunk with a registration number could not be removed"
+docker rm --force "$number_registrar" >/dev/null 2>&1 || true
+
+fi
 if step 2 "a trunk's health is what siphon-sip's OPTIONS probes see: healthy while its carrier answers, down once it stops"; then
 # One trunk, both halves. The carrier answers every probe, so the health endpoint reads the trunk healthy;
 # the same carrier is then removed and the same trunk must go down, after siphon-sip has missed

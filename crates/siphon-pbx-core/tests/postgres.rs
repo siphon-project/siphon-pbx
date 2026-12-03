@@ -1833,7 +1833,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
             89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
             108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
-            125, 126, 127, 128, 129, 130,
+            125, 126, 127, 128, 129, 130, 131,
         ]
     );
     drop(connection);
@@ -3905,7 +3905,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
                 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
                 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123,
-                124, 125, 126, 127, 128, 129, 130,
+                124, 125, 126, 127, 128, 129, 130, 131,
             ]
         );
     }
@@ -4385,17 +4385,20 @@ async fn publish_claiming(
             .await
             .expect("the column the directory reads");
     }
-    // The same for the trunk's proxy (migration 0130), which every read of a trunk selects.
-    database
-        .get()
-        .await
-        .expect("connection")
-        .execute(
-            "ALTER TABLE trunks ADD COLUMN IF NOT EXISTS proxy text",
-            &[],
-        )
-        .await
-        .expect("the trunk column the directory reads");
+    // The same for the trunk's proxy and registration number (migrations 0130 and 0131), which every read of
+    // a trunk selects.
+    for column in ["proxy", "registration_user"] {
+        database
+            .get()
+            .await
+            .expect("connection")
+            .execute(
+                &format!("ALTER TABLE trunks ADD COLUMN IF NOT EXISTS {column} text"),
+                &[],
+            )
+            .await
+            .expect("the trunk column the directory reads");
+    }
     let seen = directory::load(database, tenant, now())
         .await
         .expect("directory");
@@ -12974,6 +12977,7 @@ fn ip_trunk(name: &str, networks: &[&str]) -> TrunkSettings {
         outbound_via_owner: false,
         carries_extensions: false,
         proxy: None,
+        registration_user: None,
         name: name.to_owned(),
         direction: Direction::Both,
         host: "sip.example.com".to_owned(),
@@ -32612,7 +32616,7 @@ async fn a_trunks_proxy_is_stored_normalised_read_back_served_and_cleared() {
     );
 
     // What siphon-sip is served: the registering trunk and the outbound one, both with the proxy.
-    let aor = trunks::registration_aor("office@pbx.example.com", "carrier.invalid");
+    let aor = trunks::registration_aor("office@pbx.example.com", None, "carrier.invalid");
     let registering = trunks::registering_by_aor(database, &key, &aor)
         .await
         .expect("lookup")
@@ -32694,6 +32698,237 @@ async fn a_trunks_proxy_is_stored_normalised_read_back_served_and_cleared() {
         "an empty proxy is refused by the database"
     );
     drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_trunk_with_a_registration_number_is_found_by_that_aor_and_not_by_its_username() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([9; 32]);
+    let settings = |registration_user: Option<&str>| TrunkSettings {
+        host: "carrier.invalid".to_owned(),
+        username: Some("office-pbx".to_owned()),
+        registration_user: registration_user.map(str::to_owned),
+        ..digest_trunk("Carrier", Some("carrier secret"))
+    };
+
+    // The control: a trunk with no registration number registers under its username, stored as NULL.
+    let plain = trunks::create(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        Some(&key),
+        &settings(None),
+    )
+    .await
+    .expect("a trunk with no registration number");
+    assert_eq!(plain.registration_user, None);
+    let by_username = trunks::registering_by_aor(
+        database,
+        &key,
+        &trunks::registration_aor("office-pbx", None, "carrier.invalid"),
+    )
+    .await
+    .expect("lookup")
+    .expect("a trunk with no number is found by sip:username@host");
+    assert_eq!(by_username.id, plain.id);
+
+    let numbered = trunks::update(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        Some(&key),
+        &plain.id,
+        &settings(Some(" +15550123 ")),
+    )
+    .await
+    .expect("a registration number");
+    assert_eq!(numbered.registration_user.as_deref(), Some("+15550123"));
+    let listed = trunks::list(database, &tenant).await.expect("list");
+    assert_eq!(listed[0].registration_user.as_deref(), Some("+15550123"));
+
+    // Positive control beside the negative: the number finds the trunk, the username no longer does, and
+    // the Digest username served is still the account's.
+    let found = trunks::registering_by_aor(database, &key, "sip:+15550123@carrier.invalid")
+        .await
+        .expect("lookup")
+        .expect("found by sip:number@host");
+    assert_eq!(found.id, plain.id);
+    assert_eq!(found.username, "office-pbx");
+    assert_eq!(found.registration_user.as_deref(), Some("+15550123"));
+    assert!(
+        trunks::registering_by_aor(database, &key, "sip:office-pbx@carrier.invalid")
+            .await
+            .expect("lookup")
+            .is_none(),
+        "the username is not the address-of-record any more"
+    );
+
+    // The registrations siphon-sip reports are matched the same way.
+    let host = Hostname::parse("carrier.invalid").expect("host");
+    assert_eq!(
+        registrations::trunk_for(database, "+15550123", &host)
+            .await
+            .expect("trunk_for"),
+        Some((tenant.clone(), plain.id.clone()))
+    );
+    assert_eq!(
+        registrations::trunk_for(database, "office-pbx", &host)
+            .await
+            .expect("trunk_for"),
+        None
+    );
+
+    // Refused when it is not a SIP user part, with the trunk left as it was; blank clears it.
+    for refused in ["a@b", "a:b", "a;b", "a b", "a%zz"] {
+        assert!(
+            matches!(
+                trunks::update(
+                    database,
+                    by,
+                    SecretAuthority::Granted,
+                    &tenant,
+                    Some(&key),
+                    &plain.id,
+                    &settings(Some(refused)),
+                )
+                .await,
+                Err(Error::Invalid(_))
+            ),
+            "{refused}"
+        );
+    }
+    assert_eq!(
+        trunks::get(database, &tenant, &plain.id)
+            .await
+            .expect("get")
+            .registration_user
+            .as_deref(),
+        Some("+15550123")
+    );
+    // A trunk by IP address does not register, so it has no number.
+    assert!(matches!(
+        trunks::create(
+            database,
+            by,
+            SecretAuthority::Granted,
+            &tenant,
+            None,
+            &TrunkSettings {
+                registration_user: Some("+15550123".to_owned()),
+                ..ip_trunk("By address", &["198.51.100.7"])
+            },
+        )
+        .await,
+        Err(Error::Invalid(_))
+    ));
+    let cleared = trunks::update(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        Some(&key),
+        &plain.id,
+        &settings(Some("  ")),
+    )
+    .await
+    .expect("cleared");
+    assert_eq!(cleared.registration_user, None, "a blank number is none");
+
+    // The database holds the rule too.
+    let connection = test.database.get().await.expect("connection");
+    for refused in ["", "a@b", "a;b", "a b", "a%2", "é"] {
+        assert!(
+            connection
+                .execute(
+                    "UPDATE trunks SET registration_user = $2 WHERE id = $1::text::uuid",
+                    &[&plain.id.as_str(), &refused],
+                )
+                .await
+                .is_err(),
+            "{refused:?} is refused by the database"
+        );
+    }
+    assert!(
+        connection
+            .execute(
+                "UPDATE trunks SET registration_user = '+15550123' WHERE id = $1::text::uuid",
+                &[&plain.id.as_str()],
+            )
+            .await
+            .is_ok(),
+        "positive control: a number the database accepts"
+    );
+    drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn changing_a_trunks_registration_number_needs_the_secrets_scope() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([9; 32]);
+    let without = SecretAuthority::WithoutTheScope("trunks:secrets");
+    let settings = |registration_user: Option<&str>| TrunkSettings {
+        host: "carrier.invalid".to_owned(),
+        username: Some("office-pbx".to_owned()),
+        registration_user: registration_user.map(str::to_owned),
+        ..digest_trunk("Carrier", Some("carrier secret"))
+    };
+    let trunk = trunks::create(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        Some(&key),
+        &settings(None),
+    )
+    .await
+    .expect("trunk");
+    // The password is left out, so it is kept; only the number moves.
+    let keeping = |registration_user: Option<&str>| TrunkSettings {
+        password: None,
+        ..settings(registration_user)
+    };
+    // Control: the same write without a change goes through.
+    trunks::update(
+        database,
+        by,
+        without,
+        &tenant,
+        Some(&key),
+        &trunk.id,
+        &keeping(None),
+    )
+    .await
+    .expect("an unchanged trunk is not a change to the secret");
+    assert!(matches!(
+        trunks::update(
+            database,
+            by,
+            without,
+            &tenant,
+            Some(&key),
+            &trunk.id,
+            &keeping(Some("+15550123")),
+        )
+        .await,
+        Err(Error::NeedsSecretScope("trunks:secrets"))
+    ));
+    assert_eq!(
+        trunks::get(database, &tenant, &trunk.id)
+            .await
+            .expect("get")
+            .registration_user,
+        None
+    );
     test.finish().await.expect("cleanup");
 }
 
@@ -42006,7 +42241,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
         report.applied,
         vec![
             105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
-            122, 123, 124, 125, 126, 127, 128, 129, 130,
+            122, 123, 124, 125, 126, 127, 128, 129, 130, 131,
         ]
     );
     drop(connection);
@@ -42408,7 +42643,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
         report.applied,
         vec![
             106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
-            123, 124, 125, 126, 127, 128, 129, 130
+            123, 124, 125, 126, 127, 128, 129, 130, 131
         ]
     );
     assert_eq!(report.schema_version, latest_version());

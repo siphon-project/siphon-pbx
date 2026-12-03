@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  A carrier's registrar taking a trunk's REGISTER: the first is challenged with 401 (Digest), the retry that
+  carries an Authorization is answered 200.
+
+  The trunk this serves registers under a registration number that is not its Digest username, and its host
+  resolves nowhere, so a request reaches this process only through the trunk's outbound proxy. telephony.sh
+  reads the request lines and headers SIPp logs (`-trace_msg`) and asserts that the Request-URI is the
+  registrar domain, that To and From carry the registration number, and that the Authorization's username is
+  the account's: the three things a registrar that keys accounts by number needs to see.
+-->
+<scenario name="Registrar challenges a REGISTER then accepts the authorised retry">
+
+  <recv request="REGISTER" timeout="120000" />
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 401 Unauthorized
+[last_Via:]
+[last_From:]
+[last_To:];tag=registrar[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+WWW-Authenticate: Digest realm="carrier.invalid", nonce="6f1c9a52d0e84b37a1c5f2e90b7d3a44", algorithm=MD5
+User-Agent: siphon-pbx-e2e-registrar
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv request="REGISTER" timeout="30000" />
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:];tag=registrar[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:office-pbx@[local_ip]:[local_port]>;expires=3600
+Expires: 3600
+User-Agent: siphon-pbx-e2e-registrar
+Content-Length: 0
+
+]]>
+  </send>
+
+</scenario>

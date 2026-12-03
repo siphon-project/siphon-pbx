@@ -499,6 +499,12 @@ function TrunkDetail({
               <dd>Digest</dd>
               <dt>Username</dt>
               <dd className="mono">{trunk.username}</dd>
+              {trunk.registration_user ? (
+                <>
+                  <dt>Registration number</dt>
+                  <dd className="mono">{trunk.registration_user}</dd>
+                </>
+              ) : null}
               {trunk.realm ? (
                 <>
                   <dt>Realm</dt>
@@ -528,7 +534,7 @@ function TrunkDetail({
             <dl className="review">
               <dt>Address of record</dt>
               <dd className="mono">
-                sip:{trunk.username}@{trunk.host}
+                sip:{trunk.registration_user ?? trunk.username}@{trunk.host}
               </dd>
               <dt>Renews</dt>
               <dd>{renewedEvery(trunk.registration_interval_secs)}</dd>
@@ -852,6 +858,23 @@ function TrunkEditor({ stored, onSaved, onClose }: { stored: Trunk | null; onSav
                   />
                 </Field>
               </div>
+              <Field
+                label={
+                  <>
+                    Registration number <span className="faint">optional</span>
+                  </>
+                }
+                hint="The number the carrier registers this trunk as, when it differs from the username."
+              >
+                <input
+                  className="input mono"
+                  value={form.registrationUser}
+                  onChange={(event) => update({ registrationUser: event.target.value })}
+                  placeholder="+15550123"
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+              </Field>
               <Field
                 label={
                   <>

@@ -43394,3 +43394,229 @@ async fn an_operator_sets_a_trunks_proxy_by_name_and_it_is_the_shape_the_web_app
     );
     test.finish().await.expect("cleanup");
 }
+
+// ── a trunk's registration number ────────────────────────────────────────────────────────────────────
+
+/// A registering trunk with a registration number: the account `office-pbx` registers as `+15550123`.
+fn numbered_trunk(name: &str, registration_user: Option<&str>) -> Value {
+    let mut trunk = proxied_trunk(name, "office-pbx", None);
+    if let Some(registration_user) = registration_user {
+        trunk["registration_user"] = json!(registration_user);
+    }
+    trunk
+}
+
+/// The number is the user of the address-of-record siphon-sip is served and finds the trunk by, while the
+/// Digest username served is still the account's; a username-only address finds nothing once there is a
+/// number, and a blank number puts the username back.
+#[tokio::test]
+async fn a_registration_number_is_the_aor_user_served_and_looked_up_and_the_username_stays_the_account()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_, mut office) = onboard(&test).await;
+
+    let plain = office
+        .json("POST", "/api/v1/trunks", numbered_trunk("Carrier", None))
+        .await;
+    assert_eq!(plain.status, StatusCode::CREATED, "{}", plain.body);
+    assert_eq!(plain.body["registration_user"], Value::Null);
+    let id = plain.body["id"].as_str().expect("id").to_owned();
+
+    let mut server = office.with_registration_token("t0ken");
+    // The control: with no number the username is the address-of-record's user.
+    let found = server
+        .fetch(
+            &lookup_path("sip:office-pbx@carrier.invalid"),
+            Some("t0ken"),
+            false,
+        )
+        .await;
+    assert_eq!(found.status, StatusCode::OK, "{}", found.body);
+
+    let mut numbered = numbered_trunk("Carrier", Some(" +15550123 "));
+    numbered["password"] = Value::Null;
+    let updated = office
+        .json("PUT", &format!("/api/v1/trunks/{id}"), numbered)
+        .await;
+    assert_eq!(updated.status, StatusCode::OK, "{}", updated.body);
+    assert_eq!(updated.body["registration_user"], "+15550123");
+    assert_eq!(updated.body["username"], "office-pbx");
+    let read = office.get(&format!("/api/v1/trunks/{id}")).await;
+    assert_eq!(read.body, updated.body);
+
+    let mut server = office.with_registration_token("t0ken");
+    server.beat_for_trunks().await;
+    let registrants = server
+        .fetch("/internal/registrants", Some("t0ken"), false)
+        .await;
+    assert_eq!(registrants.status, StatusCode::OK, "{}", registrants.body);
+    let rows = registrants.body["registrants"].as_array().expect("rows");
+    assert_eq!(rows.len(), 1, "{}", registrants.body);
+    assert_eq!(rows[0]["aor"], "sip:+15550123@carrier.invalid");
+    assert_eq!(rows[0]["username"], "office-pbx");
+    assert_eq!(rows[0]["registrar"], "sip:carrier.invalid");
+
+    let by_number = server
+        .fetch(
+            &lookup_path("sip:+15550123@carrier.invalid"),
+            Some("t0ken"),
+            false,
+        )
+        .await;
+    assert_eq!(by_number.status, StatusCode::OK, "{}", by_number.body);
+    assert_eq!(by_number.body["aor"], "sip:+15550123@carrier.invalid");
+    assert_eq!(by_number.body["username"], "office-pbx");
+    let by_username = server
+        .fetch(
+            &lookup_path("sip:office-pbx@carrier.invalid"),
+            Some("t0ken"),
+            false,
+        )
+        .await;
+    assert_eq!(
+        by_username.status,
+        StatusCode::NOT_FOUND,
+        "{}",
+        by_username.body
+    );
+
+    // Blank puts the username back.
+    let mut cleared = numbered_trunk("Carrier", Some(""));
+    cleared["password"] = Value::Null;
+    let cleared = office
+        .json("PUT", &format!("/api/v1/trunks/{id}"), cleared)
+        .await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
+    assert_eq!(cleared.body["registration_user"], Value::Null);
+    test.finish().await.expect("cleanup");
+}
+
+/// Each way a registration number can be wrong is a `422 invalid` saying why, and the same trunk without it
+/// is accepted: the refusal is the number's, not the trunk's.
+#[tokio::test]
+async fn a_malformed_registration_number_is_refused_and_the_same_trunk_without_it_is_not() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_, mut office) = onboard(&test).await;
+    for (number, fragment) in [
+        ("5550123@carrier.invalid", "'@'"),
+        ("555:0123", "':'"),
+        ("555;0123", "';'"),
+        ("555 0123", "spaces"),
+        ("555\"0123", "use letters, digits"),
+        ("%zz", "use letters, digits"),
+        (&"7".repeat(65), "at most 64"),
+    ] {
+        let refused = office
+            .json(
+                "POST",
+                "/api/v1/trunks",
+                numbered_trunk("Carrier", Some(number)),
+            )
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{number}: {}",
+            refused.body
+        );
+        assert_eq!(error_code(&refused), "invalid");
+        let message = refused.body["error"]["message"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(message.contains(fragment), "{number}: {message}");
+    }
+    let listed = office.get("/api/v1/trunks").await;
+    assert_eq!(
+        listed.body.as_array().map(Vec::len),
+        Some(0),
+        "nothing was created"
+    );
+    for accepted in ["+15550123", "15550123", "0031.20-555_01"] {
+        let created = office
+            .json(
+                "POST",
+                "/api/v1/trunks",
+                numbered_trunk(&format!("Carrier {accepted}"), Some(accepted)),
+            )
+            .await;
+        assert_eq!(
+            created.status,
+            StatusCode::CREATED,
+            "{accepted}: {}",
+            created.body
+        );
+        assert_eq!(created.body["registration_user"], accepted);
+    }
+    test.finish().await.expect("cleanup");
+}
+
+/// An operator token with `trunks:write` sets the number by name, a trunk that holds a password is changed
+/// to another number only with the secrets scope (the password is presented for another address), and the
+/// pinned shape is the one the web app reads (`web/src/api/trunk-registration-number.fixture.json`).
+/// Regenerate with SIPHON_PBX_WRITE_FIXTURES=1.
+#[tokio::test]
+async fn an_operator_sets_a_trunks_registration_number_by_name_and_it_is_the_shape_the_web_app_reads()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (secrets, _) = operator_token(
+        &mut operator,
+        "Trunk provisioner",
+        &["trunks:write", "trunks:secrets"],
+    )
+    .await;
+    let (writer, _) = operator_token(&mut operator, "Trunk writer", &["trunks:write"]).await;
+    let by_name = trunk_by_name(&id, "Carrier");
+
+    let created = operator
+        .as_a_program(
+            "PUT",
+            &by_name,
+            &secrets,
+            Some(numbered_trunk("Carrier", Some("+15550123"))),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.body["registration_user"], "+15550123");
+    assert_eq!(created.body["username"], "office-pbx");
+
+    // Another number moves the password to another address, so it needs the secrets scope; the control
+    // is the same body from the token that has it, and the same body again from the weaker token changes
+    // nothing it may not.
+    let mut moved = numbered_trunk("Carrier", Some("+15550124"));
+    moved["password"] = Value::Null;
+    let refused = operator
+        .as_a_program("PUT", &by_name, &writer, Some(moved.clone()))
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    let mut same = numbered_trunk("Carrier", Some("+15550123"));
+    same["password"] = Value::Null;
+    let unchanged = operator
+        .as_a_program("PUT", &by_name, &writer, Some(same))
+        .await;
+    assert_eq!(unchanged.status, StatusCode::OK, "{}", unchanged.body);
+    let allowed = operator
+        .as_a_program("PUT", &by_name, &secrets, Some(moved))
+        .await;
+    assert_eq!(allowed.status, StatusCode::OK, "{}", allowed.body);
+    assert_eq!(allowed.body["registration_user"], "+15550124");
+
+    let mut shape = allowed.body.clone();
+    shape["id"] = json!("00000000-0000-4000-8000-000000000001");
+    shape["contact_user"] = json!("00000000000040008000000000000001");
+    shape["created_at"] = json!("2026-12-01T10:00:00Z");
+    shape["updated_at"] = json!("2026-12-01T10:00:00Z");
+    let expected = format!("{}\n", serde_json::to_string_pretty(&shape).expect("json"));
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api/trunk-registration-number.fixture.json");
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "web/src/api/trunk-registration-number.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+    );
+    test.finish().await.expect("cleanup");
+}
