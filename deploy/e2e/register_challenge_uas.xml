@@ -11,13 +11,9 @@
   registrar domain, that To and From carry the registration number, and that the Authorization's username is
   the account's: the three things a registrar that keys accounts by number needs to see.
 
-  Then the carrier dials the number it registered. The retried REGISTER's Contact is captured, and it has to
-  be the registration number's (`check_it`: a Contact that still carries the username fails the call here as
-  well as in telephony.sh), and a call is placed to exactly that URI, as a carrier delivering a call to the
-  Contact it was given would. It goes to siphon-sip's listener (`-rsa`), the address the Contact names, and the
-  flow that owns the number answers, plays and hangs up.
-
-    -key invite_call_id <id>  the Call-ID of the call to the Contact, so the test can look the call up.
+  The retried REGISTER's Contact must carry the registration number as its user (`check_it`: a Contact that
+  still carries the username fails the call here as well as in telephony.sh), and the 200 binds exactly that
+  Contact, as a registrar does. telephony.sh then calls it with invite_contact_hung_up_uac.xml.
 -->
 <scenario name="Registrar challenges a REGISTER then accepts the authorised retry">
 
@@ -54,72 +50,9 @@ SIP/2.0 200 OK
 [last_To:];tag=registrar[call_number]
 [last_Call-ID:]
 [last_CSeq:]
-Contact: <sip:office-pbx@[local_ip]:[local_port]>;expires=3600
+Contact: <[$contact]>;expires=3600
 Expires: 3600
 User-Agent: siphon-pbx-e2e-registrar
-Content-Length: 0
-
-]]>
-  </send>
-
-  <!-- The call to the Contact. Its own Call-ID: the REGISTER's belongs to the registration. -->
-  <send retrans="500">
-    <![CDATA[
-
-INVITE [$contact] SIP/2.0
-Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
-From: "Test Carrier" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
-To: <[$contact]>
-Call-ID: [$invite_call_id]
-CSeq: 1 INVITE
-Contact: <sip:+15550142@[local_ip]:[local_port];transport=[transport]>
-Max-Forwards: 70
-User-Agent: siphon-pbx-e2e-registrar
-Content-Type: application/sdp
-Content-Length: [len]
-
-v=0
-o=carrier 53655765 2353687637 IN IP[local_ip_type] [local_ip]
-s=-
-c=IN IP[media_ip_type] [media_ip]
-t=0 0
-m=audio [media_port] RTP/AVP 0
-a=rtpmap:0 PCMU/8000
-]]>
-  </send>
-
-  <recv response="100" optional="true" />
-  <recv response="180" optional="true" />
-
-  <recv response="200" rtd="true" />
-
-  <send>
-    <![CDATA[
-
-ACK [$contact] SIP/2.0
-[last_Via:]
-From: "Test Carrier" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
-To: <[$contact]>[peer_tag_param]
-Call-ID: [$invite_call_id]
-CSeq: 1 ACK
-Max-Forwards: 70
-Content-Length: 0
-
-]]>
-  </send>
-
-  <!-- The flow plays its announcement and hangs up. -->
-  <recv request="BYE" timeout="30000" />
-
-  <send>
-    <![CDATA[
-
-SIP/2.0 200 OK
-[last_Via:]
-[last_From:]
-[last_To:]
-[last_Call-ID:]
-[last_CSeq:]
 Content-Length: 0
 
 ]]>
