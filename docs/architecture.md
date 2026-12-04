@@ -2946,6 +2946,21 @@ organisation's, listed, played and delivered exactly as a call a flow recorded.
   organisation's own access rules, as for a call. **An empty list refuses every session.** A domain nobody has is
   refused 404 and everything else 403, before the 200 and with nothing anchored. The source is the client's own
   address, the PROXY-protocol one on the TLS hop.
+- **Sent to the PBX's address, by participant number.** When no organisation has the host (an address, or a
+  name nobody has), `siphon_pbx_core::siprec::attribute` reads every participant of the offer's initial
+  `recording_session` (the `aor` of each, `sip:`, `sips:` or `tel:`), takes the user part canonicalised as
+  `flows::canonical_number` does, and finds the organisation that owns it (`numbers::owner`, a number or a
+  block). Each such organisation is asked the same questions as one named by its domain
+  (`siprec::refusal_of`, then the country and network rules and its access rules), and the session is taken
+  for **every** one that qualifies; one that does not is left out and logged at info. Nobody qualifying is 404
+  when no participant number belonged to an organisation and 403 when some did, always before the 200. The
+  decision is made at the INVITE from the initial metadata, which siphon-sip carries in the offer; later
+  metadata is never waited for. A session taken for several organisations is one session, recorded once and
+  imported once per organisation: a call of its own, a stored copy under a key that includes the organisation,
+  and its own "Recorded by" with the number that selected it (`calls.siprec_selected_by`). The organisations
+  and their numbers are kept on the channel (`siphon_pbx_siprec_recipients`, beside the first organisation in
+  the earlier `siphon_pbx_siprec_tenant`), so a restart finishes the session for all of them and a session an
+  earlier release took for one organisation resumes from the older variable alone.
 - **Who may change it.** The operator sets an organisation's switch and networks
   (`/api/v1/operator/organisations/{id}/siprec`, also with an `organisations:write` token) whatever else;
   organisations manage their own (`/api/v1/siprec`) only while `/api/v1/operator/siprec` allows it, off by

@@ -20154,6 +20154,7 @@ async fn a_siprec_call_shows_its_participants_read_leniently() {
                 .expect("time"),
             recorded_parts: 0,
             source: None,
+            selected_by: None,
             metadata: json!({
                 "session_id": "c2Vzc2lvbg==",
                 "participants": [
@@ -20197,9 +20198,13 @@ async fn a_siprec_call_and_its_recording_show_the_address_that_sent_it() {
         "streams": [],
         "participant_stream": [],
     });
-    for (sip_call_id, source) in [
-        ("with-source@example.invalid", Some("192.0.2.20")),
-        ("older@example.invalid", None),
+    for (sip_call_id, source, selected_by) in [
+        (
+            "with-source@example.invalid",
+            Some("192.0.2.20"),
+            Some("+15550100001"),
+        ),
+        ("older@example.invalid", None, None),
     ] {
         let call_id = siphon_pbx_core::calls::record_siprec(
             &test.database,
@@ -20214,6 +20219,7 @@ async fn a_siprec_call_and_its_recording_show_the_address_that_sent_it() {
                 ended_at: at + jiff::SignedDuration::from_secs(30),
                 recorded_parts: 1,
                 source: source.map(|source| source.parse().expect("address")),
+                selected_by: selected_by.map(str::to_owned),
                 metadata: metadata.clone(),
             },
         )
@@ -20243,42 +20249,49 @@ async fn a_siprec_call_and_its_recording_show_the_address_that_sent_it() {
         .await;
     assert_eq!(with.status, StatusCode::OK, "{}", with.body);
     assert_eq!(source_of_call(&with), json!("192.0.2.20"));
+    // The number that selected the organisation is on the call, and only on the call it selected.
+    assert_eq!(with.body[0]["siprec_selected_by"], json!("+15550100001"));
     let older = office
         .get("/api/v1/calls?call_id=older@example.invalid")
         .await;
     assert_eq!(source_of_call(&older), json!(null));
+    assert_eq!(older.body[0]["siprec_selected_by"], json!(null));
     assert_eq!(older.body[0]["origin"], "siprec");
     let plain = office
         .get("/api/v1/calls?call_id=plain@example.invalid")
         .await;
     assert_eq!(source_of_call(&plain), json!(null));
+    assert_eq!(plain.body[0]["siprec_selected_by"], json!(null));
     assert_eq!(plain.body[0]["origin"], "sip");
 
     let recordings = office.get("/api/v1/recordings").await;
     assert_eq!(recordings.status, StatusCode::OK, "{}", recordings.body);
-    let mut seen: Vec<(String, serde_json::Value)> = recordings.body["recordings"]
-        .as_array()
-        .expect("recordings")
-        .iter()
-        .map(|recording| {
-            (
-                recording["call"]["sip_call_id"]
-                    .as_str()
-                    .expect("call id")
-                    .to_owned(),
-                recording["call"]["siprec_source"].clone(),
-            )
-        })
-        .collect();
+    let mut seen: Vec<(String, serde_json::Value, serde_json::Value)> =
+        recordings.body["recordings"]
+            .as_array()
+            .expect("recordings")
+            .iter()
+            .map(|recording| {
+                (
+                    recording["call"]["sip_call_id"]
+                        .as_str()
+                        .expect("call id")
+                        .to_owned(),
+                    recording["call"]["siprec_source"].clone(),
+                    recording["call"]["siprec_selected_by"].clone(),
+                )
+            })
+            .collect();
     seen.sort_by(|left, right| left.0.cmp(&right.0));
     assert_eq!(
         seen,
         vec![
-            ("older@example.invalid".to_owned(), json!(null)),
-            ("plain@example.invalid".to_owned(), json!(null)),
+            ("older@example.invalid".to_owned(), json!(null), json!(null)),
+            ("plain@example.invalid".to_owned(), json!(null), json!(null)),
             (
                 "with-source@example.invalid".to_owned(),
-                json!("192.0.2.20")
+                json!("192.0.2.20"),
+                json!("+15550100001")
             ),
         ]
     );
@@ -20423,6 +20436,7 @@ async fn a_members_call_log_is_the_shape_the_web_app_reads() {
                 .expect("time"),
             recorded_parts: 0,
             source: Some("192.0.2.20".parse().expect("address")),
+            selected_by: Some("+15550100002".to_owned()),
             metadata: json!({
                 "session_id": "c2Vzc2lvbg==",
                 "sip_session_ids": ["call-1@example.test"],

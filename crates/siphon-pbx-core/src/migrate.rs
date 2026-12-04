@@ -1183,6 +1183,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 127,
         sql: include_str!("../migrations/0131_trunk_registration_user.sql"),
     },
+    // Expanding: the participant number that selected the organisation of a SIPREC session, a new nullable
+    // column nothing older reads. `compatible_from` stays at 127.
+    Migration {
+        version: 132,
+        name: "siprec selected by",
+        compatible_from: 127,
+        sql: include_str!("../migrations/0132_siprec_selected_by.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

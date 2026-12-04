@@ -12,6 +12,7 @@
         "ended_at": "2026-10-20T09:01:30Z",
         "id": "00000000-0000-4000-8000-000000000002",
         "sip_call_id": "newer@example.invalid",
+        "siprec_selected_by": null,
         "siprec_source": null,
         "started_at": "2026-10-20T09:01:00Z"
       },

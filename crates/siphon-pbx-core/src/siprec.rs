@@ -139,29 +139,102 @@ impl Decision {
 
 /// Decide a recording session sent to `domain` (the Request-URI host) from `source` (the client's own
 /// address). An IPv4 address written as IPv6 is read as the IPv4 address it is.
+///
+/// This is the decision for a session that names an organisation's domain. A session sent to the PBX's own
+/// address is attributed by its participants' numbers instead ([`attribute`]), and each organisation that
+/// owns one is then asked [`refusal_of`] the same question this asks of the domain's organisation.
 pub async fn decide(database: &Database, domain: &str, source: IpAddr) -> Result<Decision> {
+    let Some(tenant) = tenant_of_domain(database, domain).await? else {
+        return Ok(Decision::refuse(Refusal::UnknownDomain));
+    };
+    Ok(match refusal_of(database, &tenant, source).await? {
+        Some(reason) => Decision::refuse(reason),
+        None => Decision::Accept { tenant },
+    })
+}
+
+/// The organisation whose SIP domain `domain` is, if any. An address, or a name nobody has, is none.
+async fn tenant_of_domain(database: &Database, domain: &str) -> Result<Option<TenantId>> {
     let Ok(hostname) = Hostname::parse(domain) else {
-        return Ok(Decision::refuse(Refusal::UnknownDomain));
+        return Ok(None);
     };
-    let Some(tenant) = tenants::with_sip_domain(database, &hostname).await? else {
-        return Ok(Decision::refuse(Refusal::UnknownDomain));
-    };
-    if tenants::is_disabled(database, &tenant).await? {
-        return Ok(Decision::refuse(Refusal::OrganisationDisabled));
+    tenants::with_sip_domain(database, &hostname).await
+}
+
+/// Why `tenant` does not take a recording session from `source`: it is disabled, has not switched SIPREC on,
+/// or lists no network the source is in. `None` is an organisation that takes it, before the deployment's
+/// country and network rules and the organisation's access rules, which the caller applies.
+pub async fn refusal_of(
+    database: &Database,
+    tenant: &TenantId,
+    source: IpAddr,
+) -> Result<Option<Refusal>> {
+    if tenants::is_disabled(database, tenant).await? {
+        return Ok(Some(Refusal::OrganisationDisabled));
     }
     let connection = database.get().await?;
-    if !enabled(&*connection, &tenant).await? {
-        return Ok(Decision::refuse(Refusal::NotEnabled));
+    if !enabled(&*connection, tenant).await? {
+        return Ok(Some(Refusal::NotEnabled));
     }
     let source = source.to_canonical();
-    let listed = sources_of(&*connection, &tenant)
+    let listed = sources_of(&*connection, tenant)
         .await?
         .iter()
         .any(|listed| listed.network.contains(source));
-    if !listed {
-        return Ok(Decision::refuse(Refusal::SourceNotListed));
+    Ok((!listed).then_some(Refusal::SourceNotListed))
+}
+
+/// An organisation that owns a number a participant carries, with the number that selected it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NumberMatch {
+    pub tenant: TenantId,
+    /// The participant's number as the metadata wrote it (a leading `+` and all).
+    pub number: String,
+}
+
+/// Which organisations a recording session may belong to, before any of them is asked whether it takes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Attribution {
+    /// The Request-URI host is an organisation's SIP domain: that organisation and no other, whatever the
+    /// participants' numbers say.
+    Domain(TenantId),
+    /// No organisation has that host (an address, or a name nobody has): the organisations that own a number a
+    /// participant carries, one entry each in the order their numbers are listed. Empty when none does.
+    Numbers(Vec<NumberMatch>),
+}
+
+/// Attribute a recording session sent to `domain` whose participants carry `numbers` (the user part of a
+/// `sip:` or `sips:` address, or the number of a `tel:` one). A number is matched as `canonical_number`
+/// reads it, so `+15550100` and `15550100` are one, and against the organisation's own numbers, a number
+/// named on its own or one inside a block (`numbers::owner`). An organisation that owns several of them is
+/// listed once, under the first.
+pub async fn attribute(
+    database: &Database,
+    domain: &str,
+    numbers: &[String],
+) -> Result<Attribution> {
+    if let Some(tenant) = tenant_of_domain(database, domain).await? {
+        return Ok(Attribution::Domain(tenant));
     }
-    Ok(Decision::Accept { tenant })
+    let connection = database.get().await?;
+    let mut matched: Vec<NumberMatch> = Vec::new();
+    let mut looked_up: Vec<String> = Vec::new();
+    for number in numbers {
+        let canonical = crate::flows::canonical_number(number.trim());
+        if canonical.is_empty() || looked_up.contains(&canonical) {
+            continue;
+        }
+        looked_up.push(canonical.clone());
+        if let Some(tenant) = crate::numbers::owner(&*connection, &canonical).await?
+            && !matched.iter().any(|held| held.tenant == tenant)
+        {
+            matched.push(NumberMatch {
+                tenant,
+                number: number.trim().to_owned(),
+            });
+        }
+    }
+    Ok(Attribution::Numbers(matched))
 }
 
 /// The operator's settings.
@@ -390,6 +463,16 @@ pub struct Participant {
     pub name: Option<String>,
 }
 
+/// Every participant of `metadata` (siphon-sip's `recording_session` shape) that names somebody, in the order
+/// listed, read as [`tidy`] shows them.
+pub fn participants(metadata: &serde_json::Value) -> Vec<Participant> {
+    metadata
+        .get("participants")
+        .and_then(serde_json::Value::as_array)
+        .map(|listed| listed.iter().filter_map(participant).collect())
+        .unwrap_or_default()
+}
+
 /// The two participants a two-party recording is of: the one on the recording's left channel and the one on
 /// its right.
 ///
@@ -405,11 +488,7 @@ pub struct Sides {
 
 /// The participants of `metadata` (siphon-sip's `recording_session` shape), by side.
 pub fn sides(metadata: &serde_json::Value) -> Sides {
-    let participants: Vec<Participant> = metadata
-        .get("participants")
-        .and_then(serde_json::Value::as_array)
-        .map(|listed| listed.iter().filter_map(participant).collect())
-        .unwrap_or_default();
+    let participants = participants(metadata);
     let by_id = |id: &str| {
         participants
             .iter()

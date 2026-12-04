@@ -10549,6 +10549,7 @@ pub(crate) mod tests {
             &'a self,
             _domain: &'a str,
             _source: std::net::IpAddr,
+            _numbers: &'a [String],
         ) -> crate::siprec::DecideFuture<'a> {
             unreachable!("a flow's call is not a recording session")
         }

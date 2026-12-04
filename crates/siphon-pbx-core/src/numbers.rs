@@ -154,6 +154,22 @@ pub async fn owns(client: &impl GenericClient, tenant: &TenantId, number: &str) 
         .get(0))
 }
 
+/// The organisation that owns `number`, whichever spelling it is written in and whether the organisation
+/// holds it on its own or inside a block. Numbers are unique across the whole system, so there is at most
+/// one. `None` for a number nobody owns and for one the list cannot hold.
+pub async fn owner(client: &impl GenericClient, number: &str) -> Result<Option<TenantId>> {
+    let Some(number) = NumericNumber::parse(number) else {
+        return Ok(None);
+    };
+    Ok(client
+        .query_opt(
+            "SELECT tenant_id::text FROM organisation_numbers WHERE span @> $1::bigint LIMIT 1",
+            &[&number.value],
+        )
+        .await?
+        .map(|row| TenantId::new(row.get::<_, String>(0))))
+}
+
 fn checked_label(label: Option<&str>) -> Result<Option<String>> {
     let Some(label) = label.map(str::trim).filter(|label| !label.is_empty()) else {
         return Ok(None);

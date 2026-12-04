@@ -10687,6 +10687,156 @@ api_call DELETE /recording-delivery >/dev/null
 api_call DELETE "/calls/$siprec_call/recording" >/dev/null
 fi
 
+if step 3 "SIPREC by participant number: a session to the PBX's address is taken for each organisation that owns a participant's number and lists the source, and refused 404 or 403 when none does"; then
+# **What is proven on the wire.** A recording client that sends to the PBX's own address (`sip:<address>;user=phone`,
+# no user part, no organisation's domain) is attributed by the numbers its participants carry. The organisation
+# that owns one and lists the client's address takes the session, its call names the number that selected it, and
+# it has a stored copy of the audio; two organisations that both list the address each get a call and a copy of
+# the same recording from one session and one 200. A number nobody owns is 404, and a number whose organisation
+# does not list the address is 403, each beside the same session taken. The metadata part of the first session
+# carries RFC 7865's own content type, `application/rs-metadata`, which needs siphon-sip 1.22.2.
+cp "$here/siprec_src_numbers_uac.xml" "$work/scenarios/siprec_src_numbers_uac.xml"
+cp "$here/siprec_src_numbers_refused_uac.xml" "$work/scenarios/siprec_src_numbers_refused_uac.xml"
+cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
+numbers_domain_org="siprec-numbers.test"
+numbers_org="$(operator_call POST /operator/organisations \
+  '{"name": "Numbers Office", "time_zone": "Europe/Amsterdam", "dialling_plan": {"country_code": "1", "national_prefix": "1", "international_prefix": "011", "emergency_numbers": ["911"]}}' | jq -r .id)"
+[ -n "$numbers_org" ] && [ "$numbers_org" != null ] || fail "the second organisation of the SIPREC numbers step was not created"
+operator_call POST "/operator/organisations/$numbers_org/hostnames" "$(jq -cn --arg host "$numbers_domain_org" '{hostname: $host}')" >/dev/null
+numbers_cookies="$work/siprec-numbers-cookies"
+numbers_call() { request "$numbers_domain_org" "$numbers_cookies" "$@"; }
+numbers_link="$(operator_call POST "/operator/organisations/$numbers_org/invite" '{"email": "numbers@example.com"}' | jq -r .link)"
+numbers_call POST /setup "$(jq -cn --arg invite "${numbers_link##*invite=}" '{invite: $invite, setup: {
+  organisation: {name: "Numbers Office", time_zone: "Europe/Amsterdam"},
+  administrator: {name: "Jo Numbers", password: "correct horse battery staple"}, extensions: null}}')" \
+  >/dev/null || fail "the second organisation's administrator of the SIPREC numbers step could not be set up"
+# The first organisation owns one number, the second a block, and the participant of the second is inside it.
+office_number="+15550177101"
+numbers_block_from="+15550177200"
+numbers_block_to="+15550177299"
+numbers_inside="+15550177250"
+nobody_number="+15550177999"
+operator_call POST "/operator/organisations/$organisation/owned-numbers" "$(jq -cn --arg from "$office_number" '{from: $from}')" >/dev/null ||
+  fail "the first organisation's number was not added"
+operator_call POST "/operator/organisations/$numbers_org/owned-numbers" \
+  "$(jq -cn --arg from "$numbers_block_from" --arg to "$numbers_block_to" '{from: $from, to: $to}')" >/dev/null ||
+  fail "the second organisation's block was not added"
+siprec_listing() { # <organisation> <network>: SIPREC on, listing only <network>
+  operator_call PUT "/operator/organisations/$1/siprec" "$(jq -cn --arg network "$2" \
+    '{enabled: true, sources: [{network: $network, note: "the e2e recorder"}]}')" >/dev/null ||
+    fail "the SIPREC networks of $1 were not set"
+}
+siprec_listing "$organisation" "$stack_address/32"
+siprec_listing "$numbers_org" "$stack_address/32"
+# numbers_session <call id> <request uri> <metadata type> <alice> <bob>: a recording session that is taken.
+numbers_session() {
+  if ! docker run --rm $(sipp_network) --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf /scenarios/siprec_src_numbers_uac.xml -key ruri "$2" -key metadata_type "$3" -key alice "$4" -key bob "$5" \
+    -i "$stack_address" -p 5162 -mi "$stack_address" -mp 6284 -cid_str "$1" \
+    -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$1.log" 2>&1; then
+    tail -n 40 "$work/sipp-$1.log" >&2
+    fail "the SIPREC session $1 was not answered as a recording server answers"
+  fi
+}
+# numbers_refused <call id> <alice> <bob> <code>: a session to the PBX's address that is refused with <code>.
+numbers_refused() {
+  if ! docker run --rm $(sipp_network) --volume "$work/scenarios:/scenarios:ro" --volume "$work:/out" "$sipp_image" \
+    -sf /scenarios/siprec_src_numbers_refused_uac.xml -key ruri "sip:$stack_address;user=phone" -key alice "$2" -key bob "$3" \
+    -i "$stack_address" -p 5163 -mi "$stack_address" -mp 6286 -cid_str "$1" \
+    -trace_logs -log_file "/out/sipp-$1.log" \
+    -m 1 -timeout 30s -timeout_error "$stack_address:5060" >"$work/sipp-run-$1.log" 2>&1; then
+    tail -n 30 "$work/sipp-run-$1.log" >&2
+    fail "the SIPREC session $1 was not refused before it was answered"
+  fi
+  grep -q "refused with $4" "$work/sipp-$1.log" ||
+    fail "the SIPREC session $1 was refused, but not with $4: $(cat "$work/sipp-$1.log")"
+  [ -z "$(api_call GET "/calls?call_id=$(uri_encoded "$1")" | jq -c '.[0] // empty')" ] &&
+    [ -z "$(numbers_call GET "/calls?call_id=$(uri_encoded "$1")" | jq -c '.[0] // empty')" ] ||
+    fail "the refused SIPREC session $1 was kept as a call"
+}
+# stored_copy <label> <who: api_call | numbers_call> <call id>: the call's one stereo part, written to
+# $work/siprec-<label>.opus after it is checked to carry sound on one side.
+stored_copy() {
+  local parts
+  parts="$("$2" GET "/calls/$3/recording")"
+  jq -e 'length == 1 and .[0].position == 1 and .[0].format == "ogg_opus" and .[0].channels == 2
+    and .[0].duration_ms > 1000' <<<"$parts" >/dev/null ||
+    fail "the SIPREC session $1 is not one stereo Ogg Opus part of some length: $parts"
+  "$2" GET "/calls/$3/recording/1" >"$work/siprec-$1.opus"
+  assert_recorded_part "$work/siprec-$1.opus" "$(jq -r '.[0].duration_ms' <<<"$parts")" 2 some
+}
+# ── (a) To the organisation's domain, with RFC 7865's own content type: taken for that organisation alone, and
+# the session's participants are another organisation's numbers, which must not matter.
+call_id="e2e-siprec-plain-type-$run@example.invalid"
+numbers_session "$call_id" "sip:recorder@office.test" "application/rs-metadata" "$numbers_inside" "$nobody_number"
+record="$(call_record "$call_id")"
+jq -e '.origin == "siprec" and .outcome == {outcome: "siprec_recorded"} and .siprec_selected_by == null
+  and .caller_number == "+15550177250"' <<<"$record" >/dev/null ||
+  fail "the session to the domain, sent with application/rs-metadata, was kept as $record"
+domain_call="$(jq -r .id <<<"$record")"
+stored_copy domain api_call "$domain_call"
+[ -z "$(numbers_call GET "/calls?call_id=$(uri_encoded "$call_id")" | jq -c '.[0] // empty')" ] ||
+  fail "a session sent to one organisation's domain was kept for the organisation that owns a participant's number"
+# ── (b) To the PBX's address, one participant of the first organisation: taken for it, and it says which number.
+call_id="e2e-siprec-address-one-$run@example.invalid"
+numbers_session "$call_id" "sip:$stack_address;user=phone" "application/rs-metadata+xml" "$office_number" "$nobody_number"
+record="$(call_record "$call_id")"
+jq -e --arg number "$office_number" '.origin == "siprec" and .outcome == {outcome: "siprec_recorded"}
+  and .siprec_selected_by == $number and .caller_number == $number' <<<"$record" >/dev/null ||
+  fail "the session to the address was kept as $record"
+one_call="$(jq -r .id <<<"$record")"
+stored_copy one api_call "$one_call"
+[ -z "$(numbers_call GET "/calls?call_id=$(uri_encoded "$call_id")" | jq -c '.[0] // empty')" ] ||
+  fail "a session whose only owned number is the first organisation's was kept for the second as well"
+# ── (c) To the PBX's address, a participant of each: one session, one 200, a call and a copy for both.
+call_id="e2e-siprec-address-two-$run@example.invalid"
+numbers_session "$call_id" "sip:$stack_address;user=phone" "application/rs-metadata+xml" "$office_number" "$numbers_inside"
+record="$(call_record "$call_id")"
+jq -e --arg number "$office_number" '.origin == "siprec" and .siprec_selected_by == $number' <<<"$record" >/dev/null ||
+  fail "the first organisation's call of the shared session was kept as $record"
+first_call="$(jq -r .id <<<"$record")"
+for _ in $(seq 20); do
+  second_record="$(numbers_call GET "/calls?call_id=$(uri_encoded "$call_id")" | jq -c '.[0] // empty')"
+  [ -n "$second_record" ] && break
+  sleep 0.5
+done
+[ -n "${second_record:-}" ] || fail "the second organisation has no call of the session both own a number of"
+jq -e --arg number "$numbers_inside" '.origin == "siprec" and .outcome == {outcome: "siprec_recorded"}
+  and .siprec_selected_by == $number' <<<"$second_record" >/dev/null ||
+  fail "the second organisation's call of the shared session was kept as $second_record"
+second_call="$(jq -r .id <<<"$second_record")"
+[ "$first_call" != "$second_call" ] || fail "the two organisations share one call row"
+stored_copy shared-first api_call "$first_call"
+stored_copy shared-second numbers_call "$second_call"
+cmp -s "$work/siprec-shared-first.opus" "$work/siprec-shared-second.opus" ||
+  fail "the two organisations were not given the same recording"
+# ── (d) Refusals, each beside the same kind of session taken above. No participant's number is any organisation's:
+# 404. A number that belongs to an organisation that does not list the address: 403.
+refused_before="$(metric 'siphon_pbx_calls_ended_total{outcome="siprec_refused"}')"
+numbers_refused "e2e-siprec-nobody-number-$run@example.invalid" "$nobody_number" "+15550177998" 404
+siprec_listing "$organisation" "192.0.2.0/24"
+numbers_refused "e2e-siprec-unlisted-number-$run@example.invalid" "$office_number" "$nobody_number" 403
+siprec_listing "$organisation" "$stack_address/32"
+refused_after="$(metric 'siphon_pbx_calls_ended_total{outcome="siprec_refused"}')"
+[ "$((refused_after - ${refused_before:-0}))" = 2 ] ||
+  fail "two refused SIPREC sessions are counted as $((refused_after - ${refused_before:-0}))"
+# The same session as the 403 above, now that the organisation lists the address again, is taken.
+call_id="e2e-siprec-listed-again-$run@example.invalid"
+numbers_session "$call_id" "sip:$stack_address;user=phone" "application/rs-metadata+xml" "$office_number" "$nobody_number"
+call_record "$call_id" | jq -e --arg number "$office_number" '.siprec_selected_by == $number' >/dev/null ||
+  fail "the session refused for an unlisted address was not taken once the address was listed again"
+compose run --rm --no-deps --entrypoint /bin/sh init-recordings -ec \
+  'test -z "$(find /recordings -name "siprec-*" -print)"' ||
+  fail "the SIPREC sessions left files on the recordings volume"
+# Put back: SIPREC off for both, and the recordings gone.
+operator_call PUT "/operator/organisations/$organisation/siprec" '{"enabled": false, "sources": []}' >/dev/null
+operator_call PUT "/operator/organisations/$numbers_org/siprec" '{"enabled": false, "sources": []}' >/dev/null
+for kept in "$domain_call" "$one_call" "$first_call"; do
+  api_call DELETE "/calls/$kept/recording" >/dev/null
+done
+numbers_call DELETE "/calls/$second_call/recording" >/dev/null
+fi
+
 if step 3 "a call placed through the API: through a digest trunk the outbound flow names, handed to a bot that speaks first, and a busy number recorded busy"; then
 # **An organisation's own backend asks the PBX to place a call**, with an API token that may, and the PBX
 # places it itself: the bot it is handed to holds no control-plane access of its own. What is proven on the

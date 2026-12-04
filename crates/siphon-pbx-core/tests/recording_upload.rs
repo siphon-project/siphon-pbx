@@ -573,6 +573,7 @@ async fn a_siprec_session_is_delivered_like_a_recorded_call_saying_so_and_who_to
             started_at: started,
             ended_at: "2026-11-19T10:01:00Z".parse().unwrap(),
             source: None,
+            selected_by: None,
             recorded_parts: 1,
             metadata: session,
         },

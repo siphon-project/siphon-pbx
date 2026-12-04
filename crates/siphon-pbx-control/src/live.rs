@@ -845,11 +845,15 @@ impl crate::siprec::SiprecControl for LiveCall {
     fn remember<'a>(&'a self, taken: &'a crate::siprec::Taken) -> VerbFuture<'a> {
         Box::pin(async move {
             let started_at = taken.started_at.to_string();
+            let recipients = taken.recipients_variable();
             let mut variables = vec![
                 (crate::siprec::VARIABLE_KEY, taken.key.as_str()),
-                (crate::siprec::VARIABLE_TENANT, taken.tenant.as_str()),
                 (crate::siprec::VARIABLE_STARTED_AT, started_at.as_str()),
+                (crate::siprec::VARIABLE_RECIPIENTS, recipients.as_str()),
             ];
+            if let Some(tenant) = taken.first_tenant() {
+                variables.push((crate::siprec::VARIABLE_TENANT, tenant.as_str()));
+            }
             let source = taken.source.map(|source| source.to_string());
             if let Some(source) = source.as_deref() {
                 variables.push((crate::siprec::VARIABLE_SOURCE, source));

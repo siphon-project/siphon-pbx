@@ -1885,7 +1885,7 @@ struct ControlApp<'a> {
 ///
 /// **On for every deployment, because the decision is per organisation and is ours.** Every recording
 /// session is offered to the control app (`app`) before it is answered, and siphon-pbx refuses one unless
-/// the organisation its Request-URI names has SIPREC switched on and lists the source (`siprec::decide`).
+/// an organisation its domain or a participant's number names has SIPREC on and lists the source (`siprec::attribute`).
 /// A deployment where nobody has switched it on answers every session 404 or 403, as it should.
 ///
 /// **`backend: none`** because siphon-pbx stores each recording itself, from the session's events. The

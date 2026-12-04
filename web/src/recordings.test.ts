@@ -44,6 +44,7 @@ describe("a page of recordings as the server sends it", () => {
       "ended_at",
       "id",
       "sip_call_id",
+      "siprec_selected_by",
       "siprec_source",
       "started_at",
     ]);

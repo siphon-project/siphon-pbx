@@ -12,10 +12,13 @@ use std::net::IpAddr;
 use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::error::Error;
 use siphon_pbx_core::hostnames::Hostname;
+use siphon_pbx_core::numbers::{self, NumberEntry};
 use siphon_pbx_core::operators::{self, NewOperator, SessionOperator};
 use siphon_pbx_core::organisation::Organisation;
 use siphon_pbx_core::sessions::SessionUser;
-use siphon_pbx_core::siprec::{self, Decision, NewSource, OrganisationSettings, Refusal};
+use siphon_pbx_core::siprec::{
+    self, Attribution, Decision, NewSource, NumberMatch, OrganisationSettings, Refusal,
+};
 use siphon_pbx_core::testing::TestDatabase;
 use siphon_pbx_core::users::Role;
 use siphon_pbx_core::{TenantId, tenants};
@@ -461,4 +464,158 @@ async fn an_organisation_that_is_removed_takes_its_settings_with_it() {
         .unwrap()
         .get(0);
     assert_eq!(left, 0);
+}
+
+async fn own_number(world: &World, tenant: &TenantId, from: &str, to: Option<&str>) {
+    numbers::add(
+        &world.test.database,
+        Actor::Operator(&world.operator),
+        tenant,
+        &NumberEntry {
+            from: from.to_owned(),
+            to: to.map(str::to_owned),
+            label: None,
+            trunk: None,
+        },
+    )
+    .await
+    .expect("number");
+}
+
+async fn attributed(world: &World, domain: &str, numbers: &[&str]) -> Attribution {
+    let numbers: Vec<String> = numbers.iter().map(|number| (*number).to_owned()).collect();
+    siprec::attribute(&world.test.database, domain, &numbers)
+        .await
+        .expect("attribution")
+}
+
+fn matched(tenant: &TenantId, number: &str) -> NumberMatch {
+    NumberMatch {
+        tenant: tenant.clone(),
+        number: number.to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn a_domain_an_organisation_has_attributes_the_session_to_it_whatever_the_numbers_say() {
+    let world = set_up().await;
+    let other = organisation(&world.test, &world.operator, "Other Office").await;
+    own_number(&world, &other, "+15550100001", None).await;
+
+    assert_eq!(
+        attributed(&world, DOMAIN, &["+15550100001"]).await,
+        Attribution::Domain(world.tenant.clone())
+    );
+    // The positive control: the same number sent to an address is the other organisation's.
+    assert_eq!(
+        attributed(&world, "192.0.2.10", &["+15550100001"]).await,
+        Attribution::Numbers(vec![matched(&other, "+15550100001")])
+    );
+}
+
+#[tokio::test]
+async fn an_address_or_an_unknown_host_is_attributed_by_the_numbers_either_spelling_and_blocks_included()
+ {
+    let world = set_up().await;
+    own_number(&world, &world.tenant, "+15550100001", None).await;
+    own_number(&world, &world.tenant, "+15550100100", Some("+15550100199")).await;
+
+    for host in ["192.0.2.10", "nobody.example.test"] {
+        for number in ["+15550100001", "15550100001"] {
+            assert_eq!(
+                attributed(&world, host, &[number]).await,
+                Attribution::Numbers(vec![matched(&world.tenant, number)]),
+                "{host} {number}"
+            );
+        }
+        assert_eq!(
+            attributed(&world, host, &["15550100150"]).await,
+            Attribution::Numbers(vec![matched(&world.tenant, "15550100150")]),
+            "inside a block, {host}"
+        );
+    }
+    // The negative cases, each beside the positive ones above: a number nobody owns, one just past the
+    // block, an extension and no numbers at all match nobody.
+    for numbers in [
+        &["+15550199999"][..],
+        &["15550100200"],
+        &["201"],
+        &[],
+        &[""],
+    ] {
+        assert_eq!(
+            attributed(&world, "192.0.2.10", numbers).await,
+            Attribution::Numbers(Vec::new()),
+            "{numbers:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn two_organisations_owning_participants_are_both_listed_and_one_owning_both_is_listed_once()
+{
+    let world = set_up().await;
+    let other = organisation(&world.test, &world.operator, "Other Office").await;
+    own_number(&world, &world.tenant, "+15550100001", None).await;
+    own_number(&world, &world.tenant, "+15550100002", None).await;
+    own_number(&world, &other, "+15550100201", None).await;
+
+    assert_eq!(
+        attributed(&world, "192.0.2.10", &["+15550100001", "+15550100201"]).await,
+        Attribution::Numbers(vec![
+            matched(&world.tenant, "+15550100001"),
+            matched(&other, "+15550100201"),
+        ])
+    );
+    assert_eq!(
+        attributed(
+            &world,
+            "192.0.2.10",
+            &[
+                "+15550100001",
+                "15550100001",
+                "+15550100002",
+                "+15550100201"
+            ]
+        )
+        .await,
+        Attribution::Numbers(vec![
+            matched(&world.tenant, "+15550100001"),
+            matched(&other, "+15550100201"),
+        ])
+    );
+}
+
+#[tokio::test]
+async fn an_organisation_is_asked_for_its_switch_its_networks_and_whether_it_is_disabled() {
+    let world = set_up().await;
+    let ask = |source: &str| {
+        let database = world.test.database.clone();
+        let tenant = world.tenant.clone();
+        let source = address(source);
+        async move {
+            siprec::refusal_of(&database, &tenant, source)
+                .await
+                .expect("refusal")
+        }
+    };
+    // Switched off, whatever it lists.
+    siprec::set_organisation(
+        &world.test.database,
+        Actor::Operator(&world.operator),
+        &world.tenant,
+        &settings(false, &["198.51.100.0/24"]),
+    )
+    .await
+    .expect("settings");
+    assert_eq!(ask(RECORDER).await, Some(Refusal::NotEnabled));
+    // Switched on: the listed network takes it, and the positive control beside the refusal is the same call.
+    switch_on(&world, &["198.51.100.0/24"]).await;
+    assert_eq!(ask(RECORDER).await, None);
+    assert_eq!(ask(STRANGER).await, Some(Refusal::SourceNotListed));
+    // Disabled, the listed network no longer takes it.
+    tenants::disable(&world.test.database, &world.operator, &world.tenant)
+        .await
+        .expect("disable");
+    assert_eq!(ask(RECORDER).await, Some(Refusal::OrganisationDisabled));
 }

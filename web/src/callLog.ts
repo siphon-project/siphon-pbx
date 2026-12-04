@@ -412,6 +412,9 @@ export function callFacts(call: CallRecord): CallFact[] {
     });
   }
   if (call.origin === "siprec" && call.siprec_source) facts.push({ label: "Recorded by", value: call.siprec_source });
+  if (call.origin === "siprec" && call.siprec_selected_by) {
+    facts.push({ label: "Selected by number", value: call.siprec_selected_by });
+  }
   for (const participant of call.siprec?.participants ?? []) {
     const value =
       participant.name && participant.aor ? `${participant.name} (${participant.aor})` : participant.name || participant.aor;

@@ -99,6 +99,7 @@ function record(overrides: Partial<CallRecord> = {}): CallRecord {
     voice_bots: null,
     siprec: null,
     siprec_source: null,
+    siprec_selected_by: null,
     legal_hold: null,
     ...overrides,
   };
@@ -435,6 +436,8 @@ describe("a member's call log", () => {
     expect(outcomeView(session.outcome)).toEqual({ label: "recorded from another PBX", tone: "ok" });
     expect(session.siprec_source).toBe("192.0.2.20");
     expect(callFacts(session)).toContainEqual({ label: "Recorded by", value: "192.0.2.20" });
+    expect(session.siprec_selected_by).toBe("+15550100002");
+    expect(callFacts(session)).toContainEqual({ label: "Selected by number", value: "+15550100002" });
     expect(callFacts(session)).toContainEqual({ label: "Participant", value: "Alice (sip:+15550100001@example.test)" });
     expect(callFacts(session)).toContainEqual({ label: "Participant", value: "sip:+15550100002@example.test" });
   });
@@ -482,6 +485,20 @@ describe("a recording session another PBX sent", () => {
       { label: "Recorded by", value: "192.0.2.20" },
     ]);
     expect(callFacts(record({ origin: "siprec", siprec_source: null }))).toEqual([]);
+  });
+
+  it("shows the number that selected the organisation after the source, and nothing for a session named by domain", () => {
+    expect(
+      callFacts(record({ origin: "siprec", siprec_source: "192.0.2.20", siprec_selected_by: "+15550100001" })),
+    ).toEqual([
+      { label: "Recorded by", value: "192.0.2.20" },
+      { label: "Selected by number", value: "+15550100001" },
+    ]);
+    // The positive control above is what makes this absence mean something: the same call by domain.
+    expect(
+      callFacts(record({ origin: "siprec", siprec_source: "192.0.2.20", siprec_selected_by: null })),
+    ).toEqual([{ label: "Recorded by", value: "192.0.2.20" }]);
+    expect(callFacts(record({ origin: "sip", siprec_selected_by: "+15550100001" }))).toEqual([]);
     expect(callFacts(record({ origin: "sip", siprec_source: null }))).toEqual([]);
   });
 

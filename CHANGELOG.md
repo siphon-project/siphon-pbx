@@ -6,6 +6,25 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **A SIPREC session sent to the PBX's address is attributed by its participants' numbers.** When the
+  Request-URI host is no organisation's SIP domain (an address such as `sip:192.0.2.10;user=phone`, or a host
+  nobody has), every participant of the initial metadata is read (the `nameID aor` of RFC 7865, a `sip:`,
+  `sips:` or `tel:` address; the user part, or the number of a `tel:` URI, with or without a leading `+`) and
+  looked up as an organisation's own number, a number on its own or inside a block. An organisation takes the
+  session only when it is enabled, has SIPREC switched on and lists the source, and the deployment's country
+  and network rules and its own access rules allow it. When several organisations qualify (one tenant calling
+  another) each gets a call of its own, its own stored copy of the audio, and so its own retention and
+  recording delivery; the session stays one session with one 200. An organisation that owns a number but does
+  not qualify gets nothing and is logged. No participant number that belongs to an organisation is refused 404,
+  and numbers that belong to organisations that all refused is 403. A session sent to an organisation's domain
+  is decided exactly as before. The decision is made at the INVITE from the metadata it carries. The number that
+  selected the organisation is kept on the call (`calls.siprec_selected_by`, migration 0132, expanding),
+  returned as `siprec_selected_by` on calls and recordings, and shown in the call's details as "Selected by
+  number". The organisations a session was taken for are kept on its channel, so a session survives a restart of
+  siphon-pbx for all of them, and one an earlier release took for a single organisation still resumes.
+
 ### Fixed
 
 - **A trunk registers with a carrier whose challenge spells the scheme `DIGEST`.** siphon-sip 1.22.2 reads the

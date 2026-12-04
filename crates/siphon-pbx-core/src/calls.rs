@@ -334,6 +334,10 @@ pub struct Call {
     /// For a recording session another PBX sent: the recording client's address, as siphon-sip saw it. Null for
     /// every other call, and for a session recorded before this was kept.
     pub siprec_source: Option<String>,
+    /// For a recording session sent to the PBX's address rather than to an organisation's domain: the
+    /// participant number that selected this organisation. Null for every other call, for a session attributed
+    /// by the organisation's domain, and for a session recorded before this was kept.
+    pub siprec_selected_by: Option<String>,
     /// Who holds the call against deletion by age, or null when nobody does. An organisation cannot lift the
     /// operator's hold.
     pub legal_hold: Option<crate::retention::Hold>,
@@ -384,7 +388,7 @@ fn select_calls(member: usize) -> String {
                 calls.trunk_id::text, trunks.name, calls.answered_at, calls.ended_by, calls.direction,
                 calls.caller_withheld, calls.voice_bots::text, calls.siprec::text, calls.legal_hold_by,
                 calls.web_call_id::text, calls.web_call_marker, calls.translated_secs,
-                calls.translation_end_reason, host(calls.siprec_source)
+                calls.translation_end_reason, host(calls.siprec_source), calls.siprec_selected_by
          FROM calls
          LEFT JOIN flows ON flows.tenant_id = calls.tenant_id AND flows.id = calls.flow_id
          LEFT JOIN trunks ON trunks.tenant_id = calls.tenant_id AND trunks.id = calls.trunk_id",
@@ -431,6 +435,9 @@ pub struct SiprecCall {
     pub recorded_parts: u32,
     /// The recording client's own address, when it is known: a session an earlier release took has none.
     pub source: Option<std::net::IpAddr>,
+    /// The participant number that selected the organisation, for a session sent to the PBX's address; `None`
+    /// for a session attributed by the organisation's domain.
+    pub selected_by: Option<String>,
     /// The session's final metadata, in siphon-sip's `recording_session` shape, kept on the call so its
     /// receiver is told who took part.
     pub metadata: serde_json::Value,
@@ -474,6 +481,7 @@ pub async fn record_siprec(
         details: &details,
         siprec: Some(to_stored("SIPREC session metadata", &call.metadata)?),
         siprec_source: call.source.map(|source| source.to_string()),
+        siprec_selected_by: call.selected_by.clone(),
     };
     insert_row(database, node, &row, None).await
 }
@@ -527,6 +535,8 @@ struct Row<'a> {
     siprec: Option<String>,
     /// That recording client's address.
     siprec_source: Option<String>,
+    /// The participant number that selected the organisation.
+    siprec_selected_by: Option<String>,
 }
 
 impl<'a> Row<'a> {
@@ -549,6 +559,7 @@ impl<'a> Row<'a> {
             details: &call.details,
             siprec: None,
             siprec_source: None,
+            siprec_selected_by: None,
         })
     }
 }
@@ -618,14 +629,14 @@ async fn insert_row(
                                 caller_extension, api_token_id, api_token_name, trunk_id, node_id,
                                 answered_at, ended_by, direction, caller_withheld, voice_bots, siprec,
                                 web_call_id, web_call_marker, translated_secs, translation_end_reason,
-                                siprec_source)
+                                siprec_source, siprec_selected_by)
              VALUES (coalesce($14::text::uuid, gen_random_uuid()), $1::text::uuid, $2, $3, $4, $5,
                      $6::text::uuid, $7, $8, $9, $10, $11::text::jsonb, $12::text::jsonb, $13,
                      (SELECT id FROM api_tokens WHERE tenant_id = $1::text::uuid AND id = $15::text::uuid),
                      $16,
                      (SELECT id FROM trunks WHERE tenant_id = $1::text::uuid AND id = $17::text::uuid),
                      $18, $19, $20, $21, $22, $23::text::jsonb, $24::text::jsonb,
-                     $25::text::uuid, $26, $27, $28, $29::text::inet)
+                     $25::text::uuid, $26, $27, $28, $29::text::inet, $30)
              RETURNING id::text",
             &[
                 &row.tenant.as_str(),
@@ -657,6 +668,7 @@ async fn insert_row(
                 &translated_secs,
                 &translation_end_reason,
                 &row.siprec_source,
+                &row.siprec_selected_by,
             ],
         )
         .await?
@@ -1030,6 +1042,7 @@ fn from_row(row: &tokio_postgres::Row) -> Result<Call> {
         translated_secs: row.get(28),
         translation_end_reason: row.get(29),
         siprec_source: row.get(30),
+        siprec_selected_by: row.get(31),
         legal_hold,
         web_call,
         origin: if api_token.is_some() {

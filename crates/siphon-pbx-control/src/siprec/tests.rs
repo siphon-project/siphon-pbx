@@ -97,14 +97,22 @@ impl Clock for FixedClock {
     }
 }
 
-struct FakeDecider(Result<SessionVerdict, ()>);
+/// What the decider was asked: the Request-URI host, the source and the participants' numbers.
+type Asked = Arc<Mutex<Vec<(String, IpAddr, Vec<String>)>>>;
+
+struct FakeDecider(Result<SessionVerdict, ()>, Asked);
 impl SiprecDecider for FakeDecider {
-    fn decide<'a>(&'a self, domain: &'a str, source: IpAddr) -> DecideFuture<'a> {
-        assert_eq!(
-            domain, "office.test",
-            "the Request-URI host, lower-cased, without a port"
-        );
-        assert_eq!(source, "198.51.100.20".parse::<IpAddr>().unwrap());
+    fn decide<'a>(
+        &'a self,
+        domain: &'a str,
+        source: IpAddr,
+        numbers: &'a [String],
+    ) -> DecideFuture<'a> {
+        self.1.lock().unwrap_or_else(PoisonError::into_inner).push((
+            domain.to_owned(),
+            source,
+            numbers.to_vec(),
+        ));
         let verdict = self.0.clone();
         Box::pin(async move {
             verdict.map_err(|()| siphon_pbx_core::Error::Invalid("the database is down".to_owned()))
@@ -135,7 +143,16 @@ impl FakeControl {
 }
 impl SiprecControl for FakeControl {
     fn remember<'a>(&'a self, taken: &'a Taken) -> VerbFuture<'a> {
-        self.say(format!("remember {} {}", taken.tenant, taken.key.len()));
+        self.say(format!(
+            "remember {} {}",
+            taken
+                .recipients
+                .iter()
+                .map(|recipient| recipient.tenant.as_str())
+                .collect::<Vec<_>>()
+                .join(","),
+            taken.key.len()
+        ));
         self.remembered
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -157,6 +174,8 @@ impl SiprecControl for FakeControl {
 struct FakeHistory {
     calls: Mutex<Vec<SiprecCall>>,
     parts: Mutex<Vec<(String, i32, String, Source)>>,
+    /// The organisation each stored part was stored for, in the order of `parts`.
+    part_tenants: Mutex<Vec<String>>,
     imported: Mutex<Vec<(String, u32)>>,
     fail_store: bool,
 }
@@ -190,11 +209,22 @@ impl CallHistory for FakeHistory {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(call.clone());
-        Box::pin(async { Ok(ROW.to_owned()) })
+        let written = self
+            .calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        // The first call is `ROW`, the next ones `ROW` and their number, so each organisation's is its own.
+        let id = if written == 1 {
+            ROW.to_owned()
+        } else {
+            format!("{ROW}-{written}")
+        };
+        Box::pin(async move { Ok(id) })
     }
     fn store_recording_part<'a>(
         &'a self,
-        _tenant: &'a TenantId,
+        tenant: &'a TenantId,
         call_id: &'a str,
         part: &'a NewPart<'a>,
     ) -> StorePartFuture<'a> {
@@ -203,6 +233,10 @@ impl CallHistory for FakeHistory {
             .map(|info| info.duration_ms)
             .unwrap_or_default();
         if !self.fail_store {
+            self.part_tenants
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(tenant.to_string());
             self.parts
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -279,14 +313,16 @@ impl Recordings for FakeRecordings {
 struct World {
     volume: Volume,
     history: Arc<FakeHistory>,
+    asked: Asked,
     services: SiprecServices,
 }
 
 fn world(verdict: Result<SessionVerdict, ()>, history: FakeHistory) -> World {
     let volume = Volume::new();
     let history = Arc::new(history);
+    let asked = Asked::default();
     let services = SiprecServices {
-        decider: Arc::new(FakeDecider(verdict)),
+        decider: Arc::new(FakeDecider(verdict, asked.clone())),
         history: history.clone(),
         recordings: Arc::new(FakeRecordings(volume.0.clone())),
         clock: Arc::new(FixedClock("2026-11-19T10:00:00Z".parse().unwrap())),
@@ -294,13 +330,21 @@ fn world(verdict: Result<SessionVerdict, ()>, history: FakeHistory) -> World {
     World {
         volume,
         history,
+        asked,
         services,
+    }
+}
+
+fn recipient(tenant: &str, selected_by: Option<&str>) -> Recipient {
+    Recipient {
+        tenant: TenantId::new(tenant.to_owned()),
+        selected_by: selected_by.map(str::to_owned),
     }
 }
 
 fn record() -> Result<SessionVerdict, ()> {
     Ok(SessionVerdict::Record {
-        tenant: TenantId::new(TENANT.to_owned()),
+        recipients: vec![recipient(TENANT, None)],
     })
 }
 
@@ -380,6 +424,7 @@ fn an_offer_is_read_for_its_domain_and_source_and_a_plain_call_is_not_one() {
             sip_call_id: "rec-1@example.test".to_owned(),
             domain: "office.test".to_owned(),
             source: "198.51.100.20".parse().unwrap(),
+            numbers: vec!["+15550100001".to_owned(), "+15550100002".to_owned()],
         }
     );
     let mut tel = offer_payload();
@@ -707,7 +752,8 @@ async fn the_source_a_session_is_remembered_with_is_the_offers_and_what_is_remem
     // What the channel is given is what a restart reads back, name for name.
     let snapshot = serde_json::json!({"vars": {
         VARIABLE_KEY: remembered[0].key,
-        VARIABLE_TENANT: remembered[0].tenant.as_str(),
+        VARIABLE_TENANT: remembered[0].first_tenant().unwrap().as_str(),
+        VARIABLE_RECIPIENTS: remembered[0].recipients_variable(),
         VARIABLE_STARTED_AT: remembered[0].started_at.to_string(),
         VARIABLE_SOURCE: remembered[0].source.unwrap().to_string(),
     }});
@@ -774,4 +820,299 @@ fn every_outcome_is_counted_under_its_own_label() {
     assert_eq!(counted(Outcome::Recorded).label(), "siprec_recorded");
     assert_eq!(counted(Outcome::Refused).label(), "siprec_refused");
     assert_eq!(counted(Outcome::Failed).label(), "siprec_failed");
+}
+
+const OTHER_TENANT: &str = "6f1d0c52-0000-4000-8000-0000000000bb";
+
+fn with_participants(aors: &[&str]) -> serde_json::Value {
+    let mut payload = offer_payload();
+    payload["invite"]["ruri"] = serde_json::json!("sip:192.0.2.10;user=phone");
+    payload["recording_session"]["participants"] = serde_json::Value::Array(
+        aors.iter()
+            .enumerate()
+            .map(|(index, aor)| serde_json::json!({"participant_id": format!("p-{index}"), "aor": aor}))
+            .collect(),
+    );
+    payload
+}
+
+#[test]
+fn an_offer_to_an_address_carries_the_numbers_of_its_participants_whatever_their_scheme() {
+    let offer = parse_offer(
+        "x",
+        &with_participants(&[
+            "sip:+15550100001@example.test;user=phone",
+            "tel:+15550100002;phone-context=example.test",
+            "sips:15550100003@example.test",
+            "\"Front desk\" <sip:610@192.0.2.20>",
+            // The same number again, and addresses with no user part, name nobody's number.
+            "sip:+15550100001@other.example.test",
+            "sip:192.0.2.30",
+        ]),
+    )
+    .expect("an offer");
+    assert_eq!(
+        offer.domain, "192.0.2.10",
+        "the host is the address it was sent to"
+    );
+    assert_eq!(
+        offer.numbers,
+        vec!["+15550100001", "+15550100002", "15550100003", "610"]
+    );
+    // The positive control: an offer with no participants has no numbers, and is still an offer.
+    let mut none = offer_payload();
+    none["recording_session"] = serde_json::json!({});
+    assert_eq!(
+        parse_offer("x", &none).expect("an offer").numbers,
+        Vec::<String>::new()
+    );
+}
+
+#[tokio::test]
+async fn the_decider_is_asked_the_host_the_source_and_the_numbers_of_the_offer() {
+    let world = world(record(), FakeHistory::default());
+    let control = FakeControl::default();
+    session(
+        &world,
+        &control,
+        &["s-0.opus"],
+        in_directory(&["s-0.opus"]),
+        session_metadata(),
+    )
+    .await;
+
+    assert_eq!(
+        world.asked.lock().unwrap().clone(),
+        vec![(
+            "office.test".to_owned(),
+            "198.51.100.20".parse::<IpAddr>().unwrap(),
+            vec!["+15550100001".to_owned(), "+15550100002".to_owned()],
+        )],
+        "the Request-URI host lower-cased without a port, the client's address, the participants' numbers"
+    );
+}
+
+#[test]
+fn a_session_no_organisation_owns_a_number_of_is_not_found_and_one_every_owner_refused_is_forbidden()
+ {
+    assert_eq!(refusal_by_numbers(false).0, 404);
+    assert_eq!(refusal_by_numbers(true).0, 403);
+}
+
+#[tokio::test]
+async fn a_session_decided_for_nobody_is_refused_500_never_taken() {
+    let world = world(
+        Ok(SessionVerdict::Record {
+            recipients: Vec::new(),
+        }),
+        FakeHistory::default(),
+    );
+    let control = FakeControl::default();
+    let (_sender, mailbox) = mpsc::channel(1);
+
+    let outcome = run(offer(), &control, mailbox, &world.services).await;
+
+    assert_eq!(outcome, Outcome::Failed);
+    assert_eq!(control.said(), vec!["reject 500 Server Internal Error"]);
+}
+
+fn two_organisations() -> Result<SessionVerdict, ()> {
+    Ok(SessionVerdict::Record {
+        recipients: vec![
+            recipient(TENANT, Some("+15550100001")),
+            recipient(OTHER_TENANT, Some("+15550100002")),
+        ],
+    })
+}
+
+#[tokio::test]
+async fn a_session_taken_for_two_organisations_is_one_recording_with_a_call_and_a_copy_for_each() {
+    let world = world(two_organisations(), FakeHistory::default());
+    let control = FakeControl::default();
+
+    let outcome = session(
+        &world,
+        &control,
+        &["s-0.opus"],
+        in_directory(&["s-0.opus"]),
+        session_metadata(),
+    )
+    .await;
+
+    assert_eq!(outcome, Outcome::Recorded);
+    let said = control.said();
+    assert_eq!(said[0], format!("remember {TENANT},{OTHER_TENANT} 32"));
+    assert_eq!(
+        said.iter()
+            .filter(|said| said.starts_with("accept "))
+            .count(),
+        1,
+        "one session, one 200: {said:?}"
+    );
+    let calls = world.history.calls.lock().unwrap().clone();
+    let by: Vec<(&str, Option<&str>)> = calls
+        .iter()
+        .map(|call| (call.tenant.as_str(), call.selected_by.as_deref()))
+        .collect();
+    assert_eq!(
+        by,
+        vec![
+            (TENANT, Some("+15550100001")),
+            (OTHER_TENANT, Some("+15550100002"))
+        ],
+        "each organisation's call names the number that selected it"
+    );
+    assert!(calls.iter().all(|call| call.recorded_parts == 1));
+    let parts = world.history.parts.lock().unwrap().clone();
+    let tenants = world.history.part_tenants.lock().unwrap().clone();
+    assert_eq!(parts.len(), 2, "a copy each");
+    assert_eq!(tenants, vec![TENANT, OTHER_TENANT]);
+    assert_ne!(
+        parts[0].0, parts[1].0,
+        "stored against each organisation's own call"
+    );
+    assert_ne!(
+        parts[0].2, parts[1].2,
+        "under a key of its own, which is unique system-wide"
+    );
+    for (part, tenant) in parts.iter().zip(&tenants) {
+        assert!(
+            part.2.starts_with(SIPREC_DIRECTORY_PREFIX)
+                && part.2.contains(tenant.as_str())
+                && part.2.ends_with("/s-0.opus"),
+            "{}",
+            part.2
+        );
+    }
+    let imported = world.history.imported.lock().unwrap().clone();
+    assert_eq!(imported.len(), 2);
+    assert!(imported.iter().all(|(_, stored)| *stored == 1));
+    // Imported for both, so the file and its directory are gone.
+    assert_eq!(std::fs::read_dir(&world.volume.0).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn with_two_organisations_a_file_one_could_not_store_stays_on_the_volume() {
+    let world = world(
+        two_organisations(),
+        FakeHistory {
+            fail_store: true,
+            ..FakeHistory::default()
+        },
+    );
+    let control = FakeControl::default();
+
+    let outcome = session(
+        &world,
+        &control,
+        &["s-0.opus"],
+        in_directory(&["s-0.opus"]),
+        session_metadata(),
+    )
+    .await;
+
+    assert_eq!(outcome, Outcome::Failed);
+    assert!(
+        Path::new(&accepted_directory(&control))
+            .join("s-0.opus")
+            .exists()
+    );
+    assert_eq!(
+        world.history.calls.lock().unwrap().len(),
+        2,
+        "both calls are still written"
+    );
+}
+
+#[test]
+fn the_recipients_of_a_session_are_read_back_from_its_channel_variables_with_their_numbers() {
+    let key = "0123456789abcdef0123456789abcdef";
+    let taken = Taken {
+        key: key.to_owned(),
+        recipients: vec![
+            recipient(TENANT, Some("+15550100001")),
+            recipient(OTHER_TENANT, None),
+        ],
+        started_at: "2026-11-19T09:59:00Z".parse().unwrap(),
+        source: Some("198.51.100.20".parse().unwrap()),
+    };
+    let snapshot = serde_json::json!({"vars": {
+        VARIABLE_KEY: key,
+        VARIABLE_TENANT: taken.first_tenant().unwrap().as_str(),
+        VARIABLE_RECIPIENTS: taken.recipients_variable(),
+        VARIABLE_STARTED_AT: "2026-11-19T09:59:00Z",
+        VARIABLE_SOURCE: "198.51.100.20",
+    }});
+    assert_eq!(Taken::from_snapshot(&snapshot), Some(taken));
+}
+
+#[test]
+fn a_session_an_earlier_release_took_for_one_organisation_still_resumes_for_it() {
+    let key = "0123456789abcdef0123456789abcdef";
+    let legacy = serde_json::json!({"vars": {
+        VARIABLE_KEY: key, VARIABLE_TENANT: TENANT, VARIABLE_STARTED_AT: "2026-11-19T09:59:00Z",
+    }});
+    let taken = Taken::from_snapshot(&legacy).expect("a legacy session is ours");
+    assert_eq!(taken.recipients, vec![recipient(TENANT, None)]);
+    // A list that is garbled or empty falls back to the single organisation, never to none.
+    for garbled in ["not json", "[]", "{\"tenant\": \"x\"}", "[{\"nope\": 1}]"] {
+        let snapshot = serde_json::json!({"vars": {
+            VARIABLE_KEY: key, VARIABLE_TENANT: TENANT, VARIABLE_RECIPIENTS: garbled,
+            VARIABLE_STARTED_AT: "2026-11-19T09:59:00Z",
+        }});
+        assert_eq!(
+            Taken::from_snapshot(&snapshot).expect("ours").recipients,
+            vec![recipient(TENANT, None)],
+            "{garbled}"
+        );
+    }
+    // No list and no organisation is no session of ours.
+    let nobody = serde_json::json!({"vars": {VARIABLE_KEY: key, VARIABLE_STARTED_AT: "2026-11-19T09:59:00Z"}});
+    assert_eq!(Taken::from_snapshot(&nobody), None);
+}
+
+#[tokio::test]
+async fn a_session_taken_for_two_organisations_is_finished_for_both_after_a_restart() {
+    let world = world(Err(()), FakeHistory::default());
+    let key = "0123456789abcdef0123456789abcdef";
+    let taken = Taken {
+        key: key.to_owned(),
+        recipients: vec![
+            recipient(TENANT, Some("+15550100001")),
+            recipient(OTHER_TENANT, Some("+15550100002")),
+        ],
+        started_at: "2026-11-19T09:59:00Z".parse().unwrap(),
+        source: Some("198.51.100.20".parse().unwrap()),
+    };
+    let snapshot = serde_json::json!({"vars": {
+        VARIABLE_KEY: key,
+        VARIABLE_TENANT: TENANT,
+        VARIABLE_RECIPIENTS: taken.recipients_variable(),
+        VARIABLE_STARTED_AT: "2026-11-19T09:59:00Z",
+    }});
+    let resumed = Taken::from_snapshot(&snapshot).expect("ours");
+    let directory = world.services.recordings.siprec_directory(key);
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(Path::new(&directory).join("s-0.opus"), STEREO_OGG_OPUS).unwrap();
+    let (sender, mailbox) = mpsc::channel(4);
+    sender
+        .send(SessionInput::SessionEnded(ended(
+            &[&format!("{directory}/s-0.opus")],
+            session_metadata(),
+        )))
+        .await
+        .unwrap();
+    drop(sender);
+
+    let outcome = resume("rec-1@example.test", &resumed, mailbox, &world.services).await;
+
+    assert_eq!(outcome, Outcome::Recorded);
+    let calls = world.history.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].selected_by.as_deref(), Some("+15550100002"));
+    assert_eq!(world.history.parts.lock().unwrap().len(), 2);
+    assert_eq!(
+        world.history.part_tenants.lock().unwrap().clone(),
+        vec![TENANT, OTHER_TENANT]
+    );
 }

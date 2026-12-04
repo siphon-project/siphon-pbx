@@ -206,6 +206,8 @@ pub struct RecordedCall {
     /// For a recording session another PBX sent (SIPREC): the recording client's address. Null for every other
     /// call, and for a session recorded before this was kept.
     pub siprec_source: Option<String>,
+    /// For a recording session sent to the PBX's address: the participant number that selected the organisation.
+    pub siprec_selected_by: Option<String>,
     pub started_at: jiff::Timestamp,
     pub ended_at: jiff::Timestamp,
     pub duration_ms: i64,
@@ -479,7 +481,8 @@ fn recording_columns() -> String {
          call_recordings.format, call_recordings.channels, call_recordings.started_at,
          call_recordings.duration_ms, length(call_recordings.audio)::bigint,
          calls.id::text, calls.sip_call_id, calls.caller_number, calls.caller_name,
-         calls.dialled_number, {DIRECTION}, calls.started_at, calls.ended_at, host(calls.siprec_source)"
+         calls.dialled_number, {DIRECTION}, calls.started_at, calls.ended_at, host(calls.siprec_source),
+         calls.siprec_selected_by"
     )
 }
 
@@ -506,6 +509,7 @@ fn recording_from_row(row: &tokio_postgres::Row) -> Result<Recording> {
                 .map(Direction::parse)
                 .transpose()?,
             siprec_source: row.get(16),
+            siprec_selected_by: row.get(17),
             started_at: call_started,
             ended_at: call_ended,
             duration_ms: call_ended

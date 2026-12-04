@@ -69,7 +69,7 @@ jobs:
           crates/siphon-pbx-control/src/resolve.rs 2486 # grew by accretion; split pending (+8: the proxy of a trunk as the control plane hop of a route; +20: the release of a refused reattached web call token, its trait method and implementation; +11: the spending process on the web-call method; +74: the stranger gate over WebSocket, the gate every call passes, now shared with web calls, and their two trait methods; the rest is in resolve/web_calls.rs)
           crates/siphon-pbx-core/src/voice_bots.rs 2553 # grew by accretion; split pending (+206: the operator by-name write with its authority and one-bot rule)
           crates/siphon-pbx-core/src/config.rs 2134 # one field per setting (+14: the TLS listen setting the capture reads; +11: the turn section field, wiring and variables; the rest is in turn_config.rs)
-          crates/siphon-pbx-control/src/live.rs 1964 # grew by accretion; split pending (+6: a web call takes the media profiles of a registered browser; +45: the two split verbs, its two events and the completed transfer event, with their tests; +5: the recording client address kept on a SIPREC channel)
+          crates/siphon-pbx-control/src/live.rs 1968 # grew by accretion; split pending (+6: a web call takes the media profiles of a registered browser; +45: the two split verbs, its two events and the completed transfer event, with their tests; +5: the recording client address kept on a SIPREC channel; +4: the list of organisations a SIPREC session was taken for)
           crates/siphon-pbx-core/src/trunks.rs 1941 # grew by accretion (+25 for the lease hold served to siphon-sip, #417; +24 for the outbound proxy of a trunk, read, written and served; +46 for the registration number of a trunk: its setting, column, address of record, secrets guard and the SQL that matches it; its validation is in registration_user.rs); split pending
           crates/siphon-pbx/src/main.rs 1851 # grew by accretion; split pending (+4: the TLS hop handed to the capture collector; +6: the trunk refresh held until the HTTP listener is bound; +13: the periodic web-call reconcile task, which lives in web_call_sweep.rs, and the instance id the live-call registry carries; +1: the TURN switch handed to the proxy; +8: TURN startup wiring; +5: the web-call restart reconcile and sweep, which live in web_call_sweep.rs; +3: the translation session store wired into the call actors; +1: the live-call counters it meters translated seconds on)
           crates/siphon-pbx-core/src/identity_providers.rs 1799 # grew by accretion; split pending
@@ -80,7 +80,7 @@ jobs:
           crates/siphon-pbx-control/src/originate.rs 1688 # grew by accretion; split pending (+2: a placed call carries no web call)
           crates/siphon-pbx-api/src/lib.rs 1649 # the route table (+4: the ice-servers route and its state field; +17: the web-call routes; +14: the websocket origin routes, one pair for the organisation and one for the operator; +14: the operator voice bot routes; +8: the translator brief route and its router; +10: the mid-call translation routes and the cluster route that carries them; +9: the operator routes for the caps on translated calls)
           crates/siphon-pbx-core/src/extensions.rs 1561 # grew by accretion; split pending
-          crates/siphon-pbx-core/src/migrate.rs 1516 # the migration registry, one entry per migration
+          crates/siphon-pbx-core/src/migrate.rs 1524 # the migration registry, one entry per migration
           '
           status=0
           while IFS= read -r file; do

@@ -1833,7 +1833,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
             89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
             108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
-            125, 126, 127, 128, 129, 130, 131,
+            125, 126, 127, 128, 129, 130, 131, 132,
         ]
     );
     drop(connection);
@@ -3905,7 +3905,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
                 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
                 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123,
-                124, 125, 126, 127, 128, 129, 130, 131,
+                124, 125, 126, 127, 128, 129, 130, 131, 132,
             ]
         );
     }
@@ -5775,10 +5775,14 @@ async fn a_recording_sessions_source_address_is_kept_and_read_back_and_no_other_
     let metadata = json!({
         "session_id": "c2Vzc2lvbg==", "participants": [], "streams": [], "participant_stream": [],
     });
-    for (sip_call_id, source) in [
-        ("v4@example.invalid", Some("192.0.2.20")),
-        ("v6@example.invalid", Some("2001:db8::20")),
-        ("none@example.invalid", None),
+    for (sip_call_id, source, selected_by) in [
+        (
+            "v4@example.invalid",
+            Some("192.0.2.20"),
+            Some("+15550100001"),
+        ),
+        ("v6@example.invalid", Some("2001:db8::20"), None),
+        ("none@example.invalid", None, None),
     ] {
         calls::record_siprec(
             database,
@@ -5793,6 +5797,7 @@ async fn a_recording_sessions_source_address_is_kept_and_read_back_and_no_other_
                 ended_at: at,
                 recorded_parts: 0,
                 source: source.map(|source| source.parse().expect("address")),
+                selected_by: selected_by.map(str::to_owned),
                 metadata: metadata.clone(),
             },
         )
@@ -5818,6 +5823,16 @@ async fn a_recording_sessions_source_address_is_kept_and_read_back_and_no_other_
     );
     let none = read("none@example.invalid").await;
     assert_eq!((none.origin, none.siprec_source), ("siprec", None));
+    // The number that selected the organisation is read back on the call it selected, and only there.
+    assert_eq!(
+        read("v4@example.invalid")
+            .await
+            .siprec_selected_by
+            .as_deref(),
+        Some("+15550100001")
+    );
+    assert_eq!(read("v6@example.invalid").await.siprec_selected_by, None);
+    assert_eq!(none.siprec_selected_by, None);
     test.finish().await.expect("cleanup");
 }
 
@@ -42241,7 +42256,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
         report.applied,
         vec![
             105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
-            122, 123, 124, 125, 126, 127, 128, 129, 130, 131,
+            122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132,
         ]
     );
     drop(connection);
@@ -42643,7 +42658,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
         report.applied,
         vec![
             106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
-            123, 124, 125, 126, 127, 128, 129, 130, 131
+            123, 124, 125, 126, 127, 128, 129, 130, 131, 132
         ]
     );
     assert_eq!(report.schema_version, latest_version());

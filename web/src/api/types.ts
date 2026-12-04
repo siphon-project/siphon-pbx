@@ -2186,6 +2186,9 @@ export interface RecordedCall {
   /** For a recording session another PBX sent (SIPREC): the address of the recording client. Null for every other
    *  call, and for a session recorded before it was kept. */
   siprec_source: string | null;
+  /** For a recording session sent to the PBX's address rather than to an organisation's domain: the participant
+   *  number that selected this organisation. Null for every other call, and for a session attributed by domain. */
+  siprec_selected_by: string | null;
   started_at: string;
   ended_at: string;
   duration_ms: number;
@@ -2601,6 +2604,9 @@ export interface CallRecord {
   /** For a recording session another PBX sent: the address of the recording client. Null for every other call, and
    *  for a session recorded before it was kept. */
   siprec_source: string | null;
+  /** For a recording session sent to the PBX's address rather than to an organisation's domain: the participant
+   *  number that selected this organisation. Null for every other call, and for a session attributed by domain. */
+  siprec_selected_by: string | null;
   /** Who holds the call against deletion by age, or null when nobody does. An organisation cannot lift the
    *  operator's hold. */
   legal_hold: CallHolder | null;

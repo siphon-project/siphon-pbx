@@ -7323,3 +7323,176 @@ mod websocket_strangers {
         test.finish().await.expect("cleanup");
     }
 }
+
+// ── a SIPREC session attributed by its participants' numbers ───────────────────────────────────────────
+
+/// **A recording session sent to an address is taken for exactly the organisations that own a participant's
+/// number and take recordings from the source, and refused 404 or 403 otherwise.** Every refusal sits beside
+/// the same session taken for somebody entitled to it.
+#[tokio::test]
+async fn a_siprec_session_sent_to_an_address_is_taken_for_each_organisation_that_owns_a_number_and_lists_the_source()
+ {
+    use siphon_pbx_control::siprec::{
+        DatabaseSiprecDecider, Recipient, SessionVerdict, SiprecDecider,
+    };
+    use siphon_pbx_core::access_rules::{self, AccessRules, NewAccessRule, RuleAction};
+    use siphon_pbx_core::geo::{Geo, GeoDatabases};
+    use siphon_pbx_core::siprec::{self, NewSource, OrganisationSettings};
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let other = tenants::create(
+        database,
+        &operator,
+        &Organisation {
+            name: "Other Office".to_owned(),
+            time_zone: ZoneName::new("Europe/Amsterdam").expect("zone"),
+        },
+        &a_plan(),
+    )
+    .await
+    .expect("organisation");
+    give_numbers(database, &tenant, 15550100001, 15550100001).await;
+    // The other organisation owns a block, and its participant is inside it.
+    give_numbers(database, &other, 15550100200, 15550100299).await;
+    let switch = |tenant: TenantId, enabled: bool, network: &'static str| {
+        let operator = operator.clone();
+        async move {
+            siprec::set_organisation(
+                database,
+                Actor::Operator(&operator),
+                &tenant,
+                &OrganisationSettings {
+                    enabled,
+                    sources: vec![NewSource {
+                        network: network.to_owned(),
+                        note: String::new(),
+                    }],
+                },
+            )
+            .await
+            .expect("settings");
+        }
+    };
+    switch(tenant.clone(), true, "198.51.100.0/24").await;
+    switch(other.clone(), true, "198.51.100.0/24").await;
+    let decider = DatabaseSiprecDecider::new(
+        database.clone(),
+        Arc::new(Geo::with_lifetime(
+            Arc::new(GeoDatabases::new(None)),
+            std::time::Duration::ZERO,
+        )),
+        Arc::new(AccessRules::with_lifetime(std::time::Duration::ZERO)),
+    );
+    let source: std::net::IpAddr = "198.51.100.20".parse().expect("address");
+    let ask = |domain: &'static str, numbers: &[&str]| {
+        let numbers: Vec<String> = numbers.iter().map(|number| (*number).to_owned()).collect();
+        let decider = &decider;
+        async move {
+            decider
+                .decide(domain, source, &numbers)
+                .await
+                .expect("decision")
+        }
+    };
+    let recipient = |tenant: &TenantId, number: Option<&str>| Recipient {
+        tenant: tenant.clone(),
+        selected_by: number.map(str::to_owned),
+    };
+    let refused_with = |verdict: &SessionVerdict| match verdict {
+        SessionVerdict::Refuse { code, .. } => *code,
+        SessionVerdict::Record { .. } => 0,
+    };
+
+    // The domain wins: that organisation alone, whatever numbers the participants carry.
+    assert_eq!(
+        ask("office.test", &["+15550100250"]).await,
+        SessionVerdict::Record {
+            recipients: vec![recipient(&tenant, None)]
+        }
+    );
+    // An address with one match, either spelling.
+    for number in ["+15550100001", "15550100001"] {
+        assert_eq!(
+            ask("192.0.2.10", &[number]).await,
+            SessionVerdict::Record {
+                recipients: vec![recipient(&tenant, Some(number))]
+            },
+            "{number}"
+        );
+    }
+    // Both organisations, one of them through its block, are taken together, in the order listed.
+    assert_eq!(
+        ask("192.0.2.10", &["+15550100001", "+15550100250"]).await,
+        SessionVerdict::Record {
+            recipients: vec![
+                recipient(&tenant, Some("+15550100001")),
+                recipient(&other, Some("+15550100250"))
+            ]
+        }
+    );
+    // No numbers, and a number nobody owns, are 404.
+    assert_eq!(refused_with(&ask("192.0.2.10", &[]).await), 404);
+    assert_eq!(
+        refused_with(&ask("192.0.2.10", &["+15559999999"]).await),
+        404
+    );
+
+    // One organisation refuses through its own access rules: the other still takes the session.
+    access_rules::add(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        &NewAccessRule {
+            action: RuleAction::Deny,
+            network: "198.51.100.0/24".to_owned(),
+            note: "a test".to_owned(),
+        },
+        "203.0.113.9".parse().expect("address"),
+    )
+    .await
+    .expect("rule");
+    assert_eq!(
+        ask("192.0.2.10", &["+15550100001", "+15550100250"]).await,
+        SessionVerdict::Record {
+            recipients: vec![recipient(&other, Some("+15550100250"))]
+        }
+    );
+    // The only owner refusing is 403, not 404: its number did match.
+    assert_eq!(
+        refused_with(&ask("192.0.2.10", &["+15550100001"]).await),
+        403
+    );
+    // The domain's own organisation refusing is its refusal, as it always was.
+    assert_eq!(
+        refused_with(&ask("office.test", &["+15550100250"]).await),
+        403
+    );
+
+    // The other organisation switched off, or listing another network, refuses too.
+    switch(other.clone(), false, "198.51.100.0/24").await;
+    assert_eq!(
+        refused_with(&ask("192.0.2.10", &["+15550100001", "+15550100250"]).await),
+        403
+    );
+    switch(other.clone(), true, "203.0.113.0/24").await;
+    assert_eq!(
+        refused_with(&ask("192.0.2.10", &["+15550100250"]).await),
+        403
+    );
+    // The positive control: listing the source again takes it.
+    switch(other.clone(), true, "198.51.100.0/24").await;
+    assert_eq!(
+        ask("192.0.2.10", &["+15550100250"]).await,
+        SessionVerdict::Record {
+            recipients: vec![recipient(&other, Some("+15550100250"))]
+        }
+    );
+    // A disabled organisation takes nothing.
+    tenants::disable(database, &operator, &other)
+        .await
+        .expect("disable");
+    assert_eq!(
+        refused_with(&ask("192.0.2.10", &["+15550100250"]).await),
+        403
+    );
+}
