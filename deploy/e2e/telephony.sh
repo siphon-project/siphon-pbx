@@ -13823,6 +13823,22 @@ grep -qiE '^(From|f):.*sip:\+15550123@carrier.invalid' <<<"$number_received" ||
   fail "a REGISTER still names the username in its To or From: $number_received"
 grep -qiE '^Authorization:.*username="office-pbx"' <<<"$number_received" ||
   fail "the retried REGISTER's Authorization does not carry the account username: $number_received"
+# The registrar challenged with "DIGEST" in capitals and bare commas: the retry answers it with qop=auth.
+number_authorization="$(grep -iE '^Authorization:' <<<"$number_received" | tail -n 1)"
+grep -qiE 'qop="?auth"?' <<<"$number_authorization" && grep -qiE 'nc=0*1' <<<"$number_authorization" &&
+  grep -qiE 'cnonce="[^"]+"' <<<"$number_authorization" ||
+  fail "the retry did not answer the capitalised qop=auth challenge with qop, nc and cnonce: $number_authorization"
+# It answers the challenge it was given: that realm and nonce, the REGISTER's Request-URI as uri, MD5.
+grep -qE 'realm="carrier\.invalid"' <<<"$number_authorization" &&
+  grep -qE 'nonce="6f1c9a52d0e84b37a1c5f2e90b7d3a44"' <<<"$number_authorization" ||
+  fail "the retry's Authorization does not echo the challenge's realm and nonce: $number_authorization"
+number_request_uri="$(grep -E '^REGISTER ' <<<"$number_received" | tail -n 1 | awk '{print $2}')"
+[[ "$number_request_uri" == sip:carrier.invalid* ]] ||
+  fail "the retried REGISTER's Request-URI is $number_request_uri, not the registrar domain"
+grep -qF "uri=\"$number_request_uri\"" <<<"$number_authorization" ||
+  fail "the retry's Authorization uri is not the REGISTER's Request-URI $number_request_uri: $number_authorization"
+! grep -qiE 'algorithm=' <<<"$number_authorization" || grep -qiE 'algorithm="?MD5"?' <<<"$number_authorization" ||
+  fail "the retry's Authorization names an algorithm other than the challenge's MD5: $number_authorization"
 # The Contact's user is the number too, and not the username: this is what the carrier is told to call.
 grep -qiE '^(Contact|m):.*<?sip:\+15550123@' <<<"$number_received" ||
   fail "the REGISTER's Contact does not carry the registration number as its user: $number_received"

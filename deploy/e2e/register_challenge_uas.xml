@@ -11,6 +11,10 @@
   registrar domain, that To and From carry the registration number, and that the Authorization's username is
   the account's: the three things a registrar that keys accounts by number needs to see.
 
+  The challenge names its scheme in capitals and separates its parameters with bare commas, as some carrier
+  registrars do: the scheme is case-insensitive (RFC 3261 section 25.1, RFC 7616) and linear white space
+  around the comma is optional, so the retry must still answer it, with qop=auth, nc and cnonce.
+
   The retried REGISTER's Contact must carry the registration number as its user (`check_it`: a Contact that
   still carries the username fails the call here as well as in telephony.sh), and the 200 binds exactly that
   Contact, as a registrar does. telephony.sh then calls it with invite_contact_hung_up_uac.xml.
@@ -28,7 +32,7 @@ SIP/2.0 401 Unauthorized
 [last_To:];tag=registrar[call_number]
 [last_Call-ID:]
 [last_CSeq:]
-WWW-Authenticate: Digest realm="carrier.invalid", nonce="6f1c9a52d0e84b37a1c5f2e90b7d3a44", algorithm=MD5
+WWW-Authenticate: DIGEST realm="carrier.invalid",qop="auth",nonce="6f1c9a52d0e84b37a1c5f2e90b7d3a44",algorithm=MD5
 User-Agent: siphon-pbx-e2e-registrar
 Content-Length: 0
 
