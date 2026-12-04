@@ -6,6 +6,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **A trunk registers with a carrier whose challenge spells the scheme `DIGEST`.** siphon-sip 1.22.2 reads the
+  `WWW-Authenticate` scheme case-insensitively (RFC 3261 section 25.1), so a registrar that answers a REGISTER
+  with `DIGEST realm="...",qop="auth",...` gets an authorised retry instead of a trunk that never registers. The
+  same release accepts SIPREC metadata sent as bare `application/rs-metadata`. The telephony compose file pins
+  siphon-sip 1.22.2 by index digest.
+
 ## [1.0.3] - 2026-12-03
 
 ### Added
