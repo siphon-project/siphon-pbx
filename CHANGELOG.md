@@ -6,6 +6,8 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.4] - 2026-12-04
+
 ### Added
 
 - **A SIPREC session sent to the PBX's address is attributed by its participants' numbers.** When the
