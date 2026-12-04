@@ -317,6 +317,10 @@ def tshark_rows(pcap, display_filter, fields, decode_as=None):
     else:
         for heuristic in HEURISTICS:
             command += ["--enable-heuristic", heuristic]
+        # The engine's media port is random and Wireshark registers protocols of its own on some ports (UDP
+        # 47000 is hcrt). A port registration is tried before the heuristics by default, so a handshake on such
+        # a port read as that protocol and the call as one with no DTLS at all.
+        command += ["-o", "udp.try_heuristic_first:TRUE"]
     command += ["-Y", display_filter, "-T", "fields", "-E", "separator=|", "-E", "occurrence=a", "-E", "aggregator=,"]
     for field in fields:
         command += ["-e", field]

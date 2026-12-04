@@ -131,6 +131,26 @@ class WireFacts(unittest.TestCase):
             facts["dtls"], {"client_hello": 1, "server_hello": 1, "change_cipher_spec": 2, "use_srtp": 2}
         )
 
+    def test_a_handshake_on_a_port_wireshark_gives_another_protocol_is_still_read_as_dtls(self):
+        # The engine picks its media port at random, and Wireshark registers protocols of its own on some of
+        # them (UDP 47000 is hcrt). A port registration wins over the DTLS and STUN heuristics unless the
+        # heuristics are tried first, so a call whose engine leg landed there read as no handshake at all.
+        engine = ("127.0.0.1", 47000)
+        facts = self.read(
+            [
+                udp_datagram(BROWSER, engine, stun(0x0001, "abcd:Zq3f")),
+                udp_datagram(engine, BROWSER, stun(0x0101)),
+                udp_datagram(BROWSER, engine, dtls_hello(1, with_use_srtp=True)),
+                udp_datagram(engine, BROWSER, dtls_hello(2, with_use_srtp=True)),
+                udp_datagram(BROWSER, engine, dtls_record(20, b"\1", 1)),
+                udp_datagram(engine, BROWSER, dtls_record(20, b"\1", 1)),
+            ]
+        )
+        self.assertEqual(
+            facts["dtls"], {"client_hello": 1, "server_hello": 1, "change_cipher_spec": 2, "use_srtp": 2}
+        )
+        self.assertEqual((facts["stun"]["requests"], facts["stun"]["successes"]), (1, 1))
+
     def test_a_handshake_that_never_asked_for_srtp_keys_nothing_and_is_read_as_such(self):
         # The positive control for the test above: the same hellos without the extension count as hellos
         # and not as SRTP keying, so the count is the extension and not the handshake.
