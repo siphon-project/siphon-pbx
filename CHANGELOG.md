@@ -6,6 +6,13 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **siphon-rtp 1.1.0.** The telephony layer pins the new media engine. It sends RTP only in the directions the SDP
+  negotiated (RTCP still flows both ways), so a held party no longer receives audio the hold did not allow; the
+  hold, music-on-hold and transfer end-to-end runs check that on this pin. It also adds WebRTC data channels,
+  which nothing in siphon-pbx uses yet.
+
 ## [1.0.4] - 2026-12-04
 
 ### Added
