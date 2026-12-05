@@ -6,6 +6,8 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.5] - 2026-12-05
+
 ### Changed
 
 - **siphon-rtp 1.2.0.** The telephony layer pins the new media engine. Since 1.1.0 it sends RTP only in the
