@@ -8,6 +8,8 @@ name: repo hygiene
 # merges it runs the scan. Anywhere else an empty list is an error, not a pass, because a scan with
 # nothing to look for passes every tree and looks exactly like a clean one.
 #
+# The one exception is the README's sponsors section, see the scan below.
+#
 # `git grep` reads tracked file contents only. Commit messages and pull-request text are not scanned.
 
 on:
@@ -53,8 +55,18 @@ jobs:
             echo "::error::the deny-list pattern matches ordinary text; the list is malformed"
             exit 1
           fi
-          if git grep -nIiE "$pattern" -- .; then
+          if git grep -nIiE "$pattern" -- . ':!README.md'; then
             echo "::error::a tracked file contains a word from the deny list; reword it"
+            exit 1
+          fi
+          # A sponsor may be named in the README's sponsors section, between the two markers, and nowhere
+          # else. The rest of the README is scanned with that section blanked, so line numbers still match.
+          if [ "$(grep -cxF '<!-- sponsors:start -->' README.md)" != 1 ] || [ "$(grep -cxF '<!-- sponsors:end -->' README.md)" != 1 ]; then
+            echo "::error::README.md must hold exactly one sponsors:start and one sponsors:end marker"
+            exit 1
+          fi
+          if awk '$0 == "<!-- sponsors:start -->" {inside = 1} {print inside ? "" : $0} $0 == "<!-- sponsors:end -->" {inside = 0}' README.md | grep -niE "$pattern"; then
+            echo "::error::README.md contains a word from the deny list outside its sponsors section; reword it"
             exit 1
           fi
           echo "clean: no tracked file contains any of the $count listed words"
