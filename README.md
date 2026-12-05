@@ -181,6 +181,7 @@ npm run dev       # on its own port, with /api proxied to a siphon-pbx on 127.0.
 
 ## Partners and sponsors
 
+<!-- sponsors:start -->
 <p align="center">
   <a href="https://cellact.nl/"><img src="docs/assets/partners/cellact-arnacon.png" alt="Cellact and Arnacon, SIPhon Platform Partner" height="80"></a>
   &nbsp;&nbsp;&nbsp;&nbsp;
@@ -196,6 +197,7 @@ carrier-issued number.
 escalates calls in a natural voice, around the clock.
 
 Their support helps drive the SIPhon roadmap forward.
+<!-- sponsors:end -->
 
 ## Commercial support
 
