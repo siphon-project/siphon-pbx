@@ -65,6 +65,11 @@ One package is used in CI only: `@modelcontextprotocol/client`, the official MCP
 lockfile and installed with `npm ci --ignore-scripts`, so no install script of it or of what it pulls
 in runs. It is never shipped, so it is not in the bill of materials.
 
+The documentation site is built in CI only, by `pages.yml`, with mkdocs-material and its Python
+dependencies, every package pinned to an exact version in `docs-build/requirements.txt`. Nothing from it
+is in the image or the binary. The site serves the console's own typefaces and brand mark from
+`web/public` and fetches nothing from a font or asset service.
+
 ## The browser phone
 
 `jssip` 3.13.9, the SIP-over-WebSocket library behind the in-browser phone. The headless end-to-end

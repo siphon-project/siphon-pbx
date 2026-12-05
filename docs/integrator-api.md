@@ -55,7 +55,7 @@ return, besides the ones above, are:
 | --- | --- | --- |
 | 404 | `not_found` | The organisation, the trunk, the extension or the flow does not exist (an id that is not an id too); or a number or block to detach that is not attached; or `"flow": "default"` where the organisation has no default flow. |
 | 409 | `conflict` | The request clashes with what exists, such as a source network another organisation holds, no master key on the deployment to seal a password under, an extension a flow still uses, an organisation with no SIP domain, a mailbox the extension already has, or a number, block of numbers or catch-all another flow already holds. |
-| 409 | `draft_pending` | A flow has changes nobody has published (or was never published), so a number is not attached to or detached from its live version. See [Numbers](#numbers). |
+| 409 | `draft_pending` | A flow has changes nobody has published (or was never published), so a number is not attached to or detached from its live version. See [Numbers and the default flow](#numbers-and-the-default-flow). |
 | 409 | `flow_exists` | The default flow was asked for and the organisation has a flow of that name. The answer carries its id as `error.flow_id`. |
 | 409 | `no_deployment_voice_bot` | The default flow was asked for and the deployment has no voice bot. |
 | 422 | `invalid` | The body was read and a value is refused: a setting out of range, a combination that does not fit, a name that does not match the address, a number that cannot be an extension, a `voicemail` that differs from the extension's mailbox. |

@@ -45,3 +45,4 @@ plans/
 /fuzz/corpus
 /fuzz/artifacts
 /fuzz/coverage
+site/

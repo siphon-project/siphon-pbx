@@ -6,6 +6,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **A documentation site, siphon-pbx.org.** Getting started, deploying to a server, how call flows work and a
+  reference of every flow block, which is generated from the flow schema and the designer's catalogue at build
+  time so it cannot fall behind the release. The configuration reference, integrator API, architecture and
+  supply-chain pages are published there too. It is published from each release tag; the README keeps a short
+  quick start and links to it.
+
 ## [1.0.5] - 2026-12-05
 
 ### Changed

@@ -1,0 +1,93 @@
+site_name: SIPhon /pbx
+site_description: A PBX on siphon-sip and siphon-rtp, with call flows as versioned data and voice AI as a building block
+site_url: https://siphon-pbx.org/
+repo_url: https://github.com/siphon-project/siphon-pbx
+repo_name: siphon-project/siphon-pbx
+edit_uri: edit/main/docs/
+copyright: MIT-licensed. Part of the SIPhon family.
+
+docs_dir: docs
+# Drafts kept beside the docs in a working tree are never published.
+exclude_docs: |
+  upstream/
+
+# Broken links and anchors fail the strict build.
+validation:
+  omitted_files: warn
+  absolute_links: warn
+  unrecognized_links: warn
+  anchors: warn
+
+hooks:
+  - docs-build/hooks.py
+
+theme:
+  name: material
+  # The typefaces are the console's own, served from this site: nothing is fetched from a font service.
+  font: false
+  logo: assets/brand/siphon-mark-32-reversed.svg
+  favicon: favicon.svg
+  features:
+    - navigation.sections
+    - navigation.top
+    - navigation.instant
+    - navigation.tracking
+    - toc.follow
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.action.edit
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+  icon:
+    repo: fontawesome/brands/github
+
+extra_css:
+  - stylesheets/siphon.css
+
+nav:
+  - Home: index.md
+  - Getting started: getting-started.md
+  - Call flows:
+      - How flows work: flows/index.md
+      - Flow blocks: flows/blocks.md
+  - Voicemail: voicemail.md
+  - Running in production:
+      - Deploying to a server: deployment.md
+      - Configuration: configuration.md
+      - Supply chain & SBOM: supply-chain.md
+  - Integrating:
+      - Integrator API: integrator-api.md
+  - Architecture: architecture.md
+  - Commercial support: support.md
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.superfences
+  - pymdownx.inlinehilite
+  - pymdownx.details
+  - pymdownx.snippets:
+      check_paths: true
+
+plugins:
+  - search

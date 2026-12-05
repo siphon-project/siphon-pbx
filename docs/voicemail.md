@@ -15,7 +15,7 @@ counted from there.
 Click a mailbox name to see its newest 200 messages, including caller details and duration. Messages
 can be played, downloaded as WAV, and deleted. The inbox refreshes every ten seconds. Deleting an
 unused mailbox also deletes its messages. A message counts as new until it is played back or downloaded,
-which is what turns the phone's light out. Email delivery and transcription are not implemented yet.
+which is what turns the phone's light out. A message can also be emailed, with or without the recording (see [Voicemail to email](architecture.md#voicemail-to-email)); it is not transcribed yet.
 
 ## The light on the phone
 

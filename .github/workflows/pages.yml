@@ -1,0 +1,73 @@
+name: docs
+
+# Builds the documentation site from docs/ with mkdocs-material and publishes it to GitHub Pages at
+# siphon-pbx.org.
+#
+# The published site tracks releases, not main: it deploys from a stable `v*` tag, so it always documents
+# the version an operator can install. Pull requests and main build with --strict (a broken link, anchor
+# or nav entry fails) and never deploy. `workflow_dispatch` publishes the chosen branch out of band, for a
+# fix that should not wait for a release.
+#
+# No `paths:` filter on push: it would apply to the tag push too, and a release commit touches none of the
+# docs, so the tag would be filtered out and the release would never publish its site.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - docs/**
+      - docs-build/**
+      - mkdocs.yml
+      - README.md
+      - crates/siphon-pbx-flow/schema/**
+      - web/src/flow/catalogue.ts
+      - web/public/**
+      - .github/workflows/pages.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build the documentation site
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.14"
+      - name: Install the build tools (pinned)
+        run: pip install -r docs-build/requirements.txt
+      - name: Build (strict)
+        env:
+          NO_MKDOCS_2_WARNING: "1"
+        run: mkdocs build --strict
+      - name: Pin the custom domain
+        run: echo "siphon-pbx.org" > site/CNAME
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
+        with:
+          path: site
+
+  deploy:
+    # Only a stable release tag (no `-` prerelease suffix) or a manual run publishes.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-'))
+    needs: build
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5
