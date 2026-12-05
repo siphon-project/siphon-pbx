@@ -15,6 +15,12 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A trunk host that does not resolve no longer stops every organisation's catch-all.** A DNS-named trunk host
+  that could not be resolved, in any organisation, made calls from trunks known by address or source network
+  unroutable to a catch-all: they were answered 404. The organisation behind an address is now found whatever
+  state DNS is in, and while names are unsettled its catch-all takes only the organisation's own numbers (numbers
+  are unique system-wide, so another organisation's number can never land there). A phone is still rung directly
+  only once every name is settled. The sweep's warning now also lists `trunks=` as organisation/trunk (host).
 - **A remote announcement block can name the announcement endpoint the operator provides.** The flow designer
   never loaded it, so the block said "No announcement endpoints yet" while the organisation's Announcement
   endpoints page listed it under "Provided by the operator", and a default-flow template, which may only take a

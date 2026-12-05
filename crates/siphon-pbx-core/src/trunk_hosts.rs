@@ -308,6 +308,8 @@ impl Dns for SystemDns {
 struct NamedHost {
     tenant: TenantId,
     trunk: TrunkId,
+    /// `<organisation name>/<trunk name>`, for the warning an unresolved host earns.
+    label: String,
     host: String,
     port: Option<u16>,
     transport: Transport,
@@ -321,7 +323,10 @@ pub async fn resolve(database: &Database, dns: &impl Dns, now: Timestamp) -> Res
     let connection = database.get().await?;
     let rows = connection
         .query(
-            "SELECT tenant_id::text, id::text, host, port, transport FROM trunks ORDER BY tenant_id, name",
+            "SELECT trunks.tenant_id::text, trunks.id::text, trunks.host, trunks.port, trunks.transport,
+                    tenants.name, trunks.name
+             FROM trunks JOIN tenants ON tenants.id = trunks.tenant_id
+             ORDER BY trunks.tenant_id, trunks.name",
             &[],
         )
         .await?;
@@ -331,6 +336,7 @@ pub async fn resolve(database: &Database, dns: &impl Dns, now: Timestamp) -> Res
         hosts.push(NamedHost {
             tenant: TenantId::new(row.get::<_, &str>(0)),
             trunk: TrunkId::new(row.get::<_, &str>(1)),
+            label: format!("{}/{}", row.get::<_, &str>(5), row.get::<_, &str>(6)),
             host: row.get::<_, &str>(2).to_owned(),
             port: port.and_then(|port| u16::try_from(port).ok()),
             transport: Transport::from_stored(row.get(4))?,
@@ -339,10 +345,16 @@ pub async fn resolve(database: &Database, dns: &impl Dns, now: Timestamp) -> Res
     Ok(sweep(dns, &hosts, now).await)
 }
 
+/// How the warning names an unresolved host's trunk: `<organisation name>/<trunk name> (<host>)`.
+fn describe_unresolved(named_host: &NamedHost) -> String {
+    format!("{} ({})", named_host.label, named_host.host)
+}
+
 /// Look up each host that is a name.
 async fn sweep(dns: &impl Dns, hosts: &[NamedHost], now: Timestamp) -> Resolved {
     let mut addresses: BTreeMap<IpAddr, (TenantId, TrunkId)> = BTreeMap::new();
     let mut unresolved: Vec<String> = Vec::new();
+    let mut unresolved_trunks: Vec<String> = Vec::new();
     let mut named = 0_usize;
     for named_host in hosts {
         let host = named_host.host.as_str();
@@ -361,6 +373,7 @@ async fn sweep(dns: &impl Dns, hosts: &[NamedHost], now: Timestamp) -> Resolved 
             Err(error) => {
                 tracing::debug!(host, %error, "a trunk host would not resolve");
                 unresolved.push(host.to_owned());
+                unresolved_trunks.push(describe_unresolved(named_host));
             }
         }
     }
@@ -369,6 +382,7 @@ async fn sweep(dns: &impl Dns, hosts: &[NamedHost], now: Timestamp) -> Resolved 
             hosts = named,
             unresolved = unresolved.len(),
             names = %unresolved.join(", "),
+            trunks = %unresolved_trunks.join(", "),
             "a trunk host named by DNS could not be resolved, so no call can be told to come from a source with no relationship to any organisation; until it resolves, a call nothing can route is refused rather than dropped"
         );
     }
@@ -645,6 +659,7 @@ mod tests {
         let host = NamedHost {
             tenant: carrier().0,
             trunk: carrier().1,
+            label: "Office/Carrier".to_owned(),
             host: "a-trunk-nobody-configured.invalid".to_owned(),
             port: Some(5060),
             transport: Transport::Udp,
@@ -704,6 +719,7 @@ mod tests {
         NamedHost {
             tenant,
             trunk,
+            label: "Office/Carrier".to_owned(),
             host: host.to_owned(),
             port,
             transport,
@@ -719,6 +735,16 @@ mod tests {
             )
             .with_addresses("sbc1.carrier.test", &["192.0.2.61"])
             .with_addresses("sbc2.carrier.test", &["198.51.100.62"])
+    }
+
+    #[test]
+    fn an_unresolved_host_is_described_by_organisation_trunk_and_name() {
+        let mut host = trunk_at("sip.unresolvable.invalid", None, Transport::Udp);
+        host.label = "Example Office/Main carrier".to_owned();
+        assert_eq!(
+            describe_unresolved(&host),
+            "Example Office/Main carrier (sip.unresolvable.invalid)"
+        );
     }
 
     #[tokio::test]

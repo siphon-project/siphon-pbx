@@ -48509,3 +48509,269 @@ async fn translated_seconds_are_summed_per_organisation_over_the_calls_that_ende
     );
     test.finish().await.expect("cleanup");
 }
+
+#[tokio::test]
+async fn replacing_keeps_a_number_attached_to_the_default_flow_by_name() {
+    use siphon_pbx_core::default_flow_template as template;
+    use siphon_pbx_core::flows::{Amended, Amendment};
+    use siphon_pbx_core::new_organisation_flow as default_flow;
+
+    let (test, _, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    let (source, source_flow) = template_source(&test, &operator, &key).await;
+    template::set(database, &operator, &source, &source_flow)
+        .await
+        .expect("set");
+    let (tenant, _created) =
+        organisation_with_default_flow(&test, &operator, "Attached Office").await;
+
+    numbers::add(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        &NumberEntry {
+            from: "+442079460155".to_owned(),
+            to: None,
+            label: None,
+            trunk: None,
+        },
+    )
+    .await
+    .expect("the organisation's number");
+    // The number attached as `PUT .../numbers/<n> {"flow":"default"}` does: the flow found by its name.
+    let by_name = flows::id_by_name(
+        &*database.get().await.expect("connection"),
+        &tenant,
+        default_flow::FLOW_NAME,
+    )
+    .await
+    .expect("lookup")
+    .expect("the default flow by name");
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    let amended = flows::amend_inbound(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        &by_name,
+        &Amendment::AddNumber("+442079460155".to_owned()),
+        &seen,
+    )
+    .await
+    .expect("attached");
+    assert!(matches!(amended, Amended::Published { .. }), "{amended:?}");
+    assert_eq!(
+        flows::live_for_number(database, "+442079460155")
+            .await
+            .expect("lookup")
+            .expect("claimed before the replace")
+            .flow_id,
+        by_name
+    );
+
+    let replaced = default_flow::replace_with_template(database, &operator, &tenant)
+        .await
+        .expect("replaced");
+    assert!(!replaced.created);
+    assert_eq!(
+        replaced.flow, by_name,
+        "replace targeted another flow than the attach"
+    );
+    assert!(
+        flows::live_by_id(database, &tenant, &by_name)
+            .await
+            .expect("read")
+            .is_some(),
+        "the default flow is live after the replace"
+    );
+    assert_eq!(
+        flows::live_for_number(database, "+442079460155")
+            .await
+            .expect("lookup")
+            .expect("still claimed after the replace")
+            .flow_id,
+        by_name
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// Organisation A (the set-up one) with a trunk at `198.51.100.20`, and organisation B with one named
+/// host that cannot resolve. Returns A, B.
+async fn address_trunk_beside_a_named_one(
+    test: &TestDatabase,
+    tenant: &TenantId,
+) -> (TenantId, TenantId) {
+    let database = &test.database;
+    let operator = the_operator(test).await;
+    trunks::create(
+        database,
+        Actor::Operator(&operator),
+        SecretAuthority::Granted,
+        tenant,
+        None,
+        &TrunkSettings {
+            host: "198.51.100.20".to_owned(),
+            ..ip_trunk("Carrier by address", &[])
+        },
+    )
+    .await
+    .expect("address trunk");
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
+        .await
+        .expect("second organisation");
+    trunks::create(
+        database,
+        Actor::Operator(&operator),
+        SecretAuthority::Granted,
+        &other,
+        None,
+        &TrunkSettings {
+            host: "sip.unresolvable.invalid".to_owned(),
+            ..ip_trunk("Carrier by name", &[])
+        },
+    )
+    .await
+    .expect("named trunk");
+    (tenant.clone(), other)
+}
+
+fn owned_by(tenant: &TenantId, settledness: trunks::Settledness) -> Option<trunks::Owner> {
+    Some(trunks::Owner {
+        tenant: tenant.clone(),
+        settledness,
+    })
+}
+
+#[tokio::test]
+async fn an_unresolved_named_trunk_host_elsewhere_does_not_hide_the_owner_of_an_address_trunk() {
+    use siphon_pbx_core::trunk_hosts::{Resolved, TrunkHosts};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    address_trunk_beside_a_named_one(&test, &tenant).await;
+    let address: std::net::IpAddr = "198.51.100.20".parse().expect("address");
+
+    // Positive control: every name resolved, the address has one settled owner.
+    let settled = TrunkHosts::default();
+    settled.install(Resolved::new(now(), Vec::new(), 0));
+    assert_eq!(
+        trunks::owner_at(database, &settled, address, now())
+            .await
+            .expect("owner"),
+        owned_by(&tenant, trunks::Settledness::Settled)
+    );
+    // B's name is unresolved: A's address trunk is still A's, marked unsettled.
+    let unsettled = TrunkHosts::default();
+    unsettled.install(Resolved::new(now(), Vec::new(), 1));
+    assert_eq!(
+        trunks::owner_at(database, &unsettled, address, now())
+            .await
+            .expect("owner"),
+        owned_by(&tenant, trunks::Settledness::Unsettled),
+        "one unresolved name anywhere hid the owner of a trunk known by its address"
+    );
+    // Before the first sweep nothing is known either: still the address owner, unsettled.
+    let unswept = TrunkHosts::default();
+    assert_eq!(
+        trunks::owner_at(database, &unswept, address, now())
+            .await
+            .expect("owner"),
+        owned_by(&tenant, trunks::Settledness::Unsettled)
+    );
+    // An address nobody configured has no owner, settled or not.
+    let nobody: std::net::IpAddr = "203.0.113.77".parse().expect("address");
+    assert_eq!(
+        trunks::owner_at(database, &settled, nobody, now())
+            .await
+            .expect("owner"),
+        None
+    );
+    assert_eq!(
+        trunks::owner_at(database, &unsettled, nobody, now())
+            .await
+            .expect("owner"),
+        None
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn two_organisations_at_one_address_have_no_owner_settled_or_not() {
+    use siphon_pbx_core::trunk_hosts::{Resolved, TrunkHosts};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let (_, other) = address_trunk_beside_a_named_one(&test, &tenant).await;
+    // B buys from the same address as well, by literal.
+    trunks::create(
+        database,
+        Actor::Operator(&operator),
+        SecretAuthority::Granted,
+        &other,
+        None,
+        &TrunkSettings {
+            host: "198.51.100.20".to_owned(),
+            ..ip_trunk("Carrier by address too", &[])
+        },
+    )
+    .await
+    .expect("shared address trunk");
+    let address: std::net::IpAddr = "198.51.100.20".parse().expect("address");
+    for unresolved in [0, 1] {
+        let hosts = TrunkHosts::default();
+        hosts.install(Resolved::new(now(), Vec::new(), unresolved));
+        assert_eq!(
+            trunks::owner_at(database, &hosts, address, now())
+                .await
+                .expect("owner"),
+            None,
+            "unresolved={unresolved}"
+        );
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_resolved_name_of_one_organisation_and_an_address_trunk_of_another_have_no_owner() {
+    use siphon_pbx_core::trunk_hosts::{Resolved, TrunkHosts};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let (_, other) = address_trunk_beside_a_named_one(&test, &tenant).await;
+    let address: std::net::IpAddr = "198.51.100.20".parse().expect("address");
+    let named_trunk = trunks::list(database, &other).await.expect("trunks")[0]
+        .id
+        .clone();
+    // B's name resolved to A's address.
+    let hosts = TrunkHosts::default();
+    hosts.install(Resolved::new(
+        now(),
+        vec![(address, other.clone(), named_trunk.clone())],
+        0,
+    ));
+    assert_eq!(
+        trunks::owner_at(database, &hosts, address, now())
+            .await
+            .expect("owner"),
+        None
+    );
+    // Positive control: the same resolved name alone, at an address no trunk is configured at, is B's.
+    let alone: std::net::IpAddr = "198.51.100.21".parse().expect("address");
+    let hosts = TrunkHosts::default();
+    hosts.install(Resolved::new(
+        now(),
+        vec![(alone, other.clone(), named_trunk)],
+        0,
+    ));
+    assert_eq!(
+        trunks::owner_at(database, &hosts, alone, now())
+            .await
+            .expect("owner"),
+        owned_by(&other, trunks::Settledness::Settled)
+    );
+    test.finish().await.expect("cleanup");
+}

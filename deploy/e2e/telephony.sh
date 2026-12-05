@@ -7528,6 +7528,74 @@ done
   fail "a stranger's call was not dropped while a catch-all was published: the drop counter went from \
 $dropped_before to $dropped_after"
 
+# A trunk host of ANOTHER organisation that does not resolve must not take this organisation's catch-all
+# away. The second organisation's only trunk is named by DNS and cannot resolve, so the sweep leaves a host
+# unresolved and every address is "unsettled": another organisation's name could be at it. This
+# organisation's carrier is known by address, so the call is still its own, and while names are unsettled the
+# catch-all takes only the organisation's own numbers.
+unsettled_cookies="$work/unsettled-cookies"
+unsettled_call() { request unsettled.test "$unsettled_cookies" "$@"; }
+unsettled_org="$(operator_call POST /operator/organisations \
+  '{"name": "Unsettled Office", "time_zone": "Europe/Amsterdam", "dialling_plan": {"country_code": "1", "national_prefix": "1", "international_prefix": "011", "emergency_numbers": ["911"]}}' | jq -r .id)"
+[ -n "$unsettled_org" ] && [ "$unsettled_org" != null ] || fail "the organisation with the unresolvable trunk was not created"
+operator_call POST "/operator/organisations/$unsettled_org/hostnames" '{"hostname": "unsettled.test"}' >/dev/null
+link="$(operator_call POST "/operator/organisations/$unsettled_org/invite" '{"email": "unsettled@example.com"}' |
+  jq -r .link)"
+unsettled_call POST /setup "$(jq -cn --arg invite "${link##*invite=}" '{invite: $invite, setup: {
+  organisation: {name: "Unsettled Office", time_zone: "Europe/Amsterdam"},
+  administrator: {name: "Kim Unsettled", password: "correct horse battery staple"}, extensions: null}}')" \
+  >/dev/null || fail "the administrator of the organisation with the unresolvable trunk could not be set up"
+unsettled_trunk="$(unsettled_call POST /trunks '{
+  "name": "Unresolvable carrier",
+  "direction": "inbound",
+  "host": "sip.unresolvable.invalid",
+  "port": 5090,
+  "transport": "udp",
+  "authentication": "ip",
+  "source_networks": []
+}' | jq -r .id)"
+[ -n "$unsettled_trunk" ] && [ "$unsettled_trunk" != null ] || fail "the unresolvable trunk was not created"
+# The sweep that cannot resolve it names the organisation and the trunk, not only the host.
+warned=""
+for _ in $(seq 60); do
+  if compose logs --no-color siphon-pbx 2>&1 | grep -qF "Unsettled Office/Unresolvable carrier (sip.unresolvable.invalid)"; then
+    warned=1
+    break
+  fi
+  sleep 1
+done
+[ -n "$warned" ] || fail "the sweep's warning never named the organisation and trunk of the unresolved host"
+# A number of this organisation's own that no flow claims, from its own carrier: the catch-all takes it.
+own_unclaimed="$(api_call POST /trunks/numbers '{"from": "+15550231"}' | jq -r .id)"
+[ -n "$own_unclaimed" ] && [ "$own_unclaimed" != null ] || fail "+15550231 was not added to the organisation's numbers"
+call_id="e2e-catch-all-unsettled-own-$run@example.invalid"
+place_call +15550231 480 "$call_id"
+record="$(call_record "$call_id")"
+jq -e --arg flow "$catch_all_flow" '.final_code == 480 and .flow_id == $flow' <<<"$record" >/dev/null ||
+  fail "an own number did not reach the catch-all while a trunk host elsewhere was unresolved: $record"
+# And its negative, with the call above as the positive control: +15550199 is nobody's, so it is refused
+# 404 rather than given to this organisation's catch-all (it reached the catch-all above, settled).
+call_id="e2e-catch-all-unsettled-foreign-$run@example.invalid"
+place_call +15550199 404 "$call_id"
+# Put the stack back as it was: the unresolvable trunk goes, and the sweep that follows settles every name,
+# which is when a stranger is dropped again. Wait for that, so nothing later sees a stack that still
+# cannot rule a source out.
+api_call DELETE "/trunks/numbers/$own_unclaimed" >/dev/null || fail "+15550231 could not be removed"
+unsettled_call DELETE "/trunks/$unsettled_trunk" >/dev/null || fail "the unresolvable trunk could not be removed"
+settled=""
+for attempt in $(seq 30); do
+  if docker run --rm $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf "/scenarios/invite_dropped_uac.xml" -i "$stranger_address" -p 5080 -s +15550199 \
+    -cid_str "e2e-settled-again-$attempt-$run@example.invalid" \
+    -m 1 -timeout 30s "$stack_address:5060" >/dev/null 2>&1; then
+    settled=1
+    break
+  fi
+  sleep 1
+done
+[ -n "$settled" ] || fail "a stranger was still answered after the unresolvable trunk was removed"
+
 # The other half of both claims: with the catch-all gone the identical INVITE is refused 404 again, and with
 # the block gone so is a number inside it. So what changed the answers really was the claims.
 api_call DELETE "/flows/$catch_all_flow" >/dev/null

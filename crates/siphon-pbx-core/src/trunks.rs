@@ -1426,6 +1426,23 @@ pub async fn peer_at(
     })
 }
 
+/// Whether every DNS-named trunk host was accounted for when an address was attributed to an organisation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settledness {
+    /// Every named host is resolved and current: no other organisation can be at the address by a name.
+    Settled,
+    /// At least one named host is not currently resolved, so another organisation's trunk could be at the
+    /// address too. The owner is the only one *known* there, not the only one possible.
+    Unsettled,
+}
+
+/// The one organisation with a trunk at an address, and how sure that is. See [`owner_at`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Owner {
+    pub tenant: TenantId,
+    pub settledness: Settledness,
+}
+
 /// The organisation a call from `address` belongs to, when exactly one of them has a trunk there.
 ///
 /// [`peer_at`] answers a different question — whether there is any relationship at all — and takes the
@@ -1434,26 +1451,32 @@ pub async fn peer_at(
 /// not say whose call it is. This answers the routing-grade question, and answers it only when there is
 /// one answer.
 ///
-/// `None` is every other case, and every one of them is the safe direction: no trunk there, more than one
-/// organisation's trunk there, or a DNS-named host that is not currently resolved so another organisation
-/// cannot be ruled out. A call whose organisation cannot be settled is refused exactly as it was before
-/// any of this existed, which costs one response; guessing an organisation would hand one organisation's
-/// call to another's flow.
+/// **An unresolved name does not hide an address-known owner.** The address query always runs, so a trunk
+/// known by an address literal or a source network is found whatever state DNS is in. What the unresolved
+/// name changes is the *certainty*: the owner comes back [`Settledness::Unsettled`], because a named host
+/// that did not resolve could turn out to be at this very address. The caller decides what an unsettled
+/// owner may be given: the organisation's own numbers are safe (numbers are unique system-wide), ringing a
+/// desk phone is not.
+///
+/// `None` is every other case, and every one of them is the safe direction: no trunk there, or more than
+/// one organisation's trunk there. A call whose organisation cannot be settled is refused exactly as it
+/// was before any of this existed, which costs one response; guessing an organisation would hand one
+/// organisation's call to another's flow.
 pub async fn owner_at(
     database: &Database,
     hosts: &trunk_hosts::TrunkHosts,
     address: IpAddr,
     now: Timestamp,
-) -> Result<Option<TenantId>> {
+) -> Result<Option<Owner>> {
     let mut owners: BTreeSet<TenantId> = BTreeSet::new();
-    match hosts.peer_at(address, now) {
+    let settledness = match hosts.peer_at(address, now) {
         trunk_hosts::HostPeer::Trunk { tenant, .. } => {
             owners.insert(tenant);
+            Settledness::Settled
         }
-        trunk_hosts::HostPeer::NoTrunk => {}
-        // Nothing can be said about the named hosts, so nothing can be said about who is alone here.
-        trunk_hosts::HostPeer::Unsettled(_) => return Ok(None),
-    }
+        trunk_hosts::HostPeer::NoTrunk => Settledness::Settled,
+        trunk_hosts::HostPeer::Unsettled(_) => Settledness::Unsettled,
+    };
     let host = match address {
         IpAddr::V4(address) => address.to_string(),
         IpAddr::V6(address) => format!("[{address}]"),
@@ -1479,7 +1502,10 @@ pub async fn owner_at(
     }
     let mut owners = owners.into_iter();
     Ok(match (owners.next(), owners.next()) {
-        (Some(only), None) => Some(only),
+        (Some(only), None) => Some(Owner {
+            tenant: only,
+            settledness,
+        }),
         _ => None,
     })
 }

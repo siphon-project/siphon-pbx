@@ -23,7 +23,7 @@ use siphon_pbx_core::trunk_hosts::TrunkHosts;
 use siphon_pbx_core::voice_bot_media::BotMedia;
 use siphon_pbx_core::voice_bots::VoiceRuntime;
 use siphon_pbx_core::{
-    FlowId, TenantId, TrunkId, VoiceBotId, directory, extensions, feature_codes, flows,
+    FlowId, TenantId, TrunkId, VoiceBotId, directory, extensions, feature_codes, flows, numbers,
     organisation, registrations, teams, tenants, trunks, voice_bots,
 };
 use siphon_pbx_flow::directory::{Directory, StaticDirectory};
@@ -1439,15 +1439,15 @@ impl DatabaseResolver {
     /// the resolver does not ask the registrar the same question twice: a swept number reaches here
     /// having already been looked up.
     ///
-    /// The organisation is `None` unless the call arrived over a trunk exactly one organisation has
-    /// configured at that address; see [`trunks::owner_at`] for why a shared or unsettled address settles
-    /// nothing. It is asked for only once the source is known to be a configured peer, so the sweep —
+    /// The owner is `None` unless the call arrived over a trunk exactly one organisation has configured
+    /// at that address; see [`trunks::owner_at`] for why a shared address settles nothing and what an
+    /// unsettled owner is good for. It is asked for only once the source is known to be a configured peer, so the sweep —
     /// which is a stranger — never pays for the second lookup.
     async fn unregistered_peer(
         &self,
         source: CallSource<'_>,
         now: Timestamp,
-    ) -> Result<(Peer, Option<TenantId>), siphon_pbx_core::Error> {
+    ) -> Result<(Peer, Option<trunks::Owner>), siphon_pbx_core::Error> {
         let Some(address) = source.address else {
             // The handover said nothing about where the call came from, so there is nothing to tell a
             // carrier from a stranger by. Answering costs one response; silencing a carrier costs it
@@ -1660,8 +1660,10 @@ impl DatabaseResolver {
         // another organisation, a phone of another organisation, falls through to exactly what an
         // unidentified caller gets: `Unknown` (a stranger dropped, a known peer refused).
         //
-        // **Unsettled trunk hosts do not ring.** `owner_at` answers `None` while a DNS-named trunk host
-        // is unresolved, because the address cannot be shown to be this organisation's alone. That is
+        // **Unsettled trunk hosts do not ring.** `owner_at` marks the owner unsettled while a DNS-named
+        // trunk host is unresolved, because the address cannot be shown to be this organisation's alone.
+        // Only a settled owner rings (the catch-all below, which serves only the organisation's own
+        // numbers, takes an unsettled one; a desk phone is not safe to ring on that evidence). That is
         // refused rather than rung, and `unregistered_peer` below turns the same `Unsettled` into
         // `Peer::Known`, so the caller is *answered* (a carrier whose name is momentarily unresolved
         // is told no, not silenced) while the desk phone stays quiet. The fail-open there decides only
@@ -1670,7 +1672,13 @@ impl DatabaseResolver {
             && let Some(tenant) = tenants::with_sip_domain(&self.database, &domain).await?
             && extensions::exists(&self.database, &tenant, number).await?
             && caller.is_none()
-            && self.unregistered_peer(source, now).await?.1.as_ref() == Some(&tenant)
+            && self
+                .unregistered_peer(source, now)
+                .await?
+                .1
+                .is_some_and(|owner| {
+                    owner.tenant == tenant && owner.settledness == trunks::Settledness::Settled
+                })
         {
             let directory = directory::load(&self.database, &tenant, now).await?;
             let flow = auto_ring_flow(number, &directory);
@@ -1702,6 +1710,28 @@ impl DatabaseResolver {
             // organisation really has. Reached only for a call that came in over that one
             // organisation's trunk, so a stranger's call ends exactly as it did before — the drop
             // above still wins, because a stranger never has an organisation here.
+            //
+            // **While a trunk host elsewhere is unresolved** the owner is known by address but not
+            // certain: that host could be at this very address. The catch-all is then taken only for a
+            // number that is the owner's own, because numbers are unique system-wide, so such a call is
+            // the owner's whichever organisation the address turns out to belong to, and another
+            // organisation's number can never leak into this catch-all.
+            let owner = match owner {
+                Some(trunks::Owner {
+                    tenant,
+                    settledness: trunks::Settledness::Settled,
+                }) => Some(tenant),
+                Some(trunks::Owner {
+                    tenant,
+                    settledness: trunks::Settledness::Unsettled,
+                }) => {
+                    let connection = self.database.get().await?;
+                    numbers::owns(&*connection, &tenant, number)
+                        .await?
+                        .then_some(tenant)
+                }
+                None => None,
+            };
             if let Some(owner) = owner
                 && let Some(live) = flows::live_catch_all(&self.database, &owner).await?
             {

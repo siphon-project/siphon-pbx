@@ -23,6 +23,7 @@ use siphon_pbx_core::extensions::{self, NewExtension};
 use siphon_pbx_core::feature_codes::{self, FeatureAction, FeatureCodeSettings};
 use siphon_pbx_core::flows::PublishOutcome;
 use siphon_pbx_core::hostnames::Hostname;
+use siphon_pbx_core::numbers::{self, NumberEntry};
 use siphon_pbx_core::operators::{self, NewOperator, SessionOperator};
 use siphon_pbx_core::organisation::{self, Organisation};
 use siphon_pbx_core::prompts;
@@ -1975,6 +1976,146 @@ async fn a_number_of_an_organisations_own_that_no_flow_claims_reaches_its_catch_
         .await
         .expect("resolve");
     rings_the_extension(&resolution, &tenant, "202", CallerOrigin::Elsewhere);
+
+    test.finish().await.expect("cleanup");
+}
+
+async fn own_number(
+    database: &Database,
+    operator: &SessionOperator,
+    tenant: &TenantId,
+    number: &str,
+) {
+    numbers::add(
+        database,
+        Actor::Operator(operator),
+        tenant,
+        &NumberEntry {
+            from: number.to_owned(),
+            to: None,
+            label: None,
+            trunk: None,
+        },
+    )
+    .await
+    .expect("the organisation's number");
+}
+
+#[tokio::test]
+async fn an_unresolved_name_elsewhere_leaves_the_catch_all_to_the_organisations_own_numbers_only() {
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let hosts = Arc::new(TrunkHosts::default());
+    // One DNS-named trunk host of another organisation did not resolve.
+    hosts.install(trunk_hosts::Resolved::new(now(), [], 1));
+    let resolver = resolver_with(database, &hosts);
+    let other = tenants::create(
+        database,
+        &operator,
+        &Organisation {
+            name: "Other Office".to_owned(),
+            time_zone: ZoneName::new("Europe/Amsterdam").expect("zone"),
+        },
+        &a_plan(),
+    )
+    .await
+    .expect("second organisation");
+    carrier_on(database, &operator, &tenant, "Ours", "198.51.100.7", &[]).await;
+    carrier_on(
+        database,
+        &operator,
+        &other,
+        "Theirs",
+        "sip.unresolvable.invalid",
+        &[],
+    )
+    .await;
+    // The organisation set up here owns the block 1555 0000 to 1555 9999 (the `set_up` helper), so
+    // 15550321 is its own without adding anything.
+    own_number(database, &operator, &other, "+15570322").await;
+    let catch_all = publish_claiming(
+        database,
+        &operator,
+        &tenant,
+        "Everything else",
+        Inbound {
+            catch_all: true,
+            ..Inbound::default()
+        },
+    )
+    .await;
+    let carrier = arriving_from("sip:198.51.100.7:5060;transport=udp");
+
+    // The organisation's own number reaches its catch-all, in either spelling.
+    for dialled in ["+15550321", "15550321"] {
+        let resolution = resolver
+            .resolve(dialled, Some("office.test"), carrier, None, None, now())
+            .await
+            .expect("resolve");
+        assert!(
+            matches!(
+                &resolution,
+                Resolution::Live { tenant: resolved, flow_id: Some(id), .. }
+                    if id == &catch_all && resolved == &tenant
+            ),
+            "{dialled} did not reach the catch-all while a name elsewhere is unresolved: {resolution:?}"
+        );
+    }
+    // The negative, with the positive above as its control: another organisation's number, and a number
+    // nobody owns, are not given to this catch-all, and are answered rather than dropped.
+    for dialled in ["+15570322", "+15580199"] {
+        unknown_to_a_peer(
+            &resolver
+                .resolve(dialled, Some("office.test"), carrier, None, None, now())
+                .await
+                .expect("resolve"),
+        );
+    }
+
+    // Once every name resolves, the same address takes any unclaimed number, as it always did.
+    hosts.install(trunk_hosts::Resolved::new(now(), [], 0));
+    for dialled in ["+15550321", "+15570322", "+15580199"] {
+        let resolution = resolver
+            .resolve(dialled, Some("office.test"), carrier, None, None, now())
+            .await
+            .expect("resolve");
+        assert!(
+            matches!(
+                &resolution,
+                Resolution::Live { flow_id: Some(id), .. } if id == &catch_all
+            ),
+            "{dialled} stopped reaching the catch-all once every name resolved: {resolution:?}"
+        );
+    }
+
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_unresolved_name_elsewhere_still_does_not_ring_a_desk_phone_from_the_organisations_trunk()
+ {
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let hosts = Arc::new(TrunkHosts::default());
+    let resolver = resolver_with(database, &hosts);
+    carrier_on(database, &operator, &tenant, "Ours", "198.51.100.7", &[]).await;
+    let carrier = arriving_from("sip:198.51.100.7:5060;transport=udp");
+
+    // Positive control: every name resolved, the organisation's own trunk rings extension 202.
+    hosts.install(trunk_hosts::Resolved::new(now(), [], 0));
+    let resolution = resolver
+        .resolve("202", Some("office.test"), carrier, None, None, now())
+        .await
+        .expect("resolve");
+    rings_the_extension(&resolution, &tenant, "202", CallerOrigin::Elsewhere);
+    // An unresolved name elsewhere: the owner is not certain, so the desk phone stays quiet.
+    hosts.install(trunk_hosts::Resolved::new(now(), [], 1));
+    unknown_to_a_peer(
+        &resolver
+            .resolve("202", Some("office.test"), carrier, None, None, now())
+            .await
+            .expect("resolve"),
+    );
 
     test.finish().await.expect("cleanup");
 }
