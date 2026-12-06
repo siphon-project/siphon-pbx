@@ -1833,7 +1833,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
             89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
             108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
-            125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135,
+            125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138,
         ]
     );
     drop(connection);
@@ -3905,7 +3905,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
                 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
                 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123,
-                124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135,
+                124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138,
             ]
         );
     }
@@ -29602,6 +29602,7 @@ async fn a_call_keeps_the_facts_a_recordings_receiver_needs_and_reads_each_back(
         linked_call_id: None,
         caller_withheld: Some(true),
         inbound_trunk: Some(trunk.id.clone()),
+        outbound_trunk: None,
         voice_bots: vec![
             VoiceBotVisit {
                 bot: VoiceBotId::new(bot.id.as_str()),
@@ -29680,6 +29681,7 @@ async fn a_call_keeps_the_facts_a_recordings_receiver_needs_and_reads_each_back(
         linked_call_id: None,
         caller_withheld: Some(false),
         inbound_trunk: None,
+        outbound_trunk: None,
         voice_bots: Vec::new(),
         web_call: None,
         recorded_parts: 0,
@@ -29728,6 +29730,44 @@ async fn a_call_keeps_the_facts_a_recordings_receiver_needs_and_reads_each_back(
         .await
         .expect("read")[0];
     assert_eq!(call.trunk_id, None);
+
+    // The trunk a call left through is written to the same column; one the call came in over wins, so an
+    // inbound call keeps what it always did. Another organisation's trunk is refused here too.
+    for (name, details, wanted) in [
+        (
+            "facts-4@siphon",
+            CallDetails {
+                outbound_trunk: Some(trunk.id.clone()),
+                ..CallDetails::default()
+            },
+            Some(trunk.id.as_str().to_owned()),
+        ),
+        (
+            "facts-5@siphon",
+            CallDetails {
+                inbound_trunk: Some(trunk.id.clone()),
+                outbound_trunk: Some(their_trunk.id.clone()),
+                ..CallDetails::default()
+            },
+            Some(trunk.id.as_str().to_owned()),
+        ),
+        (
+            "facts-6@siphon",
+            CallDetails {
+                outbound_trunk: Some(their_trunk.id.clone()),
+                ..CallDetails::default()
+            },
+            None,
+        ),
+    ] {
+        calls::record(database, &node, &call_with(&tenant, name, details))
+            .await
+            .expect("record");
+        let call = &calls::by_sip_call_id(database, &viewer, name)
+            .await
+            .expect("read")[0];
+        assert_eq!(call.trunk_id, wanted, "{name}");
+    }
 
     // A row an older release wrote, with none of the new columns, reads as not known: neither a value nor
     // an error.
@@ -42684,7 +42724,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
         report.applied,
         vec![
             105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
-            122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135,
+            122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138,
         ]
     );
     drop(connection);
@@ -43086,7 +43126,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
         report.applied,
         vec![
             106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
-            123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135
+            123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138
         ]
     );
     assert_eq!(report.schema_version, latest_version());
@@ -43115,6 +43155,8 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
     expected.insert("web_call_tokens".to_owned(), 0);
     expected.insert("tenant_web_call_limits".to_owned(), 0);
     expected.insert("tenant_websocket_origins".to_owned(), 0);
+    expected.insert("cdrs".to_owned(), 0);
+    expected.insert("cdr_outbox".to_owned(), 0);
     assert_eq!(row_counts(&*connection, "siphon_pbx").await, expected);
     let partitions: i64 = connection
         .query_one(

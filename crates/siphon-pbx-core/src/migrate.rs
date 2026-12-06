@@ -1213,6 +1213,26 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 127,
         sql: include_str!("../migrations/0135_call_leg_kind.sql"),
     },
+    // Expanding: new tables for the frozen call detail record and its queue. `compatible_from` stays at 127.
+    Migration {
+        version: 136,
+        name: "cdrs",
+        compatible_from: 127,
+        sql: include_str!("../migrations/0136_cdrs.sql"),
+    },
+    Migration {
+        version: 137,
+        name: "cdr outbox",
+        compatible_from: 127,
+        sql: include_str!("../migrations/0137_cdr_outbox.sql"),
+    },
+    // Expanding: `cdrs` joins the retention kinds both CHECKs list. `compatible_from` stays at 127.
+    Migration {
+        version: 138,
+        name: "retention cdrs",
+        compatible_from: 127,
+        sql: include_str!("../migrations/0138_retention_cdrs.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

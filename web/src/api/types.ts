@@ -3176,7 +3176,8 @@ export type RetentionKind =
   | "voicemail_unheard"
   | "sip_traces"
   | "audit_log"
-  | "delivery_outboxes";
+  | "delivery_outboxes"
+  | "cdrs";
 
 /** The operator's bounds for one kind: a default and the range an organisation may choose within. */
 export interface RetentionRule {

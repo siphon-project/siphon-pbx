@@ -16,6 +16,7 @@ use serde::Serialize;
 use siphon_pbx_flow::executor::{BotReport, Outcome, TraceEntry, VoiceBotVisit};
 use siphon_pbx_flow::ids::ExtensionId;
 use siphon_pbx_flow::model::FlowDirection;
+use tokio_postgres::GenericClient;
 
 use crate::access::{Viewer, missed_call, visible_call, visible_leg};
 use crate::db::Database;
@@ -88,6 +89,10 @@ pub struct CallDetails {
     /// API-placed call arrived over no SIP and a SIP call placed nothing through the API, which
     /// [`Call::origin`] says either way.
     pub inbound_trunk: Option<TrunkId>,
+    /// The trunk a call that left the organisation went out through: the one its answered carrier leg was
+    /// placed through, else the last it tried, so the record names the carrier to price the call by. Only
+    /// written where [`Self::inbound_trunk`] names none, so a call that came in over a trunk keeps that one.
+    pub outbound_trunk: Option<TrunkId>,
     /// Every voice bot the call was handed to, in order, with its report.
     pub voice_bots: Vec<VoiceBotVisit>,
     /// The web-call token the call came in on, when it did.
@@ -402,8 +407,9 @@ pub struct Call {
     /// as it was then. Null for a call that arrived over SIP.
     pub api_token: Option<CallToken>,
     /// The trunk the call used, while that trunk still exists: for a call placed through the API, the one it
-    /// left through; for a call that arrived over SIP, the one it came in on (null when it came from a phone
-    /// or an address no trunk owns). [`Call::origin`] says which.
+    /// left through; for a call that arrived over SIP, the one it came in on; for a call a phone placed out
+    /// through a trunk, the one its answered carrier leg used, else the last it tried (null when it came from a
+    /// phone and left through none, or from an address no trunk owns). [`Call::origin`] says which.
     pub trunk_id: Option<String>,
     /// That trunk's name as it is now.
     pub trunk_name: Option<String>,
@@ -706,6 +712,7 @@ async fn insert_row(
     let trunk = origination
         .and_then(|origination| origination.trunk.as_deref())
         .or(row.details.inbound_trunk.as_ref().map(TrunkId::as_str))
+        .or(row.details.outbound_trunk.as_ref().map(TrunkId::as_str))
         .filter(|trunk| is_uuid(trunk));
     let answered_at = row.details.answered_at.map(time::system_time);
     let ended_by = row.details.ended_by.map(EndedBy::as_str);
@@ -813,6 +820,9 @@ async fn insert_row(
     // organisation that has no receiver.
     crate::recording_upload::enqueue(&transaction, &id, row.tenant, row.details.recorded_parts)
         .await?;
+    // The same transaction again: a call that is written is a call that gets its CDR, and one that is not
+    // written gets none.
+    crate::cdr::enqueue(&transaction, &id, row.tenant, row.ended_at).await?;
     transaction.commit().await?;
     Ok(id)
 }
@@ -1000,7 +1010,7 @@ pub async fn list(
         )
         .await?;
     let calls = rows.iter().map(from_row).collect::<Result<Vec<Call>>>()?;
-    with_legs(&connection, viewer, calls).await
+    with_legs(&*connection, viewer, calls).await
 }
 
 /// The calls carrying this SIP Call-ID that `viewer` may see, oldest first. A Call-ID names one call in
@@ -1025,7 +1035,7 @@ pub async fn by_sip_call_id(
         )
         .await?;
     let calls = rows.iter().map(from_row).collect::<Result<Vec<Call>>>()?;
-    with_legs(&connection, viewer, calls).await
+    with_legs(&*connection, viewer, calls).await
 }
 
 /// The calls `viewer` may see that were placed on behalf of the call `root` (their `linked_call_id` is it), oldest
@@ -1052,7 +1062,7 @@ pub async fn linked_to(database: &Database, viewer: &Viewer, root: &str) -> Resu
         )
         .await?;
     let calls = rows.iter().map(from_row).collect::<Result<Vec<Call>>>()?;
-    with_legs(&connection, viewer, calls).await
+    with_legs(&*connection, viewer, calls).await
 }
 
 /// The call `id` of `tenant` that the API token `token` placed, once it is over.
@@ -1084,11 +1094,48 @@ pub async fn placed_by(
         )
         .await?;
     let calls = rows.iter().map(from_row).collect::<Result<Vec<Call>>>()?;
-    with_legs(&connection, &Viewer::Everything(tenant.clone()), calls)
+    with_legs(&*connection, &Viewer::Everything(tenant.clone()), calls)
         .await?
         .into_iter()
         .next()
         .ok_or(Error::NotFound("call"))
+}
+
+/// The call `id` of `tenant` as the CDR is built from it: the whole call with its legs, whatever its viewer
+/// would be allowed to see, and the node that owned it. `None` when the call is gone.
+pub(crate) async fn for_cdr(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+    id: &str,
+) -> Result<Option<(Call, Option<String>)>> {
+    if !is_uuid(id) {
+        return Ok(None);
+    }
+    let sql = format!(
+        "{}
+         WHERE calls.tenant_id = $1::text::uuid AND calls.id = $3::text::uuid",
+        select_calls(2)
+    );
+    let member: Option<&str> = None;
+    let rows = client
+        .query(sql.as_str(), &[&tenant.as_str(), &member, &id])
+        .await?;
+    let calls = rows.iter().map(from_row).collect::<Result<Vec<Call>>>()?;
+    let Some(call) = with_legs(client, &Viewer::Everything(tenant.clone()), calls)
+        .await?
+        .into_iter()
+        .next()
+    else {
+        return Ok(None);
+    };
+    let node: Option<String> = client
+        .query_one(
+            "SELECT node_id FROM calls WHERE id = $1::text::uuid",
+            &[&id],
+        )
+        .await?
+        .get(0);
+    Ok(Some((call, node)))
 }
 
 /// Fill in each call's legs, in one query for the whole page of calls.
@@ -1096,7 +1143,7 @@ pub async fn placed_by(
 /// One query rather than one per call: the call log lists up to five hundred at a time and most of them
 /// placed no leg at all. A member is given only the legs that rang their own extensions.
 async fn with_legs(
-    connection: &crate::db::Connection,
+    connection: &impl GenericClient,
     viewer: &Viewer,
     mut calls: Vec<Call>,
 ) -> Result<Vec<Call>> {

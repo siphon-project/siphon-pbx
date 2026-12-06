@@ -93,6 +93,12 @@
           "organisations_may_change": false
         },
         "swept": true
+      },
+      {
+        "fallback_days": null,
+        "kind": "cdrs",
+        "rule": null,
+        "swept": true
       }
     ],
     "limits": {

@@ -1338,6 +1338,8 @@ pub(crate) async fn run_flow(
         ringing: Vec::new(),
         dialled_at: Vec::new(),
         legs: crate::legs::Legs::default(),
+        trunk_by_uri: std::collections::HashMap::new(),
+        last_trunk: None,
         dialling: None,
         recording: None,
         media: MediaIntents::default(),
@@ -2018,6 +2020,12 @@ struct Calling<'a> {
     dialled_at: Vec<(String, siphon_pbx_flow::ids::ExtensionId)>,
     /// Every leg this call placed, as the control plane named them. Written out with the call's record.
     legs: crate::legs::Legs,
+    /// The trunk each carrier leg this call placed was sent through, by the URI the leg rings: what turns
+    /// the answered leg's target back into a trunk when the record is written.
+    trunk_by_uri: std::collections::HashMap<String, String>,
+    /// The trunk the call's most recent carrier leg was placed through: the call's trunk when no carrier leg
+    /// answered, the last one it tried.
+    last_trunk: Option<String>,
     /// What the dial now under way is for. The control plane reports every dial the same way, whether
     /// it rang a desk phone or placed a call through a carrier, so this is what says which family of
     /// outcome the flow is waiting for. One field rather than a flag per family: two flags can both be
@@ -2735,6 +2743,28 @@ impl Calling<'_> {
             .flatten()
     }
 
+    /// Remember that the carrier leg ringing `uri` was placed through `trunk`.
+    ///
+    /// Bounded like the legs themselves: a flow that loops through a dial places legs for as long as the
+    /// caller holds, and past the cap the call is attributed by the last trunk alone.
+    fn note_trunk(&mut self, uri: &str, trunk: &TrunkId) {
+        if self.trunk_by_uri.len() < 64 {
+            self.trunk_by_uri
+                .insert(uri.to_owned(), trunk.as_str().to_owned());
+        }
+        self.last_trunk = Some(trunk.as_str().to_owned());
+    }
+
+    /// The trunk a call that left the organisation went out through: the one the answered carrier leg was
+    /// placed through, else the last one it tried. `None` for a call that placed no carrier leg.
+    fn outbound_trunk(&self) -> Option<siphon_pbx_core::TrunkId> {
+        self.legs
+            .answered_target()
+            .and_then(|target| self.trunk_by_uri.get(target))
+            .or(self.last_trunk.as_ref())
+            .map(siphon_pbx_core::TrunkId::new)
+    }
+
     /// What the call keeps beyond what it was, read once it is over. See [`CallDetails`].
     ///
     /// The trunk it came in on is looked up here and not when the call arrives, so the lookup costs the
@@ -2776,6 +2806,7 @@ impl Calling<'_> {
             linked_call_id: self.linked_call_id.clone(),
             caller_withheld: Some(self.call_facts.caller_withheld),
             inbound_trunk,
+            outbound_trunk: self.outbound_trunk(),
             voice_bots: voice_bots.to_vec(),
             web_call: self.call_facts.web_call.clone(),
             recorded_parts,
@@ -3496,6 +3527,7 @@ impl Calling<'_> {
                              transfer cannot be sent there; skipping it"
                         ),
                         Ok(leg) => {
+                            self.note_trunk(&leg.uri, trunk);
                             placed = Some(leg);
                             break;
                         }
@@ -5231,7 +5263,10 @@ impl Calling<'_> {
                             &self.caller_number,
                             local_domain.as_deref(),
                         ) {
-                            Ok(leg) => legs.push(leg),
+                            Ok(leg) => {
+                                self.note_trunk(&leg.uri, trunk);
+                                legs.push(leg);
+                            }
                             // Sent from here, the carrier would refuse it: the next trunk is worth more.
                             Err(reason) => tracing::warn!(
                                 sip_call_id = self.sip_call_id,
@@ -5560,6 +5595,7 @@ impl Calling<'_> {
                                     },
                                     which,
                                 ));
+                                self.note_trunk(&leg.uri, trunk);
                                 legs.push(leg);
                             }
                             Ok(None) => tracing::warn!(
@@ -7221,6 +7257,7 @@ impl Calling<'_> {
                                 &self.caller_number,
                                 domain.as_deref(),
                             ) {
+                                self.note_trunk(&built.uri, trunk);
                                 leg = Some(built);
                                 break;
                             }
@@ -27734,6 +27771,36 @@ pub(crate) mod tests {
         )
         .await;
         assert_eq!(the_only_record(&finished).details.inbound_trunk, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_out_records_the_trunk_it_left_through_and_one_that_placed_none_records_none() {
+        let mut flow = dial_out_flow(CallerId::Caller);
+        for node in &mut flow.nodes {
+            if let Block::DialOut(dial_out) = &mut node.block {
+                dial_out.trunks = vec![TrunkId::from(TRUNK_ID)];
+            }
+        }
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(flow)),
+            handover(Some("0015550100")),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let details = &the_only_record(&finished).details;
+        assert_eq!(
+            details.outbound_trunk,
+            Some(siphon_pbx_core::TrunkId::new(TRUNK_ID))
+        );
+        // The inbound semantics are untouched: a phone's call came in over no trunk.
+        assert_eq!(details.inbound_trunk, None);
+        // The control: a call that placed no carrier leg names no outbound trunk.
+        let finished = call(Lookup::Live(hang_up_flow()), handover(Some(NUMBER))).await;
+        assert_eq!(the_only_record(&finished).details.outbound_trunk, None);
     }
 
     #[tokio::test(start_paused = true)]

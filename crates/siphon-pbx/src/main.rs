@@ -996,6 +996,12 @@ async fn serve(
         .run(recording_upload_wake.clone()),
     );
 
+    // Freezes each ended call's record into the CDR table once its settle window has passed. Every node runs
+    // it: a row another node holds is skipped, so the work is shared and a node that dies leaves its row to
+    // the others.
+    let freezing_cdrs =
+        tokio::spawn(siphon_pbx_core::cdr_freeze::Worker::new(database.clone()).run());
+
     let live_calls = Arc::new(LiveCalls::default());
     // Shared with the API, which is where a voice bot's report arrives: a bot is a media peer and
     // reports to siphon-pbx over its own HTTP API, never to siphon-sip's control plane.
@@ -1535,6 +1541,8 @@ async fn serve(
     emailing_voicemail.abort();
     // An upload it was sending stays in the outbox and is sent by the next process to start.
     uploading_recordings.abort();
+    // A record it was freezing is still queued and is frozen by the next process to start.
+    freezing_cdrs.abort();
     if let Some(pruning) = pruning {
         pruning.abort();
     }

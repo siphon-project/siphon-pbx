@@ -8303,7 +8303,8 @@
           "voicemail_unheard",
           "sip_traces",
           "audit_log",
-          "delivery_outboxes"
+          "delivery_outboxes",
+          "cdrs"
         ]
       },
       "RetentionOrganisationEntry": {
