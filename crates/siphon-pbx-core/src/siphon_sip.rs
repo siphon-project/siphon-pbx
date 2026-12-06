@@ -1224,6 +1224,15 @@ const MAX_CONTACTS_PER_EXTENSION: u32 = 3;
 /// minute is far below any phone's provisioned interval, so no real client ever meets it.
 const MIN_EXPIRES_SECS: u32 = 60;
 
+/// The longest registration interval siphon-sip grants, in seconds; a phone asking for longer is told this
+/// in the `200 OK` and refreshes by it.
+///
+/// It bounds how long a phone stays unreachable after siphon-sip loses its bindings. An in-memory registrar
+/// loses all of them whenever siphon-sip restarts (an upgrade, a setting that needs a restart), and the phone
+/// is not told: it keeps calling itself registered and is invisible until its next refresh. siphon-sip's
+/// default of 7200 s, with phones commonly asking for 3600 s, made that up to an hour.
+const MAX_EXPIRES_SECS: u32 = 300;
+
 /// What siphon-sip does with a binding once liveness declares it dead.
 ///
 /// `local_only`: drop the binding and report it, which siphon-pbx reads as a `RegistrationChanged` on the
@@ -1660,7 +1669,7 @@ struct Database<'a> {
 /// here is the hardening siphon-sip's own defaults leave off for the benefit of IMS and single-device
 /// deployments, neither of which this is.
 ///
-/// See [`MAX_CONTACTS_PER_EXTENSION`], [`MIN_EXPIRES_SECS`] and [`RegistrarLiveness`].
+/// See [`MAX_CONTACTS_PER_EXTENSION`], [`MIN_EXPIRES_SECS`], [`MAX_EXPIRES_SECS`] and [`RegistrarLiveness`].
 #[derive(Serialize)]
 struct Registrar {
     backend: &'static str,
@@ -1669,6 +1678,7 @@ struct Registrar {
     redis: Option<RegistrarRedis>,
     max_contacts: u32,
     min_expires: u32,
+    max_expires: u32,
     /// Refuse (403) a REGISTER whose AoR is not the extension that authenticated.
     ///
     /// siphon-sip defaults this off, which on a multi-tenant registrar means any phone holding one
@@ -3052,6 +3062,7 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
             redis,
             max_contacts: MAX_CONTACTS_PER_EXTENSION,
             min_expires: MIN_EXPIRES_SECS,
+            max_expires: MAX_EXPIRES_SECS,
             enforce_auth_aor_match: true,
             liveness: RegistrarLiveness {
                 enabled: true,
@@ -4759,6 +4770,17 @@ mod tests {
     }
 
     #[test]
+    fn a_phone_lost_by_a_siphon_sip_restart_registers_again_within_five_minutes() {
+        // An in-memory registrar forgets every binding when siphon-sip restarts, and the phone is not told.
+        // It comes back only at its next refresh, which the granted interval bounds.
+        let config = rendered();
+        let registrar = &config["registrar"];
+        assert_eq!(registrar["max_expires"].as_u64(), Some(300));
+        // The ceiling stays above the floor, or every REGISTER would be refused with 423.
+        assert!(registrar["max_expires"].as_u64() > registrar["min_expires"].as_u64());
+    }
+
+    #[test]
     fn a_phone_whose_connection_died_stops_being_advertised_as_reachable() {
         // A phone here is rung back down the very connection it registered on, so a binding whose
         // connection is gone has no second route to the phone. Left registered it swallows every call to
@@ -5954,6 +5976,7 @@ mod tests {
         for key in [
             "max_contacts",
             "min_expires",
+            "max_expires",
             "enforce_auth_aor_match",
             "liveness",
         ] {

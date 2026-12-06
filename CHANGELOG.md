@@ -20,6 +20,11 @@ All notable changes to siphon-pbx are documented here. The format follows
   under.** A trunk set to be recognised by its account put its digest username in the `From`, so a carrier that
   knows the account by its registration number refused the call before any challenge. The registration number
   is used when the trunk has one, and the username otherwise.
+- **A phone comes back within five minutes after siphon-sip restarts.** siphon-sip's registrar keeps its
+  bindings in memory unless a Redis or Valkey is configured, so an upgrade or a setting that restarts it
+  forgot every phone. The phone was not told, so it showed as unregistered and could not be called until its
+  next refresh, up to an hour later. Registrations are now granted for at most five minutes, so every phone
+  refreshes within that.
 
 ## [1.0.5] - 2026-12-05
 

@@ -5014,6 +5014,15 @@ register_phone office.test 201 "$password_201" || {
   tail -n 40 "$work/sipp-register-201-5071.log" >&2
   fail "extension 201 did not register"
 }
+# The phone asked for an hour (Expires: 3600 in register_uac.xml); the 200 OK's Contact says what it was
+# granted, and that is at most five minutes, so a phone siphon-sip forgets on a restart is back within them.
+granted_201="$(awk '/^SIP\/2\.0 200/ { answer = 1 } answer && tolower($0) ~ /^(contact|m):/ && match($0, /expires=[0-9]+/) {
+  print substr($0, RSTART + 8, RLENGTH - 8); exit }' "$work/register-trace-201-5071/messages.log")"
+echo "extension 201 asked for 3600 s and was granted ${granted_201:-nothing}"
+[ -n "$granted_201" ] && [ "$granted_201" -gt 0 ] && [ "$granted_201" -le 300 ] || {
+  cat "$work/register-trace-201-5071/messages.log" >&2
+  fail "extension 201 was granted ${granted_201:-no} expires, not at most 300 s"
+}
 if register_phone office.test 201 "not-the-password" 5s; then
   fail "a wrong password registered extension 201"
 fi
