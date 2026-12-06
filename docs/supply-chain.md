@@ -103,15 +103,15 @@ no npm package beyond the console's own.
 
 ## The DNS resolver
 
-`hickory-resolver` 0.26.3 asks for the SRV records of a carrier that publishes no address record, which
-`tokio::net::lookup_host` cannot (`crates/siphon-pbx-core/src/trunk_hosts.rs`). It is the same crate at the
-same version siphon-sip ships. Features `tokio` and `system-config` only: plain UDP and TCP to the
+`hickory-resolver` 0.26.4 asks for the SRV records of a carrier that publishes no address record, which
+`tokio::net::lookup_host` cannot (`crates/siphon-pbx-core/src/trunk_hosts.rs`). It is the same crate siphon-sip
+ships, one patch release ahead of it at the time of writing (siphon-sip is on 0.26.3). Features `tokio` and `system-config` only: plain UDP and TCP to the
 resolvers in the machine's own configuration, with none of DNSSEC, DNS over TLS or HTTPS, or QUIC.
 
 - **Publisher.** The Hickory DNS project (`hickory-dns/hickory-dns`), MIT OR Apache-2.0. Its resolver,
   `hickory-proto` and `hickory-net` are released together at one version.
 - **Unsafe and build scripts.** None in `hickory-resolver`, `hickory-proto` or `hickory-net` on Linux
-  (searched in the 0.26.3 sources; the Android and Apple system-configuration files are the only ones that
+  (searched in the 0.26.3 sources when the crate was added, not repeated for the 0.26.4 patch; the Android and Apple system-configuration files are the only ones that
   mention it, and they are not compiled here). No `build.rs` in any of the three.
 - **New to the tree on Linux: 16 crates.** `hickory-resolver`, `hickory-proto`, `hickory-net`; `moka` with
   `crossbeam-channel`, `crossbeam-epoch`, `crossbeam-utils`, `tagptr`, `equivalent`, `uuid`, `portable-atomic`
