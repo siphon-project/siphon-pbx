@@ -891,7 +891,10 @@ On siphon-sip 1.9.0 that means:
   `siphon_pbx_calls_ended_total{outcome="dropped"}` and its INVITE stays in the operator's capture; it
   writes no call record, because at a swept port's rate a row per probe is itself a denial of service. A
   trunk is recognised by the address its SIP is already sent to, by a source network an operator declared,
-  or — for a host that is a DNS name — by the addresses that name was last resolved to. Those are resolved
+  or — for a host that is a DNS name — by the addresses that name was last resolved to. A trunk with an
+  outbound proxy is recognised by the proxy's addresses instead, and its host (the registrar domain, which
+  commonly has no record at all) is never looked up: every request of the trunk goes to the proxy, so that
+  is where the carrier's requests come from. Every trunk at an address is kept, of every organisation. Those are resolved
   on a schedule and on every trunk change, never while a call is being decided, since the calls that reach
   this decision are the sweep itself; and the decision **fails open**, so while a name's addresses are
   unknown nothing is dropped at all. Refusing a scanner costs one response, silencing a carrier costs
@@ -2374,10 +2377,13 @@ and its own hostnames.
   then a block of consecutive numbers, then the organisation's catch-all. The first two are keyed on the
   number alone and ordered in one query. The catch-all has no number to be keyed on, so the organisation
   is settled first, and only the trunk the call arrived over settles it: it is read for a call that came
-  in over a trunk exactly one organisation has configured at that source, and for nothing else. A
-  Request-URI host decides nothing, a shared or unresolved carrier address settles nothing, and a source
-  with no relationship to any organisation is refused exactly as it was before — so a catch-all never
-  widens who can reach an organisation, only which of its own numbers reach a flow.
+  in over a trunk exactly one organisation has configured at that source. Where several organisations
+  have a trunk at the source (one carrier serving them all), or a name elsewhere is unresolved, the
+  dialled number decides among them: the catch-all of the organisation that owns the number, when that
+  organisation is one with a trunk there, and none otherwise. A Request-URI host decides nothing, a
+  desk phone is rung from a carrier only for a single settled organisation, and a source with no
+  relationship to any organisation is refused exactly as it was before — so a catch-all never widens who
+  can reach an organisation, only which of its own numbers reach a flow.
 - **Blocks of numbers.** Stored as the span of the numbers' own values, so both E.164 spellings of one
   number land in the same block. An end may not start with `0`, which is what makes a value name one
   number, and must be longer than any extension, so a block can never shadow the internal ring an
@@ -3255,10 +3261,11 @@ created while it is off.
   specific of the three claims, so a number or block the administrator claims later wins over it. Its limits
   are the catch-all's, and each one refuses a call rather than guessing whose it is: only a call from a
   source no registration owns, arriving from an address where exactly one organisation has a trunk (the
-  trunk's host written as an address, or a source network declared on it), reaches it. Two organisations
-  behind one carrier address reach neither catch-all from there; a trunk named by DNS counts once the sweep
-  has resolved it, so right after a restart such a call is refused `404` until then; a carrier sending from
-  an address its trunk does not name needs that network declared.
+  trunk's host written as an address, or a source network declared on it), reaches it. Behind a carrier
+  address several organisations share, a call reaches the catch-all of the organisation that owns the
+  dialled number, and none for a number none of them owns; a trunk named by DNS (or by its proxy) counts
+  once the sweep has resolved it, so right after a restart such a call is refused `404` until then; a
+  carrier sending from an address its trunk does not name needs that network declared.
 - **What it does.** A voice block naming no bot, so it reaches the operator's bot by the rule above, and the
   organisation's own bot once it sets one up. Its `completed` and `unavailable` ports each end in a hang-up:
   a new organisation has nothing else to send a call to, and an unavailable bot (removed, refusing, or out of

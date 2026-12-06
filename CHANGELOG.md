@@ -52,6 +52,19 @@ All notable changes to siphon-pbx are documented here. The format follows
   forgot every phone. The phone was not told, so it showed as unregistered and could not be called until its
   next refresh, up to an hour later. Registrations are now granted for at most five minutes by default, so
   every phone refreshes within that; `SIPHON_PBX_REGISTRATION_MAX_EXPIRES` sets another ceiling, not below 60 s.
+- **A trunk with an outbound proxy is recognised by the proxy's address.** The address sweep looked up the
+  trunk's registrar domain, which for such a carrier commonly has no DNS record, so it was reported unresolved
+  on every sweep and every organisation's calls were treated as unsettled. The proxy is looked up, by A/AAAA as
+  calls out reach it. The registrar domain is still looked up, for a carrier that sends calls in from it, but
+  its not resolving no longer counts.
+- **Two organisations whose trunk names resolve to one address are no longer taken for one.** The sweep kept
+  only the first trunk at an address, so the other organisation's calls from there could reach the first's
+  catch-all and ring its desk phones. Every trunk at an address is kept, and a shared address has no single
+  owner.
+- **A call from a carrier several organisations share reaches the catch-all of the organisation that owns the
+  dialled number.** It was refused `404` whatever the number. The number now decides among the organisations
+  with a trunk at the source; a number none of them owns is still refused, and a desk phone is still rung
+  directly only from a carrier a single organisation has.
 
 ## [1.0.5] - 2026-12-05
 

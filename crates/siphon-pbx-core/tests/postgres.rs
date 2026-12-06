@@ -48926,3 +48926,75 @@ async fn a_resolved_name_of_one_organisation_and_an_address_trunk_of_another_hav
     );
     test.finish().await.expect("cleanup");
 }
+
+#[tokio::test]
+async fn two_organisations_whose_names_resolve_to_one_address_have_no_owner_but_are_both_there() {
+    use siphon_pbx_core::trunk_hosts::{Resolved, TrunkHosts};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let (_, other) = address_trunk_beside_a_named_one(&test, &tenant).await;
+    trunks::create(
+        database,
+        Actor::Operator(&operator),
+        SecretAuthority::Granted,
+        &tenant,
+        None,
+        &TrunkSettings {
+            host: "sip.carrier.invalid".to_owned(),
+            ..ip_trunk("Shared carrier", &[])
+        },
+    )
+    .await
+    .expect("named trunk");
+    let named = |trunks: Vec<trunks::Trunk>| {
+        trunks
+            .into_iter()
+            .find(|trunk| trunk.host.as_str().ends_with(".invalid"))
+            .expect("the named trunk")
+            .id
+    };
+    let ours = named(trunks::list(database, &tenant).await.expect("trunks"));
+    let theirs = named(trunks::list(database, &other).await.expect("trunks"));
+    // Both names resolved to one address, as one carrier's proxy does for every organisation it serves.
+    let shared: std::net::IpAddr = "192.0.2.80".parse().expect("address");
+    let hosts = TrunkHosts::default();
+    hosts.install(Resolved::new(
+        now(),
+        vec![
+            (shared, tenant.clone(), ours.clone()),
+            (shared, other.clone(), theirs),
+        ],
+        0,
+    ));
+    assert_eq!(
+        trunks::owner_at(database, &hosts, shared, now())
+            .await
+            .expect("owner"),
+        None,
+        "a name two organisations share was given to one of them"
+    );
+    let at = trunks::organisations_at(database, &hosts, shared, now())
+        .await
+        .expect("organisations");
+    assert_eq!(
+        at.organisations,
+        [tenant.clone(), other.clone()].into_iter().collect()
+    );
+    assert_eq!(at.settledness, trunks::Settledness::Settled);
+    // Positive control: the same name resolving for one organisation alone is that organisation's.
+    let hosts = TrunkHosts::default();
+    hosts.install(Resolved::new(
+        now(),
+        vec![(shared, tenant.clone(), ours)],
+        0,
+    ));
+    assert_eq!(
+        trunks::owner_at(database, &hosts, shared, now())
+            .await
+            .expect("owner"),
+        owned_by(&tenant, trunks::Settledness::Settled)
+    );
+    test.finish().await.expect("cleanup");
+}
