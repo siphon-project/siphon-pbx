@@ -1,5 +1,5 @@
 # Publish on a version tag: the multi-arch image on ghcr.io and a GitHub release whose notes are that
-# version's CHANGELOG section. Release jobs run on GitHub-hosted runners (the repository is public), not
+# version's CHANGELOG section, with the bill of materials attached. Release jobs run on GitHub-hosted runners (the repository is public), not
 # on the lab runner the CI jobs use.
 name: Release
 
@@ -175,14 +175,66 @@ jobs:
       - name: Inspect manifest
         run: docker buildx imagetools inspect ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.version }}
 
+  # The bill of materials of the tagged commit, attached to the release: the crate graph (SPDX and CycloneDX)
+  # and the web packages built into the binary. The same steps and pins as ci.yml's sbom job.
+  sbom:
+    needs: [verify-version, deny]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "22"
+      - name: Install cargo-sbom (pinned)
+        run: cargo install cargo-sbom --version 0.10.0 --locked
+      - name: Crate graph as SPDX and CycloneDX
+        run: |
+          cargo sbom --output-format spdx_json_2_3 > "siphon-pbx-${GITHUB_REF_NAME}.spdx.json"
+          cargo sbom --output-format cyclone_dx_json_1_4 > "siphon-pbx-${GITHUB_REF_NAME}.cdx.json"
+      - name: Install web packages
+        run: npm ci --ignore-scripts
+        working-directory: web
+      # Runtime packages only: the build tools are not in the binary.
+      - name: Web graph as CycloneDX
+        run: npm sbom --sbom-format cyclonedx --omit dev > "../siphon-pbx-web-${GITHUB_REF_NAME}.cdx.json"
+        working-directory: web
+      # An empty document would attach without complaint, so each one must hold components.
+      - name: Every document lists components
+        run: |
+          for file in siphon-pbx-*.json; do
+            case "$file" in
+              *.spdx.json) count=$(jq '.packages | length' "$file") ;;
+              *) count=$(jq '.components | length' "$file") ;;
+            esac
+            echo "$file: $count components"
+            if [ "${count:-0}" -lt 1 ]; then
+              echo "::error file=$file::the bill of materials lists no components"
+              exit 1
+            fi
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: sbom
+          path: siphon-pbx-*.json
+          if-no-files-found: error
+
   # The release body is this version's CHANGELOG section, from its heading to the next one.
   github-release:
-    needs: [verify-version, docker-merge]
+    needs: [verify-version, docker-merge, sbom]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Download the bill of materials
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: sbom
+          path: sbom
 
       - name: Extract this version's CHANGELOG section
         run: |
@@ -199,3 +251,5 @@ jobs:
         with:
           body_path: release-notes.md
           prerelease: ${{ contains(github.ref_name, '-') }}
+          files: sbom/*.json
+          fail_on_unmatched_files: true

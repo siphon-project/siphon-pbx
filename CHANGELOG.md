@@ -13,6 +13,9 @@ All notable changes to siphon-pbx are documented here. The format follows
   time so it cannot fall behind the release. The configuration reference, integrator API, architecture and
   supply-chain pages are published there too. It is published from each release tag; the README keeps a short
   quick start and links to it.
+- **A bill of materials on every release.** The crate graph as SPDX and CycloneDX and the web packages as
+  CycloneDX are attached to each GitHub release, generated from the tagged commit. Until now they were only
+  CI run artifacts.
 
 ## [1.0.5] - 2026-12-05
 
