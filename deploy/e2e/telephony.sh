@@ -5866,6 +5866,42 @@ phone_passed "$phone_container" "extension $ring_extension rung from the organis
 docker rm --force "$phone_container" >/dev/null 2>&1 || true
 [ "$(jq -r '.legs | length' <<<"$(call_record "$call_id")")" = 1 ] ||
   fail "the carrier's call to extension $ring_extension did not ring its one phone"
+# Who ended it, as siphon-sip names the party on the BYE. The caller hung up (scenario invite_ring_answered)
+# while the phone it was bridged to stayed: `caller`, and not `bridged_party`, which is all a bridged call's
+# BYE could be told as before siphon-sip said which side sent it. A BYE has no SIP status of its own.
+jq -e '.ended_by == "caller" and .hangup_reason == "bye" and .hangup_sip_code == null
+  and .answered_at != null' <<<"$(call_record "$call_id")" >/dev/null ||
+  fail "the caller who hung up a bridged call was not recorded as having ended it: $(call_record "$call_id")"
+# The positive control beside it, the other party: the same call with the phone hanging up. The caller is
+# bridged to it the same way, and only the side that sent the BYE differs.
+cp "$here/phone_answers_hangs_up_uas.xml" "$work/scenarios/phone_answers_hangs_up_uas.xml"
+sed -e 's/@\[remote_ip\]:\[remote_port\]/@office.test/' -e 's/@\[remote_ip\]/@office.test/' \
+  "$here/invite_ring_answered_callee_hangup_uac.xml" >"$work/scenarios/invite_ring_answered_callee_hangup_office_uac.xml"
+rm -rf "$work/stranger-phone"
+mkdir -p "$work/stranger-phone"
+chmod 777 "$work/stranger-phone"
+phone_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" --volume "$work/stranger-phone:/phone" --workdir /phone \
+  "$sipp_image" -sf /scenarios/phone_answers_hangs_up_uas.xml \
+  -i "$stack_address" -p 5196 -mi "$stack_address" -mp 6335 \
+  -m 1 -timeout 120s -trace_msg -message_file /phone/phone_messages.log)"
+call_id="e2e-ext-callee-hangup-$run@example.invalid"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_ring_answered_callee_hangup_office_uac.xml \
+  -i "$stack_address" -p 5198 -mi "$stack_address" -mp 6330 \
+  -s "$ring_extension" -cid_str "$call_id" \
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$phone_container" 2>&1 | tail -n 40 >&2
+  docker rm --force "$phone_container" >/dev/null 2>&1 || true
+  fail "extension $ring_extension's phone hanging up a bridged call did not reach the caller as a BYE"
+fi
+phone_passed "$phone_container" "extension $ring_extension hanging up a call it answered"
+docker rm --force "$phone_container" >/dev/null 2>&1 || true
+jq -e '.ended_by == "bridged_party" and .hangup_reason == "bye" and .hangup_sip_code == null
+  and .answered_at != null' <<<"$(call_record "$call_id")" >/dev/null ||
+  fail "the phone that hung up a bridged call was not recorded as having ended it: $(call_record "$call_id")"
 
 # An unregistered INVITE to an outside number is never sent to a trunk.
 mkdir -p "$work/stranger-carrier"
@@ -11224,7 +11260,7 @@ jq -e '.audio_frames_in > 25 and .audio_frames_out > 25' <<<"$seen" >/dev/null |
 jq -e --arg trunk "$originate_trunk" --arg flow "$originate_flow" --arg id "$placed_id" \
   '.id == $id and .origin == "api" and .api_token.name == "Backend" and .trunk_id == $trunk
    and .flow_id == $flow and .final_code == 200 and .dialled_number == "+15550130"
-   and .outcome.outcome == "dialled_out"' <<<"$record" >/dev/null ||
+   and .outcome.outcome == "dialled_out" and .answered_at != null' <<<"$record" >/dev/null ||
   fail "the placed call was kept as $record"
 # And the audit log names the token as the one that asked, beside the account that issued it, the way an
 # operator token's changes are recorded.
@@ -11249,6 +11285,10 @@ carrier_container=""
 jq -e '.origin == "api" and .final_code == 486 and .outcome.outcome == "relayed"
   and .outcome.code == 486' <<<"$busy_record" >/dev/null ||
   fail "the call to a busy number was kept as $busy_record"
+# What siphon-sip said on the end of the call is kept too: the busy refusal's own status, and no answer time
+# for a number that never picked up.
+jq -e '.hangup_sip_code == 486 and (.hangup_reason | type == "string") and .answered_at == null' \
+  <<<"$busy_record" >/dev/null || fail "the busy call did not keep the status it ended with: $busy_record"
 invites="$(cat "$work"/carrier/carrier_busy_uas_*_messages.log 2>/dev/null | tr -d '\r' |
   grep -c '^INVITE sip:+15550131' || true)"
 [ "$invites" = 1 ] || fail "the busy number was called $invites times, not once"

@@ -1191,6 +1191,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 127,
         sql: include_str!("../migrations/0132_siprec_selected_by.sql"),
     },
+    // Expanding: the SIP status and reason a call ended with, two nullable columns nothing older reads.
+    // `compatible_from` stays at 127.
+    Migration {
+        version: 133,
+        name: "call hangup cause",
+        compatible_from: 127,
+        sql: include_str!("../migrations/0133_call_hangup_cause.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

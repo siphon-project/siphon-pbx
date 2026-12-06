@@ -925,20 +925,63 @@ pub(crate) fn siprec_input_for(event: &CallEvent) -> Option<crate::siprec::Sessi
     }
 }
 
+/// What a `StasisEnd` payload says: `{reason, code?, response?, initiator?}` (siphon-sip's control plane).
+/// The one reading of it, shared by a call the flows drive and a call this PBX placed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StasisEnd {
+    pub reason: String,
+    /// The SIP status, when siphon-sip named one. A value outside 100..=699 is no status and is logged.
+    pub code: Option<u16>,
+    /// The party whose BYE ended the call, from siphon-sip's `initiator` (`caller` / `callee`).
+    pub initiator: Option<crate::actor::HangupParty>,
+}
+
+impl StasisEnd {
+    pub(crate) fn read(payload: &serde_json::Value) -> Self {
+        let code = payload
+            .get("code")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|code| u16::try_from(code).ok())
+            .filter(|code| {
+                let valid = (100..=699).contains(code);
+                if !valid {
+                    tracing::error!(
+                        code,
+                        "siphon-sip ended a call with a status outside 100..=699; ignored"
+                    );
+                }
+                valid
+            });
+        Self {
+            reason: payload
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned(),
+            code,
+            initiator: payload
+                .get("initiator")
+                .and_then(serde_json::Value::as_str)
+                .and_then(crate::actor::HangupParty::parse),
+        }
+    }
+}
+
 /// Forward a call's events to its actor until the call ends: its keypresses, when a prompt finishes
 /// (or fails), and the end itself. When the stream closes without an end, dropping the sender tells
 /// the actor.
 pub async fn pump_events(call: Call, sender: mpsc::Sender<CallInput>) {
     while let Some(event) = call.next_event().await {
         if event.kind == SipEvent::StasisEnd {
-            let reason = event
-                .payload
-                .get("reason")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("unknown")
-                .to_owned();
+            let end = StasisEnd::read(&event.payload);
             // The actor may already be done with the call; then nobody needs to hear this.
-            let _ = sender.send(CallInput::Ended { reason }).await;
+            let _ = sender
+                .send(CallInput::Ended {
+                    reason: end.reason,
+                    code: end.code,
+                    initiator: end.initiator,
+                })
+                .await;
             return;
         }
         if let Some(input) = input_for(&event, call.channel_id())
@@ -1976,6 +2019,42 @@ mod tests {
 
     fn aor(text: &str) -> RingTarget {
         RingTarget::Aor(text.to_owned())
+    }
+
+    #[test]
+    fn a_stasis_end_for_a_bye_names_the_party_that_sent_it() {
+        // The payloads siphon-sip documents for its control plane: `{reason: "bye", initiator}`.
+        let caller = StasisEnd::read(&serde_json::json!({"reason": "bye", "initiator": "caller"}));
+        assert_eq!(caller.reason, "bye");
+        assert_eq!(caller.initiator, Some(crate::actor::HangupParty::Caller));
+        assert_eq!(caller.code, None);
+        let callee = StasisEnd::read(&serde_json::json!({"reason": "bye", "initiator": "callee"}));
+        assert_eq!(callee.initiator, Some(crate::actor::HangupParty::Callee));
+    }
+
+    #[test]
+    fn a_stasis_end_from_an_older_siphon_sip_names_no_party_and_a_refusal_carries_its_status() {
+        let older = StasisEnd::read(&serde_json::json!({"reason": "bye"}));
+        assert_eq!(older.initiator, None);
+        let refused = StasisEnd::read(
+            &serde_json::json!({"reason": "rejected", "code": 486, "response": "Busy Here"}),
+        );
+        assert_eq!((refused.code, refused.initiator), (Some(486), None));
+        let unknown = StasisEnd::read(&serde_json::json!({"initiator": "somebody"}));
+        assert_eq!(
+            (unknown.reason.as_str(), unknown.initiator),
+            ("unknown", None)
+        );
+    }
+
+    #[test]
+    fn a_stasis_end_status_outside_the_sip_range_is_no_status() {
+        for code in [0, 99, 700, 70_000] {
+            let end = StasisEnd::read(&serde_json::json!({"reason": "rejected", "code": code}));
+            assert_eq!(end.code, None, "{code}");
+        }
+        let end = StasisEnd::read(&serde_json::json!({"reason": "rejected", "code": 699}));
+        assert_eq!(end.code, Some(699));
     }
 
     #[test]

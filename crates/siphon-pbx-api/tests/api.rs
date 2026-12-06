@@ -4201,6 +4201,8 @@ async fn a_call_carries_the_facts_it_kept_and_null_for_the_ones_it_did_not() {
             CallDetails {
                 answered_at: Some(answered),
                 ended_by: Some(EndedBy::BridgedParty),
+                hangup_sip_code: Some(486),
+                hangup_reason: Some("bye".to_owned()),
                 direction: Some(FlowDirection::Inbound),
                 caller_withheld: Some(false),
                 inbound_trunk: None,
@@ -4224,6 +4226,8 @@ async fn a_call_carries_the_facts_it_kept_and_null_for_the_ones_it_did_not() {
     let call = &listed.body[0];
     assert_eq!(call["answered_at"], json!("2026-09-16T15:28:02Z"));
     assert_eq!(call["ended_by"], json!("bridged_party"));
+    assert_eq!(call["hangup_sip_code"], json!(486));
+    assert_eq!(call["hangup_reason"], json!("bye"));
     assert_eq!(call["direction"], json!("inbound"));
     assert_eq!(call["caller_withheld"], json!(false));
     assert_eq!(call["trunk_id"], json!(null));
@@ -4255,6 +4259,8 @@ async fn a_call_carries_the_facts_it_kept_and_null_for_the_ones_it_did_not() {
     for field in [
         "answered_at",
         "ended_by",
+        "hangup_sip_code",
+        "hangup_reason",
         "direction",
         "caller_withheld",
         "voice_bots",
@@ -20373,6 +20379,8 @@ async fn a_members_call_log_is_the_shape_the_web_app_reads() {
                         .expect("time"),
                 ),
                 ended_by: Some(EndedBy::Bot),
+                hangup_sip_code: None,
+                hangup_reason: None,
                 direction: Some(siphon_pbx_flow::model::FlowDirection::Inbound),
                 caller_withheld: Some(true),
                 inbound_trunk: None,

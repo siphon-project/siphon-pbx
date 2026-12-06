@@ -94,6 +94,8 @@ function record(overrides: Partial<CallRecord> = {}): CallRecord {
     trunk_name: null,
     answered_at: null,
     ended_by: null,
+    hangup_sip_code: null,
+    hangup_reason: null,
     direction: null,
     caller_withheld: null,
     voice_bots: null,
@@ -549,6 +551,14 @@ describe("the facts a call kept for a recording's receiver", () => {
       { label: "Ended by", value: "the voice bot" },
       { label: "Voice bot", value: "Front desk chose sales" },
     ]);
+  });
+
+  it("says the status and reason a call ended with, and nothing for a call that kept none", () => {
+    expect(callFacts(record({ hangup_sip_code: 486, hangup_reason: "rejected" }))).toEqual([
+      { label: "Hangup cause", value: "486 rejected" },
+    ]);
+    expect(callFacts(record({ hangup_reason: "bye" }))).toEqual([{ label: "Hangup cause", value: "bye" }]);
+    expect(callFacts(record())).toEqual([]);
   });
 
   it("shows nothing for a call recorded before they were kept, and a caller who did not withhold is a value", () => {

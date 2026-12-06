@@ -575,6 +575,7 @@ fn ended(reason: &str, code: Option<u16>) -> Heard {
     Heard::Ended {
         reason: reason.to_owned(),
         code,
+        initiator: None,
     }
 }
 
@@ -1123,6 +1124,10 @@ async fn a_call_to_a_bot_leaves_through_the_outbound_flows_trunk_and_ends_when_t
         }
     );
     assert_eq!(record.final_code, Some(200));
+    assert!(
+        record.details.answered_at.is_some(),
+        "the far end answered the call the bot holds"
+    );
     assert_eq!(record.dialled_number, "+15550100");
     assert_eq!(record.sip_call_id, format!("{}@siphon", placement.channel));
     assert_eq!(
@@ -1338,6 +1343,13 @@ async fn a_far_end_that_is_busy_is_recorded_as_busy_and_not_rung_again_through_a
         }
     );
     assert_eq!(record.final_code, Some(486));
+    assert_eq!(record.details.hangup_sip_code, Some(486));
+    assert_eq!(record.details.hangup_reason.as_deref(), Some("rejected"));
+    assert_eq!(
+        record.details.answered_at, None,
+        "nobody answered a busy number"
+    );
+    assert_eq!(record.details.ended_by, None, "no BYE named a party");
     assert_eq!(origination.trunk.as_deref(), Some(FIRST_TRUNK));
     assert!(
         harness.placer.verbs().is_empty(),
@@ -1585,12 +1597,27 @@ async fn an_extension_is_rung_first_and_the_number_is_dialled_onto_it_once_it_an
                     "sip:+15550100@first.carrier.test:5060",
                     Some(LegOutcome::Answered),
                 ),
-                ended("bye", None),
+                Heard::Ended {
+                    reason: "bye".to_owned(),
+                    code: None,
+                    initiator: Some(crate::actor::HangupParty::Callee),
+                },
             ],
             report: None,
         }],
     );
     let (record, origination) = harness.run(from_extension()).await;
+    assert!(
+        record.details.answered_at.is_some(),
+        "the number answered, which the call's branch said"
+    );
+    assert_eq!(
+        record.details.ended_by,
+        Some(siphon_pbx_core::calls::EndedBy::BridgedParty),
+        "siphon-sip named the callee as the BYE's sender"
+    );
+    assert_eq!(record.details.hangup_reason.as_deref(), Some("bye"));
+    assert_eq!(record.details.hangup_sip_code, None);
     let placements = harness.placer.placements();
     assert_eq!(placements.len(), 1);
     assert_eq!(
@@ -2016,6 +2043,21 @@ fn what_a_placed_call_says_on_the_rail_reaches_its_driver() {
             channel
         ),
         Some(ended(RING_TIMEOUT, Some(487)))
+    );
+    assert_eq!(
+        heard_of(
+            &rail_event(
+                "StasisEnd",
+                serde_json::json!({"reason": "bye", "initiator": "callee"})
+            ),
+            channel
+        ),
+        Some(Heard::Ended {
+            reason: "bye".to_owned(),
+            code: None,
+            initiator: Some(crate::actor::HangupParty::Callee),
+        }),
+        "the party whose BYE ended a placed call reaches its driver"
     );
     assert_eq!(
         heard_of(

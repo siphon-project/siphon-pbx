@@ -2520,11 +2520,16 @@ can also write) and a channel count read from the file.
     address, settled by the resolution a voice bot's call context uses, and looked up when the call ends so it
     costs the caller nothing. The column is the one an API-placed call names its outgoing trunk in; `origin`
     says which it is, since a call cannot be both;
-  - `ended_by`: `caller` (a BYE or CANCEL while the call was with this PBX), `bridged_party` (a BYE on a call
-    the caller was bridged onto a phone or carrier for), `bot` (the voice bot's report was the last thing the
+  - `ended_by`: `caller` (a BYE or CANCEL while the call was with this PBX), `bridged_party` (a BYE from the
+    party the caller was bridged to, a phone or carrier), `bot` (the voice bot's report was the last thing the
     flow heard and it hung up on it), `flow` (this PBX ended it, or siphon-sip tore it down for a reason of
-    its own) or `transfer` (a bot's transfer took the caller out of the flow). siphon-sip reports every BYE as
-    `bye` whichever leg sent it, so a bridged call's two parties are not told apart;
+    its own) or `transfer` (a bot's transfer took the caller out of the flow). For a BYE the side is the one
+    siphon-sip names in `StasisEnd.initiator`; only a siphon-sip that names none is inferred from whether a
+    party was bridged;
+  - `hangup_sip_code` and `hangup_reason`, from the same `StasisEnd`: the SIP status it named (487 for a
+    CANCEL, 408 for a ring that ran out, a far end's refusal such as 486; null for a plain BYE, which has no
+    status) and its word for why the call ended (`bye`, `cancelled`, `ring timeout`, cut at 64 characters).
+    Both are on `/calls`; a call placed through the API keeps them, and `answered_at`, from its own events;
   - `voice_bots`, every bot the call was handed to in order, each `{id, name, report}`: `name` is read when
     the record is written (null once the bot is gone), and `report` is `chose` (with the option), `finished`,
     `failed` (with the reason) or `transferred` (with where and how), or null when the call left the bot
@@ -2830,7 +2835,7 @@ Content-Type: multipart/form-data; boundary=siphon-<32 hex>
   | `called` | `{number, national}` |
   | `trunk` | `{id, name}` of the trunk an inbound call came in on, else null |
   | `started_at`, `answered_at`, `ended_at`, `duration_ms` | UTC, RFC 3339; `answered_at` null when never answered; `duration_ms` is `ended_at - started_at` |
-  | `ended_by` | `caller`, `bridged_party`, `bot`, `flow` or `transfer`; null when not known. There is **no `callee`**: siphon-sip reports one `bye` for a bridged call whichever side sent it, so a hang-up on a bridged call is `bridged_party` rather than a guess |
+  | `ended_by` | `caller`, `bridged_party` (the party the caller was bridged to hung up), `bot`, `flow` or `transfer`; null when not known. There is **no `callee`** value: the callee's BYE is `bridged_party` |
   | `outcome` | `{kind, detail, ...}`: `kind` is `completed`, `transferred` (with `destination` and `mode`), `no_answer`, `busy` or `failed` (with `reason`); `detail` is the flow's own name for what happened |
   | `flow` | `{id, name, version}`, null for a call no stored flow handled |
   | `bot` | `{name, report}` of the **last** voice bot the call was handed to, null when none; `report` is `{kind: chose, option}`, `{kind: finished}`, `{kind: failed, reason}` or `{kind: transferred, to, mode}`, null while the bot still had the call |

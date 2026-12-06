@@ -65,6 +65,12 @@ pub struct CallDetails {
     pub answered_at: Option<jiff::Timestamp>,
     /// Who ended the call.
     pub ended_by: Option<EndedBy>,
+    /// The SIP status siphon-sip reported on the call's end, when it named one: 487 for a CANCEL, 408 for a
+    /// ring that ran out, the far end's own refusal. `None` for a plain BYE, which has no status.
+    pub hangup_sip_code: Option<u16>,
+    /// siphon-sip's own word for why the call ended (`bye`, `cancelled`, `ring timeout`), at most 64
+    /// characters when stored.
+    pub hangup_reason: Option<String>,
     /// The direction of the flow the call entered, or of the call an API token placed.
     pub direction: Option<FlowDirection>,
     /// Whether the caller withheld their identity.
@@ -117,9 +123,9 @@ pub enum EndedBy {
     /// a ring that had not been answered. A BYE on a call with no one bridged to the caller can only be the
     /// caller's.
     Caller,
-    /// A BYE arrived on a call the caller was bridged onto a phone or a carrier for. siphon-sip reports it as
-    /// one `bye` whichever of the two parties sent it, so this PBX cannot say whether the caller or the callee
-    /// ended it. Kept as its own value rather than guessed.
+    /// The party the caller was bridged to (a phone or a carrier) hung up: siphon-sip named the BYE's sender
+    /// a callee. Also what a `bye` on a bridged call reads as from a siphon-sip that names no sender, where
+    /// the caller and the callee cannot be told apart.
     BridgedParty,
     /// The voice bot's own report (it finished, or it failed) was the last thing that happened and this PBX
     /// hung up on it, with no prompt or other step between.
@@ -320,6 +326,13 @@ pub struct Call {
     pub answered_at: Option<jiff::Timestamp>,
     /// Who ended the call. Null for a call recorded before this was kept and for one placed through the API.
     pub ended_by: Option<EndedBy>,
+    /// The SIP status siphon-sip reported on the call's end (487 for a CANCEL, 408 for a ring that ran out,
+    /// a far end's own refusal). Null when it named none, as for a plain BYE, and for a call recorded before
+    /// this was kept.
+    pub hangup_sip_code: Option<u16>,
+    /// siphon-sip's reason for the call's end (`bye`, `cancelled`, `ring timeout`, ...). Null for a call
+    /// recorded before this was kept.
+    pub hangup_reason: Option<String>,
     /// `inbound` or `outbound`. Null for a call recorded before this was kept.
     pub direction: Option<FlowDirection>,
     /// Whether the caller withheld their identity. Null for a call recorded before this was kept, which is
@@ -388,7 +401,8 @@ fn select_calls(member: usize) -> String {
                 calls.trunk_id::text, trunks.name, calls.answered_at, calls.ended_by, calls.direction,
                 calls.caller_withheld, calls.voice_bots::text, calls.siprec::text, calls.legal_hold_by,
                 calls.web_call_id::text, calls.web_call_marker, calls.translated_secs,
-                calls.translation_end_reason, host(calls.siprec_source), calls.siprec_selected_by
+                calls.translation_end_reason, host(calls.siprec_source), calls.siprec_selected_by,
+                calls.hangup_sip_code, calls.hangup_reason
          FROM calls
          LEFT JOIN flows ON flows.tenant_id = calls.tenant_id AND flows.id = calls.flow_id
          LEFT JOIN trunks ON trunks.tenant_id = calls.tenant_id AND trunks.id = calls.trunk_id",
@@ -601,6 +615,16 @@ async fn insert_row(
         .filter(|trunk| is_uuid(trunk));
     let answered_at = row.details.answered_at.map(time::system_time);
     let ended_by = row.details.ended_by.map(EndedBy::as_str);
+    let hangup_sip_code = row
+        .details
+        .hangup_sip_code
+        .filter(|code| (100..=699).contains(code))
+        .and_then(|code| i16::try_from(code).ok());
+    let hangup_reason = row
+        .details
+        .hangup_reason
+        .as_deref()
+        .map(|reason| reason.chars().take(64).collect::<String>());
     let direction = row.details.direction.map(FlowDirection::as_str);
     let web_call_id = row.details.web_call.as_ref().map(|web| web.id.as_str());
     let web_call_marker = row
@@ -629,14 +653,14 @@ async fn insert_row(
                                 caller_extension, api_token_id, api_token_name, trunk_id, node_id,
                                 answered_at, ended_by, direction, caller_withheld, voice_bots, siprec,
                                 web_call_id, web_call_marker, translated_secs, translation_end_reason,
-                                siprec_source, siprec_selected_by)
+                                siprec_source, siprec_selected_by, hangup_sip_code, hangup_reason)
              VALUES (coalesce($14::text::uuid, gen_random_uuid()), $1::text::uuid, $2, $3, $4, $5,
                      $6::text::uuid, $7, $8, $9, $10, $11::text::jsonb, $12::text::jsonb, $13,
                      (SELECT id FROM api_tokens WHERE tenant_id = $1::text::uuid AND id = $15::text::uuid),
                      $16,
                      (SELECT id FROM trunks WHERE tenant_id = $1::text::uuid AND id = $17::text::uuid),
                      $18, $19, $20, $21, $22, $23::text::jsonb, $24::text::jsonb,
-                     $25::text::uuid, $26, $27, $28, $29::text::inet, $30)
+                     $25::text::uuid, $26, $27, $28, $29::text::inet, $30, $31, $32)
              RETURNING id::text",
             &[
                 &row.tenant.as_str(),
@@ -669,6 +693,8 @@ async fn insert_row(
                 &translation_end_reason,
                 &row.siprec_source,
                 &row.siprec_selected_by,
+                &hangup_sip_code,
+                &hangup_reason,
             ],
         )
         .await?
@@ -1043,6 +1069,10 @@ fn from_row(row: &tokio_postgres::Row) -> Result<Call> {
         translation_end_reason: row.get(29),
         siprec_source: row.get(30),
         siprec_selected_by: row.get(31),
+        hangup_sip_code: row
+            .get::<_, Option<i16>>(32)
+            .and_then(|code| u16::try_from(code).ok()),
+        hangup_reason: row.get(33),
         legal_hold,
         web_call,
         origin: if api_token.is_some() {

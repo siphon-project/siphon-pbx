@@ -2592,6 +2592,12 @@ export interface CallRecord {
   answered_at: string | null;
   /** Who ended the call. Null for a call placed through the API and for one recorded before this was kept. */
   ended_by: EndedBy | null;
+  /** The SIP status siphon-sip reported on the call's end (487 for a CANCEL, a far end's refusal such as 486).
+   *  Null when it named none, as for a plain BYE, and for a call recorded before this was kept. */
+  hangup_sip_code: number | null;
+  /** siphon-sip's reason for the call's end (`bye`, `cancelled`, `ring timeout`). Null for a call recorded
+   *  before this was kept. */
+  hangup_reason: string | null;
   /** The direction of the flow the call entered. Null for a call recorded before this was kept. */
   direction: "inbound" | "outbound" | null;
   /** Whether the caller withheld their identity. Null (not false) for a call recorded before this was kept. */
