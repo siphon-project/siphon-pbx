@@ -147,6 +147,23 @@ same version siphon-sip, siphon-http and siphon-smpp ship. Default features only
 The tests validate what the PBX writes with `xmllint` (`libxml2-utils`), which is a developer and CI
 tool only and is never shipped.
 
+## The registrar store
+
+The telephony stack runs **`valkey/valkey`**, which siphon-sip keeps its registrar in so a restarted siphon-sip
+still holds every phone. Pinned by the digest of the multi-architecture index, `sha256:19f0b3d3...e5` (full
+value in `deploy/docker-compose.telephony.yml`), at release 8.0.12 on Alpine 3.24: the same pin the
+two-node end-to-end job has run since the registrar moved onto it.
+
+- **Publisher.** The Valkey project, under the Linux Foundation, BSD-3-Clause, from its own `valkey/valkey`
+  repository on Docker Hub.
+- **Size and contents.** About 41 MB unpacked for linux/amd64: the server and its CLI on Alpine. Run as the
+  image's own `valkey` user (uid 999), not root.
+- **Network.** It listens on the stack's internal address only, published nowhere, and requires a password
+  `init` generates. It fetches nothing when it runs.
+- **What it holds.** Each phone's binding (its contact address and expiry), under the node's own key prefix.
+  No credential: digest checks read Postgres.
+- **Not covered.** No signature or provenance check beyond the digest pin, and no scan of its layers.
+
 ## Images the end-to-end suite runs
 
 Beyond the images the stack ships, `deploy/e2e` starts one more, in the end-to-end suite alone: it is in

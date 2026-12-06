@@ -31,7 +31,10 @@ use siphon_pbx_core::seal::KEY_LEN;
 /// The TURN secret is the same kind of file: siphon-rtp reads it with `--turn-secret-file` and siphon-pbx
 /// with `SIPHON_PBX_TURN_SECRET_FILE`, both trimming it the same way, and only the TURN overlay points
 /// either at it.
-const SECRETS: [&str; 8] = [
+///
+/// The Valkey password is what the telephony stack's own Valkey requires (`requirepass`) and what
+/// init-telephony splices into siphon-sip's registrar URL, so the registrar store answers only siphon-sip.
+const SECRETS: [&str; 9] = [
     "postgres_password",
     "control_token",
     "media_engine_secret",
@@ -40,6 +43,7 @@ const SECRETS: [&str; 8] = [
     "admin_token",
     "voice_runtime_token",
     "turn_secret",
+    "valkey_password",
 ];
 
 /// The file holding the master key, which siphon-pbx seals the secrets it keeps in the database
@@ -208,6 +212,7 @@ mod tests {
                 "admin_token",
                 "voice_runtime_token",
                 "turn_secret",
+                "valkey_password",
                 "master_key"
             ]
         );

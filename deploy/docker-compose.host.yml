@@ -187,6 +187,12 @@ services:
       # `SIPHON_PBX_PROMETHEUS_URL: http://prometheus:9090` is the same string in both shapes.
       - "prometheus:${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}"
 
+  # Loopback only, on the internal address and SIPHON_PBX_VALKEY_PORT (6379), which its command already
+  # binds and siphon-sip's registrar URL already names: only the namespace changes. On this shape that is the
+  # machine's own loopback, so a Redis already listening on 127.0.0.1:6379 needs the port moved.
+  valkey:
+    network_mode: host
+
   # SIP faces the world on 5060; its control plane and its metrics are already the internal address in
   # the configuration siphon-pbx renders, and its credential backend reaches Postgres by name.
   siphon-sip:
