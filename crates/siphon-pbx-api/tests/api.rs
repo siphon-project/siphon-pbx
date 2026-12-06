@@ -4207,6 +4207,7 @@ async fn a_call_carries_the_facts_it_kept_and_null_for_the_ones_it_did_not() {
                 linked_call_id: None,
                 caller_withheld: Some(false),
                 inbound_trunk: None,
+                outbound_trunk: None,
                 web_call: None,
                 voice_bots: vec![VoiceBotVisit {
                     bot: siphon_pbx_flow::ids::VoiceBotId::from("front-desk"),
@@ -20457,6 +20458,7 @@ async fn a_members_call_log_is_the_shape_the_web_app_reads() {
                 linked_call_id: None,
                 caller_withheld: Some(true),
                 inbound_trunk: None,
+                outbound_trunk: None,
                 web_call: None,
                 voice_bots: vec![siphon_pbx_flow::executor::VoiceBotVisit {
                     bot: siphon_pbx_flow::ids::VoiceBotId::from("front-desk"),

@@ -2812,6 +2812,10 @@ snapshot that is never updated and is kept by its own retention window.
   pg_snapshot_xmin(pg_current_snapshot()) ORDER BY xid, seq`: a row from a transaction still running is never
   behind a cursor already handed out. The cursor is base64url of `<xid>.<seq>`. The HTTP routes that expose this
   come later.
+- **The trunk.** `trunk` is the trunk the call came in over, or, for a call out, the one its answered carrier leg
+  was placed through, else the last it tried (dial out, divert, transfer out and a warm transfer's consult all note
+  the trunk they resolve). It is written to `calls.trunk_id`. A call that hunts several trunks names one; a per-leg
+  trunk is not kept.
 - **Retention.** The kind `cdrs` (migration 0138) is kept for ever unless the operator sets a rule, which is then
   by the call's end time and leaves a record of a held call or organisation alone. It is independent of the call
   history: the history sweep neither needs a record nor deletes a call whose record is still queued.

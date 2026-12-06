@@ -5667,7 +5667,9 @@ printf '   (caller sent %s, refused %s; carrier received %s, sent %s)\n' \
   "$near_in" "$near_dropped" "$far_out" "$far_in"
 docker rm --force "$carrier_container" >/dev/null 2>&1 || true
 record="$(call_record "$call_id")"
-jq -e --arg flow "$outbound_flow" '.flow_id == $flow and .dialled_number == "+15550188"' \
+# The record names the trunk the call left through, which is what a call detail record is priced by.
+jq -e --arg flow "$outbound_flow" --arg trunk "$carrier_trunk" \
+  '.flow_id == $flow and .dialled_number == "+15550188" and .trunk_id == $trunk' \
   <<<"$record" >/dev/null || fail "the call out was kept as $record"
 
 fi

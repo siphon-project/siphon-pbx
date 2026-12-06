@@ -11,8 +11,8 @@ All notable changes to siphon-pbx are documented here. The format follows
 - **Every call gets one call detail record.** When a call ends, a frozen record of it is made a few seconds
   later: the organisation, direction, caller and dialled number, times, billable time, how it ended
   (answered, no answer, busy, failed or cancelled), who hung up, who dealt with it (an extension, a ring group,
-  a queue, a voicemail box, a voice bot, a trunk), each leg with its own billable time, and the ids of its
-  recordings. The record is kept apart from the call history, so it outlives it, and the retention policy has a
+  a queue, a voicemail box, a voice bot, a trunk), each leg with its own billable time, the trunk a call out
+  left through (also `trunk_id` on `/calls`), and the ids of its recordings. The record is kept apart from the call history, so it outlives it, and the retention policy has a
   new kind, `cdrs`, which is kept for ever until a rule says otherwise. Delivery and an API to read the records
   follow.
 - **A call keeps the SIP status and reason it ended with, and which side hung up.** `/calls` and the call

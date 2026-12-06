@@ -89,6 +89,10 @@ pub struct CallDetails {
     /// API-placed call arrived over no SIP and a SIP call placed nothing through the API, which
     /// [`Call::origin`] says either way.
     pub inbound_trunk: Option<TrunkId>,
+    /// The trunk a call that left the organisation went out through: the one its answered carrier leg was
+    /// placed through, else the last it tried, so the record names the carrier to price the call by. Only
+    /// written where [`Self::inbound_trunk`] names none, so a call that came in over a trunk keeps that one.
+    pub outbound_trunk: Option<TrunkId>,
     /// Every voice bot the call was handed to, in order, with its report.
     pub voice_bots: Vec<VoiceBotVisit>,
     /// The web-call token the call came in on, when it did.
@@ -403,8 +407,9 @@ pub struct Call {
     /// as it was then. Null for a call that arrived over SIP.
     pub api_token: Option<CallToken>,
     /// The trunk the call used, while that trunk still exists: for a call placed through the API, the one it
-    /// left through; for a call that arrived over SIP, the one it came in on (null when it came from a phone
-    /// or an address no trunk owns). [`Call::origin`] says which.
+    /// left through; for a call that arrived over SIP, the one it came in on; for a call a phone placed out
+    /// through a trunk, the one its answered carrier leg used, else the last it tried (null when it came from a
+    /// phone and left through none, or from an address no trunk owns). [`Call::origin`] says which.
     pub trunk_id: Option<String>,
     /// That trunk's name as it is now.
     pub trunk_name: Option<String>,
@@ -707,6 +712,7 @@ async fn insert_row(
     let trunk = origination
         .and_then(|origination| origination.trunk.as_deref())
         .or(row.details.inbound_trunk.as_ref().map(TrunkId::as_str))
+        .or(row.details.outbound_trunk.as_ref().map(TrunkId::as_str))
         .filter(|trunk| is_uuid(trunk));
     let answered_at = row.details.answered_at.map(time::system_time);
     let ended_by = row.details.ended_by.map(EndedBy::as_str);

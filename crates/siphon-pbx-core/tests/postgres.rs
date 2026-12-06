@@ -29602,6 +29602,7 @@ async fn a_call_keeps_the_facts_a_recordings_receiver_needs_and_reads_each_back(
         linked_call_id: None,
         caller_withheld: Some(true),
         inbound_trunk: Some(trunk.id.clone()),
+        outbound_trunk: None,
         voice_bots: vec![
             VoiceBotVisit {
                 bot: VoiceBotId::new(bot.id.as_str()),
@@ -29680,6 +29681,7 @@ async fn a_call_keeps_the_facts_a_recordings_receiver_needs_and_reads_each_back(
         linked_call_id: None,
         caller_withheld: Some(false),
         inbound_trunk: None,
+        outbound_trunk: None,
         voice_bots: Vec::new(),
         web_call: None,
         recorded_parts: 0,
@@ -29728,6 +29730,44 @@ async fn a_call_keeps_the_facts_a_recordings_receiver_needs_and_reads_each_back(
         .await
         .expect("read")[0];
     assert_eq!(call.trunk_id, None);
+
+    // The trunk a call left through is written to the same column; one the call came in over wins, so an
+    // inbound call keeps what it always did. Another organisation's trunk is refused here too.
+    for (name, details, wanted) in [
+        (
+            "facts-4@siphon",
+            CallDetails {
+                outbound_trunk: Some(trunk.id.clone()),
+                ..CallDetails::default()
+            },
+            Some(trunk.id.as_str().to_owned()),
+        ),
+        (
+            "facts-5@siphon",
+            CallDetails {
+                inbound_trunk: Some(trunk.id.clone()),
+                outbound_trunk: Some(their_trunk.id.clone()),
+                ..CallDetails::default()
+            },
+            Some(trunk.id.as_str().to_owned()),
+        ),
+        (
+            "facts-6@siphon",
+            CallDetails {
+                outbound_trunk: Some(their_trunk.id.clone()),
+                ..CallDetails::default()
+            },
+            None,
+        ),
+    ] {
+        calls::record(database, &node, &call_with(&tenant, name, details))
+            .await
+            .expect("record");
+        let call = &calls::by_sip_call_id(database, &viewer, name)
+            .await
+            .expect("read")[0];
+        assert_eq!(call.trunk_id, wanted, "{name}");
+    }
 
     // A row an older release wrote, with none of the new columns, reads as not known: neither a value nor
     // an error.
