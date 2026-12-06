@@ -36,6 +36,7 @@ pub mod credential_changes;
 pub mod database_roles;
 pub mod db;
 pub mod default_flow_template;
+pub mod default_outbound_flow;
 pub mod deployment_announcement_endpoint;
 pub mod deployment_voice_bot;
 pub mod dialog_info;

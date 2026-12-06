@@ -19,6 +19,7 @@ use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use siphon_pbx_core::audit::Actor;
+use siphon_pbx_core::default_outbound_flow::{self, DefaultOutboundFlow};
 use siphon_pbx_core::flows::{self, Amended, Amendment, Held};
 use siphon_pbx_core::new_organisation_flow::{self, FLOW_NAME};
 use siphon_pbx_core::numbers::{self, NumberEntry, OrganisationNumber};
@@ -425,6 +426,39 @@ pub async fn operator_apply_default_flow(
         Json(DefaultFlow {
             flow_id: flow,
             flow_name: FLOW_NAME,
+        }),
+    ))
+}
+
+/// What applying the default outbound flow answers: the flow made.
+#[derive(Serialize)]
+struct DefaultOutboundFlowMade {
+    flow_id: FlowId,
+    flow_name: &'static str,
+}
+
+/// Give an organisation the outbound flow that dials every number out over every trunk of its that carries
+/// calls out, published and made its default outbound flow: 201 with its id. From the console or with a
+/// `flows:write` token. The body chooses the number form and caller id, `{}` for E.164 and the trunk's own.
+///
+/// 409 `flow_exists`, with the id, when the organisation already has a default outbound flow (which it keeps)
+/// or a flow of that name, so a retry recognises the flow it made.
+pub async fn operator_apply_default_outbound_flow(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<DefaultOutboundFlow>,
+) -> ApiResult<impl IntoResponse> {
+    let tenant = organisation(&state, &id).await?;
+    let flow = default_outbound_flow::apply(&state.database, &operator, &tenant, &body).await?;
+    state.metrics.flow_published();
+    tracing::info!(organisation = %tenant, operator = %operator.operator_id, %flow, "the default outbound flow was applied by the operator");
+    Ok((
+        StatusCode::CREATED,
+        no_store(),
+        Json(DefaultOutboundFlowMade {
+            flow_id: flow,
+            flow_name: default_outbound_flow::FLOW_NAME,
         }),
     ))
 }

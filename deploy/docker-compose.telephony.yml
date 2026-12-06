@@ -160,16 +160,21 @@ services:
       # Both unset for a single node, which renders the file it always did.
       SIPHON_PBX_CLUSTER_ADDRESS: ${SIPHON_PBX_CLUSTER_ADDRESS:-}
       SIPHON_PBX_CLUSTER_NETWORK: ${SIPHON_PBX_CLUSTER_NETWORK:-}
-      # A Redis or Valkey outside the node that siphon-sip keeps its registrar in, so a restarted node, or a
-      # replacement with the same SIPHON_PBX_NODE_ID, comes back with the phones it held. Unset, the
-      # registrar stays in siphon-sip's memory, which is the file every release rendered before. Each node
-      # keeps its own keys (siphon:reg:<node id>:), so several on one server never see each other's
-      # phones. redis://, rediss:// (TLS), redis+sentinel://h1,h2/master/db or rediss+sentinel://; the
-      # URL may not carry a password. The password, the Sentinels' password and the CA are files, which
-      # docker-compose.redis.yml mounts into this one-shot; siphon-sip gets a copy of the CA in its own
-      # configuration volume. See docs/architecture.md, "siphon-sip's registrar on Redis or Valkey".
-      SIPHON_PBX_REDIS_URL: ${SIPHON_PBX_REDIS_URL:-}
-      SIPHON_PBX_REDIS_PASSWORD_FILE: ${SIPHON_PBX_REDIS_PASSWORD_FILE:-}
+      # The Redis or Valkey siphon-sip keeps its registrar in, so a restarted siphon-sip, or a replacement
+      # node with the same SIPHON_PBX_NODE_ID, comes back with the phones it held. Unset, the stack's own
+      # `valkey` above, with the password init-secrets made for it. Each node keeps its own keys
+      # (siphon:reg:<node id>:), so several on one server never see each other's phones. redis://,
+      # rediss:// (TLS), redis+sentinel://h1,h2/master/db or rediss+sentinel://; the URL may not carry a
+      # password. The password, the Sentinels' password and the CA are files, which
+      # docker-compose.redis.yml mounts into this one-shot for a server elsewhere; siphon-sip gets a copy of
+      # the CA in its own configuration volume. See docs/architecture.md, "siphon-sip's registrar on Redis or
+      # Valkey".
+      #
+      # The password file's default is written `-` rather than `:-` on purpose: a server elsewhere that takes
+      # no password is named with SIPHON_PBX_REDIS_PASSWORD_FILE set to nothing, which `:-` would replace with
+      # the stack Valkey's password.
+      SIPHON_PBX_REDIS_URL: ${SIPHON_PBX_REDIS_URL:-redis://${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:${SIPHON_PBX_VALKEY_PORT:-6379}/0}
+      SIPHON_PBX_REDIS_PASSWORD_FILE: ${SIPHON_PBX_REDIS_PASSWORD_FILE-/secrets/valkey_password}
       SIPHON_PBX_REDIS_SENTINEL_PASSWORD_FILE: ${SIPHON_PBX_REDIS_SENTINEL_PASSWORD_FILE:-}
       SIPHON_PBX_REDIS_CA_FILE: ${SIPHON_PBX_REDIS_CA_FILE:-}
     volumes:
@@ -234,6 +239,51 @@ services:
       - "${SIPHON_PBX_MEDIA_BIND:-}${SIPHON_PBX_MEDIA_PORT_MIN:-30000}-${SIPHON_PBX_MEDIA_PORT_MAX:-30063}:${SIPHON_PBX_MEDIA_PORT_MIN:-30000}-${SIPHON_PBX_MEDIA_PORT_MAX:-30063}/udp"
     restart: unless-stopped
 
+  # The store siphon-sip keeps its registrar in, so a restarted siphon-sip (an upgrade, a setting it takes
+  # only on a restart) comes back with every phone it held instead of forgetting them until each phone's
+  # next refresh. In the shared namespace, listening on the internal address only, and requiring the
+  # password init-secrets made; nothing publishes it. The append-only file on its own volume keeps the
+  # bindings across a restart of this container too.
+  #
+  # The password reaches the server through a config file the shell writes with a builtin, never on a
+  # command line. The health check needs no password: an unauthenticated PING answered NOAUTH is a server
+  # that is up and enforcing it.
+  #
+  # Unused, but still started, when SIPHON_PBX_REDIS_URL names a Redis or Valkey elsewhere
+  # (docker-compose.redis.yml).
+  valkey:
+    logging: *logging
+    image: valkey/valkey:8.0.12-alpine@sha256:19f0b3d350f5e6de618086d79ecdc9c474ab159bebb16ed95a92e4211562fee5
+    network_mode: "service:telephony-net"
+    user: valkey
+    environment:
+      VALKEY_LISTEN_ADDRESS: ${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}
+      VALKEY_LISTEN_PORT: ${SIPHON_PBX_VALKEY_PORT:-6379}
+    command:
+      - sh
+      - -ec
+      - |
+        umask 077
+        printf 'requirepass %s\n' "$$(cat /secrets/valkey_password)" > /tmp/valkey.conf
+        exec valkey-server /tmp/valkey.conf --bind "$$VALKEY_LISTEN_ADDRESS" --port "$$VALKEY_LISTEN_PORT" \
+          --dir /data --appendonly yes
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - valkey-cli -h "$$VALKEY_LISTEN_ADDRESS" -p "$$VALKEY_LISTEN_PORT" ping 2>&1 | grep -q NOAUTH
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    volumes:
+      - valkey:/data
+      - secrets:/secrets:ro
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      telephony-net:
+        condition: service_started
+    restart: unless-stopped
+
   siphon-sip:
     logging: *logging
     image: ghcr.io/siphon-project/siphon-sip:1.22.2@sha256:a779588f657a964fc108e70f70f02f0c5885cf3175bfd31af9e39ded8d01e12c
@@ -289,6 +339,9 @@ services:
         condition: service_completed_successfully
       telephony-net:
         condition: service_started
+      # Its registrar restores the phones it held from here as it starts.
+      valkey:
+        condition: service_healthy
     restart: unless-stopped
 
   siphon-rtp:
@@ -471,3 +524,5 @@ volumes:
   siphon-sip-config:
   # The self-signed certificate for the internal Caddy->siphon-sip TLS hop, filled by init-sip-tls.
   sip-tls:
+  # The stack Valkey's append-only file: the phones siphon-sip's registrar holds, kept across a restart.
+  valkey:

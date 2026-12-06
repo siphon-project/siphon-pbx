@@ -35721,6 +35721,94 @@ fn default_flow_path(organisation: &str) -> String {
     format!("/api/v1/operator/organisations/{organisation}/default-flow")
 }
 
+fn default_outbound_flow_path(organisation: &str) -> String {
+    format!("/api/v1/operator/organisations/{organisation}/default-outbound-flow")
+}
+
+#[tokio::test]
+async fn the_default_outbound_flow_is_applied_once_with_flows_write_and_becomes_the_outbound_flow()
+{
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (flows_writer, _) = operator_token(&mut operator, "Flow writer", &["flows:write"]).await;
+    let (numbers_writer, _) =
+        operator_token(&mut operator, "Number writer", &["numbers:write"]).await;
+    let path = default_outbound_flow_path(&id);
+
+    // A token without `flows:write` is refused, and nothing is made.
+    let refused = operator
+        .as_a_program("POST", &path, &numbers_writer, Some(json!({})))
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(error_code(&refused), "missing_scope");
+    // Nor is a body that asks for something the flow does not take, such as a trunk.
+    let unknown = operator
+        .as_a_program(
+            "POST",
+            &path,
+            &flows_writer,
+            Some(json!({ "trunks": ["carrier"] })),
+        )
+        .await;
+    assert_eq!(
+        unknown.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        unknown.body
+    );
+    assert_eq!(office.get("/api/v1/flows").await.body, json!([]));
+    assert_eq!(
+        office.get("/api/v1/organisation/outbound-flow").await.body["flow_id"],
+        Value::Null
+    );
+
+    // The control, the same request with the scope: made, published, and the organisation's outbound flow.
+    let created = operator
+        .as_a_program("POST", &path, &flows_writer, Some(json!({})))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(created.body["flow_name"], "Calls going out");
+    let flow = created.body["flow_id"]
+        .as_str()
+        .expect("flow id")
+        .to_owned();
+    let own = office.get("/api/v1/flows").await;
+    let own = own.body.as_array().expect("flows");
+    assert_eq!(own.len(), 1, "{own:?}");
+    assert_eq!(own[0]["id"], flow);
+    assert_eq!(own[0]["direction"], "outbound");
+    assert_eq!(own[0]["live_version"], 1);
+    assert_eq!(
+        office.get("/api/v1/organisation/outbound-flow").await.body["flow_id"],
+        flow
+    );
+
+    // Again: answered with the flow it made, which is how a provisioning system knows it is done.
+    let twice = operator
+        .as_a_program(
+            "POST",
+            &path,
+            &flows_writer,
+            Some(json!({ "number": { "form": "national_dialling" } })),
+        )
+        .await;
+    assert_eq!(twice.status, StatusCode::CONFLICT, "{}", twice.body);
+    assert_eq!(error_code(&twice), "flow_exists");
+    assert_eq!(twice.body["error"]["flow_id"], flow);
+    assert_eq!(
+        office
+            .get("/api/v1/flows")
+            .await
+            .body
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+    test.finish().await.expect("cleanup");
+}
+
 /// Make `app`'s organisation the owner of `numbers`, as its administrator does under Trunks: a flow may claim
 /// only numbers its organisation owns.
 async fn own_numbers(app: &mut App, numbers: &[&str]) {
@@ -38890,6 +38978,26 @@ async fn every_answer_of_an_operator_route_fits_the_schema_the_document_gives_it
         &me,
         None,
         200,
+    )
+    .await;
+
+    // The default outbound flow: made once, and the second request names it.
+    api.call(
+        &mut operator,
+        "POST",
+        &format!("{by_id}/default-outbound-flow"),
+        &me,
+        Some(json!({})),
+        201,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "POST",
+        &format!("{by_id}/default-outbound-flow"),
+        &me,
+        Some(json!({})),
+        409,
     )
     .await;
 

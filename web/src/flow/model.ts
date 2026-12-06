@@ -193,7 +193,16 @@ export type Block =
   | { type: "ring_extension"; extension: string; timeout_secs: number }
   | { type: "ring_group"; extensions: string[]; strategy: RingStrategy; timeout_secs: number }
   | { type: "queue"; queue: string; breakout_key: string | null }
-  | { type: "dial_out"; trunks: string[]; number: NumberForm; caller_id: CallerId; ring_secs: number }
+  // `every_outbound_trunk` takes the organisation's outbound trunks as the call finds them, and then
+  // `trunks` is empty: the block names no trunk, so a trunk can be replaced without editing the flow.
+  | {
+      type: "dial_out";
+      trunks: string[];
+      every_outbound_trunk?: boolean;
+      number: NumberForm;
+      caller_id: CallerId;
+      ring_secs: number;
+    }
   | { type: "transcribe"; summarise: boolean }
   | { type: "translate"; caller_language: string; callee_language: CalleeLanguage }
   | { type: "record_call"; announcement: string | null; max_secs: number }

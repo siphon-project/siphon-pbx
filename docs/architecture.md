@@ -442,10 +442,21 @@ name, which runs into the authority's rate limits.
 
 ### siphon-sip's registrar on Redis or Valkey
 
-By default siphon-sip keeps its registrar in memory, so a restart of siphon-sip drops every binding until
-each phone registers again. A deployment whose nodes are meant to be replaceable can give siphon-sip a Redis
-or Valkey outside the node instead (`docker-compose.redis.yml`). siphon-pbx renders it into siphon-sip's
-configuration and never connects to it.
+siphon-sip keeps its registrar in a Valkey, so a restart of siphon-sip (an upgrade, a setting it takes only
+on a restart) keeps every binding. In memory, a restart dropped every phone until its next refresh, and the
+phone was not told: it went on calling itself registered while nothing could reach it.
+
+- **The stack's own Valkey** (`valkey` in `docker-compose.telephony.yml`) is the default. It joins the
+  telephony namespace and listens on the internal address only (`SIPHON_PBX_VALKEY_PORT`, 6379), nothing
+  publishes it, and it requires `valkey_password`, which `init` creates. The password reaches the server
+  through a file the container's shell writes, never a command line. An append-only file on the `valkey`
+  volume keeps the bindings across a restart of Valkey itself. siphon-sip starts only once it answers, so
+  its registrar restores at startup rather than late.
+- **A Redis or Valkey elsewhere** (`docker-compose.redis.yml`) is for nodes meant to be replaceable: a
+  replacement with the same node id comes back with the phones the old one held. That layer puts the
+  password file back to none, so the server is sent only what the layer gives it.
+
+siphon-pbx renders the store into siphon-sip's configuration and never connects to it.
 
 - **Settings.**
   - `SIPHON_PBX_REDIS_URL` (`redis.url`) is one of the four forms siphon-sip reads: `redis://`,
@@ -459,7 +470,7 @@ configuration and never connects to it.
     variable would expand to nothing and siphon-sip would connect unauthenticated.
   - The CA is copied beside that file under a name of its content, so a rotated CA changes the file and
     siphon-sip is restarted onto it.
-  - Unset renders exactly the file of an in-memory registrar.
+  - Unset, the URL and password file name the stack's own Valkey.
 - **Each node keeps its own keys** (`siphon:reg:<node id>:`, `siphon:presence:<node id>:`), and
   `read_through_ttl_ms` is 0, so lookups read the node's own memory.
   - With one shared keyspace, siphon-sip 1.16 would have every node restore, look up and report every
@@ -2570,7 +2581,7 @@ the table does not name, and a route missing from it is closed to tokens.
 | `extensions:credentials` | `POST`/`DELETE …/{id}/extensions/{number}/credential`: a row's scope, and checked again in the write as a secret scope |
 | `numbers:read` | `GET …/{id}/owned-numbers` (`numbers::list`, the organisation's own list), and `GET …/{id}/numbers`: every number, block and catch-all of the live flows, read from `flow_numbers`, `flow_number_ranges` and `flow_catch_all` |
 | `numbers:write` | `POST …/{id}/owned-numbers` and `DELETE …/{id}/owned-numbers/{entry}` (`numbers::add` / `numbers::remove`, the functions behind `/trunks/numbers`), and `PUT`/`DELETE …/{id}/numbers/{number}` and `…/{id}/number-ranges/{from}-{to}`: `flows::amend_inbound`, one transaction that edits the flow's live version and publishes it through `publish_in` |
-| `flows:write` | `POST …/{id}/default-flow`: `new_organisation_flow::apply_to_existing`, the new-organisation flow made for one that exists |
+| `flows:write` | `POST …/{id}/default-flow`: `new_organisation_flow::apply_to_existing`, the new-organisation flow made for one that exists; `POST …/{id}/default-outbound-flow`: `default_outbound_flow::apply`, an outbound flow dialling out over every outbound trunk (`DialOut::every_outbound_trunk`, the directory's `forwarding_trunks`), published and set as `tenants.outbound_flow_id` unless one is set already |
 | no token, ever | the operator's own session and account, the other operators, the tokens themselves, `…/{id}/view`, the mail server, the brand, the transfer policy, the System view, the audit log, the captures |
 
 IMS routes take the organisations scopes: they are how the operator sets an organisation up, like its SIP

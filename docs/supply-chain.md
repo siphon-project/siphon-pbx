@@ -6,14 +6,17 @@ covered yet.
 
 ## Bill of materials
 
-Every CI run produces a bill of materials from the exact dependency graphs that build the artifact,
-uploaded as the `sbom` artifact of the run:
+Every release carries a bill of materials of its tagged commit, attached to the
+[GitHub release](https://github.com/siphon-project/siphon-pbx/releases) beside the notes:
 
 | Document | Format | Covers |
 |---|---|---|
-| `siphon-pbx.spdx.json` | SPDX 2.3 (JSON) | the Rust crate graph, from `Cargo.lock` |
-| `siphon-pbx.cdx.json` | CycloneDX 1.4 (JSON) | the same graph, for vulnerability scanners |
-| `siphon-pbx-web.cdx.json` | CycloneDX (JSON) | the web packages, runtime only, from `web/package-lock.json` |
+| `siphon-pbx-<tag>.spdx.json` | SPDX 2.3 (JSON) | the Rust crate graph, from `Cargo.lock` |
+| `siphon-pbx-<tag>.cdx.json` | CycloneDX 1.4 (JSON) | the same graph, for vulnerability scanners |
+| `siphon-pbx-web-<tag>.cdx.json` | CycloneDX (JSON) | the web packages, runtime only, from `web/package-lock.json` |
+
+The release refuses to publish a document that lists no components. Every CI run produces the same
+three documents too, without the tag in the name, as the `sbom` artifact of the run.
 
 Two formats for the crate graph because tools differ: SPDX is what most licence compliance tooling
 expects, CycloneDX is what Grype, Trivy and Dependency-Track ingest natively.
@@ -100,15 +103,15 @@ no npm package beyond the console's own.
 
 ## The DNS resolver
 
-`hickory-resolver` 0.26.3 asks for the SRV records of a carrier that publishes no address record, which
-`tokio::net::lookup_host` cannot (`crates/siphon-pbx-core/src/trunk_hosts.rs`). It is the same crate at the
-same version siphon-sip ships. Features `tokio` and `system-config` only: plain UDP and TCP to the
+`hickory-resolver` 0.26.4 asks for the SRV records of a carrier that publishes no address record, which
+`tokio::net::lookup_host` cannot (`crates/siphon-pbx-core/src/trunk_hosts.rs`). It is the same crate siphon-sip
+ships, one patch release ahead of it at the time of writing (siphon-sip is on 0.26.3). Features `tokio` and `system-config` only: plain UDP and TCP to the
 resolvers in the machine's own configuration, with none of DNSSEC, DNS over TLS or HTTPS, or QUIC.
 
 - **Publisher.** The Hickory DNS project (`hickory-dns/hickory-dns`), MIT OR Apache-2.0. Its resolver,
   `hickory-proto` and `hickory-net` are released together at one version.
 - **Unsafe and build scripts.** None in `hickory-resolver`, `hickory-proto` or `hickory-net` on Linux
-  (searched in the 0.26.3 sources; the Android and Apple system-configuration files are the only ones that
+  (searched in the 0.26.3 sources when the crate was added, not repeated for the 0.26.4 patch; the Android and Apple system-configuration files are the only ones that
   mention it, and they are not compiled here). No `build.rs` in any of the three.
 - **New to the tree on Linux: 16 crates.** `hickory-resolver`, `hickory-proto`, `hickory-net`; `moka` with
   `crossbeam-channel`, `crossbeam-epoch`, `crossbeam-utils`, `tagptr`, `equivalent`, `uuid`, `portable-atomic`
@@ -144,6 +147,23 @@ same version siphon-sip, siphon-http and siphon-smpp ship. Default features only
 The tests validate what the PBX writes with `xmllint` (`libxml2-utils`), which is a developer and CI
 tool only and is never shipped.
 
+## The registrar store
+
+The telephony stack runs **`valkey/valkey`**, which siphon-sip keeps its registrar in so a restarted siphon-sip
+still holds every phone. Pinned by the digest of the multi-architecture index, `sha256:19f0b3d3...e5` (full
+value in `deploy/docker-compose.telephony.yml`), at release 8.0.12 on Alpine 3.24: the same pin the
+two-node end-to-end job has run since the registrar moved onto it.
+
+- **Publisher.** The Valkey project, under the Linux Foundation, BSD-3-Clause, from its own `valkey/valkey`
+  repository on Docker Hub.
+- **Size and contents.** About 41 MB unpacked for linux/amd64: the server and its CLI on Alpine. Run as the
+  image's own `valkey` user (uid 999), not root.
+- **Network.** It listens on the stack's internal address only, published nowhere, and requires a password
+  `init` generates. It fetches nothing when it runs.
+- **What it holds.** Each phone's binding (its contact address and expiry), under the node's own key prefix.
+  No credential: digest checks read Postgres.
+- **Not covered.** No signature or provenance check beyond the digest pin, and no scan of its layers.
+
 ## Images the end-to-end suite runs
 
 Beyond the images the stack ships, `deploy/e2e` starts one more, in the end-to-end suite alone: it is in
@@ -174,8 +194,6 @@ unmodified.
 
 Stated honestly, because a supply-chain page that overclaims is worse than none:
 
-- **No release workflow yet**, so the documents live as CI artifacts rather than release assets. When
-  releases start, they attach there as they do for siphon-sip and siphon-rtp.
 - **No container image bill of materials or build provenance.** The documents describe the crate and
   web graphs, not the image layers under them. Scan the image with your registry scanner until
   `docker buildx --sbom --provenance` is wired.

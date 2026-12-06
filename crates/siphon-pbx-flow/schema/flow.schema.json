@@ -548,7 +548,11 @@
         "trunks": {
           "type": "array",
           "items": { "$ref": "#/$defs/Id" },
-          "description": "The trunks to try, in order. The first that takes the call wins."
+          "description": "The trunks to try, in order. The first that takes the call wins. Empty when every_outbound_trunk is set."
+        },
+        "every_outbound_trunk": {
+          "type": "boolean",
+          "description": "Try every trunk of the organisation that carries calls out, in name order, as they are when the call is placed, instead of a list. Names no trunk, so a trunk can be replaced without editing the flow."
         },
         "number": {
           "type": "object",

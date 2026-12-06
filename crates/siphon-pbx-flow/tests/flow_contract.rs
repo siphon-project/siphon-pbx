@@ -83,6 +83,9 @@ fn samples() -> Vec<Value> {
         json!({ "type": "dial_out", "trunks": ["carrier", "backup"],
                 "number": { "form": "digits", "strip_prefix": "0", "prepend": "+99" },
                 "caller_id": { "from": "fixed", "number": "+15550100" }, "ring_secs": 30 }),
+        // Every outbound trunk instead of a list, as the default outbound flow is written.
+        json!({ "type": "dial_out", "trunks": [], "every_outbound_trunk": true,
+                "number": { "form": "e164" }, "caller_id": { "from": "trunk" }, "ring_secs": 30 }),
         json!({ "type": "transcribe" }),
         json!({ "type": "transcribe", "summarise": true }),
         json!({ "type": "translate", "caller_language": "en",
@@ -440,6 +443,8 @@ fn the_schema_holds_the_limits_the_validator_holds() {
         json!({ "type": "ring_group", "extensions": ["201"], "strategy": "all", "timeout_secs": 0 }),
         json!({ "type": "queue", "queue": "sales", "breakout_key": "x" }),
         json!({ "type": "set_variable", "name": "has space", "value": { "from": "static", "value": "y" } }),
+        json!({ "type": "dial_out", "trunks": [], "every_outbound_trunk": "yes",
+                "number": { "form": "e164" }, "caller_id": { "from": "trunk" }, "ring_secs": 30 }),
     ] {
         assert!(
             check(&root, &block_schema(), &refused, "block").is_err(),
@@ -454,22 +459,33 @@ fn each_blocks_properties_in_the_schema_are_the_fields_the_model_writes() {
     let options = root["$defs"]["Block"]["oneOf"]
         .as_array()
         .expect("a block is one of its kinds");
-    let mut tags = BTreeSet::new();
+    // A field the model writes only when it is set (`DialOut::every_outbound_trunk`) is missing from the
+    // samples that leave it unset, so a block's fields are the union over its samples: every field any
+    // sample writes is in the schema, and every field in the schema is written by some sample.
+    let mut written_by_tag: std::collections::BTreeMap<String, BTreeSet<String>> =
+        std::collections::BTreeMap::new();
     for sample in samples() {
         let block: Block = serde_json::from_value(sample).expect("sample");
         let written = serde_json::to_value(&block).expect("serialize");
         let tag = written["type"].as_str().expect("a type tag").to_owned();
+        written_by_tag
+            .entry(tag)
+            .or_default()
+            .extend(written.as_object().expect("an object").keys().cloned());
+    }
+    let mut tags = BTreeSet::new();
+    for (tag, in_model) in written_by_tag {
         let definition = options
             .iter()
             .map(|option| resolve(&root, option))
             .find(|definition| definition["properties"]["type"]["const"] == tag.as_str())
             .unwrap_or_else(|| panic!("the schema has no definition for {tag}"));
-        let in_schema: BTreeSet<&String> = definition["properties"]
+        let in_schema: BTreeSet<String> = definition["properties"]
             .as_object()
             .expect("properties")
             .keys()
+            .cloned()
             .collect();
-        let in_model: BTreeSet<&String> = written.as_object().expect("an object").keys().collect();
         assert_eq!(in_schema, in_model, "{tag}");
         tags.insert(tag);
     }

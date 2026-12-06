@@ -677,6 +677,8 @@ fn needs_the_organisations_own_data(code: IssueCode) -> bool {
         | IssueCode::UnknownToggle
         | IssueCode::UnknownQueue
         | IssueCode::UnknownTrunk
+        // Whether the organisation has a trunk that carries calls out is its own set-up.
+        | IssueCode::NoOutboundTrunk
         | IssueCode::UnknownVoiceBot
         | IssueCode::UnknownAnnouncementEndpoint
         // Which other flows the organisation has, and which way each goes, is the organisation's own.
@@ -735,6 +737,8 @@ fn needs_the_organisations_own_data(code: IssueCode) -> bool {
         | IssueCode::MixedDirections
         | IssueCode::NoDiallingPlan
         | IssueCode::NoTrunks
+        // Listing trunks beside "every outbound trunk" is the flow language: drop one of the two.
+        | IssueCode::TrunksBesideEveryOutboundTrunk
         | IssueCode::NoRingingExtension
         | IssueCode::NoExtensionMailbox
         | IssueCode::NoInstructions
@@ -1590,6 +1594,7 @@ mod tests {
             IssueCode::UnknownToggle,
             IssueCode::UnknownQueue,
             IssueCode::UnknownTrunk,
+            IssueCode::NoOutboundTrunk,
             IssueCode::UnknownVoiceBot,
             IssueCode::UnknownFlow,
             IssueCode::WrongFlowDirection,
@@ -1619,6 +1624,7 @@ mod tests {
             IssueCode::QueuePositionIsNotSpoken,
             IssueCode::NoExtensions,
             IssueCode::NoTrunks,
+            IssueCode::TrunksBesideEveryOutboundTrunk,
         ] {
             assert!(
                 !needs_the_organisations_own_data(code),

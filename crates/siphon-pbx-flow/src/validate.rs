@@ -115,6 +115,11 @@ pub enum IssueCode {
     NoDiallingPlan,
     NoTrunks,
     UnknownTrunk,
+    /// A dial out lists trunks and also asks for every outbound trunk: one or the other.
+    TrunksBesideEveryOutboundTrunk,
+    /// A dial out asks for every outbound trunk while the organisation has none yet. A warning, not an
+    /// error: the trunk may be added next, and until then a call takes `no_route`.
+    NoOutboundTrunk,
     NoRingingExtension,
     NoExtensionMailbox,
     NoInstructions,
@@ -1045,7 +1050,25 @@ fn check_block(
             }
         },
         Block::DialOut(block) => {
-            if block.trunks.is_empty() {
+            if block.every_outbound_trunk {
+                if !block.trunks.is_empty() {
+                    validation.error(
+                        IssueCode::TrunksBesideEveryOutboundTrunk,
+                        here,
+                        None,
+                        "a dial out either lists its trunks or uses every outbound trunk, not both"
+                            .to_owned(),
+                    );
+                } else if directory.forwarding_trunks().is_empty() {
+                    validation.warning(
+                        IssueCode::NoOutboundTrunk,
+                        here,
+                        "the organisation has no trunk that carries calls out yet, so a call reaching \
+                         this block takes no route until one is added"
+                            .to_owned(),
+                    );
+                }
+            } else if block.trunks.is_empty() {
                 validation.error(
                     IssueCode::NoTrunks,
                     here,
@@ -3170,6 +3193,7 @@ mod tests {
                     "out",
                     Block::DialOut(crate::model::DialOut {
                         trunks: vec![crate::ids::TrunkId::from("carrier")],
+                        every_outbound_trunk: false,
                         number: form,
                         caller_id: crate::model::CallerId::Trunk,
                         ring_secs: 30,

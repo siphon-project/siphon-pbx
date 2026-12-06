@@ -41958,6 +41958,157 @@ async fn the_default_flow_is_applied_to_an_existing_organisation_once_and_only_w
     test.finish().await.expect("cleanup");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_default_outbound_flow_is_applied_once_and_becomes_the_organisations_outbound_flow() {
+    use siphon_pbx_core::default_outbound_flow::{self, DefaultOutboundFlow};
+    use siphon_pbx_flow::directory::Directory;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let before = actions_of(database, &tenant).await;
+    assert_eq!(
+        organisation::outbound_flow(database, &tenant)
+            .await
+            .expect("read"),
+        None
+    );
+
+    // No trunk yet, and two requests at once: one flow, and the other is told which.
+    let choice = DefaultOutboundFlow::default();
+    let both = tokio::join!(
+        default_outbound_flow::apply(database, &operator, &tenant, &choice),
+        default_outbound_flow::apply(database, &operator, &tenant, &choice),
+    );
+    let both = [both.0, both.1];
+    let created: Vec<&FlowId> = both
+        .iter()
+        .filter_map(|result| result.as_ref().ok())
+        .collect();
+    assert_eq!(created.len(), 1, "{both:?}");
+    let created = created[0].clone();
+    assert!(
+        both.iter().any(|result| matches!(
+            result, Err(Error::FlowExists { id, .. }) if *id == created
+        )),
+        "{both:?}"
+    );
+    // Live, outbound, and the organisation's outbound flow.
+    let listed = flows::list(database, &tenant).await.expect("flows");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, default_outbound_flow::FLOW_NAME);
+    assert_eq!(listed[0].direction, FlowDirection::Outbound);
+    assert_eq!(listed[0].live_version, Some(1));
+    assert_eq!(
+        organisation::outbound_flow(database, &tenant)
+            .await
+            .expect("read"),
+        Some(created.clone())
+    );
+    let after = actions_of(database, &tenant).await;
+    assert_eq!(
+        after[before.len()..],
+        [
+            "flow.created",
+            "flow.published",
+            "organisation.outbound_flow_set"
+        ],
+        "{after:?}"
+    );
+
+    // A trunk added later is what the flow dials out over, and one taken away is gone from it, with the
+    // flow untouched: it names no trunk.
+    let administrator = the_administrator(&test, &tenant).await;
+    let trunk = trunks::create(
+        database,
+        Actor::User(&administrator),
+        SecretAuthority::Granted,
+        &tenant,
+        None,
+        &ip_trunk("Carrier", &["198.51.100.0/24"]),
+    )
+    .await
+    .expect("trunk");
+    let offered = |directory: &dyn Directory| directory.forwarding_trunks().to_vec();
+    let directory = siphon_pbx_core::directory::load(database, &tenant, jiff::Timestamp::now())
+        .await
+        .expect("directory");
+    assert_eq!(
+        offered(&directory),
+        vec![siphon_pbx_flow::ids::TrunkId::from(trunk.id.to_string())]
+    );
+    trunks::delete(database, Actor::User(&administrator), &tenant, &trunk.id)
+        .await
+        .expect("delete");
+    let directory = siphon_pbx_core::directory::load(database, &tenant, jiff::Timestamp::now())
+        .await
+        .expect("directory");
+    assert!(offered(&directory).is_empty());
+    assert_eq!(
+        flows::list(database, &tenant).await.expect("flows")[0].live_version,
+        Some(1)
+    );
+
+    // Unset on purpose by the organisation: asked again, the flow is not made twice or set back.
+    organisation::set_outbound_flow(database, Actor::User(&administrator), &tenant, None)
+        .await
+        .expect("unset");
+    assert!(matches!(
+        default_outbound_flow::apply(database, &operator, &tenant, &choice).await,
+        Err(Error::FlowExists { id, .. }) if id == created
+    ));
+    assert_eq!(
+        organisation::outbound_flow(database, &tenant)
+            .await
+            .expect("read"),
+        None
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_default_outbound_flow_never_replaces_one_the_organisation_chose() {
+    use siphon_pbx_core::default_outbound_flow::{self, DefaultOutboundFlow};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let ours = flows::create(database, by, &tenant, "Going out", FlowDirection::Outbound)
+        .await
+        .expect("flow");
+    organisation::set_outbound_flow(database, by, &tenant, Some(&ours.summary.id))
+        .await
+        .expect("set");
+    let before = actions_of(database, &tenant).await;
+    assert!(matches!(
+        default_outbound_flow::apply(database, &operator, &tenant, &DefaultOutboundFlow::default()).await,
+        Err(Error::FlowExists { id, name }) if id == ours.summary.id && name == "Going out"
+    ));
+    assert_eq!(
+        flows::list(database, &tenant).await.expect("flows").len(),
+        1
+    );
+    assert_eq!(
+        organisation::outbound_flow(database, &tenant)
+            .await
+            .expect("read"),
+        Some(ours.summary.id.clone())
+    );
+    assert_eq!(actions_of(database, &tenant).await, before);
+    // The control: an organisation with no outbound flow of its own is given one by the same request.
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
+        .await
+        .expect("second organisation");
+    assert!(
+        default_outbound_flow::apply(database, &operator, &other, &DefaultOutboundFlow::default())
+            .await
+            .is_ok()
+    );
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn the_default_flow_is_refused_where_the_catch_all_is_taken_or_the_voice_block_is_ambiguous()
 {

@@ -13,6 +13,33 @@ All notable changes to siphon-pbx are documented here. The format follows
   time so it cannot fall behind the release. The configuration reference, integrator API, architecture and
   supply-chain pages are published there too. It is published from each release tag; the README keeps a short
   quick start and links to it.
+- **A provisioning system can give an organisation a default outbound flow.** `POST
+  /operator/organisations/{id}/default-outbound-flow` (scope `flows:write`) makes an outbound flow that dials every
+  number out over the organisation's outbound trunks, publishes it and sets it as the organisation's default
+  outbound flow, which a voice bot's transfer to a number and a bot's callback go out through. Before this, an
+  organisation set up over the operator API refused those with `no_outbound_flow`. The body picks the number form
+  and caller id (`{}` for E.164 and the trunk's own). It answers 409 `flow_exists` with the flow's id when the
+  organisation already has a default outbound flow, which it keeps, so it is safe to call on every provisioning run.
+- **A dial out can use every outbound trunk.** The Dial out block's new "Every outbound trunk" option
+  (`every_outbound_trunk`) tries the organisation's trunks that carry calls out, in name order, as they are when the
+  call is placed, instead of a list. It names no trunk, so replacing a trunk does not leave the flow pointing at one
+  that has gone. With no outbound trunk the call takes `no_route`.
+- **The transfer destinations routes are in the integrator API guide.** `GET` and `PUT
+  /operator/organisations/{id}/transfer-destinations` (`organisations:read` / `organisations:write`), including
+  `allow_any_number`, which lets an organisation's voice bot transfer to a number it names, have been part of the API
+  since 1.0.0 but were documented only in the OpenAPI document.
+- **A bill of materials on every release.** The crate graph as SPDX and CycloneDX and the web packages as
+  CycloneDX are attached to each GitHub release, generated from the tagged commit. Until now they were only
+  CI run artifacts.
+
+### Changed
+
+- **Phones stay registered when siphon-sip restarts.** The telephony stack now runs its own Valkey (`valkey`,
+  on the internal address, password-protected, with an append-only file on its own volume), and siphon-sip
+  keeps its registrar there instead of in memory. An upgrade, or a setting siphon-sip takes only on a restart,
+  used to drop every phone until it registered again. A Redis or Valkey elsewhere is still named with
+  `docker-compose.redis.yml`, which sends it no password unless one is given there. Move the port with
+  `SIPHON_PBX_VALKEY_PORT` if the internal address already has something on 6379.
 
 ### Fixed
 

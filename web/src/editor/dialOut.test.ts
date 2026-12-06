@@ -1,0 +1,59 @@
+// What a Dial out block says about the trunks it uses, on the canvas.
+//
+// A dial out either lists its trunks or takes every outbound trunk the organisation has when the call
+// is placed. Someone reading a flow they did not draw should be able to tell the two apart without
+// opening the block, because only the second keeps working when a trunk is replaced.
+
+import { describe, expect, it } from "vitest";
+import type { Block } from "../flow/model";
+import type { Trunk } from "../api/types";
+import type { Directory } from "../directory";
+import { blockTitle } from "./summary";
+
+const directory: Directory = {
+  loaded: true,
+  extensions: [],
+  prompts: [],
+  mailboxes: [],
+  schedules: [],
+  toggles: [],
+  featureCodes: [],
+  queues: [],
+  trunks: [
+    { id: "11111111-1111-4111-8111-111111111111", name: "carrier" },
+    { id: "22222222-2222-4222-8222-222222222222", name: "backup" },
+  ] as unknown as Trunk[],
+  numbers: [],
+  voiceBots: [],
+  announcementEndpoints: [],
+  providedVoiceBot: [],
+  providedAnnouncementEndpoint: [],
+  flows: [],
+  transferDestinations: [],
+};
+
+const dialOut = (trunks: string[], everyOutboundTrunk?: boolean): Block => ({
+  type: "dial_out",
+  trunks,
+  every_outbound_trunk: everyOutboundTrunk,
+  number: { form: "e164" },
+  caller_id: { from: "trunk" },
+  ring_secs: 30,
+});
+
+describe("a Dial out block", () => {
+  it("says it uses every outbound trunk when it names none", () => {
+    expect(blockTitle(dialOut([], true), directory)).toBe("every outbound trunk");
+  });
+
+  it("names its listed trunks otherwise, and says when it has none", () => {
+    expect(blockTitle(dialOut(["11111111-1111-4111-8111-111111111111"]), directory)).toBe("carrier");
+    expect(
+      blockTitle(
+        dialOut(["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"]),
+        directory,
+      ),
+    ).toBe("carrier +1");
+    expect(blockTitle(dialOut([]), directory)).toBe("no trunk");
+  });
+});
