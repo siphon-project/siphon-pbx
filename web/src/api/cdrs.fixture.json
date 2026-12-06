@@ -1,0 +1,258 @@
+{
+  "deliveries": [
+    {
+      "attempts": 0,
+      "call_id": "00000000-0000-4000-8000-000000000001",
+      "cdr_id": "00000000-0000-4000-8000-000000000002",
+      "delivered_at": null,
+      "id": 1,
+      "last_error": null,
+      "last_status": null,
+      "next_attempt_at": "2026-12-01T10:00:00Z",
+      "organisation_id": "00000000-0000-4000-8000-000000000003",
+      "queued_at": "2026-12-01T10:00:00Z",
+      "receiver": "organisation",
+      "state": "due"
+    },
+    {
+      "attempts": 0,
+      "call_id": "00000000-0000-4000-8000-000000000004",
+      "cdr_id": "00000000-0000-4000-8000-000000000005",
+      "delivered_at": null,
+      "id": 1,
+      "last_error": null,
+      "last_status": null,
+      "next_attempt_at": "2026-12-01T10:00:00Z",
+      "organisation_id": "00000000-0000-4000-8000-000000000003",
+      "queued_at": "2026-12-01T10:00:00Z",
+      "receiver": "organisation",
+      "state": "due"
+    }
+  ],
+  "deployment_receiver": {
+    "has_signing_secret": true,
+    "has_token": true,
+    "organisations_may_set_their_own": true,
+    "url": "https://deployment.example.com/cdrs"
+  },
+  "deployment_receiver_written": {
+    "has_signing_secret": true,
+    "has_token": true,
+    "organisations_may_set_their_own": true,
+    "signing_secret": "0000000000000000000000000000000000000000000000000000000000000000",
+    "url": "https://deployment.example.com/cdrs"
+  },
+  "newest_page": {
+    "cdrs": [
+      {
+        "answered_at": "2026-12-01T10:00:00Z",
+        "billable_ms": 28000,
+        "call_id": "00000000-0000-4000-8000-000000000001",
+        "callee": {
+          "extension": "202",
+          "number": "+15550100"
+        },
+        "caller": {
+          "extension": null,
+          "name": "Test Caller",
+          "number": "+15550142",
+          "withheld": null
+        },
+        "cdr_id": "00000000-0000-4000-8000-000000000002",
+        "dialled_number": "+15550100",
+        "direction": "inbound",
+        "disposition": "answered",
+        "duration_ms": 30000,
+        "ended_at": "2026-12-01T10:00:00Z",
+        "flow": null,
+        "handled_by": {
+          "id": "202",
+          "kind": "extension",
+          "name": null
+        },
+        "hangup": {
+          "by": "bridged_party",
+          "reason": null,
+          "sip_code": null
+        },
+        "legs": [
+          {
+            "answered_at": null,
+            "billable_ms": 0,
+            "disposition": "cancelled",
+            "ended_at": "2026-12-01T10:00:00Z",
+            "extension": "201",
+            "from": "+15550142",
+            "kind": "ring",
+            "position": 0,
+            "sip_code": 487,
+            "started_at": "2026-12-01T10:00:00Z",
+            "to": "201"
+          },
+          {
+            "answered_at": "2026-12-01T10:00:00Z",
+            "billable_ms": 0,
+            "disposition": "answered",
+            "ended_at": "2026-12-01T10:00:00Z",
+            "extension": "202",
+            "from": "+15550142",
+            "kind": "ring",
+            "position": 1,
+            "sip_code": 200,
+            "started_at": "2026-12-01T10:00:00Z",
+            "to": "202"
+          }
+        ],
+        "linked_call_id": null,
+        "node": "siphon-pbx",
+        "organisation": {
+          "external_ref": null,
+          "id": "00000000-0000-4000-8000-000000000003",
+          "name": "Example Office"
+        },
+        "recordings": [],
+        "sip_call_id": "legs@example.invalid",
+        "started_at": "2026-12-01T10:00:00Z",
+        "trunk": null,
+        "version": 1
+      }
+    ],
+    "more": true,
+    "next_cursor": "CURSOR"
+  },
+  "older_page": {
+    "cdrs": [
+      {
+        "answered_at": null,
+        "billable_ms": 0,
+        "call_id": "00000000-0000-4000-8000-000000000004",
+        "callee": {
+          "extension": null,
+          "number": "+15550100"
+        },
+        "caller": {
+          "extension": null,
+          "name": "",
+          "number": "+15550142",
+          "withheld": null
+        },
+        "cdr_id": "00000000-0000-4000-8000-000000000005",
+        "dialled_number": "+15550100",
+        "direction": null,
+        "disposition": "failed",
+        "duration_ms": 30000,
+        "ended_at": "2026-12-01T10:00:00Z",
+        "flow": null,
+        "handled_by": {
+          "id": null,
+          "kind": "flow",
+          "name": null
+        },
+        "hangup": {
+          "by": null,
+          "reason": null,
+          "sip_code": null
+        },
+        "legs": [],
+        "linked_call_id": null,
+        "node": "siphon-pbx",
+        "organisation": {
+          "external_ref": null,
+          "id": "00000000-0000-4000-8000-000000000003",
+          "name": "Example Office"
+        },
+        "recordings": [],
+        "sip_call_id": "plain@example.invalid",
+        "started_at": "2026-12-01T10:00:00Z",
+        "trunk": null,
+        "version": 1
+      }
+    ],
+    "more": false,
+    "next_cursor": "CURSOR"
+  },
+  "operator_deliveries": [
+    {
+      "attempts": 0,
+      "call_id": "00000000-0000-4000-8000-000000000001",
+      "cdr_id": "00000000-0000-4000-8000-000000000002",
+      "delivered_at": null,
+      "id": 1,
+      "last_error": null,
+      "last_status": null,
+      "next_attempt_at": "2026-12-01T10:00:00Z",
+      "organisation_id": "00000000-0000-4000-8000-000000000003",
+      "queued_at": "2026-12-01T10:00:00Z",
+      "receiver": "organisation",
+      "state": "due"
+    },
+    {
+      "attempts": 0,
+      "call_id": "00000000-0000-4000-8000-000000000001",
+      "cdr_id": "00000000-0000-4000-8000-000000000002",
+      "delivered_at": null,
+      "id": 1,
+      "last_error": null,
+      "last_status": null,
+      "next_attempt_at": "2026-12-01T10:00:00Z",
+      "organisation_id": "00000000-0000-4000-8000-000000000003",
+      "queued_at": "2026-12-01T10:00:00Z",
+      "receiver": "deployment",
+      "state": "due"
+    },
+    {
+      "attempts": 0,
+      "call_id": "00000000-0000-4000-8000-000000000004",
+      "cdr_id": "00000000-0000-4000-8000-000000000005",
+      "delivered_at": null,
+      "id": 1,
+      "last_error": null,
+      "last_status": null,
+      "next_attempt_at": "2026-12-01T10:00:00Z",
+      "organisation_id": "00000000-0000-4000-8000-000000000003",
+      "queued_at": "2026-12-01T10:00:00Z",
+      "receiver": "organisation",
+      "state": "due"
+    },
+    {
+      "attempts": 0,
+      "call_id": "00000000-0000-4000-8000-000000000004",
+      "cdr_id": "00000000-0000-4000-8000-000000000005",
+      "delivered_at": null,
+      "id": 1,
+      "last_error": null,
+      "last_status": null,
+      "next_attempt_at": "2026-12-01T10:00:00Z",
+      "organisation_id": "00000000-0000-4000-8000-000000000003",
+      "queued_at": "2026-12-01T10:00:00Z",
+      "receiver": "deployment",
+      "state": "due"
+    }
+  ],
+  "organisation_receiver": {
+    "deployment_url": "https://deployment.example.com/cdrs",
+    "organisations_may_set_their_own": true,
+    "own": {
+      "enabled": true,
+      "has_signing_secret": true,
+      "has_token": true,
+      "url": "https://own.example.com/cdrs"
+    },
+    "own_in_use": true
+  },
+  "organisation_receiver_written": {
+    "deployment_url": "https://deployment.example.com/cdrs",
+    "organisations_may_set_their_own": true,
+    "own": {
+      "enabled": true,
+      "has_signing_secret": true,
+      "has_token": true,
+      "url": "https://own.example.com/cdrs"
+    },
+    "own_in_use": true,
+    "signing_secret": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "resent": {
+    "queued": 0
+  }
+}

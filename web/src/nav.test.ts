@@ -41,11 +41,12 @@ describe("what the app offers", () => {
       ["trunks", ["/trunks"]],
       ["settings", ["/settings"]],
       ["integrations", ["/teams"]],
-      ["data_sharing", ["/ai-providers", "/voice-bots", "/announcement-endpoints", "/transcription", "/translator", "/recording-delivery"]],
+      ["data_sharing", ["/ai-providers", "/voice-bots", "/announcement-endpoints", "/transcription", "/translator", "/recording-delivery", "/cdr-delivery"]],
       // These two widen pages a member already has: no page of their own.
       ["mailboxes", []],
-      ["calls", []],
       ["recordings", []],
+      // Call records are the calls section's own page: the call log is a member's, the records are billing's.
+      ["calls", ["/call-records"]],
     ];
     const always = paths(NO_SECTIONS);
     for (const [section, pages] of sections) {
@@ -110,6 +111,33 @@ describe("what the app offers", () => {
   });
 });
 
+describe("the call detail record pages", () => {
+  it("are offered next to the calls to an administrator, and under System beside recording delivery", () => {
+    const admin = paths(EVERYTHING);
+    expect(admin.indexOf("/call-records")).toBe(admin.indexOf("/calls") + 1);
+    expect(admin.indexOf("/cdr-delivery")).toBe(admin.indexOf("/recording-delivery") + 1);
+    expect(navFor(EVERYTHING).find((section) => section.label === "System")?.entries.map((entry) => entry.to)).toContain("/cdr-delivery");
+  });
+
+  it("are offered to a member only with the section that owns each", () => {
+    expect(offers(NO_SECTIONS, "/call-records")).toBe(false);
+    expect(offers(member("recordings", "mailboxes"), "/call-records")).toBe(false);
+    expect(offers(member("calls"), "/call-records")).toBe(true);
+    expect(offers(NO_SECTIONS, "/cdr-delivery")).toBe(false);
+    expect(offers(member("calls"), "/cdr-delivery")).toBe(false);
+    expect(offers(member("data_sharing"), "/cdr-delivery")).toBe(true);
+    // A prefix is not a page.
+    expect(offers(member("calls"), "/call-recordsx")).toBe(false);
+  });
+
+  it("show no count and widen nothing", () => {
+    for (const entry of entries(EVERYTHING).filter((one) => one.to === "/call-records" || one.to === "/cdr-delivery")) {
+      expect(entry.count).toBeUndefined();
+      expect(entry.widenedBy).toBeUndefined();
+    }
+  });
+});
+
 describe("counts in the sidebar", () => {
   it("show for an administrator, and for a member only on what a section they hold owns", () => {
     const counted = (access: Access) => entries(access).filter((entry) => showsCount(access, entry)).map((entry) => entry.to);
@@ -165,9 +193,11 @@ describe("which section widens the calls and recordings pages", () => {
     expect(widened("/recordings")).toBe("recordings");
   });
 
-  it("opens no page of its own, since a member already has both for their own calls", () => {
-    for (const section of ["calls", "recordings"] as const) {
-      expect(paths(member(section))).toEqual(paths(NO_SECTIONS));
-    }
+  it("opens no page for recordings, since a member already has it for their own calls", () => {
+    expect(paths(member("recordings"))).toEqual(paths(NO_SECTIONS));
+  });
+
+  it("adds only the call records page for calls: the call log is the member's already", () => {
+    expect(paths(member("calls"))).toEqual(["/calls", "/call-records", "/recordings", "/voicemail", "/you"]);
   });
 });

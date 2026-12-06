@@ -23,7 +23,7 @@ use axum::response::IntoResponse;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use siphon_pbx_core::api_tokens::Scope;
-use siphon_pbx_core::cdr::{self, Cursor, MAX_PAGE, Scope as Records};
+use siphon_pbx_core::cdr::{self, Cursor, MAX_PAGE, Order, Scope as Records};
 use siphon_pbx_core::{TenantId, tenants};
 
 use super::extensions::organisation;
@@ -61,6 +61,9 @@ pub struct PullQuery {
     cursor: Option<String>,
     #[serde(default)]
     limit: Option<i64>,
+    /// `oldest` (the default) or `newest`.
+    #[serde(default)]
+    order: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -70,6 +73,9 @@ pub struct OperatorPullQuery {
     cursor: Option<String>,
     #[serde(default)]
     limit: Option<i64>,
+    /// `oldest` (the default) or `newest`.
+    #[serde(default)]
+    order: Option<String>,
     /// Only this organisation's records, by its id.
     #[serde(default)]
     organisation: Option<String>,
@@ -96,8 +102,10 @@ async fn pull(
     scope: Records<'_>,
     cursor: Option<&str>,
     limit: Option<i64>,
+    order: Option<&str>,
 ) -> ApiResult<impl IntoResponse + use<>> {
     let limit = limit_of(limit)?;
+    let order = order.map(Order::parse).transpose()?.unwrap_or_default();
     let given = cursor
         .map(|text| {
             Cursor::decode(text).map_err(|_| {
@@ -109,7 +117,7 @@ async fn pull(
             })
         })
         .transpose()?;
-    let page = cdr::page(&state.database, scope, given.as_ref(), limit).await?;
+    let page = cdr::page_in(&state.database, scope, order, given.as_ref(), limit).await?;
     let next_cursor = page
         .records
         .last()
@@ -164,6 +172,7 @@ pub async fn list(
         Records::Tenant(&tenant),
         query.cursor.as_deref(),
         query.limit,
+        query.order.as_deref(),
     )
     .await
 }
@@ -193,5 +202,12 @@ pub async fn operator_list(
         Some(tenant) => Records::Tenant(tenant),
         None => Records::All,
     };
-    pull(&state, scope, query.cursor.as_deref(), query.limit).await
+    pull(
+        &state,
+        scope,
+        query.cursor.as_deref(),
+        query.limit,
+        query.order.as_deref(),
+    )
+    .await
 }

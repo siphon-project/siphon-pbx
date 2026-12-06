@@ -30942,6 +30942,203 @@ async fn paging_with_next_cursor_returns_every_record_once_and_an_empty_page_giv
     test.finish().await.expect("cleanup");
 }
 
+/// Replace what differs from run to run in `value` (ids, times, cursors) with fixed stand-ins, the same id
+/// by the same stand-in wherever it appears, so a fixture is the same bytes every run.
+fn without_what_varies(value: &mut Value, ids: &mut Vec<String>) {
+    match value {
+        Value::String(text) => {
+            if siphon_pbx_core::is_uuid(text) {
+                let index = ids.iter().position(|seen| seen == text).unwrap_or_else(|| {
+                    ids.push(text.clone());
+                    ids.len() - 1
+                });
+                *text = format!("00000000-0000-4000-8000-{:012}", index + 1);
+            } else if text.parse::<jiff::Timestamp>().is_ok() {
+                *text = "2026-12-01T10:00:00Z".to_owned();
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                without_what_varies(item, ids);
+            }
+        }
+        Value::Object(fields) => {
+            for (name, field) in fields.iter_mut() {
+                if name == "next_cursor" && field.is_string() {
+                    *field = json!("CURSOR");
+                } else if name == "id" && field.is_i64() {
+                    // A delivery's own id is a sequence value: stand it in by the order it is met.
+                    *field = json!(1);
+                } else {
+                    without_what_varies(field, ids);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Call detail records and their receivers as the web app reads them, pinned to
+/// `web/src/api/cdrs.fixture.json`: a newest-first page (with a call that has legs, and a cursor to carry on
+/// from), the organisation's and the operator's receiver as read and as written, and both delivery lists.
+#[tokio::test]
+async fn call_detail_records_and_their_deliveries_are_the_shape_the_web_app_reads() {
+    use siphon_pbx_core::calls::{CallDetails, CallRecord, LegEnd, LegKind, LegOutcome, LegRecord};
+
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let tenant = tenant_of(&test, "office.test").await;
+
+    let deployment = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/cdr-delivery",
+            json!({ "url": "https://deployment.example.com/cdrs", "token": "deployment-token" }),
+        )
+        .await;
+    assert_eq!(deployment.status, StatusCode::OK, "{}", deployment.body);
+    let own = office
+        .json(
+            "PUT",
+            "/api/v1/cdr-delivery",
+            json!({ "url": "https://own.example.com/cdrs", "token": "own-token" }),
+        )
+        .await;
+    assert_eq!(own.status, StatusCode::OK, "{}", own.body);
+
+    a_frozen_call(&test, &tenant, "plain").await;
+    let ended = (jiff::Timestamp::now() - jiff::SignedDuration::from_secs(60))
+        .round(jiff::Unit::Second)
+        .expect("whole seconds");
+    let started = ended - jiff::SignedDuration::from_secs(30);
+    let leg = |number: &str, outcome: LegOutcome, code: u16| LegRecord {
+        leg_id: format!("leg-{number}"),
+        sip_call_id: format!("b2b-{number}@example.invalid"),
+        target: format!("sip:{number}@192.0.2.10:5060"),
+        aor: Some(format!("sip:{number}@office.test")),
+        extension_number: Some(number.to_owned()),
+        started_at: started,
+        ended: Some(LegEnd {
+            outcome,
+            code: Some(code),
+            reason: None,
+            at: ended,
+        }),
+        kind: LegKind::Branch,
+    };
+    siphon_pbx_core::calls::record(
+        &test.database,
+        &siphon_pbx_core::instances::NodeId::default(),
+        &CallRecord {
+            details: CallDetails {
+                answered_at: Some(ended - jiff::SignedDuration::from_secs(28)),
+                ended_by: Some(siphon_pbx_core::calls::EndedBy::BridgedParty),
+                direction: Some(siphon_pbx_core::calls::CallDirection::Inbound),
+                ..CallDetails::default()
+            },
+            tenant: tenant.clone(),
+            sip_call_id: "legs@example.invalid".to_owned(),
+            dialled_number: "+15550100".to_owned(),
+            caller_number: "+15550142".to_owned(),
+            caller_name: "Test Caller".to_owned(),
+            caller_extension: None,
+            flow_id: None,
+            flow_version: 0,
+            started_at: started,
+            ended_at: ended,
+            final_code: Some(200),
+            outcome: siphon_pbx_flow::executor::Outcome::Answered {
+                by: siphon_pbx_flow::ids::ExtensionId::from("202"),
+            },
+            trace: Vec::new(),
+            legs: vec![
+                leg("201", LegOutcome::Cancelled, 487),
+                leg("202", LegOutcome::Answered, 200),
+            ],
+        },
+    )
+    .await
+    .expect("record the call");
+    siphon_pbx_core::cdr_freeze::Worker::new(test.database.clone())
+        .freeze_due()
+        .await
+        .expect("freeze");
+
+    // Newest first, one at a time: the second call comes first and the page says there is more behind it.
+    let newest = pull_at_least(
+        &mut office,
+        "/api/v1/cdrs?order=newest&limit=1",
+        Credential::Session,
+        1,
+    )
+    .await;
+    assert_eq!(newest.status, StatusCode::OK, "{}", newest.body);
+    assert_eq!(pulled(&newest.body), ["legs@example.invalid"]);
+    assert_eq!(newest.body["more"], true);
+    let cursor = newest.body["next_cursor"].as_str().expect("a cursor");
+    let older = office
+        .get(&format!(
+            "/api/v1/cdrs?order=newest&limit=1&cursor={cursor}"
+        ))
+        .await;
+    assert_eq!(pulled(&older.body), ["plain@example.invalid"]);
+    assert_eq!(older.body["more"], false);
+    assert_eq!(
+        office.get("/api/v1/cdrs?order=sideways").await.status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let operators = operator
+        .get("/api/v1/operator/cdrs?order=newest&limit=1")
+        .await;
+    assert_eq!(pulled(&operators.body), ["legs@example.invalid"]);
+
+    let resent = operator
+        .json(
+            "POST",
+            "/api/v1/operator/cdr-deliveries/resend-from",
+            json!({ "receiver": "deployment", "since": "2020-01-01T00:00:00Z" }),
+        )
+        .await;
+    assert_eq!(resent.status, StatusCode::ACCEPTED, "{}", resent.body);
+
+    let mut fixture = json!({
+        "newest_page": newest.body,
+        "older_page": older.body,
+        "organisation_receiver_written": own.body,
+        "organisation_receiver": office.get("/api/v1/cdr-delivery").await.body,
+        "deployment_receiver_written": deployment.body,
+        "deployment_receiver": operator.get("/api/v1/operator/cdr-delivery").await.body,
+        "deliveries": office.get("/api/v1/cdr-deliveries").await.body,
+        "operator_deliveries": operator.get("/api/v1/operator/cdr-deliveries").await.body,
+        "resent": resent.body,
+    });
+    for secret in ["signing_secret"] {
+        for name in [
+            "organisation_receiver_written",
+            "deployment_receiver_written",
+        ] {
+            assert_eq!(fixture[name][secret].as_str().map(str::len), Some(64));
+            fixture[name][secret] = json!("0".repeat(64));
+        }
+    }
+    without_what_varies(&mut fixture, &mut Vec::new());
+    let expected = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&fixture).expect("json")
+    );
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api/cdrs.fixture.json");
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "web/src/api/cdrs.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
 /// The operator's CDR receiver: the token goes in and never comes out, the signing secret comes back once,
 /// and every route is the console's (a session), refused to an organisation's own address.
 #[tokio::test]

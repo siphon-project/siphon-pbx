@@ -8,30 +8,38 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
-- **Every call gets one call detail record.** When a call ends, a frozen record of it is made a few seconds
-  later: the organisation, direction, caller and dialled number, times, billable time, how it ended
-  (answered, no answer, busy, failed or cancelled), who hung up, who dealt with it (an extension, a ring group,
-  a queue, a voicemail box, a voice bot, a trunk), each leg with its own billable time, the trunk a call out
-  left through (also `trunk_id` on `/calls`), and the ids of its recordings. The record is kept apart from the call history, so it outlives it, and the retention policy has a
-  new kind, `cdrs`, which is kept for ever until a rule says otherwise. Delivery and an API to read the records
-  follow.
-- **Call detail records are sent to a receiver, signed, and retried.** The operator names one receiver
-  that gets every organisation's records and an organisation (where the operator allows it) names its own, which
-  gets that organisation's as well. Each record is one `POST` of the frozen JSON with `Authorization: Bearer`,
-  `X-Siphon-Event: cdr` and the same `X-Siphon-Timestamp` and `X-Siphon-Signature` recording delivery uses, over
-  the exact bytes sent. A refusal, an error or a timeout is tried again after 1, 2, 4 ... minutes up to 8
-  attempts, then kept as dead; delivery is at least once and a receiver dedupes on `cdr_id`. The deliveries can
-  be listed and one sent again (`/cdr-deliveries`, `/operator/cdr-deliveries`), the operator can queue a range
-  again after an outage (`/operator/cdr-deliveries/resend-from`), and `siphon-pbx cdr-delivery apply` sets the
-  operator's receiver from files. See the call detail record page of the documentation.
-- **Call detail records can be pulled by cursor.** `GET /cdrs` returns an organisation's own records and
-  `GET /operator/cdrs` every organisation's (or one's, with `organisation` or `external_ref`), oldest first, a page
-  at a time (`limit` 1 to 1000, 100 by default) with `next_cursor` to carry on. A cursor can never skip a record
-  that commits out of order, an empty page gives the cursor back so a poller can resume, and the records are the
-  frozen JSON the webhook sends, for a nightly reconciliation against it. A new token scope, `cdrs:read`, opens
-  each: an organisation API token for its own, an operator token for all (neither reaches where records are
-  delivered). The console's session reads them too, an organisation's administrator or a member whose groups
-  grant the calls section. The record's JSON Schema is published as `docs/schemas/cdr-v1.schema.json`.
+- **Every call gets one call detail record, which can be sent, pulled and read in the console.** When a call
+  ends, a frozen record of it is made a few seconds later: the organisation, direction, caller and dialled
+  number, times, billable time, how it ended (answered, no answer, busy, failed or cancelled), who hung up, who
+  dealt with it (an extension, a ring group, a queue, a voicemail box, a voice bot, a trunk), each leg with its
+  own billable time, the trunk a call out left through (also `trunk_id` on `/calls`), and the ids of its
+  recordings. The record is kept apart from the call history, so it outlives it, and the retention policy has a
+  new kind, `cdrs`, which is kept for ever until a rule says otherwise. Its JSON Schema is published as
+  `docs/schemas/cdr-v1.schema.json`.
+  - **Sent to a receiver, signed, and retried.** The operator names one receiver that gets every organisation's
+    records and an organisation (where the operator allows it) names its own, which gets that organisation's as
+    well. Each record is one `POST` of the frozen JSON with `Authorization: Bearer`, `X-Siphon-Event: cdr` and
+    the same `X-Siphon-Timestamp` and `X-Siphon-Signature` recording delivery uses, over the exact bytes sent. A
+    refusal, an error or a timeout is tried again after 1, 2, 4 ... minutes up to 8 attempts, then kept as dead;
+    delivery is at least once and a receiver dedupes on `cdr_id`. The deliveries can be listed and one sent again
+    (`/cdr-deliveries`, `/operator/cdr-deliveries`), the operator can queue a range again after an outage
+    (`/operator/cdr-deliveries/resend-from`), and `siphon-pbx cdr-delivery apply` sets the operator's receiver
+    from files.
+  - **Pulled by cursor.** `GET /cdrs` returns an organisation's own records and `GET /operator/cdrs` every
+    organisation's (or one's, with `organisation` or `external_ref`), a page at a time (`limit` 1 to 1000, 100 by
+    default) with `next_cursor` to carry on: oldest first for a poller, or `order=newest` to walk back from the
+    newest. A cursor can never skip a record that commits out of order, an empty page gives the cursor back so a
+    poller can resume, and the records are the frozen JSON the webhook sends, for a nightly reconciliation
+    against it. A new token scope, `cdrs:read`, opens each: an organisation API token for its own, an operator
+    token for all (neither reaches where records are delivered). The console's session reads them too, an
+    organisation's administrator or a member whose groups grant the calls section.
+  - **In the console.** A Call records page (the calls section) lists the records newest first, a row opening on
+    its legs, who hung up and the call it is of while that call is still in the call log, and saves what is shown
+    as CSV; the date and outcome controls narrow the records already loaded. A CDR delivery page (data sharing)
+    sets the organisation's receiver, shows the signing secret once and lists the deliveries with a Resend. The
+    operator console has the same receiver page with the resend-from form and every organisation's deliveries,
+    and a call records list across organisations with an organisation choice. See the call detail record page of
+    the documentation.
 - **A call keeps the SIP status and reason it ended with, and which side hung up.** `/calls` and the call
   detail show `hangup_sip_code` (487 for a CANCEL, 408 for a ring that ran out, a far end's refusal such as
   486; empty for a plain BYE) and `hangup_reason`. `ended_by` now follows the party siphon-sip names for a BYE

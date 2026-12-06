@@ -48,6 +48,8 @@ import { Trunks } from "./pages/Trunks";
 import { UnknownSite } from "./pages/UnknownSite";
 import { Users } from "./pages/Users";
 import { RecordingDelivery } from "./pages/RecordingDelivery";
+import { CallRecords } from "./pages/CallRecords";
+import { CdrDelivery } from "./pages/CdrDelivery";
 import { Transcription } from "./pages/Transcription";
 import { TranslatorPage } from "./pages/Translator";
 import { VoiceBots } from "./pages/VoiceBots";
@@ -435,6 +437,7 @@ function Shell({
   else if (path.startsWith("/you") && account) page = <You me={me} account={account} />;
   else if (path === "/calls/live") page = <LiveCalls member={!access.administrator} />;
   else if (path.startsWith("/calls")) page = <Calls member={!access.administrator} />;
+  else if (path.startsWith("/call-records")) page = <CallRecords />;
   else if (path.startsWith("/recordings")) page = <Recordings />;
   else if (path.startsWith("/voicemail")) page = holds(access, "mailboxes") ? <Mailboxes /> : <MemberVoicemail />;
   else if (path.startsWith("/flows")) page = <Flows />;
@@ -453,6 +456,7 @@ function Shell({
   else if (path.startsWith("/transcription")) page = <Transcription />;
   else if (path.startsWith("/translator")) page = <TranslatorPage />;
   else if (path.startsWith("/recording-delivery")) page = <RecordingDelivery />;
+  else if (path.startsWith("/cdr-delivery")) page = <CdrDelivery />;
   else if (path.startsWith("/tokens")) page = <Tokens />;
   else if (path.startsWith("/settings"))
     page = <Settings me={me} onDefaultLocale={(default_locale) => onLanguages({ default_locale })} />;
