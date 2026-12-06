@@ -351,7 +351,7 @@ export function endedByWords(endedBy: EndedBy): string {
     case "caller":
       return "the caller";
     case "bridged_party":
-      return "one of the two parties (the caller or the person they were connected to)";
+      return "the person the caller was connected to";
     case "bot":
       return "the voice bot";
     case "flow":
@@ -401,6 +401,10 @@ export function callFacts(call: CallRecord): CallFact[] {
     facts.push({ label: "Answered", value: `after ${duration(after)}` });
   }
   if (call.ended_by) facts.push({ label: "Ended by", value: endedByWords(call.ended_by) });
+  if (call.hangup_sip_code !== null || call.hangup_reason) {
+    const parts = [call.hangup_sip_code === null ? null : String(call.hangup_sip_code), call.hangup_reason];
+    facts.push({ label: "Hangup cause", value: parts.filter(Boolean).join(" ") });
+  }
   for (const bot of call.voice_bots ?? []) {
     facts.push({ label: "Voice bot", value: `${bot.name ?? "a bot that is gone"} ${botReportWords(bot.report)}` });
   }

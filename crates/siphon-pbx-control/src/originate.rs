@@ -41,7 +41,9 @@ use siphon_control_client::sip::{AorRing, OriginateMedia, OriginateOptions};
 use siphon_control_client::{Call, SipClient};
 use siphon_pbx_core::TenantId;
 use siphon_pbx_core::call_context::{self, BotContext, CallFacts};
-use siphon_pbx_core::calls::{CallDetails, CallRecord, LegEnd, LegOutcome, LegRecord, Origination};
+use siphon_pbx_core::calls::{
+    CallDetails, CallRecord, EndedBy, LegEnd, LegOutcome, LegRecord, Origination,
+};
 use siphon_pbx_core::originate::{
     Destination, Limits, Originate, Permit, Refusal, Request, Requester,
 };
@@ -53,7 +55,9 @@ use siphon_pbx_flow::model::{CallerId, FlowDirection};
 use siphon_pbx_flow::numbers;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::actor::{AdoptedBot, AdoptedEnd, Adoption, CallInput, Services};
+use crate::actor::{
+    AdoptedBot, AdoptedEnd, Adoption, CallInput, HangupCause, HangupParty, Services,
+};
 use crate::control::{CallControl, CallerOrigin, OutboundLeg, VerbError, WhenAnswered};
 use crate::live::{LiveCall, input_for, verb_error};
 use crate::reattachable::Reattachable;
@@ -121,7 +125,12 @@ pub enum Heard {
     Input(CallInput),
     /// The call is over, with siphon-sip's reason and, for one that was never answered, the final response
     /// that ended it.
-    Ended { reason: String, code: Option<u16> },
+    Ended {
+        reason: String,
+        code: Option<u16>,
+        /// The party whose BYE ended it, when siphon-sip says.
+        initiator: Option<crate::actor::HangupParty>,
+    },
     /// The control connection the call was placed on is gone, so nothing more will be heard on it. The call
     /// itself may still be up, and is handed back on the next connection if it is.
     Lost,
@@ -314,18 +323,11 @@ pub fn adopt(call: Call) -> Placed {
 /// a placed call cannot come to hear a different call from the one the flows hear.
 pub(crate) fn heard_of(event: &siphon_control_client::CallEvent, channel: &str) -> Option<Heard> {
     if event.kind == SipEvent::StasisEnd {
+        let end = crate::live::StasisEnd::read(&event.payload);
         return Some(Heard::Ended {
-            reason: event
-                .payload
-                .get("reason")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("unknown")
-                .to_owned(),
-            code: event
-                .payload
-                .get("code")
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|code| u16::try_from(code).ok()),
+            reason: end.reason,
+            code: end.code,
+            initiator: end.initiator,
         });
     }
     input_for(event, channel).map(Heard::Input)
@@ -622,6 +624,12 @@ struct Run<'a> {
     attempt: u32,
     /// The bot a call was handed to and what it reported, once the call is over.
     voice_bots: Vec<siphon_pbx_flow::executor::VoiceBotVisit>,
+    /// When the far end answered, from the event that said so. `None` for a call nobody answered.
+    answered_at: Option<jiff::Timestamp>,
+    /// Who ended the call, only where siphon-sip named the party whose BYE did.
+    ended_by: Option<EndedBy>,
+    /// The status and reason of the last attempt's `StasisEnd`.
+    hangup: Option<HangupCause>,
 }
 
 /// Drive one call from its request to its record.
@@ -640,6 +648,9 @@ async fn drive(request: Request, context: &Context, permit: Permit) {
         caller_extension: None,
         attempt: 0,
         voice_bots: Vec::new(),
+        answered_at: None,
+        ended_by: None,
+        hangup: None,
     };
     let asked = match &request.requested_by {
         Requester::Token(grant) => format!(
@@ -674,6 +685,20 @@ async fn drive(request: Request, context: &Context, permit: Permit) {
 impl Run<'_> {
     fn now(&self) -> jiff::Timestamp {
         self.context.services.clock.now()
+    }
+
+    /// Keep what siphon-sip's `StasisEnd` said: its status and reason, and the party whose BYE it was. A
+    /// call this PBX placed has no one to infer from, so `ended_by` is set only when the party is named.
+    fn note_the_end(&mut self, reason: &str, code: Option<u16>, initiator: Option<HangupParty>) {
+        self.ended_by = match (reason, initiator) {
+            ("bye", Some(HangupParty::Caller)) => Some(EndedBy::Caller),
+            ("bye", Some(HangupParty::Callee)) => Some(EndedBy::BridgedParty),
+            _ => None,
+        };
+        self.hangup = Some(HangupCause {
+            code,
+            reason: reason.chars().take(64).collect(),
+        });
     }
 
     fn note(&mut self, text: impl Into<String>) {
@@ -1002,6 +1027,7 @@ impl Run<'_> {
         let ending = loop {
             match placed.events.recv().await {
                 Some(Heard::Input(CallInput::RingAnswered)) => {
+                    self.answered_at = Some(self.now());
                     self.note(format!("{number} answered, and the voice bot has the call"));
                     break self
                         .serve_with_the_actor(
@@ -1027,7 +1053,12 @@ impl Run<'_> {
                     break Ending::failed(format!("the voice bot went away: {reason}"));
                 }
                 Some(Heard::Input(_)) => {}
-                Some(Heard::Ended { reason, code }) => {
+                Some(Heard::Ended {
+                    reason,
+                    code,
+                    initiator,
+                }) => {
+                    self.note_the_end(&reason, code, initiator);
                     self.context.reattachments.release(&channel);
                     if reason == MEDIA_FAILED {
                         // The far end answered and the engine could not take the call into the bot, so
@@ -1202,8 +1233,14 @@ impl Run<'_> {
             final_code,
             bot_failure,
             voice_bots,
+            ended_by,
+            hangup,
         } = end;
         self.voice_bots = voice_bots;
+        self.ended_by = ended_by;
+        if hangup.is_some() {
+            self.hangup = hangup;
+        }
         self.trace.extend(trace);
         self.legs.append(&mut legs);
         // The far end answered, whatever the conversation then came to.
@@ -1366,6 +1403,7 @@ impl Run<'_> {
                         if end.outcome == LegOutcome::Answered {
                             if outside {
                                 number_answered = true;
+                                self.answered_at.get_or_insert(self.now());
                                 self.trunk = routing
                                     .legs
                                     .iter()
@@ -1408,7 +1446,12 @@ impl Run<'_> {
                     hang_up(placed.control.as_ref(), channel).await;
                 }
                 Heard::Input(_) => {}
-                Heard::Ended { reason, code } => {
+                Heard::Ended {
+                    reason,
+                    code,
+                    initiator,
+                } => {
+                    self.note_the_end(&reason, code, initiator);
                     let at = self.now();
                     for leg in &mut branches {
                         if leg.ended.is_none() {
@@ -1576,9 +1619,13 @@ impl Run<'_> {
             trace: std::mem::take(&mut self.trace),
             legs: std::mem::take(&mut self.legs),
             // A call this PBX places is outbound and shows its own extension's number, so nothing is
-            // withheld. The rest is not kept for it: no one is told who ended it or when it was answered,
-            // which stays null rather than a guess.
+            // withheld. When it was answered, how it ended and who hung up are what siphon-sip's events
+            // said, and stay null where they said nothing.
             details: CallDetails {
+                answered_at: self.answered_at,
+                ended_by: self.ended_by,
+                hangup_sip_code: self.hangup.as_ref().and_then(|cause| cause.code),
+                hangup_reason: self.hangup.as_ref().map(|cause| cause.reason.clone()),
                 direction: Some(siphon_pbx_flow::model::FlowDirection::Outbound),
                 caller_withheld: Some(false),
                 voice_bots: std::mem::take(&mut self.voice_bots),
@@ -1651,8 +1698,18 @@ async fn carry_events(
                     return noted;
                 }
             }
-            Some(Heard::Ended { reason, .. }) => {
-                let _ = mailbox.send(CallInput::Ended { reason }).await;
+            Some(Heard::Ended {
+                reason,
+                code,
+                initiator,
+            }) => {
+                let _ = mailbox
+                    .send(CallInput::Ended {
+                        reason,
+                        code,
+                        initiator,
+                    })
+                    .await;
                 return noted;
             }
             Some(Heard::Lost) | None => match reattachments.wait(&channel, grace).await {
@@ -1677,6 +1734,8 @@ async fn carry_events(
                             reason:
                                 "the control connection was lost and the call was not handed back"
                                     .to_owned(),
+                            code: None,
+                            initiator: None,
                         })
                         .await;
                     return noted;

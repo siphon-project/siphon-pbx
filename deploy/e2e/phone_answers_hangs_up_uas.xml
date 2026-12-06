@@ -1,0 +1,113 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  A registered desk phone that answers what the PBX rings it: 100, 180, 200 with SRTP, and then, after a short
+  pause, hangs up itself with a BYE.
+
+  The same phone as phone_answers_uas.xml, which waits for the caller's own BYE; this one is the called party
+  ending a bridged call, so the BYE reaches siphon-sip from the callee's side. It is how the e2e proves that
+  `ended_by` names the party siphon-sip says sent the BYE, and not whichever one a guess would pick.
+
+  This is the UAS half only; registering is a separate run on the very port this binds, as in
+  phone_answers_uas.xml. The INVITE's Contact and Record-Route are kept (rrs) so the BYE is addressed to the
+  dialog's remote target, RFC 3261 section 12.2.1.1. The To-tag is this scenario's to add.
+-->
+<scenario name="A registered phone answers a ring and hangs up">
+
+  <recv request="INVITE" timeout="60000" rrs="true">
+    <action>
+      <!-- Shown the caller at the organisation's own SIP domain, which siphon-pbx names on each branch.
+           Left unnamed the host is siphon-sip's advertised address, so a desk phone shows and keeps a
+           number at an IP address. `phone_answers_bridged_uas.xml` asserts the same of a phone rung
+           after a prompt, which is placed down a different path. -->
+      <ereg regexp="@office\.test&gt;" search_in="hdr" header="From:"
+            check_it="true" assign_to="caller_at_our_domain" />
+      <log message="shown the caller at the organisation's domain: [$caller_at_our_domain]" />
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 100 Trying
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 180 Ringing
+[last_Via:]
+[last_From:]
+[last_To:];tag=phone[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:[local_ip]:[local_port];transport=[transport]>
+Content-Length: 0
+
+]]>
+  </send>
+
+  <!-- A real phone rings before it answers. Sent back to back, siphon-sip may handle the 200 on one worker
+       before the 180 on another and then, correctly, drop the 180 for a caller that already has its final
+       response; a step counting the provisional's Contact would then fail at random under load. -->
+  <pause milliseconds="300" />
+
+  <send retrans="500">
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:];tag=phone[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:[local_ip]:[local_port];transport=[transport]>
+User-Agent: siphon-pbx-e2e-phone
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=phone 4351 4351 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/SAVP 0
+a=rtpmap:0 PCMU/8000
+a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:PS1uQCVeeCFCanVmcjpPywjNWhcYD0mXXtxaVBR/
+]]>
+  </send>
+
+  <recv request="ACK" rtd="true" />
+
+  <!-- The call is up. Long enough that every branch has been reported before the call is torn down. -->
+  <pause milliseconds="1500" />
+
+  <send retrans="500">
+    <![CDATA[
+
+BYE [next_url] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+[routes]
+From: [last_To]
+To: [last_From]
+Call-ID: [call_id]
+CSeq: 1 BYE
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e-phone
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv response="200" />
+
+</scenario>

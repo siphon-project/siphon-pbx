@@ -258,7 +258,7 @@ async fn follow(
             break;
         };
         match input {
-            CallInput::Ended { reason } => {
+            CallInput::Ended { reason, .. } => {
                 tracing::debug!(sip_call_id, reason, "another node's hop ended");
                 break;
             }

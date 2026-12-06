@@ -1833,7 +1833,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
             89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
             108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
-            125, 126, 127, 128, 129, 130, 131, 132,
+            125, 126, 127, 128, 129, 130, 131, 132, 133,
         ]
     );
     drop(connection);
@@ -3905,7 +3905,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
                 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
                 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123,
-                124, 125, 126, 127, 128, 129, 130, 131, 132,
+                124, 125, 126, 127, 128, 129, 130, 131, 132, 133,
             ]
         );
     }
@@ -29592,6 +29592,8 @@ async fn a_call_keeps_the_facts_a_recordings_receiver_needs_and_reads_each_back(
     let details = CallDetails {
         answered_at: Some(later(2)),
         ended_by: Some(EndedBy::Bot),
+        hangup_sip_code: Some(486),
+        hangup_reason: Some("ring timeout".to_owned()),
         direction: Some(FlowDirection::Inbound),
         caller_withheld: Some(true),
         inbound_trunk: Some(trunk.id.clone()),
@@ -29630,6 +29632,8 @@ async fn a_call_keeps_the_facts_a_recordings_receiver_needs_and_reads_each_back(
     };
     assert_eq!(call.answered_at, Some(later(2)));
     assert_eq!(call.ended_by, Some(EndedBy::Bot));
+    assert_eq!(call.hangup_sip_code, Some(486));
+    assert_eq!(call.hangup_reason.as_deref(), Some("ring timeout"));
     assert_eq!(call.direction, Some(FlowDirection::Inbound));
     assert_eq!(call.caller_withheld, Some(true));
     assert_eq!(call.translated_secs, Some(95));
@@ -29661,6 +29665,8 @@ async fn a_call_keeps_the_facts_a_recordings_receiver_needs_and_reads_each_back(
     let opposite = CallDetails {
         answered_at: None,
         ended_by: Some(EndedBy::Caller),
+        hangup_sip_code: None,
+        hangup_reason: None,
         direction: Some(FlowDirection::Outbound),
         caller_withheld: Some(false),
         inbound_trunk: None,
@@ -29681,6 +29687,8 @@ async fn a_call_keeps_the_facts_a_recordings_receiver_needs_and_reads_each_back(
         .expect("read")[0];
     assert_eq!(call.answered_at, None);
     assert_eq!(call.ended_by, Some(EndedBy::Caller));
+    assert_eq!(call.hangup_sip_code, None, "no status is not a status");
+    assert_eq!(call.hangup_reason, None);
     assert_eq!(call.direction, Some(FlowDirection::Outbound));
     assert_eq!(call.caller_withheld, Some(false));
     assert_eq!(call.translated_secs, None, "never translated is not zero");
@@ -29727,9 +29735,88 @@ async fn a_call_keeps_the_facts_a_recordings_receiver_needs_and_reads_each_back(
         .expect("read")[0];
     assert_eq!(call.answered_at, None);
     assert_eq!(call.ended_by, None);
+    assert_eq!(call.hangup_sip_code, None);
+    assert_eq!(call.hangup_reason, None);
     assert_eq!(call.direction, None);
     assert_eq!(call.caller_withheld, None);
     assert_eq!(call.voice_bots, None);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_calls_hangup_cause_is_bounded_in_the_row_and_reads_back_as_written() {
+    use siphon_pbx_core::calls::CallDetails;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let node = siphon_pbx_core::instances::NodeId::default();
+    let viewer = Viewer::Everything(tenant.clone());
+    let record = |sip_call_id: &str, code: Option<u16>, reason: Option<&str>| {
+        call_with(
+            &tenant,
+            sip_call_id,
+            CallDetails {
+                hangup_sip_code: code,
+                hangup_reason: reason.map(str::to_owned),
+                ..CallDetails::default()
+            },
+        )
+    };
+    // The control: the bounds themselves are written and read back.
+    for (sip_call_id, code) in [("cause-100@siphon", 100), ("cause-699@siphon", 699)] {
+        calls::record(
+            database,
+            &node,
+            &record(sip_call_id, Some(code), Some("bye")),
+        )
+        .await
+        .expect("record");
+        let call = &calls::by_sip_call_id(database, &viewer, sip_call_id)
+            .await
+            .expect("read")[0];
+        assert_eq!(call.hangup_sip_code, Some(code));
+        assert_eq!(call.hangup_reason.as_deref(), Some("bye"));
+    }
+    // A reason longer than the column is cut, not refused, so the call is still kept.
+    let long = "r".repeat(200);
+    calls::record(
+        database,
+        &node,
+        &record("cause-long@siphon", None, Some(&long)),
+    )
+    .await
+    .expect("record");
+    let call = &calls::by_sip_call_id(database, &viewer, "cause-long@siphon")
+        .await
+        .expect("read")[0];
+    assert_eq!(call.hangup_reason.as_deref().map(str::len), Some(64));
+    // A status outside 100..=699 is no status: the call is kept without it.
+    calls::record(
+        database,
+        &node,
+        &record("cause-700@siphon", Some(700), None),
+    )
+    .await
+    .expect("record");
+    let call = &calls::by_sip_call_id(database, &viewer, "cause-700@siphon")
+        .await
+        .expect("read")[0];
+    assert_eq!(call.hangup_sip_code, None);
+    // And the column itself refuses what bypasses the writer, on both ends.
+    let connection = database.get().await.expect("connection");
+    for code in [99, 700] {
+        let insert = format!(
+            "INSERT INTO calls (tenant_id, sip_call_id, dialled_number, caller_number, caller_name,
+                               flow_version, started_at, ended_at, outcome, trace, hangup_sip_code)
+             VALUES ('{}', 'range@siphon', '', '', '', 0, now(), now(), '{{}}', '[]', {code})",
+            tenant.as_str()
+        );
+        assert!(
+            connection.batch_execute(&insert).await.is_err(),
+            "{code} is no SIP status"
+        );
+    }
+    drop(connection);
     test.finish().await.expect("cleanup");
 }
 
@@ -42407,7 +42494,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
         report.applied,
         vec![
             105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
-            122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132,
+            122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133,
         ]
     );
     drop(connection);
@@ -42809,7 +42896,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
         report.applied,
         vec![
             106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
-            123, 124, 125, 126, 127, 128, 129, 130, 131, 132
+            123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133
         ]
     );
     assert_eq!(report.schema_version, latest_version());

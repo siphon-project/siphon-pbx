@@ -114,7 +114,7 @@ pub async fn pump(
                 Some(Heard::Input(CallInput::RingAnswered)) => ConsultInput::Answered,
                 Some(Heard::Input(CallInput::VoiceBotGone { reason })) => ConsultInput::BotEnded { reason },
                 Some(Heard::Input(_)) => continue,
-                Some(Heard::Ended { reason, code }) => ConsultInput::Ended { reason, code },
+                Some(Heard::Ended { reason, code, .. }) => ConsultInput::Ended { reason, code },
                 // A consult is not handed back across a reconnect: a caller on hold for one would wait out the
                 // whole grace in silence. So a lost connection is the consult's end.
                 Some(Heard::Lost) | None => ConsultInput::Ended {
@@ -235,6 +235,7 @@ mod tests {
             .send(Heard::Ended {
                 reason: "hangup".to_owned(),
                 code: None,
+                initiator: None,
             })
             .await
             .expect("send");

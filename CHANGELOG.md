@@ -6,6 +6,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **A call keeps the SIP status and reason it ended with, and which side hung up.** `/calls` and the call
+  detail show `hangup_sip_code` (487 for a CANCEL, 408 for a ring that ran out, a far end's refusal such as
+  486; empty for a plain BYE) and `hangup_reason`. `ended_by` now follows the party siphon-sip names for a BYE
+  (the caller, or the person they were bridged to) instead of guessing, and a call placed through the API keeps
+  when it was answered, how it ended and who hung up, where it was null before.
+
 ## [1.0.6] - 2026-12-06
 
 ### Added

@@ -111,6 +111,25 @@ const DIAL_ANSWERED: &str = "has answered and is being bridged";
 /// feature must not produce.
 const HELD_FAILOVER_SLACK: Duration = Duration::from_secs(5);
 
+/// The party whose BYE ended a call, as siphon-sip names it in `StasisEnd.initiator`, relative to the call
+/// the PBX owns: the caller is the leg the call arrived on, a callee any party it was placed to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HangupParty {
+    Caller,
+    Callee,
+}
+
+impl HangupParty {
+    /// Read the wire value (`caller` or `callee`); anything else is no party.
+    pub fn parse(wire: &str) -> Option<Self> {
+        match wire {
+            "caller" => Some(Self::Caller),
+            "callee" => Some(Self::Callee),
+            _ => None,
+        }
+    }
+}
+
 /// Something that happened to a call, delivered to its actor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallInput {
@@ -122,8 +141,14 @@ pub enum CallInput {
         /// nothing, and stating it in the log next to the call it happened on.
         engine_duration_ms: u64,
     },
-    /// siphon-sip ended the call (`StasisEnd`), for this reason.
-    Ended { reason: String },
+    /// siphon-sip ended the call (`StasisEnd`), for this reason. `code` is the SIP status it named, and
+    /// `initiator` the party whose BYE ended the call, each `None` when siphon-sip names none (a plain BYE
+    /// has no status; a teardown nobody sent a BYE for has no initiator; an older siphon-sip names neither).
+    Ended {
+        reason: String,
+        code: Option<u16>,
+        initiator: Option<HangupParty>,
+    },
     /// The caller pressed a key on the anchored leg.
     Digit { key: char },
     /// The prompt that was playing finished on its own.
@@ -604,9 +629,22 @@ pub(crate) struct Adopted<'a> {
     end: &'a mut Option<AdoptedEnd>,
 }
 
+/// What siphon-sip's `StasisEnd` said about why a call ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HangupCause {
+    /// The SIP status it named, when it named one.
+    pub code: Option<u16>,
+    /// Its own word for the reason, at most 64 characters.
+    pub reason: String,
+}
+
 /// How an adopted call's flow ended, for whatever placed it to record.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AdoptedEnd {
+    /// Who ended the call, read the way a call that rang in is read (see `Calling::ended_by`).
+    pub ended_by: Option<EndedBy>,
+    /// The status and reason of siphon-sip's `StasisEnd`, `None` when the call ended no such way.
+    pub hangup: Option<HangupCause>,
     pub outcome: Outcome,
     /// What the flow did, in order.
     pub trace: Vec<siphon_pbx_flow::executor::TraceEntry>,
@@ -741,6 +779,8 @@ pub async fn run_adopted(
     )
     .await;
     end.unwrap_or_else(|| AdoptedEnd {
+        ended_by: None,
+        hangup: None,
         outcome: Outcome::FlowError {
             node: None,
             message: "the flow of a call placed through the API finished without an outcome"
@@ -1232,6 +1272,7 @@ pub(crate) async fn run_flow(
         pair_formed_without_a_bridge_event: false,
         awaiting_the_bridge: false,
         ended_as_reported: None,
+        hangup_cause: None,
         bot_had_the_last_word: false,
         anchored: false,
         dial_answer_reported: false,
@@ -1748,6 +1789,8 @@ pub(crate) async fn run_flow(
                 _ => None,
             });
         *slot = Some(AdoptedEnd {
+            ended_by: Some(calling.ended_by(&outcome)),
+            hangup: calling.hangup_cause.take(),
             outcome,
             trace: executor.trace().to_vec(),
             legs,
@@ -1867,6 +1910,8 @@ struct Calling<'a> {
     /// Who siphon-sip's own end of the call says ended it, read from the `StasisEnd` this actor received.
     /// `None` while the call ends some other way, which is the flow's own hang-up.
     ended_as_reported: Option<EndedBy>,
+    /// The status and reason siphon-sip's `StasisEnd` gave, read with `ended_as_reported`.
+    hangup_cause: Option<HangupCause>,
     /// Whether the last event the flow was given was a voice bot's report that the conversation was over
     /// (it finished, or it failed), which is what makes a hang-up straight after it the bot's doing.
     bot_had_the_last_word: bool,
@@ -2483,14 +2528,25 @@ impl Calling<'_> {
     /// sent it, so the two parties cannot be told apart and this does not pretend to. Any other reason is
     /// siphon-sip ending the call for a reason of its own.
     fn note_how_it_was_ended(&mut self, input: Option<&CallInput>) {
-        if let Some(CallInput::Ended { reason }) = input
+        if let Some(CallInput::Ended {
+            reason,
+            code,
+            initiator,
+        }) = input
             && self.ended_as_reported.is_none()
         {
-            self.ended_as_reported = Some(match reason.as_str() {
-                "cancelled" => EndedBy::Caller,
-                "bye" if self.bridged => EndedBy::BridgedParty,
-                "bye" => EndedBy::Caller,
+            self.ended_as_reported = Some(match (reason.as_str(), initiator) {
+                ("cancelled", _) => EndedBy::Caller,
+                ("bye", Some(HangupParty::Caller)) => EndedBy::Caller,
+                ("bye", Some(HangupParty::Callee)) => EndedBy::BridgedParty,
+                // An older siphon-sip names no sender, so it is inferred.
+                ("bye", None) if self.bridged => EndedBy::BridgedParty,
+                ("bye", None) => EndedBy::Caller,
                 _ => EndedBy::Flow,
+            });
+            self.hangup_cause = Some(HangupCause {
+                code: *code,
+                reason: reason.chars().take(64).collect(),
             });
         }
     }
@@ -2570,6 +2626,8 @@ impl Calling<'_> {
         CallDetails {
             answered_at: self.answered_at,
             ended_by: Some(self.ended_by(outcome)),
+            hangup_sip_code: self.hangup_cause.as_ref().and_then(|cause| cause.code),
+            hangup_reason: self.hangup_cause.as_ref().map(|cause| cause.reason.clone()),
             direction: self.call_facts.direction,
             caller_withheld: Some(self.call_facts.caller_withheld),
             inbound_trunk,
@@ -8029,10 +8087,10 @@ impl Calling<'_> {
     /// and marks the call answered: siphon-sip answered the caller and bridged the pair.
     fn event_for(&mut self, input: Option<CallInput>) -> Event {
         match input {
-            Some(CallInput::Ended { reason }) if reason == "cancelled" || reason == "bye" => {
+            Some(CallInput::Ended { reason, .. }) if reason == "cancelled" || reason == "bye" => {
                 Event::CallerHungUp
             }
-            Some(CallInput::Ended { reason }) => Event::CommandFailed {
+            Some(CallInput::Ended { reason, .. }) => Event::CommandFailed {
                 reason: format!("siphon-sip ended the call ({reason})"),
             },
             Some(CallInput::Digit { key }) => Event::Digit { key },
@@ -9669,6 +9727,8 @@ pub(crate) mod tests {
                         let _ = inputs
                             .send(CallInput::Ended {
                                 reason: "bye".to_owned(),
+                                code: None,
+                                initiator: None,
                             })
                             .await;
                     });
@@ -9943,6 +10003,8 @@ pub(crate) mod tests {
                     let _ = events
                         .send(CallInput::Ended {
                             reason: "bye".to_owned(),
+                            code: None,
+                            initiator: None,
                         })
                         .await;
                 }
@@ -10170,6 +10232,8 @@ pub(crate) mod tests {
             } else if matches!(result, Err(VerbError::Gone)) {
                 vec![CallInput::Ended {
                     reason: "bye".to_owned(),
+                    code: None,
+                    initiator: None,
                 }]
             } else {
                 Vec::new()
@@ -10251,6 +10315,8 @@ pub(crate) mod tests {
             } else if matches!(result, Err(VerbError::Gone)) {
                 vec![CallInput::Ended {
                     reason: "bye".to_owned(),
+                    code: None,
+                    initiator: None,
                 }]
             } else {
                 Vec::new()
@@ -10415,6 +10481,8 @@ pub(crate) mod tests {
             // that finds the call gone is followed by the call's end.
             let bye = || CallInput::Ended {
                 reason: "bye".to_owned(),
+                code: None,
+                initiator: None,
             };
             let follow: Vec<CallInput> = if result.is_ok() {
                 let mut follow = self.branches.clone();
@@ -10995,6 +11063,8 @@ pub(crate) mod tests {
                     let _ = sender
                         .send(CallInput::Ended {
                             reason: "cancelled".to_owned(),
+                            code: None,
+                            initiator: None,
                         })
                         .await;
                 }
@@ -13213,6 +13283,8 @@ pub(crate) mod tests {
             CallInput::MediaSessionReplaced { anchored: true },
             CallInput::Ended {
                 reason: "bye".to_owned(),
+                code: None,
+                initiator: None,
             },
         ]
     }
@@ -15010,6 +15082,8 @@ pub(crate) mod tests {
                     branch_ended("leg-1", "sip:201@office.test", LegOutcome::Answered, 200),
                     CallInput::Ended {
                         reason: "bye".to_owned(),
+                        code: None,
+                        initiator: None,
                     },
                 ],
                 ..Plan::default()
@@ -15263,6 +15337,8 @@ pub(crate) mod tests {
                     branch_ended("leg-1", "sip:201@office.test", LegOutcome::Answered, 200),
                     CallInput::Ended {
                         reason: "bye".to_owned(),
+                        code: None,
+                        initiator: None,
                     },
                 ],
                 ..Plan::default()
@@ -15358,6 +15434,8 @@ pub(crate) mod tests {
                     branch_ended("leg-2", "sip:202@office.test", LegOutcome::Cancelled, 487),
                     CallInput::Ended {
                         reason: "bye".to_owned(),
+                        code: None,
+                        initiator: None,
                     },
                 ],
                 ..Plan::default()
@@ -15593,6 +15671,8 @@ pub(crate) mod tests {
             (
                 vec![CallInput::Ended {
                     reason: "bye".to_owned(),
+                    code: None,
+                    initiator: None,
                 }],
                 false,
                 FlowEnding::VoicemailLeft,
@@ -16285,6 +16365,8 @@ pub(crate) mod tests {
                 let _ = inputs
                     .send(CallInput::Ended {
                         reason: "bye".to_owned(),
+                        code: None,
+                        initiator: None,
                     })
                     .await;
                 switched
@@ -16297,6 +16379,15 @@ pub(crate) mod tests {
         match task {
             Some(task) => Some(task.await.unwrap_or_else(|error| panic!("{error}"))),
             None => None,
+        }
+    }
+
+    /// A `StasisEnd` for a BYE, naming `initiator` when siphon-sip does.
+    fn a_bye(initiator: Option<HangupParty>) -> CallInput {
+        CallInput::Ended {
+            reason: "bye".to_owned(),
+            code: None,
+            initiator,
         }
     }
 
@@ -16429,11 +16520,7 @@ pub(crate) mod tests {
                         let taken = outcome.is_ok();
                         answer.send(outcome).await;
                         if taken {
-                            let _ = ends
-                                .send(CallInput::Ended {
-                                    reason: "bye".to_owned(),
-                                })
-                                .await;
+                            let _ = ends.send(a_bye(None)).await;
                         }
                     }
                 }
@@ -16514,11 +16601,7 @@ pub(crate) mod tests {
                 // A hang-up that did not go through leaves the call up and driving; the caller then leaves,
                 // which is what lets the test finish.
                 if answer.is_err() {
-                    let _ = inputs
-                        .send(CallInput::Ended {
-                            reason: "bye".to_owned(),
-                        })
-                        .await;
+                    let _ = inputs.send(a_bye(None)).await;
                 }
                 ConsoleEnd {
                     listed,
@@ -16865,6 +16948,8 @@ pub(crate) mod tests {
                     },
                     CallInput::Ended {
                         reason: "bye".to_owned(),
+                        code: None,
+                        initiator: None,
                     },
                 ],
                 ..Plan::default()
@@ -16933,6 +17018,8 @@ pub(crate) mod tests {
                     },
                     CallInput::Ended {
                         reason: "bye".to_owned(),
+                        code: None,
+                        initiator: None,
                     },
                 ],
                 ..Plan::default()
@@ -17375,6 +17462,8 @@ pub(crate) mod tests {
             CallInput::RingNoAnswer,
             CallInput::Ended {
                 reason: "bye".to_owned(),
+                code: None,
+                initiator: None,
             },
         ] {
             assert!(
@@ -17744,6 +17833,8 @@ pub(crate) mod tests {
                     CallInput::RingAnswered,
                     CallInput::Ended {
                         reason: "bye".to_owned(),
+                        code: None,
+                        initiator: None,
                     },
                 ]],
                 ..Plan::default()
@@ -17831,6 +17922,8 @@ pub(crate) mod tests {
                 // The two of them talk, and the call ends when they hang up.
                 after_cancel: vec![vec![CallInput::Ended {
                     reason: "bye".to_owned(),
+                    code: None,
+                    initiator: None,
                 }]],
                 ..Plan::default()
             },
@@ -17983,6 +18076,8 @@ pub(crate) mod tests {
         }
         inputs.push(CallInput::Ended {
             reason: "bye".to_owned(),
+            code: None,
+            initiator: None,
         });
         inputs
     }
@@ -18441,6 +18536,8 @@ pub(crate) mod tests {
             Plan {
                 preload: vec![CallInput::Ended {
                     reason: "cancelled".to_owned(),
+                    code: None,
+                    initiator: None,
                 }],
                 ..Plan::default()
             },
@@ -21024,6 +21121,8 @@ pub(crate) mod tests {
         let plan = Plan {
             preload: vec![CallInput::Ended {
                 reason: "cancelled".to_owned(),
+                code: None,
+                initiator: None,
             }],
             ..Plan::default()
         };
@@ -22582,6 +22681,8 @@ pub(crate) mod tests {
             voice_bots: vec![(BOT_ID, BOT)],
             after_bot: vec![CallInput::Ended {
                 reason: "bye".to_owned(),
+                code: None,
+                initiator: None,
             }],
             ..Plan::default()
         };
@@ -23855,6 +23956,8 @@ pub(crate) mod tests {
                     },
                     CallInput::Ended {
                         reason: "bye".to_owned(),
+                        code: None,
+                        initiator: None,
                     },
                 ],
                 ..Plan::default()
@@ -26380,6 +26483,8 @@ pub(crate) mod tests {
                 consult(ConsultInput::Accepted),
                 CallInput::Ended {
                     reason: "bye".to_owned(),
+                    code: None,
+                    initiator: None,
                 },
             ],
             Plan::default(),
@@ -26646,6 +26751,8 @@ pub(crate) mod tests {
                 consult(ConsultInput::Answered),
                 CallInput::Ended {
                     reason: "bye".to_owned(),
+                    code: None,
+                    initiator: None,
                 },
             ],
             Plan::default(),
@@ -26761,6 +26868,8 @@ pub(crate) mod tests {
                 consult(ConsultInput::Accepted),
                 CallInput::Ended {
                     reason: "bye".to_owned(),
+                    code: None,
+                    initiator: None,
                 },
             ],
             Plan {
@@ -26929,6 +27038,8 @@ pub(crate) mod tests {
                 Plan {
                     after_play: vec![vec![CallInput::Ended {
                         reason: reason.to_owned(),
+                        code: None,
+                        initiator: None,
                     }]],
                     ..Plan::default()
                 },
@@ -26948,6 +27059,8 @@ pub(crate) mod tests {
             Plan {
                 after_play: vec![vec![CallInput::Ended {
                     reason: "session_timer".to_owned(),
+                    code: None,
+                    initiator: None,
                 }]],
                 ..Plan::default()
             },
@@ -26958,6 +27071,115 @@ pub(crate) mod tests {
             the_only_record(&finished).details.ended_by,
             Some(EndedBy::Flow)
         );
+    }
+
+    /// A phone answers, the pair is bridged, and then `end` arrives.
+    fn a_phone_answers_then(end: CallInput) -> Vec<CallInput> {
+        let mut inputs = a_phone_answers_and_the_caller_hangs_up();
+        inputs.pop();
+        inputs.push(end);
+        inputs
+    }
+
+    async fn a_bridged_call_ended_by(end: CallInput) -> CallRecord {
+        let finished = run_call(
+            Lookup::Live(ring_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                ring: Some(RingResult::Answered),
+                branches: a_phone_answers_then(end),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        the_only_record(&finished).clone()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bye_siphon_sip_says_the_callee_sent_is_the_bridged_partys() {
+        let record = a_bridged_call_ended_by(a_bye(Some(HangupParty::Callee))).await;
+        assert_eq!(record.details.ended_by, Some(EndedBy::BridgedParty));
+        assert_eq!(record.details.hangup_reason.as_deref(), Some("bye"));
+        assert_eq!(record.details.hangup_sip_code, None, "a BYE has no status");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bye_siphon_sip_says_the_caller_sent_is_the_callers_even_when_bridged() {
+        // The positive control for the test above: the same bridged call, the other party.
+        let record = a_bridged_call_ended_by(a_bye(Some(HangupParty::Caller))).await;
+        assert_eq!(record.details.ended_by, Some(EndedBy::Caller));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bye_naming_no_party_on_a_bridged_call_is_inferred_as_before() {
+        let record = a_bridged_call_ended_by(a_bye(None)).await;
+        assert_eq!(record.details.ended_by, Some(EndedBy::BridgedParty));
+        assert_eq!(record.details.hangup_reason.as_deref(), Some("bye"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancel_keeps_its_status_and_is_the_callers() {
+        let finished = run_call(
+            Lookup::Live(announcement_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                after_play: vec![vec![CallInput::Ended {
+                    reason: "cancelled".to_owned(),
+                    code: Some(487),
+                    initiator: None,
+                }]],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let record = the_only_record(&finished);
+        assert_eq!(record.details.ended_by, Some(EndedBy::Caller));
+        assert_eq!(record.details.hangup_sip_code, Some(487));
+        assert_eq!(record.details.hangup_reason.as_deref(), Some("cancelled"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_teardown_with_a_refusal_keeps_the_status_and_is_not_the_callers() {
+        let record = a_bridged_call_ended_by(CallInput::Ended {
+            reason: "rejected".to_owned(),
+            code: Some(486),
+            initiator: None,
+        })
+        .await;
+        assert_eq!(record.details.ended_by, Some(EndedBy::Flow));
+        assert_eq!(record.details.hangup_sip_code, Some(486));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reason_longer_than_the_column_is_cut_before_it_is_kept() {
+        let record = a_bridged_call_ended_by(CallInput::Ended {
+            reason: "x".repeat(200),
+            code: None,
+            initiator: None,
+        })
+        .await;
+        assert_eq!(
+            record.details.hangup_reason.as_deref().map(str::len),
+            Some(64)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_the_flow_ends_itself_has_no_hangup_cause() {
+        // Nothing from siphon-sip ended it, so none is invented.
+        let finished = run_call(
+            Lookup::Live(announcement_flow()),
+            handover(Some(NUMBER)),
+            Plan::default(),
+            FakeHistory::default(),
+        )
+        .await;
+        let record = the_only_record(&finished);
+        assert_eq!(record.details.ended_by, Some(EndedBy::Flow));
+        assert_eq!(record.details.hangup_sip_code, None);
+        assert_eq!(record.details.hangup_reason, None);
     }
 
     #[tokio::test(start_paused = true)]
@@ -26994,6 +27216,8 @@ pub(crate) mod tests {
                 voice_bots: vec![(BOT_ID, BOT)],
                 after_bot: vec![CallInput::Ended {
                     reason: "bye".to_owned(),
+                    code: None,
+                    initiator: None,
                 }],
                 ..Plan::default()
             },
