@@ -5166,6 +5166,39 @@ done
 [ "$reread" = true ] || fail "after reconnecting, siphon-pbx did not read 201's binding back from siphon-sip"
 
 fi
+if step 1 "a phone stays registered across a siphon-sip restart: the registrar is kept in the stack's own Valkey"; then
+# 201 registers afresh, so its binding is well inside its granted interval whatever ran before, and nothing
+# registers it again after this: SIPp has exited.
+register_phone office.test 201 "$password_201" || fail "extension 201 did not register before the restart"
+# The binding is in the stack's Valkey, under this node's prefix, read with the password init-secrets made.
+valkey_keys="$(compose exec -T valkey sh -c 'REDISCLI_AUTH="$(cat /secrets/valkey_password)" \
+  valkey-cli -h "$VALKEY_LISTEN_ADDRESS" -p "$VALKEY_LISTEN_PORT" --scan --pattern "siphon:reg:*"')"
+grep -q "siphon:reg:$SIPHON_PBX_NODE_ID:.*201" <<<"$valkey_keys" ||
+  fail "extension 201's binding is not in the stack's Valkey under this node's prefix: $valkey_keys"
+# Take siphon-pbx's copy away, then restart siphon-sip the way a crash or an upgrade would. 201 is listed
+# again only if siphon-sip came back holding it and siphon-pbx read it on reconnecting: an in-memory
+# registrar comes back empty. Checked absent first, so the deletion is real; the step above is the positive
+# control that the same re-read finds a binding siphon-sip still holds.
+compose exec -T postgres psql -U siphon_pbx -d siphon_pbx -Atc "DELETE FROM extension_registrations" >/dev/null
+[ "$(api_call GET /extensions/registrations | jq -r 'any(.[]; .number == "201")')" = false ] ||
+  fail "extension 201 was still listed after its rows were deleted"
+handshakes="$(logged siphon-pbx "control: handshake complete")"
+whole_reads="$(logged siphon-pbx "read every registration siphon-sip holds")"
+restores="$(logged siphon-sip "restored contacts from Redis backend")"
+docker restart "$(compose ps --quiet siphon-sip)" >/dev/null
+# siphon-sip's own word that it read the bindings back from the store as it started.
+wait_for_logged siphon-sip "restored contacts from Redis backend" $((restores + 1))
+wait_for_logged siphon-pbx "control: handshake complete" $((handshakes + 1))
+wait_for_logged siphon-pbx "read every registration siphon-sip holds" $((whole_reads + 1))
+kept=""
+for _ in $(seq 30); do
+  kept="$(api_call GET /extensions/registrations | jq -r 'any(.[]; .number == "201")')"
+  [ "$kept" = true ] && break
+  sleep 0.5
+done
+[ "$kept" = true ] || fail "extension 201 was not registered after siphon-sip restarted: its registrar forgot it"
+
+fi
 if step 1 "the operator console's System view reads the rendered admin API, and it is the rendered file that says so"; then
 # Read the block back off the volume siphon-sip actually loads, rather than trusting the renderer's own
 # tests: the file is written by init-telephony into a volume only siphon-sip mounts, so the only honest

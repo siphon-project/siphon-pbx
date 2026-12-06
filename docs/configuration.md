@@ -335,27 +335,30 @@ in `.env` it falls back to the default.
 
 ## siphon-sip's registrar store
 
-siphon-pbx itself keeps no state in Redis. These settings move siphon-sip's registrar from its own memory
-into a Redis or Valkey, so a restarted siphon-sip comes back with the phones that were registered on it.
+siphon-pbx itself keeps no state in Redis. siphon-sip keeps its registrar in a Valkey, so a restarted
+siphon-sip comes back with the phones that were registered on it. The telephony stack runs its own (the
+`valkey` service, on the internal address, with a password `init` creates); these settings name a Redis or
+Valkey elsewhere instead.
 Each node keeps its bindings under a prefix of its own (`siphon:reg:<node id>:`), so two nodes on one
 server neither count nor ring each other's phones, and a replacement node finds its bindings only under the
 same `SIPHON_PBX_NODE_ID` (docs/architecture.md, siphon-sip's registrar on Redis or Valkey). All of them are
-read by init-telephony, which renders them into siphon-sip's configuration; with none set, siphon-sip's
-registrar stays in memory, exactly as before.
+read by init-telephony, which renders them into siphon-sip's configuration; with none set, they name the
+stack's own Valkey.
 
 ### `SIPHON_PBX_REDIS_URL`
 Where the registrar is kept: `redis://host:port/db`, `rediss://host:port/db` (TLS),
 `redis+sentinel://sentinel-1:26379,sentinel-2:26379/master/db` or `rediss+sentinel://..` (a Sentinel set,
 which siphon-sip asks for the current master). It must not carry a password (use
 `SIPHON_PBX_REDIS_PASSWORD_FILE`), a query parameter on a Sentinel URL, or `${`. Blank is unset.
-- Default: unset (siphon-sip's registrar in memory). Layers: telephony, redis. Read by: init-telephony. On
-  change: siphon-sip restarts.
+- Default: `redis://<SIPHON_PBX_TELEPHONY_ADDRESS>:<SIPHON_PBX_VALKEY_PORT>/0`, the stack's own Valkey.
+  Layers: telephony, redis. Read by: init-telephony. On change: siphon-sip restarts.
 
 ### `SIPHON_PBX_REDIS_PASSWORD_FILE`
 A file holding the password siphon-sip authenticates to the Redis or Valkey with. init-telephony writes it
 into siphon-sip's configuration, a file only siphon-sip reads. Blank is unset; an empty file stops startup.
-- Default: unset (no password). Layers: telephony, redis. Read by: init-telephony. On change: siphon-sip
-  restarts.
+- Default: `/secrets/valkey_password`, the stack Valkey's password, in the telephony layer; unset (no
+  password) in the redis layer. Set it to nothing for a server elsewhere that takes no password without the
+  redis layer. Layers: telephony, redis. Read by: init-telephony. On change: siphon-sip restarts.
 
 ### `SIPHON_PBX_REDIS_SENTINEL_PASSWORD_FILE`
 A file holding the password of the Sentinels themselves, when it differs from the data nodes'. Only with a
@@ -368,6 +371,12 @@ A PEM file of the CA a `rediss` server's certificate is verified against, for a 
 configuration volume under a name taken from its contents, so a rotated CA restarts siphon-sip onto it.
 Blank is unset.
 - Default: unset. Layers: telephony, redis. Read by: init-telephony. On change: siphon-sip restarts.
+
+### `SIPHON_PBX_VALKEY_PORT`
+The port the stack's own Valkey listens on, on the internal address. Move it when that address and port are
+taken, as on the host network with a Redis already on `127.0.0.1:6379`.
+- Default: `6379`. Layers: telephony, host. Read by: docker compose. On change: Valkey and siphon-sip
+  restart.
 
 ### `SIPHON_PBX_REDIS_SECRETS_DIR`
 The directory on the host that holds the files the three settings above name. The redis layer mounts it

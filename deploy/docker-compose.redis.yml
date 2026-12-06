@@ -1,5 +1,7 @@
-# Redis or Valkey: an opt-in layer that keeps siphon-sip's registrar outside the node, so a node that
-# restarts, or a replacement with the same SIPHON_PBX_NODE_ID, comes back with the phones it held.
+# Redis or Valkey elsewhere: an opt-in layer that keeps siphon-sip's registrar on a server outside this
+# stack, so a replacement node with the same SIPHON_PBX_NODE_ID, on another machine, comes back with the
+# phones the old one held. Without it the registrar is in the telephony stack's own `valkey`, which already
+# keeps the phones across a restart of siphon-sip or of the machine.
 #
 # Add it to the telephony shape, in any position:
 #
@@ -24,12 +26,13 @@
 # CA beside it under a name of its content, so a rotated CA changes the file and siphon-sip is restarted
 # onto it. siphon-pbx itself never connects to Redis.
 #
-# **Without this layer** the registrar is in siphon-sip's memory, exactly as before, and a restart of
-# siphon-sip drops every phone's binding until the phone registers again.
+# The telephony layer defaults SIPHON_PBX_REDIS_PASSWORD_FILE to the stack Valkey's password; this layer
+# puts it back to none, so a server elsewhere is sent only the password it is given here, as before.
 
 services:
   init-telephony:
     environment:
       SIPHON_PBX_REDIS_URL: ${SIPHON_PBX_REDIS_URL:?set SIPHON_PBX_REDIS_URL to the Redis or Valkey siphon-sip keeps its registrar in}
+      SIPHON_PBX_REDIS_PASSWORD_FILE: ${SIPHON_PBX_REDIS_PASSWORD_FILE:-}
     volumes:
       - ${SIPHON_PBX_REDIS_SECRETS_DIR:?set SIPHON_PBX_REDIS_SECRETS_DIR to the directory holding the Redis password and CA files}:${SIPHON_PBX_REDIS_SECRETS_DIR}:ro
