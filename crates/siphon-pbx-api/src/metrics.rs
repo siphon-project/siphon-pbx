@@ -419,6 +419,8 @@ pub async fn render(state: &AppState) -> String {
         }
     }
 
+    cdr_freeze_metrics(&mut out, state).await;
+
     retention_deleted_metrics(&mut out, metrics);
     // Only the leader reports what is stored, so a deployment of several nodes reports it once: every node
     // answers a scrape, and the snapshot is the deployment's, not the node's.
@@ -443,6 +445,50 @@ async fn stored_snapshot(
 
 /// The rows the retention sweep has deleted since this process started, per kind. Rendered whether or not
 /// this process is the leader, so a graph shows zero rather than a gap; only the leader's moves.
+async fn cdr_freeze_metrics(out: &mut String, state: &AppState) {
+    match siphon_pbx_core::cdr_freeze::depth(&state.database).await {
+        Ok(depth) => {
+            metric(
+                out,
+                "siphon_pbx_cdr_freeze_queue",
+                "gauge",
+                "Calls whose call detail record is waiting to be frozen, the settle window after a call included.",
+                depth.queued,
+            );
+            metric(
+                out,
+                "siphon_pbx_cdr_freeze_due",
+                "gauge",
+                "Calls whose call detail record should have been frozen by now. Stays above zero when the freeze is failing or behind; alert on it.",
+                depth.due,
+            );
+        }
+        Err(error) => tracing::warn!(%error, "metrics could not read the CDR freeze queue"),
+    }
+    let frozen = siphon_pbx_core::cdr_freeze::counters();
+    metric(
+        out,
+        "siphon_pbx_cdr_frozen_total",
+        "counter",
+        "Call detail records this process froze.",
+        frozen.frozen,
+    );
+    metric(
+        out,
+        "siphon_pbx_cdr_dropped_total",
+        "counter",
+        "Queue entries this process dropped because their call was no longer in the history, so no record exists for them.",
+        frozen.dropped,
+    );
+    metric(
+        out,
+        "siphon_pbx_cdr_freeze_failures_total",
+        "counter",
+        "Attempts to freeze a call detail record that failed and were put back for a later try.",
+        frozen.failed,
+    );
+}
+
 fn retention_deleted_metrics(out: &mut String, metrics: &Metrics) {
     labelled(
         out,

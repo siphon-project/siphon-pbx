@@ -27,6 +27,8 @@ pub mod call_recordings;
 pub mod calls;
 pub mod capture;
 pub mod cbor;
+pub mod cdr;
+pub mod cdr_freeze;
 pub mod cluster_hop;
 pub mod cluster_request;
 pub mod config;

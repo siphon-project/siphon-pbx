@@ -55,6 +55,7 @@ describe("the operator's policy form", () => {
     expect(Object.keys(drafts).sort()).toEqual([
       "audit_log",
       "call_history",
+      "cdrs",
       "delivery_outboxes",
       "recordings",
       "sip_traces",

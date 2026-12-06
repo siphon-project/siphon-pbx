@@ -8,7 +8,7 @@
 //! **Per organisation**, because the window is one: each organisation's rows are deleted by its own window,
 //! and an organisation under legal hold is not visited at all. A call under hold keeps its recording whatever
 //! the window says. The kinds this release sweeps are recorded audio, finished recording uploads, SIP
-//! traces, transcripts, voicemail, the call history itself and the audit log; [`crate::retention::Kind::is_swept`] is the list, and each step answers [`Swept`] so the sweep can
+//! traces, transcripts, voicemail, the call history itself, the call detail records and the audit log; [`crate::retention::Kind::is_swept`] is the list, and each step answers [`Swept`] so the sweep can
 //! say what it did.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,6 +34,8 @@ const OUTBOX_BATCH: i64 = 500;
 const TRANSCRIPT_BATCH: i64 = 500;
 /// How many calls one batch deletes, each with its legs, transcript and finished upload.
 const CALL_BATCH: i64 = 500;
+/// How many call detail records one batch deletes. A record is small.
+const CDR_BATCH: i64 = 1000;
 /// How many audit rows one batch deletes. A row is small.
 const AUDIT_BATCH: i64 = 5000;
 /// How many voicemail messages one batch deletes. Each carries its audio.
@@ -238,6 +240,10 @@ pub async fn transcripts(
 /// is the recordings step's to delete by its own window, which runs first, and a batch limit can leave a part
 /// behind. Taking the call with it would drop audio that step has not accounted for, and a queued upload that
 /// has not been sent. The next sweep takes the call once nothing hangs on it.
+///
+/// **A call whose CDR is still queued is skipped as well**: the record is made from the call, and a call deleted
+/// first would leave it nothing to be made from. A frozen CDR needs no call, which is the point of it
+/// ([`cdrs`] has its own window).
 pub async fn call_history(
     database: &Database,
     registration: &Registration,
@@ -256,6 +262,7 @@ pub async fn call_history(
                AND NOT EXISTS (SELECT 1 FROM recording_upload_outbox
                                WHERE recording_upload_outbox.call_id = calls.id
                                  AND recording_upload_outbox.state IN ('awaiting_recordings', 'due'))
+               AND NOT EXISTS (SELECT 1 FROM cdr_outbox WHERE cdr_outbox.call_id = calls.id)
              ORDER BY ended_at
              LIMIT $3
          ), gone AS (
@@ -264,6 +271,36 @@ pub async fn call_history(
          SELECT count(*)::bigint, 0::bigint FROM gone",
         &[&tenant.as_str(), &time::system_time(cutoff), &CALL_BATCH],
         CALL_BATCH,
+    )
+    .await
+}
+
+/// Delete `tenant`'s call detail records that ended before `cutoff`. Not one of a call held, nor any of a held
+/// organisation's. The call history does not need them and they do not need it: a record stands alone.
+pub async fn cdrs(
+    database: &Database,
+    registration: &Registration,
+    tenant: &TenantId,
+    cutoff: jiff::Timestamp,
+) -> Result<Option<(u64, u64)>> {
+    in_batches(
+        database,
+        registration,
+        "WITH doomed AS (
+             SELECT seq FROM cdrs
+             WHERE tenant_id = $1::text::uuid AND ended_at < $2
+               AND NOT EXISTS (SELECT 1 FROM tenants
+                               WHERE tenants.id = cdrs.tenant_id AND tenants.legal_hold_at IS NOT NULL)
+               AND NOT EXISTS (SELECT 1 FROM calls
+                               WHERE calls.id = cdrs.call_id AND calls.legal_hold_at IS NOT NULL)
+             ORDER BY ended_at
+             LIMIT $3
+         ), gone AS (
+             DELETE FROM cdrs USING doomed WHERE cdrs.seq = doomed.seq RETURNING pg_column_size(cdrs.record) AS bytes
+         )
+         SELECT count(*)::bigint, coalesce(sum(bytes), 0)::bigint FROM gone",
+        &[&tenant.as_str(), &time::system_time(cutoff), &CDR_BATCH],
+        CDR_BATCH,
     )
     .await
 }
@@ -561,6 +598,16 @@ pub async fn run(
                 bytes,
             }),
             None => return Ok(Some(swept)),
+        }
+        if let Retention::Days { days, .. } = resolved[&Kind::Cdrs] {
+            match cdrs(database, registration, &organisation.id, before(now, days)).await? {
+                Some((rows, bytes)) => swept.push(Swept {
+                    kind: Kind::Cdrs,
+                    rows,
+                    bytes,
+                }),
+                None => return Ok(Some(swept)),
+            }
         }
         // After everything that hangs on a call, so what the call history finds is what is left of it.
         if let Retention::Days { days, .. } = resolved[&Kind::CallHistory] {

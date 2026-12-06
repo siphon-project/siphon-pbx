@@ -16,6 +16,7 @@ use serde::Serialize;
 use siphon_pbx_flow::executor::{BotReport, Outcome, TraceEntry, VoiceBotVisit};
 use siphon_pbx_flow::ids::ExtensionId;
 use siphon_pbx_flow::model::FlowDirection;
+use tokio_postgres::GenericClient;
 
 use crate::access::{Viewer, missed_call, visible_call, visible_leg};
 use crate::db::Database;
@@ -813,6 +814,9 @@ async fn insert_row(
     // organisation that has no receiver.
     crate::recording_upload::enqueue(&transaction, &id, row.tenant, row.details.recorded_parts)
         .await?;
+    // The same transaction again: a call that is written is a call that gets its CDR, and one that is not
+    // written gets none.
+    crate::cdr::enqueue(&transaction, &id, row.tenant, row.ended_at).await?;
     transaction.commit().await?;
     Ok(id)
 }
@@ -1000,7 +1004,7 @@ pub async fn list(
         )
         .await?;
     let calls = rows.iter().map(from_row).collect::<Result<Vec<Call>>>()?;
-    with_legs(&connection, viewer, calls).await
+    with_legs(&*connection, viewer, calls).await
 }
 
 /// The calls carrying this SIP Call-ID that `viewer` may see, oldest first. A Call-ID names one call in
@@ -1025,7 +1029,7 @@ pub async fn by_sip_call_id(
         )
         .await?;
     let calls = rows.iter().map(from_row).collect::<Result<Vec<Call>>>()?;
-    with_legs(&connection, viewer, calls).await
+    with_legs(&*connection, viewer, calls).await
 }
 
 /// The calls `viewer` may see that were placed on behalf of the call `root` (their `linked_call_id` is it), oldest
@@ -1052,7 +1056,7 @@ pub async fn linked_to(database: &Database, viewer: &Viewer, root: &str) -> Resu
         )
         .await?;
     let calls = rows.iter().map(from_row).collect::<Result<Vec<Call>>>()?;
-    with_legs(&connection, viewer, calls).await
+    with_legs(&*connection, viewer, calls).await
 }
 
 /// The call `id` of `tenant` that the API token `token` placed, once it is over.
@@ -1084,11 +1088,48 @@ pub async fn placed_by(
         )
         .await?;
     let calls = rows.iter().map(from_row).collect::<Result<Vec<Call>>>()?;
-    with_legs(&connection, &Viewer::Everything(tenant.clone()), calls)
+    with_legs(&*connection, &Viewer::Everything(tenant.clone()), calls)
         .await?
         .into_iter()
         .next()
         .ok_or(Error::NotFound("call"))
+}
+
+/// The call `id` of `tenant` as the CDR is built from it: the whole call with its legs, whatever its viewer
+/// would be allowed to see, and the node that owned it. `None` when the call is gone.
+pub(crate) async fn for_cdr(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+    id: &str,
+) -> Result<Option<(Call, Option<String>)>> {
+    if !is_uuid(id) {
+        return Ok(None);
+    }
+    let sql = format!(
+        "{}
+         WHERE calls.tenant_id = $1::text::uuid AND calls.id = $3::text::uuid",
+        select_calls(2)
+    );
+    let member: Option<&str> = None;
+    let rows = client
+        .query(sql.as_str(), &[&tenant.as_str(), &member, &id])
+        .await?;
+    let calls = rows.iter().map(from_row).collect::<Result<Vec<Call>>>()?;
+    let Some(call) = with_legs(client, &Viewer::Everything(tenant.clone()), calls)
+        .await?
+        .into_iter()
+        .next()
+    else {
+        return Ok(None);
+    };
+    let node: Option<String> = client
+        .query_one(
+            "SELECT node_id FROM calls WHERE id = $1::text::uuid",
+            &[&id],
+        )
+        .await?
+        .get(0);
+    Ok(Some((call, node)))
 }
 
 /// Fill in each call's legs, in one query for the whole page of calls.
@@ -1096,7 +1137,7 @@ pub async fn placed_by(
 /// One query rather than one per call: the call log lists up to five hundred at a time and most of them
 /// placed no leg at all. A member is given only the legs that rang their own extensions.
 async fn with_legs(
-    connection: &crate::db::Connection,
+    connection: &impl GenericClient,
     viewer: &Viewer,
     mut calls: Vec<Call>,
 ) -> Result<Vec<Call>> {

@@ -2770,6 +2770,52 @@ with a report, and its last line names the fields or the reason. A file siphon-s
 `apply-telephony` and leaves siphon-sip running on what it read before, rather than restarting it onto a file
 it would not start on.
 
+## Call detail records
+
+Every call that is written to the history also gets **one frozen record** in its own table (`cdrs`,
+migration 0136), the shape a billing or mediation system reads: `siphon_pbx_core::cdr`. The call row is a working
+record (hop legs land on it afterwards, a hold or the retention sweep can change or remove it); the CDR is a
+snapshot that is never updated and is kept by its own retention window.
+
+- **One pure function makes it.** `cdr::build(cdr_id, call, recordings, organisation, node)` has no I/O and no
+  clock, so the record is the same wherever it is read. Its JSON is `version: 1` with `cdr_id`, `call_id`,
+  `linked_call_id`, `sip_call_id`, `organisation {id, external_ref, name}`, `direction`, `dialled_number`,
+  `caller {number, name, withheld, extension}`, `callee {number, extension}`, `trunk {id, name}`, `started_at`,
+  `answered_at`, `ended_at`, `duration_ms`, `billable_ms`, `disposition`, `hangup {by, sip_code, reason}`,
+  `handled_by {kind, id, name}`, `flow {id, version, last_step}`, `legs`, `recordings [{id}]` and `node`. Absent
+  facts are `null`, never left out.
+- **Time.** `duration_ms` is `ended_at - started_at`; `billable_ms` is `ended_at - answered_at`, 0 for a call never
+  answered. "Answered" is when the PBX answered the caller, a phone, a bot or a voicemail greeting alike. A leg's
+  own end in the call history is the moment its outcome was reported, which for an answered leg is the answer, so
+  an answered `ring`, `dial` or `transfer` leg is billed from that answer to the **call's** end. A `consult` leg
+  is part of the call it is on and is not billed on its own (0).
+- **Disposition** is `answered` when the caller was answered; otherwise the first of: `cancelled` (the caller
+  hung up and the PBX had sent no final response), then by the final status the PBX sent, the status a refusal or
+  a relayed carrier answer carries, or siphon-sip's own: 486/600 `busy`, 408/480 `no_answer`, 487 `cancelled`
+  when the caller ended it and `no_answer` after a ring timeout; with no status at all, every leg refused 486/600
+  is `busy` and a leg that rang out is `no_answer`; anything else is `failed`. `handled_by.kind` is `voicemail`,
+  `voice_bot`, `external` (left through a trunk), `extension`, `ring_group`, `queue` or `flow` (the flow itself
+  ended the call: a refusal, an error, an announcement); for an unanswered call it is the block the call was last
+  in. The rules and their order are documented on `cdr::disposition` and `cdr::handled_by`, and each is a row of
+  a table test.
+- **Freezing.** The transaction that writes a call also writes a `cdr_outbox` row (migration 0137) due 15 seconds
+  after the call ended: legs another node appends for a signed hop and the callback a voice bot places for the
+  caller land first. `cdr_freeze::Worker` runs on every node, takes a due row with `FOR UPDATE SKIP LOCKED`,
+  builds the record and inserts it (`ON CONFLICT (call_id) DO NOTHING`) and deletes the row in one transaction.
+  A row that fails is logged, backed off and tried again (it never blocks the rows behind it); one whose call is
+  gone is dropped with an error and counted. `/metrics` shows the queue (`siphon_pbx_cdr_freeze_queue`,
+  `siphon_pbx_cdr_freeze_due`) and `siphon_pbx_cdr_frozen_total`, `siphon_pbx_cdr_dropped_total`,
+  `siphon_pbx_cdr_freeze_failures_total`.
+- **Reading in order without skipping.** `cdrs` has an identity `seq` and the writing transaction's `xid`
+  (`pg_current_xact_id()`). Identity values become visible in commit order, so a cursor on `seq` alone could pass a
+  row a slower transaction commits later. `cdr::page` reads `WHERE (xid, seq) > cursor AND xid <
+  pg_snapshot_xmin(pg_current_snapshot()) ORDER BY xid, seq`: a row from a transaction still running is never
+  behind a cursor already handed out. The cursor is base64url of `<xid>.<seq>`. The HTTP routes that expose this
+  come later.
+- **Retention.** The kind `cdrs` (migration 0138) is kept for ever unless the operator sets a rule, which is then
+  by the call's end time and leaves a record of a held call or organisation alone. It is independent of the call
+  history: the history sweep neither needs a record nor deletes a call whose record is still queued.
+
 ## Delivering recorded calls
 
 After a call that **recorded something** has ended and every part of its recording is imported, siphon-pbx

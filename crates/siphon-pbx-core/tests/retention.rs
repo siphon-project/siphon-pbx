@@ -209,6 +209,21 @@ async fn sweep(world: &World) -> Vec<Swept> {
 }
 
 async fn sweep_telling(world: &World, notifier: Option<&Notifier>) -> Vec<Swept> {
+    // The call history's sweep leaves a call whose CDR is still queued (the tests of that are in cdr.rs), so
+    // what these tests are about is not hidden behind the settle window: freeze every queued record first.
+    world
+        .test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .execute("UPDATE cdr_outbox SET due_at = now()", &[])
+        .await
+        .expect("make the records due");
+    siphon_pbx_core::cdr_freeze::Worker::new(world.test.database.clone())
+        .freeze_due()
+        .await
+        .expect("freeze the records");
     retention_sweep::run(
         &world.test.database,
         &world.node,

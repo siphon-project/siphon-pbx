@@ -47,10 +47,13 @@ pub enum Kind {
     SipTraces,
     AuditLog,
     DeliveryOutboxes,
+    /// The frozen call detail records ([`crate::cdr`]): a billing record, so kept for ever until a rule says
+    /// otherwise, and not cut short by the call history's window.
+    Cdrs,
 }
 
 impl Kind {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::CallHistory,
         Self::Recordings,
         Self::Transcripts,
@@ -59,6 +62,7 @@ impl Kind {
         Self::SipTraces,
         Self::AuditLog,
         Self::DeliveryOutboxes,
+        Self::Cdrs,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -71,6 +75,7 @@ impl Kind {
             Self::SipTraces => "sip_traces",
             Self::AuditLog => "audit_log",
             Self::DeliveryOutboxes => "delivery_outboxes",
+            Self::Cdrs => "cdrs",
         }
     }
 
@@ -89,6 +94,7 @@ impl Kind {
                 | Self::AuditLog
                 | Self::SipTraces
                 | Self::DeliveryOutboxes
+                | Self::Cdrs
                 | Self::VoicemailHeard
                 | Self::VoicemailUnheard
         )

@@ -20,6 +20,7 @@ const LABELS: Record<RetentionKind, string> = {
   sip_traces: "SIP traces",
   audit_log: "Audit log",
   delivery_outboxes: "Finished recording uploads",
+  cdrs: "Call detail records",
 };
 
 export function kindLabel(kind: RetentionKind): string {
