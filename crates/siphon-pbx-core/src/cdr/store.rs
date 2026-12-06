@@ -149,15 +149,62 @@ pub const MAX_PAGE: i64 = 1000;
 /// **Nothing is skipped, because rows are only added by [`insert`]**, which serialises the inserts so that
 /// `seq` order is commit order: once a record is visible, every record with a lower `seq` is too. A cursor
 /// is therefore just the last `seq` read, and a read needs no knowledge of what else is running on the
-/// database server. (Descending order, for a reader that wants the newest first, is `seq < cursor` with the
-/// order reversed.)
+/// database server.
 pub async fn page(
     database: &Database,
     scope: Scope<'_>,
     cursor: Option<&Cursor>,
     limit: i64,
 ) -> Result<Page> {
+    page_in(database, scope, Order::Oldest, cursor, limit).await
+}
+
+/// Which way a read walks the records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Order {
+    /// Oldest first, in the order the records became visible: what a poller carries on from.
+    #[default]
+    Oldest,
+    /// Newest first, for a list a person reads: the records **before** `cursor`, from the newest visible
+    /// when there is none. `more` false then means the first record is behind it.
+    Newest,
+}
+
+impl Order {
+    /// `oldest` or `newest`, as the pull routes spell it.
+    pub fn parse(text: &str) -> Result<Self> {
+        match text {
+            "oldest" => Ok(Self::Oldest),
+            "newest" => Ok(Self::Newest),
+            other => Err(Error::Invalid(format!(
+                "{other:?} is not an order: use oldest or newest"
+            ))),
+        }
+    }
+}
+
+/// [`page`] in either direction. Newest first reads the records strictly before `cursor` (`seq < cursor`,
+/// highest first), which skips nothing either for the same reason: `seq` order is commit order.
+pub async fn page_in(
+    database: &Database,
+    scope: Scope<'_>,
+    order: Order,
+    cursor: Option<&Cursor>,
+    limit: i64,
+) -> Result<Page> {
     let limit = limit.clamp(1, MAX_PAGE);
+    let (comparison, direction) = match order {
+        Order::Oldest => (">", "ASC"),
+        Order::Newest => ("<", "DESC"),
+    };
+    let query = format!(
+        "SELECT seq, tenant_id::text, record::text
+         FROM cdrs
+         WHERE ($1::text IS NULL OR tenant_id = $1::text::uuid)
+           AND ($2::bigint IS NULL OR seq {comparison} $2)
+         ORDER BY seq {direction}
+         LIMIT $3"
+    );
     let after = cursor.map(Cursor::seq);
     let tenant = match scope {
         Scope::Tenant(tenant) => Some(tenant.as_str().to_owned()),
@@ -165,15 +212,7 @@ pub async fn page(
     };
     let connection = database.get().await?;
     let rows = connection
-        .query(
-            "SELECT seq, tenant_id::text, record::text
-             FROM cdrs
-             WHERE ($1::text IS NULL OR tenant_id = $1::text::uuid)
-               AND ($2::bigint IS NULL OR seq > $2)
-             ORDER BY seq
-             LIMIT $3",
-            &[&tenant, &after, &(limit + 1)],
-        )
+        .query(&query, &[&tenant, &after, &(limit + 1)])
         .await?;
     let more = i64::try_from(rows.len()).is_ok_and(|rows| rows > limit);
     let mut records = Vec::new();

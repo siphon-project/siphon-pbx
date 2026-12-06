@@ -86,6 +86,7 @@ const NAVIGATION: NavSection[] = [
     label: "Overview",
     entries: [
       { to: "/calls", label: "Calls", icon: "pulse", needs: "everyone", widenedBy: "calls" },
+      { to: "/call-records", label: "Call records", icon: "transcript", needs: "calls" },
       { to: "/recordings", label: "Recordings", icon: "record", needs: "everyone", widenedBy: "recordings" },
     ],
   },
@@ -122,6 +123,7 @@ const NAVIGATION: NavSection[] = [
       { to: "/transcription", label: "Transcription", icon: "speaker", needs: "data_sharing" },
       { to: "/translator", label: "Translator", icon: "speech", needs: "data_sharing" },
       { to: "/recording-delivery", label: "Recording delivery", icon: "record", needs: "data_sharing" },
+      { to: "/cdr-delivery", label: "CDR delivery", icon: "transcript", needs: "data_sharing" },
       { to: "/tokens", label: "API tokens", icon: "shield", needs: "administrator" },
       { to: "/settings", label: "Settings", icon: "settings", needs: "settings" },
     ],

@@ -21,6 +21,8 @@ import { Organisations } from "./Organisations";
 import { SystemPage } from "./System";
 import { OperatorTokens } from "./Tokens";
 import { RecordingDeliveryPage } from "./RecordingDelivery";
+import { OperatorCallRecords } from "./CallRecords";
+import { CdrDeliveryPage } from "./CdrDelivery";
 import { RetentionPage } from "./Retention";
 import { StoragePage } from "./Storage";
 import { AnnouncementEndpointPage } from "./AnnouncementEndpoint";
@@ -37,6 +39,8 @@ const SECTIONS: { to: string; label: string; icon: IconName }[] = [
   { to: "/translator", label: "Translator", icon: "speech" },
   { to: "/announcement-endpoint", label: "Announcement endpoint", icon: "speaker" },
   { to: "/recording-delivery", label: "Recording delivery", icon: "record" },
+  { to: "/call-records", label: "Call records", icon: "transcript" },
+  { to: "/cdr-delivery", label: "CDR delivery", icon: "transcript" },
   { to: "/retention", label: "Retention", icon: "clock" },
   { to: "/storage", label: "Storage", icon: "queue" },
   { to: "/branding", label: "Branding", icon: "palette" },
@@ -75,6 +79,8 @@ export function Console({
   else if (path.startsWith("/translator")) page = <TranslatorPage />;
   else if (path.startsWith("/announcement-endpoint")) page = <AnnouncementEndpointPage />;
   else if (path.startsWith("/recording-delivery")) page = <RecordingDeliveryPage />;
+  else if (path.startsWith("/call-records")) page = <OperatorCallRecords />;
+  else if (path.startsWith("/cdr-delivery")) page = <CdrDeliveryPage />;
   else if (path.startsWith("/retention")) page = <RetentionPage />;
   else if (path.startsWith("/storage")) page = <StoragePage />;
   else if (path.startsWith("/branding")) page = <BrandingPage release={release} />;

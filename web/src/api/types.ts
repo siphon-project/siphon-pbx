@@ -3169,6 +3169,131 @@ export interface RecordingUpload {
   audio_kept: boolean;
 }
 
+// ── Call detail records ─────────────────────────────────────────────────────────────────────────────
+
+/** How a call came out, derived once when the record is frozen. */
+export type CdrDisposition = "answered" | "no_answer" | "busy" | "failed" | "cancelled";
+
+/** Null for a recording session another PBX sent, whose direction is not known. */
+export type CdrDirection = "inbound" | "outbound" | "internal" | null;
+
+/** Who ended the call; null when it is not known. */
+export type CdrHangupBy = "caller" | "bridged_party" | "bot" | "flow" | "transfer" | null;
+
+export type CdrHandlerKind = "voice_bot" | "extension" | "ring_group" | "queue" | "voicemail" | "external" | "flow";
+
+export type CdrLegKind = "ring" | "dial" | "transfer" | "consult";
+
+/** One attempt to reach someone, as the record keeps it. */
+export interface CdrLeg {
+  position: number;
+  kind: CdrLegKind;
+  from: string;
+  to: string;
+  extension: string | null;
+  started_at: string;
+  answered_at: string | null;
+  ended_at: string | null;
+  billable_ms: number;
+  disposition: CdrDisposition;
+  sip_code: number | null;
+}
+
+/** One frozen call detail record (`version` 1; the published schema is docs/schemas/cdr-v1.schema.json). */
+export interface Cdr {
+  version: 1;
+  cdr_id: string;
+  /** The call's own id, which the call log opens it by while the call still exists. */
+  call_id: string;
+  linked_call_id: string | null;
+  sip_call_id: string;
+  organisation: { id: string; external_ref: string | null; name: string };
+  direction: CdrDirection;
+  dialled_number: string;
+  caller: { number: string; name: string; withheld: boolean | null; extension: string | null };
+  callee: { number: string; extension: string | null };
+  trunk: { id: string; name: string | null } | null;
+  started_at: string;
+  answered_at: string | null;
+  ended_at: string;
+  duration_ms: number;
+  billable_ms: number;
+  disposition: CdrDisposition;
+  hangup: { by: CdrHangupBy; sip_code: number | null; reason: string | null };
+  handled_by: { kind: CdrHandlerKind; id: string | null; name: string | null };
+  flow: { id: string; version: number; last_step: string | null } | null;
+  legs: CdrLeg[];
+  recordings: { id: string }[];
+  node: string | null;
+}
+
+/** A page of records. `next_cursor` is opaque: it is passed back unchanged to carry on. `more` is true when
+ *  the page stopped at its limit with records behind it. */
+export interface CdrPage {
+  cdrs: Cdr[];
+  next_cursor: string | null;
+  more: boolean;
+}
+
+/** Which way a pull walks: `newest` is the console's list, `oldest` what a poller carries on from. */
+export type CdrOrder = "oldest" | "newest";
+
+/** Where a record's delivery is. */
+export type CdrDeliveryState = "due" | "delivered" | "dead";
+
+/** Which receiver a record is sent to. */
+export type CdrReceiver = "deployment" | "organisation";
+
+/** One record's delivery to one receiver. */
+export interface CdrDelivery {
+  id: number;
+  cdr_id: string | null;
+  call_id: string;
+  organisation_id: string;
+  receiver: CdrReceiver;
+  state: CdrDeliveryState;
+  attempts: number;
+  next_attempt_at: string;
+  last_error: string | null;
+  last_status: number | null;
+  queued_at: string;
+  delivered_at: string | null;
+}
+
+/** The operator's CDR receiver, which gets every organisation's records. Neither secret is in it. */
+export type DeploymentCdrDelivery = DeploymentRecordingDelivery;
+export type DeploymentCdrDeliverySettings = DeploymentRecordingDeliverySettings;
+/** An organisation's own CDR receiver. Neither secret is in it. */
+export type OwnCdrDelivery = OwnRecordingDelivery;
+export type CdrDeliverySettings = RecordingDeliverySettings;
+
+export interface CdrDeliveryRead {
+  own: OwnCdrDelivery | null;
+  /** The operator's say: false while organisations may not set a receiver of their own. */
+  organisations_may_set_their_own: boolean;
+  /** Whether the organisation's own receiver is being sent to now: set, enabled and allowed. */
+  own_in_use: boolean;
+  /** Where the operator's receiver is, when there is one. It gets this organisation's records as well. */
+  deployment_url: string | null;
+}
+
+/** Which deliveries a list shows. `before` is the `id` of the last delivery of the page before. */
+export interface CdrDeliveryQuery {
+  state?: CdrDeliveryState;
+  limit?: number;
+  before?: number;
+  /** The operator's list only. */
+  organisation?: string;
+}
+
+/** Where a bulk resend starts: at least one of `cursor` and `since`. */
+export interface CdrResendFrom {
+  receiver: CdrReceiver;
+  cursor?: string;
+  /** An RFC 3339 time: every record that ended at or after it. */
+  since?: string;
+}
+
 /** What the deployment keeps for a bounded time. A kind is only accepted once a sweep enforces it (`swept`). */
 export type RetentionKind =
   | "call_history"

@@ -415,6 +415,72 @@ async fn the_cursor_returns_every_record_once_in_order_and_a_scope_only_its_own(
     world.test.finish().await.expect("cleanup");
 }
 
+#[tokio::test]
+async fn reading_newest_first_tiles_the_same_records_in_reverse_and_ends_at_the_first() {
+    let world = set_up().await;
+    for name in ["a", "b", "c", "d", "e"] {
+        a_call(&world, &world.first, name, Duration::from_secs(60)).await;
+    }
+    assert_eq!(freeze(&world).await.frozen, 5);
+    let oldest_first = cdr::page(&world.test.database, Scope::All, None, 100)
+        .await
+        .expect("page")
+        .records;
+    let expected: Vec<_> = oldest_first
+        .iter()
+        .rev()
+        .map(|stored| stored.record["call_id"].clone())
+        .collect();
+
+    // Two at a time from the newest: no repeat, no gap, the whole list backwards, and the last page says so.
+    let mut seen = Vec::new();
+    let mut cursor = None;
+    let mut pages = 0;
+    loop {
+        let page = cdr::page_in(
+            &world.test.database,
+            Scope::All,
+            cdr::Order::Newest,
+            cursor.as_ref(),
+            2,
+        )
+        .await
+        .expect("page");
+        pages += 1;
+        seen.extend(
+            page.records
+                .iter()
+                .map(|stored| stored.record["call_id"].clone()),
+        );
+        cursor = page.records.last().map(|stored| stored.cursor);
+        if !page.more {
+            break;
+        }
+        assert!(pages < 10);
+    }
+    assert_eq!(pages, 3);
+    assert_eq!(seen, expected);
+
+    // Past the first record there is nothing, and the positive control: oldest first from that cursor still
+    // reads the others, so the emptiness is the direction and not a broken cursor.
+    let past = cdr::page_in(
+        &world.test.database,
+        Scope::All,
+        cdr::Order::Newest,
+        cursor.as_ref(),
+        2,
+    )
+    .await
+    .expect("page");
+    assert!(past.records.is_empty() && !past.more);
+    let forward = cdr::page(&world.test.database, Scope::All, cursor.as_ref(), 10)
+        .await
+        .expect("page");
+    assert_eq!(forward.records.len(), 4);
+    assert!(cdr::Order::parse("sideways").is_err());
+    world.test.finish().await.expect("cleanup");
+}
+
 /// Two freezes at once: the second cannot take its `seq` until the first has committed, so `seq` order is commit
 /// order and a cursor on the highest `seq` read can never have an open transaction behind it. The control is
 /// that the second goes through the moment the first commits, and a read straight after a freeze commit holds

@@ -168,6 +168,14 @@ import type {
   VoiceBotMediaDescription,
   AudioSettingDescription,
   VoiceBotSettings,
+  CdrDelivery,
+  CdrDeliveryQuery,
+  CdrDeliveryRead,
+  CdrDeliverySettings,
+  CdrPage,
+  CdrResendFrom,
+  DeploymentCdrDelivery,
+  DeploymentCdrDeliverySettings,
   DeploymentRecordingDelivery,
   DeploymentRecordingDeliverySettings,
   DeploymentVoiceBot,
@@ -273,6 +281,17 @@ const post = <T>(path: string, body?: unknown) => request<T>("POST", path, { bod
 const put = <T>(path: string, body?: unknown) => request<T>("PUT", path, { body });
 const remove = (path: string) => request<null>("DELETE", path);
 const segment = encodeURIComponent;
+
+/** The query string of a delivery list: only what is given. */
+export function cdrDeliveryQuery(query: CdrDeliveryQuery): string {
+  const parts = new URLSearchParams();
+  if (query.state) parts.set("state", query.state);
+  if (query.limit !== undefined) parts.set("limit", String(query.limit));
+  if (query.before !== undefined) parts.set("before", String(query.before));
+  if (query.organisation) parts.set("organisation", query.organisation);
+  const text = parts.toString();
+  return text === "" ? "" : `?${text}`;
+}
 
 /** Two-step sign-in for the account the session under `prefix` is signed in as. A wrong code or password
  *  is a 403, so the page stays signed in. */
@@ -744,6 +763,25 @@ export const api = {
         post<DeploymentAnnouncementEndpointWritten>("/operator/announcement-endpoint/signing-secret"),
       remove: () => remove("/operator/announcement-endpoint"),
     },
+    /** The receiver every organisation's call detail records are sent to. Its token goes in and never comes
+     *  back out; the signing secret comes back once, when it is made or rotated. */
+    cdrDelivery: {
+      get: () => get<DeploymentCdrDelivery>("/operator/cdr-delivery"),
+      set: (settings: DeploymentCdrDeliverySettings) =>
+        put<RecordingDeliveryWritten<DeploymentCdrDelivery>>("/operator/cdr-delivery", settings),
+      rotate: () => post<RecordingDeliveryWritten<DeploymentCdrDelivery>>("/operator/cdr-delivery/signing-secret"),
+      remove: () => remove("/operator/cdr-delivery"),
+      /** Every receiver's deliveries, newest first. */
+      deliveries: (query: CdrDeliveryQuery = {}) => get<CdrDelivery[]>(`/operator/cdr-deliveries${cdrDeliveryQuery(query)}`),
+      /** Send one delivery again; refused (409) while it is still queued. */
+      resend: (id: number) => post<null>(`/operator/cdr-deliveries/${id}/resend`),
+      /** Queue every record from a point on for a receiver again; answers how many deliveries were queued. */
+      resendFrom: (from: CdrResendFrom) => post<{ queued: number }>("/operator/cdr-deliveries/resend-from", from),
+    },
+    /** Every organisation's call detail records, or one's. */
+    cdrs: {
+      list: (query: string) => get<CdrPage>(`/operator/cdrs${query}`),
+    },
     /** The receiver every organisation's recorded calls are sent to. Its token goes in and never comes back
      *  out; the signing secret comes back once, when it is made or rotated. */
     recordingDelivery: {
@@ -952,6 +990,20 @@ export const api = {
 
   /** Where the organisation's recorded calls are sent, with the same secrecy as the operator's, and the
    *  uploads waiting or done: a dead one is kept and can be sent again. */
+  /** Call detail records, pulled by cursor. */
+  cdrs: {
+    list: (query: string) => get<CdrPage>(`/cdrs${query}`),
+  },
+  /** Where the organisation's call detail records are sent, and the deliveries waiting or done. */
+  cdrDelivery: {
+    get: () => get<CdrDeliveryRead>("/cdr-delivery"),
+    set: (settings: CdrDeliverySettings) =>
+      put<RecordingDeliveryWritten<CdrDeliveryRead>>("/cdr-delivery", settings),
+    rotate: () => post<RecordingDeliveryWritten<CdrDeliveryRead>>("/cdr-delivery/signing-secret"),
+    remove: () => remove("/cdr-delivery"),
+    deliveries: (query: CdrDeliveryQuery = {}) => get<CdrDelivery[]>(`/cdr-deliveries${cdrDeliveryQuery(query)}`),
+    resend: (id: number) => post<null>(`/cdr-deliveries/${id}/resend`),
+  },
   recordingDelivery: {
     get: () => get<RecordingDeliveryRead>("/recording-delivery"),
     set: (settings: RecordingDeliverySettings) =>

@@ -130,6 +130,10 @@ curl -s -H "Authorization: Bearer $TOKEN" \
 - **An empty page gives back the cursor you sent** as `next_cursor`, so a poller can always resume from the last
   value it stored. `next_cursor` is null only when you sent none and there is no record yet.
 - Records come oldest first, in the order they were stored. Responses carry `Cache-Control: no-store`.
+- **`order=newest`** walks the other way, for a list a person reads: the first page is the newest records, and
+  `next_cursor` carries on to the **older** ones. `more` false then means the first record ever made is behind
+  you, which is the end for good. The same cursor format, the same guarantee that nothing is skipped; `order` is
+  `oldest` (the default) or `newest`, and anything else is `422`.
 
 ### Reconciling a webhook with a pull
 
@@ -139,3 +143,42 @@ and **dedupe on `cdr_id`**: a record you already have is the same record, byte f
 `cdr_id` the pull returns and the webhook never delivered is a delivery you missed; the operator can queue it
 again with `POST /api/v1/operator/cdr-deliveries/resend-from`. Store the last `next_cursor` only after the page it
 came with is safely written.
+
+## In the console
+
+Both consoles show the records and where they are sent. The console uses the same public routes as above.
+
+**Call records** (an organisation's console, under Overview, for an administrator and for a member whose groups
+grant the calls section) lists the organisation's records, newest first, a hundred at a time, with "Show older
+records" to walk back. A row shows when the call started, its direction, caller, dialled number, who handled
+it, how it ended (answered, no answer and busy, failed, cancelled), its length and billable time, and the
+trunk. Opening a row shows the times, who hung up and with which SIP code, the flow's last step, each leg and
+a link to the call in the call log while the call is still there (retention removes calls, a record outlives
+them).
+
+The API has no filters, so the date, outcome and direction controls **narrow the records already loaded** and
+say so; "Load back to" the chosen date reads older pages until the list reaches it. **Export CSV** saves
+exactly what is shown, one row per record, with these columns:
+
+`cdr_id`, `call_id`, `linked_call_id`, `sip_call_id`, `organisation_id`, `organisation_external_ref`,
+`organisation_name`, `direction`, `dialled_number`, `caller_number`, `caller_name`, `caller_withheld`,
+`caller_extension`, `callee_number`, `callee_extension`, `trunk_id`, `trunk_name`, `started_at`, `answered_at`,
+`ended_at`, `duration_ms`, `billable_ms`, `disposition`, `hangup_by`, `hangup_sip_code`, `hangup_reason`,
+`handled_by_kind`, `handled_by_id`, `handled_by_name`, `leg_count`, `recording_count`, `node`.
+
+Times are RFC 3339 in UTC and durations milliseconds, as in the record; a missing value is an empty cell, and the
+legs and recordings are counted, not unrolled. Cells are quoted as RFC 4180 asks (a comma, a double quote or a
+line break puts the cell in double quotes, a double quote inside is doubled) and lines end with CRLF. A caller's
+name or number is whatever the far end sent, so a cell a spreadsheet would run as a formula (it starts with `=`,
+`+`, `-` or `@` and is not a plain dial string) gets a leading apostrophe.
+
+**CDR delivery** (under System, for the data sharing section) is where an administrator sets the organisation's
+own receiver: its address, its token (write-only), whether to use it, and a new signing secret, shown once. Below
+it are the deliveries with their state and attempts, and a Resend for one that was given up or already delivered.
+It says when the operator does not allow an organisation its own receiver, and where the operator's receiver is.
+
+The **operator console** has the same two pages. Its CDR delivery page sets the receiver every organisation's
+records go to and whether organisations may name their own; it lists every receiver's deliveries (by organisation
+and state) with a Resend, and a **Send records again** form that queues every record that ended at or after a
+time for one receiver, for a receiver that was down. Its Call records page lists every organisation's records,
+or one organisation's from the organisation choice, which is the API's own filter.
