@@ -13741,6 +13741,8 @@ cdr_ids="$(jq -s --arg call "$cdr_answered" '[.[] | select(.sip_call_id == $call
 # Pulled by cursor, the same records the webhook delivered. An operator token with `cdrs:read` and no other scope
 # reads them, a token without it is refused (the control that the scope is what opens the route), and paging two
 # at a time with `next_cursor` returns every record exactly once and ends.
+# No waiting and no retry: a record is delivered only after the freeze that stored it committed, and a stored
+# record is readable at once, so everything the webhook received is in the pull.
 cdr_pull_token="$(operator_call POST /operator/tokens '{"name": "CDR pull", "scopes": ["cdrs:read"]}' | jq -r .token)"
 cdr_other_token="$(operator_call POST /operator/tokens '{"name": "No CDRs", "scopes": ["organisations:read"]}' | jq -r .token)"
 { [ -n "$cdr_pull_token" ] && [ "$cdr_pull_token" != null ] && [ -n "$cdr_other_token" ] && [ "$cdr_other_token" != null ]; } ||

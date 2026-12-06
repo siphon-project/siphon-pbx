@@ -7075,7 +7075,7 @@
           "operator"
         ],
         "operationId": "get_operator_cdrs",
-        "description": "Every organisation's call detail records, or one organisation's, after a cursor. Records come in the order they became visible, which is the order they were frozen in. A page may be short or empty while a transaction that wrote a record is still in flight, because a record shows up once the writers before it have finished; keep calling with the last `next_cursor` you were given, and never treat an empty page as the end. A record is never changed once frozen; dedupe on `cdr_id`.",
+        "description": "Every organisation's call detail records, or one organisation's, after a cursor. Records come oldest first, in the order they were stored, and one is readable as soon as it is stored. A page may be empty because nothing new has been stored yet; keep calling with the last `next_cursor` you were given, and never treat an empty page as the end. A record is never changed once frozen; dedupe on `cdr_id`.",
         "security": [
           {
             "operatorToken": [
@@ -7194,7 +7194,7 @@
           "calls"
         ],
         "operationId": "get_cdrs",
-        "description": "The organisation's own call detail records after a cursor, exactly as the webhook delivers them. A token reads every record of the organisation; the console reaches the same route with a session of an administrator, or of a member whose permission groups grant the calls section. Records come in the order they became visible, which is the order they were frozen in. A page may be short or empty while a transaction that wrote a record is still in flight, because a record shows up once the writers before it have finished; keep calling with the last `next_cursor` you were given, and never treat an empty page as the end. A record is never changed once frozen; dedupe on `cdr_id`.",
+        "description": "The organisation's own call detail records after a cursor, exactly as the webhook delivers them. A token reads every record of the organisation; the console reaches the same route with a session of an administrator, or of a member whose permission groups grant the calls section. Records come oldest first, in the order they were stored, and one is readable as soon as it is stored. A page may be empty because nothing new has been stored yet; keep calling with the last `next_cursor` you were given, and never treat an empty page as the end. A record is never changed once frozen; dedupe on `cdr_id`.",
         "security": [
           {
             "apiToken": [

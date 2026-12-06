@@ -266,25 +266,21 @@ async fn freeze(
         .get(0);
     let record = cdr::build(&cdr_id, &call, &recordings, &organisation, node.as_deref());
     let stored = crate::error::to_stored("call detail record", &record)?;
-    let inserted = transaction
-        .query_opt(
-            "INSERT INTO cdrs (call_id, tenant_id, started_at, ended_at, record)
-             VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5::text::jsonb)
-             ON CONFLICT (call_id) DO NOTHING
-             RETURNING seq",
-            &[
-                &call_id,
-                &tenant.as_str(),
-                &crate::time::system_time(record.started_at),
-                &crate::time::system_time(record.ended_at),
-                &stored,
-            ],
-        )
-        .await?;
+    // The one way a row is added to `cdrs`: it takes the insert lock, which this transaction holds until its
+    // commit a moment later (see `cdr::insert` for why a pull needs that).
+    let inserted = cdr::insert(
+        transaction,
+        call_id,
+        tenant,
+        record.started_at,
+        record.ended_at,
+        &stored,
+    )
+    .await?;
     // Queued in this transaction, so a record is never frozen without the deliveries it is owed. A second
     // freeze of the same call inserted nothing and queues nothing: the first one did.
     let queued = match inserted {
-        Some(row) => cdr_webhook::enqueue(transaction, row.get(0), tenant).await?,
+        Some(seq) => cdr_webhook::enqueue(transaction, seq, tenant).await?,
         None => 0,
     };
     Ok(Frozen::Stored { queued })

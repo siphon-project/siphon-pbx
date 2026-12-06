@@ -46,30 +46,22 @@ pub enum Scope<'a> {
     All,
 }
 
-/// Where a read carries on from: the position of the last record the previous read returned. Opaque to a
-/// client, which passes back what it was given.
-///
-/// A position in the order `(xid, seq)`, which no later commit can land behind: see [`page`].
+/// Where a read carries on from: the `seq` of the last record the previous read returned. Opaque to a client,
+/// which passes back what it was given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cursor {
-    xid: u64,
     seq: i64,
 }
 
 impl Cursor {
-    /// The writing transaction's id as text, for a query that compares it as `xid8`.
-    pub(crate) fn xid_text(&self) -> String {
-        self.xid.to_string()
-    }
-
-    /// The identity value within the transaction's order.
+    /// The position after which a read carries on.
     pub(crate) fn seq(&self) -> i64 {
         self.seq
     }
 
-    /// The cursor as a client is given it: base64url of `<xid>.<seq>`.
+    /// The cursor as a client is given it: base64url of the sequence number's decimal text.
     pub fn encode(&self) -> String {
-        crate::base64url::encode(format!("{}.{}", self.xid, self.seq).as_bytes())
+        crate::base64url::encode(self.seq.to_string().as_bytes())
     }
 
     /// The cursor `text` names, or why it is not one.
@@ -77,12 +69,56 @@ impl Cursor {
         let invalid = || Error::Invalid("that is not a cursor this list gave out".to_owned());
         let bytes = crate::base64url::decode(text).ok_or_else(invalid)?;
         let text = String::from_utf8(bytes).map_err(|_| invalid())?;
-        let (xid, seq) = text.split_once('.').ok_or_else(invalid)?;
-        Ok(Self {
-            xid: xid.parse().map_err(|_| invalid())?,
-            seq: seq.parse().map_err(|_| invalid())?,
-        })
+        let seq: i64 = text.parse().map_err(|_| invalid())?;
+        if seq < 0 || seq.to_string() != text {
+            return Err(invalid());
+        }
+        Ok(Self { seq })
     }
+}
+
+/// The key of the advisory lock every insert into `cdrs` takes ([`insert`]). One constant for the table, so
+/// the inserts of every node are serialised: the ASCII of `cdrs`, shifted into a key nothing else uses.
+pub const INSERT_LOCK_KEY: i64 = 0x0000_6364_7273_0001;
+
+/// Store a record, the only way a row is ever added to `cdrs`. Answers its `seq`, or `None` when the call
+/// already has one (the freeze is idempotent).
+///
+/// **The invariant a pull depends on: `seq` order is commit order.** An identity hands out values in the
+/// order they are asked for, but rows become visible in the order their transactions commit, so two
+/// concurrent inserts could make `seq` N+1 visible while N is still open, and a reader whose cursor passed N+1
+/// would never see N. This takes a transaction-scoped advisory lock ([`INSERT_LOCK_KEY`]) before the insert,
+/// which the transaction holds until it commits or rolls back: a second insert waits for the first to be
+/// finished, so it takes its `seq` only afterwards. The caller must therefore commit **right after** this
+/// (nothing slow between the insert and the commit), or every other freeze waits behind it. A transaction
+/// that rolls back after taking a `seq` leaves a gap, which a reader never minds: a gap is not a missing row.
+pub async fn insert(
+    client: &impl GenericClient,
+    call_id: &str,
+    tenant: &TenantId,
+    started_at: jiff::Timestamp,
+    ended_at: jiff::Timestamp,
+    record: &str,
+) -> Result<Option<i64>> {
+    client
+        .execute("SELECT pg_advisory_xact_lock($1)", &[&INSERT_LOCK_KEY])
+        .await?;
+    let row = client
+        .query_opt(
+            "INSERT INTO cdrs (call_id, tenant_id, started_at, ended_at, record)
+             VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5::text::jsonb)
+             ON CONFLICT (call_id) DO NOTHING
+             RETURNING seq",
+            &[
+                &call_id,
+                &tenant.as_str(),
+                &time::system_time(started_at),
+                &time::system_time(ended_at),
+                &record,
+            ],
+        )
+        .await?;
+    Ok(row.map(|row| row.get(0)))
 }
 
 /// One frozen record, as it is read back.
@@ -108,15 +144,13 @@ pub struct Page {
 /// The longest page a read may ask for.
 pub const MAX_PAGE: i64 = 1000;
 
-/// The records after `cursor` (from the start for `None`), at most `limit`, in `(xid, seq)` order.
+/// The records after `cursor` (from the start for `None`), at most `limit`, in `seq` order.
 ///
-/// **A cursor that cannot skip a record.** `seq` is an identity: values are taken in insertion order and
-/// become visible in commit order, so a transaction that took a lower one can commit after a reader has
-/// already read past it. Ordering by `(xid, seq)` and returning only rows whose `xid` is below
-/// `pg_snapshot_xmin(pg_current_snapshot())` (the oldest transaction still running) closes that: a row a
-/// still-running transaction will commit has an `xid` at or above the horizon, so it is never behind a cursor
-/// handed out. The cost is that a record shows up when the writers before it have finished, which is
-/// moments.
+/// **Nothing is skipped, because rows are only added by [`insert`]**, which serialises the inserts so that
+/// `seq` order is commit order: once a record is visible, every record with a lower `seq` is too. A cursor
+/// is therefore just the last `seq` read, and a read needs no knowledge of what else is running on the
+/// database server. (Descending order, for a reader that wants the newest first, is `seq < cursor` with the
+/// order reversed.)
 pub async fn page(
     database: &Database,
     scope: Scope<'_>,
@@ -124,8 +158,7 @@ pub async fn page(
     limit: i64,
 ) -> Result<Page> {
     let limit = limit.clamp(1, MAX_PAGE);
-    let after_xid = cursor.map(|cursor| cursor.xid.to_string());
-    let after_seq = cursor.map(|cursor| cursor.seq);
+    let after = cursor.map(Cursor::seq);
     let tenant = match scope {
         Scope::Tenant(tenant) => Some(tenant.as_str().to_owned()),
         Scope::All => None,
@@ -133,14 +166,13 @@ pub async fn page(
     let connection = database.get().await?;
     let rows = connection
         .query(
-            "SELECT xid::text, seq, tenant_id::text, record::text
+            "SELECT seq, tenant_id::text, record::text
              FROM cdrs
              WHERE ($1::text IS NULL OR tenant_id = $1::text::uuid)
-               AND ($2::text IS NULL OR (xid, seq) > ($2::text::xid8, $3::bigint))
-               AND xid < pg_snapshot_xmin(pg_current_snapshot())
-             ORDER BY xid, seq
-             LIMIT $4",
-            &[&tenant, &after_xid, &after_seq, &(limit + 1)],
+               AND ($2::bigint IS NULL OR seq > $2)
+             ORDER BY seq
+             LIMIT $3",
+            &[&tenant, &after, &(limit + 1)],
         )
         .await?;
     let more = i64::try_from(rows.len()).is_ok_and(|rows| rows > limit);
@@ -149,17 +181,10 @@ pub async fn page(
         .iter()
         .take(usize::try_from(limit).unwrap_or(usize::MAX))
     {
-        let xid: String = row.get(0);
-        let record: String = row.get(3);
+        let record: String = row.get(2);
         records.push(Stored {
-            cursor: Cursor {
-                xid: xid.parse().map_err(|_| Error::Corrupt {
-                    what: "cdr",
-                    reason: format!("transaction id {xid} is not a number"),
-                })?,
-                seq: row.get(1),
-            },
-            tenant: TenantId::new(row.get::<_, String>(2)),
+            cursor: Cursor { seq: row.get(0) },
+            tenant: TenantId::new(row.get::<_, String>(1)),
             record: crate::error::parse_stored("cdr", &record)?,
         });
     }
@@ -172,22 +197,19 @@ mod tests {
 
     #[test]
     fn a_cursor_reads_back_as_the_one_that_wrote_it() {
-        let cursor = Cursor {
-            xid: 18_446_744_073_709_551_000,
-            seq: 42,
-        };
+        let cursor = Cursor { seq: 42 };
         assert_eq!(Cursor::decode(&cursor.encode()).unwrap(), cursor);
     }
 
     #[test]
-    fn a_cursor_is_base64url_of_the_transaction_and_the_sequence() {
-        // "7.3" is the three bytes 0x37 0x2e 0x33: independent of our own encoder.
-        assert_eq!(Cursor { xid: 7, seq: 3 }.encode(), "Ny4z");
+    fn a_cursor_is_base64url_of_the_sequence() {
+        // "73" is the two bytes 0x37 0x33: independent of our own encoder.
+        assert_eq!(Cursor { seq: 73 }.encode(), "NzM");
     }
 
     #[test]
     fn what_is_not_a_cursor_is_refused() {
-        for text in ["", "!!!", "Ny4", "bm9kb3Q", "LTEuMw", "MS5h"] {
+        for text in ["", "!!!", "bm9kb3Q", "LTE", "MDc", "NzMu"] {
             assert!(Cursor::decode(text).is_err(), "{text:?} was accepted");
         }
     }

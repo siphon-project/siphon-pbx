@@ -4,7 +4,7 @@
 //! The records are the frozen ones the webhook delivers (`siphon_pbx_core::cdr`), returned exactly as they
 //! were stored. A page carries `next_cursor`, which the caller passes back to carry on; it is opaque, and
 //! nothing may be derived from it. A page may be short or empty while a transaction that wrote a record is
-//! still in flight (a record shows up once the writers before it have finished), so a poller keeps calling
+//! empty because nothing new has been stored yet, so a poller keeps calling
 //! with the last `next_cursor` it was given and never treats an empty page as the end for good.
 //!
 //! **Who may pull.** At an organisation's own hostname: an administrator, a member whose permission groups

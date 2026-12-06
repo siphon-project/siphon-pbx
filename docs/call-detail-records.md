@@ -123,12 +123,13 @@ curl -s -H "Authorization: Bearer $TOKEN" \
   derive anything from its contents. A cursor that is not one a page gave out is `400 invalid_cursor`.
 - **`more`** is true when the page stopped at its limit with records behind it: call again straight away. False
   means you caught up for now, which is not the end for good.
-- **A page may be short or empty** while a transaction that wrote a record is still in flight: a record shows up
-  once the writers before it have finished, which is moments. Nothing is skipped: a record that is not there yet
-  is on a later page, never behind a cursor you already hold. So an empty page is no signal to stop.
+- **A page may be empty, and that is not the end.** A record is readable the moment the freeze that wrote it has
+  committed, and a call's record is made a few seconds after the call ends, so a poll that finds nothing new is
+  simply early. Nothing is skipped: records are stored one at a time, in the order they commit, so a record that
+  is not there yet is always after the cursor you hold, never behind it.
 - **An empty page gives back the cursor you sent** as `next_cursor`, so a poller can always resume from the last
   value it stored. `next_cursor` is null only when you sent none and there is no record yet.
-- Records come oldest first, in the order they became visible. Responses carry `Cache-Control: no-store`.
+- Records come oldest first, in the order they were stored. Responses carry `Cache-Control: no-store`.
 
 ### Reconciling a webhook with a pull
 

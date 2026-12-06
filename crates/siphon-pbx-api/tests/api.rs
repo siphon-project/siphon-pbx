@@ -30567,34 +30567,26 @@ enum Credential<'a> {
     Session,
 }
 
-/// Pull `path` until a page holds at least `count` records, and give that page. **A record is visible once
-/// every transaction that began before it has finished, across the whole database cluster**, which other tests
-/// running beside this one can hold up for a moment: so a page may be short, and a test waits for what it wrote
-/// as a poller does, rather than reading one page and calling it the end.
+/// Pull `path` once and require the page to hold at least `count` records: a record is readable the moment
+/// the freeze that wrote it has committed, so there is nothing to wait for.
 async fn pull_at_least(
     app: &mut App,
     path: &str,
     credential: Credential<'_>,
     count: usize,
 ) -> Reply {
-    let mut last = None;
-    for _ in 0..240 {
-        let reply = match credential {
-            Credential::Backend(token) => app.as_a_backend("GET", path, Some(token), None).await,
-            Credential::Program(token) => app.as_a_program("GET", path, token, None).await,
-            Credential::Session => app.get(path).await,
-        };
-        let held = reply.body["cdrs"].as_array().map_or(0, Vec::len);
-        if reply.status != StatusCode::OK || held >= count {
-            return reply;
-        }
-        last = Some(reply);
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-    }
-    panic!(
-        "fewer than {count} records became visible: {:?}",
-        last.map(|reply| reply.body)
+    let reply = match credential {
+        Credential::Backend(token) => app.as_a_backend("GET", path, Some(token), None).await,
+        Credential::Program(token) => app.as_a_program("GET", path, token, None).await,
+        Credential::Session => app.get(path).await,
+    };
+    let held = reply.body["cdrs"].as_array().map_or(0, Vec::len);
+    assert!(
+        reply.status != StatusCode::OK || held >= count,
+        "fewer than {count} records straight after they were frozen: {}",
+        reply.body
     );
+    reply
 }
 
 /// The `sip_call_id`s of a page's records, in the order they came.
@@ -30872,12 +30864,11 @@ async fn paging_with_next_cursor_returns_every_record_once_and_an_empty_page_giv
     for name in &names {
         a_frozen_call(&test, &tenant, name).await;
     }
-    // Paging two at a time, as a poller does: a page may be short or empty while a transaction elsewhere is
-    // still open, so it keeps going from the last cursor until it holds everything, and every page is at
-    // most two records.
+    // Paging two at a time: three pages tile the five records, in order, and only the last says it is done.
     let mut seen = Vec::new();
     let mut cursor: Option<String> = None;
-    for _ in 0..240 {
+    let mut says_more = Vec::new();
+    loop {
         let path = match &cursor {
             Some(cursor) => format!("/api/v1/cdrs?limit=2&cursor={cursor}"),
             None => "/api/v1/cdrs?limit=2".to_owned(),
@@ -30886,14 +30877,14 @@ async fn paging_with_next_cursor_returns_every_record_once_and_an_empty_page_giv
         assert_eq!(page.status, StatusCode::OK, "{}", page.body);
         assert!(pulled(&page.body).len() <= 2, "{}", page.body);
         seen.extend(pulled(&page.body));
-        if let Some(next) = page.body["next_cursor"].as_str() {
-            cursor = Some(next.to_owned());
-        }
-        if seen.len() >= names.len() {
+        says_more.push(page.body["more"] == true);
+        cursor = page.body["next_cursor"].as_str().map(str::to_owned);
+        if page.body["more"] != true {
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        assert!(says_more.len() < 10, "paging does not end");
     }
+    assert_eq!(says_more, [true, true, false]);
     let expected: Vec<String> = names
         .iter()
         .map(|name| format!("{name}@example.invalid"))

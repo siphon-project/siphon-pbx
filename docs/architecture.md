@@ -2806,12 +2806,15 @@ snapshot that is never updated and is kept by its own retention window.
   gone is dropped with an error and counted. `/metrics` shows the queue (`siphon_pbx_cdr_freeze_queue`,
   `siphon_pbx_cdr_freeze_due`) and `siphon_pbx_cdr_frozen_total`, `siphon_pbx_cdr_dropped_total`,
   `siphon_pbx_cdr_freeze_failures_total`.
-- **Reading in order without skipping.** `cdrs` has an identity `seq` and the writing transaction's `xid`
-  (`pg_current_xact_id()`). Identity values become visible in commit order, so a cursor on `seq` alone could pass a
-  row a slower transaction commits later. `cdr::page` reads `WHERE (xid, seq) > cursor AND xid <
-  pg_snapshot_xmin(pg_current_snapshot()) ORDER BY xid, seq`: a row from a transaction still running is never
-  behind a cursor already handed out. The cursor is base64url of `<xid>.<seq>`. The HTTP routes that expose this
-  come later.
+- **Reading in order without skipping.** `cdrs` has an identity `seq`, and the only way a row is added is
+  `cdr::insert`, which takes a transaction-scoped advisory lock (`cdr::INSERT_LOCK_KEY`) before the insert; the
+  freeze transaction commits right after. A second insert waits for the first to finish, so it takes its `seq`
+  only afterwards: `seq` order is commit order, and a reader can never see `seq` N+1 while N is still open. That
+  makes the last `seq` read a cursor that cannot skip a row (`WHERE seq > cursor ORDER BY seq`, base64url of the
+  number, opaque to clients), with no dependence on what else runs on the database server. An earlier design
+  hid rows behind the oldest running transaction (`pg_snapshot_xmin`), which is cluster-wide, so any long
+  transaction anywhere delayed a billing feed; migration 0141 dropped its `xid` column. Every insert into `cdrs`
+  goes through `cdr::insert`, tests included. `GET /cdrs` and `GET /operator/cdrs` expose it.
 - **The trunk.** `trunk` is the trunk the call came in over, or, for a call out, the one its answered carrier leg
   was placed through, else the last it tried (dial out, divert, transfer out and a warm transfer's consult all note
   the trunk they resolve). It is written to `calls.trunk_id`. A call that hunts several trunks names one; a per-leg
