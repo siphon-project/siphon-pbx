@@ -92,3 +92,50 @@ durations are milliseconds.
 
 `disposition` is one of `answered`, `no_answer`, `busy`, `failed` and `cancelled`. `organisation.external_ref` is the
 reference the operator gave the organisation, for the system that bills it.
+
+The shape is published as a JSON Schema, [`cdr-v1.schema.json`](schemas/cdr-v1.schema.json), which a test checks
+against the records the PBX makes.
+
+## Pulling CDRs
+
+The same records can be read back by cursor, for a nightly reconciliation or for a system that cannot take a
+webhook. A record is returned exactly as it was frozen.
+
+| Who | Route | Credential |
+| --- | --- | --- |
+| An organisation | `GET /api/v1/cdrs` at its own hostname | an organisation API token with the `cdrs:read` scope; or a session of an administrator, or of a member whose permission groups grant the calls section |
+| The operator | `GET /api/v1/operator/cdrs` at the operator address | an operator token with the `cdrs:read` scope; or an operator's console session |
+
+The operator's route reads every organisation's records, or one organisation's with `organisation=<id>` or
+`external_ref=<reference>`. Both routes take `cursor` and `limit` (1 to 1000, 100 when left out). Issue the token at
+the console's API tokens page.
+
+```sh
+curl -s -H "Authorization: Bearer $TOKEN" \
+  "https://office.example.com/api/v1/cdrs?limit=500"
+```
+
+```json
+{ "cdrs": [ { "version": 1, "cdr_id": "6f0c1d2e-...", "...": "..." } ], "next_cursor": "Mjg0MTAuMw", "more": false }
+```
+
+- **Keep calling with `next_cursor`.** Pass it back unchanged as `cursor`. It is opaque: never build, compare or
+  derive anything from its contents. A cursor that is not one a page gave out is `400 invalid_cursor`.
+- **`more`** is true when the page stopped at its limit with records behind it: call again straight away. False
+  means you caught up for now, which is not the end for good.
+- **A page may be empty, and that is not the end.** A record is readable the moment the freeze that wrote it has
+  committed, and a call's record is made a few seconds after the call ends, so a poll that finds nothing new is
+  simply early. Nothing is skipped: records are stored one at a time, in the order they commit, so a record that
+  is not there yet is always after the cursor you hold, never behind it.
+- **An empty page gives back the cursor you sent** as `next_cursor`, so a poller can always resume from the last
+  value it stored. `next_cursor` is null only when you sent none and there is no record yet.
+- Records come oldest first, in the order they were stored. Responses carry `Cache-Control: no-store`.
+
+### Reconciling a webhook with a pull
+
+Run both. The webhook gives you each record within seconds; the pull is the safety net for what a receiver outage
+or a lost delivery left out. Once a night, pull from the cursor you stored after the last night's run to the end,
+and **dedupe on `cdr_id`**: a record you already have is the same record, byte for byte, because it is frozen. A
+`cdr_id` the pull returns and the webhook never delivered is a delivery you missed; the operator can queue it
+again with `POST /api/v1/operator/cdr-deliveries/resend-from`. Store the last `next_cursor` only after the page it
+came with is safely written.

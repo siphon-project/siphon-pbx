@@ -1,0 +1,127 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.com/schemas/cdr-v1.schema.json",
+  "title": "Call detail record, version 1",
+  "description": "One frozen, immutable record per call. A field may be added within version 1; none is renamed, retyped or given a new meaning without the version moving, so a reader must ignore fields it does not know.",
+  "type": "object",
+  "required": [
+    "version", "cdr_id", "call_id", "linked_call_id", "sip_call_id", "organisation", "direction",
+    "dialled_number", "caller", "callee", "trunk", "started_at", "answered_at", "ended_at", "duration_ms",
+    "billable_ms", "disposition", "hangup", "handled_by", "flow", "legs", "recordings", "node"
+  ],
+  "properties": {
+    "version": { "const": 1 },
+    "cdr_id": { "type": "string", "description": "This record's own id. Receivers dedupe on it." },
+    "call_id": { "type": "string" },
+    "linked_call_id": { "type": ["string", "null"], "description": "The root call this one was placed on behalf of, when it was." },
+    "sip_call_id": { "type": "string" },
+    "organisation": {
+      "type": "object",
+      "required": ["id", "external_ref", "name"],
+      "properties": {
+        "id": { "type": "string" },
+        "external_ref": { "type": ["string", "null"] },
+        "name": { "type": "string" }
+      }
+    },
+    "direction": {
+      "enum": ["inbound", "outbound", "internal", null],
+      "description": "Null for a recording session, whose direction is not known."
+    },
+    "dialled_number": { "type": "string" },
+    "caller": {
+      "type": "object",
+      "required": ["number", "name", "withheld", "extension"],
+      "properties": {
+        "number": { "type": "string" },
+        "name": { "type": "string" },
+        "withheld": { "type": ["boolean", "null"] },
+        "extension": { "type": ["string", "null"] }
+      }
+    },
+    "callee": {
+      "type": "object",
+      "required": ["number", "extension"],
+      "properties": {
+        "number": { "type": "string" },
+        "extension": { "type": ["string", "null"] }
+      }
+    },
+    "trunk": {
+      "type": ["object", "null"],
+      "required": ["id", "name"],
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": ["string", "null"] }
+      }
+    },
+    "started_at": { "type": "string", "format": "date-time" },
+    "answered_at": { "type": ["string", "null"], "format": "date-time" },
+    "ended_at": { "type": "string", "format": "date-time" },
+    "duration_ms": { "type": "integer", "minimum": 0 },
+    "billable_ms": { "type": "integer", "minimum": 0 },
+    "disposition": { "$ref": "#/$defs/disposition" },
+    "hangup": {
+      "type": "object",
+      "required": ["by", "sip_code", "reason"],
+      "properties": {
+        "by": { "enum": ["caller", "bridged_party", "bot", "flow", "transfer", null] },
+        "sip_code": { "type": ["integer", "null"], "minimum": 100, "maximum": 699 },
+        "reason": { "type": ["string", "null"] }
+      }
+    },
+    "handled_by": {
+      "type": "object",
+      "required": ["kind", "id", "name"],
+      "properties": {
+        "kind": { "enum": ["voice_bot", "extension", "ring_group", "queue", "voicemail", "external", "flow"] },
+        "id": { "type": ["string", "null"] },
+        "name": { "type": ["string", "null"] }
+      }
+    },
+    "flow": {
+      "type": ["object", "null"],
+      "required": ["id", "version", "last_step"],
+      "properties": {
+        "id": { "type": "string" },
+        "version": { "type": "integer" },
+        "last_step": { "type": ["string", "null"] }
+      }
+    },
+    "legs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "position", "kind", "from", "to", "extension", "started_at", "answered_at", "ended_at",
+          "billable_ms", "disposition", "sip_code"
+        ],
+        "properties": {
+          "position": { "type": "integer", "minimum": 0 },
+          "kind": { "enum": ["ring", "dial", "transfer", "consult"] },
+          "from": { "type": "string" },
+          "to": { "type": "string" },
+          "extension": { "type": ["string", "null"] },
+          "started_at": { "type": "string", "format": "date-time" },
+          "answered_at": { "type": ["string", "null"], "format": "date-time" },
+          "ended_at": { "type": ["string", "null"], "format": "date-time" },
+          "billable_ms": { "type": "integer", "minimum": 0 },
+          "disposition": { "$ref": "#/$defs/disposition" },
+          "sip_code": { "type": ["integer", "null"], "minimum": 100, "maximum": 699 }
+        }
+      }
+    },
+    "recordings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id"],
+        "properties": { "id": { "type": "string" } }
+      }
+    },
+    "node": { "type": ["string", "null"] }
+  },
+  "$defs": {
+    "disposition": { "enum": ["answered", "no_answer", "busy", "failed", "cancelled"] }
+  }
+}

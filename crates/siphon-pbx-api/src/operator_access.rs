@@ -74,6 +74,7 @@ const NUMBERS_READ: Access = Access::Token(Scope::NumbersRead);
 const NUMBERS_WRITE: Access = Access::Token(Scope::NumbersWrite);
 const FLOWS_WRITE: Access = Access::Token(Scope::FlowsWrite);
 const CALLS_WEB: Access = Access::Token(Scope::CallsWeb);
+const CDRS_READ: Access = Access::Token(Scope::CdrsRead);
 const SESSION: Access = Access::Session;
 const OPEN: Access = Access::Open;
 
@@ -466,6 +467,9 @@ pub const ROUTES: &[Route] = &[
     route("DELETE", "/operator/cdr-delivery", SESSION),
     route("POST", "/operator/cdr-delivery/signing-secret", SESSION),
     route("GET", "/operator/cdr-deliveries", SESSION),
+    // The records themselves, by cursor, for every organisation or one: a reporting system's read-only scope.
+    // The deliveries above stay the console's, since a token that set them could redirect the records.
+    route("GET", "/operator/cdrs", CDRS_READ),
     route("POST", "/operator/cdr-deliveries/{id}/resend", SESSION),
     route("POST", "/operator/cdr-deliveries/resend-from", SESSION),
     // The announcement endpoint the deployment provides, and its signing secret: an operator at the console

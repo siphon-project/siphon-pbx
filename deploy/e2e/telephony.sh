@@ -13738,6 +13738,61 @@ cdr_ids="$(jq -s --arg call "$cdr_answered" '[.[] | select(.sip_call_id == $call
   "$cdr_dir/received.jsonl")"
 [ "$cdr_ids" = 1 ] || fail "the resent record came under another cdr_id"
 
+# Pulled by cursor, the same records the webhook delivered. An operator token with `cdrs:read` and no other scope
+# reads them, a token without it is refused (the control that the scope is what opens the route), and paging two
+# at a time with `next_cursor` returns every record exactly once and ends.
+# No waiting and no retry: a record is delivered only after the freeze that stored it committed, and a stored
+# record is readable at once, so everything the webhook received is in the pull.
+cdr_pull_token="$(operator_call POST /operator/tokens '{"name": "CDR pull", "scopes": ["cdrs:read"]}' | jq -r .token)"
+cdr_other_token="$(operator_call POST /operator/tokens '{"name": "No CDRs", "scopes": ["organisations:read"]}' | jq -r .token)"
+{ [ -n "$cdr_pull_token" ] && [ "$cdr_pull_token" != null ] && [ -n "$cdr_other_token" ] && [ "$cdr_other_token" != null ]; } ||
+  fail "the operator tokens for pulling records were not issued"
+[ "$(token_call "$cdr_other_token" GET "/operator/cdrs" | tail -n 1)" = 403 ] ||
+  fail "an operator token without cdrs:read was not refused the records"
+cdr_pulled="$work/cdr-pulled.jsonl"
+: >"$cdr_pulled"
+cdr_cursor=""
+cdr_pages=0
+while :; do
+  cdr_path="/operator/cdrs?limit=2"
+  [ -z "$cdr_cursor" ] || cdr_path="$cdr_path&cursor=$cdr_cursor"
+  cdr_reply="$(token_call "$cdr_pull_token" GET "$cdr_path")"
+  [ "$(tail -n 1 <<<"$cdr_reply")" = 200 ] || fail "pulling the records answered: $cdr_reply"
+  cdr_page="$(head -n -1 <<<"$cdr_reply")"
+  jq -c '.cdrs[]' <<<"$cdr_page" >>"$cdr_pulled"
+  cdr_pages=$((cdr_pages + 1))
+  [ "$cdr_pages" -le 200 ] || fail "paging through the records did not end"
+  cdr_cursor="$(jq -r '.next_cursor // empty' <<<"$cdr_page")"
+  [ "$(jq -r .more <<<"$cdr_page")" = true ] || break
+  [ -n "$cdr_cursor" ] || fail "a page that has more gave no cursor: $cdr_page"
+done
+[ "$cdr_pages" -ge 2 ] || fail "the records fit one page of two, so the paging was not exercised"
+[ -n "$cdr_cursor" ] || fail "the last page gave no cursor to resume from: $cdr_page"
+jq -e -s 'length == (map(.cdr_id) | unique | length)' "$cdr_pulled" >/dev/null ||
+  fail "a record was returned twice while paging: $(cat "$cdr_pulled")"
+# Every record the webhook delivered is in the pull, and the two calls above are there as the webhook said.
+while IFS= read -r cdr_delivered; do
+  jq -e -s --arg id "$cdr_delivered" 'any(.[]; .cdr_id == $id)' "$cdr_pulled" >/dev/null ||
+    fail "the record $cdr_delivered was delivered by the webhook and is not in the pull"
+done < <(jq -s -r '[.[] | select(.status == 200) | .cdr_id] | unique | .[]' "$cdr_dir/received.jsonl")
+for cdr_call in "$cdr_answered:answered" "$cdr_unanswered:no_answer"; do
+  jq -e -s --arg call "${cdr_call%%:*}" --arg disposition "${cdr_call##*:}" --arg ref "$cdr_external_ref" \
+    'any(.[]; .sip_call_id == $call and .disposition == $disposition and .organisation.external_ref == $ref and .version == 1)' \
+    "$cdr_pulled" >/dev/null || fail "the pull does not hold ${cdr_call%%:*} as the webhook delivered it"
+done
+# Caught up: asking again from the last cursor is an empty page that gives the cursor back, so a poller resumes.
+cdr_again="$(token_call "$cdr_pull_token" GET "/operator/cdrs?cursor=$cdr_cursor" | head -n -1)"
+jq -e --arg cursor "$cdr_cursor" '.cdrs == [] and .next_cursor == $cursor and .more == false' <<<"$cdr_again" >/dev/null ||
+  fail "a poll from the last cursor was not an empty page giving the cursor back: $cdr_again"
+# One organisation, by id and by external reference, is the same records; a cursor made up is refused.
+for cdr_filter in "organisation=$organisation" "external_ref=$cdr_external_ref"; do
+  token_call "$cdr_pull_token" GET "/operator/cdrs?$cdr_filter&limit=1000" | head -n -1 |
+    jq -e --arg call "$cdr_answered" 'any(.cdrs[]; .sip_call_id == $call)' >/dev/null ||
+    fail "the pull filtered by $cdr_filter does not hold the answered call"
+done
+[ "$(token_call "$cdr_pull_token" GET "/operator/cdrs?cursor=not-a-cursor" | tail -n 1)" = 400 ] ||
+  fail "a cursor that is not one was not refused with 400"
+
 fi
 if step 3 "a forgotten password is reset from the command line: that account's sessions end and the new password signs in"; then
 [ "$(office_status /session)" = 200 ] || fail "the administrator was not signed in before the reset"

@@ -159,19 +159,13 @@ async fn freeze(world: &World) -> cdr_freeze::Pass {
         .expect("freeze")
 }
 
-/// Pages from the start until `wanted` records are in, for as long as other work on the server holds the
-/// horizon back: the horizon is the oldest transaction running anywhere on it, not only in this database.
-async fn page_until(world: &World, scope: Scope<'_>, wanted: usize) -> Vec<cdr::Stored> {
-    for _ in 0..200 {
-        let page = cdr::page(&world.test.database, scope, None, 100)
-            .await
-            .expect("page");
-        if page.records.len() >= wanted {
-            return page.records;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("fewer than {wanted} records became readable");
+/// The records in one read from the start, straight after the freeze that committed them: no waiting, since
+/// nothing on the server but the inserts into `cdrs` decides what a read can see.
+async fn read(world: &World, scope: Scope<'_>) -> Vec<cdr::Stored> {
+    cdr::page(&world.test.database, scope, None, 100)
+        .await
+        .expect("page")
+        .records
 }
 
 #[tokio::test]
@@ -379,9 +373,9 @@ async fn the_cursor_returns_every_record_once_in_order_and_a_scope_only_its_own(
     a_call(&world, &world.second, "other", Duration::from_secs(60)).await;
     assert_eq!(freeze(&world).await.frozen, 4);
 
-    let everything = page_until(&world, Scope::All, 4).await;
+    let everything = read(&world, Scope::All).await;
     assert_eq!(everything.len(), 4);
-    let mine = page_until(&world, Scope::Tenant(&world.first), 3).await;
+    let mine = read(&world, Scope::Tenant(&world.first)).await;
     assert_eq!(mine.len(), 3, "the other organisation's record is not here");
     assert!(mine.iter().all(|stored| stored.tenant == world.first));
 
@@ -421,82 +415,93 @@ async fn the_cursor_returns_every_record_once_in_order_and_a_scope_only_its_own(
     world.test.finish().await.expect("cleanup");
 }
 
+/// Two freezes at once: the second cannot take its `seq` until the first has committed, so `seq` order is commit
+/// order and a cursor on the highest `seq` read can never have an open transaction behind it. The control is
+/// that the second goes through the moment the first commits, and a read straight after a freeze commit holds
+/// its record with no waiting.
 #[tokio::test]
-async fn a_record_committed_behind_one_still_in_flight_is_not_read_past() {
+async fn an_insert_waits_for_the_one_before_it_to_commit_so_a_cursor_never_skips_a_record() {
     let world = set_up().await;
-    let insert = "INSERT INTO cdrs (call_id, tenant_id, started_at, ended_at, record)
-                  VALUES (gen_random_uuid(), $1::text::uuid, now(), now(), $2::text::jsonb)";
-    let tenant = world.first.as_str();
-    let database = &world.test.database;
+    let database = world.test.database.clone();
+    let tenant = world.first.clone();
+    let now = jiff::Timestamp::now();
+    let first_call = "00000000-0000-4000-8000-0000000000a1";
+    let second_call = "00000000-0000-4000-8000-0000000000a2";
 
-    // C is committed before anything is in flight.
-    database
-        .get()
-        .await
-        .expect("connection")
-        .execute(insert, &[&tenant, &"{\"marker\": \"C\"}"])
-        .await
-        .expect("C");
-
-    // A takes its position first and is still open; B takes a later one and commits first.
+    // A takes its position first and stays open.
     let mut open = database.get().await.expect("connection");
     let transaction_a = open.transaction().await.expect("begin A");
-    transaction_a
-        .execute(insert, &[&tenant, &"{\"marker\": \"A\"}"])
-        .await
-        .expect("A");
-    database
-        .get()
-        .await
-        .expect("connection")
-        .execute(insert, &[&tenant, &"{\"marker\": \"B\"}"])
-        .await
-        .expect("B committed while A is open");
+    let seq_a = cdr::insert(
+        &transaction_a,
+        first_call,
+        &tenant,
+        now,
+        now,
+        "{\"marker\": \"A\"}",
+    )
+    .await
+    .expect("A")
+    .expect("A is new");
 
-    // While A is open, neither A nor B may be read: a cursor on B would skip A when it commits. C, which
-    // nothing is behind, is readable (the positive control: the gate holds back, it is not shut).
-    let markers = |records: &[cdr::Stored]| -> Vec<String> {
-        records
-            .iter()
-            .map(|stored| stored.record["marker"].as_str().unwrap().to_owned())
-            .collect()
-    };
-    let first_read = page_until(&world, Scope::All, 1).await;
-    assert_eq!(markers(&first_read), ["C"]);
-    for _ in 0..3 {
-        let page = cdr::page(database, Scope::All, None, 100)
+    // B starts while A is open and cannot get past the lock.
+    let second = tokio::spawn({
+        let database = database.clone();
+        let tenant = tenant.clone();
+        async move {
+            let mut connection = database.get().await.expect("connection");
+            let transaction = connection.transaction().await.expect("begin B");
+            let seq = cdr::insert(
+                &transaction,
+                second_call,
+                &tenant,
+                now,
+                now,
+                "{\"marker\": \"B\"}",
+            )
             .await
-            .expect("page");
-        assert!(
-            !markers(&page.records)
-                .iter()
-                .any(|marker| marker == "A" || marker == "B"),
-            "read past a transaction still in flight: {:?}",
-            markers(&page.records)
-        );
-    }
-    let cursor_after_c = first_read.last().unwrap().cursor;
+            .expect("B")
+            .expect("B is new");
+            transaction.commit().await.expect("commit B");
+            seq
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!second.is_finished(), "B went ahead of an open A");
+    assert_eq!(
+        read(&world, Scope::All).await.len(),
+        0,
+        "neither is visible while A is open"
+    );
 
-    // Once A commits, a read from the cursor C gave out returns A and then B, so nothing was skipped, and a
-    // read from the start returns all three.
+    // A commits, B goes through, and B's position is after A's.
     transaction_a.commit().await.expect("commit A");
     drop(open);
-    let mut after = Vec::new();
-    for _ in 0..200 {
-        after = cdr::page(database, Scope::All, Some(&cursor_after_c), 100)
-            .await
-            .expect("page")
-            .records;
-        if after.len() >= 2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert_eq!(markers(&after), ["A", "B"]);
+    let seq_b = second.await.expect("B finished");
+    assert!(seq_b > seq_a, "B took a position before A: {seq_b} {seq_a}");
+
+    // Straight after: both are there, in order, and a cursor on the first returns the second.
+    let both = read(&world, Scope::All).await;
+    let markers: Vec<_> = both
+        .iter()
+        .map(|stored| stored.record["marker"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(markers, ["A", "B"]);
+    let after_a = cdr::page(&database, Scope::All, Some(&both[0].cursor), 100)
+        .await
+        .expect("page");
+    assert_eq!(after_a.records.len(), 1);
+    assert_eq!(after_a.records[0].record["marker"], "B");
+
+    // A second insert of the same call is no new row.
+    let mut connection = database.get().await.expect("connection");
+    let transaction = connection.transaction().await.expect("begin");
     assert_eq!(
-        markers(&page_until(&world, Scope::All, 3).await),
-        ["C", "A", "B"]
+        cdr::insert(&transaction, first_call, &tenant, now, now, "{}")
+            .await
+            .expect("again"),
+        None
     );
+    transaction.commit().await.expect("commit");
     world.test.finish().await.expect("cleanup");
 }
 
@@ -570,7 +575,7 @@ async fn the_retention_sweep_keeps_records_until_a_rule_bounds_them() {
         .map(|step| step.rows)
         .sum();
     assert_eq!(removed, 2);
-    let left = page_until(&world, Scope::All, 1).await;
+    let left = read(&world, Scope::All).await;
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].record["sip_call_id"], "recent@example.invalid");
 

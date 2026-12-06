@@ -1224,7 +1224,8 @@ export type ApiTokenScope =
   | "calls:originate"
   | "recordings:read"
   | "calls:web"
-  | "calls:translate";
+  | "calls:translate"
+  | "cdrs:read";
 
 /** An API token as the list shows it: never the token itself. */
 export interface ApiToken {
@@ -1268,7 +1269,8 @@ export type OperatorTokenScope =
   | "numbers:read"
   | "numbers:write"
   | "flows:write"
-  | "calls:web";
+  | "calls:web"
+  | "cdrs:read";
 
 /** An operator token as the list shows it: never the token itself. It acts as the operator who issued it. */
 export interface OperatorToken {

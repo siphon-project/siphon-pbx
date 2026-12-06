@@ -323,7 +323,6 @@ pub async fn resend_from(
                 .to_owned(),
         ));
     }
-    let after_xid = from.cursor.as_ref().map(Cursor::xid_text);
     let after_seq = from.cursor.as_ref().map(Cursor::seq);
     let since = from.since.map(time::system_time);
     let usable = match receiver {
@@ -345,15 +344,15 @@ pub async fn resend_from(
                 "INSERT INTO cdr_delivery_outbox AS o (cdr_seq, tenant_id, receiver)
                  SELECT c.seq, c.tenant_id, $1
                  FROM cdrs c
-                 WHERE ($2::text IS NULL OR (c.xid, c.seq) > ($2::text::xid8, $3::bigint))
-                   AND ($4::timestamptz IS NULL OR c.ended_at >= $4)
+                 WHERE ($2::bigint IS NULL OR c.seq > $2)
+                   AND ($3::timestamptz IS NULL OR c.ended_at >= $3)
                    AND {usable}
                  ON CONFLICT (cdr_seq, receiver) DO UPDATE
                  SET state = 'due', attempts = 0, next_attempt_at = now(), last_error = NULL,
                      last_status = NULL, delivered_at = NULL
                  WHERE o.state <> 'due'"
             ),
-            &[&receiver.as_str(), &after_xid, &after_seq, &since],
+            &[&receiver.as_str(), &after_seq, &since],
         )
         .await?;
     audit::record(

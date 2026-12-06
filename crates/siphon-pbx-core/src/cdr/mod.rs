@@ -35,7 +35,7 @@ pub use rules::{
     leg_disposition,
 };
 pub(crate) use store::enqueue;
-pub use store::{Cursor, MAX_PAGE, Page, SETTLE, Scope, Stored, page};
+pub use store::{Cursor, INSERT_LOCK_KEY, MAX_PAGE, Page, SETTLE, Scope, Stored, insert, page};
 
 /// The version of the record's shape. A field may be added within a version; none is renamed, retyped or
 /// given a new meaning without it moving.

@@ -15866,7 +15866,7 @@ fn route_section(path: &str) -> &'static str {
         (&["/queues"], "queues"),
         (&["/extensions", "/credentials"], "extensions"),
         (&["/mailboxes"], "mailboxes"),
-        (&["/calls"], "calls"),
+        (&["/calls", "/cdrs"], "calls"),
         (&["/recordings"], "recordings"),
         (&["/feature-codes"], "feature_codes"),
         (&["/trunks"], "trunks"),
@@ -15919,6 +15919,11 @@ fn refusal_code(section: &str) -> &'static str {
 
 /// The routes a program holding an API token uses, which take no session at all.
 fn token_route(method: &str, path: &str) -> bool {
+    // The call detail records take a session in the calls section as well as a token, so a session is not
+    // refused at the door: it is swept as the calls section's route, which is what it is.
+    if (method, path) == ("GET", "/api/v1/cdrs") {
+        return false;
+    }
     siphon_pbx_api::ORGANISATION_TOKEN_ROUTES
         .iter()
         .any(|route| {
@@ -24536,7 +24541,7 @@ async fn operator_token(operator: &mut App, name: &str, scopes: &[&str]) -> (Str
 }
 
 /// Every scope an operator token can carry.
-const EVERY_OPERATOR_SCOPE: [&str; 14] = [
+const EVERY_OPERATOR_SCOPE: [&str; 15] = [
     "organisations:read",
     "organisations:write",
     "voice-bot:write",
@@ -24551,6 +24556,7 @@ const EVERY_OPERATOR_SCOPE: [&str; 14] = [
     "numbers:write",
     "flows:write",
     "calls:web",
+    "cdrs:read",
 ];
 
 /// The operator audit log's entries for `action`, newest first.
@@ -30549,6 +30555,391 @@ async fn a_frozen_call(test: &TestDatabase, tenant: &siphon_pbx_core::TenantId, 
         .freeze_due()
         .await
         .expect("freeze");
+}
+
+// ── pulling call detail records by cursor ────────────────────────────────────────────────────────────
+
+/// How a pull presents itself: a program holding an organisation's token, a program holding an operator's, or
+/// a signed-in session.
+enum Credential<'a> {
+    Backend(&'a str),
+    Program(&'a str),
+    Session,
+}
+
+/// Pull `path` once and require the page to hold at least `count` records: a record is readable the moment
+/// the freeze that wrote it has committed, so there is nothing to wait for.
+async fn pull_at_least(
+    app: &mut App,
+    path: &str,
+    credential: Credential<'_>,
+    count: usize,
+) -> Reply {
+    let reply = match credential {
+        Credential::Backend(token) => app.as_a_backend("GET", path, Some(token), None).await,
+        Credential::Program(token) => app.as_a_program("GET", path, token, None).await,
+        Credential::Session => app.get(path).await,
+    };
+    let held = reply.body["cdrs"].as_array().map_or(0, Vec::len);
+    assert!(
+        reply.status != StatusCode::OK || held >= count,
+        "fewer than {count} records straight after they were frozen: {}",
+        reply.body
+    );
+    reply
+}
+
+/// The `sip_call_id`s of a page's records, in the order they came.
+fn pulled(page: &Value) -> Vec<String> {
+    page["cdrs"]
+        .as_array()
+        .expect("cdrs")
+        .iter()
+        .map(|record| {
+            record["sip_call_id"]
+                .as_str()
+                .expect("sip_call_id")
+                .to_owned()
+        })
+        .collect()
+}
+
+/// The operator pulls every organisation's records, or one's by id or external reference, with a token that
+/// holds `cdrs:read` and no other; a token without it is refused, and the console's session may pull too.
+#[tokio::test]
+async fn an_operator_token_with_cdrs_read_pulls_every_organisations_records_or_one() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    let (_other, other_id) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let office = tenant_of(&test, "office.test").await;
+    let other = tenant_of(&test, "other.test").await;
+    assert_eq!(other.as_str(), other_id);
+    a_frozen_call(&test, &office, "office-one").await;
+    a_frozen_call(&test, &other, "other-one").await;
+    a_frozen_call(&test, &office, "office-two").await;
+    let (reader, _) = operator_token(&mut operator, "Reader", &["cdrs:read"]).await;
+    let (writer, _) = operator_token(&mut operator, "Writer", &["organisations:read"]).await;
+
+    let refused = operator
+        .as_a_program("GET", "/api/v1/operator/cdrs", &writer, None)
+        .await;
+    assert_eq!(
+        (refused.status, refused.body["error"]["code"].clone()),
+        (StatusCode::FORBIDDEN, json!("missing_scope")),
+        "{}",
+        refused.body
+    );
+
+    let all = pull_at_least(
+        &mut operator,
+        "/api/v1/operator/cdrs",
+        Credential::Program(&reader),
+        3,
+    )
+    .await;
+    assert_eq!(all.status, StatusCode::OK, "{}", all.body);
+    assert_eq!(
+        all.headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(
+        pulled(&all.body),
+        [
+            "office-one@example.invalid",
+            "other-one@example.invalid",
+            "office-two@example.invalid"
+        ]
+    );
+    assert_eq!(all.body["more"], false);
+    // A record is the frozen one, whole: it names its organisation and the call's own facts.
+    assert_eq!(all.body["cdrs"][0]["version"], 1);
+    assert_eq!(all.body["cdrs"][0]["organisation"]["id"], office.as_str());
+    assert_eq!(all.body["cdrs"][1]["organisation"]["id"], other.as_str());
+
+    // One organisation, by id: positive (its records) beside negative (not the other's).
+    let one = pull_at_least(
+        &mut operator,
+        &format!("/api/v1/operator/cdrs?organisation={}", other.as_str()),
+        Credential::Program(&reader),
+        1,
+    )
+    .await;
+    assert_eq!(
+        pulled(&one.body),
+        ["other-one@example.invalid"],
+        "{}",
+        one.body
+    );
+    // By external reference.
+    let set = operator
+        .json(
+            "PUT",
+            &format!(
+                "/api/v1/operator/organisations/{}/external-ref",
+                office.as_str()
+            ),
+            json!({ "external_ref": "ACME-1" }),
+        )
+        .await;
+    assert!(set.status.is_success(), "{}", set.body);
+    let by_reference = pull_at_least(
+        &mut operator,
+        "/api/v1/operator/cdrs?external_ref=ACME-1",
+        Credential::Program(&reader),
+        2,
+    )
+    .await;
+    assert_eq!(
+        pulled(&by_reference.body),
+        ["office-one@example.invalid", "office-two@example.invalid"],
+        "{}",
+        by_reference.body
+    );
+    for (query, status) in [
+        (
+            "organisation=00000000-0000-4000-8000-000000000000",
+            StatusCode::NOT_FOUND,
+        ),
+        ("external_ref=NOBODY", StatusCode::NOT_FOUND),
+        ("organisation=not-an-id", StatusCode::NOT_FOUND),
+        (
+            &format!("organisation={}&external_ref=ACME-1", office.as_str()),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let reply = operator
+            .as_a_program(
+                "GET",
+                &format!("/api/v1/operator/cdrs?{query}"),
+                &reader,
+                None,
+            )
+            .await;
+        assert_eq!(reply.status, status, "{query}: {}", reply.body);
+    }
+    // The console's own session reads them too, as it does every route a token may use.
+    let console = pull_at_least(
+        &mut operator,
+        "/api/v1/operator/cdrs",
+        Credential::Session,
+        3,
+    )
+    .await;
+    assert_eq!(console.status, StatusCode::OK, "{}", console.body);
+    assert_eq!(pulled(&console.body).len(), 3);
+    test.finish().await.expect("cleanup");
+}
+
+/// A token of an organisation reads that organisation's records and nobody else's, a token without the scope
+/// is refused, and a request from a browser is refused whatever it holds.
+#[tokio::test]
+async fn an_organisation_token_with_cdrs_read_pulls_its_own_records_and_not_another_organisations()
+{
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let office_tenant = tenant_of(&test, "office.test").await;
+    let other_tenant = tenant_of(&test, "other.test").await;
+    a_frozen_call(&test, &office_tenant, "office-call").await;
+    a_frozen_call(&test, &other_tenant, "other-call").await;
+    let reader = token_with(&mut office, "Billing", json!(["cdrs:read"])).await;
+    let without = token_with(&mut office, "Recordings", json!(["recordings:read"])).await;
+    let others_reader = token_with(&mut other, "Billing", json!(["cdrs:read"])).await;
+
+    // The other organisation's record is waited for first: it was written after this one's, so once it is
+    // visible so is this, and "the other's is not here" is then a statement about the records and not the clock.
+    let theirs = pull_at_least(
+        &mut other,
+        "/api/v1/cdrs",
+        Credential::Backend(&others_reader),
+        1,
+    )
+    .await;
+    let own = pull_at_least(&mut office, "/api/v1/cdrs", Credential::Backend(&reader), 1).await;
+    assert_eq!(own.status, StatusCode::OK, "{}", own.body);
+    // Its own is there, and the other organisation's, which exists, is not.
+    assert_eq!(pulled(&own.body), ["office-call@example.invalid"]);
+    assert_eq!(
+        own.headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(pulled(&theirs.body), ["other-call@example.invalid"]);
+    // A token of the other organisation is not this one's.
+    let wrong_house = office
+        .as_a_backend("GET", "/api/v1/cdrs", Some(&others_reader), None)
+        .await;
+    assert_eq!(
+        wrong_house.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        wrong_house.body
+    );
+
+    let refused = office
+        .as_a_backend("GET", "/api/v1/cdrs", Some(&without), None)
+        .await;
+    assert_eq!(
+        (refused.status, error_code(&refused)),
+        (StatusCode::FORBIDDEN, "insufficient_scope"),
+        "{}",
+        refused.body
+    );
+    // An operator token is no organisation's.
+    let (operators, _) = operator_token(&mut operator, "Reader", &["cdrs:read"]).await;
+    let operators_token = office
+        .as_a_backend("GET", "/api/v1/cdrs", Some(&operators), None)
+        .await;
+    assert_eq!(
+        operators_token.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        operators_token.body
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// A session reads them in the calls section: an administrator, and a member only when a group grants it.
+#[tokio::test]
+async fn a_member_pulls_the_records_only_when_a_group_grants_the_calls_section() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let tenant = tenant_of(&test, "office.test").await;
+    a_frozen_call(&test, &tenant, "office-call").await;
+    let mut member = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+    let sam = user_id(&mut office, "sam@example.com").await;
+
+    let administrator = pull_at_least(&mut office, "/api/v1/cdrs", Credential::Session, 1).await;
+    assert_eq!(
+        administrator.status,
+        StatusCode::OK,
+        "{}",
+        administrator.body
+    );
+    assert_eq!(pulled(&administrator.body), ["office-call@example.invalid"]);
+
+    let refused = member.get("/api/v1/cdrs").await;
+    assert_eq!(
+        (refused.status, error_code(&refused)),
+        (StatusCode::FORBIDDEN, "section_required"),
+        "{}",
+        refused.body
+    );
+    // A group that grants another section is no way in.
+    let group = permission_group(&mut office, "Helpers", &["recordings"], &[&sam]).await;
+    assert_eq!(
+        member.get("/api/v1/cdrs").await.status,
+        StatusCode::FORBIDDEN
+    );
+    grant_sections(&mut office, &group, "Helpers", &["calls"]).await;
+    let granted = pull_at_least(&mut member, "/api/v1/cdrs", Credential::Session, 1).await;
+    assert_eq!(granted.status, StatusCode::OK, "{}", granted.body);
+    assert_eq!(pulled(&granted.body), ["office-call@example.invalid"]);
+    test.finish().await.expect("cleanup");
+}
+
+/// Paging with the cursor returns every record exactly once, in order; a page with nothing new gives the
+/// cursor back so a poller can resume; a cursor that is not one, and a limit out of range, are 400.
+#[tokio::test]
+async fn paging_with_next_cursor_returns_every_record_once_and_an_empty_page_gives_the_cursor_back()
+{
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let token = token_with(&mut office, "Billing", json!(["cdrs:read"])).await;
+
+    // Nothing yet and no cursor: no cursor to give.
+    let none = office
+        .as_a_backend("GET", "/api/v1/cdrs", Some(&token), None)
+        .await;
+    assert_eq!(
+        none.body,
+        json!({ "cdrs": [], "next_cursor": null, "more": false })
+    );
+
+    let names: Vec<String> = (0..5).map(|index| format!("call-{index}")).collect();
+    for name in &names {
+        a_frozen_call(&test, &tenant, name).await;
+    }
+    // Paging two at a time: three pages tile the five records, in order, and only the last says it is done.
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut says_more = Vec::new();
+    loop {
+        let path = match &cursor {
+            Some(cursor) => format!("/api/v1/cdrs?limit=2&cursor={cursor}"),
+            None => "/api/v1/cdrs?limit=2".to_owned(),
+        };
+        let page = office.as_a_backend("GET", &path, Some(&token), None).await;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+        assert!(pulled(&page.body).len() <= 2, "{}", page.body);
+        seen.extend(pulled(&page.body));
+        says_more.push(page.body["more"] == true);
+        cursor = page.body["next_cursor"].as_str().map(str::to_owned);
+        if page.body["more"] != true {
+            break;
+        }
+        assert!(says_more.len() < 10, "paging does not end");
+    }
+    assert_eq!(says_more, [true, true, false]);
+    let expected: Vec<String> = names
+        .iter()
+        .map(|name| format!("{name}@example.invalid"))
+        .collect();
+    assert_eq!(seen, expected, "every record once, in order");
+
+    // Caught up: an empty page that echoes the cursor it was given.
+    let cursor = cursor.expect("a cursor after the last record");
+    let caught_up = office
+        .as_a_backend(
+            "GET",
+            &format!("/api/v1/cdrs?cursor={cursor}"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(
+        caught_up.body,
+        json!({ "cdrs": [], "next_cursor": cursor, "more": false })
+    );
+    // And a record frozen afterwards is the next page.
+    a_frozen_call(&test, &tenant, "call-late").await;
+    let later = pull_at_least(
+        &mut office,
+        &format!("/api/v1/cdrs?cursor={cursor}"),
+        Credential::Backend(&token),
+        1,
+    )
+    .await;
+    assert_eq!(pulled(&later.body), ["call-late@example.invalid"]);
+
+    for query in [
+        "cursor=not-a-cursor",
+        "cursor=",
+        "limit=0",
+        "limit=-1",
+        "limit=1001",
+        "limit=many",
+        "surprise=1",
+    ] {
+        let reply = office
+            .as_a_backend("GET", &format!("/api/v1/cdrs?{query}"), Some(&token), None)
+            .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{query}: {}",
+            reply.body
+        );
+    }
+    let largest = office
+        .as_a_backend("GET", "/api/v1/cdrs?limit=1000", Some(&token), None)
+        .await;
+    assert_eq!(largest.status, StatusCode::OK, "{}", largest.body);
+    test.finish().await.expect("cleanup");
 }
 
 /// The operator's CDR receiver: the token goes in and never comes out, the signing secret comes back once,
@@ -38907,6 +39298,30 @@ async fn every_answer_of_an_operator_route_fits_the_schema_the_document_gives_it
     let plan = json!({ "country_code": "31", "national_prefix": "0", "international_prefix": "00",
                        "emergency_numbers": ["112"], "premium_prefixes": [], "extension_digits": 4 });
 
+    // Call detail records, with one to read: a page that holds a record is what the document's schema is checked
+    // against, so the record is waited for.
+    a_frozen_call(
+        &test,
+        &siphon_pbx_core::TenantId::new(id.clone()),
+        "documented",
+    )
+    .await;
+    pull_at_least(
+        &mut operator,
+        "/api/v1/operator/cdrs",
+        Credential::Session,
+        1,
+    )
+    .await;
+    let records = api
+        .call(&mut operator, "GET", "/operator/cdrs", &[], None, 200)
+        .await;
+    assert!(
+        records.body["cdrs"][0]["cdr_id"].is_string(),
+        "{}",
+        records.body
+    );
+
     // Organisations.
     api.call(&mut operator, "GET", o, &[], None, 200).await;
     let created = api
@@ -40174,7 +40589,7 @@ async fn every_operation_of_the_document_is_a_route_the_router_serves_with_that_
         );
         organisation_walked += 1;
     }
-    assert_eq!(organisation_walked, 5);
+    assert_eq!(organisation_walked, 6);
     // The positive control: a method the router does not serve on a documented path is not a route.
     let absent = operator
         .as_a_program("PATCH", "/api/v1/operator/organisations", &token, None)
@@ -40550,6 +40965,7 @@ async fn an_organisation_token_route_needs_exactly_the_scope_its_table_row_names
         "recordings:read",
         "calls:web",
         "calls:translate",
+        "cdrs:read",
     ];
     let body = json!({ "to": "+15550100", "destination": { "voice_bot": bot } });
 

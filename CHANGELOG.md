@@ -24,6 +24,14 @@ All notable changes to siphon-pbx are documented here. The format follows
   be listed and one sent again (`/cdr-deliveries`, `/operator/cdr-deliveries`), the operator can queue a range
   again after an outage (`/operator/cdr-deliveries/resend-from`), and `siphon-pbx cdr-delivery apply` sets the
   operator's receiver from files. See the call detail record page of the documentation.
+- **Call detail records can be pulled by cursor.** `GET /cdrs` returns an organisation's own records and
+  `GET /operator/cdrs` every organisation's (or one's, with `organisation` or `external_ref`), oldest first, a page
+  at a time (`limit` 1 to 1000, 100 by default) with `next_cursor` to carry on. A cursor can never skip a record
+  that commits out of order, an empty page gives the cursor back so a poller can resume, and the records are the
+  frozen JSON the webhook sends, for a nightly reconciliation against it. A new token scope, `cdrs:read`, opens
+  each: an organisation API token for its own, an operator token for all (neither reaches where records are
+  delivered). The console's session reads them too, an organisation's administrator or a member whose groups
+  grant the calls section. The record's JSON Schema is published as `docs/schemas/cdr-v1.schema.json`.
 - **A call keeps the SIP status and reason it ended with, and which side hung up.** `/calls` and the call
   detail show `hangup_sip_code` (487 for a CANCEL, 408 for a ring that ran out, a far end's refusal such as
   486; empty for a plain BYE) and `hangup_reason`. `ended_by` now follows the party siphon-sip names for a BYE

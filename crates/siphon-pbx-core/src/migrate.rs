@@ -1240,6 +1240,23 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 127,
         sql: include_str!("../migrations/0139_cdr_delivery.sql"),
     },
+    Migration {
+        version: 140,
+        name: "cdrs read scope",
+        // **Contracting.** It widens both token scopes CHECKs, and the release before it reads a token's scopes
+        // into a closed enum that refuses one it does not know.
+        compatible_from: 140,
+        sql: include_str!("../migrations/0140_cdrs_read_scope.sql"),
+    },
+    Migration {
+        version: 141,
+        name: "cdr sequence order",
+        // **Contracting**, though only in the strict sense: it drops `cdrs.xid`, which no release before the
+        // one that has 0136 to 0140 can read or write, since `cdrs` itself is new in this series and none of it
+        // has been released. So its `compatible_from` is its own number, the same as the migration before it.
+        compatible_from: 141,
+        sql: include_str!("../migrations/0141_cdr_sequence_order.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their
