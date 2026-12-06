@@ -2598,8 +2598,12 @@ export interface CallRecord {
   /** siphon-sip's reason for the call's end (`bye`, `cancelled`, `ring timeout`). Null for a call recorded
    *  before this was kept. */
   hangup_reason: string | null;
-  /** The direction of the flow the call entered. Null for a call recorded before this was kept. */
-  direction: "inbound" | "outbound" | null;
+  /** Which way the call went: `internal` is an extension's call to something inside the organisation that never
+   *  left through a trunk. Null for a call recorded before this was kept. */
+  direction: "inbound" | "outbound" | "internal" | null;
+  /** The id of the root call this one was placed on behalf of (a voice bot's callback names the call the bot
+   *  asked from). Null for a call nobody placed on behalf of. Not a reference: the root may be gone. */
+  linked_call_id: string | null;
   /** Whether the caller withheld their identity. Null (not false) for a call recorded before this was kept. */
   caller_withheld: boolean | null;
   /** Every voice bot the call was handed to, in order. Null for a call recorded before this was kept; an
@@ -2709,8 +2713,12 @@ export type LegOutcome = "ringing" | "answered" | "rejected" | "timeout" | "canc
  * One leg a call placed: a phone or a carrier it rang, as its own SIP dialog under a Call-ID siphon-sip
  * generated. That Call-ID is what the leg's own captured traffic is filed under.
  */
+/** What a leg is: one a dial placed, the consult of a warm transfer, or the target of a desk phone's blind transfer. */
+export type LegKind = "branch" | "consult" | "transfer";
+
 export interface CallLeg {
   leg_id: string;
+  kind: LegKind;
   sip_call_id: string;
   /** The URI the branch rang; for an extension, the contact its address-of-record resolved to. */
   target: string;

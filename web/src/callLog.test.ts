@@ -97,6 +97,7 @@ function record(overrides: Partial<CallRecord> = {}): CallRecord {
     hangup_sip_code: null,
     hangup_reason: null,
     direction: null,
+    linked_call_id: null,
     caller_withheld: null,
     voice_bots: null,
     siprec: null,
@@ -337,6 +338,7 @@ describe("the call log", () => {
   it("names every leg the call placed after the one it arrived on, in ring order", () => {
     const leg = (number: string, outcome: LegOutcome, code: number): CallLeg => ({
       leg_id: `leg-${number}`,
+      kind: "branch",
       sip_call_id: `b2b-${number}@192.0.2.10`,
       target: `sip:${number}@192.0.2.20:5060`,
       aor: `sip:${number}@office.test`,
@@ -374,6 +376,7 @@ describe("the call log", () => {
         legs: [
           {
             leg_id: "leg-1",
+            kind: "branch",
             sip_call_id: "b2b-1@192.0.2.10",
             target: "sip:+15550177@carrier.test",
             aor: null,

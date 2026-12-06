@@ -1154,6 +1154,16 @@ pub(crate) fn input_for(event: &CallEvent, channel: &str) -> Option<CallInput> {
             .peer_replaced()
             .map(|replaced| CallInput::PeerReplaced {
                 target_sip_call_id: replaced.target_sip_call_id,
+                origin: replaced.origin,
+            }),
+        // The counterpart: the replacement did not happen. Exactly one of the two follows each, and a desk
+        // phone's blind transfer that nobody reports the outcome of would be a leg left ringing on the record.
+        SipEvent::ReplaceFailed => event
+            .replace_failed()
+            .map(|failed| CallInput::ReplaceFailed {
+                status: failed.status,
+                call_kept: failed.call_kept,
+                origin: failed.origin,
             }),
         // The split's two events. Typed by the SDK, so nothing here parses JSON by hand: `channels` is the
         // only place anything says which SIP party is on which side of the stereo stream, and `isolated` is
@@ -3766,9 +3776,51 @@ mod tests {
         assert_eq!(
             input_for(&replaced, "channel-1"),
             Some(CallInput::PeerReplaced {
-                target_sip_call_id: "target-leg@siphon".to_owned()
+                target_sip_call_id: "target-leg@siphon".to_owned(),
+                origin: "refer".to_owned(),
             })
         );
+    }
+
+    /// A replacement that did not happen, in the shape siphon-sip emits it (`transfer_fork.rs`: `status`,
+    /// `call_kept`, `origin`): a desk phone's blind transfer whose target refused (486), whose target never
+    /// answered (408), and one whose payload cannot be read, which is no input and not a panic.
+    #[test]
+    fn a_failed_transfer_reaches_the_adapter_as_its_own_input() {
+        for (status, call_kept) in [(486, true), (408, true), (503, false)] {
+            let failed = event(
+                "ReplaceFailed",
+                serde_json::json!({
+                    "status": status,
+                    "call_kept": call_kept,
+                    "origin": "refer",
+                }),
+            );
+            assert_eq!(
+                input_for(&failed, "channel-1"),
+                Some(CallInput::ReplaceFailed {
+                    status,
+                    call_kept,
+                    origin: "refer".to_owned(),
+                }),
+                "status {status}"
+            );
+        }
+        let siphon_decided = event(
+            "ReplaceFailed",
+            serde_json::json!({"status": 486, "call_kept": true, "origin": "siphon"}),
+        );
+        assert_eq!(
+            input_for(&siphon_decided, "channel-1"),
+            Some(CallInput::ReplaceFailed {
+                status: 486,
+                call_kept: true,
+                origin: "siphon".to_owned(),
+            }),
+            "the origin travels so the actor can leave a replacement it did not ask for alone"
+        );
+        let unreadable = event("ReplaceFailed", serde_json::json!({"status": "busy"}));
+        assert_eq!(input_for(&unreadable, "channel-1"), None);
     }
 
     #[test]

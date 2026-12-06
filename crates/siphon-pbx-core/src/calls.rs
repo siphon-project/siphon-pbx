@@ -71,8 +71,14 @@ pub struct CallDetails {
     /// siphon-sip's own word for why the call ended (`bye`, `cancelled`, `ring timeout`), at most 64
     /// characters when stored.
     pub hangup_reason: Option<String>,
-    /// The direction of the flow the call entered, or of the call an API token placed.
-    pub direction: Option<FlowDirection>,
+    /// Which way the call went: see [`CallDirection`].
+    pub direction: Option<CallDirection>,
+    /// The id the call's row is written under, when the call was given one as it began, so that a call placed
+    /// on its behalf can name it before it has ended. `None` has the database choose one at record time.
+    /// Ignored for a call that is written under an [`Origination`], which names its own.
+    pub id: Option<String>,
+    /// The root call this one was placed on behalf of: see [`Call::linked_call_id`].
+    pub linked_call_id: Option<String>,
     /// Whether the caller withheld their identity.
     pub caller_withheld: Option<bool>,
     /// The trunk a call that arrived over SIP came in on, settled from its source address by the same
@@ -93,6 +99,49 @@ pub struct CallDetails {
     /// What the call's translation came to, when a translator was attached to it at any point. `None` for a
     /// call that never was, which is not the same as one translated for no time.
     pub translation: Option<TranslationRecord>,
+}
+
+/// Which way a call went, as its record keeps it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallDirection {
+    /// A call that arrived from outside the organisation, on a number it owns.
+    Inbound,
+    /// A call the organisation placed to outside it, through a trunk (or an IMS line's breakout).
+    Outbound,
+    /// A call one of the organisation's registered extensions placed to something inside it (an extension, a
+    /// ring group, a queue, a voicemail box, a feature code) that never left through a trunk.
+    Internal,
+}
+
+impl CallDirection {
+    /// How it is stored, and how the API reports it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inbound => "inbound",
+            Self::Outbound => "outbound",
+            Self::Internal => "internal",
+        }
+    }
+
+    /// Read one back from storage.
+    pub fn parse(stored: &str) -> Option<Self> {
+        match stored {
+            "inbound" => Some(Self::Inbound),
+            "outbound" => Some(Self::Outbound),
+            "internal" => Some(Self::Internal),
+            _ => None,
+        }
+    }
+}
+
+impl From<FlowDirection> for CallDirection {
+    fn from(direction: FlowDirection) -> Self {
+        match direction {
+            FlowDirection::Inbound => Self::Inbound,
+            FlowDirection::Outbound => Self::Outbound,
+        }
+    }
 }
 
 /// What a call's translation came to, as the call's record keeps it.
@@ -197,6 +246,41 @@ pub struct LegRecord {
     /// How the leg ended, or `None` for a leg the control plane never reported an outcome for — which a
     /// call that ended mid-ring can leave behind.
     pub ended: Option<LegEnd>,
+    /// What kind of leg it is.
+    pub kind: LegKind,
+}
+
+/// What kind of leg a [`LegRecord`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LegKind {
+    /// A leg a dial placed: a phone or a carrier the call rang.
+    Branch,
+    /// The leg a warm transfer's consult placed to the destination while the caller was on hold.
+    Consult,
+    /// The leg a desk phone's REFER (a blind transfer) sent the call to.
+    Transfer,
+}
+
+impl LegKind {
+    /// How it is stored, and how the API reports it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Branch => "branch",
+            Self::Consult => "consult",
+            Self::Transfer => "transfer",
+        }
+    }
+
+    /// Read one back from storage.
+    pub fn parse(stored: &str) -> Option<Self> {
+        match stored {
+            "branch" => Some(Self::Branch),
+            "consult" => Some(Self::Consult),
+            "transfer" => Some(Self::Transfer),
+            _ => None,
+        }
+    }
 }
 
 /// How a leg ended.
@@ -279,6 +363,8 @@ pub struct Leg {
     pub reason: Option<String>,
     pub started_at: jiff::Timestamp,
     pub ended_at: Option<jiff::Timestamp>,
+    /// `branch`, `consult` or `transfer`: see [`LegKind`].
+    pub kind: LegKind,
 }
 
 /// A call read back from the history.
@@ -333,8 +419,13 @@ pub struct Call {
     /// siphon-sip's reason for the call's end (`bye`, `cancelled`, `ring timeout`, ...). Null for a call
     /// recorded before this was kept.
     pub hangup_reason: Option<String>,
-    /// `inbound` or `outbound`. Null for a call recorded before this was kept.
-    pub direction: Option<FlowDirection>,
+    /// `inbound`, `outbound` or `internal`: see [`CallDirection`]. Null for a call recorded before this was kept.
+    pub direction: Option<CallDirection>,
+    /// The id of the root call this one was placed on behalf of (a voice bot's callback names the call the bot
+    /// asked from; a callback of a callback names the first), or null for a call nobody placed on behalf of.
+    /// **Not a reference**: the root may have been deleted by retention, and the row is written before the
+    /// root's own, so it can name a call that is not in the history (yet).
+    pub linked_call_id: Option<String>,
     /// Whether the caller withheld their identity. Null for a call recorded before this was kept, which is
     /// not the same as false.
     pub caller_withheld: Option<bool>,
@@ -402,7 +493,7 @@ fn select_calls(member: usize) -> String {
                 calls.caller_withheld, calls.voice_bots::text, calls.siprec::text, calls.legal_hold_by,
                 calls.web_call_id::text, calls.web_call_marker, calls.translated_secs,
                 calls.translation_end_reason, host(calls.siprec_source), calls.siprec_selected_by,
-                calls.hangup_sip_code, calls.hangup_reason
+                calls.hangup_sip_code, calls.hangup_reason, calls.linked_call_id::text
          FROM calls
          LEFT JOIN flows ON flows.tenant_id = calls.tenant_id AND flows.id = calls.flow_id
          LEFT JOIN trunks ON trunks.tenant_id = calls.tenant_id AND trunks.id = calls.trunk_id",
@@ -602,7 +693,10 @@ async fn insert_row(
     let final_code = row.final_code.map(i32::from);
     let flow_id = row.flow_id.map(FlowId::as_str);
     let caller_extension = row.caller_extension.map(ExtensionId::as_str);
-    let id = origination.map(|origination| origination.id.as_str());
+    let id = origination
+        .map(|origination| origination.id.as_str())
+        .or(row.details.id.as_deref())
+        .filter(|id| is_uuid(id));
     let token = origination
         .and_then(|origination| origination.token.as_ref())
         .map(ApiTokenId::as_str);
@@ -625,7 +719,14 @@ async fn insert_row(
         .hangup_reason
         .as_deref()
         .map(|reason| reason.chars().take(64).collect::<String>());
-    let direction = row.details.direction.map(FlowDirection::as_str);
+    let direction = row.details.direction.map(CallDirection::as_str);
+    // An originated call is written under the id its request was answered with; any other flow call under
+    // the one it was given as it began, when it was, which is what a call placed on its behalf names.
+    let linked_call_id = row
+        .details
+        .linked_call_id
+        .as_deref()
+        .filter(|linked| is_uuid(linked));
     let web_call_id = row.details.web_call.as_ref().map(|web| web.id.as_str());
     let web_call_marker = row
         .details
@@ -653,14 +754,16 @@ async fn insert_row(
                                 caller_extension, api_token_id, api_token_name, trunk_id, node_id,
                                 answered_at, ended_by, direction, caller_withheld, voice_bots, siprec,
                                 web_call_id, web_call_marker, translated_secs, translation_end_reason,
-                                siprec_source, siprec_selected_by, hangup_sip_code, hangup_reason)
+                                siprec_source, siprec_selected_by, hangup_sip_code, hangup_reason,
+                                linked_call_id)
              VALUES (coalesce($14::text::uuid, gen_random_uuid()), $1::text::uuid, $2, $3, $4, $5,
                      $6::text::uuid, $7, $8, $9, $10, $11::text::jsonb, $12::text::jsonb, $13,
                      (SELECT id FROM api_tokens WHERE tenant_id = $1::text::uuid AND id = $15::text::uuid),
                      $16,
                      (SELECT id FROM trunks WHERE tenant_id = $1::text::uuid AND id = $17::text::uuid),
                      $18, $19, $20, $21, $22, $23::text::jsonb, $24::text::jsonb,
-                     $25::text::uuid, $26, $27, $28, $29::text::inet, $30, $31, $32)
+                     $25::text::uuid, $26, $27, $28, $29::text::inet, $30, $31, $32,
+                     $33::text::uuid)
              RETURNING id::text",
             &[
                 &row.tenant.as_str(),
@@ -695,6 +798,7 @@ async fn insert_row(
                 &row.siprec_selected_by,
                 &hangup_sip_code,
                 &hangup_reason,
+                &linked_call_id,
             ],
         )
         .await?
@@ -790,8 +894,8 @@ async fn insert_leg(
         .execute(
             "INSERT INTO call_legs (call_id, position, leg_id, sip_call_id, target, aor,
                                     extension_number, outcome, code, reason, started_at, ended_at,
-                                    node_id)
-             VALUES ($1::text::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+                                    node_id, kind)
+             VALUES ($1::text::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
             &[
                 &call_id,
                 &position,
@@ -806,6 +910,7 @@ async fn insert_leg(
                 &time::system_time(leg.started_at),
                 &ended_at,
                 &node.as_str(),
+                &leg.kind.as_str(),
             ],
         )
         .await?;
@@ -923,6 +1028,33 @@ pub async fn by_sip_call_id(
     with_legs(&connection, viewer, calls).await
 }
 
+/// The calls `viewer` may see that were placed on behalf of the call `root` (their `linked_call_id` is it), oldest
+/// first: a voice bot's callbacks of one call, however deep the chain. The root itself is not among them.
+///
+/// Not found is an empty list, and so is an id that is no UUID's: the root may be long gone, and the link
+/// outlives it.
+pub async fn linked_to(database: &Database, viewer: &Viewer, root: &str) -> Result<Vec<Call>> {
+    if !is_uuid(root) {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "{}
+         WHERE {} AND calls.linked_call_id = $3::text::uuid
+         ORDER BY calls.started_at, calls.id",
+        select_calls(2),
+        visible_call(1, 2)
+    );
+    let connection = database.get().await?;
+    let rows = connection
+        .query(
+            sql.as_str(),
+            &[&viewer.tenant().as_str(), &viewer.member(), &root],
+        )
+        .await?;
+    let calls = rows.iter().map(from_row).collect::<Result<Vec<Call>>>()?;
+    with_legs(&connection, viewer, calls).await
+}
+
 /// The call `id` of `tenant` that the API token `token` placed, once it is over.
 ///
 /// **Only a call that token placed**: a token able to place calls reads back what became of its own and of
@@ -976,7 +1108,7 @@ async fn with_legs(
         .query(
             &format!(
                 "SELECT call_id::text, leg_id, sip_call_id, target, aor, extension_number, outcome,
-                        code, reason, started_at, ended_at
+                        code, reason, started_at, ended_at, kind
                  FROM call_legs
                  WHERE call_id = ANY ($1::text[]::uuid[]) AND {}
                  ORDER BY call_id, position",
@@ -1010,6 +1142,11 @@ async fn with_legs(
                 reason: format!("outcome {outcome} is not one this release knows"),
             });
         }
+        let kind: String = row.get(11);
+        let kind = LegKind::parse(&kind).ok_or_else(|| Error::Corrupt {
+            what: "call leg",
+            reason: format!("kind {kind} is not one this release knows"),
+        })?;
         by_call.entry(row.get(0)).or_default().push(Leg {
             leg_id: row.get(1),
             sip_call_id: row.get(2),
@@ -1021,6 +1158,7 @@ async fn with_legs(
             reason: row.get(8),
             started_at: time::timestamp(row.get::<_, SystemTime>(9))?,
             ended_at,
+            kind,
         });
     }
     for call in &mut calls {
@@ -1101,8 +1239,14 @@ fn from_row(row: &tokio_postgres::Row) -> Result<Call> {
             .transpose()?,
         direction: row
             .get::<_, Option<String>>(21)
-            .map(|stored| parse_stored::<FlowDirection>("call direction", &format!("\"{stored}\"")))
+            .map(|stored| {
+                CallDirection::parse(&stored).ok_or_else(|| Error::Corrupt {
+                    what: "call",
+                    reason: format!("direction {stored} is not one this release knows"),
+                })
+            })
             .transpose()?,
+        linked_call_id: row.get(34),
         caller_withheld: row.get(22),
         voice_bots: row
             .get::<_, Option<String>>(23)

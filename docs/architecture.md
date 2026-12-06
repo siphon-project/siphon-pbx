@@ -916,13 +916,17 @@ the trunk the call leaves by, the number it shows and whether the destination ma
 decided in the one place that decides them for a call a phone dials itself. A transfer is not a second
 dial plan, and a transfer the flow places no call for is refused rather than sent out some other way.
 
-A transferred call's **record does not name where the call went**, and that is a gap of ours rather than a
-property of transfers. The leg a transfer rings is placed by siphon-sip on the REFER rather than by a
-`dial`, so no `DialBranch` names it and it is not one of the call's legs; what the record holds is the call
-up to the transfer — the flow it ran, the phone that answered, and that answer as its outcome. siphon-sip
-*does* report the move on the surviving channel (`PeerReplaced`, carrying the new leg's Call-ID and
-`origin: "refer"`), and reading that event is unbuilt. Until it is, which call was transferred and to whom
-is answered by the log line the transfer writes, carrying the `Refer-To` and the referring extension.
+A transferred call's **record names where the call went**, as a leg of `kind` `transfer`. The leg a transfer
+rings is placed by siphon-sip on the REFER rather than by a `dial`, so no `DialBranch` names it; the PBX
+opens the leg when it accepts the REFER (`started_at`, the target's address-of-record and extension) and
+siphon-sip's report closes it: `PeerReplaced` with `origin: "refer"` is the target answering, and gives the
+leg its Call-ID and an `answered` outcome at that moment; `ReplaceFailed` with `origin: "refer"` is the target
+refusing (`rejected` with its status) or never answering (`timeout`, 408), and the leg has no Call-ID because
+none was reported. A REFER nobody reported the outcome of before the call ended leaves the leg with no outcome
+(`ringing`), as a branch the call ended on mid-ring is. Another `origin` (`siphon`, a script or controller
+deciding) is not a blind transfer and opens or closes no leg. Legs carry a `kind`: `branch` (a dial's),
+`consult` (a warm transfer's consult) or `transfer`. A transfer out to a number counts as the call having used
+a trunk for its direction.
 
 A transfer is authorised the way a call out is and never by anything the asking party wrote. The call's own
 caller is authorised by the registrar — which live binding its INVITE's source belongs to — and a party the
@@ -2513,8 +2517,16 @@ can also write) and a channel count read from the file.
   default:
   - `answered_at`, the instant the caller was answered, taken from the one place every pass of the call's
     loop starts, so a sixth way of answering would not leave it unset;
-  - `direction` (`inbound` or `outbound`), the direction of the flow the call entered. A different question
-    from the recordings' derived direction above, which also tells an internal call apart;
+  - `direction` (`inbound`, `outbound` or `internal`). A call one of the organisation's extensions placed is
+    `internal` unless it went out through a trunk (a dial out, a divert or transfer to a number, a consult to
+    a number) or entered the organisation's stored outbound flow, which is `outbound`; every other call is the
+    direction of the flow it entered. An older release lists calls strictly and refuses a page holding an
+    `internal` row;
+  - `linked_call_id`, the id of the root call a call was placed on behalf of: a voice bot's callback names the
+    call the bot asked from, and a callback of a callback names the same root. Every call a flow handles is
+    given its id (`calls.id`) as it begins and is recorded under it, so the callback can name it before the
+    call has ended. Null for any other call. It is a value and not a reference, so a root removed by retention
+    does not take the link with it; `GET /calls?linked_call_id=<id>` lists the calls linked to one;
   - `caller_withheld`, from the INVITE's `Privacy` header or an anonymous From;
   - `trunk_id` for a call that arrived over SIP: the one trunk of the organisation that owns its source
     address, settled by the resolution a voice bot's call context uses, and looked up when the call ends so it
@@ -2830,7 +2842,7 @@ Content-Type: multipart/form-data; boundary=siphon-<32 hex>
   | `version` | 1 |
   | `call_id`, `sip_call_id` | siphon-pbx's id for the call, and the SIP Call-ID |
   | `organisation` | `{id, external_ref, name}` |
-  | `direction` | `inbound` or `outbound`; null for a call recorded before it was kept |
+  | `direction` | `inbound`, `outbound` or `internal`; null for a call recorded before it was kept |
   | `caller` | `{number, national, name, withheld}`: `number` in E.164 where it reads as one without guessing, `national` as someone in the organisation's country says it (needs the dialling plan); a caller who withheld their identity has no number and no name |
   | `called` | `{number, national}` |
   | `trunk` | `{id, name}` of the trunk an inbound call came in on, else null |

@@ -4166,7 +4166,6 @@ async fn a_transcript_comes_back_on_the_calls_own_route_and_only_for_its_organis
 async fn a_call_carries_the_facts_it_kept_and_null_for_the_ones_it_did_not() {
     use siphon_pbx_core::calls::{CallDetails, CallRecord, EndedBy};
     use siphon_pbx_flow::executor::{BotReport, VoiceBotVisit};
-    use siphon_pbx_flow::model::FlowDirection;
 
     let test = TestDatabase::migrated().await.expect("test database");
     let (_operator, mut app) = onboard(&test).await;
@@ -4203,7 +4202,9 @@ async fn a_call_carries_the_facts_it_kept_and_null_for_the_ones_it_did_not() {
                 ended_by: Some(EndedBy::BridgedParty),
                 hangup_sip_code: Some(486),
                 hangup_reason: Some("bye".to_owned()),
-                direction: Some(FlowDirection::Inbound),
+                direction: Some(siphon_pbx_core::calls::CallDirection::Inbound),
+                id: None,
+                linked_call_id: None,
                 caller_withheld: Some(false),
                 inbound_trunk: None,
                 web_call: None,
@@ -4240,6 +4241,71 @@ async fn a_call_carries_the_facts_it_kept_and_null_for_the_ones_it_did_not() {
         }])
     );
 
+    // An internal call placed on behalf of another, with a blind transfer's leg: the link, the direction and the
+    // leg's kind are on the JSON as the console and a CDR reader take them.
+    let root = "7a1c0f6e-4b1d-4c53-9d0e-2f6a8b3c5d71";
+    let mut internal = record(
+        "internal@example.invalid",
+        CallDetails {
+            direction: Some(siphon_pbx_core::calls::CallDirection::Internal),
+            linked_call_id: Some(root.to_owned()),
+            ..CallDetails::default()
+        },
+    );
+    internal.legs = vec![siphon_pbx_core::calls::LegRecord {
+        leg_id: "transfer-1".to_owned(),
+        sip_call_id: "target-leg@example.invalid".to_owned(),
+        target: "sip:202@office.test".to_owned(),
+        aor: Some("sip:202@office.test".to_owned()),
+        extension_number: Some("202".to_owned()),
+        started_at: at,
+        ended: Some(siphon_pbx_core::calls::LegEnd {
+            outcome: siphon_pbx_core::calls::LegOutcome::Answered,
+            code: Some(200),
+            reason: None,
+            at: answered,
+        }),
+        kind: siphon_pbx_core::calls::LegKind::Transfer,
+    }];
+    siphon_pbx_core::calls::record(&test.database, &node, &internal)
+        .await
+        .expect("record");
+    let listed = app
+        .get("/api/v1/calls?call_id=internal@example.invalid")
+        .await;
+    let call = &listed.body[0];
+    assert_eq!(call["direction"], json!("internal"));
+    assert_eq!(call["linked_call_id"], json!(root));
+    assert_eq!(call["legs"][0]["kind"], json!("transfer"));
+    assert_eq!(call["legs"][0]["outcome"], json!("answered"));
+    // The same call by the id it is linked to, and the control: the call that is linked to nothing is not
+    // among them, and a link that is no id is refused.
+    let linked = app
+        .get(&format!("/api/v1/calls?linked_call_id={root}"))
+        .await;
+    assert_eq!(linked.status, StatusCode::OK, "{}", linked.body);
+    assert_eq!(
+        linked.body.as_array().map(Vec::len),
+        Some(1),
+        "{}",
+        linked.body
+    );
+    assert_eq!(
+        linked.body[0]["sip_call_id"],
+        json!("internal@example.invalid")
+    );
+    let unknown = app
+        .get("/api/v1/calls?linked_call_id=aaaaaaaa-4b1d-4c53-9d0e-2f6a8b3c5d71")
+        .await;
+    assert_eq!(unknown.body, json!([]));
+    let refused = app.get("/api/v1/calls?linked_call_id=not-an-id").await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+
     // The control: a row an older release wrote has none of them, and says so with nulls rather than with
     // values that would read as facts.
     let connection = test.database.get().await.expect("connection");
@@ -4262,6 +4328,7 @@ async fn a_call_carries_the_facts_it_kept_and_null_for_the_ones_it_did_not() {
         "hangup_sip_code",
         "hangup_reason",
         "direction",
+        "linked_call_id",
         "caller_withheld",
         "voice_bots",
     ] {
@@ -4363,6 +4430,7 @@ async fn a_calls_legs_reach_the_console_with_the_call_each_under_its_own_call_id
                 reason: Some("Request Terminated".to_owned()),
                 at,
             }),
+            kind: siphon_pbx_core::calls::LegKind::Branch,
         }
     };
     siphon_pbx_core::calls::record(
@@ -4403,6 +4471,7 @@ async fn a_calls_legs_reach_the_console_with_the_call_each_under_its_own_call_id
         json!([
             {
                 "leg_id": "leg-201",
+                "kind": "branch",
                 "sip_call_id": "b2b-201@example.invalid",
                 "target": "sip:201@192.0.2.10:5060",
                 "aor": "sip:201@office.test",
@@ -4415,6 +4484,7 @@ async fn a_calls_legs_reach_the_console_with_the_call_each_under_its_own_call_id
             },
             {
                 "leg_id": "leg-202",
+                "kind": "branch",
                 "sip_call_id": "b2b-202@example.invalid",
                 "target": "sip:202@192.0.2.10:5060",
                 "aor": "sip:202@office.test",
@@ -19860,6 +19930,7 @@ async fn transcribed_call(
                         reason: None,
                         at: ended,
                     }),
+                    kind: siphon_pbx_core::calls::LegKind::Branch,
                 })
                 .collect(),
         },
@@ -20381,7 +20452,9 @@ async fn a_members_call_log_is_the_shape_the_web_app_reads() {
                 ended_by: Some(EndedBy::Bot),
                 hangup_sip_code: None,
                 hangup_reason: None,
-                direction: Some(siphon_pbx_flow::model::FlowDirection::Inbound),
+                direction: Some(siphon_pbx_core::calls::CallDirection::Inbound),
+                id: None,
+                linked_call_id: None,
                 caller_withheld: Some(true),
                 inbound_trunk: None,
                 web_call: None,

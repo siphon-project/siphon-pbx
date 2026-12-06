@@ -76,10 +76,23 @@ pub enum Requester {
         /// The Call-ID of the call the bot asked from, which the new call's record names so the two can be
         /// read together.
         sip_call_id: String,
+        /// The root of the call the bot asked from: the id that call is linked to when it is itself a call
+        /// placed on another's behalf, else its own id. What the new call's record links to, so a chain of
+        /// callbacks all name the first call. `None` when the asking call has no id to name.
+        linked_call_id: Option<String>,
     },
 }
 
 impl Requester {
+    /// The root call the new call is placed on behalf of, when it is placed on behalf of one: a voice bot's
+    /// callback names the call the bot asked from. An API token asks on behalf of no call.
+    pub fn linked_call_id(&self) -> Option<&str> {
+        match self {
+            Self::Token(_) => None,
+            Self::VoiceBot { linked_call_id, .. } => linked_call_id.as_deref(),
+        }
+    }
+
     /// The API token that asked, when one did.
     pub fn token(&self) -> Option<&TokenGrant> {
         match self {

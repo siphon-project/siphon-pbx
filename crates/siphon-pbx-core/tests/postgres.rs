@@ -1833,7 +1833,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
             89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
             108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
-            125, 126, 127, 128, 129, 130, 131, 132, 133,
+            125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135,
         ]
     );
     drop(connection);
@@ -3905,7 +3905,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
                 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
                 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123,
-                124, 125, 126, 127, 128, 129, 130, 131, 132, 133,
+                124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135,
             ]
         );
     }
@@ -5999,6 +5999,7 @@ async fn every_leg_a_call_placed_is_stored_with_it_and_read_back_in_ring_order()
             reason: Some("Request Terminated".to_owned()),
             at: ended,
         }),
+        kind: siphon_pbx_core::calls::LegKind::Branch,
     };
     let record = CallRecord {
         details: Default::default(),
@@ -6153,6 +6154,7 @@ async fn a_leg_that_cannot_be_stored_takes_its_whole_call_with_it() {
                 reason: None,
                 at,
             }),
+            kind: siphon_pbx_core::calls::LegKind::Branch,
         }],
     };
     assert!(
@@ -17620,6 +17622,7 @@ async fn a_recorded_call(
                     reason: None,
                     at: ended,
                 }),
+                kind: siphon_pbx_core::calls::LegKind::Branch,
             })
             .collect(),
     };
@@ -22718,6 +22721,7 @@ async fn transcribed_call(
                     reason: None,
                     at: ended,
                 }),
+                kind: siphon_pbx_core::calls::LegKind::Branch,
             })
             .collect(),
     };
@@ -29544,7 +29548,6 @@ async fn a_call_keeps_the_facts_a_recordings_receiver_needs_and_reads_each_back(
     use siphon_pbx_core::voice_bots::{self, PrivateNetworks};
     use siphon_pbx_flow::executor::{BotReport, VoiceBotVisit};
     use siphon_pbx_flow::ids::VoiceBotId;
-    use siphon_pbx_flow::model::FlowDirection;
 
     let (test, tenant, _) = set_up().await;
     let database = &test.database;
@@ -29594,7 +29597,9 @@ async fn a_call_keeps_the_facts_a_recordings_receiver_needs_and_reads_each_back(
         ended_by: Some(EndedBy::Bot),
         hangup_sip_code: Some(486),
         hangup_reason: Some("ring timeout".to_owned()),
-        direction: Some(FlowDirection::Inbound),
+        direction: Some(siphon_pbx_core::calls::CallDirection::Inbound),
+        id: None,
+        linked_call_id: None,
         caller_withheld: Some(true),
         inbound_trunk: Some(trunk.id.clone()),
         voice_bots: vec![
@@ -29634,7 +29639,10 @@ async fn a_call_keeps_the_facts_a_recordings_receiver_needs_and_reads_each_back(
     assert_eq!(call.ended_by, Some(EndedBy::Bot));
     assert_eq!(call.hangup_sip_code, Some(486));
     assert_eq!(call.hangup_reason.as_deref(), Some("ring timeout"));
-    assert_eq!(call.direction, Some(FlowDirection::Inbound));
+    assert_eq!(
+        call.direction,
+        Some(siphon_pbx_core::calls::CallDirection::Inbound)
+    );
     assert_eq!(call.caller_withheld, Some(true));
     assert_eq!(call.translated_secs, Some(95));
     assert_eq!(call.translation_end_reason.as_deref(), Some("ws_closed"));
@@ -29667,7 +29675,9 @@ async fn a_call_keeps_the_facts_a_recordings_receiver_needs_and_reads_each_back(
         ended_by: Some(EndedBy::Caller),
         hangup_sip_code: None,
         hangup_reason: None,
-        direction: Some(FlowDirection::Outbound),
+        direction: Some(siphon_pbx_core::calls::CallDirection::Outbound),
+        id: None,
+        linked_call_id: None,
         caller_withheld: Some(false),
         inbound_trunk: None,
         voice_bots: Vec::new(),
@@ -29689,7 +29699,10 @@ async fn a_call_keeps_the_facts_a_recordings_receiver_needs_and_reads_each_back(
     assert_eq!(call.ended_by, Some(EndedBy::Caller));
     assert_eq!(call.hangup_sip_code, None, "no status is not a status");
     assert_eq!(call.hangup_reason, None);
-    assert_eq!(call.direction, Some(FlowDirection::Outbound));
+    assert_eq!(
+        call.direction,
+        Some(siphon_pbx_core::calls::CallDirection::Outbound)
+    );
     assert_eq!(call.caller_withheld, Some(false));
     assert_eq!(call.translated_secs, None, "never translated is not zero");
     assert_eq!(call.translation_end_reason, None);
@@ -29738,8 +29751,178 @@ async fn a_call_keeps_the_facts_a_recordings_receiver_needs_and_reads_each_back(
     assert_eq!(call.hangup_sip_code, None);
     assert_eq!(call.hangup_reason, None);
     assert_eq!(call.direction, None);
+    assert_eq!(call.linked_call_id, None);
     assert_eq!(call.caller_withheld, None);
     assert_eq!(call.voice_bots, None);
+    test.finish().await.expect("cleanup");
+}
+
+/// A call is written under the id it was given as it began, a call placed on its behalf links to that id
+/// (which need not exist), an internal call is stored as one, and every leg keeps what kind it is. Each is
+/// read back through the call log, and the constraints that guard them refuse a value this release does not
+/// write.
+#[tokio::test]
+async fn a_call_keeps_its_id_its_link_its_internal_direction_and_the_kind_of_each_leg() {
+    use siphon_pbx_core::calls::{CallDetails, CallDirection, LegKind};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let node = siphon_pbx_core::instances::NodeId::default();
+    let viewer = Viewer::Everything(tenant.clone());
+    let root = siphon_pbx_core::originate::new_call_id().expect("id");
+
+    // The root, written under the id it was given as it began: that id is the row's, unchanged in meaning.
+    let mut record = call_with(
+        &tenant,
+        "root@siphon",
+        CallDetails {
+            id: Some(root.clone()),
+            direction: Some(CallDirection::Internal),
+            ..CallDetails::default()
+        },
+    );
+    let leg = |kind: LegKind, number: &str| calls::LegRecord {
+        leg_id: format!("leg-{number}"),
+        sip_call_id: format!("leg-{number}@siphon"),
+        target: format!("sip:{number}@office.test"),
+        aor: Some(format!("sip:{number}@office.test")),
+        extension_number: Some(number.to_owned()),
+        started_at: record.started_at,
+        ended: Some(calls::LegEnd {
+            outcome: calls::LegOutcome::Answered,
+            code: Some(200),
+            reason: None,
+            at: record.started_at,
+        }),
+        kind,
+    };
+    record.legs = vec![
+        leg(LegKind::Branch, "201"),
+        leg(LegKind::Consult, "202"),
+        leg(LegKind::Transfer, "203"),
+    ];
+    let written = calls::record(database, &node, &record)
+        .await
+        .expect("record");
+    assert_eq!(
+        written, root,
+        "the row is written under the id the call was given"
+    );
+    let read = calls::by_sip_call_id(database, &viewer, "root@siphon")
+        .await
+        .expect("read");
+    let [call] = read.as_slice() else {
+        panic!("one call: {read:?}");
+    };
+    assert_eq!(call.id, root);
+    assert_eq!(call.direction, Some(CallDirection::Internal));
+    assert_eq!(
+        call.linked_call_id, None,
+        "nobody placed it on behalf of a call"
+    );
+    assert_eq!(
+        call.legs.iter().map(|leg| leg.kind).collect::<Vec<_>>(),
+        vec![LegKind::Branch, LegKind::Consult, LegKind::Transfer]
+    );
+
+    // Two calls placed on its behalf, and a call linked to a root that was never recorded: the link is a
+    // value and not a reference, so none of the three is refused.
+    for (sip_call_id, linked) in [
+        ("callback-1@siphon", root.clone()),
+        ("callback-2@siphon", root.clone()),
+        (
+            "orphan@siphon",
+            siphon_pbx_core::originate::new_call_id().expect("id"),
+        ),
+    ] {
+        calls::record(
+            database,
+            &node,
+            &call_with(
+                &tenant,
+                sip_call_id,
+                CallDetails {
+                    linked_call_id: Some(linked),
+                    ..CallDetails::default()
+                },
+            ),
+        )
+        .await
+        .expect("record");
+    }
+    let linked = calls::linked_to(database, &viewer, &root)
+        .await
+        .expect("linked");
+    // Both started at the same instant, so their order between them is not the test's to pin.
+    let mut named = linked
+        .iter()
+        .map(|call| call.sip_call_id.as_str())
+        .collect::<Vec<_>>();
+    named.sort_unstable();
+    assert_eq!(
+        named,
+        ["callback-1@siphon", "callback-2@siphon"],
+        "the calls linked to the root, and neither the root nor the orphan"
+    );
+    assert!(
+        linked
+            .iter()
+            .all(|call| call.linked_call_id.as_deref() == Some(root.as_str()))
+    );
+    assert!(
+        calls::linked_to(database, &viewer, "not-an-id")
+            .await
+            .expect("linked")
+            .is_empty()
+    );
+
+    // The constraints refuse what this release never writes.
+    let connection = database.get().await.expect("connection");
+    let bad_direction = connection
+        .execute(
+            "UPDATE calls SET direction = 'sideways' WHERE sip_call_id = 'root@siphon'",
+            &[],
+        )
+        .await;
+    assert!(
+        bad_direction.is_err(),
+        "direction is inbound, outbound or internal"
+    );
+    let bad_kind = connection
+        .execute(
+            "UPDATE call_legs SET kind = 'blind' WHERE leg_id = 'leg-201'",
+            &[],
+        )
+        .await;
+    assert!(bad_kind.is_err(), "kind is branch, consult or transfer");
+    // The positive control: the value beside each is accepted.
+    connection
+        .execute(
+            "UPDATE calls SET direction = 'outbound' WHERE sip_call_id = 'root@siphon'",
+            &[],
+        )
+        .await
+        .expect("a direction this release writes");
+    connection
+        .execute(
+            "UPDATE call_legs SET kind = 'transfer' WHERE leg_id = 'leg-201'",
+            &[],
+        )
+        .await
+        .expect("a kind this release writes");
+    // A leg an older release inserted, which names no kind, is a branch.
+    let kind: String = connection
+        .query_one(
+            "INSERT INTO call_legs (call_id, position, leg_id, sip_call_id, target, outcome, started_at, ended_at)
+             VALUES ($1::text::uuid, 9, 'old', 'old@siphon', 'sip:old@office.test', 'answered', now(), now())
+             RETURNING kind",
+            &[&root],
+        )
+        .await
+        .expect("an older release's leg")
+        .get(0);
+    assert_eq!(kind, "branch");
+    drop(connection);
     test.finish().await.expect("cleanup");
 }
 
@@ -30799,6 +30982,7 @@ async fn an_organisation_with_a_call_in_progress_is_not_deleted_until_the_call_h
                     reason: None,
                     at: started,
                 }),
+                kind: siphon_pbx_core::calls::LegKind::Branch,
             }],
         ),
     )
@@ -31069,6 +31253,7 @@ mod registrations_per_node {
             extension_number: None,
             started_at: call.started_at,
             ended: None,
+            kind: siphon_pbx_core::calls::LegKind::Branch,
         }];
         let id = calls::record(database, &node, &call).await.expect("record");
         let rows = database
@@ -31204,6 +31389,7 @@ mod registrations_per_node {
             extension_number: Some("202".to_owned()),
             started_at: call.started_at,
             ended: None,
+            kind: siphon_pbx_core::calls::LegKind::Branch,
         };
         let phone_leg = calls::LegRecord {
             leg_id: "leg-phone".to_owned(),
@@ -31213,6 +31399,7 @@ mod registrations_per_node {
             extension_number: Some("202".to_owned()),
             started_at: call.started_at,
             ended: None,
+            kind: siphon_pbx_core::calls::LegKind::Branch,
         };
         assert!(
             !calls::append_hop_legs(
@@ -35076,6 +35263,7 @@ async fn a_call_a_voice_bot_asked_for_is_audited_under_the_bot_and_recorded_as_p
     let requester = originate::Requester::VoiceBot {
         bot: ours.id.clone(),
         sip_call_id: "call-1@example.invalid".to_owned(),
+        linked_call_id: None,
     };
     assert!(requester.token().is_none());
     let written = calls::record_originated(
@@ -35121,7 +35309,6 @@ async fn a_placed_call_its_bot_transferred_keeps_the_transfer_in_its_record_and_
     use siphon_pbx_flow::executor::{
         BotReport, Outcome, Step, TraceEntry, TransferVerdict, VoiceBotVisit,
     };
-    use siphon_pbx_flow::model::FlowDirection;
 
     let (test, tenant, _) = set_up().await;
     let database = &test.database;
@@ -35193,9 +35380,12 @@ async fn a_placed_call_its_bot_transferred_keeps_the_transfer_in_its_record_and_
             reason: None,
             at,
         }),
+        kind: siphon_pbx_core::calls::LegKind::Branch,
     }];
     call.details = CallDetails {
-        direction: Some(FlowDirection::Outbound),
+        direction: Some(siphon_pbx_core::calls::CallDirection::Outbound),
+        id: None,
+        linked_call_id: None,
         caller_withheld: Some(false),
         voice_bots: vec![VoiceBotVisit {
             bot: siphon_pbx_flow::ids::VoiceBotId::from(bot.id.as_str()),
@@ -42494,7 +42684,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
         report.applied,
         vec![
             105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
-            122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133,
+            122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135,
         ]
     );
     drop(connection);
@@ -42896,7 +43086,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
         report.applied,
         vec![
             106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
-            123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133
+            123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135
         ]
     );
     assert_eq!(report.schema_version, latest_version());
