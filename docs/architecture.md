@@ -2932,6 +2932,51 @@ Content-Type: multipart/form-data; boundary=siphon-<32 hex>
   by the leader-held recording sweep (`recording_upload::prune`), written so a per-kind retention policy can take
   it over. `/metrics` carries `siphon_pbx_recording_uploads_due`, `..._awaiting_recordings` and `..._dead`.
 
+## Call detail record delivery
+
+Each frozen call detail record (`cdrs`, built by `cdr::build`) is sent to the receivers there are, by
+`cdr_webhook` (migration 0139). It is recording delivery's machinery with two differences, and reuses its pieces
+rather than copying them: the URL check (`recording_delivery::check_address`, in this receiver's words), the
+token check, the sealed secrets (`seal_value` / `open_value`, each to its own table, column and row), the
+signature (`recording_delivery::sign`), the backoff (`outbox::backoff`), the HTTP client limits and the
+leader-held outbox pruning.
+
+- **Both receivers get a record.** `deployment_cdr_delivery` (one row) is the operator's receiver and gets
+  **every** organisation's records; `tenant_cdr_delivery` is an organisation's own and gets that organisation's
+  as well, while it is `enabled` and `organisations_may_set_their_own` is true. Recording delivery is "the
+  organisation's receiver wins" because a recording goes to one place; a record is the platform's billing input
+  and the organisation's own CRM's, so each receiver that exists gets its own `cdr_delivery_outbox` row
+  (`UNIQUE (cdr_seq, receiver)`). With no receiver nothing is queued.
+- **Queued in the freeze transaction** (`cdr_freeze`, `cdr_webhook::enqueue`), after the record is inserted,
+  so a record is never frozen without the deliveries it is owed. A second freeze of the same call inserts no
+  record and queues nothing. A receiver set later does not get older records; `POST
+  /operator/cdr-deliveries/resend-from` queues a range for it (rows that are `delivered` or `dead` go back to
+  `due`, a record with no row for that receiver gets one, a `due` row is left alone).
+- **The worker** runs on every node: `FOR UPDATE SKIP LOCKED` with a lease, one `POST` at a time,
+  `application/json`, the body `cdrs.record::text` read once so the bytes signed are the bytes sent, headers
+  `Authorization: Bearer`, `X-Siphon-Event: cdr`, `X-Siphon-Timestamp`, `X-Siphon-Signature`. Only a 2xx is
+  delivered. Any other answer or a timeout is retried after `first_retry` doubling up to an hour
+  (`SIPHON_PBX_RECORDING_DELIVERY_FIRST_RETRY_SECONDS` sets the first wait for both kinds of delivery), and the
+  8th failed attempt makes the row `dead`. A receiver that is gone, an organisation receiver the operator no
+  longer allows, or an address the operator's private networks no longer allow (checked again before every send)
+  is `dead` at once with the reason. A dead row is kept for a resend.
+- **At least once.** A crash between the receiver's answer and the row saying so, and a resend, send a record
+  twice, under the same `cdr_id`: a receiver dedupes on it.
+- **API.** An administrator (data-sharing section) has `GET`/`PUT`/`DELETE /cdr-delivery`, `POST
+  /cdr-delivery/signing-secret` (the secret is shown once, here and in the answer to the first `PUT`),
+  `GET /cdr-deliveries?state=&limit=&before=` (only the organisation's own receiver's rows) and `POST
+  /cdr-deliveries/{id}/resend`. The operator has the same under `/operator/` (`GET /operator/cdr-deliveries` also
+  takes `organisation=`) plus `POST /operator/cdr-deliveries/resend-from`. Every operator route is session only
+  (`operator_access::ROUTES`), as recording delivery's are: a token that could set the receiver could redirect
+  every organisation's billing records.
+- **Retention.** Delivered rows are kept 7 days and dead rows for the delivery outbox window, pruned with the
+  recording rows (`retention_sweep::cdr_outboxes`, kind `delivery_outboxes`); a record's own retention removes
+  its rows with it (`ON DELETE CASCADE`).
+- **`/metrics`.** `siphon_pbx_cdr_deliveries{state="due|delivered|dead"}`, and `siphon_pbx_cdr_delivered_total`,
+  `siphon_pbx_cdr_delivery_dead_total` and `siphon_pbx_cdr_delivery_retries_total` for this process.
+- **`siphon-pbx cdr-delivery apply <dir> --as <operator> [--check]`** reads `cdr-delivery.yaml` (the same keys as
+  `recording-delivery.yaml`) and sets the operator's receiver, idempotently.
+
 ## Retention and legal hold
 
 How long data is kept is the operator's policy, with an organisation's own value inside it

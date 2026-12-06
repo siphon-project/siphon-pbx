@@ -31,6 +31,9 @@
 //! siphon-pbx recording-delivery apply <dir> --as <operator email> [--check]
 //!                                            set the receiver of every organisation's recorded
 //!                                            calls from <dir>/recording-delivery.yaml
+//! siphon-pbx cdr-delivery apply <dir> --as <operator email> [--check]
+//!                                            set the receiver of every organisation's call detail
+//!                                            records from <dir>/cdr-delivery.yaml
 //! siphon-pbx retention apply <dir> --as <operator email> [--check]
 //!                                            set how long each kind of data is kept from
 //!                                            <dir>/retention.yaml, the whole policy
@@ -51,6 +54,7 @@
 mod announcement_endpoint;
 mod brand;
 mod capture;
+mod cdr_delivery;
 mod geo;
 mod init_database;
 mod log_ring;
@@ -178,6 +182,13 @@ usage:
                                              against that operator; --check writes nothing and says
                                              what would change; reads the server's configuration and
                                              master key
+  siphon-pbx cdr-delivery apply <dir> --as <operator email> [--check]
+                                             set the receiver every organisation's call detail records
+                                             are sent to from <dir>/cdr-delivery.yaml, its token and
+                                             signing secret read from the files that names, recorded
+                                             against that operator; --check writes nothing and says
+                                             what would change; reads the server's configuration and
+                                             master key
   siphon-pbx retention apply <dir> --as <operator email> [--check]
                                              set how long each kind of data is kept from
                                              <dir>/retention.yaml, which is the whole policy: a kind it
@@ -231,6 +242,7 @@ enum Command {
     VoiceBotApply(voice_bot::Apply),
     AnnouncementEndpointApply(announcement_endpoint::Apply),
     RecordingDeliveryApply(recording_delivery::Apply),
+    CdrDeliveryApply(cdr_delivery::Apply),
     RetentionApply(retention::Apply),
     OperatorCreate(operator_create::Create),
     OperatorTokenIssue(operator_token::Issue),
@@ -346,6 +358,9 @@ fn parse(arguments: &[String]) -> Result<Command, String> {
             Ok(Command::RecordingDeliveryApply(
                 recording_delivery::parse_apply(rest)?,
             ))
+        }
+        [command, subcommand, rest @ ..] if command == "cdr-delivery" && subcommand == "apply" => {
+            Ok(Command::CdrDeliveryApply(cdr_delivery::parse_apply(rest)?))
         }
         [command, subcommand, rest @ ..] if command == "retention" && subcommand == "apply" => {
             Ok(Command::RetentionApply(retention::parse_apply(rest)?))
@@ -646,6 +661,7 @@ fn main() -> ExitCode {
             print_lines(announcement_endpoint::run(&apply))
         }
         Command::RecordingDeliveryApply(apply) => print_lines(recording_delivery::run(&apply)),
+        Command::CdrDeliveryApply(apply) => print_lines(cdr_delivery::run(&apply)),
         Command::RetentionApply(apply) => print_lines(retention::run(&apply)),
         Command::OperatorCreate(create) => print_lines(operator_create::run(&create)),
         Command::OperatorTokenIssue(issue) => print_lines(operator_token::run(&issue)),
@@ -999,8 +1015,30 @@ async fn serve(
     // Freezes each ended call's record into the CDR table once its settle window has passed. Every node runs
     // it: a row another node holds is skipped, so the work is shared and a node that dies leaves its row to
     // the others.
-    let freezing_cdrs =
-        tokio::spawn(siphon_pbx_core::cdr_freeze::Worker::new(database.clone()).run());
+    //
+    // A freeze that queued a delivery wakes the worker that sends each record to the receivers.
+    let cdr_delivery_wake = siphon_pbx_core::outbox::Wake::default();
+    let freezing_cdrs = tokio::spawn(
+        siphon_pbx_core::cdr_freeze::Worker::new(database.clone())
+            .waking(cdr_delivery_wake.clone())
+            .run(),
+    );
+    // Sends each frozen record to the operator's receiver and the organisation's own, with the same retry
+    // as the recording upload (and the same first-retry setting).
+    let delivering_cdrs = tokio::spawn(
+        siphon_pbx_core::cdr_webhook::Worker::new(
+            database.clone(),
+            master_key.clone(),
+            voice_bot_private_networks.clone(),
+            siphon_pbx_core::cdr_webhook::Policy {
+                first_retry: std::time::Duration::from_secs(
+                    config.recording_delivery_first_retry_seconds,
+                ),
+                ..siphon_pbx_core::cdr_webhook::Policy::default()
+            },
+        )
+        .run(cdr_delivery_wake.clone()),
+    );
 
     let live_calls = Arc::new(LiveCalls::default());
     // Shared with the API, which is where a voice bot's report arrives: a bot is a media peer and
@@ -1405,6 +1443,7 @@ async fn serve(
         announcement_destinations,
         identity_providers,
         recording_upload_wake: recording_upload_wake.clone(),
+        cdr_delivery_wake: cdr_delivery_wake.clone(),
         sip_admin,
         provisioning_refresh,
         credential_cache,
@@ -1543,6 +1582,8 @@ async fn serve(
     uploading_recordings.abort();
     // A record it was freezing is still queued and is frozen by the next process to start.
     freezing_cdrs.abort();
+    // A delivery it was making stays in the outbox and is made by the next process to start.
+    delivering_cdrs.abort();
     if let Some(pruning) = pruning {
         pruning.abort();
     }
@@ -2106,6 +2147,31 @@ mod tests {
             "{without_operator:?}"
         );
         for refused in [&["voice-bot"][..], &["voice-bot", "show", "/voice-bot"]] {
+            assert!(parse(&arguments(refused)).is_err(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn cdr_delivery_apply_is_its_own_command_and_needs_an_operator() {
+        match parse(&arguments(&[
+            "cdr-delivery",
+            "apply",
+            "/cdr-delivery",
+            "--as",
+            "operator@example.com",
+        ])) {
+            Ok(Command::CdrDeliveryApply(apply)) => {
+                assert_eq!(apply.directory, PathBuf::from("/cdr-delivery"));
+                assert_eq!(apply.operator, "operator@example.com");
+            }
+            other => panic!("expected cdr-delivery apply, got {other:?}"),
+        }
+        let without_operator = parse(&arguments(&["cdr-delivery", "apply", "/cd"]));
+        assert!(
+            matches!(&without_operator, Err(message) if message.contains("--as")),
+            "{without_operator:?}"
+        );
+        for refused in [&["cdr-delivery"][..], &["cdr-delivery", "show", "/cd"]] {
             assert!(parse(&arguments(refused)).is_err(), "{refused:?}");
         }
     }

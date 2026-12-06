@@ -420,6 +420,7 @@ pub async fn render(state: &AppState) -> String {
     }
 
     cdr_freeze_metrics(&mut out, state).await;
+    cdr_delivery_metrics(&mut out, state).await;
 
     retention_deleted_metrics(&mut out, metrics);
     // Only the leader reports what is stored, so a deployment of several nodes reports it once: every node
@@ -486,6 +487,49 @@ async fn cdr_freeze_metrics(out: &mut String, state: &AppState) {
         "counter",
         "Attempts to freeze a call detail record that failed and were put back for a later try.",
         frozen.failed,
+    );
+}
+
+/// The CDR delivery outbox by state, and what this process delivered and gave up.
+async fn cdr_delivery_metrics(out: &mut String, state: &AppState) {
+    match siphon_pbx_core::cdr_webhook::counts(&state.database).await {
+        Ok(counts) => labelled(
+            out,
+            "siphon_pbx_cdr_deliveries",
+            "gauge",
+            "Call detail record deliveries in the outbox, by state: due (waiting or being retried), delivered (not yet pruned) and dead (given up, kept for a resend; alert when above zero).",
+            "state",
+            [
+                ("due", counts.due),
+                ("delivered", counts.delivered),
+                ("dead", counts.dead),
+            ]
+            .into_iter()
+            .map(|(name, count)| (name, u64::try_from(count).unwrap_or(0))),
+        ),
+        Err(error) => tracing::warn!(%error, "metrics could not read the CDR delivery outbox"),
+    }
+    let delivery = siphon_pbx_core::cdr_webhook::counters();
+    metric(
+        out,
+        "siphon_pbx_cdr_delivered_total",
+        "counter",
+        "Call detail records this process delivered to a receiver.",
+        delivery.delivered,
+    );
+    metric(
+        out,
+        "siphon_pbx_cdr_delivery_dead_total",
+        "counter",
+        "Call detail record deliveries this process gave up on: the most attempts made, or found unsendable.",
+        delivery.dead,
+    );
+    metric(
+        out,
+        "siphon_pbx_cdr_delivery_retries_total",
+        "counter",
+        "Call detail record delivery attempts that failed and were put back for another.",
+        delivery.retried,
     );
 }
 

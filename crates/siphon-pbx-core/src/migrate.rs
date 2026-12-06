@@ -1233,6 +1233,13 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 127,
         sql: include_str!("../migrations/0138_retention_cdrs.sql"),
     },
+    // Expanding: new tables for the CDR receivers and their queue. `compatible_from` stays at 127.
+    Migration {
+        version: 139,
+        name: "cdr delivery",
+        compatible_from: 127,
+        sql: include_str!("../migrations/0139_cdr_delivery.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

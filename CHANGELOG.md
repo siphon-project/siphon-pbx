@@ -15,6 +15,15 @@ All notable changes to siphon-pbx are documented here. The format follows
   left through (also `trunk_id` on `/calls`), and the ids of its recordings. The record is kept apart from the call history, so it outlives it, and the retention policy has a
   new kind, `cdrs`, which is kept for ever until a rule says otherwise. Delivery and an API to read the records
   follow.
+- **Call detail records are sent to a receiver, signed, and retried.** The operator names one receiver
+  that gets every organisation's records and an organisation (where the operator allows it) names its own, which
+  gets that organisation's as well. Each record is one `POST` of the frozen JSON with `Authorization: Bearer`,
+  `X-Siphon-Event: cdr` and the same `X-Siphon-Timestamp` and `X-Siphon-Signature` recording delivery uses, over
+  the exact bytes sent. A refusal, an error or a timeout is tried again after 1, 2, 4 ... minutes up to 8
+  attempts, then kept as dead; delivery is at least once and a receiver dedupes on `cdr_id`. The deliveries can
+  be listed and one sent again (`/cdr-deliveries`, `/operator/cdr-deliveries`), the operator can queue a range
+  again after an outage (`/operator/cdr-deliveries/resend-from`), and `siphon-pbx cdr-delivery apply` sets the
+  operator's receiver from files. See the call detail record page of the documentation.
 - **A call keeps the SIP status and reason it ended with, and which side hung up.** `/calls` and the call
   detail show `hangup_sip_code` (487 for a CANCEL, 408 for a ring that ran out, a far end's refusal such as
   486; empty for a plain BYE) and `hangup_reason`. `ended_by` now follows the party siphon-sip names for a BYE

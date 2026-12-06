@@ -143,6 +143,7 @@ impl App {
             // The tests that sign in through one build the server with `signing_in_through`.
             identity_providers: Arc::default(),
             recording_upload_wake: Default::default(),
+            cdr_delivery_wake: Default::default(),
             // The System view reads siphon-sip, siphon-rtp and Prometheus over the network, so a test
             // server configures none of them: every panel then reports "not configured", which is one of
             // the three states those endpoints have to answer in and the one this suite can assert on
@@ -15892,6 +15893,8 @@ fn route_section(path: &str) -> &'static str {
                 "/translator",
                 "/recording-delivery",
                 "/recording-deliveries",
+                "/cdr-delivery",
+                "/cdr-deliveries",
                 "/siprec",
             ],
             "data_sharing",
@@ -30508,6 +30511,448 @@ async fn an_organisation_sets_its_own_receiver_lists_its_uploads_and_sends_one_a
         app.delete("/api/v1/recording-delivery").await.status,
         StatusCode::NOT_FOUND
     );
+}
+
+// ── call detail records' receivers ───────────────────────────────────────────────────────────────────
+
+/// A call of `tenant` that ended a minute ago, frozen into its record, which queues its deliveries.
+async fn a_frozen_call(test: &TestDatabase, tenant: &siphon_pbx_core::TenantId, name: &str) {
+    use siphon_pbx_core::calls::{CallDetails, CallRecord};
+
+    let ended = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(60);
+    siphon_pbx_core::calls::record(
+        &test.database,
+        &siphon_pbx_core::instances::NodeId::default(),
+        &CallRecord {
+            details: CallDetails::default(),
+            tenant: tenant.clone(),
+            sip_call_id: format!("{name}@example.invalid"),
+            dialled_number: "+15550100".to_owned(),
+            caller_number: "+15550142".to_owned(),
+            caller_name: String::new(),
+            caller_extension: None,
+            flow_id: None,
+            flow_version: 0,
+            started_at: ended - jiff::SignedDuration::from_secs(30),
+            ended_at: ended,
+            final_code: Some(200),
+            outcome: siphon_pbx_flow::executor::Outcome::HungUp {
+                node: siphon_pbx_flow::ids::NodeId::from("bye"),
+            },
+            trace: Vec::new(),
+            legs: Vec::new(),
+        },
+    )
+    .await
+    .expect("record the call");
+    siphon_pbx_core::cdr_freeze::Worker::new(test.database.clone())
+        .freeze_due()
+        .await
+        .expect("freeze");
+}
+
+/// The operator's CDR receiver: the token goes in and never comes out, the signing secret comes back once,
+/// and every route is the console's (a session), refused to an organisation's own address.
+#[tokio::test]
+async fn the_operators_cdr_receiver_shows_its_signing_secret_once_and_never_the_token() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    const TOKEN: &str = "operator-cdr-token-value";
+    let path = "/api/v1/operator/cdr-delivery";
+
+    let empty = operator.get(path).await;
+    assert_eq!(empty.status, StatusCode::OK, "{}", empty.body);
+    assert_eq!(empty.body["url"], serde_json::Value::Null);
+    assert_eq!(empty.body["organisations_may_set_their_own"], true);
+
+    let without = operator
+        .json(
+            "PUT",
+            path,
+            json!({ "url": "https://receiver.example.com/cdrs" }),
+        )
+        .await;
+    assert_eq!(
+        without.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        without.body
+    );
+    let plain = operator
+        .json(
+            "PUT",
+            path,
+            json!({ "url": "http://receiver.example.com/cdrs", "token": TOKEN }),
+        )
+        .await;
+    assert_eq!(
+        plain.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        plain.body
+    );
+
+    let created = operator
+        .json(
+            "PUT",
+            path,
+            json!({ "url": "https://receiver.example.com/cdrs", "token": TOKEN }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+    let secret = created.body["signing_secret"]
+        .as_str()
+        .expect("shown once")
+        .to_owned();
+    assert_eq!(secret.len(), 64);
+    assert!(!created.body.to_string().contains(TOKEN));
+
+    let read = operator.get(path).await;
+    assert_eq!(read.body["url"], "https://receiver.example.com/cdrs");
+    assert!(read.body.get("signing_secret").is_none(), "{}", read.body);
+    assert!(!read.body.to_string().contains(&secret) && !read.body.to_string().contains(TOKEN));
+
+    let rotated = operator.post(&format!("{path}/signing-secret")).await;
+    assert_eq!(rotated.status, StatusCode::OK, "{}", rotated.body);
+    assert_ne!(
+        rotated.body["signing_secret"].as_str(),
+        Some(secret.as_str())
+    );
+
+    // The organisation's own address is not the operator's, on any of the routes.
+    for (method, route) in [
+        ("GET", path.to_owned()),
+        ("DELETE", path.to_owned()),
+        ("GET", "/api/v1/operator/cdr-deliveries".to_owned()),
+    ] {
+        let reply = match method {
+            "GET" => office.get(&route).await,
+            _ => office.delete(&route).await,
+        };
+        assert_eq!(
+            reply.status,
+            StatusCode::NOT_FOUND,
+            "{method} {route}: {}",
+            reply.body
+        );
+    }
+
+    assert_eq!(operator.delete(path).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(operator.get(path).await.body["has_signing_secret"], false);
+    assert_eq!(
+        operator
+            .post(&format!("{path}/signing-secret"))
+            .await
+            .status,
+        StatusCode::CONFLICT
+    );
+}
+
+/// An organisation's own CDR receiver: an administrator sets it (a member is refused, the control), it gets
+/// its organisation's records beside the operator's, and its deliveries can be listed and sent again.
+#[tokio::test]
+async fn an_organisation_sets_its_own_cdr_receiver_lists_its_deliveries_and_sends_one_again() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut app) = onboard(&test).await;
+    let mut member = invite_and_join(&mut app, "sam@example.com", "Sam Carter", "member").await;
+    const TOKEN: &str = "organisation-cdr-token";
+
+    let empty = app.get("/api/v1/cdr-delivery").await;
+    assert_eq!(empty.status, StatusCode::OK, "{}", empty.body);
+    assert_eq!(empty.body["own_in_use"], false);
+    assert_eq!(empty.body["organisations_may_set_their_own"], true);
+
+    // A member is refused; the administrator's write below is the control.
+    let refused = member
+        .json(
+            "PUT",
+            "/api/v1/cdr-delivery",
+            json!({ "url": "https://own.example.com/cdrs", "token": TOKEN }),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(
+        member.get("/api/v1/cdr-deliveries").await.status,
+        StatusCode::FORBIDDEN
+    );
+
+    let created = app
+        .json(
+            "PUT",
+            "/api/v1/cdr-delivery",
+            json!({ "url": "https://own.example.com/cdrs", "token": TOKEN }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+    assert_eq!(created.body["own_in_use"], true);
+    let secret = created.body["signing_secret"]
+        .as_str()
+        .expect("shown once")
+        .to_owned();
+    let read = app.get("/api/v1/cdr-delivery").await;
+    assert!(read.body.get("signing_secret").is_none(), "{}", read.body);
+    assert!(!read.body.to_string().contains(&secret) && !read.body.to_string().contains(TOKEN));
+    let rotated = app.post("/api/v1/cdr-delivery/signing-secret").await;
+    assert_ne!(
+        rotated.body["signing_secret"].as_str(),
+        Some(secret.as_str())
+    );
+
+    // The operator receives the organisation's records too, and shows its address to the organisation.
+    let deployment = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/cdr-delivery",
+            json!({ "url": "https://deployment.example.com/cdrs", "token": "deployment-token" }),
+        )
+        .await;
+    assert_eq!(deployment.status, StatusCode::OK, "{}", deployment.body);
+    let told = app.get("/api/v1/cdr-delivery").await;
+    assert_eq!(told.body["own_in_use"], true);
+    assert_eq!(
+        told.body["deployment_url"],
+        "https://deployment.example.com/cdrs"
+    );
+    assert!(!told.body.to_string().contains("deployment-token"));
+
+    // Its records: two deliveries are queued, and the organisation sees only the one to its own receiver.
+    let tenant = tenant_of(&test, "office.test").await;
+    a_frozen_call(&test, &tenant, "cdr-api").await;
+    let listed = app.get("/api/v1/cdr-deliveries").await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(
+        listed.body.as_array().map(Vec::len),
+        Some(1),
+        "{}",
+        listed.body
+    );
+    assert_eq!(listed.body[0]["receiver"], "organisation");
+    assert_eq!(listed.body[0]["state"], "due");
+    let id = listed.body[0]["id"].as_i64().expect("an id");
+    assert_eq!(
+        app.get("/api/v1/cdr-deliveries?state=dead")
+            .await
+            .body
+            .as_array()
+            .map(Vec::len),
+        Some(0),
+        "the filter narrows"
+    );
+    assert_eq!(
+        app.get("/api/v1/cdr-deliveries?state=sent").await.status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    // Resend: refused while queued, unknown and malformed are 404, a dead one is accepted.
+    assert_eq!(
+        app.post(&format!("/api/v1/cdr-deliveries/{id}/resend"))
+            .await
+            .status,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        app.post("/api/v1/cdr-deliveries/999999999/resend")
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        app.post("/api/v1/cdr-deliveries/not-an-id/resend")
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    // The operator's own delivery is not the organisation's to resend (the control is the success after).
+    let operators = operator.get("/api/v1/operator/cdr-deliveries").await;
+    assert_eq!(
+        operators.body.as_array().map(Vec::len),
+        Some(2),
+        "{}",
+        operators.body
+    );
+    let deployment_id = operators
+        .body
+        .as_array()
+        .expect("a list")
+        .iter()
+        .find(|row| row["receiver"] == "deployment")
+        .and_then(|row| row["id"].as_i64())
+        .expect("the operator's delivery");
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .execute("UPDATE cdr_delivery_outbox SET state = 'dead'", &[])
+        .await
+        .expect("kill");
+    assert_eq!(
+        app.post(&format!("/api/v1/cdr-deliveries/{deployment_id}/resend"))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        app.post(&format!("/api/v1/cdr-deliveries/{id}/resend"))
+            .await
+            .status,
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        app.get("/api/v1/cdr-deliveries?state=due").await.body[0]["id"],
+        id
+    );
+
+    // The operator forbids organisations their own receiver: the write is refused (the control is above).
+    operator
+        .json(
+            "PUT",
+            "/api/v1/operator/cdr-delivery",
+            json!({ "url": "https://deployment.example.com/cdrs", "organisations_may_set_their_own": false }),
+        )
+        .await;
+    let forbidden = app
+        .json(
+            "PUT",
+            "/api/v1/cdr-delivery",
+            json!({ "url": "https://own.example.com/cdrs", "token": TOKEN }),
+        )
+        .await;
+    assert_eq!(forbidden.status, StatusCode::CONFLICT, "{}", forbidden.body);
+
+    assert_eq!(
+        app.delete("/api/v1/cdr-delivery").await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        app.delete("/api/v1/cdr-delivery").await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+/// The operator's deliveries: filtered by organisation and state, one resent, and a range queued again
+/// after the receiver was down.
+#[tokio::test]
+async fn the_operator_lists_every_cdr_delivery_resends_one_and_queues_a_range_again() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    let tenant = tenant_of(&test, "office.test").await;
+
+    let set = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/cdr-delivery",
+            json!({ "url": "https://deployment.example.com/cdrs", "token": "deployment-token" }),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    a_frozen_call(&test, &tenant, "operator-one").await;
+    a_frozen_call(&test, &tenant, "operator-two").await;
+
+    let all = operator.get("/api/v1/operator/cdr-deliveries").await;
+    assert_eq!(all.status, StatusCode::OK, "{}", all.body);
+    assert_eq!(all.body.as_array().map(Vec::len), Some(2));
+    assert_eq!(all.body[0]["organisation_id"], tenant.as_str());
+    let by_organisation = operator
+        .get(&format!(
+            "/api/v1/operator/cdr-deliveries?organisation={}",
+            tenant.as_str()
+        ))
+        .await;
+    assert_eq!(by_organisation.body.as_array().map(Vec::len), Some(2));
+    let nobody = operator
+        .get("/api/v1/operator/cdr-deliveries?organisation=00000000-0000-4000-8000-000000000000")
+        .await;
+    assert_eq!(
+        nobody.body.as_array().map(Vec::len),
+        Some(0),
+        "the filter narrows"
+    );
+    assert_eq!(
+        operator
+            .get("/api/v1/operator/cdr-deliveries?organisation=nobody")
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    let paged = operator
+        .get(&format!(
+            "/api/v1/operator/cdr-deliveries?before={}",
+            all.body[0]["id"]
+        ))
+        .await;
+    assert_eq!(paged.body.as_array().map(Vec::len), Some(1));
+
+    // One delivery: refused while queued, accepted once it is dead.
+    let id = all.body[0]["id"].as_i64().expect("an id");
+    assert_eq!(
+        operator
+            .post(&format!("/api/v1/operator/cdr-deliveries/{id}/resend"))
+            .await
+            .status,
+        StatusCode::CONFLICT
+    );
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE cdr_delivery_outbox SET state = 'dead', attempts = 8",
+            &[],
+        )
+        .await
+        .expect("kill");
+    assert_eq!(
+        operator
+            .post(&format!("/api/v1/operator/cdr-deliveries/{id}/resend"))
+            .await
+            .status,
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        operator
+            .post("/api/v1/operator/cdr-deliveries/0/resend")
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+
+    // A range: needs a start; a bad receiver, cursor or time is refused; the one dead row goes back to due.
+    let url = "/api/v1/operator/cdr-deliveries/resend-from";
+    for body in [
+        json!({ "receiver": "deployment" }),
+        json!({ "receiver": "everyone", "since": "2020-01-01T00:00:00Z" }),
+        json!({ "receiver": "deployment", "cursor": "!!" }),
+        json!({ "receiver": "deployment", "since": "yesterday" }),
+        json!({ "receiver": "deployment", "since": "2020-01-01T00:00:00Z", "extra": 1 }),
+    ] {
+        let refused = operator.json("POST", url, body.clone()).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{body}: {}",
+            refused.body
+        );
+    }
+    let queued = operator
+        .json(
+            "POST",
+            url,
+            json!({ "receiver": "deployment", "since": "2020-01-01T00:00:00Z" }),
+        )
+        .await;
+    assert_eq!(queued.status, StatusCode::ACCEPTED, "{}", queued.body);
+    assert_eq!(
+        queued.body["queued"], 1,
+        "the dead one only: the other is already due"
+    );
+    let future = operator
+        .json(
+            "POST",
+            url,
+            json!({ "receiver": "deployment", "since": "2999-01-01T00:00:00Z" }),
+        )
+        .await;
+    assert_eq!(future.body["queued"], 0, "the control: nothing that late");
 }
 
 #[tokio::test]

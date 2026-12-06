@@ -458,6 +458,16 @@ pub const ROUTES: &[Route] = &[
         "/operator/recording-delivery/signing-secret",
         SESSION,
     ),
+    // Where every organisation's call detail records are sent, its secrets, and the deliveries: an operator at
+    // the console only, for the same reason. A token with a scope of its own would be a credential that
+    // could redirect every organisation's billing records.
+    route("GET", "/operator/cdr-delivery", SESSION),
+    route("PUT", "/operator/cdr-delivery", SESSION),
+    route("DELETE", "/operator/cdr-delivery", SESSION),
+    route("POST", "/operator/cdr-delivery/signing-secret", SESSION),
+    route("GET", "/operator/cdr-deliveries", SESSION),
+    route("POST", "/operator/cdr-deliveries/{id}/resend", SESSION),
+    route("POST", "/operator/cdr-deliveries/resend-from", SESSION),
     // The announcement endpoint the deployment provides, and its signing secret: an operator at the console
     // only, as the recording receiver's is. A token with a scope of its own would be a credential that could
     // redirect every organisation's announcements.
@@ -828,6 +838,11 @@ mod tests {
             ("DELETE", "/operator/security/certificate"),
             ("PUT", "/operator/transfer-policy"),
             ("PUT", "/operator/siprec"),
+            ("PUT", "/operator/cdr-delivery"),
+            ("POST", "/operator/cdr-delivery/signing-secret"),
+            ("GET", "/operator/cdr-deliveries"),
+            ("POST", "/operator/cdr-deliveries/{id}/resend"),
+            ("POST", "/operator/cdr-deliveries/resend-from"),
         ] {
             assert_eq!(access(method, path), Access::Session, "{method} {path}");
         }

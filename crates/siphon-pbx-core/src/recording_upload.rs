@@ -52,7 +52,7 @@ const PASS_LIMIT: usize = 200;
 /// The longest reason kept for an attempt that did not finish, in characters.
 const MAX_REASON: usize = 1000;
 /// How much of a receiver's answer is read, and how much of it is kept in a reason.
-const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_ANSWER_IN_REASON: usize = 200;
 /// How long a delivered row is kept before the sweep removes it.
 pub const DELIVERED_KEPT_DAYS: u16 = 7;
@@ -977,12 +977,12 @@ impl Worker {
     }
 }
 
-fn truncated(reason: &str) -> String {
+pub(crate) fn truncated(reason: &str) -> String {
     reason.chars().take(MAX_REASON).collect()
 }
 
 /// The start of a receiver's answer, for a reason: `: <text>` or nothing.
-fn answer_text(body: &[u8]) -> String {
+pub(crate) fn answer_text(body: &[u8]) -> String {
     let text = String::from_utf8_lossy(body);
     let text: String = text
         .chars()

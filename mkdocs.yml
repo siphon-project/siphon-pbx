@@ -71,6 +71,7 @@ nav:
       - Supply chain & SBOM: supply-chain.md
   - Integrating:
       - Integrator API: integrator-api.md
+      - Call detail records: call-detail-records.md
   - Architecture: architecture.md
   - Commercial support: support.md
 
