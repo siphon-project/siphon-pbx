@@ -84,7 +84,7 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 webpki-roots = "0.26.11"
 
 [workspace.package]
-version = "1.0.5"
+version = "1.0.6"
 edition = "2024"
 # The floor the locked dependency graph needs (siphon-control-proto and uuid both require 1.89), the same
 # as siphon-sip and siphon-rtp. The `minimum rust` CI job builds with exactly this version.

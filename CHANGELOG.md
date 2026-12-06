@@ -6,6 +6,8 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.6] - 2026-12-06
+
 ### Added
 
 - **A documentation site, siphon-pbx.org.** Getting started, deploying to a server, how call flows work and a
@@ -37,7 +39,9 @@ All notable changes to siphon-pbx are documented here. The format follows
 - **Phones stay registered when siphon-sip restarts.** The telephony stack now runs its own Valkey (`valkey`,
   on the internal address, password-protected, with an append-only file on its own volume), and siphon-sip
   keeps its registrar there instead of in memory. An upgrade, or a setting siphon-sip takes only on a restart,
-  used to drop every phone until it registered again. A Redis or Valkey elsewhere is still named with
+  used to drop every phone until it registered again. The upgrade to this release restarts siphon-sip onto the
+  new store while the bindings are still in memory, so it drops them one last time; each phone is back at its
+  next refresh. A Redis or Valkey elsewhere is still named with
   `docker-compose.redis.yml`, which sends it no password unless one is given there. Move the port with
   `SIPHON_PBX_VALKEY_PORT` if the internal address already has something on 6379.
 
