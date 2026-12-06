@@ -9,6 +9,7 @@ describe("TOKEN_SCOPES", () => {
       "recordings:read",
       "calls:web",
       "calls:translate",
+      "cdrs:read",
     ]);
     expect(TOKEN_SCOPES.map((each) => scopeSummary(each.scope))).toEqual([
       "reads flows",
@@ -16,6 +17,7 @@ describe("TOKEN_SCOPES", () => {
       "reads recordings",
       "asks for web-call tokens",
       "switches call translation",
+      "pulls call detail records",
     ]);
   });
 });

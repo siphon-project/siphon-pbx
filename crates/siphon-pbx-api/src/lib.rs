@@ -867,6 +867,8 @@ pub fn router(state: AppState) -> Router {
             "/operator/cdr-deliveries/{id}/resend",
             post(routes::cdr_delivery::operator_resend),
         )
+        // Every organisation's call detail records by cursor: the console, or a token with `cdrs:read`.
+        .route("/operator/cdrs", get(routes::cdrs::operator_list))
         .route(
             "/operator/cdr-deliveries/resend-from",
             post(routes::cdr_delivery::operator_resend_from),
@@ -1428,6 +1430,9 @@ pub fn router(state: AppState) -> Router {
             post(routes::cdr_delivery::rotate),
         )
         .route("/cdr-deliveries", get(routes::cdr_delivery::list))
+        // The organisation's call detail records by cursor: a session in the calls section, or a token with
+        // `cdrs:read`.
+        .route("/cdrs", get(routes::cdrs::list))
         .route(
             "/cdr-deliveries/{id}/resend",
             post(routes::cdr_delivery::resend),

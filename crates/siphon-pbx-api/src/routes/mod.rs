@@ -8,6 +8,7 @@ pub mod branding;
 pub mod calls;
 pub mod captures;
 pub mod cdr_delivery;
+pub mod cdrs;
 pub mod copilot;
 pub mod directory;
 pub mod extensions;

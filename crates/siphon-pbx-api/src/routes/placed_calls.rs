@@ -47,7 +47,7 @@ pub struct TokenRoute {
 const REQUIRED_SCOPE: Scope = Scope::CallsOriginate;
 
 /// Every route at an organisation's hostname that takes an API token: all of them and no session, except the two
-/// translation routes, which the console reaches with a session as well.
+/// translation routes and the call detail records, which the console reaches with a session as well.
 pub const ROUTES: &[TokenRoute] = &[
     TokenRoute {
         method: "POST",
@@ -79,6 +79,12 @@ pub const ROUTES: &[TokenRoute] = &[
         method: "DELETE",
         path: "/calls/live/{id}/translation",
         scope: Scope::CallsTranslate,
+    },
+    // This one also takes a session in the calls section, as the console's own: see `cdrs::ReadingCdrs`.
+    TokenRoute {
+        method: "GET",
+        path: "/cdrs",
+        scope: Scope::CdrsRead,
     },
 ];
 

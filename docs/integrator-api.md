@@ -81,6 +81,7 @@ A response to every route in this document carries `Cache-Control: no-store`.
 | `numbers:write` | Making an organisation the **owner** of a number or a block of numbers, and taking one away; and attaching a number or a block of numbers to one of the organisation's flows, and detaching it. Each attach or detach is a new published version of that flow. It reads and edits nothing else of a flow. |
 | `flows:write` | Applying the default flow and the default outbound flow to an organisation. It writes no other flow. |
 | `calls:web` | Asking for a [web-call token](#web-calls) for an organisation, and reading back what became of one. It costs the organisation calls, so no other scope implies it. The organisation's limits on web calls are read with `organisations:read` and set with `organisations:write`. |
+| `cdrs:read` | `GET /operator/cdrs`: every organisation's [call detail records](call-detail-records.md#pulling-cdrs) by cursor, or one organisation's. Billing data of every organisation, so no other scope implies it; it does not reach where records are delivered. |
 
 The scopes for organisations and the voice bot (`organisations:read`, `organisations:write`, `voice-bot:write`)
 are described in [architecture.md](architecture.md). **No scope reads a flow's blocks**: an operator token has no

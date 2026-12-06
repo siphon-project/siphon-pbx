@@ -49,6 +49,10 @@ pub enum Scope {
     /// organisation's translator, so no other scope implies it.
     #[serde(rename = "calls:translate")]
     CallsTranslate,
+    /// Pull the organisation's call detail records by cursor. They are the organisation's billing data
+    /// (who called whom, when and for how long), so no other scope implies it.
+    #[serde(rename = "cdrs:read")]
+    CdrsRead,
 }
 
 impl Scope {
@@ -59,6 +63,7 @@ impl Scope {
             Self::RecordingsRead => "recordings:read",
             Self::CallsWeb => "calls:web",
             Self::CallsTranslate => "calls:translate",
+            Self::CdrsRead => "cdrs:read",
         }
     }
 
@@ -69,6 +74,7 @@ impl Scope {
             "recordings:read" => Some(Self::RecordingsRead),
             "calls:web" => Some(Self::CallsWeb),
             "calls:translate" => Some(Self::CallsTranslate),
+            "cdrs:read" => Some(Self::CdrsRead),
             _ => None,
         }
     }
@@ -425,6 +431,7 @@ mod tests {
             Scope::RecordingsRead,
             Scope::CallsWeb,
             Scope::CallsTranslate,
+            Scope::CdrsRead,
         ] {
             assert_eq!(
                 serde_json::to_string(&scope).expect("json"),
@@ -439,13 +446,14 @@ mod tests {
     fn every_scope_this_release_issues_is_one_the_database_allows() {
         // The column's CHECK lists them; a scope added here and not there is a token that fails to be
         // issued, with a constraint violation in place of the reason.
-        let allowed = include_str!("../migrations/0127_translate_scope.sql");
+        let allowed = include_str!("../migrations/0140_cdrs_read_scope.sql");
         for scope in [
             Scope::FlowsRead,
             Scope::CallsOriginate,
             Scope::RecordingsRead,
             Scope::CallsWeb,
             Scope::CallsTranslate,
+            Scope::CdrsRead,
         ] {
             assert!(
                 allowed.contains(&format!("'{}'", scope.as_str())),

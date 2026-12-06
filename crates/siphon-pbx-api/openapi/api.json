@@ -3,7 +3,7 @@
   "info": {
     "title": "siphon-pbx API",
     "version": "1",
-    "description": "Two parts. The operator API: how a system you run provisions organisations on a siphon-pbx deployment with no browser session, with an operator token. Every `/operator/...` route is on the deployment's operator address, never on an organisation's own hostname. An operator issues a token at the console's API tokens page; it acts as that operator within its scopes. Routes not listed here (the console's own, and anything an operator token may not use) answer 403 `session_only` to a token. And the organisation routes `POST /calls` (an organisation's own backend asks its PBX to place a call) and `POST /web-calls` (it asks for a single-use token that lets a browser call into one flow), and `POST` and `DELETE /calls/live/{id}/translation` (it switches a live call's translation on and off). They are on the organisation's own hostname and take an organisation API token with the `calls:originate`, `calls:web` or `calls:translate` scope, never an operator token. Every error is `{\"error\": {\"code\", \"message\"}}`; branch on `code`."
+    "description": "Two parts. The operator API: how a system you run provisions organisations on a siphon-pbx deployment with no browser session, with an operator token. Every `/operator/...` route is on the deployment's operator address, never on an organisation's own hostname. An operator issues a token at the console's API tokens page; it acts as that operator within its scopes. Routes not listed here (the console's own, and anything an operator token may not use) answer 403 `session_only` to a token. And the organisation routes `POST /calls` (an organisation's own backend asks its PBX to place a call) and `POST /web-calls` (it asks for a single-use token that lets a browser call into one flow), and `POST` and `DELETE /calls/live/{id}/translation` (it switches a live call's translation on and off), and `GET /cdrs` (it pulls its call detail records by cursor). They are on the organisation's own hostname and take an organisation API token with the `calls:originate`, `calls:web`, `calls:translate` or `cdrs:read` scope, never an operator token. Every error is `{\"error\": {\"code\", \"message\"}}`; branch on `code`."
   },
   "servers": [
     {
@@ -7067,6 +7067,290 @@
           }
         }
       }
+    },
+    "/operator/cdrs": {
+      "get": {
+        "summary": "Pull call detail records by cursor",
+        "tags": [
+          "operator"
+        ],
+        "operationId": "get_operator_cdrs",
+        "description": "Every organisation's call detail records, or one organisation's, after a cursor. Records come in the order they became visible, which is the order they were frozen in. A page may be short or empty while a transaction that wrote a record is still in flight, because a record shows up once the writers before it have finished; keep calling with the last `next_cursor` you were given, and never treat an empty page as the end. A record is never changed once frozen; dedupe on `cdr_id`.",
+        "security": [
+          {
+            "operatorToken": [
+              "cdrs:read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "description": "The `next_cursor` of the page before; omit it to start from the oldest record. A value that is not one a page gave out is `400 invalid_cursor`.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Records per page, 1 to 1000; 100 when omitted. Outside that range is `400 invalid_limit`.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "organisation",
+            "in": "query",
+            "required": false,
+            "description": "Only this organisation's records, by its id. Not with `external_ref`.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "external_ref",
+            "in": "query",
+            "required": false,
+            "description": "Only this organisation's records, by its external reference. Not with `organisation`.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of records. `Cache-Control: no-store`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CdrPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`invalid_cursor`: the cursor is not one a page gave out. `invalid_limit`: the limit is outside 1 to 1000.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "invalid_cursor",
+                            "invalid_limit"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/cdrs": {
+      "get": {
+        "summary": "Pull the organisation's call detail records by cursor",
+        "tags": [
+          "calls"
+        ],
+        "operationId": "get_cdrs",
+        "description": "The organisation's own call detail records after a cursor, exactly as the webhook delivers them. A token reads every record of the organisation; the console reaches the same route with a session of an administrator, or of a member whose permission groups grant the calls section. Records come in the order they became visible, which is the order they were frozen in. A page may be short or empty while a transaction that wrote a record is still in flight, because a record shows up once the writers before it have finished; keep calling with the last `next_cursor` you were given, and never treat an empty page as the end. A record is never changed once frozen; dedupe on `cdr_id`.",
+        "security": [
+          {
+            "apiToken": [
+              "cdrs:read"
+            ]
+          }
+        ],
+        "servers": [
+          {
+            "url": "/api/v1",
+            "description": "The organisation's own hostname, for example https://office.example.com/api/v1, never the operator address."
+          }
+        ],
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "description": "The `next_cursor` of the page before; omit it to start from the oldest record. A value that is not one a page gave out is `400 invalid_cursor`.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Records per page, 1 to 1000; 100 when omitted. Outside that range is `400 invalid_limit`.",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of records. `Cache-Control: no-store`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CdrPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`invalid_cursor`: the cursor is not one a page gave out. `invalid_limit`: the limit is outside 1 to 1000.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "invalid_cursor",
+                            "invalid_limit"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No token, or not a token of this organisation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "unauthorized"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`forbidden`: a request from a browser. `insufficient_scope`: the token lacks `cdrs:read`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "forbidden",
+                            "insufficient_scope"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -7074,12 +7358,12 @@
       "operatorToken": {
         "type": "http",
         "scheme": "bearer",
-        "description": "An operator token (`spbx_op_...`) sent as `Authorization: Bearer`, with no cookie, no `Origin` and no `X-Requested-With`. Each operation names the scope it needs. Scopes: organisations:read, organisations:write, voice-bot:write, organisations:bots (an organisation's own voice bots, secret included), trunks:read, trunks:write, trunks:secrets (used beside trunks:write, opens no route of its own), extensions:read, extensions:write, extensions:credentials, numbers:read, numbers:write, flows:write, calls:web (ask for web-call tokens, which cost the organisation calls)."
+        "description": "An operator token (`spbx_op_...`) sent as `Authorization: Bearer`, with no cookie, no `Origin` and no `X-Requested-With`. Each operation names the scope it needs. Scopes: organisations:read, organisations:write, voice-bot:write, organisations:bots (an organisation's own voice bots, secret included), trunks:read, trunks:write, trunks:secrets (used beside trunks:write, opens no route of its own), extensions:read, extensions:write, extensions:credentials, numbers:read, numbers:write, flows:write, calls:web (ask for web-call tokens, which cost the organisation calls), cdrs:read (pull every organisation's call detail records)."
       },
       "apiToken": {
         "type": "http",
         "scheme": "bearer",
-        "description": "An organisation's API token (`spbx_...`), issued by an administrator of the organisation at the console's API tokens page, with the scopes it is given: calls:originate (place calls, and read back a call the token placed), calls:web (ask for web-call tokens and read back what became of them), calls:translate (switch a live call's translation on and off), flows:read, recordings:read. It is sent as `Authorization: Bearer` from a program: no cookie, no `Origin` and no `X-Requested-With`. It is checked against the organisation whose hostname the request was sent to, so one organisation's token is no token at another's hostname. An operator token is not accepted here."
+        "description": "An organisation's API token (`spbx_...`), issued by an administrator of the organisation at the console's API tokens page, with the scopes it is given: calls:originate (place calls, and read back a call the token placed), calls:web (ask for web-call tokens and read back what became of them), calls:translate (switch a live call's translation on and off), flows:read, recordings:read, cdrs:read (pull the organisation's call detail records). It is sent as `Authorization: Bearer` from a program: no cookie, no `Origin` and no `X-Requested-With`. It is checked against the organisation whose hostname the request was sent to, so one organisation's token is no token at another's hostname. An operator token is not accepted here."
       }
     },
     "schemas": {
@@ -10723,6 +11007,408 @@
                 }
               }
             }
+          }
+        }
+      },
+      "CdrDisposition": {
+        "enum": [
+          "answered",
+          "no_answer",
+          "busy",
+          "failed",
+          "cancelled"
+        ]
+      },
+      "Cdr": {
+        "description": "One frozen, immutable record per call. A field may be added within version 1; none is renamed, retyped or given a new meaning without the version moving, so a reader must ignore fields it does not know.",
+        "type": "object",
+        "required": [
+          "version",
+          "cdr_id",
+          "call_id",
+          "linked_call_id",
+          "sip_call_id",
+          "organisation",
+          "direction",
+          "dialled_number",
+          "caller",
+          "callee",
+          "trunk",
+          "started_at",
+          "answered_at",
+          "ended_at",
+          "duration_ms",
+          "billable_ms",
+          "disposition",
+          "hangup",
+          "handled_by",
+          "flow",
+          "legs",
+          "recordings",
+          "node"
+        ],
+        "properties": {
+          "version": {
+            "type": "integer",
+            "enum": [
+              1
+            ]
+          },
+          "cdr_id": {
+            "type": "string",
+            "description": "This record's own id. Receivers dedupe on it."
+          },
+          "call_id": {
+            "type": "string"
+          },
+          "linked_call_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The root call this one was placed on behalf of, when it was."
+          },
+          "sip_call_id": {
+            "type": "string"
+          },
+          "organisation": {
+            "type": "object",
+            "required": [
+              "id",
+              "external_ref",
+              "name"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "external_ref": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": "string"
+              }
+            }
+          },
+          "direction": {
+            "enum": [
+              "inbound",
+              "outbound",
+              "internal",
+              null
+            ],
+            "description": "Null for a recording session, whose direction is not known."
+          },
+          "dialled_number": {
+            "type": "string"
+          },
+          "caller": {
+            "type": "object",
+            "required": [
+              "number",
+              "name",
+              "withheld",
+              "extension"
+            ],
+            "properties": {
+              "number": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "withheld": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "extension": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          },
+          "callee": {
+            "type": "object",
+            "required": [
+              "number",
+              "extension"
+            ],
+            "properties": {
+              "number": {
+                "type": "string"
+              },
+              "extension": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          },
+          "trunk": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "required": [
+              "id",
+              "name"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "answered_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "ended_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "duration_ms": {
+            "type": "integer"
+          },
+          "billable_ms": {
+            "type": "integer"
+          },
+          "disposition": {
+            "$ref": "#/components/schemas/CdrDisposition"
+          },
+          "hangup": {
+            "type": "object",
+            "required": [
+              "by",
+              "sip_code",
+              "reason"
+            ],
+            "properties": {
+              "by": {
+                "enum": [
+                  "caller",
+                  "bridged_party",
+                  "bot",
+                  "flow",
+                  "transfer",
+                  null
+                ]
+              },
+              "sip_code": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          },
+          "handled_by": {
+            "type": "object",
+            "required": [
+              "kind",
+              "id",
+              "name"
+            ],
+            "properties": {
+              "kind": {
+                "enum": [
+                  "voice_bot",
+                  "extension",
+                  "ring_group",
+                  "queue",
+                  "voicemail",
+                  "external",
+                  "flow"
+                ]
+              },
+              "id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          },
+          "flow": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "required": [
+              "id",
+              "version",
+              "last_step"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "integer"
+              },
+              "last_step": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          },
+          "legs": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "position",
+                "kind",
+                "from",
+                "to",
+                "extension",
+                "started_at",
+                "answered_at",
+                "ended_at",
+                "billable_ms",
+                "disposition",
+                "sip_code"
+              ],
+              "properties": {
+                "position": {
+                  "type": "integer"
+                },
+                "kind": {
+                  "enum": [
+                    "ring",
+                    "dial",
+                    "transfer",
+                    "consult"
+                  ]
+                },
+                "from": {
+                  "type": "string"
+                },
+                "to": {
+                  "type": "string"
+                },
+                "extension": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "started_at": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "answered_at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time"
+                },
+                "ended_at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time"
+                },
+                "billable_ms": {
+                  "type": "integer"
+                },
+                "disposition": {
+                  "$ref": "#/components/schemas/CdrDisposition"
+                },
+                "sip_code": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                }
+              }
+            }
+          },
+          "recordings": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "node": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "CdrPage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "cdrs",
+          "next_cursor",
+          "more"
+        ],
+        "properties": {
+          "cdrs": {
+            "type": "array",
+            "description": "The records as they were frozen, oldest first, unmodified.",
+            "items": {
+              "$ref": "#/components/schemas/Cdr"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where to carry on: pass it back as `cursor`. It is opaque; derive nothing from it. An empty page echoes the cursor the request came with, so a poller can always resume; null only when the request had no cursor and there is no record yet."
+          },
+          "more": {
+            "type": "boolean",
+            "description": "Whether the page stopped at its limit with more behind it. False means caught up for now, not the end for good: call again with `next_cursor` later."
           }
         }
       }

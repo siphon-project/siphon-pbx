@@ -83,11 +83,17 @@ export const OPERATOR_SCOPES: { scope: OperatorTokenScope; label: string; opens:
     opens:
       "Ask for single-use tokens that let a browser call into one of an organisation's flows or numbers without registering, and read back what became of one. Each call costs the organisation, so no other scope implies it. The organisation's limits are set with the organisations scopes.",
   },
+  {
+    scope: "cdrs:read",
+    label: "Call detail records",
+    opens:
+      "Pull every organisation's call detail records by cursor, or one organisation's: who called whom, when, for how long and how it ended. They are billing data of every organisation at once, so no other scope implies it. It cannot change where records are delivered.",
+  },
 ];
 
 /** What no operator token can do, whatever its scopes: said on the page so nobody issues one hoping it might. */
 export const NEVER_WITH_A_TOKEN =
-  "No token can enter an organisation, read its calls, recordings, transcripts or voicemail, change the mail server, the brand or the operators, reach the System view or the captures, or issue another token. A token reaches an organisation's secrets only through a secret scope, and only the ones listed above (trunk passwords, extension credentials); every other secret stays out of reach.";
+  "No token can enter an organisation, read its calls (its call detail records, which hold no audio or words, are the one thing with a scope), recordings, transcripts or voicemail, change the mail server, the brand or the operators, reach the System view or the captures, or issue another token. A token reaches an organisation's secrets only through a secret scope, and only the ones listed above (trunk passwords, extension credentials); every other secret stays out of reach.";
 
 /** Whether a token still works at `now`, in milliseconds. A revoked or expired one stays listed. */
 export function tokenState(

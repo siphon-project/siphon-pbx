@@ -487,3 +487,214 @@ fn the_number_of_a_leg_is_the_user_part_of_what_it_rang() {
         assert_eq!(user_part(uri), number, "{uri}");
     }
 }
+
+// ── the published schema ─────────────────────────────────────────────────────────────────────────────
+
+/// The schema the documentation publishes, `docs/schemas/cdr-v1.schema.json`.
+const SCHEMA: &str = include_str!("../../../../docs/schemas/cdr-v1.schema.json");
+
+fn schema() -> Value {
+    serde_json::from_str(SCHEMA).unwrap()
+}
+
+/// Whether `value` is a JSON Schema type named `name`.
+fn is_of_type(value: &Value, name: &str) -> bool {
+    match name {
+        "null" => value.is_null(),
+        "string" => value.is_string(),
+        "boolean" => value.is_boolean(),
+        "integer" => value.is_i64() || value.is_u64(),
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        other => panic!("the test validator does not know the type {other}"),
+    }
+}
+
+/// The problems of `value` against `schema`, for the keywords the published schema uses: `type`, `const`,
+/// `enum`, `required`, `properties`, `items`, `minimum`, `maximum` and a local `$ref`. A record with a key the
+/// schema does not list is a problem too, so a field added to the record without the schema fails here.
+fn problems(root: &Value, schema: &Value, value: &Value, path: &str, found: &mut Vec<String>) {
+    if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+        let target = root.pointer(reference.trim_start_matches('#')).unwrap();
+        return problems(root, target, value, path, found);
+    }
+    if let Some(constant) = schema.get("const")
+        && constant != value
+    {
+        found.push(format!("{path}: not {constant}"));
+    }
+    if let Some(allowed) = schema.get("enum").and_then(Value::as_array)
+        && !allowed.contains(value)
+    {
+        found.push(format!("{path}: {value} is not one of {allowed:?}"));
+    }
+    match schema.get("type") {
+        Some(Value::String(name)) if !is_of_type(value, name) => {
+            found.push(format!("{path}: not a {name}"));
+        }
+        Some(Value::Array(names))
+            if !names
+                .iter()
+                .any(|name| is_of_type(value, name.as_str().unwrap())) =>
+        {
+            found.push(format!("{path}: not one of {names:?}"));
+        }
+        _ => {}
+    }
+    if let Some(number) = value.as_i64() {
+        let below = schema.get("minimum").and_then(Value::as_i64);
+        let above = schema.get("maximum").and_then(Value::as_i64);
+        if below.is_some_and(|minimum| number < minimum)
+            || above.is_some_and(|maximum| number > maximum)
+        {
+            found.push(format!("{path}: {number} is out of range"));
+        }
+    }
+    if let Some(object) = value.as_object() {
+        let properties = schema.get("properties").and_then(Value::as_object);
+        for required in schema
+            .get("required")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if !object.contains_key(required.as_str().unwrap()) {
+                found.push(format!("{path}: {required} is missing"));
+            }
+        }
+        for (key, member) in object {
+            match properties.and_then(|properties| properties.get(key)) {
+                Some(described) => {
+                    problems(root, described, member, &format!("{path}.{key}"), found);
+                }
+                None if properties.is_some() => {
+                    found.push(format!("{path}.{key}: not in the schema"))
+                }
+                None => {}
+            }
+        }
+    }
+    if let (Some(items), Some(array)) = (schema.get("items"), value.as_array()) {
+        for (index, element) in array.iter().enumerate() {
+            problems(root, items, element, &format!("{path}[{index}]"), found);
+        }
+    }
+}
+
+fn checked_against_the_schema(record: &Value) -> Vec<String> {
+    let root = schema();
+    let mut found = Vec::new();
+    problems(&root, &root, record, "$", &mut found);
+    found
+}
+
+#[test]
+fn the_published_schema_accepts_the_records_the_builder_makes() {
+    let mut transferred = call();
+    transferred.ended_at = at(92);
+    let mut transfer = leg(
+        None,
+        "sip:200@198.51.100.9",
+        "answered",
+        Some(200),
+        30,
+        Some(32),
+    );
+    transfer.kind = LegKind::Transfer;
+    transferred.legs.push(transfer);
+    let mut cancelled = call();
+    cancelled.outcome = json!({"outcome": "caller_hung_up", "node": "rg"});
+    cancelled.answered_at = None;
+    let recorded = serde_json::to_value(build(
+        "cdr-2",
+        &call(),
+        &["rec-1".to_owned()],
+        &organisation(),
+        None,
+    ))
+    .unwrap();
+    for record in [
+        frozen(&call()),
+        frozen(&transferred),
+        frozen(&cancelled),
+        recorded,
+    ] {
+        assert_eq!(checked_against_the_schema(&record), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn the_published_schema_refuses_a_record_that_is_wrong() {
+    // The positive control above shows these pass when right; each of these is one thing off.
+    let mut unknown_key = frozen(&call());
+    unknown_key["surprise"] = json!(1);
+    let mut missing_key = frozen(&call());
+    missing_key.as_object_mut().unwrap().remove("billable_ms");
+    let mut bad_disposition = frozen(&call());
+    bad_disposition["disposition"] = json!("ringing");
+    let mut wrong_version = frozen(&call());
+    wrong_version["version"] = json!(2);
+    for record in [unknown_key, missing_key, bad_disposition, wrong_version] {
+        assert!(!checked_against_the_schema(&record).is_empty(), "{record}");
+    }
+}
+
+#[test]
+fn the_published_schema_lists_every_value_of_every_enumeration() {
+    fn names<T: serde::Serialize>(all: &[T]) -> Vec<Value> {
+        all.iter()
+            .map(|one| serde_json::to_value(one).unwrap())
+            .collect()
+    }
+    let root = schema();
+    let listed = |pointer: &str| -> Vec<Value> {
+        root.pointer(pointer).unwrap().as_array().unwrap().clone()
+    };
+    assert_eq!(
+        listed("/$defs/disposition/enum"),
+        names(&[
+            Disposition::Answered,
+            Disposition::NoAnswer,
+            Disposition::Busy,
+            Disposition::Failed,
+            Disposition::Cancelled,
+        ])
+    );
+    let mut directions = names(&[
+        CallDirection::Inbound,
+        CallDirection::Outbound,
+        CallDirection::Internal,
+    ]);
+    directions.push(Value::Null);
+    assert_eq!(listed("/properties/direction/enum"), directions);
+    let mut ended_by = names(&[
+        EndedBy::Caller,
+        EndedBy::BridgedParty,
+        EndedBy::Bot,
+        EndedBy::Flow,
+        EndedBy::Transfer,
+    ]);
+    ended_by.push(Value::Null);
+    assert_eq!(listed("/properties/hangup/properties/by/enum"), ended_by);
+    assert_eq!(
+        listed("/properties/handled_by/properties/kind/enum"),
+        names(&[
+            HandlerKind::VoiceBot,
+            HandlerKind::Extension,
+            HandlerKind::RingGroup,
+            HandlerKind::Queue,
+            HandlerKind::Voicemail,
+            HandlerKind::External,
+            HandlerKind::Flow,
+        ])
+    );
+    assert_eq!(
+        listed("/properties/legs/items/properties/kind/enum"),
+        names(&[
+            LegType::Ring,
+            LegType::Dial,
+            LegType::Transfer,
+            LegType::Consult
+        ])
+    );
+}
