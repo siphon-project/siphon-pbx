@@ -151,6 +151,10 @@ services:
       # must be the same variable siphon-pbx reads, and stable. Unset renders "siphon-pbx", the value every
       # release before node ids rendered, which is what keeps the calls up during an upgrade.
       SIPHON_PBX_NODE_ID: ${SIPHON_PBX_NODE_ID:-}
+      # The longest registration interval siphon-sip grants a phone, in seconds. Unset is 300: a phone siphon-sip
+      # lost (its registrar wiped) is back within five minutes rather than whenever its own interval runs out.
+      # Not below 60, the floor every REGISTER must clear.
+      SIPHON_PBX_REGISTRATION_MAX_EXPIRES: ${SIPHON_PBX_REGISTRATION_MAX_EXPIRES:-}
       # Where the other nodes reach this one, and the networks they send from: an extra TCP listener on
       # the address when SIP binds another single one, and the networks exempt from the abuse controls.
       # Both unset for a single node, which renders the file it always did.
