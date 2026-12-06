@@ -23,8 +23,8 @@ All notable changes to siphon-pbx are documented here. The format follows
 - **A phone comes back within five minutes after siphon-sip restarts.** siphon-sip's registrar keeps its
   bindings in memory unless a Redis or Valkey is configured, so an upgrade or a setting that restarts it
   forgot every phone. The phone was not told, so it showed as unregistered and could not be called until its
-  next refresh, up to an hour later. Registrations are now granted for at most five minutes, so every phone
-  refreshes within that.
+  next refresh, up to an hour later. Registrations are now granted for at most five minutes by default, so
+  every phone refreshes within that; `SIPHON_PBX_REGISTRATION_MAX_EXPIRES` sets another ceiling, not below 60 s.
 
 ## [1.0.5] - 2026-12-05
 

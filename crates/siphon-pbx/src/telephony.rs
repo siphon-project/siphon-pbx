@@ -116,6 +116,9 @@ const TLS_LISTEN_VARIABLE: &str = "SIPHON_PBX_SIP_TLS_LISTEN";
 const WS_LISTEN: &str = "0.0.0.0:5080";
 /// What overrides it. The proxy's `SIPHON_PBX_SIP_WS_UPSTREAM_PORT` moves with it.
 const WS_LISTEN_VARIABLE: &str = "SIPHON_PBX_SIP_WS_LISTEN";
+/// What sets the longest registration interval siphon-sip grants a phone, in seconds. Unset or blank is
+/// `DEFAULT_MAX_EXPIRES_SECS`: short enough that a phone siphon-sip lost comes back within minutes.
+const REGISTRATION_MAX_EXPIRES_VARIABLE: &str = "SIPHON_PBX_REGISTRATION_MAX_EXPIRES";
 /// Where the compose file mounts the minimal REGISTER script. Calls need no script (`control.inbound`).
 const SCRIPT_PATH: &str = "/etc/siphon/scripts/pbx_register.py";
 /// The login role siphon-sip's credential backend connects as: a member of `siphon_sip_auth`, which can
@@ -498,6 +501,9 @@ pub fn init(
             .map(|listen| listen.trim().to_owned())
             .filter(|listen| !listen.is_empty())
             .unwrap_or_else(|| WS_LISTEN.to_owned()),
+        registration_max_expires: registration_max_expires(
+            std::env::var(REGISTRATION_MAX_EXPIRES_VARIABLE).ok(),
+        )?,
         // siphon-sip reads both the carriers and the trunks it registers to from siphon-pbx over
         // loopback, with the same shared token the REGISTER script pushes registration state with.
         // Without the token there is no way to serve either safely, so neither block is rendered: no
@@ -1033,6 +1039,17 @@ fn secret(secrets: &Path, name: &str) -> Result<String, String> {
     Ok(value.to_owned())
 }
 
+/// The registration ceiling a deployment asked for, or the default when it asked for none. Whether it is
+/// above siphon-sip's floor is the render's check, which names the floor.
+fn registration_max_expires(value: Option<String>) -> Result<u32, String> {
+    match value.as_deref().map(str::trim) {
+        None | Some("") => Ok(siphon_pbx_core::siphon_sip::DEFAULT_MAX_EXPIRES_SECS),
+        Some(seconds) => seconds.parse().map_err(|_| {
+            format!("{REGISTRATION_MAX_EXPIRES_VARIABLE} must be a whole number of seconds, not {seconds:?}")
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1441,6 +1458,7 @@ mod tests {
             admin_token: "5c4b3a2f1e0d".to_owned(),
             tls_listen: "0.0.0.0:5061".to_owned(),
             ws_listen: "0.0.0.0:5080".to_owned(),
+            registration_max_expires: siphon_pbx_core::siphon_sip::DEFAULT_MAX_EXPIRES_SECS,
             // This scratch writes no registration token, so neither the carriers nor the trunks to
             // register to are served, and neither block is rendered.
             gateway_url: None,
@@ -2737,5 +2755,17 @@ mod tests {
              eth0\t000200C0\t00000000\t0001\t0\t0\t0\t00FF00FF\t0\t0\t0\n"
         );
         assert!(attached_networks(&table).is_empty());
+    }
+
+    #[test]
+    fn the_registration_ceiling_is_the_default_unless_a_deployment_sets_one() {
+        assert_eq!(registration_max_expires(None), Ok(300));
+        assert_eq!(registration_max_expires(Some("  ".to_owned())), Ok(300));
+        assert_eq!(registration_max_expires(Some("3600".to_owned())), Ok(3600));
+        let refused = registration_max_expires(Some("1h".to_owned())).expect_err("not seconds");
+        assert!(
+            refused.contains("SIPHON_PBX_REGISTRATION_MAX_EXPIRES"),
+            "{refused}"
+        );
     }
 }

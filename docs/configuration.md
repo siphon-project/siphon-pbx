@@ -470,6 +470,13 @@ that has sent nothing for 300 seconds.
 - Default: `0.0.0.0:5080`; the internal address on 5080 in `host`. Layers: host. Read by: init-telephony.
   On change: siphon-sip re-render (a restart). Move `SIPHON_PBX_SIP_WS_UPSTREAM_PORT` with it.
 
+### `SIPHON_PBX_REGISTRATION_MAX_EXPIRES`
+The longest registration interval siphon-sip grants a phone, in seconds. A phone that asks for longer is told
+this value in the `200 OK` and refreshes by it, so it also bounds how long a phone stays unreachable when
+siphon-sip loses its bindings without the phone knowing. Not below 60, the shortest interval siphon-sip
+accepts; a lower value, or one that is not a whole number, stops the render with an error naming it.
+- Default: `300`. Layers: telephony. Read by: init-telephony. On change: siphon-sip re-render (a restart).
+
 ### `SIPHON_PBX_SIP_TLS_PROXY_HOST`
 The compose service name of the TLS proxy, resolved by init-telephony to the proxy's own address on every
 `compose up`. Leave it unset: with `docker-compose.tls.yml` in the stack the proxy is `caddy` and nothing needs

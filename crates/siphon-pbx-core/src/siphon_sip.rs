@@ -429,6 +429,10 @@ pub struct Telephony {
     /// phone will have to keep the connection alive (a keepalive, or a registration that refreshes inside
     /// that time) once there is one. Nothing here does that.
     pub ws_listen: String,
+    /// The longest registration interval siphon-sip grants a phone, in seconds
+    /// ([`DEFAULT_MAX_EXPIRES_SECS`] unless the deployment sets another). Below the 60 s floor every REGISTER
+    /// would be refused with 423, so the render refuses it instead.
+    pub registration_max_expires: u32,
     /// Where siphon-sip polls for the carriers a call may go out through, served by siphon-pbx's
     /// internal gateway route. `None` renders no `gateway` block, and no call can be placed out.
     pub gateway_url: Option<String>,
@@ -729,6 +733,10 @@ pub enum RenderError {
         "the {field} contains \"${{\", which siphon-sip would replace from its environment; choose a value without it"
     )]
     Expansion { field: &'static str },
+    #[error(
+        "the registration interval ceiling of {value} s is below the {floor} s floor, so siphon-sip would refuse every REGISTER with 423; give at least {floor}"
+    )]
+    RegistrationMaxExpires { value: u32, floor: u32 },
     #[error("cannot write siphon-sip's configuration: {0}")]
     Yaml(String),
     #[error(
@@ -1224,14 +1232,14 @@ const MAX_CONTACTS_PER_EXTENSION: u32 = 3;
 /// minute is far below any phone's provisioned interval, so no real client ever meets it.
 const MIN_EXPIRES_SECS: u32 = 60;
 
-/// The longest registration interval siphon-sip grants, in seconds; a phone asking for longer is told this
-/// in the `200 OK` and refreshes by it.
+/// The longest registration interval siphon-sip grants unless [`Telephony::registration_max_expires`] says
+/// otherwise, in seconds; a phone asking for longer is told this in the `200 OK` and refreshes by it.
 ///
 /// It bounds how long a phone stays unreachable after siphon-sip loses its bindings. An in-memory registrar
 /// loses all of them whenever siphon-sip restarts (an upgrade, a setting that needs a restart), and the phone
 /// is not told: it keeps calling itself registered and is invisible until its next refresh. siphon-sip's
 /// default of 7200 s, with phones commonly asking for 3600 s, made that up to an hour.
-const MAX_EXPIRES_SECS: u32 = 300;
+pub const DEFAULT_MAX_EXPIRES_SECS: u32 = 300;
 
 /// What siphon-sip does with a binding once liveness declares it dead.
 ///
@@ -1669,7 +1677,7 @@ struct Database<'a> {
 /// here is the hardening siphon-sip's own defaults leave off for the benefit of IMS and single-device
 /// deployments, neither of which this is.
 ///
-/// See [`MAX_CONTACTS_PER_EXTENSION`], [`MIN_EXPIRES_SECS`], [`MAX_EXPIRES_SECS`] and [`RegistrarLiveness`].
+/// See [`MAX_CONTACTS_PER_EXTENSION`], [`MIN_EXPIRES_SECS`], [`DEFAULT_MAX_EXPIRES_SECS`] and [`RegistrarLiveness`].
 #[derive(Serialize)]
 struct Registrar {
     backend: &'static str,
@@ -2808,6 +2816,12 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
                     .to_owned(),
         });
     }
+    if telephony.registration_max_expires < MIN_EXPIRES_SECS {
+        return Err(RenderError::RegistrationMaxExpires {
+            value: telephony.registration_max_expires,
+            floor: MIN_EXPIRES_SECS,
+        });
+    }
     let mut fields: Vec<(&'static str, &str)> = vec![
         ("advertised address", &telephony.advertised_address),
         ("SIP listen address", &telephony.sip_listen),
@@ -3062,7 +3076,7 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
             redis,
             max_contacts: MAX_CONTACTS_PER_EXTENSION,
             min_expires: MIN_EXPIRES_SECS,
-            max_expires: MAX_EXPIRES_SECS,
+            max_expires: telephony.registration_max_expires,
             enforce_auth_aor_match: true,
             liveness: RegistrarLiveness {
                 enabled: true,
@@ -3239,6 +3253,7 @@ mod tests {
             admin_token: "9f8e7d6c5b4a".to_owned(),
             tls_listen: "0.0.0.0:5061".to_owned(),
             ws_listen: "0.0.0.0:5080".to_owned(),
+            registration_max_expires: DEFAULT_MAX_EXPIRES_SECS,
             gateway_url: Some("http://127.0.0.1:8080/internal/gateways".to_owned()),
             registrant_url: Some("http://127.0.0.1:8080/internal/registrants".to_owned()),
             registrant_lookup_url: Some(
@@ -4778,6 +4793,36 @@ mod tests {
         assert_eq!(registrar["max_expires"].as_u64(), Some(300));
         // The ceiling stays above the floor, or every REGISTER would be refused with 423.
         assert!(registrar["max_expires"].as_u64() > registrar["min_expires"].as_u64());
+    }
+
+    #[test]
+    fn a_deployment_sets_its_own_registration_ceiling_but_never_below_the_floor() {
+        let longer = parse(&Telephony {
+            registration_max_expires: 3600,
+            ..telephony()
+        });
+        assert_eq!(longer["registrar"]["max_expires"].as_u64(), Some(3600));
+        // The floor itself is allowed: a phone is then granted exactly 60 s.
+        let at_floor = parse(&Telephony {
+            registration_max_expires: MIN_EXPIRES_SECS,
+            ..telephony()
+        });
+        assert_eq!(at_floor["registrar"]["max_expires"].as_u64(), Some(60));
+        let error = render(&Telephony {
+            registration_max_expires: MIN_EXPIRES_SECS - 1,
+            ..telephony()
+        })
+        .expect_err("a ceiling below the floor refuses every REGISTER");
+        assert!(
+            matches!(
+                error,
+                RenderError::RegistrationMaxExpires {
+                    value: 59,
+                    floor: 60
+                }
+            ),
+            "{error}"
+        );
     }
 
     #[test]

@@ -436,6 +436,10 @@ export RUST_LOG=info
 # siphon-pbx and the siphon-sip file it renders from a default that merely agrees with itself. Every restart
 # step below runs under it too, which is what shows the media engine re-attaching by a configured identity.
 export SIPHON_PBX_NODE_ID=e2e-node-a
+# The SIPp phones register once and are rung again long after, never refreshing as a real phone does, and a
+# part of this suite runs longer than the 300 s default ceiling. 40 minutes outlasts any part and is still below
+# the hour the phones ask for, so the 1+23 step sees the ceiling applied and the setting carried end to end.
+export SIPHON_PBX_REGISTRATION_MAX_EXPIRES=2400
 # The compose files publish "<port>:<container port>"; the address with an empty port makes that
 # "<address>::<container port>", a free port on that address which Docker picks. Nothing publishes anything
 # in the host-namespace shape, so these are the published-port shape's alone.
@@ -5015,13 +5019,14 @@ register_phone office.test 201 "$password_201" || {
   fail "extension 201 did not register"
 }
 # The phone asked for an hour (Expires: 3600 in register_uac.xml); the 200 OK's Contact says what it was
-# granted, and that is at most five minutes, so a phone siphon-sip forgets on a restart is back within them.
+# granted, which is the ceiling this run configured (the 300 s default is pinned by the render's unit test).
 granted_201="$(awk '/^SIP\/2\.0 200/ { answer = 1 } answer && tolower($0) ~ /^(contact|m):/ && match($0, /expires=[0-9]+/) {
   print substr($0, RSTART + 8, RLENGTH - 8); exit }' "$work/register-trace-201-5071/messages.log")"
 echo "extension 201 asked for 3600 s and was granted ${granted_201:-nothing}"
-[ -n "$granted_201" ] && [ "$granted_201" -gt 0 ] && [ "$granted_201" -le 300 ] || {
+[ -n "$granted_201" ] && [ "$granted_201" -gt 0 ] &&
+  [ "$granted_201" -le "$SIPHON_PBX_REGISTRATION_MAX_EXPIRES" ] || {
   cat "$work/register-trace-201-5071/messages.log" >&2
-  fail "extension 201 was granted ${granted_201:-no} expires, not at most 300 s"
+  fail "extension 201 was granted ${granted_201:-no} expires, not at most the configured $SIPHON_PBX_REGISTRATION_MAX_EXPIRES s"
 }
 if register_phone office.test 201 "not-the-password" 5s; then
   fail "a wrong password registered extension 201"
