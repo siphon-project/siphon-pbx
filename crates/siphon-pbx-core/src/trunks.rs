@@ -1468,13 +1468,47 @@ pub async fn owner_at(
     address: IpAddr,
     now: Timestamp,
 ) -> Result<Option<Owner>> {
-    let mut owners: BTreeSet<TenantId> = BTreeSet::new();
+    let at = organisations_at(database, hosts, address, now).await?;
+    let mut organisations = at.organisations.into_iter();
+    Ok(match (organisations.next(), organisations.next()) {
+        (Some(only), None) => Some(Owner {
+            tenant: only,
+            settledness: at.settledness,
+        }),
+        _ => None,
+    })
+}
+
+/// Every organisation with a trunk at an address, and whether a DNS-named host elsewhere could add one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrganisationsAt {
+    pub organisations: BTreeSet<TenantId>,
+    pub settledness: Settledness,
+}
+
+/// Every organisation that has a trunk at `address`, by the three sources [`peer_at`] reads: a source
+/// network, a host that is the address, and every name (a host, or a proxy) last resolved to it — all of
+/// them, so a carrier several organisations buy from names every one of them.
+///
+/// [`owner_at`] is the case where this is exactly one organisation. Several is not an answer about the
+/// address, but it is about a call: the dialled number belongs to one organisation system-wide, and a call
+/// to it from an address where that organisation has a trunk is that organisation's call, whoever else
+/// buys from the carrier.
+pub async fn organisations_at(
+    database: &Database,
+    hosts: &trunk_hosts::TrunkHosts,
+    address: IpAddr,
+    now: Timestamp,
+) -> Result<OrganisationsAt> {
+    let mut organisations: BTreeSet<TenantId> = hosts
+        .trunks_at(address)
+        .into_iter()
+        .map(|(tenant, _)| tenant)
+        .collect();
     let settledness = match hosts.peer_at(address, now) {
-        trunk_hosts::HostPeer::Trunk { tenant, .. } => {
-            owners.insert(tenant);
+        trunk_hosts::HostPeer::Trunk { .. } | trunk_hosts::HostPeer::NoTrunk => {
             Settledness::Settled
         }
-        trunk_hosts::HostPeer::NoTrunk => Settledness::Settled,
         trunk_hosts::HostPeer::Unsettled(_) => Settledness::Unsettled,
     };
     let host = match address {
@@ -1482,8 +1516,6 @@ pub async fn owner_at(
         IpAddr::V6(address) => format!("[{address}]"),
     };
     let connection = database.get().await?;
-    // Two is all this has to know: one organisation is an answer, two is no answer, and a third would
-    // change nothing.
     let rows = connection
         .query(
             "SELECT DISTINCT trunks.tenant_id::text
@@ -1492,21 +1524,16 @@ pub async fn owner_at(
                 OR EXISTS (SELECT 1 FROM trunk_source_networks
                            WHERE trunk_source_networks.tenant_id = trunks.tenant_id
                              AND trunk_source_networks.trunk_id = trunks.id
-                             AND trunk_source_networks.network >>= $2)
-             LIMIT 2",
+                             AND trunk_source_networks.network >>= $2)",
             &[&host, &address],
         )
         .await?;
     for row in &rows {
-        owners.insert(TenantId::new(row.get::<_, &str>(0)));
+        organisations.insert(TenantId::new(row.get::<_, &str>(0)));
     }
-    let mut owners = owners.into_iter();
-    Ok(match (owners.next(), owners.next()) {
-        (Some(only), None) => Some(Owner {
-            tenant: only,
-            settledness,
-        }),
-        _ => None,
+    Ok(OrganisationsAt {
+        organisations,
+        settledness,
     })
 }
 
@@ -1529,18 +1556,16 @@ pub async fn of_organisation_at(
     if !is_uuid(tenant.as_str()) {
         return Ok(None);
     }
-    let mut trunks: BTreeSet<String> = BTreeSet::new();
-    let names_unsettled = match hosts.peer_at(address, now) {
-        trunk_hosts::HostPeer::Trunk {
-            tenant: owner,
-            trunk,
-        } if &owner == tenant => {
-            trunks.insert(trunk.as_str().to_owned());
-            false
-        }
-        trunk_hosts::HostPeer::Trunk { .. } | trunk_hosts::HostPeer::NoTrunk => false,
-        trunk_hosts::HostPeer::Unsettled(_) => true,
-    };
+    let mut trunks: BTreeSet<String> = hosts
+        .trunks_at(address)
+        .into_iter()
+        .filter(|(owner, _)| owner == tenant)
+        .map(|(_, trunk)| trunk.as_str().to_owned())
+        .collect();
+    let names_unsettled = matches!(
+        hosts.peer_at(address, now),
+        trunk_hosts::HostPeer::Unsettled(_)
+    );
     let host = match address {
         IpAddr::V4(address) => address.to_string(),
         IpAddr::V6(address) => format!("[{address}]"),
@@ -1564,16 +1589,23 @@ pub async fn of_organisation_at(
         trunks.insert(row.get::<_, String>(0));
     }
     if names_unsettled {
-        let hosts: Vec<String> = connection
+        // A trunk is known by a name when the host it is recognised by is one: its proxy's, where it has a
+        // proxy, since that is what the sweep looks up for it.
+        let known_by_a_name = connection
             .query(
-                "SELECT host FROM trunks WHERE tenant_id = $1::text::uuid",
+                "SELECT host, proxy FROM trunks WHERE tenant_id = $1::text::uuid",
                 &[&tenant.as_str()],
             )
             .await?
             .iter()
-            .map(|row| row.get(0))
-            .collect();
-        if hosts.iter().any(|host| host_address(host).is_none()) {
+            .any(|row| {
+                let recognised_by = row
+                    .get::<_, Option<&str>>(1)
+                    .and_then(crate::outbound_proxy::host)
+                    .unwrap_or_else(|| row.get::<_, String>(0));
+                host_address(&recognised_by).is_none()
+            });
+        if known_by_a_name {
             return Ok(None);
         }
     }

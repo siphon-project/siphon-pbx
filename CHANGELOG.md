@@ -47,6 +47,18 @@ All notable changes to siphon-pbx are documented here. The format follows
   under.** A trunk set to be recognised by its account put its digest username in the `From`, so a carrier that
   knows the account by its registration number refused the call before any challenge. The registration number
   is used when the trunk has one, and the username otherwise.
+- **A trunk with an outbound proxy is recognised by the proxy's address.** The address sweep looked up the
+  trunk's registrar domain, which for such a carrier commonly has no DNS record, so it was reported unresolved
+  on every sweep and every organisation's calls were treated as unsettled. The proxy is looked up instead, by
+  A/AAAA as calls out reach it, and the registrar domain not at all.
+- **Two organisations whose trunk names resolve to one address are no longer taken for one.** The sweep kept
+  only the first trunk at an address, so the other organisation's calls from there could reach the first's
+  catch-all and ring its desk phones. Every trunk at an address is kept, and a shared address has no single
+  owner.
+- **A call from a carrier several organisations share reaches the catch-all of the organisation that owns the
+  dialled number.** It was refused `404` whatever the number. The number now decides among the organisations
+  with a trunk at the source; a number none of them owns is still refused, and a desk phone is still rung
+  directly only from a carrier a single organisation has.
 
 ## [1.0.5] - 2026-12-05
 

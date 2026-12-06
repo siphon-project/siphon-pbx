@@ -130,6 +130,15 @@ pub fn next_hop(stored: &str, trunk_transport: &str) -> String {
     format!("sip:{authority};transport={transport}")
 }
 
+/// The host of a stored proxy (lower case, an IPv6 address in brackets): the address its trunk's requests
+/// go to, and so the one the carrier's own requests for the trunk come from. `None` for a value that is not
+/// a proxy [`checked`] would have stored.
+pub fn host(stored: &str) -> Option<String> {
+    let head = stored.split(';').next()?;
+    let (_, authority) = split_scheme(head)?;
+    split_authority(authority).ok().map(|(host, _)| host)
+}
+
 /// Whether the scheme is `sips:`, and what follows it; none for any other scheme.
 fn split_scheme(text: &str) -> Option<(bool, &str)> {
     let colon = text.find(':')?;
@@ -377,5 +386,25 @@ mod tests {
         let over = format!("sip:{label}.{label}.{label}.{label}.{label}.example.com");
         assert!(over.len() > MAX_LENGTH);
         assert!(refusal(&over).contains("at most 255"));
+    }
+
+    #[test]
+    fn the_host_of_a_stored_proxy_is_its_name_or_address_alone() {
+        assert_eq!(
+            host("sip:sbc.example.com:5060;transport=udp").as_deref(),
+            Some("sbc.example.com")
+        );
+        assert_eq!(host("sip:192.0.2.10").as_deref(), Some("192.0.2.10"));
+        assert_eq!(
+            host("sip:[2001:db8::7]:5070;transport=tcp").as_deref(),
+            Some("[2001:db8::7]")
+        );
+        assert_eq!(
+            host("sips:sbc.example.com:5061").as_deref(),
+            Some("sbc.example.com")
+        );
+        // What `checked` would never have stored has no host.
+        assert_eq!(host("mailto:sbc@example.com"), None);
+        assert_eq!(host("sbc.example.com"), None);
     }
 }

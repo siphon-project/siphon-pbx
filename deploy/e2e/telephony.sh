@@ -7690,6 +7690,79 @@ for attempt in $(seq 30); do
 done
 [ -n "$settled" ] || fail "a stranger was still answered after the unresolvable trunk was removed"
 
+# A carrier behind a proxy, shared by both organisations. The second organisation's new trunk registers to
+# `carrier.invalid`, a domain nothing resolves (RFC 6761), and sends every request through a proxy whose name
+# resolves to the address these calls come from — the address this organisation's loopback carrier is at.
+# The trunk is known by its proxy, so the sweep leaves nothing unresolved, and the address now names two
+# organisations: a call to a number goes to the catch-all of the one that owns it.
+resolutions="$(logged siphon-pbx 'resolved the addresses of the trunks named by DNS')"
+unresolved_warnings="$(logged siphon-pbx 'a trunk host named by DNS could not be resolved')"
+shared_trunk="$(unsettled_call POST /trunks "$(jq -cn --arg proxy "sip:$carrier_name:5090;transport=udp" '{
+  name: "Shared carrier behind a proxy",
+  direction: "inbound",
+  host: "carrier.invalid",
+  transport: "udp",
+  authentication: "ip",
+  proxy: $proxy,
+  source_networks: []
+}')" | jq -r .id)"
+[ -n "$shared_trunk" ] && [ "$shared_trunk" != null ] || fail "the second organisation's proxied trunk was not created"
+wait_for_logged siphon-pbx "resolved the addresses of the trunks named by DNS" $((resolutions + 1))
+[ "$(logged siphon-pbx 'a trunk host named by DNS could not be resolved')" = "$unresolved_warnings" ] ||
+  fail "the sweep looked up the proxied trunk's registrar domain instead of its proxy"
+! compose logs --no-color siphon-pbx 2>&1 | grep -qF "(carrier.invalid)" ||
+  fail "the sweep named the proxied trunk's registrar domain as unresolved"
+# The positive control for that: with every name resolved a stranger is dropped, which nothing unresolved
+# would allow.
+dropped_before="$(metric 'siphon_pbx_calls_ended_total{outcome="dropped"}')"
+place_dropped_call +15550199 "e2e-stranger-beside-proxy-$run@example.invalid" "$stranger_address"
+for _ in $(seq 20); do
+  dropped_after="$(metric 'siphon_pbx_calls_ended_total{outcome="dropped"}')"
+  [ "$dropped_after" != "$dropped_before" ] && break
+  sleep 0.5
+done
+[ "$dropped_after" = "$((dropped_before + 1))" ] ||
+  fail "a stranger was not dropped beside the proxied trunk: the drop counter went from $dropped_before to $dropped_after"
+# Each organisation owns a number and has a catch-all.
+own_shared="$(api_call POST /trunks/numbers '{"from": "+15550232"}' | jq -r .id)"
+[ -n "$own_shared" ] && [ "$own_shared" != null ] || fail "+15550232 was not added to the organisation's numbers"
+their_shared="$(unsettled_call POST /trunks/numbers '{"from": "+15560233"}' | jq -r .id)"
+[ -n "$their_shared" ] && [ "$their_shared" != null ] || fail "+15560233 was not added to the second organisation's numbers"
+their_catch_all="$(unsettled_call POST /flows '{"name": "Their everything else"}' | jq -r .id)"
+unsettled_call PUT "/flows/$their_catch_all/draft" '{"revision": 1, "flow": {
+  "name": "Their everything else",
+  "nodes": [
+    {"id": "inbound", "position": {"x": 0, "y": 0}, "block": {"type": "inbound", "numbers": [],
+      "ranges": [], "catch_all": true}},
+    {"id": "bye", "position": {"x": 200, "y": 0}, "block": {"type": "hang_up"}}
+  ],
+  "edges": [{"from": "inbound", "port": "next", "to": "bye"}]
+}}' | jq -e '.validation.issues == []' >/dev/null || fail "the second organisation's catch-all does not validate"
+unsettled_call POST "/flows/$their_catch_all/publish" '{"revision": 2}' |
+  jq -e '.result == "published"' >/dev/null || fail "the second organisation's catch-all was not published"
+# Each call is read back from its owner's own call log: a call one organisation took is in no other's.
+for owned in "+15550232:$catch_all_flow:api_call" "+15560233:$their_catch_all:unsettled_call"; do
+  IFS=: read -r number owner_flow owner_call <<<"$owned"
+  call_id="e2e-shared-carrier-$number-$run@example.invalid"
+  place_call "$number" 480 "$call_id"
+  record=""
+  for _ in $(seq 20); do
+    record="$("$owner_call" GET "/calls?call_id=$(uri_encoded "$call_id")" | jq -c '.[0] // empty')"
+    [ -n "$record" ] && break
+    sleep 0.5
+  done
+  jq -e --arg flow "$owner_flow" '.final_code == 480 and .flow_id == $flow' <<<"${record:-null}" >/dev/null ||
+    fail "$number from the shared carrier did not reach its owner's catch-all: ${record:-no record in the owning organisation call log}"
+done
+# The refusal, with the two above as its control: a number neither organisation owns reaches neither
+# catch-all, though both have one.
+place_call +15550199 404 "e2e-shared-carrier-nobodys-$run@example.invalid"
+api_call DELETE "/trunks/numbers/$own_shared" >/dev/null || fail "+15550232 could not be removed"
+unsettled_call DELETE "/trunks/numbers/$their_shared" >/dev/null || fail "+15560233 could not be removed"
+unsettled_call DELETE "/flows/$their_catch_all" >/dev/null || fail "the second organisation's catch-all could not be removed"
+unsettled_call DELETE "/trunks/$shared_trunk" >/dev/null || fail "the second organisation's proxied trunk could not be removed"
+wait_for_logged siphon-pbx "resolved the addresses of the trunks named by DNS" $((resolutions + 2))
+
 # The other half of both claims: with the catch-all gone the identical INVITE is refused 404 again, and with
 # the block gone so is a number inside it. So what changed the answers really was the claims.
 api_call DELETE "/flows/$catch_all_flow" >/dev/null
