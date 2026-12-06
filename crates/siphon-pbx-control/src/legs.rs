@@ -249,6 +249,7 @@ mod tests {
             extension_number: Some(extension.to_owned()),
             started_at: at(0),
             ended: None,
+            kind: siphon_pbx_core::calls::LegKind::Branch,
         }
     }
 

@@ -952,6 +952,7 @@ async fn a_call(world: &World, tenant: &TenantId, name: &str, age_days: i64) -> 
                 extension_number: None,
                 started_at: ended,
                 ended: None,
+                kind: siphon_pbx_core::calls::LegKind::Branch,
             }],
         },
     )

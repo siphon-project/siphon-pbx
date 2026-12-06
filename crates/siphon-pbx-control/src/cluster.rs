@@ -273,6 +273,7 @@ async fn follow(
                         extension_number: extension.clone(),
                         started_at: at,
                         ended: None,
+                        kind: siphon_pbx_core::calls::LegKind::Branch,
                     }),
                     Some(ended) => {
                         legs.ended(

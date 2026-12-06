@@ -19,6 +19,7 @@
     "id": "00000000-0000-4000-8000-000000000001",
     "legal_hold": null,
     "legs": [],
+    "linked_call_id": null,
     "missed": false,
     "origin": "sip",
     "outcome": {
@@ -60,6 +61,7 @@
         "code": 487,
         "ended_at": "2026-09-29T09:00:30Z",
         "extension_number": "201",
+        "kind": "branch",
         "leg_id": "leg-201",
         "outcome": "cancelled",
         "reason": null,
@@ -68,6 +70,7 @@
         "target": "sip:201@192.0.2.10:5060"
       }
     ],
+    "linked_call_id": null,
     "missed": true,
     "origin": "sip",
     "outcome": {
@@ -104,6 +107,7 @@
     "id": "00000000-0000-4000-8000-000000000003",
     "legal_hold": null,
     "legs": [],
+    "linked_call_id": null,
     "missed": null,
     "origin": "sip",
     "outcome": {
@@ -151,6 +155,7 @@
     "id": "00000000-0000-4000-8000-000000000004",
     "legal_hold": null,
     "legs": [],
+    "linked_call_id": null,
     "missed": null,
     "origin": "siprec",
     "outcome": {

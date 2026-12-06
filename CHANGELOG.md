@@ -13,6 +13,16 @@ All notable changes to siphon-pbx are documented here. The format follows
   486; empty for a plain BYE) and `hangup_reason`. `ended_by` now follows the party siphon-sip names for a BYE
   (the caller, or the person they were bridged to) instead of guessing, and a call placed through the API keeps
   when it was answered, how it ended and who hung up, where it was null before.
+- **Calls that belong together are linked, and a call between the office's own phones is told apart.** A call
+  gets its id as it begins, so a voice bot's callback is linked to the call it asked from by id
+  (`linked_call_id` on `/calls`, and `GET /calls?linked_call_id=` lists them), where before it was named only in
+  text; a callback of a callback names the first call. A call one of the organisation's extensions placed to
+  something inside it (an extension, a ring group, a queue, a mailbox, a feature code) is now `internal` in
+  `direction`, beside `inbound` and `outbound`; an older node listing calls refuses a page holding one, so
+  finish a rolling upgrade before relying on it. A desk phone's blind transfer is now a leg of the call (`kind`
+  `transfer`, answered under the target's Call-ID when siphon-sip reports the target in place, or rejected or
+  timed out with its status when it reports the transfer did not happen), and every leg says whether it is a
+  `branch`, a `consult` or a `transfer`.
 
 ## [1.0.6] - 2026-12-06
 

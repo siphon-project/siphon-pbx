@@ -1199,6 +1199,20 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 127,
         sql: include_str!("../migrations/0133_call_hangup_cause.sql"),
     },
+    // Expanding: a nullable `calls.linked_call_id`, `internal` added to the direction CHECK (only this release
+    // writes it) and a defaulted `call_legs.kind`. `compatible_from` stays at 127.
+    Migration {
+        version: 134,
+        name: "call linked and internal",
+        compatible_from: 127,
+        sql: include_str!("../migrations/0134_call_linked_and_internal.sql"),
+    },
+    Migration {
+        version: 135,
+        name: "call leg kind",
+        compatible_from: 127,
+        sql: include_str!("../migrations/0135_call_leg_kind.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

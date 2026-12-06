@@ -1756,7 +1756,7 @@ record="$(call_record "$call_id")"
 jq -e --arg mailbox "$own_mailbox" '.final_code == 200 and .flow_id == null and .flow_version == 0
   and .dialled_number == "202" and .outcome.outcome == "voicemail_left"
   and .outcome.mailbox == $mailbox and .outcome.duration_ms > 1000
-  and .caller_extension == null' \
+  and .caller_extension == null and .direction == "inbound"' \
   <<<"$record" >/dev/null || fail "the directly-dialled extension was kept as $record"
 own_messages="$(api_call GET "/mailboxes/$own_mailbox/messages")"
 [ "$(jq length <<<"$own_messages")" = 1 ] || fail "202's own mailbox holds $own_messages"
@@ -7915,6 +7915,11 @@ jq -e --arg mailbox "$anchor_mailbox" '.final_code == 200 and .flow_id == null a
 # placed from a source nothing registered and which names no calling extension.
 jq -e '.caller_extension == "201"' <<<"$record" >/dev/null ||
   fail "the call 201's phone placed does not name 201 as its caller: $record"
+# **An extension calling a colleague's mailbox never left the organisation, so it is internal**, where the
+# same call from a carrier above is inbound: the pair is what shows the direction is read from who placed the
+# call and not defaulted.
+jq -e '.direction == "internal"' <<<"$record" >/dev/null ||
+  fail "an extension's call to a colleague's mailbox is not recorded as internal: $record"
 anchor_messages="$(api_call GET "/mailboxes/$anchor_mailbox/messages")"
 [ "$(jq length <<<"$anchor_messages")" = 1 ] ||
   fail "202's mailbox holds $anchor_messages"
@@ -8799,6 +8804,7 @@ handling_extension_is "$handling_a" '.do_not_disturb == true' ||
   fail "dialling *78 answered the call but left extension $handling_a off do not disturb"
 record="$(call_record "$code_call_id")"
 jq -e --arg a "$handling_a" '.caller_extension == $a and .dialled_number == "*78" and .final_code == 200
+  and .direction == "internal"
   and any(.trace[]; .step == "note" and (.text | test("call handling changed: do not disturb on")))' \
   <<<"$record" >/dev/null || fail "the call that put extension $handling_a on do not disturb was kept as $record"
 # The control: nobody else's moved. The code acts on the phone that dialled and on no other.
@@ -9661,21 +9667,21 @@ docker rm --force "$transferor_container" "$target_container" >/dev/null 2>&1 ||
   -eq "$transfer_declines_after" ] ||
   fail "a transfer that was carried out was also logged as declined"
 record="$(call_record "$call_id")"
-# **MEASURED, and it is the limitation this feature ships with: the record does not name where the
-# call went.** The leg the transfer rang is placed by siphon-sip on the REFER rather than by a `dial`,
-# so it is not one of this call's branches and no `DialBranch` names it. What the record holds is the
-# call up to the transfer: the flow it ran, the phone that answered, and that answer as its outcome.
-# siphon-sip does report the move on the surviving channel (`PeerReplaced`, carrying the new leg's
-# Call-ID), and reading that event is ours and unbuilt — written into the CHANGELOG rather than papered
-# over here. Where this transfer went is proven by the target phone's own verdict above, which is a
-# stronger fact than a row would be.
+# The leg the transfer rang is placed by siphon-sip on the REFER rather than by a `dial`, so no
+# `DialBranch` names it; siphon-sip reports it on the surviving channel when the target has answered
+# (`PeerReplaced`, carrying the new leg's Call-ID), and that is what the record's `transfer` leg is made
+# from: opened when the REFER was accepted, answered then, at the target.
 #
 # Asserted as an exact outcome rather than as "a leg exists": `.outcome.by` being the phone that
-# answered is what distinguishes a transfer from a call that merely rang and was never handed on.
-jq -e --arg flow "$transfer_flow" --arg from "$transfer_from" \
-  '.flow_id == $flow and .final_code == 200
+# answered is what distinguishes a transfer from a call that merely rang and was never handed on, and the
+# transferor's own leg stays a plain `branch` beside the `transfer` one (the control for the kind).
+jq -e --arg flow "$transfer_flow" --arg from "$transfer_from" --arg to "$transfer_to" \
+  '.flow_id == $flow and .final_code == 200 and .direction == "inbound"
    and .outcome.outcome == "answered" and .outcome.by == $from
-   and ([.legs[] | select(.extension_number == $from) | .outcome] == ["answered"])' <<<"$record" >/dev/null ||
+   and ([.legs[] | select(.extension_number == $from) | [.kind, .outcome]] == [["branch", "answered"]])
+   and ([.legs[] | select(.kind == "transfer")
+         | [.extension_number, .outcome, (.sip_call_id | length > 0)]] == [[$to, "answered", true]])' \
+  <<<"$record" >/dev/null ||
   fail "the transferred call was kept as $record"
 
 fi

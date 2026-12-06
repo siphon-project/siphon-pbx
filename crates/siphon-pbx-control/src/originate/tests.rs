@@ -2137,6 +2137,7 @@ async fn a_call_a_voice_bot_asked_for_names_the_call_that_asked_and_briefs_only_
     asked.requested_by = siphon_pbx_core::originate::Requester::VoiceBot {
         bot: siphon_pbx_core::VoiceBotId::new(BOT),
         sip_call_id: "asking-call@example.invalid".to_owned(),
+        linked_call_id: Some("00000000-0000-4000-8000-0000000000a1".to_owned()),
     };
     let context = &harness.context;
     let read = async {
@@ -2188,6 +2189,15 @@ async fn a_call_a_voice_bot_asked_for_names_the_call_that_asked_and_briefs_only_
     assert_eq!(
         origination.token_name,
         "voice bot on call asking-call@example.invalid"
+    );
+    // The callback is linked to the root the bot's call named, by id and not by the text above.
+    assert_eq!(
+        record.details.linked_call_id.as_deref(),
+        Some("00000000-0000-4000-8000-0000000000a1")
+    );
+    assert_eq!(
+        record.details.direction,
+        Some(siphon_pbx_core::calls::CallDirection::Outbound)
     );
     assert!(
         notes(record)
@@ -2849,10 +2859,11 @@ async fn a_bot_on_a_placed_call_can_ask_for_a_call_back_under_the_organisations_
     assert!(
         matches!(
             &placed[0].requested_by,
-            siphon_pbx_core::originate::Requester::VoiceBot { sip_call_id, .. }
+            siphon_pbx_core::originate::Requester::VoiceBot { sip_call_id, linked_call_id, .. }
                 if *sip_call_id == record.sip_call_id
+                    && linked_call_id.as_deref() == Some(CALL_ID)
         ),
-        "the new call names the call that asked: {:?}",
+        "the new call names the call that asked, by its id: {:?}",
         placed[0].requested_by
     );
     assert!(matches!(

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use siphon_pbx_core::TenantId;
 use siphon_pbx_core::call_context::{self, BotContext, CallFacts};
-use siphon_pbx_core::calls::{CallDetails, CallRecord, EndedBy};
+use siphon_pbx_core::calls::{CallDetails, CallDirection, CallRecord, EndedBy, LegKind};
 use siphon_pbx_core::live_call_registry::{EndReply, LiveCall, LiveCallRegistry, LiveRequest};
 use siphon_pbx_core::trunks::{DiversionHeaders, Identification};
 use siphon_pbx_core::voice_bot_media::BotMedia;
@@ -257,6 +257,20 @@ pub enum CallInput {
     PeerReplaced {
         /// The SIP Call-ID of the leg that took the replaced party's place.
         target_sip_call_id: String,
+        /// Who asked for the replacement: `refer` for a desk phone's REFER, which is the only one that
+        /// belongs to a blind transfer's leg, `siphon` for one a script or a controller decided.
+        origin: String,
+    },
+    /// A leg replacement did not happen: the target refused, or never answered. The original call is intact
+    /// unless `call_kept` says otherwise. Exactly one of this and [`Self::PeerReplaced`] follows each
+    /// replacement.
+    ReplaceFailed {
+        /// The SIP status the target refused with, or 408 when it never answered at all.
+        status: u16,
+        /// Whether the original call survives.
+        call_kept: bool,
+        /// Who asked for the replacement, as on [`Self::PeerReplaced`].
+        origin: String,
     },
     /// The media engine has the translator's socket open and has split the call: both parties now speak to
     /// and hear only the translator. Not a flow event: the flow was told the translation started when the
@@ -622,11 +636,18 @@ pub struct Adoption {
     pub request_uri: String,
     pub caller_withheld: bool,
     pub bot: AdoptedBot,
+    /// The id the call's record is written under (the id its request was answered with), which a call this
+    /// call's bot asks for names as its root.
+    pub call_id: String,
+    /// The root call this call was itself placed on behalf of, when it was.
+    pub linked_call_id: Option<String>,
 }
 
 pub(crate) struct Adopted<'a> {
     bot: AdoptedBot,
     end: &'a mut Option<AdoptedEnd>,
+    call_id: String,
+    linked_call_id: Option<String>,
 }
 
 /// What siphon-sip's `StasisEnd` said about why a call ended.
@@ -724,6 +745,8 @@ pub async fn run_adopted(
         request_uri,
         caller_withheld,
         bot,
+        call_id,
+        linked_call_id,
     } = adoption;
     let flow = Arc::new(adopted_flow(&bot));
     // The one bot, named by the block, so it resolves to nothing else. Everything a bot's transfer is checked
@@ -775,7 +798,12 @@ pub async fn run_adopted(
         mailbox,
         inputs,
         services,
-        Some(Adopted { bot, end: &mut end }),
+        Some(Adopted {
+            bot,
+            end: &mut end,
+            call_id,
+            linked_call_id,
+        }),
     )
     .await;
     end.unwrap_or_else(|| AdoptedEnd {
@@ -1159,9 +1187,13 @@ pub(crate) async fn run_flow(
     services: &Services,
     adopted: Option<Adopted<'_>>,
 ) -> CallSummary {
-    let (adopted_bot, adopted_end) = match adopted {
-        Some(adopted) => (Some(adopted.bot), Some(adopted.end)),
-        None => (None, None),
+    let (adopted_bot, adopted_end, adopted_ids) = match adopted {
+        Some(adopted) => (
+            Some(adopted.bot),
+            Some(adopted.end),
+            Some((adopted.call_id, adopted.linked_call_id)),
+        ),
+        None => (None, None, None),
     };
     let Flight {
         handover,
@@ -1178,6 +1210,28 @@ pub(crate) async fn run_flow(
         started_at,
     } = flight;
     let sip_call_id = handover.sip_call_id.as_str();
+    // The id the call's row will be written under, given now and not when the call ends, so a call placed on
+    // its behalf while it is up (a voice bot's callback) can name it. A call this PBX placed was given its id
+    // by the request. Failing to make one is loud and leaves the database to choose at record time: the call
+    // is still recorded, only a callback cannot link to it.
+    let (call_id, linked_call_id) = match adopted_ids {
+        Some((call_id, linked_call_id)) => (Some(call_id), linked_call_id),
+        None => (
+            match siphon_pbx_core::originate::new_call_id() {
+                Ok(call_id) => Some(call_id),
+                Err(error) => {
+                    tracing::error!(
+                        sip_call_id,
+                        %error,
+                        "an id could not be made for the call; its record takes one when it is written, and a \
+                         call placed on its behalf cannot be linked to it"
+                    );
+                    None
+                }
+            },
+            None,
+        ),
+    };
     // Claimed before the flow runs, so the capture of a call still in progress can already be read,
     // and so can that of a call whose record fails to be written at its end.
     match if adopted_bot.is_none() {
@@ -1269,6 +1323,11 @@ pub(crate) async fn run_flow(
         answered_at: None,
         bridged: false,
         transferred_to: None,
+        call_id,
+        linked_call_id,
+        left_the_organisation: false,
+        transfer_leg: None,
+        transfer_legs_opened: 0,
         pair_formed_without_a_bridge_event: false,
         awaiting_the_bridge: false,
         ended_as_reported: None,
@@ -1563,10 +1622,20 @@ pub(crate) async fn run_flow(
                     // translated. Not a flow event.
                     // A transfer completed and the survivor is bridged to somebody new. Nothing for the flow:
                     // what it means for the call is that a split siphon-sip took down has to be asked for again.
-                    Some(CallInput::PeerReplaced { ref target_sip_call_id }) => {
+                    Some(CallInput::PeerReplaced { ref target_sip_call_id, ref origin }) => {
+                        calling
+                            .the_transfer_landed(target_sip_call_id, origin, services, &tenant)
+                            .await;
                         calling
                             .start_the_split_after_a_replacement(target_sip_call_id, services)
                             .await;
+                        continue;
+                    }
+                    // The replacement did not happen: the original call is intact unless siphon-sip says
+                    // otherwise, and it ends by its own `StasisEnd`. Nothing for the flow, and a split that was
+                    // running is not touched because siphon-sip detaches it only when a replacement lands.
+                    Some(CallInput::ReplaceFailed { status, call_kept, ref origin }) => {
+                        calling.the_transfer_failed(status, call_kept, origin, services.clock.now());
                         continue;
                     }
                     Some(CallInput::TranslationStarted { ref stream_id, ref channels }) => {
@@ -1775,6 +1844,8 @@ pub(crate) async fn run_flow(
             "the call placed more legs than are kept; the later ones are not on its record"
         );
     }
+    // A blind transfer nobody reported the outcome of before the call ended is kept as the leg it was.
+    calling.close_the_transfer_leg();
     let legs = calling.legs.take();
     // A call this PBX placed keeps its own record, written by whatever placed it (see [`run_adopted`]), so
     // what the flow did is handed back instead.
@@ -1820,6 +1891,11 @@ pub(crate) async fn run_flow(
             recorded_parts,
             services,
             &tenant,
+            DirectionFacts {
+                flow: calling.call_facts.direction,
+                stored_flow: flow_id.is_some(),
+                placed_by_an_extension: caller_extension.is_some(),
+            },
         )
         .await;
     let unsupported = calling.unsupported;
@@ -1900,6 +1976,20 @@ struct Calling<'a> {
     /// and is not one of this call's branches, so [`Legs::answered_extension`] still names the phone that
     /// transferred; this is what names the party the caller is talking to now.
     transferred_to: Option<String>,
+    /// The id the call's row is written under, given as the call began: what a call placed on its behalf links
+    /// to. `None` when one could not be made, which leaves the database to choose at record time.
+    call_id: Option<String>,
+    /// The root call this call was itself placed on behalf of, when it was: a call this PBX placed for a voice
+    /// bot's callback. `None` for a call that rang in.
+    linked_call_id: Option<String>,
+    /// Whether the call went, or tried to go, out of the organisation: a dial out, a divert or a transfer
+    /// to a number, which leave through a trunk or an IMS line's breakout. What tells an extension's call to
+    /// a carrier from its call to a colleague, a queue or a feature code.
+    left_the_organisation: bool,
+    /// A desk phone's blind transfer the PBX accepted and whose outcome siphon-sip has not reported yet.
+    transfer_leg: Option<PendingTransferLeg>,
+    /// How many transfer legs this call has opened, which names the next one.
+    transfer_legs_opened: u32,
     /// Set by a dial's answer when no `ChannelBridged` will follow it, and taken by the call's loop, which
     /// then starts what the call asked to have attached to a pair that now exists.
     pair_formed_without_a_bridge_event: bool,
@@ -2011,6 +2101,58 @@ struct Calling<'a> {
     /// The bot already holding a call this PBX placed, until the flow's voice block takes it over. See
     /// [`run_adopted`].
     adopted: Option<AdoptedBot>,
+}
+
+/// What a call's direction is settled from, besides whether it left the organisation.
+#[derive(Debug, Clone, Copy)]
+struct DirectionFacts {
+    /// The direction of the flow the call entered.
+    flow: Option<siphon_pbx_flow::model::FlowDirection>,
+    /// Whether the flow is one the organisation stored (and published), as opposed to one this PBX made up for
+    /// a directly dialled extension or a feature code.
+    stored_flow: bool,
+    /// Whether one of the organisation's own extensions placed the call.
+    placed_by_an_extension: bool,
+}
+
+impl DirectionFacts {
+    /// Which way the call went.
+    ///
+    /// **Internal is a call one of the organisation's extensions placed that never left it**: not one that went
+    /// through a trunk (or tried to). A call into the organisation's stored
+    /// outbound flow is outbound whatever that flow did with it, so a number it refused is not mistaken for a
+    /// call to a colleague; the outbound entry a feature code is made with is this PBX's own, so a feature
+    /// code is internal.
+    fn of(self, left_the_organisation: bool) -> CallDirection {
+        if !self.placed_by_an_extension {
+            // Not placed by one of ours: the flow it entered says, as it always has. A call from a carrier that
+            // a flow then diverts out is still the inbound call it was.
+            return self
+                .flow
+                .map_or(CallDirection::Inbound, CallDirection::from);
+        }
+        let outbound_flow = self.flow == Some(siphon_pbx_flow::model::FlowDirection::Outbound);
+        if left_the_organisation || (outbound_flow && self.stored_flow) {
+            CallDirection::Outbound
+        } else {
+            CallDirection::Internal
+        }
+    }
+}
+
+/// The `origin` siphon-sip gives a leg replacement a remote party asked for with a REFER, as against `siphon`
+/// (a script or a controller decided) and `adopt` (a controller finished an attended transfer).
+const REPLACEMENT_BY_REFER: &str = "refer";
+
+/// A desk phone's blind transfer that the PBX accepted and siphon-sip has not yet said how it came out: the leg
+/// to the target, as far as it is known.
+struct PendingTransferLeg {
+    leg_id: String,
+    /// The address-of-record rung, or the URI placed through a trunk.
+    target: String,
+    aor: Option<String>,
+    extension_number: Option<String>,
+    started_at: jiff::Timestamp,
 }
 
 /// What the live-calls view says about a call that never changes after it starts, and how to say the rest.
@@ -2604,6 +2746,7 @@ impl Calling<'_> {
         recorded_parts: u32,
         services: &Services,
         tenant: &TenantId,
+        direction: DirectionFacts,
     ) -> CallDetails {
         let inbound_trunk = match self.trunk_source() {
             Some(address) => match services
@@ -2628,7 +2771,9 @@ impl Calling<'_> {
             ended_by: Some(self.ended_by(outcome)),
             hangup_sip_code: self.hangup_cause.as_ref().and_then(|cause| cause.code),
             hangup_reason: self.hangup_cause.as_ref().map(|cause| cause.reason.clone()),
-            direction: self.call_facts.direction,
+            direction: Some(direction.of(self.left_the_organisation)),
+            id: self.call_id.clone(),
+            linked_call_id: self.linked_call_id.clone(),
             caller_withheld: Some(self.call_facts.caller_withheld),
             inbound_trunk,
             voice_bots: voice_bots.to_vec(),
@@ -3077,6 +3222,12 @@ impl Calling<'_> {
                 if !self.caller_number.is_empty() && survivor.0 == self.caller_number {
                     self.transferred_to = Some(extension.as_str().to_owned());
                 }
+                self.open_a_transfer_leg(
+                    aor.clone(),
+                    Some(aor),
+                    Some(extension.as_str().to_owned()),
+                    services.clock.now(),
+                );
                 None
             }
             Err(error) => {
@@ -3090,6 +3241,146 @@ impl Calling<'_> {
                 );
                 unplaced()
             }
+        }
+    }
+
+    /// Open the leg of a blind transfer a desk phone asked for, once the verb that places it was accepted.
+    ///
+    /// siphon-sip places the transfer's leg itself, so this call hears of it only as `PeerReplaced` (the target
+    /// answered) or `ReplaceFailed`, with nothing between: the leg's Call-ID is not known until it lands, so
+    /// the leg is held here and written to the call's legs when its outcome arrives. A second REFER while the
+    /// first is undecided closes the first as the unresolved leg it was.
+    fn open_a_transfer_leg(
+        &mut self,
+        target: String,
+        aor: Option<String>,
+        extension_number: Option<String>,
+        started_at: jiff::Timestamp,
+    ) {
+        self.close_the_transfer_leg();
+        self.transfer_legs_opened += 1;
+        self.transfer_leg = Some(PendingTransferLeg {
+            leg_id: format!("transfer-{}", self.transfer_legs_opened),
+            target,
+            aor,
+            extension_number,
+            started_at,
+        });
+    }
+
+    /// The leg a blind transfer opened, as a record, ended as `ended` says (`None` for one nobody reported on).
+    fn transfer_leg_record(
+        pending: PendingTransferLeg,
+        sip_call_id: String,
+        ended: Option<siphon_pbx_core::calls::LegEnd>,
+    ) -> siphon_pbx_core::calls::LegRecord {
+        siphon_pbx_core::calls::LegRecord {
+            leg_id: pending.leg_id,
+            sip_call_id,
+            target: pending.target,
+            aor: pending.aor,
+            extension_number: pending.extension_number,
+            started_at: pending.started_at,
+            ended,
+            kind: LegKind::Transfer,
+        }
+    }
+
+    /// siphon-sip says the target of a desk phone's blind transfer answered and took the other party's place:
+    /// the transfer's leg is answered, under the Call-ID siphon-sip names for it.
+    ///
+    /// Only a replacement a REFER asked for (`origin` `refer`) is a blind transfer's: any other is one a
+    /// script or a controller decided, and is none of this leg's. Nothing pending means the PBX accepted no
+    /// REFER (or this is the second report of one), which is left alone.
+    async fn the_transfer_landed(
+        &mut self,
+        target_sip_call_id: &str,
+        origin: &str,
+        services: &Services,
+        tenant: &TenantId,
+    ) {
+        if origin != REPLACEMENT_BY_REFER {
+            return;
+        }
+        let Some(pending) = self.transfer_leg.take() else {
+            tracing::debug!(
+                sip_call_id = self.sip_call_id,
+                target_sip_call_id,
+                "a transfer completed that this call has no pending leg for; nothing is recorded"
+            );
+            return;
+        };
+        let known = self.legs.len();
+        let at = services.clock.now();
+        self.legs.created(Self::transfer_leg_record(
+            pending,
+            target_sip_call_id.to_owned(),
+            Some(siphon_pbx_core::calls::LegEnd {
+                outcome: siphon_pbx_core::calls::LegOutcome::Answered,
+                code: Some(200),
+                reason: None,
+                at,
+            }),
+        ));
+        // A leg the store would not take (past its cap) is one whose traffic nothing on the record can reach.
+        if self.legs.len() > known {
+            self.claim_leg(target_sip_call_id, services, tenant).await;
+        }
+    }
+
+    /// siphon-sip says the target of a desk phone's blind transfer refused it or never answered: the leg ends
+    /// with the target's status, a 408 being a ring that ran out. The call itself is whatever `call_kept` says,
+    /// which is siphon-sip's to carry out; its own end arrives as a `StasisEnd`.
+    fn the_transfer_failed(
+        &mut self,
+        status: u16,
+        call_kept: bool,
+        origin: &str,
+        now: jiff::Timestamp,
+    ) {
+        if origin != REPLACEMENT_BY_REFER {
+            return;
+        }
+        let Some(pending) = self.transfer_leg.take() else {
+            tracing::debug!(
+                sip_call_id = self.sip_call_id,
+                status,
+                "a transfer failed that this call has no pending leg for; nothing is recorded"
+            );
+            return;
+        };
+        tracing::info!(
+            sip_call_id = self.sip_call_id,
+            status,
+            call_kept,
+            target = pending.target,
+            "the target of a desk phone's transfer did not take the call"
+        );
+        let (outcome, code) = match status {
+            408 => (siphon_pbx_core::calls::LegOutcome::Timeout, Some(408)),
+            100..=699 => (siphon_pbx_core::calls::LegOutcome::Rejected, Some(status)),
+            // A status siphon-sip did not name: the leg did not take the call, and that is all that is known.
+            _ => (siphon_pbx_core::calls::LegOutcome::Unrecognised, None),
+        };
+        // The target's Call-ID is not on a failure, so the leg has none to be traced by.
+        self.legs.created(Self::transfer_leg_record(
+            pending,
+            String::new(),
+            Some(siphon_pbx_core::calls::LegEnd {
+                outcome,
+                code,
+                reason: None,
+                at: now,
+            }),
+        ));
+    }
+
+    /// Keep a blind transfer nobody reported the outcome of (the call ended first) as the leg it was: one with
+    /// no outcome, as a branch the call ended on mid-ring is.
+    fn close_the_transfer_leg(&mut self) {
+        if let Some(pending) = self.transfer_leg.take() {
+            self.legs
+                .created(Self::transfer_leg_record(pending, String::new(), None));
         }
     }
 
@@ -3248,12 +3539,18 @@ impl Calling<'_> {
             );
         }
         let next_hop = leg.next_hop.clone();
+        let target_uri = leg.uri.clone();
         // Where the party that stays came from, which picks the media profile of the pairing the
         // transfer creates: one of our own phones needs the source hint, a carrier does not. The
         // caller's own origin is what names it — see [`Self::caller_origin`] and the note on
         // `accept_refer_out`.
         match self.control.accept_refer_out(leg, self.caller_origin).await {
-            Ok(()) => None,
+            Ok(()) => {
+                // The call now goes out through a trunk, which is what tells it from a call that stayed inside.
+                self.left_the_organisation = true;
+                self.open_a_transfer_leg(target_uri, None, None, services.clock.now());
+                None
+            }
             Err(error) => {
                 tracing::info!(
                     sip_call_id = self.sip_call_id,
@@ -3316,6 +3613,7 @@ impl Calling<'_> {
                     aor: branch.aor,
                     started_at: services.clock.now(),
                     ended: None,
+                    kind: siphon_pbx_core::calls::LegKind::Branch,
                 });
                 // A branch the store would not take is one past its cap; claiming a leg it did not keep
                 // would grant traffic nothing on the call detail can reach.
@@ -4855,6 +5153,8 @@ impl Calling<'_> {
                 timeout_ms,
                 beside_the_bot,
             } => {
+                // Whether or not a trunk can be reached, this call went out to try.
+                self.left_the_organisation = true;
                 // A caller who asked to be withheld is not presented to the carrier either: "show the caller"
                 // is the one policy that would put their number on the leg (RFC 3323, TS 24.607).
                 let caller_id =
@@ -5144,6 +5444,7 @@ impl Calling<'_> {
                     trunks,
                     caller_id,
                 } => {
+                    self.left_the_organisation = true;
                     // A divert on a call an S-CSCF handed over, from the served user's IMS line, leaves
                     // through the S-CSCF as an IMS leg (TS 24.604): the core and its BGCF own the breakout,
                     // so the trunks of the organisation, which an IMS-only deployment may not have, are not
@@ -7019,6 +7320,7 @@ impl Calling<'_> {
                         reason: None,
                         at: started_at,
                     }),
+                    kind: siphon_pbx_core::calls::LegKind::Consult,
                 });
                 tracing::warn!(
                     sip_call_id = self.sip_call_id,
@@ -7050,6 +7352,7 @@ impl Calling<'_> {
             extension_number: extension.as_ref().map(|e| e.as_str().to_owned()),
             started_at,
             ended: None,
+            kind: siphon_pbx_core::calls::LegKind::Consult,
         });
         let pump = tokio::spawn(crate::consult::pump(events, reports, self.inputs.clone()));
         tracing::info!(
@@ -7432,6 +7735,7 @@ impl Calling<'_> {
                     };
                     // A consult to a number goes out through the same trunks a cold transfer would, and
                     // counts against the same cap: it is a call this PBX places either way.
+                    self.left_the_organisation = true;
                     let leg = if mode == TransferMode::Warm {
                         TransferLeg::Consult {
                             target: siphon_pbx_flow::executor::ConsultTarget::Number {
@@ -7631,6 +7935,8 @@ impl Calling<'_> {
             requested_by: siphon_pbx_core::originate::Requester::VoiceBot {
                 bot,
                 sip_call_id: self.sip_call_id.to_owned(),
+                // The root of the chain: this call's own root when it was placed on behalf of one, else this call.
+                linked_call_id: self.linked_call_id.clone().or_else(|| self.call_id.clone()),
             },
         };
         match originate.place(placing) {
@@ -8216,6 +8522,7 @@ impl Calling<'_> {
             // that leaves the call isolated is acted on there, never by the flow.
             Some(
                 CallInput::PeerReplaced { .. }
+                | CallInput::ReplaceFailed { .. }
                 | CallInput::TranslationStarted { .. }
                 | CallInput::TranslationEnded { .. },
             ) => Event::CommandFailed {
@@ -13795,6 +14102,7 @@ pub(crate) mod tests {
             ConsoleStep::Engine(CallInput::MediaSessionReplaced { anchored: false }),
             ConsoleStep::Engine(CallInput::PeerReplaced {
                 target_sip_call_id: "b2b-leg-2@example.invalid".to_owned(),
+                origin: "refer".to_owned(),
             }),
         ]))
         .await;
@@ -14700,6 +15008,7 @@ pub(crate) mod tests {
             if announced {
                 events.push(CallInput::PeerReplaced {
                     target_sip_call_id: "target-leg@example.invalid".to_owned(),
+                    origin: "refer".to_owned(),
                 });
                 events.push(the_conversation_is_split());
             }
@@ -14813,6 +15122,7 @@ pub(crate) mod tests {
                 the_split_ended("detached", false),
                 CallInput::PeerReplaced {
                     target_sip_call_id: "target-leg@example.invalid".to_owned(),
+                    origin: "refer".to_owned(),
                 },
                 the_conversation_is_split_with_no_answerer_named(),
             ]),
@@ -14863,6 +15173,7 @@ pub(crate) mod tests {
                         pressed_transfer_from_the_leg("leg-1", "sip:202@office.test"),
                         CallInput::PeerReplaced {
                             target_sip_call_id: "target-leg@example.invalid".to_owned(),
+                            origin: "refer".to_owned(),
                         },
                         second,
                         the_split_ended_for(ended_stream, "ws_closed", true),
@@ -14921,6 +15232,7 @@ pub(crate) mod tests {
                     pressed_transfer_from_the_leg("leg-1", "sip:202@office.test"),
                     CallInput::PeerReplaced {
                         target_sip_call_id: "target-leg@example.invalid".to_owned(),
+                        origin: "refer".to_owned(),
                     },
                 ])
             },
@@ -25977,9 +26289,22 @@ pub(crate) mod tests {
         let record = finished.records.first().expect("the call was recorded");
         assert!(matches!(
             &placed.requested_by,
-            siphon_pbx_core::originate::Requester::VoiceBot { bot, sip_call_id }
+            siphon_pbx_core::originate::Requester::VoiceBot { bot, sip_call_id, .. }
                 if bot.as_str() == BOT_ID && *sip_call_id == record.sip_call_id
         ));
+        // The callback is linked to the asking call by id: the id the asking call was given as it began and
+        // is recorded under, a call that rang in being the root of its own chain.
+        let root = record
+            .details
+            .id
+            .as_deref()
+            .expect("the call was given an id");
+        assert!(siphon_pbx_core::is_uuid(root), "{root}");
+        assert_eq!(placed.requested_by.linked_call_id(), Some(root));
+        assert_eq!(
+            record.details.linked_call_id, None,
+            "a call that rang in is nobody's callback"
+        );
         let [(tenant, action, subject)] = finished.audited_originates.as_slice() else {
             panic!("one audit entry: {:?}", finished.audited_originates);
         };
@@ -27347,7 +27672,7 @@ pub(crate) mod tests {
         let inbound = call(Lookup::Live(hang_up_flow()), handover(Some(NUMBER))).await;
         assert_eq!(
             the_only_record(&inbound).details.direction,
-            Some(siphon_pbx_flow::model::FlowDirection::Inbound)
+            Some(siphon_pbx_core::calls::CallDirection::Inbound)
         );
         // The control: a flow that starts at an outbound block is the other direction.
         let outbound = run_call_with(
@@ -27362,7 +27687,7 @@ pub(crate) mod tests {
         .await;
         assert_eq!(
             the_only_record(&outbound).details.direction,
-            Some(siphon_pbx_flow::model::FlowDirection::Outbound)
+            Some(siphon_pbx_core::calls::CallDirection::Outbound)
         );
     }
 
@@ -27430,5 +27755,222 @@ pub(crate) mod tests {
         // Still a whole record: the answer to the caller and the path were not lost with the lookup.
         assert_eq!(record.final_code, Some(480));
         assert_eq!(visited(record), vec!["inbound", "bye"]);
+    }
+
+    // ── what a call is for the call detail record: its direction, its link and a blind transfer's leg ────
+
+    /// `placed_by("201")`: one of the organisation's registered phones placed the call.
+    async fn direction_of(resolver: FakeResolver, number: &str, plan: Plan) -> CallDirection {
+        let finished = run_call_with(
+            resolver,
+            handover(Some(number)),
+            plan,
+            FakeHistory::default(),
+        )
+        .await;
+        the_only_record(&finished)
+            .details
+            .direction
+            .expect("every call records a direction")
+    }
+
+    /// **An extension's call that never left the organisation is internal**, and the three neighbours that
+    /// would be wrong for it are the controls: the same flow rung for a stranger is inbound, a call the
+    /// extension dials out through a trunk is outbound, and a call out that no trunk takes is still outbound.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_between_the_organisations_own_parties_is_internal_and_one_through_a_trunk_is_not()
+     {
+        let answered = || Plan {
+            ring: Some(RingResult::Answered),
+            ..Plan::default()
+        };
+        // A colleague's extension rung directly: the synthesised ring, as the live resolver builds it.
+        assert_eq!(
+            direction_of(
+                FakeResolver::new(Lookup::Synthesised(ring_flow())).placed_by("202"),
+                "201",
+                answered(),
+            )
+            .await,
+            CallDirection::Internal
+        );
+        // A flow of the organisation's (a ring group, a queue, a voicemail box) dialled by an extension.
+        assert_eq!(
+            direction_of(
+                FakeResolver::new(Lookup::Live(ring_flow())).placed_by("202"),
+                NUMBER,
+                answered(),
+            )
+            .await,
+            CallDirection::Internal
+        );
+        // The positive control: the same flow, rung for a caller who is nobody's extension.
+        assert_eq!(
+            direction_of(
+                FakeResolver::new(Lookup::Live(ring_flow())).called_in_from_elsewhere(),
+                NUMBER,
+                answered(),
+            )
+            .await,
+            CallDirection::Inbound
+        );
+        // The extension dialling out leaves through a trunk, whether or not the carrier answers.
+        for ring in [RingResult::Answered, RingResult::NoAnswer] {
+            assert_eq!(
+                direction_of(
+                    FakeResolver::new(Lookup::Live(dial_out_flow(CallerId::Trunk)))
+                        .placed_by("201"),
+                    "0015550100",
+                    Plan {
+                        ring: Some(ring),
+                        ..Plan::default()
+                    },
+                )
+                .await,
+                CallDirection::Outbound,
+                "{ring:?}"
+            );
+        }
+    }
+
+    /// A call a flow handles is given the id its row is written under as it begins, one per call.
+    #[tokio::test(start_paused = true)]
+    async fn every_call_is_recorded_under_the_id_it_was_given_as_it_began() {
+        let first = call(Lookup::Live(hang_up_flow()), handover(Some(NUMBER))).await;
+        let second = call(Lookup::Live(hang_up_flow()), handover(Some(NUMBER))).await;
+        let id_of = |finished: &Finished| {
+            the_only_record(finished)
+                .details
+                .id
+                .clone()
+                .expect("an id was given")
+        };
+        assert!(siphon_pbx_core::is_uuid(&id_of(&first)));
+        assert_ne!(id_of(&first), id_of(&second), "one id per call");
+        assert_eq!(the_only_record(&first).details.linked_call_id, None);
+    }
+
+    /// A desk phone (extension 201, rung and answered) presses transfer, and `after` is what siphon-sip then
+    /// reports on the call's channel. Returns the call's record.
+    async fn blind_transferred_then(after: Vec<CallInput>) -> CallRecord {
+        let mut connected = vec![pressed_transfer_from_the_leg(
+            "leg-1",
+            "sip:202@office.test",
+        )];
+        connected.extend(after);
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(ring_flow())).placed_by("203"),
+            handover(Some(NUMBER)),
+            Plan {
+                ring: Some(RingResult::Answered),
+                branches: vec![branch_created("leg-1", "sip:201@office.test")],
+                while_connected: connected,
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            transfers_to_a_phone(&finished).len(),
+            1,
+            "the transfer was carried out: {:?}",
+            finished.verbs
+        );
+        the_only_record(&finished).clone()
+    }
+
+    fn the_transfer_legs(record: &CallRecord) -> Vec<&siphon_pbx_core::calls::LegRecord> {
+        record
+            .legs
+            .iter()
+            .filter(|leg| leg.kind == LegKind::Transfer)
+            .collect()
+    }
+
+    fn the_target_answered(origin: &str) -> CallInput {
+        CallInput::PeerReplaced {
+            target_sip_call_id: "target-leg@example.invalid".to_owned(),
+            origin: origin.to_owned(),
+        }
+    }
+
+    fn the_target_refused(status: u16) -> CallInput {
+        CallInput::ReplaceFailed {
+            status,
+            call_kept: true,
+            origin: "refer".to_owned(),
+        }
+    }
+
+    /// **A blind transfer is a leg of the call**: opened when the PBX accepted the REFER, answered when
+    /// siphon-sip says the target is in place, under the Call-ID siphon-sip names for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_blind_transfer_the_target_answers_is_recorded_as_an_answered_transfer_leg() {
+        let record = blind_transferred_then(vec![the_target_answered("refer")]).await;
+        let [transfer] = the_transfer_legs(&record)[..] else {
+            panic!("one transfer leg: {:?}", record.legs);
+        };
+        assert_eq!(transfer.sip_call_id, "target-leg@example.invalid");
+        assert_eq!(transfer.extension_number.as_deref(), Some("202"));
+        assert_eq!(transfer.aor.as_deref(), Some("sip:202@office.test"));
+        assert_eq!(transfer.target, "sip:202@office.test");
+        let ended = transfer.ended.as_ref().expect("answered");
+        assert_eq!(ended.outcome, LegOutcome::Answered);
+        assert!(ended.at >= transfer.started_at);
+        // The control: the ring's own leg is still a branch, and there is one of each.
+        assert_eq!(
+            record.legs.iter().map(|leg| leg.kind).collect::<Vec<_>>(),
+            vec![LegKind::Branch, LegKind::Transfer]
+        );
+    }
+
+    /// The target refusing it (486) and the target never answering (408) end the leg with those statuses, and
+    /// the call is not marked as having been transferred anywhere.
+    #[tokio::test(start_paused = true)]
+    async fn a_blind_transfer_the_target_refuses_or_lets_ring_out_is_a_failed_transfer_leg() {
+        let busy = blind_transferred_then(vec![the_target_refused(486)]).await;
+        let [leg] = the_transfer_legs(&busy)[..] else {
+            panic!("one transfer leg: {:?}", busy.legs);
+        };
+        let ended = leg.ended.as_ref().expect("an outcome");
+        assert_eq!(
+            (ended.outcome, ended.code),
+            (LegOutcome::Rejected, Some(486))
+        );
+        let rang_out = blind_transferred_then(vec![the_target_refused(408)]).await;
+        let [leg] = the_transfer_legs(&rang_out)[..] else {
+            panic!("one transfer leg: {:?}", rang_out.legs);
+        };
+        let ended = leg.ended.as_ref().expect("an outcome");
+        assert_eq!(
+            (ended.outcome, ended.code),
+            (LegOutcome::Timeout, Some(408))
+        );
+    }
+
+    /// A report nobody is waiting for is not a leg, and one the call ended before is a leg with no outcome:
+    /// the negative controls for the two tests above.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_transfer_a_phone_asked_for_opens_a_transfer_leg() {
+        // A replacement a script decided (origin siphon) is not this transfer's.
+        let record = blind_transferred_then(vec![the_target_answered("siphon")]).await;
+        let [leg] = the_transfer_legs(&record)[..] else {
+            panic!("one transfer leg: {:?}", record.legs);
+        };
+        assert_eq!(leg.ended, None, "the REFER's own outcome never arrived");
+        assert!(leg.sip_call_id.is_empty());
+        // And a call nobody asked to transfer has none, whatever siphon-sip reports.
+        let finished = run_call(
+            Lookup::Live(ring_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                ring: Some(RingResult::Answered),
+                while_connected: vec![the_target_answered("refer")],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(the_transfer_legs(the_only_record(&finished)).is_empty());
     }
 }

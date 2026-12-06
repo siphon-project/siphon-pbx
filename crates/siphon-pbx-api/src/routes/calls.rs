@@ -2,7 +2,8 @@
 //!
 //! Without a Call-ID it lists the organisation's calls of the last hours, newest first. A call is
 //! named by its SIP Call-ID, which can hold characters a path segment cannot, so it is a query
-//! parameter, as on the capture pages.
+//! parameter, as on the capture pages. With `linked_call_id` (a call's id, not a Call-ID) it lists the
+//! calls placed on behalf of that call, oldest first.
 //!
 //! Both routes are an organisation's members' too ([`MembersToo`]): a member is shown the calls their
 //! extensions placed, were rung by or left in a mailbox of theirs, and the transcript of the ones whose
@@ -35,6 +36,8 @@ pub struct CallQuery {
     #[serde(default)]
     call_id: Option<String>,
     #[serde(default)]
+    linked_call_id: Option<String>,
+    #[serde(default)]
     hours: Option<i64>,
     #[serde(default)]
     limit: Option<i64>,
@@ -48,6 +51,19 @@ pub async fn list(
     MembersToo(acting): MembersToo<Acting<section::Calls>>,
     Query(query): Query<CallQuery>,
 ) -> ApiResult<Json<Vec<Call>>> {
+    if let Some(root) = &query.linked_call_id {
+        if query.call_id.is_some() || query.hours.is_some() || query.limit.is_some() {
+            return Err(ApiError::invalid(
+                "the calls linked to a call take no Call-ID, hours or limit",
+            ));
+        }
+        if !siphon_pbx_core::is_uuid(root) {
+            return Err(ApiError::invalid("linked_call_id is a call id (a UUID)"));
+        }
+        return Ok(Json(
+            calls::linked_to(&state.database, &acting.viewer(), root).await?,
+        ));
+    }
     if let Some(call_id) = &query.call_id {
         if query.hours.is_some() || query.limit.is_some() {
             return Err(ApiError::invalid(

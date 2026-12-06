@@ -952,6 +952,12 @@ impl Run<'_> {
                 number: routing.number.clone(),
                 request_uri: leg.uri.clone(),
                 caller_withheld: routing.caller_id == CallerId::Withheld,
+                call_id: self.request.call_id.clone(),
+                linked_call_id: self
+                    .request
+                    .requested_by
+                    .linked_call_id()
+                    .map(str::to_owned),
                 bot: AdoptedBot {
                     bot: siphon_pbx_flow::ids::VoiceBotId::from(bot.as_str()),
                     token: token.clone(),
@@ -1386,6 +1392,7 @@ impl Run<'_> {
                                 extension_number: (!outside).then(|| extension.to_owned()),
                                 started_at: started,
                                 ended: None,
+                                kind: siphon_pbx_core::calls::LegKind::Branch,
                             });
                             branches.len() - 1
                         }
@@ -1570,6 +1577,7 @@ impl Run<'_> {
                 reason: None,
                 at: at.max(started_at),
             }),
+            kind: siphon_pbx_core::calls::LegKind::Branch,
         });
     }
 
@@ -1626,7 +1634,13 @@ impl Run<'_> {
                 ended_by: self.ended_by,
                 hangup_sip_code: self.hangup.as_ref().and_then(|cause| cause.code),
                 hangup_reason: self.hangup.as_ref().map(|cause| cause.reason.clone()),
-                direction: Some(siphon_pbx_flow::model::FlowDirection::Outbound),
+                direction: Some(siphon_pbx_core::calls::CallDirection::Outbound),
+                // A callback a voice bot asked for names the root of the call that asked.
+                linked_call_id: self
+                    .request
+                    .requested_by
+                    .linked_call_id()
+                    .map(str::to_owned),
                 caller_withheld: Some(false),
                 voice_bots: std::mem::take(&mut self.voice_bots),
                 ..CallDetails::default()
