@@ -175,10 +175,10 @@ How long a recorded call's audio is kept, in days, 1 to 366. A call is recorded 
   siphon-pbx. On change: siphon-pbx restarts.
 
 ### `SIPHON_PBX_RECORDING_DELIVERY_FIRST_RETRY_SECONDS`
-How long a recorded call's upload to the organisation's receiver waits after its first failed attempt, in seconds, 1 to
-3600. The wait doubles with every attempt after, up to an hour, and the upload is given up after 8 attempts (the
-defaults give about two hours). Left at the default in production; set it short only to watch a retry in an
-end-to-end test.
+How long a recorded call's upload to the organisation's receiver, and a call detail record's delivery to its
+receivers, waits after its first failed attempt, in seconds, 1 to 3600. The wait doubles with every attempt after, up
+to an hour, and the upload is given up after 8 attempts (the defaults give about two hours). Left at the default in
+production; set it short only to watch a retry in an end-to-end test.
 - Default: `60`. Layers: none. Read by: siphon-pbx. On change: siphon-pbx restarts.
 
 ### `SIPHON_PBX_GEOIP_DIR`
@@ -985,6 +985,12 @@ read-only into recording-delivery-apply.
 ### `SIPHON_PBX_RECORDING_DELIVERY_OPERATOR`
 The email of the operator the recording-delivery change is recorded against. Must already exist.
 - Default: none, required. Layers: base. Read by: recording-delivery-apply.
+
+### `SIPHON_PBX_CDR_DELIVERY_OPERATOR`
+The email of the operator the `siphon-pbx cdr-delivery apply` change is recorded against (the `--as` argument, when
+not given). Must already exist. The command reads `cdr-delivery.yaml` and the token and signing-secret files it names
+from the directory it is given, as `recording-delivery apply` does.
+- Default: none, required. Layers: none. Read by: the `cdr-delivery apply` command (`docker compose run`).
 
 ### `SIPHON_PBX_RETENTION_DIR`
 The host directory holding `retention.yaml`, mounted read-only into retention-apply.

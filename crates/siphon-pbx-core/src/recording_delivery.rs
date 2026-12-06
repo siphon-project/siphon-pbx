@@ -200,7 +200,7 @@ pub fn sign(secret: &str, timestamp: &str, body: &[u8]) -> String {
     password::to_hex(ring::hmac::sign(&key, &message).as_ref())
 }
 
-fn sealing_key(key: Option<&MasterKey>) -> Result<&MasterKey> {
+pub(crate) fn sealing_key(key: Option<&MasterKey>) -> Result<&MasterKey> {
     key.ok_or_else(|| {
         Error::Conflict(format!(
             "no master key is configured ({}), so a receiver's token and signing secret cannot be stored: they are sealed under that key",
@@ -209,7 +209,7 @@ fn sealing_key(key: Option<&MasterKey>) -> Result<&MasterKey> {
     })
 }
 
-fn seal_value(
+pub(crate) fn seal_value(
     key: &MasterKey,
     table: &'static str,
     column: &'static str,
@@ -227,7 +227,7 @@ fn seal_value(
     )
 }
 
-fn open_value(
+pub(crate) fn open_value(
     key: Option<&MasterKey>,
     table: &'static str,
     column: &'static str,
@@ -236,12 +236,12 @@ fn open_value(
 ) -> Result<String> {
     let opened = seal::open(sealing_key(key)?, &Context::new(table, column, row), sealed).map_err(
         |error| Error::Corrupt {
-            what: "recording receiver secret",
+            what: "receiver secret",
             reason: format!("it will not open: {error}"),
         },
     )?;
     String::from_utf8(opened).map_err(|_| Error::Corrupt {
-        what: "recording receiver secret",
+        what: "receiver secret",
         reason: "it is not text".to_owned(),
     })
 }
@@ -324,7 +324,7 @@ pub struct OrganisationSettings {
     pub enabled: Option<bool>,
 }
 
-fn given(token: Option<&str>) -> Option<&str> {
+pub(crate) fn given(token: Option<&str>) -> Option<&str> {
     token.map(str::trim).filter(|token| !token.is_empty())
 }
 
@@ -902,6 +902,22 @@ pub struct Receiver {
 }
 
 impl Receiver {
+    /// A receiver whose credentials were opened by the caller: how the CDR receivers, which keep their own
+    /// tables, answer with the same type.
+    pub(crate) fn opened(
+        url: String,
+        source: Source,
+        token: String,
+        signing_secret: String,
+    ) -> Self {
+        Self {
+            url,
+            source,
+            token,
+            signing_secret,
+        }
+    }
+
     /// The Bearer token, for the one header it goes in.
     pub fn token(&self) -> &str {
         &self.token

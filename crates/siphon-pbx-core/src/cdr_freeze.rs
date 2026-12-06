@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::cdr::{self, Organisation};
+use crate::cdr_webhook;
 use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::{TenantId, calls, outbox};
@@ -97,11 +98,23 @@ enum Next {
 #[derive(Clone)]
 pub struct Worker {
     database: Database,
+    /// Wakes the delivery worker when a freeze queued a record for a receiver.
+    delivery_wake: Option<outbox::Wake>,
 }
 
 impl Worker {
     pub fn new(database: Database) -> Self {
-        Self { database }
+        Self {
+            database,
+            delivery_wake: None,
+        }
+    }
+
+    /// Wake `wake` (the CDR delivery worker's) after a freeze that queued a delivery, so the record goes now
+    /// rather than at that worker's next poll.
+    pub fn waking(mut self, wake: outbox::Wake) -> Self {
+        self.delivery_wake = Some(wake);
+        self
     }
 
     /// Work the queue until the process ends: a pass now, then one every few seconds.
@@ -165,8 +178,11 @@ impl Worker {
             (call_id, tenant, attempts, result)
         };
         match result {
-            Ok(Frozen::Stored) => {
+            Ok(Frozen::Stored { queued }) => {
                 FROZEN.fetch_add(1, Ordering::Relaxed);
+                if let (true, Some(wake)) = (queued > 0, &self.delivery_wake) {
+                    wake.wake();
+                }
                 tracing::debug!(%call_id, tenant = %tenant.as_str(), "a call's record was frozen");
                 Ok(Next::Frozen)
             }
@@ -206,8 +222,11 @@ impl Worker {
 }
 
 enum Frozen {
-    /// The record is in `cdrs`, written now or by an earlier freeze.
-    Stored,
+    /// The record is in `cdrs`, written now or by an earlier freeze, with `queued` deliveries written for it
+    /// by this freeze.
+    Stored {
+        queued: u64,
+    },
     CallGone,
 }
 
@@ -247,11 +266,12 @@ async fn freeze(
         .get(0);
     let record = cdr::build(&cdr_id, &call, &recordings, &organisation, node.as_deref());
     let stored = crate::error::to_stored("call detail record", &record)?;
-    transaction
-        .execute(
+    let inserted = transaction
+        .query_opt(
             "INSERT INTO cdrs (call_id, tenant_id, started_at, ended_at, record)
              VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5::text::jsonb)
-             ON CONFLICT (call_id) DO NOTHING",
+             ON CONFLICT (call_id) DO NOTHING
+             RETURNING seq",
             &[
                 &call_id,
                 &tenant.as_str(),
@@ -261,5 +281,11 @@ async fn freeze(
             ],
         )
         .await?;
-    Ok(Frozen::Stored)
+    // Queued in this transaction, so a record is never frozen without the deliveries it is owed. A second
+    // freeze of the same call inserted nothing and queues nothing: the first one did.
+    let queued = match inserted {
+        Some(row) => cdr_webhook::enqueue(transaction, row.get(0), tenant).await?,
+        None => 0,
+    };
+    Ok(Frozen::Stored { queued })
 }

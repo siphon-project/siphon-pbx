@@ -62,15 +62,37 @@ pub struct DeliveryFile {
 pub enum ApplyError {
     #[error("{0}")]
     Unusable(String),
-    #[error("the recording receiver was not applied, and nothing was written:{}", refusals_text(.0))]
+    #[error("the receiver was not applied, and nothing was written:{}", refusals_text(.0))]
     Refused(Vec<Refusal>),
     #[error(transparent)]
     Database(#[from] Error),
 }
 
+/// What names a receiver's files and refusals: `recording-delivery apply` and `cdr-delivery apply` read the
+/// same file shape from a directory of their own.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Layout {
+    /// The YAML file in the directory.
+    pub file: &'static str,
+    /// The directory as a refusal calls it.
+    pub directory: &'static str,
+    /// What the file is, as in "is not a recording-delivery file".
+    pub noun: &'static str,
+}
+
+const LAYOUT: Layout = Layout {
+    file: FILE,
+    directory: DIRECTORY,
+    noun: "recording-delivery",
+};
+
 /// Read `text` as `recording-delivery.yaml`. A refusal never repeats what the file holds: only the parser's
 /// first line is kept, with every double-quoted value blanked, as `voice-bot.yaml`'s is.
 pub fn parse(text: &str) -> Result<DeliveryFile, ApplyError> {
+    parse_in(&LAYOUT, text)
+}
+
+pub(crate) fn parse_in(layout: &Layout, text: &str) -> Result<DeliveryFile, ApplyError> {
     let file: Option<DeliveryFile> = crate::config::from_yaml(text).map_err(|error| {
         let first = error.to_string();
         let first = first.lines().next().unwrap_or_default();
@@ -88,11 +110,15 @@ pub fn parse(text: &str) -> Result<DeliveryFile, ApplyError> {
                 kept.push(character);
             }
         }
-        ApplyError::Unusable(format!("{FILE} is not a recording-delivery file: {kept}"))
+        ApplyError::Unusable(format!(
+            "{} is not a {} file: {kept}",
+            layout.file, layout.noun
+        ))
     })?;
     file.ok_or_else(|| {
         ApplyError::Unusable(format!(
-            "{FILE} is empty: it needs url, token_file and signing_secret_file"
+            "{} is empty: it needs url, token_file and signing_secret_file",
+            layout.file
         ))
     })
 }
@@ -146,25 +172,39 @@ pub fn prepare(
     directory: &Path,
     private_networks: &PrivateNetworks,
 ) -> Result<Prepared, ApplyError> {
+    let wanted = prepare_in(&LAYOUT, directory, &|url| {
+        recording_delivery::check_url(url, private_networks)
+    })?;
+    Ok(Prepared { wanted })
+}
+
+/// [`prepare`] for any receiver that reads this file shape: `check_url` is the receiver's own address rule.
+pub(crate) fn prepare_in(
+    layout: &Layout,
+    directory: &Path,
+    check_url: &dyn Fn(&str) -> crate::error::Result<String>,
+) -> Result<WantedDeployment, ApplyError> {
     let directory: PathBuf = directory.canonicalize().map_err(|error| {
         ApplyError::Unusable(format!(
-            "cannot open the recording-delivery directory {}: {error}",
+            "cannot open the {} directory {}: {error}",
+            layout.noun,
             directory.display()
         ))
     })?;
-    let text =
-        read_inside(&directory, DIRECTORY, FILE, MAX_FILE_BYTES).map_err(ApplyError::Unusable)?;
+    let file_name = layout.file;
+    let text = read_inside(&directory, layout.directory, file_name, MAX_FILE_BYTES)
+        .map_err(ApplyError::Unusable)?;
     if text.len() > MAX_FILE_BYTES {
         return Err(ApplyError::Unusable(format!(
-            "{FILE} is larger than {} KiB",
+            "{file_name} is larger than {} KiB",
             MAX_FILE_BYTES / 1024
         )));
     }
     let text = String::from_utf8(text)
-        .map_err(|_| ApplyError::Unusable(format!("{FILE} is not UTF-8 text")))?;
-    let file = parse(&text)?;
+        .map_err(|_| ApplyError::Unusable(format!("{file_name} is not UTF-8 text")))?;
+    let file = parse_in(layout, &text)?;
     let mut refusals = Vec::new();
-    let url = match recording_delivery::check_url(&file.url, private_networks) {
+    let url = match check_url(&file.url) {
         Ok(url) => Some(url),
         Err(error) => {
             refusals.push(Refusal {
@@ -174,7 +214,7 @@ pub fn prepare(
             None
         }
     };
-    let token = match read_secret(&directory, DIRECTORY, "token_file", &file.token_file) {
+    let token = match read_secret(&directory, layout.directory, "token_file", &file.token_file) {
         Ok(token) => match recording_delivery::check_token(&token) {
             Ok(token) => Some(token),
             Err(error) => {
@@ -192,7 +232,7 @@ pub fn prepare(
     };
     let signing_secret = match read_secret(
         &directory,
-        DIRECTORY,
+        layout.directory,
         "signing_secret_file",
         &file.signing_secret_file,
     ) {
@@ -215,14 +255,14 @@ pub fn prepare(
         }
     };
     match (url, token, signing_secret) {
-        (Some(url), Some(token), Some(signing_secret)) if refusals.is_empty() => Ok(Prepared {
-            wanted: WantedDeployment {
+        (Some(url), Some(token), Some(signing_secret)) if refusals.is_empty() => {
+            Ok(WantedDeployment {
                 url,
                 token,
                 signing_secret,
                 organisations_may_set_their_own: file.organisations_may_set_their_own,
-            },
-        }),
+            })
+        }
         _ => Err(ApplyError::Refused(refusals)),
     }
 }

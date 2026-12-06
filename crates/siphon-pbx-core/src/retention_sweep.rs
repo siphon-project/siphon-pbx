@@ -201,6 +201,43 @@ pub async fn outboxes(
     .await
 }
 
+/// Delete `tenant`'s finished CDR deliveries by the same rule as [`outboxes`]. One still queued is never
+/// touched. Not for a held organisation.
+pub async fn cdr_outboxes(
+    database: &Database,
+    registration: &Registration,
+    tenant: &TenantId,
+    delivered_before: jiff::Timestamp,
+    dead_before: jiff::Timestamp,
+) -> Result<Option<(u64, u64)>> {
+    in_batches(
+        database,
+        registration,
+        "WITH doomed AS (
+             SELECT id FROM cdr_delivery_outbox
+             WHERE tenant_id = $1::text::uuid
+               AND ((state = 'delivered' AND delivered_at < $2) OR (state = 'dead' AND created_at < $3))
+               AND NOT EXISTS (SELECT 1 FROM tenants
+                               WHERE tenants.id = cdr_delivery_outbox.tenant_id
+                                 AND tenants.legal_hold_at IS NOT NULL)
+             LIMIT $4
+         ), gone AS (
+             DELETE FROM cdr_delivery_outbox USING doomed
+             WHERE cdr_delivery_outbox.id = doomed.id
+             RETURNING 1
+         )
+         SELECT count(*)::bigint, 0::bigint FROM gone",
+        &[
+            &tenant.as_str(),
+            &time::system_time(delivered_before),
+            &time::system_time(dead_before),
+            &OUTBOX_BATCH,
+        ],
+        OUTBOX_BATCH,
+    )
+    .await
+}
+
 /// Delete `tenant`'s transcripts created before `cutoff`, except what a hold keeps: a call held, or the
 /// organisation. The call's own record stays; that is the call history's.
 pub async fn transcripts(
@@ -584,6 +621,23 @@ pub async fn run(
         }
         let (delivered_before, dead_before) = outbox_cutoffs(&policy, &resolved, fallbacks, now);
         match outboxes(
+            database,
+            registration,
+            &organisation.id,
+            delivered_before,
+            dead_before,
+        )
+        .await?
+        {
+            Some((rows, bytes)) => swept.push(Swept {
+                kind: Kind::DeliveryOutboxes,
+                rows,
+                bytes,
+            }),
+            None => return Ok(Some(swept)),
+        }
+        // The CDR deliveries are outboxes too, under the same window.
+        match cdr_outboxes(
             database,
             registration,
             &organisation.id,

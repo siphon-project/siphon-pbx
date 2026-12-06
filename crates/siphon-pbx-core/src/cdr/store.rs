@@ -57,6 +57,16 @@ pub struct Cursor {
 }
 
 impl Cursor {
+    /// The writing transaction's id as text, for a query that compares it as `xid8`.
+    pub(crate) fn xid_text(&self) -> String {
+        self.xid.to_string()
+    }
+
+    /// The identity value within the transaction's order.
+    pub(crate) fn seq(&self) -> i64 {
+        self.seq
+    }
+
     /// The cursor as a client is given it: base64url of `<xid>.<seq>`.
     pub fn encode(&self) -> String {
         crate::base64url::encode(format!("{}.{}", self.xid, self.seq).as_bytes())

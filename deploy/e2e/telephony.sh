@@ -369,6 +369,8 @@ REGISTRAR_PORT=5092
 # Where the recording receiver listens, inside the same namespace: clear of the stub bots (9101-9103), the voice
 # runtime and its provider (9111-9112), the transcriber (9200) and every port the stack binds there.
 RECEIVER_PORT=9300
+# Where the call detail record receiver listens, in the same namespace and clear of the same ports.
+CDR_RECEIVER_PORT=9301
 run="$(date +%s)"
 
 # The address this run's stack answers on, and the address of a caller no trunk of it names.
@@ -660,6 +662,10 @@ finish() {
   # The recording receiver, outside the project like the stub bots.
   if [ -n "${receiver_container:-}" ]; then
     docker rm --force "$receiver_container" >/dev/null 2>&1 || true
+  fi
+  # The call detail record receiver, outside the project for the same reason.
+  if [ -n "${cdr_receiver_container:-}" ]; then
+    docker rm --force "$cdr_receiver_container" >/dev/null 2>&1 || true
   fi
   if [ -n "${transcribed_carrier:-}" ]; then
     docker rm --force "$transcribed_carrier" >/dev/null 2>&1 || true
@@ -1079,6 +1085,26 @@ delivery_of() {
   api_call GET "/recording-deliveries?limit=500" | jq -c --arg call "$1" '[.[] | select(.call_id == $call)] | .[0] // empty'
 }
 
+# cdr_received <SIP Call-ID> <jq filter over one logged delivery>: how many logged deliveries of that call's
+# call detail record satisfy the filter (cdr_receiver.py logs every request, whatever it answered).
+cdr_received() {
+  local log="$cdr_dir/received.jsonl"
+  [ -f "$log" ] || { echo 0; return 0; }
+  jq -s --arg call "$1" "[.[] | select(.sip_call_id == \$call) | select($2)] | length" "$log"
+}
+
+# wait_for_cdr <SIP Call-ID> <jq filter> [how many]: waits up to two minutes for that many deliveries of the
+# call's record satisfying the filter. A record is frozen a settle window after its call ends, then sent.
+wait_for_cdr() {
+  local wanted="${3:-1}"
+  for _ in $(seq 120); do
+    [ "$(cdr_received "$1" "$2")" -ge "$wanted" ] && return 0
+    sleep 1
+  done
+  [ -f "$cdr_dir/received.jsonl" ] && tail -n 5 "$cdr_dir/received.jsonl" >&2
+  fail "the CDR receiver was not sent $wanted record(s) of the call $1 satisfying: $2"
+}
+
 # wait_for_delivery <call id> <jq filter>: waits up to 90 seconds for the call's upload row to satisfy it.
 wait_for_delivery() {
   local row=""
@@ -1492,6 +1518,53 @@ api_call POST /setup "$(jq -cn --arg invite "${link##*invite=}" '{invite: $invit
 # The SIP domain the organisation's phones register in: needed to build an extension's address-of-record
 # to dial, and the realm the credential's digests are made for. Set once, up front.
 operator_call PUT "/operator/organisations/$organisation/sip-domain" '{"sip_domain": "office.test"}' >/dev/null
+
+fi
+if step 1+23 "the operator's call detail record receiver: set up with a signing secret shown once, so the calls below are delivered to it signed"; then
+# The operator's receiver gets EVERY organisation's records. It is set here, before any call is placed, and the
+# receiver is started with the secret the write showed (shown once, never in a read), so a delivery signed with
+# any other key fails at the receiver, which is what proves the signature. It fails its first delivery on
+# purpose: the retry (the first wait is shortened for this run, see SIPHON_PBX_RECORDING_DELIVERY_FIRST_RETRY_SECONDS)
+# is what delivers that record, under the same cdr_id.
+cdr_dir="$work/cdr-receiver"
+cdr_token="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+cdr_external_ref="E2E-$run"
+# The organisation's external reference travels in every record. It is set once and never changed, and the
+# step that hands it to a bot sets the same value later, which is allowed.
+operator_call PUT "/operator/organisations/$organisation/external-ref" \
+  "$(jq -cn --arg ref "$cdr_external_ref" '{external_ref: $ref}')" |
+  jq -e --arg ref "$cdr_external_ref" '.external_ref == $ref' >/dev/null ||
+  fail "the operator could not give the organisation an external reference"
+cdr_set="$(operator_call PUT /operator/cdr-delivery "$(jq -cn \
+  --arg url "http://$stack_address:$CDR_RECEIVER_PORT/cdr" --arg token "$cdr_token" '{url: $url, token: $token}')")"
+jq -e '.has_token == true and .has_signing_secret == true and (has("token") | not)
+  and (.signing_secret | type == "string" and length == 64)' <<<"$cdr_set" >/dev/null ||
+  fail "the operator's CDR receiver was not set up with a signing secret shown once: $cdr_set"
+cdr_secret="$(jq -r .signing_secret <<<"$cdr_set")"
+cdr_read="$(operator_call GET /operator/cdr-delivery)"
+jq -e 'has("signing_secret") | not' <<<"$cdr_read" >/dev/null ||
+  fail "a read of the CDR receiver carries the signing secret: $cdr_read"
+if grep -q -F -e "$cdr_secret" -e "$cdr_token" <<<"$cdr_read"; then
+  fail "a read of the CDR receiver carries a secret: $cdr_read"
+fi
+# The organisation's own address is not the operator's.
+[ "$(office_status /operator/cdr-delivery)" = 404 ] ||
+  fail "the operator's CDR receiver is reachable on the organisation's own address"
+mkdir -p "$cdr_dir"
+cp "$here/cdr_receiver.py" "$work/scenarios/cdr_receiver.py"
+cdr_receiver_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" --volume "$cdr_dir:/out" "$python_image" \
+  python /scenarios/cdr_receiver.py --host "$stack_address" --port "$CDR_RECEIVER_PORT" \
+  --token "$cdr_token" --secret "$cdr_secret" --out /out --fail-first 1)"
+cdr_listening=""
+for _ in $(seq 40); do
+  if [ "$(said "$cdr_receiver_container" "is listening on")" -ge 1 ]; then
+    cdr_listening=1
+    break
+  fi
+  sleep 0.25
+done
+[ -n "$cdr_listening" ] || fail "the CDR receiver did not start listening"
 
 fi
 if step 1+23 "publishing a flow that hangs up, one that rings an extension, and one that plays a prompt"; then
@@ -13614,6 +13687,56 @@ done
 api_call GET /extensions | jq -e --arg agent "$queue_agent" --arg nobody "$queue_nobody" \
   'all(.[]; .number != $agent and .number != $nobody)' >/dev/null ||
   fail "the queue's own extensions outlived its steps"
+
+fi
+if step 1 "call detail records: each call reached the operator's receiver once, signed, with its disposition and the organisation's reference, a refused first delivery was retried, and a range can be sent again"; then
+# **What no unit test can prove: the record the freeze stored is the body that went over the wire, signed.** The
+# receiver (cdr_receiver.py) checks the Bearer token, the event header, the timestamp and the HMAC over the exact
+# bytes with Python's own hmac, which shares no code with the PBX, and logs each verdict, so a delivery that is
+# unsigned, signed with another key or altered fails here and not in a unit test of the PBX's own signer.
+#
+# The calls are the ones earlier steps of this part placed: an answered one (a phone picked up, then the call was
+# ended from the console) and a flow that refused with 480, which the record calls unanswered.
+cdr_answered="e2e-livecalls-$run@example.invalid"
+cdr_unanswered="e2e-480-$run@example.invalid"
+cdr_good='.status == 200 and .bearer_ok and .event_ok and .content_type_ok and .timestamp_ok and .signature_ok'
+wait_for_cdr "$cdr_answered" "$cdr_good and .disposition == \"answered\" and .external_ref == \"$cdr_external_ref\""
+wait_for_cdr "$cdr_unanswered" "$cdr_good and .disposition == \"no_answer\" and .external_ref == \"$cdr_external_ref\""
+# One record per call, the same record name on every attempt, and nothing delivered that failed a check.
+for cdr_call in "$cdr_answered" "$cdr_unanswered"; do
+  [ "$(cdr_received "$cdr_call" ".status == 200")" = 1 ] ||
+    fail "the call $cdr_call was not delivered exactly once: $(cat "$cdr_dir/received.jsonl")"
+done
+if jq -e -s 'any(.[]; .status == 401 or .status == 400 or .status == 422)' "$cdr_dir/received.jsonl" >/dev/null; then
+  fail "a delivery failed the receiver's checks: $(cat "$cdr_dir/received.jsonl")"
+fi
+# The refused first delivery was tried again and went through under the same cdr_id, which is what a receiver
+# dedupes on. Only one delivery was refused, so the others are the control that the refusal is the injected one.
+[ "$(jq -s '[.[] | select(.injected_failure == true)] | length' "$cdr_dir/received.jsonl")" = 1 ] ||
+  fail "exactly one delivery should have been refused on purpose: $(cat "$cdr_dir/received.jsonl")"
+jq -e -s '([.[] | select(.injected_failure == true) | .cdr_id] | first) as $injected
+  | any(.[]; .cdr_id == $injected and .status == 200)' "$cdr_dir/received.jsonl" >/dev/null ||
+  fail "the refused delivery was not delivered by its retry: $(cat "$cdr_dir/received.jsonl")"
+# The operator sees them delivered, none given up, and the organisation (which set no receiver) sees none.
+operator_call GET "/operator/cdr-deliveries?state=delivered&limit=500" |
+  jq -e 'length >= 2 and all(.[]; .receiver == "deployment" and .last_status == 200)' >/dev/null ||
+  fail "the operator's list does not show the deliveries as delivered"
+operator_call GET "/operator/cdr-deliveries?state=dead" | jq -e 'length == 0' >/dev/null ||
+  fail "a delivery was given up"
+api_call GET /cdr-deliveries | jq -e 'length == 0' >/dev/null ||
+  fail "the organisation was shown the operator's deliveries"
+# A range sent again, as after the receiver was down: the answered call's record arrives a second time under the
+# same cdr_id, and a start in the future queues nothing (the control).
+cdr_future="$(operator_call POST /operator/cdr-deliveries/resend-from \
+  '{"receiver": "deployment", "since": "2999-01-01T00:00:00Z"}' | jq -r .queued)"
+[ "$cdr_future" = 0 ] || fail "a resend from the future queued $cdr_future deliveries"
+cdr_resent="$(operator_call POST /operator/cdr-deliveries/resend-from \
+  '{"receiver": "deployment", "since": "2020-01-01T00:00:00Z"}' | jq -r .queued)"
+[ "$cdr_resent" -ge 2 ] || fail "the resend queued $cdr_resent deliveries, not every record"
+wait_for_cdr "$cdr_answered" ".status == 200" 2
+cdr_ids="$(jq -s --arg call "$cdr_answered" '[.[] | select(.sip_call_id == $call and .status == 200) | .cdr_id] | unique | length' \
+  "$cdr_dir/received.jsonl")"
+[ "$cdr_ids" = 1 ] || fail "the resent record came under another cdr_id"
 
 fi
 if step 3 "a forgotten password is reset from the command line: that account's sessions end and the new password signs in"; then

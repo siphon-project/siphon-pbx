@@ -215,6 +215,8 @@ pub struct AppState {
     pub identity_providers: Arc<siphon_pbx_core::identity_providers::Runtime>,
     /// Wakes the recording upload worker, so a resend is sent now rather than at its next poll.
     pub recording_upload_wake: siphon_pbx_core::outbox::Wake,
+    /// Wakes the CDR delivery worker, so a resend is sent now rather than at its next poll.
+    pub cdr_delivery_wake: siphon_pbx_core::outbox::Wake,
     /// siphon-sip's admin API, when this deployment configured one, which is how the operator console's
     /// System view reads siphon-sip's registrations, live calls, bans and recent warnings. `None` means
     /// the System view says siphon-sip is not configured for it rather than that siphon-sip is down.
@@ -845,6 +847,30 @@ pub fn router(state: AppState) -> Router {
             "/operator/recording-delivery/signing-secret",
             post(routes::recording_delivery::operator_rotate),
         )
+        // Where every organisation's call detail records are sent, and whether an organisation may name its
+        // own as well; the deliveries, one resent or a range of them after an outage of the receiver.
+        .route(
+            "/operator/cdr-delivery",
+            get(routes::cdr_delivery::operator_get)
+                .put(routes::cdr_delivery::operator_set)
+                .delete(routes::cdr_delivery::operator_delete),
+        )
+        .route(
+            "/operator/cdr-delivery/signing-secret",
+            post(routes::cdr_delivery::operator_rotate),
+        )
+        .route(
+            "/operator/cdr-deliveries",
+            get(routes::cdr_delivery::operator_list),
+        )
+        .route(
+            "/operator/cdr-deliveries/{id}/resend",
+            post(routes::cdr_delivery::operator_resend),
+        )
+        .route(
+            "/operator/cdr-deliveries/resend-from",
+            post(routes::cdr_delivery::operator_resend_from),
+        )
         // The announcement endpoint the deployment provides for every organisation. Its signing secret
         // comes back once, when it is made, and never otherwise.
         .route(
@@ -1388,6 +1414,23 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/recording-deliveries/{id}/resend",
             post(routes::recording_delivery::resend),
+        )
+        // Where the organisation's own call detail records go (the operator's receiver gets them as well),
+        // with the same rules for the secrets, and the deliveries to it.
+        .route(
+            "/cdr-delivery",
+            get(routes::cdr_delivery::get)
+                .put(routes::cdr_delivery::set)
+                .delete(routes::cdr_delivery::remove),
+        )
+        .route(
+            "/cdr-delivery/signing-secret",
+            post(routes::cdr_delivery::rotate),
+        )
+        .route("/cdr-deliveries", get(routes::cdr_delivery::list))
+        .route(
+            "/cdr-deliveries/{id}/resend",
+            post(routes::cdr_delivery::resend),
         )
         .route(
             "/calls",
