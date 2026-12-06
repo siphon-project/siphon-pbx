@@ -315,8 +315,9 @@ pub trait Directory {
     /// Required rather than defaulted, for the reason [`Directory::number_plan`] is: a wrapper that forwarded
     /// the rest and forgot this would answer "none", and no call would ever be forwarded.
     fn extension_forwarding(&self, extension: &ExtensionId) -> Option<&Forwarding>;
-    /// The trunks a call forwarded to a number outside is placed through, in the order they are tried: every
-    /// trunk of the organisation that carries calls out. The first that takes the call wins.
+    /// The trunks a call forwarded to a number outside, or dialled out over every outbound trunk, is placed
+    /// through, in the order they are tried: every trunk of the organisation that carries calls out. The
+    /// first that takes the call wins.
     ///
     /// Required rather than defaulted, for the reason [`Directory::number_plan`] is: a wrapper that forwarded
     /// the rest and forgot this would answer "no trunk", and every forward to a number would fail as

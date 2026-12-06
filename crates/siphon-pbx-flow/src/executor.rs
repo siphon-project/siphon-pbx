@@ -1311,6 +1311,16 @@ fn unwritable_reason(number: &str, unwritable: numbers::Unwritable) -> String {
     }
 }
 
+/// The trunks a dial out offers the call to: its own list, or every trunk of the organisation that
+/// carries calls out, in the order the call's directory holds them.
+fn dial_out_trunks(block: &crate::model::DialOut, directory: &dyn Directory) -> Vec<TrunkId> {
+    if block.every_outbound_trunk {
+        directory.forwarding_trunks().to_vec()
+    } else {
+        block.trunks.clone()
+    }
+}
+
 /// The trunks of `trunks` a call to `dialled` may be placed over.
 ///
 /// A number the organisation's plan reads as an extension is not a number to dial: it goes only over a
@@ -2107,8 +2117,18 @@ impl CallExecutor {
                 }
                 Block::DialOut(block) => {
                     let dialled = self.variable(variable::DIALLED_NUMBER).to_owned();
-                    let trunks = trunks_taking(directory, &dialled, &block.trunks);
-                    if trunks.is_empty() {
+                    let offered = dial_out_trunks(block, directory);
+                    let trunks = trunks_taking(directory, &dialled, &offered);
+                    if offered.is_empty() {
+                        self.follow(
+                            &node.id,
+                            port::NO_ROUTE,
+                            "the organisation has no trunk that carries calls out, so the call was never placed"
+                                .to_owned(),
+                            now,
+                            out,
+                        )
+                    } else if trunks.is_empty() {
                         self.follow(
                             &node.id,
                             port::NO_ROUTE,

@@ -93,6 +93,7 @@ fn outbound(trunks: &[&str]) -> Flow {
                 "carrier",
                 Block::DialOut(DialOut {
                     trunks: trunks.iter().map(|trunk| TrunkId::from(*trunk)).collect(),
+                    every_outbound_trunk: false,
                     number: NumberForm::AsDialled,
                     caller_id: CallerId::Fixed {
                         number: "+15550119".to_owned(),

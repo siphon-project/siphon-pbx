@@ -893,6 +893,89 @@
         }
       }
     },
+    "/operator/organisations/{id}/default-outbound-flow": {
+      "post": {
+        "summary": "Give the organisation a default outbound flow",
+        "description": "Makes, publishes and sets as the organisation's default outbound flow a flow named `Calls going out`: an outbound entry and one dial out over **every trunk of the organisation that carries calls out**, in name order, as they are when each call is placed. It names no trunk, so trunks can be added, replaced or deleted without touching it. A voice bot's transfer to a number and a bot's callback are placed through this flow, and an organisation without a default outbound flow refuses both (`no_outbound_flow`). The body chooses the form the number is sent in and the caller id, `{}` for E.164 and the trunk's own identity. With no outbound trunk yet the flow is still made; a call through it takes no route until a trunk is added. 409 `flow_exists`, carrying `flow_id`, when the organisation already has a default outbound flow, which it keeps, or a flow of that name: treat it as done.",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "post_operator_organisations_id_default_outbound_flow",
+        "security": [
+          {
+            "operatorToken": [
+              "flows:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DefaultOutboundFlowRequest"
+              },
+              "example": {
+                "number": {
+                  "form": "e164"
+                },
+                "caller_id": {
+                  "from": "trunk"
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created, published and set as the organisation's default outbound flow. Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DefaultFlow"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
     "/operator/organisations/{id}/dialling-plan": {
       "get": {
         "summary": "Read the dialling plan",
@@ -9891,6 +9974,154 @@
         "required": [
           "confirm"
         ],
+        "additionalProperties": false
+      },
+      "DefaultOutboundFlowRequest": {
+        "type": "object",
+        "properties": {
+          "number": {
+            "description": "The form the carrier is sent the number in. Default `{\"form\": \"e164\"}`. `national_dialling` needs the organisation's dialling plan; `digits` strips `strip_prefix` from the dialled digits and puts `prepend` in front.",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "form": {
+                    "type": "string",
+                    "enum": [
+                      "e164"
+                    ]
+                  }
+                },
+                "required": [
+                  "form"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "form": {
+                    "type": "string",
+                    "enum": [
+                      "national_dialling"
+                    ]
+                  }
+                },
+                "required": [
+                  "form"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "form": {
+                    "type": "string",
+                    "enum": [
+                      "as_dialled"
+                    ]
+                  }
+                },
+                "required": [
+                  "form"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "form": {
+                    "type": "string",
+                    "enum": [
+                      "digits"
+                    ]
+                  },
+                  "strip_prefix": {
+                    "type": "string"
+                  },
+                  "prepend": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "form",
+                  "strip_prefix",
+                  "prepend"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "caller_id": {
+            "description": "What the far end is told the call is from. Default `{\"from\": \"trunk\"}`, the trunk's own identity, which a carrier always accepts.",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "from": {
+                    "type": "string",
+                    "enum": [
+                      "trunk"
+                    ]
+                  }
+                },
+                "required": [
+                  "from"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "from": {
+                    "type": "string",
+                    "enum": [
+                      "fixed"
+                    ]
+                  },
+                  "number": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "from",
+                  "number"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "from": {
+                    "type": "string",
+                    "enum": [
+                      "caller"
+                    ]
+                  }
+                },
+                "required": [
+                  "from"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "from": {
+                    "type": "string",
+                    "enum": [
+                      "withheld"
+                    ]
+                  }
+                },
+                "required": [
+                  "from"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          }
+        },
         "additionalProperties": false
       },
       "ReplacedDefaultFlow": {

@@ -5539,7 +5539,7 @@ captured operator_call /operator/captures "$call_id" 'any(startswith("INVITE "))
 # The dial out's four ports are all optional: a carrier's answer is final, so an unconnected port relays
 # it rather than asking the flow to decide. The ring is long enough that the caller is what ends the call.
 outbound_flow="$(publish_flow "$(jq -cn --arg trunk "$carrier_trunk" '{
-  name: "Calls going out",
+  name: "Calls going out over the loopback carrier",
   nodes: [
     {id: "start", position: {x: 0, y: 0}, block: {type: "outbound"}},
     {id: "carrier", position: {x: 200, y: 0}, block: {type: "dial_out", trunks: [$trunk],
@@ -5622,6 +5622,67 @@ docker rm --force "$carrier_container" >/dev/null 2>&1 || true
 record="$(call_record "$call_id")"
 jq -e --arg flow "$outbound_flow" '.flow_id == $flow and .dialled_number == "+15550188"' \
   <<<"$record" >/dev/null || fail "the call out was kept as $record"
+
+fi
+if step 2 "the default outbound flow a flows:write token applies places a phone's call out over the outbound trunk"; then
+# A provisioning system gives an organisation its outbound flow with an operator token and never names a trunk:
+# the flow dials over every trunk of the organisation that carries calls out, which here is the loopback carrier
+# alone (every other trunk this run has made so far is inbound). The call proves what a 201 cannot: the flow was
+# published and made the organisation's outbound flow, and its dial out found the trunk at call time.
+#
+# The office already has an outbound flow of its own, so the first request must leave it alone and say which it
+# is: that is the 409 a provisioning system treats as done. Only with the office's choice unset is a flow made.
+outbound_token="$(provisioning_token default-outbound flows:write)"
+[[ "$outbound_token" == spbx_op_* ]] || fail "the flows:write token was not issued"
+outbound_office="$(operator_call GET /operator/organisations |
+  jq -r '.[] | select(.hostnames | index("office.test")) | .id')"
+outbound_path="/operator/organisations/$outbound_office/default-outbound-flow"
+kept="$(token_call "$outbound_token" POST "$outbound_path" '{}')"
+[ "$(tail -n 1 <<<"$kept")" = 409 ] || fail "the default outbound flow replaced the office's own: $kept"
+head -n -1 <<<"$kept" | jq -e --arg flow "$outbound_flow" '.error.code == "flow_exists" and .error.flow_id == $flow' \
+  >/dev/null || fail "the refusal did not name the office's own outbound flow: $kept"
+api_call PUT /organisation/outbound-flow '{"flow_id": null}' >/dev/null
+made="$(token_call "$outbound_token" POST "$outbound_path" '{}')"
+[ "$(tail -n 1 <<<"$made")" = 201 ] || fail "the default outbound flow was not made: $made"
+default_outbound="$(head -n -1 <<<"$made" | jq -r .flow_id)"
+api_call GET /organisation/outbound-flow | jq -e --arg flow "$default_outbound" '.flow_id == $flow' >/dev/null ||
+  fail "the default outbound flow is not the office's outbound flow: $(api_call GET /organisation/outbound-flow)"
+api_call GET "/flows/$default_outbound" |
+  jq -e '[.draft.nodes[].block | select(.type == "dial_out")] | length == 1 and
+    (.[0].every_outbound_trunk == true) and (.[0].trunks == [])' >/dev/null ||
+  fail "the default outbound flow names a trunk: $(api_call GET "/flows/$default_outbound")"
+mkdir -p "$work/default-outbound-carrier"
+rm -f "$work"/default-outbound-carrier/carrier_uas_*_messages.log
+cp "$here/carrier_uas.xml" "$work/default-outbound-carrier/carrier_uas.xml"
+# `-m 10` for the reason the first call out gives: siphon-sip probes a gateway with an OPTIONS on this port.
+# The scenarios are mounted because carrier_uas.xml plays /scenarios/voicemail.pcap: without it SIPp exits
+# at start-up and nothing answers on this port.
+default_outbound_carrier="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" --volume "$work/default-outbound-carrier:/carrier" --workdir /carrier \
+  "$sipp_image" -sf /carrier/carrier_uas.xml \
+  -i "$stack_address" -p 5090 -mi "$stack_address" -mp 6090 -m 10 -timeout 120s -trace_msg)"
+call_id="e2e-default-outbound-$run@example.invalid"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_out_nat_uac.xml \
+  -i "$stack_address" -p 5075 -mi "$stack_address" -mp 6075 \
+  -s +15550188 -cid_str "$call_id" -key caller_extension 201 \
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$default_outbound_carrier" 2>&1 | tail -n 40 >&2 || true
+  docker rm --force "$default_outbound_carrier" >/dev/null 2>&1 || true
+  fail "the call out through the default outbound flow did not complete"
+fi
+docker rm --force "$default_outbound_carrier" >/dev/null 2>&1 || true
+default_outbound_received="$(cat "$work"/default-outbound-carrier/carrier_uas_*_messages.log 2>/dev/null | tr -d '\r' || true)"
+grep -qE '^INVITE sip:\+15550188@' <<<"$default_outbound_received" ||
+  fail "the carrier never received the call out through the default outbound flow: $default_outbound_received"
+call_record "$call_id" | jq -e --arg flow "$default_outbound" '.flow_id == $flow' >/dev/null ||
+  fail "the call out did not run the default outbound flow: $(call_record "$call_id")"
+# Back to the office's own flow for the scenarios that follow, and the made one removed.
+api_call PUT /organisation/outbound-flow "$(jq -cn --arg flow "$outbound_flow" '{flow_id: $flow}')" >/dev/null
+api_call DELETE "/flows/$default_outbound" >/dev/null
+printf '   (the office kept its own flow; the one made with the token placed the call over the loopback carrier)\n'
 
 fi
 if step 2 "a phone dialling a short number that is nobody's extension is refused 404 and never sent to the carrier"; then

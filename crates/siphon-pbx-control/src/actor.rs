@@ -12356,6 +12356,7 @@ pub(crate) mod tests {
                     "carrier",
                     Block::DialOut(DialOut {
                         trunks: vec![TrunkId::from("carrier")],
+                        every_outbound_trunk: false,
                         number,
                         caller_id,
                         ring_secs: 30,
@@ -12386,6 +12387,7 @@ pub(crate) mod tests {
                     "carrier",
                     Block::DialOut(DialOut {
                         trunks: vec![TrunkId::from("carrier")],
+                        every_outbound_trunk: false,
                         number: NumberForm::AsDialled,
                         caller_id: CallerId::Trunk,
                         ring_secs: 20,

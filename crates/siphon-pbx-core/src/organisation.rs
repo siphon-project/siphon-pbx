@@ -9,6 +9,7 @@ use crate::audit::{self, Actor};
 use crate::db::Database;
 use crate::error::{Error, Result, parse_stored, to_stored};
 use crate::{FlowId, TenantId, clean_name};
+use tokio_postgres::GenericClient;
 
 /// An organisation's own settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +119,18 @@ pub async fn set_outbound_flow(
 ) -> Result<Option<FlowId>> {
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
+    let stored = set_outbound_flow_in(&transaction, by, tenant, flow).await?;
+    transaction.commit().await?;
+    Ok(stored)
+}
+
+/// [`set_outbound_flow`] inside a transaction the caller holds and commits.
+pub(crate) async fn set_outbound_flow_in(
+    transaction: &impl GenericClient,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    flow: Option<&FlowId>,
+) -> Result<Option<FlowId>> {
     // Only this organisation's own flow. The foreign key alone would take anybody's, and an outbound
     // flow belonging to another organisation would place these calls through their trunks.
     let updated = transaction
@@ -146,14 +159,13 @@ pub async fn set_outbound_flow(
         return Err(Error::NotFound("flow"));
     }
     audit::record(
-        &transaction,
+        transaction,
         Some(tenant),
         by,
         "organisation.outbound_flow_set",
         stored.as_ref().map_or("none", FlowId::as_str),
     )
     .await?;
-    transaction.commit().await?;
     Ok(stored)
 }
 

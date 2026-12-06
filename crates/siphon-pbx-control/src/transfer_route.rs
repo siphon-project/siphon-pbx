@@ -370,6 +370,7 @@ mod tests {
     fn dial_out(caller_id: CallerId) -> Block {
         Block::DialOut(DialOut {
             trunks: vec![TrunkId::from("main")],
+            every_outbound_trunk: false,
             number: NumberForm::AsDialled,
             caller_id,
             ring_secs: 30,
@@ -408,6 +409,55 @@ mod tests {
                 ring_secs: 30,
             }
         );
+    }
+
+    /// The default outbound flow a provisioning system gives an organisation names no trunk: a transfer
+    /// through it leaves over the organisation's outbound trunks as the call's directory has them, in
+    /// their order, and with none it is refused rather than placed nowhere.
+    #[tokio::test]
+    async fn a_transfer_out_through_the_default_outbound_flow_takes_the_organisations_outbound_trunks()
+     {
+        let flow = Arc::new(siphon_pbx_core::default_outbound_flow::build(
+            &siphon_pbx_core::default_outbound_flow::DefaultOutboundFlow::default(),
+        ));
+        let with_trunks = directory()
+            .with_trunk("first")
+            .with_trunk("second")
+            .with_forwarding_trunk("first")
+            .with_forwarding_trunk("second");
+        assert_eq!(
+            route_a_transfer_out(
+                &NoOtherFlows,
+                &tenant(),
+                &flow,
+                &with_trunks,
+                "+15550199",
+                "+15550142",
+                at()
+            )
+            .await,
+            Routed::OutThroughTrunks {
+                trunks: vec![TrunkId::from("first"), TrunkId::from("second")],
+                number: "+15550199".to_owned(),
+                caller_id: CallerId::Trunk,
+                ring_secs: 30,
+            }
+        );
+        // The same flow while the organisation has no outbound trunk: not placed.
+        let Routed::NotPlaced { why } = route_a_transfer_out(
+            &NoOtherFlows,
+            &tenant(),
+            &flow,
+            &directory(),
+            "+15550199",
+            "+15550142",
+            at(),
+        )
+        .await
+        else {
+            panic!("a dial out with no outbound trunk must not place a transfer");
+        };
+        assert!(why.contains("ends the call"), "{why}");
     }
 
     /// The caller the flow is run for is the party that **stays**, so a flow that shows the caller's

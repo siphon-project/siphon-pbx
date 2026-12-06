@@ -89,6 +89,7 @@ export function blockTitle(block: Block, directory: Directory): string {
     case "queue":
       return directory.queues.find((queue) => queue.id === block.queue)?.name ?? "no queue";
     case "dial_out": {
+      if (block.every_outbound_trunk) return "every outbound trunk";
       const first = directory.trunks.find((trunk) => trunk.id === block.trunks[0]);
       if (!first) return "no trunk";
       return block.trunks.length > 1 ? `${first.name} +${block.trunks.length - 1}` : first.name;

@@ -339,8 +339,8 @@ pub const ROUTES: &[Route] = &[
     ),
     // Its numbers, which lead to its flows, and the default flow. A number or a block is added to the live
     // version of a flow the request names as a new published version, so `numbers:write` reaches no other part
-    // of a flow; applying the default flow writes one flow of a fixed shape, which is `flows:write`. No scope
-    // reads a flow's blocks: `flows:read` is not one an operator token has.
+    // of a flow; applying the default flow or the default outbound flow writes one flow of a fixed shape, which
+    // is `flows:write`. No scope reads a flow's blocks: `flows:read` is not one an operator token has.
     route("GET", "/operator/organisations/{id}/numbers", NUMBERS_READ),
     route(
         "PUT",
@@ -370,6 +370,12 @@ pub const ROUTES: &[Route] = &[
     route(
         "POST",
         "/operator/organisations/{id}/default-flow/replace",
+        FLOWS_WRITE,
+    ),
+    // The default outbound flow: one flow of a fixed shape again, made the organisation's outbound flow.
+    route(
+        "POST",
+        "/operator/organisations/{id}/default-outbound-flow",
         FLOWS_WRITE,
     ),
     // The numbers it owns, which a flow may claim only from, so `numbers:write` can make a number claimable

@@ -207,8 +207,8 @@ pub async fn load(
         } else {
             directory.with_trunk(id.clone())
         };
-        // A call forwarded to a number outside goes out through the trunks that carry calls out, in name
-        // order: the first that takes it wins.
+        // A call forwarded to a number outside, or dialled out over every outbound trunk, goes out through
+        // the trunks that carry calls out, in name order: the first that takes it wins.
         if trunk.direction != trunks::Direction::Inbound {
             directory = directory.with_forwarding_trunk(id);
         }

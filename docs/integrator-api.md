@@ -79,7 +79,7 @@ A response to every route in this document carries `Cache-Control: no-store`.
 | `extensions:credentials` | Issuing, rotating and revoking the SIP credential of an extension. It opens the two credential routes and nothing else; it does not read or write extensions, so a system that provisions phones holds it **beside** `extensions:write`. |
 | `numbers:read` | `GET` of an organisation's numbers: every number, block of numbers and catch-all its live flows claim, and the flow each leads to; and `GET` of the numbers the organisation **owns**. |
 | `numbers:write` | Making an organisation the **owner** of a number or a block of numbers, and taking one away; and attaching a number or a block of numbers to one of the organisation's flows, and detaching it. Each attach or detach is a new published version of that flow. It reads and edits nothing else of a flow. |
-| `flows:write` | Applying the default flow to an organisation. It writes no other flow. |
+| `flows:write` | Applying the default flow and the default outbound flow to an organisation. It writes no other flow. |
 | `calls:web` | Asking for a [web-call token](#web-calls) for an organisation, and reading back what became of one. It costs the organisation calls, so no other scope implies it. The organisation's limits on web calls are read with `organisations:read` and set with `organisations:write`. |
 
 The scopes for organisations and the voice bot (`organisations:read`, `organisations:write`, `voice-bot:write`)
@@ -255,6 +255,65 @@ while it has exactly one, and the deployment's bot while it has none; so an orga
 409 `organisation_bots_not_allowed` while the operator lets organisations use only its own bot; 409 `conflict` when
 the organisation already has a bot of another name, and on a delete while a draft or live flow names the bot. Every
 write is in the organisation's audit log as the operator, with the token's name.
+
+## Transfers from a voice bot
+
+Where an organisation's voice bot may hand a caller on. A bot asks for a transfer **by name**, to one of the
+organisation's transfer destinations, or **by number**, which the organisation must allow (`allow_any_number`,
+off by default). A transfer to a number, whether named directly or a destination's own number, is placed through
+the organisation's **default outbound flow**, so an organisation without one refuses it (`no_outbound_flow`): give
+it one with [`POST .../default-outbound-flow`](#post-operatororganisationsorganisationdefault-outbound-flow).
+
+**Letting a bot transfer to any number it names**, for a system that keeps the numbers itself and has the bot
+name them:
+
+1. `PUT .../transfer-destinations` with `"allow_any_number": true` (scope `organisations:write`);
+2. `POST .../default-outbound-flow` with `{}` (scope `flows:write`), treating 409 `flow_exists` as done.
+
+### `GET /operator/organisations/{organisation}/transfer-destinations`
+
+Scope `organisations:read`. The organisation's transfer settings:
+
+```json
+{
+  "destinations": [
+    {
+      "name": "sales",
+      "description": "Questions about an order",
+      "target": { "number": "+15550100" },
+      "modes": ["cold"]
+    }
+  ],
+  "allow_any_number": true,
+  "any_number_permitted": true,
+  "hold_prompt": null
+}
+```
+
+- `destinations`: in the order a bot is told them. `name` is what the bot names (lowercase letters, digits, `-`
+  and `_`, unique), `description` what it is told the destination is for, `target` where the call goes and never
+  sent to a bot (`{"extension": "201"}`, `{"number": "+15550100"}`, `{"ring_group": ["201", "202"]}` or
+  `{"queue": "<queue id>"}`), and `modes` how it may be reached (`cold`, `warm`, `refer`).
+- `allow_any_number`: whether the organisation lets its bot transfer to a number it names.
+- `any_number_permitted`: whether the operator lets organisations allow that. While it is `false`,
+  `allow_any_number` is treated as off and cannot be turned on.
+- `hold_prompt`: the organisation's prompt a caller hears while the bot consults a destination; `null` is silence.
+
+### `PUT /operator/organisations/{organisation}/transfer-destinations`
+
+Scope `organisations:write`. **Replaces the whole settings** with the body: `destinations` (required, `[]` for
+none), `allow_any_number` (default `false`) and `hold_prompt` (default `null`). A destination left out is removed
+and a field left out is reset, so send everything the organisation should keep. Answers 200 with the settings as
+`GET` reads them.
+
+- 409 `any_number_not_allowed`: `allow_any_number` is `true` while the operator does not permit it. Nothing is
+  written.
+- 409 `conflict`: the body leaves out a destination one of the organisation's flows still names.
+- 422 `invalid`: a destination does not hold up, for instance an extension or queue the organisation does not
+  have, or a ring of several extensions in `warm` mode.
+
+The write is in the organisation's audit log as the operator (`transfer-destinations.replaced`), naming each
+destination and its modes but never a target's number.
 
 ## Extensions and their SIP credentials
 
@@ -662,13 +721,48 @@ so it applies with that setting on or off.
 
 Two requests at once leave one flow: the second is answered 409 `flow_exists`.
 
+### `POST /operator/organisations/{organisation}/default-outbound-flow`
+
+Scope `flows:write`. **Give the organisation a default outbound flow:** an outbound flow named `Calls going out`
+whose one step dials the number out over **every trunk of the organisation that carries calls out** (direction
+`outbound` or `both`), tried in name order, as the trunks are when each call is placed. It is published and made
+the organisation's default outbound flow in one transaction. This is the flow a voice bot's transfer to a number
+and a bot's callback are placed through.
+
+**It names no trunk**, so trunks can be added, replaced and deleted without touching it. With no outbound trunk
+yet it is still made, and a call through it takes no route until one is added.
+
+The body chooses what the carrier is sent; `{}` takes both defaults:
+
+| Field | Default | |
+| --- | --- | --- |
+| `number` | `{"form": "e164"}` | The form the number is sent in: `e164`, `national_dialling` (needs the organisation's dialling plan), `as_dialled`, or `{"form": "digits", "strip_prefix": "...", "prepend": "..."}`. |
+| `caller_id` | `{"from": "trunk"}` | What the far end is told the call is from: `trunk` (the trunk's own identity, which a carrier always accepts), `{"from": "fixed", "number": "+..."}`, `caller` or `withheld`. |
+
+```json
+{ "flow_id": "2f4a6c8e-1b3d-4e5f-8a7b-9c0d1e2f3a4b", "flow_name": "Calls going out" }
+```
+
+- **201** and the answer: the flow was created, published and set as the default outbound flow.
+- 403 `missing_scope`: the token lacks `flows:write`.
+- 404 `not_found`: no such organisation.
+- 409 `flow_exists`: the organisation **already has a default outbound flow**, which it keeps, or has a flow named
+  `Calls going out` that is not its default (its administrator unset it, and this does not undo that). The answer
+  carries the flow's id as `error.flow_id`; nothing is written. Treat it as done.
+- 422 `bad_request`: a field the route does not take, or a value of the wrong shape.
+- 422 `invalid`: the flow does not validate against the organisation, for instance a fixed caller id that is not a
+  number. Nothing is written.
+
+Two requests at once leave one flow: the second is answered 409 `flow_exists`.
+
 ### Effects of a write
 
 Every change to a flow is one published version, written in the organisation's audit log as the operator with the
 token's name, and a call that enters the flow afterwards enters that version; a call already in progress keeps the
 version it entered on. An attach or detach writes `flow.published` (`<flow> version <n>`) and
 `flow.number_attached`, `flow.number_detached`, `flow.number_range_attached` or `flow.number_range_detached`
-(`<number or from-to> on <flow>`); applying the default flow writes `flow.created` and `flow.published`. A request
+(`<number or from-to> on <flow>`); applying the default flow writes `flow.created` and `flow.published`, and
+applying the default outbound flow writes those and `organisation.outbound_flow_set`. A request
 that changed nothing (a 200, a 404) and a refused one write nothing in the organisation's log; a refusal for a
 missing scope is in the deployment's own log. What a number leads to is read by calls from the moment the request
 is answered: nothing is restarted.

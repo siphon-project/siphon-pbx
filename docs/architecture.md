@@ -2570,7 +2570,7 @@ the table does not name, and a route missing from it is closed to tokens.
 | `extensions:credentials` | `POST`/`DELETE …/{id}/extensions/{number}/credential`: a row's scope, and checked again in the write as a secret scope |
 | `numbers:read` | `GET …/{id}/owned-numbers` (`numbers::list`, the organisation's own list), and `GET …/{id}/numbers`: every number, block and catch-all of the live flows, read from `flow_numbers`, `flow_number_ranges` and `flow_catch_all` |
 | `numbers:write` | `POST …/{id}/owned-numbers` and `DELETE …/{id}/owned-numbers/{entry}` (`numbers::add` / `numbers::remove`, the functions behind `/trunks/numbers`), and `PUT`/`DELETE …/{id}/numbers/{number}` and `…/{id}/number-ranges/{from}-{to}`: `flows::amend_inbound`, one transaction that edits the flow's live version and publishes it through `publish_in` |
-| `flows:write` | `POST …/{id}/default-flow`: `new_organisation_flow::apply_to_existing`, the new-organisation flow made for one that exists |
+| `flows:write` | `POST …/{id}/default-flow`: `new_organisation_flow::apply_to_existing`, the new-organisation flow made for one that exists; `POST …/{id}/default-outbound-flow`: `default_outbound_flow::apply`, an outbound flow dialling out over every outbound trunk (`DialOut::every_outbound_trunk`, the directory's `forwarding_trunks`), published and set as `tenants.outbound_flow_id` unless one is set already |
 | no token, ever | the operator's own session and account, the other operators, the tokens themselves, `…/{id}/view`, the mail server, the brand, the transfer policy, the System view, the audit log, the captures |
 
 IMS routes take the organisations scopes: they are how the operator sets an organisation up, like its SIP

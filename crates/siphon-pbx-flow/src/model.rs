@@ -1183,8 +1183,14 @@ pub struct QueueBlock {
 #[serde(deny_unknown_fields)]
 pub struct DialOut {
     /// The trunks to try, in the order they are tried. The first that takes the call wins, so a
-    /// second is a fallback for a carrier that is down, not a second call.
+    /// second is a fallback for a carrier that is down, not a second call. Empty when
+    /// `every_outbound_trunk` is set.
     pub trunks: Vec<TrunkId>,
+    /// Try every trunk of the organisation that carries calls out, in name order, as the call's
+    /// directory holds them, instead of a list. Names no trunk, so a trunk can be replaced under it
+    /// without touching the flow.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub every_outbound_trunk: bool,
     /// The form the number goes out in, which is the carrier's choice rather than the caller's.
     pub number: NumberForm,
     /// What the far end is told the call is from.

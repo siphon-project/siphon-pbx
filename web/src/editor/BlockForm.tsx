@@ -1553,7 +1553,19 @@ function Settings({
       return (
         <>
           <Field label="Trunks" hint="Tried in order. A second one is a fallback for a carrier that is down, not a second call.">
-            {directory.trunks.length ? (
+            <SwitchRow
+              label="Every outbound trunk"
+              hint="The organisation's trunks that carry calls out, in name order, as they are when the call is placed."
+              on={block.every_outbound_trunk === true}
+              onChange={(on) =>
+                onChange(
+                  on
+                    ? { ...block, every_outbound_trunk: true, trunks: [] }
+                    : { ...block, every_outbound_trunk: undefined },
+                )
+              }
+            />
+            {block.every_outbound_trunk ? null : directory.trunks.length ? (
               <div className="stack-tight">
                 {directory.trunks.map((trunk) => (
                   <SwitchRow

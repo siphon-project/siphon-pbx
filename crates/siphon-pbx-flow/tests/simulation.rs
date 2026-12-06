@@ -4195,6 +4195,7 @@ fn a_flow_is_inbound_or_outbound_and_says_which() {
 fn dial_out_block() -> Block {
     Block::DialOut(DialOut {
         trunks: vec![TrunkId::from("carrier")],
+        every_outbound_trunk: false,
         number: NumberForm::E164,
         caller_id: CallerId::Trunk,
         ring_secs: 30,
@@ -4600,6 +4601,7 @@ fn without_a_dialling_plan_a_dial_out_still_sends_a_number_the_trunk_takes_as_di
             "out",
             Block::DialOut(DialOut {
                 trunks: vec![TrunkId::from("carrier")],
+                every_outbound_trunk: false,
                 number: NumberForm::AsDialled,
                 caller_id: CallerId::Trunk,
                 ring_secs: 30,
@@ -6488,6 +6490,7 @@ fn a_block_that_needs_the_engines_audio_takes_it_back_from_the_bot_first() {
         }),
         Block::DialOut(DialOut {
             trunks: vec![TrunkId::from("carrier")],
+            every_outbound_trunk: false,
             number: NumberForm::E164,
             caller_id: CallerId::Trunk,
             ring_secs: 30,
@@ -8865,6 +8868,7 @@ fn a_prepare_block_has_the_ports_ready_and_unavailable_and_names_its_bot() {
 fn dial_out_as_dialled(trunks: &[&str]) -> Block {
     Block::DialOut(DialOut {
         trunks: trunks.iter().map(|trunk| TrunkId::from(*trunk)).collect(),
+        every_outbound_trunk: false,
         number: NumberForm::AsDialled,
         caller_id: CallerId::Trunk,
         ring_secs: 30,
@@ -11089,4 +11093,140 @@ fn a_flow_with_a_translate_step_publishes_when_it_connects_somebody_and_is_refus
         validation.with_code(IssueCode::TranslatesNothing).count(),
         1
     );
+}
+
+// ── a dial out over every outbound trunk ────────────────────────────────────────────────────────
+
+/// A dial out that names no trunk and takes every trunk of the organisation that carries calls out.
+fn dial_out_every_outbound_trunk() -> Block {
+    Block::DialOut(DialOut {
+        trunks: Vec::new(),
+        every_outbound_trunk: true,
+        number: NumberForm::E164,
+        caller_id: CallerId::Trunk,
+        ring_secs: 30,
+    })
+}
+
+fn dialled_out_with(block: Block, directory: &StaticDirectory) -> Simulation {
+    let flow = Build::outbound()
+        .node("out", block)
+        .wire("in", port::NEXT, "out")
+        .finish_without_validating();
+    let scenario = Scenario {
+        outside: Some(OutsideAnswer::Answers { after_ms: 2_000 }),
+        ..dialling("0015550100")
+    };
+    run_with(Arc::new(flow), directory, &scenario)
+}
+
+#[test]
+fn every_outbound_trunk_offers_the_call_to_the_organisations_outbound_trunks_in_their_order() {
+    // The directory's outbound set is the organisation's trunks that carry calls out, in name order;
+    // "backup" is a trunk too, but only inbound, so it is not in that set.
+    let directory = with_trunk()
+        .with_forwarding_trunk("carrier")
+        .with_forwarding_trunk("link");
+    let simulation = dialled_out_with(dial_out_every_outbound_trunk(), &directory);
+    assert_eq!(
+        commanded_dial_out(&simulation),
+        Some((
+            vec![TrunkId::from("carrier"), TrunkId::from("link")],
+            "+15550100".to_owned()
+        ))
+    );
+    // The control: a dial out that lists its trunks is offered its own list, whatever the set holds.
+    let simulation = dialled_out_with(dial_out_block(), &directory);
+    assert_eq!(
+        commanded_dial_out(&simulation),
+        Some((vec![TrunkId::from("carrier")], "+15550100".to_owned()))
+    );
+}
+
+#[test]
+fn every_outbound_trunk_with_no_outbound_trunk_takes_no_route_and_places_nothing() {
+    let simulation = dialled_out_with(dial_out_every_outbound_trunk(), &with_trunk());
+    assert_eq!(
+        ended_at_node(&simulation),
+        format!("end:out:{}", port::NO_ROUTE)
+    );
+    assert_eq!(commanded_dial_out(&simulation), None);
+    // The control: the same block, once the organisation has a trunk that carries calls out, is placed.
+    let simulation = dialled_out_with(
+        dial_out_every_outbound_trunk(),
+        &with_trunk().with_forwarding_trunk("carrier"),
+    );
+    assert!(commanded_dial_out(&simulation).is_some());
+}
+
+#[test]
+fn every_outbound_trunk_names_no_trunk_so_a_trunk_can_be_replaced_under_it() {
+    assert!(dial_out_every_outbound_trunk().references().is_empty());
+    // The control: a listed trunk is a reference, which goes stale when that trunk is replaced.
+    assert_eq!(dial_out_block().references().len(), 1);
+}
+
+#[test]
+fn every_outbound_trunk_beside_a_list_is_refused_and_with_no_trunk_yet_only_warned() {
+    let flow = |block: Block| {
+        Build::outbound()
+            .node("out", block)
+            .wire("in", port::NEXT, "out")
+            .finish_without_validating()
+    };
+    let mut both = DialOut {
+        trunks: vec![TrunkId::from("carrier")],
+        every_outbound_trunk: true,
+        number: NumberForm::E164,
+        caller_id: CallerId::Trunk,
+        ring_secs: 30,
+    };
+    let validation = validate(
+        &flow(Block::DialOut(both.clone())),
+        &with_trunk().with_forwarding_trunk("carrier"),
+    );
+    assert!(
+        validation.issues.iter().any(|issue| issue.code
+            == IssueCode::TrunksBesideEveryOutboundTrunk
+            && issue.severity == Severity::Error),
+        "{:#?}",
+        validation.issues
+    );
+    // No outbound trunk yet: publishable, with a warning saying so.
+    let validation = validate(&flow(dial_out_every_outbound_trunk()), &with_trunk());
+    assert!(validation.is_publishable(), "{:#?}", validation.issues);
+    assert!(
+        validation
+            .issues
+            .iter()
+            .any(|issue| issue.code == IssueCode::NoOutboundTrunk
+                && issue.severity == Severity::Warning),
+        "{:#?}",
+        validation.issues
+    );
+    // The control: with an outbound trunk there is nothing to say, and the list alone is still fine.
+    let validation = validate(
+        &flow(dial_out_every_outbound_trunk()),
+        &with_trunk().with_forwarding_trunk("carrier"),
+    );
+    assert!(validation.issues.is_empty(), "{:#?}", validation.issues);
+    both.every_outbound_trunk = false;
+    let validation = validate(&flow(Block::DialOut(both)), &with_trunk());
+    assert!(validation.issues.is_empty(), "{:#?}", validation.issues);
+}
+
+#[test]
+fn every_outbound_trunk_is_written_only_when_set() {
+    let json = serde_json::to_value(dial_out_every_outbound_trunk()).expect("json");
+    assert_eq!(json["every_outbound_trunk"], true);
+    assert_eq!(json["trunks"], serde_json::json!([]));
+    // The control: a listed dial out is written exactly as before, so stored flows read the same.
+    let json = serde_json::to_value(dial_out_block()).expect("json");
+    assert!(json.get("every_outbound_trunk").is_none(), "{json}");
+    let read: Block = serde_json::from_value(serde_json::json!({
+        "type": "dial_out", "trunks": ["carrier"], "number": {"form": "e164"},
+        "caller_id": {"from": "trunk"}, "ring_secs": 30
+    }))
+    .expect("an older document reads");
+    assert_eq!(read, dial_out_block());
 }
