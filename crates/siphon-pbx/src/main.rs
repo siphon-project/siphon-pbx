@@ -759,8 +759,21 @@ async fn serve(
         .registration_token()
         .map_err(|error| format!("cannot load the registration token: {error}"))?
         .map(Arc::from);
-    if registration_token.is_some() {
-        tracing::info!("siphon-sip's internal routes are served");
+    // Those routes are served on the internal listener alone (never the main one, which the TLS proxy
+    // forwards and the stack publishes), so a token with no internal listener would leave siphon-sip
+    // polling a port that answers nothing it needs: refused now, naming the variable.
+    match (registration_token.is_some(), config.metrics_listen) {
+        (true, Some(address)) => {
+            tracing::info!(%address, "siphon-sip's internal routes are served on the internal listener");
+        }
+        (true, None) => {
+            return Err(format!(
+                "a registration token is configured but `metrics_listen` ({}) is not: siphon-sip's /internal routes are served \
+                 on that listener alone",
+                siphon_pbx_core::config::environment::METRICS_LISTEN
+            ));
+        }
+        (false, _) => {}
     }
     // The deployment's own voice runtime, where every voice bot this PBX runs is reached. Set by the voice
     // overlay and by nothing else, so a stack that did not deploy it behaves exactly as it did: no bot of

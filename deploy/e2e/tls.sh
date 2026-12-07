@@ -682,12 +682,17 @@ for host in office.test pbx.test; do
     esac
   done
 done
-# The positive control: the same route, asked of siphon-pbx directly from beside the proxy, is there and
-# refuses a request with no token. Without it a route that had been removed would pass the step above.
-direct="$(compose exec -T caddy sh -c 'wget -S -O /dev/null http://siphon-pbx:8080/internal/gateways 2>&1' || true)"
+# Nor on siphon-pbx's main listener, the one the proxy forwards to and a stack publishes on the host: the
+# routes are served on the internal listener alone.
+main="$(compose exec -T caddy sh -c 'wget -S -O /dev/null http://siphon-pbx:8080/internal/gateways 2>&1' || true)"
+grep -q 'HTTP/1.1 404' <<<"$main" ||
+  fail "siphon-pbx's main listener did not answer /internal/gateways 404: $main"
+# The positive control: the same route on the internal listener, asked from beside the proxy, is there and
+# refuses a request with no token. Without it a route that had been removed would pass both checks above.
+direct="$(compose exec -T caddy sh -c 'wget -S -O /dev/null http://siphon-pbx:9109/internal/gateways 2>&1' || true)"
 grep -q 'HTTP/1.1 401' <<<"$direct" ||
-  fail "siphon-pbx did not answer /internal/gateways 401 when asked directly, so the 404s prove nothing: $direct"
-printf '/internal is 404 through the proxy on both names, and 401 from siphon-pbx directly\n'
+  fail "siphon-pbx's internal listener did not answer /internal/gateways 401, so the 404s prove nothing: $direct"
+printf '/internal is 404 through the proxy and on the main listener, and 401 on the internal listener\n'
 
 step "SIP over TLS reaches siphon-sip through the front: the SIP domain's certificate is issued on demand and a REGISTER is challenged"
 # A SIP domain that is deliberately not one of the organisation's web hostnames: nothing visits it over

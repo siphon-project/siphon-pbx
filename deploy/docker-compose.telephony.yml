@@ -292,7 +292,7 @@ services:
     environment:
       # The REGISTER script pushes registration state to siphon-pbx over the http extension, on
       # loopback in the shared namespace, authenticated with the shared token from the secrets volume.
-      SIPHON_PBX_INTERNAL_URL: http://${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:8080
+      SIPHON_PBX_INTERNAL_URL: http://${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:9109
       SIPHON_PBX_REGISTRATION_TOKEN_FILE: /secrets/registration_token
       # Where the script's own route listens, read by ./siphon-sip/http.yaml through the `${VAR}`
       # expansion siphon-http gained in 1.1.0 — so this address is set once and siphon-pbx's

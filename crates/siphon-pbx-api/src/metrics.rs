@@ -702,8 +702,9 @@ async fn healthy() -> &'static str {
 
 /// The internal listener: `/metrics` for Prometheus, `/healthz` for a container check, and
 /// `/tls/allowed` for the TLS proxy to ask before it issues a certificate (`certificates.rs`), and
-/// `/ws/allowed` for it to ask before it lets a browser's WebSocket upgrade through (`websocket_gate.rs`).
-/// None of it is published or proxied.
+/// `/ws/allowed` for it to ask before it lets a browser's WebSocket upgrade through (`websocket_gate.rs`),
+/// and, when the shared token is configured, siphon-sip's `/internal` routes (`internal_router`). None of it
+/// is published or proxied.
 ///
 /// In single-organisation mode there is no hostname to allow a certificate for, so `/tls/allowed` is not
 /// mounted and answers 404 as any unknown route does; `/ws/allowed` is, since the proxy in front of that
@@ -717,6 +718,12 @@ pub fn router(state: AppState) -> Router {
         router
     } else {
         router.route("/tls/allowed", get(crate::certificates::allowed))
+    };
+    // siphon-sip's routes, here and on no other listener. Mounted only when the shared token is configured.
+    let router = if state.registration_token.is_some() {
+        router.merge(crate::internal_router())
+    } else {
+        router
     };
     router
         .fallback(|| async { StatusCode::NOT_FOUND })

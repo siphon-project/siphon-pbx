@@ -13,6 +13,12 @@ All notable changes to siphon-pbx are documented here. The format follows
   telephony address, but they also answered on 443 through the proxy, behind only the shared token. The proxy now
   answers `/internal` and everything under it `404` on every name it serves. A deployment picks this up from its
   next proxy render, which the upgrade itself does.
+- **siphon-pbx serves `/internal` on its internal listener alone.** The main listener (8080), which the stack
+  publishes on the host, answered siphon-sip's routes too, so a server with no firewall in front exposed them
+  directly. They are now served only on the internal listener (`SIPHON_PBX_METRICS_LISTEN`, 9109, never
+  published), siphon-sip is rendered with that port, and 8080 answers them `404`. A stack with telephony now
+  refuses to start without the internal listener. Upgrading needs nothing: siphon-sip keeps its trunks
+  registered across the moment its next poll moves port.
 
 ## [1.0.7] - 2026-12-07
 

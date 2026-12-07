@@ -3254,10 +3254,10 @@ mod tests {
             tls_listen: "0.0.0.0:5061".to_owned(),
             ws_listen: "0.0.0.0:5080".to_owned(),
             registration_max_expires: DEFAULT_MAX_EXPIRES_SECS,
-            gateway_url: Some("http://127.0.0.1:8080/internal/gateways".to_owned()),
-            registrant_url: Some("http://127.0.0.1:8080/internal/registrants".to_owned()),
+            gateway_url: Some("http://127.0.0.1:9109/internal/gateways".to_owned()),
+            registrant_url: Some("http://127.0.0.1:9109/internal/registrants".to_owned()),
             registrant_lookup_url: Some(
-                "http://127.0.0.1:8080/internal/registrants/lookup?aor={aor}".to_owned(),
+                "http://127.0.0.1:9109/internal/registrants/lookup?aor={aor}".to_owned(),
             ),
             internal_auth_header: "Bearer test-token".to_owned(),
             sip_tls_proxy_cidrs: vec!["192.0.2.7/32".to_owned()],
@@ -3557,7 +3557,7 @@ mod tests {
         let source = &config["registrant"]["http"];
         assert_eq!(
             text(&source["url"]),
-            "http://127.0.0.1:8080/internal/registrants"
+            "http://127.0.0.1:9109/internal/registrants"
         );
         assert_eq!(text(&source["auth_header"]), "Bearer test-token");
         // A backstop rather than the mechanism: siphon-pbx asks for a re-read on every trunk write.
@@ -3753,7 +3753,7 @@ mod tests {
         assert_eq!(text(&gateway["backend"]), "http");
         assert_eq!(
             text(&gateway["http"]["url"]),
-            "http://127.0.0.1:8080/internal/gateways"
+            "http://127.0.0.1:9109/internal/gateways"
         );
         assert_eq!(text(&gateway["http"]["auth_header"]), "Bearer test-token");
         // What makes a trunk added in the UI work promptly is no longer this interval: siphon-pbx asks
@@ -5962,7 +5962,7 @@ mod tests {
             registrant_http_of(&on_node("node-a", store("redis://198.51.100.20:6379")));
         assert_eq!(
             text(&http["lookup_url"]),
-            "http://127.0.0.1:8080/internal/registrants/lookup?aor={aor}"
+            "http://127.0.0.1:9109/internal/registrants/lookup?aor={aor}"
         );
         // siphon-sip replaces the braces itself, so they must reach the file as written.
         assert!(
@@ -5973,7 +5973,7 @@ mod tests {
         assert_eq!(text(&http["auth_header"]), "Bearer test-token");
         assert_eq!(
             text(&http["url"]),
-            "http://127.0.0.1:8080/internal/registrants"
+            "http://127.0.0.1:9109/internal/registrants"
         );
     }
 

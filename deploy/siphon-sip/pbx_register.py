@@ -54,7 +54,7 @@ except ImportError:
 
 # siphon-pbx's own HTTP listener, reached over loopback in the shared network namespace, and the shared
 # token siphon-pbx requires on the ingest routes (created by init-secrets, mounted read-only).
-INTERNAL_URL = os.environ.get("SIPHON_PBX_INTERNAL_URL", "http://127.0.0.1:8080")
+INTERNAL_URL = os.environ.get("SIPHON_PBX_INTERNAL_URL", "http://127.0.0.1:9109")
 TOKEN_PATH = os.environ.get("SIPHON_PBX_REGISTRATION_TOKEN_FILE", "/secrets/registration_token")
 
 

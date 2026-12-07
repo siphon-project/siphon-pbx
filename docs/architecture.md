@@ -164,9 +164,11 @@ Every other package is answered `489 Bad Event`, with `Allow-Events` naming the 
   REGISTER script already uses, and refusing any request that carries a browser `Origin`. The trunk one
   hands over a password in the clear, which is what an outbound registration needs and what keeps the
   sealing in siphon-pbx, so its answer is never cached and neither the answer nor a password in it is ever
-  logged. siphon-sip asks on the telephony address, never through the TLS proxy, and the proxy answers
-  `/internal` and everything under it `404` on every name it serves (`caddy.rs`, rendered before the address
-  rules), so the shared token is not the only thing between these routes and the internet.
+  logged. They are served on siphon-pbx's internal listener alone (`SIPHON_PBX_METRICS_LISTEN`, 9109 on the
+  telephony address, published nowhere), which is where siphon-sip asks; the main listener, which the TLS
+  proxy forwards and a stack publishes on the host, answers `/internal` and everything under it `404`, and so
+  does the proxy itself on every name it serves (`caddy.rs`, rendered before the address rules). The shared
+  token is not the only thing between these routes and the internet.
 - **A trunk may have an outbound proxy** (`proxy`, a SIP URI such as `sip:sbc.example.com:5060;transport=udp`,
   `sips:` meaning TLS), for a carrier whose registrar domain has no DNS record and whose requests must reach
   its SBC. The trunk's host stays the registrar and address-of-record domain: a REGISTER's Request-URI is the
