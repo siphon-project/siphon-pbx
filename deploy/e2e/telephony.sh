@@ -9327,6 +9327,47 @@ jq -e --arg call "$call_id" '(.legs | length) == 1
   fail "the bridged phone's leg was kept as $(jq -c .legs <<<"$record")"
 
 fi
+if step 1 "a caller who hangs up while the phone rings after a prompt ends the call at the ring, not down its unavailable port"; then
+# When the caller leaves, siphon-sip cancels the phones and reports the dial's end as `DialFailed` with
+# `cause: caller_hangup`, just before the call's own `StasisEnd`. Read as an ordinary failure, that took the
+# ring's unavailable port, so the trace (and the CDR built from it) showed the call going on to whatever
+# was drawn there — on a live office flow, a voicemail the caller never reached.
+#
+# The flow from the step above routes `unavailable` to "bye", so the wrong path is visible as a trace entry
+# leaving "reception" and an outcome at "bye". The phone's scenario is the positive control: it fails
+# unless it was rung and then CANCELled, so a call that never reached the ring cannot pass.
+cp "$here/invite_prompt_then_hangs_up_ringing_uac.xml" "$work/scenarios/invite_prompt_then_hangs_up_ringing_uac.xml"
+phone_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_rings_on_uas.xml \
+  -i "$stack_address" -p 5081 -mi "$stack_address" -mp 6340 \
+  -m 1 -timeout 120s)"
+call_id="e2e-prompt-ring-gave-up-$run@example.invalid"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_prompt_then_hangs_up_ringing_uac.xml \
+  -i "$stack_address" -p 5086 -mi "$stack_address" -mp 6344 \
+  -s +15550112 -cid_str "$call_id" \
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$phone_container" 2>&1 | tail -n 40 >&2
+  docker rm --force "$phone_container" >/dev/null 2>&1 || true
+  fail "a caller who hung up while the phone rang after a prompt did not get the BYE answered"
+fi
+phone_passed "$phone_container" "rung after a prompt and CANCELled when the caller hung up"
+docker rm --force "$phone_container" >/dev/null 2>&1 || true
+record="$(call_record "$call_id")"
+jq -e --arg flow "$prompt_ring_flow" '.flow_id == $flow
+  and .outcome.outcome == "caller_hung_up" and .outcome.node == "reception"
+  and .ended_by == "caller"
+  and (.trace | any(.node == "reception" and .step == "left") | not)
+  and (.trace | any(.node == "bye") | not)' <<<"$record" >/dev/null ||
+  fail "a caller who hung up during the ring was kept as having left the ring: $(jq -c '{outcome, ended_by, trace}' <<<"$record")"
+jq -e '(.legs | length) == 1 and .legs[0].extension_number == "202"
+  and .legs[0].outcome == "cancelled"' <<<"$record" >/dev/null ||
+  fail "the phone's leg was not kept as cancelled when the caller hung up: $(jq -c .legs <<<"$record")"
+
+fi
 if step 1 "a busy lamp: one phone watches another, and is told it ringing, talking and idle again"; then
 # The feature's whole claim, against the real stack: a phone subscribes to the `dialog` event package for
 # an extension that is not its own, and the states siphon-sip observes on that extension's own leg reach

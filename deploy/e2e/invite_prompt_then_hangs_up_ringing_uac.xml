@@ -1,0 +1,92 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  A caller the flow answers for a prompt and then rings a phone for, who gives up while the phone is
+  still ringing.
+
+    INVITE -> (100/180) -> 200 (the engine's answer, so the caller is anchored)
+           -> ACK -> [the prompt plays, then the phone rings and the caller hears ringback]
+           -> BYE -> 200
+
+  The pause is long enough for the prompt (well under a second), the media settle in front of it and the
+  phone's INVITE, and far shorter than the flow's 20-second ring. The phone's own scenario
+  (phone_rings_on_uas.xml) is what proves the ring was under way: it fails unless it was rung and then
+  CANCELled.
+
+    -s <number>    the dialled number, the Request-URI's user part
+    -cid_str <id>  the Call-ID, so the test can look the call and its legs up afterwards
+-->
+<scenario name="A caller answered for a prompt who hangs up while the phone rings">
+
+  <send retrans="500">
+    <![CDATA[
+
+INVITE sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: "Test Caller" <sip:+15550142@caller-side.invalid>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>
+Call-ID: [call_id]
+CSeq: 1 INVITE
+Contact: <sip:+15550142@[local_ip]:[local_port];transport=[transport]>
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=caller 53655765 2353687637 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0
+a=rtpmap:0 PCMU/8000
+]]>
+  </send>
+
+  <recv response="100" optional="true" />
+  <recv response="180" optional="true" />
+
+  <recv response="200" rtd="true" rrs="true">
+    <action>
+      <ereg regexp="m=audio" search_in="body" check_it="true" assign_to="anchored_answer" />
+      <log message="answered and anchored for the prompt: [$anchored_answer]" />
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+ACK sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+[last_Via:]
+From: "Test Caller" <sip:+15550142@caller-side.invalid>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 1 ACK
+Max-Forwards: 70
+Content-Length: 0
+
+]]>
+  </send>
+
+  <!-- The prompt plays and the phone starts ringing; the caller gives up before anyone answers. -->
+  <pause milliseconds="5000" />
+
+  <send retrans="500">
+    <![CDATA[
+
+BYE sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: "Test Caller" <sip:+15550142@caller-side.invalid>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 2 BYE
+Max-Forwards: 70
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv response="200" />
+
+</scenario>
