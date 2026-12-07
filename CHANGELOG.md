@@ -6,6 +6,8 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.7] - 2026-12-07
+
 ### Added
 
 - **Every call gets one call detail record, which can be sent, pulled and read in the console.** When a call
@@ -65,6 +67,11 @@ All notable changes to siphon-pbx are documented here. The format follows
   ends at the ring, recorded as the caller hanging up there.
 - **The hangup cause reads as words.** The call log and the call records page now say, for example, "Hung up (BYE)"
   or "Rejected (486 Busy Here)" instead of a bare code and siphon-sip's reason word ("no SIP code bye").
+
+### Security
+
+- **`serde_json` 1.0.157**, for RUSTSEC-2026-0650 (parsing untrusted JSON into a `Value` could overflow the
+  stack) and RUSTSEC-2026-0649 (a `RawValue` deserialized from a map skipped validation).
 
 ## [1.0.6] - 2026-12-06
 
