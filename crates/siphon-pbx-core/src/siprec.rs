@@ -184,6 +184,32 @@ pub async fn refusal_of(
     Ok((!listed).then_some(Refusal::SourceNotListed))
 }
 
+/// The recording source networks siphon-sip's abuse controls exempt, as CIDRs, for rendering into
+/// `security.trusted_cidrs` beside the trunk networks.
+///
+/// A recording client (an SBC) sends sessions and keep-alives from one address, which a per-source rate
+/// limit counts and bans for ten minutes, silently dropping every recording. The exemption holds for the
+/// whole machine, so only the networks of organisations that are enabled and have SIPREC on count, and of
+/// those only the ones a trunk network would be exempted at: narrow ones, or ones within a network the
+/// operator approved (`carrier_networks`).
+pub async fn exempt_networks(database: &Database) -> Result<Vec<String>> {
+    let connection = database.get().await?;
+    let rows = connection
+        .query(
+            "SELECT DISTINCT tenant_siprec_sources.network::text
+             FROM tenant_siprec_sources
+             JOIN tenant_siprec ON tenant_siprec.tenant_id = tenant_siprec_sources.tenant_id
+             JOIN tenants ON tenants.id = tenant_siprec_sources.tenant_id
+             WHERE tenant_siprec.enabled AND tenants.disabled_at IS NULL
+             ORDER BY 1",
+            &[],
+        )
+        .await?;
+    drop(connection);
+    crate::carrier_networks::exempt_only(database, rows.iter().map(|row| row.get(0)).collect())
+        .await
+}
+
 /// An organisation that owns a number a participant carries, with the number that selected it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NumberMatch {

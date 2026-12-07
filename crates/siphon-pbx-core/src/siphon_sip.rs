@@ -5345,6 +5345,47 @@ mod tests {
     }
 
     #[test]
+    fn a_recording_clients_network_is_exempt_and_a_wide_or_unrelated_one_is_not() {
+        // What init-telephony feeds the renderer: the trunk networks, then the recording sources that
+        // the carrier rule keeps (here with no operator approval). The wide one never reaches the
+        // file, and an address nobody configured is no more exempt than before.
+        let kept: Vec<String> = [
+            "192.0.2.64/28",
+            "2001:db8:5::/48",
+            "203.0.0.0/16",
+            "2001:db8::/32",
+        ]
+        .into_iter()
+        .filter(|text| {
+            crate::trunks::SourceNetwork::parse(text)
+                .is_ok_and(|network| crate::carrier_networks::exempt(&network, &[]))
+        })
+        .map(str::to_owned)
+        .collect();
+        let mut telephony = telephony_with_trunk_networks();
+        telephony.trunk_networks.extend(kept);
+        let config = parse(&telephony);
+        let exempt = trusted_cidrs(&config);
+        for kept in ["192.0.2.64/28", "2001:db8:5::/48"] {
+            assert!(
+                exempt.contains(&kept),
+                "{kept} is a recording source: {exempt:?}"
+            );
+        }
+        for refused in [
+            "203.0.0.0/16",
+            "2001:db8::/32",
+            "192.0.2.65/32",
+            "203.0.113.50/32",
+        ] {
+            assert!(
+                !exempt.contains(&refused),
+                "{refused} must not be exempt: {exempt:?}"
+            );
+        }
+    }
+
+    #[test]
     fn only_the_fronting_proxy_is_exempt_from_the_abuse_controls() {
         // Not the private address space it happens to sit in. The proxy still holds a connection slot
         // per inbound connection while its PROXY header is read, so it keeps the exemption; nothing
