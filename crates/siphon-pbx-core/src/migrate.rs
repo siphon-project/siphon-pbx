@@ -1384,6 +1384,13 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 157,
         sql: include_str!("../migrations/0158_arnacon.sql"),
     },
+    // Expanding: a new table an older release does not read.
+    Migration {
+        version: 159,
+        name: "app_identity_changes",
+        compatible_from: 158,
+        sql: include_str!("../migrations/0159_app_identity_changes.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

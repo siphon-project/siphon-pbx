@@ -17,6 +17,7 @@ pub mod api_tokens;
 pub mod apply_directory;
 pub mod arnacon;
 pub mod arnacon_config;
+pub mod arnacon_wrapper;
 pub mod audit;
 pub mod base64_standard;
 pub mod base64url;

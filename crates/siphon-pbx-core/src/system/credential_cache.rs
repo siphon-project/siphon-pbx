@@ -21,6 +21,18 @@
 //! sent again on the next pass, with anything that changed meanwhile. A node that has never flushed (this
 //! process just started) or that fell behind changes old enough to have been pruned drops siphon-sip's whole
 //! cache, because it can no longer say what changed.
+//!
+//! # Arnacon app identities that were withdrawn end their sessions here too
+//!
+//! The same records name the app identities whose binding went ([`credential_changes`]), and a pass asks
+//! this node's siphon-sip to end their app sessions (`POST /admin/app_clients/revoke`), after the
+//! credentials. A siphon-sip with no app listener (404) holds none, which is not a failure.
+//!
+//! A node that cannot say what changed (it just started, or fell behind pruned changes) cannot name those
+//! identities, and there is no "end every session" to fall back on. It does not need one: siphon-sip
+//! rechecks an identity with siphon-pbx before every call it places, which refuses one no longer bound
+//! and closes its channel, and no session outlives `max_session_ms` (12 hours as rendered). So what such a
+//! node misses is bounded to a session that places no call, and lasts no longer than that.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -144,7 +156,7 @@ pub async fn sync_once(database: &Database, admin: &SipAdmin, flushed: Flushed) 
             );
         }
     };
-    if pending.complete && pending.changes.is_empty() {
+    if pending.complete && pending.changes.is_empty() && pending.app_identities.is_empty() {
         // Generations with no change in them (a write for an organisation with no SIP domain) still move
         // the place, so the next pass does not read them again.
         let pass = if flushed.0 == Some(pending.generation) {
@@ -199,7 +211,37 @@ pub async fn sync_once(database: &Database, admin: &SipAdmin, flushed: Flushed) 
             }
         }
     }
+    // Last, so a failure above retries them with the rest. Each is idempotent: ending the sessions of an
+    // identity that has none is `{closed: 0}`.
+    for identity in withdrawn_app_identities(&pending) {
+        match admin.revoke_app_client(identity).await {
+            Ok(closed) => {
+                tracing::info!(%identity, closed, "ended the app sessions of a withdrawn Arnacon identity");
+            }
+            Err(SipAdminError::NoAppListener { detail }) => {
+                tracing::debug!(%identity, %detail, "no app listener here, so no app session of a withdrawn identity to end");
+            }
+            Err(error) => {
+                return (
+                    flushed,
+                    Pass::Failed {
+                        reason: format!("ending the app sessions of {identity}: {error}"),
+                        through: Some(pending.generation),
+                    },
+                );
+            }
+        }
+    }
     (Flushed(Some(pending.generation)), Pass::Flushed(dropped))
+}
+
+/// The app identities withdrawn in `pending`, whose sessions every node ends on its own siphon-sip. Empty for
+/// a pass that cannot say what changed: see the module documentation for what bounds that.
+pub fn withdrawn_app_identities(pending: &Pending) -> &[String] {
+    if !pending.complete {
+        return &[];
+    }
+    &pending.app_identities
 }
 
 /// The extensions whose registration was switched off in `pending`, by realm and number: the ones whose
@@ -314,7 +356,22 @@ mod tests {
             generation: 9,
             complete,
             changes,
+            app_identities: Vec::new(),
         }
+    }
+
+    #[test]
+    fn only_a_node_that_can_say_what_changed_names_app_identities_to_revoke() {
+        let mut with = pending(true, Vec::new());
+        with.app_identities = vec!["alice.example.global".to_owned(), "15550100".to_owned()];
+        assert_eq!(
+            withdrawn_app_identities(&with),
+            ["alice.example.global".to_owned(), "15550100".to_owned()]
+        );
+        // A node that cannot say what changed names none: it does not guess, and siphon-sip's per-call
+        // recheck and session cap bound what it misses.
+        with.complete = false;
+        assert!(withdrawn_app_identities(&with).is_empty());
     }
 
     #[test]
