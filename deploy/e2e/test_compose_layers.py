@@ -47,6 +47,7 @@ TLS_HOST = ["docker-compose.tls-host.yml"]
 VOICE_HOST = ["docker-compose.voice-host.yml"]
 TEAMS = ["docker-compose.teams.yml"]
 WHATSAPP = ["docker-compose.whatsapp.yml"]
+ARNACON = ["docker-compose.arnacon.yml"]
 CDR = ["docker-compose.cdr.yml"]
 KERNEL_FIREWALL = ["docker-compose.kernel-firewall.yml"]
 TURN = ["docker-compose.turn.yml"]
@@ -65,6 +66,8 @@ PUBLISHED = {
     "telephony+teams": BASE + TEAMS,
     "telephony+teams+tls": BASE + TEAMS + TLS,
     "telephony+tls+whatsapp": BASE + TLS + WHATSAPP,
+    "telephony+arnacon": BASE + ARNACON,
+    "telephony+arnacon+tls": BASE + ARNACON + TLS,
     "telephony+turn": BASE + TURN,
     "telephony+tls+turn": BASE + TLS + TURN,
     "telephony+tls+turn+turns": BASE + TLS + TURN + TURNS,
@@ -78,6 +81,7 @@ HOST_NAMESPACE = {
     "telephony+voice+tls+host": BASE + VOICE + TLS + HOST + TLS_HOST + VOICE_HOST,
     "telephony+teams+host": BASE + TEAMS + HOST,
     "telephony+tls+whatsapp+host": BASE + TLS + WHATSAPP + HOST + TLS_HOST,
+    "telephony+arnacon+tls+host": BASE + ARNACON + TLS + HOST + TLS_HOST,
     "telephony+turn+host": BASE + HOST + TURN + TURN_HOST,
     "telephony+tls+turn+turns+host": BASE + TLS + HOST + TLS_HOST + TURN + TURN_HOST + TURNS + TURNS_HOST,
     "telephony+tls+turns-only+host": BASE + TLS + HOST + TLS_HOST + TURNS_ONLY + TURNS_ONLY_HOST,
@@ -107,6 +111,9 @@ LAYER_ENVIRONMENT = {
     "SIPHON_PBX_TEAMS_SBC_FQDN": "sbc.example.com",
     "SIPHON_PBX_TEAMS_CERTIFICATE_DIR": TEAMS_CERTIFICATE_DIR,
     "SIPHON_PBX_WHATSAPP_SIGNALLING_NETWORKS": "192.0.2.0/24,2001:db8::/32",
+    # The Arnacon layer's. siphon-pbx reads it from the base file in every shape, so it being set is also
+    # what shows init-telephony is told it only by that layer.
+    "SIPHON_PBX_ARNACON_DOMAIN": "apps.example.com",
 }
 
 HAVE_DOCKER = shutil.which("docker") is not None
@@ -748,6 +755,44 @@ class Layers(unittest.TestCase):
             project["services"]["init-telephony"]["environment"]["SIPHON_PBX_TEAMS_SBC_FQDN"],
             "sbc.example.com",
         )
+
+    def test_init_telephony_hears_of_arnacon_only_from_the_arnacon_layer(self):
+        # A siphon-sip without app_clients refuses a file carrying it, so the listener must stay out of every
+        # stack that did not ask for it, even with the domain set for siphon-pbx's line bindings.
+        for label, files in {**PUBLISHED, **HOST_NAMESPACE}.items():
+            environment = self.load(label, files)["services"]["init-telephony"]["environment"]
+            with self.subTest(layers=label):
+                if "arnacon" in label:
+                    self.assertEqual(environment["SIPHON_PBX_ARNACON_DOMAIN"], "apps.example.com")
+                else:
+                    self.assertNotIn("SIPHON_PBX_ARNACON_DOMAIN", environment)
+        # The listener binds every interface of the bridge, and the internal address in the host shape.
+        published = self.load("telephony+arnacon", BASE + ARNACON)["services"]["init-telephony"]
+        self.assertEqual(published["environment"]["SIPHON_PBX_ARNACON_LISTEN"], "")
+        host = self.load("telephony+arnacon+tls+host", BASE + ARNACON + TLS + HOST + TLS_HOST)
+        self.assertEqual(
+            host["services"]["init-telephony"]["environment"]["SIPHON_PBX_ARNACON_LISTEN"],
+            "127.0.0.1:9443",
+        )
+
+    def test_the_layer_refuses_to_load_without_its_domain(self):
+        status, _, stderr = config(BASE + ARNACON, {"SIPHON_PBX_ARNACON_DOMAIN": ""})
+        self.assertNotEqual(status, 0)
+        self.assertIn("SIPHON_PBX_ARNACON_DOMAIN", stderr)
+
+    def test_the_arnacon_listener_is_published_by_no_layer(self):
+        # Only the proxy reaches it. The control: the same layers publish the phones' port.
+        for label, files in {**PUBLISHED, **HOST_NAMESPACE}.items():
+            project = self.load(label, files)
+            published = [
+                port.get("target")
+                for service in project["services"].values()
+                for port in service.get("ports") or []
+            ]
+            with self.subTest(layers=label):
+                self.assertNotIn(9443, published)
+                if label in PUBLISHED:
+                    self.assertIn(5060, published)
 
     def test_the_websocket_hop_is_published_by_no_layer_and_bound_to_loopback_in_the_host_shape(self):
         # Only the TLS proxy reaches siphon-sip's WebSocket listener: across the bridge, or on the

@@ -100,6 +100,9 @@ services:
       # internal address and is reachable from nowhere else. Its port needs no moving (the proxy holds
       # none of it), which is why the proxy's upstream port is left alone in docker-compose.tls-host.yml.
       SIPHON_PBX_SIP_WS_LISTEN: ${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:5080
+      # The Arnacon app listener, the same shape again: only the proxy reaches it. Read only where the
+      # Arnacon layer names a domain; without it init-telephony renders no listener and this is unused.
+      SIPHON_PBX_ARNACON_LISTEN: ${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:9443
       # And the proxy reaches it over loopback, so that is the only address to exempt from the abuse
       # controls. Said outright, because reading it off the routing table here would name the machine's
       # own LAN instead.

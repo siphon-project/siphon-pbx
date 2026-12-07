@@ -39,14 +39,15 @@ use std::io::{ErrorKind, Write};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 
+use siphon_pbx_core::arnacon_config::ArnaconConfig;
 use siphon_pbx_core::branding::{DEFAULT_SIP_PRODUCT, check_sip_product};
 use siphon_pbx_core::config::{DEFAULT_CONTROL_APP, RedisConfig, TeamsConfig, WhatsAppConfig};
 use siphon_pbx_core::instances::NodeId;
 use siphon_pbx_core::logging::{LOG_FORMAT_VARIABLE, LogFormat};
 use siphon_pbx_core::siphon_sip::{
-    CdrCollector, CdrSettings, DIGEST_ALGORITHMS_VARIABLE, REDIS_CA_FILE_PREFIX, RegistrarStore,
-    TEAMS_CERTIFICATE_FILE, TEAMS_PRIVATE_KEY_FILE, TeamsSbc, Telephony, WhatsAppGateway,
-    parse_digest_algorithms, redis_ca_file_name, render,
+    ArnaconListener, CdrCollector, CdrSettings, DIGEST_ALGORITHMS_VARIABLE, REDIS_CA_FILE_PREFIX,
+    RegistrarStore, TEAMS_CERTIFICATE_FILE, TEAMS_PRIVATE_KEY_FILE, TeamsSbc, Telephony,
+    WhatsAppGateway, parse_digest_algorithms, redis_ca_file_name, render,
 };
 
 /// Where siphon-sip takes SIP, and serves the metrics the stack's Prometheus scrapes: every interface of
@@ -137,6 +138,17 @@ const CREDENTIALS_DATABASE: &str = "postgres:5432/siphon_pbx";
 const CREDENTIALS_DATABASE_VARIABLE: &str = "SIPHON_PBX_SIP_CREDENTIALS_DATABASE";
 /// The route siphon-sip polls for the carriers a call may go out through.
 const GATEWAY_PATH: &str = "/internal/gateways";
+/// Where siphon-sip's Arnacon app listener binds: every interface of the compose network, where the TLS
+/// proxy carries the app's HTTPS to it across the bridge and nothing publishes it. The proxy's upstream
+/// (`siphon_pbx_core::caddy::ARNACON_UPSTREAM_PORT`) is this port.
+const ARNACON_LISTEN: &str = "0.0.0.0:9443";
+/// What overrides it: the host's own namespace moves the bind address, as it does the WebSocket hop's.
+const ARNACON_LISTEN_VARIABLE: &str = "SIPHON_PBX_ARNACON_LISTEN";
+/// siphon-pbx's routes the listener asks, under the internal URL.
+const ARNACON_AUTH_PATH: &str = "/internal/arnacon/auth";
+const ARNACON_WAKE_PATH: &str = "/internal/arnacon/wake";
+/// The shared token those routes take, where siphon-sip's own container mounts the secrets volume.
+const SIPHON_SIP_REGISTRATION_TOKEN_FILE: &str = "/secrets/registration_token";
 /// The route siphon-sip polls for the trunks it registers to.
 const REGISTRANT_PATH: &str = "/internal/registrants";
 
@@ -443,7 +455,8 @@ pub enum Written {
 /// than one runs; it adds a SIP listener there unless SIP already binds it (see [`cluster_listen`]).
 /// `redis` names the Redis or Valkey siphon-sip keeps its registrar in, when not in memory (see
 /// [`registrar_store`]). `log_shipping` is how siphon-sip writes its log and whether it keeps call detail
-/// records (see [`LogShipping`]).
+/// records (see [`LogShipping`]). `arnacon` is the deployment as an Arnacon endpoint, which renders nothing
+/// unless it names a domain (see [`arnacon_listener`]).
 #[allow(clippy::too_many_arguments)]
 pub fn init(
     secrets: &Path,
@@ -459,12 +472,19 @@ pub fn init(
     node_id: &NodeId,
     teams: &TeamsConfig,
     whatsapp: &WhatsAppConfig,
+    arnacon: &ArnaconConfig,
     cluster_address: Option<IpAddr>,
     redis: &RedisConfig,
     log_shipping: &LogShipping,
 ) -> Result<Written, String> {
     // Best effort: an installation without the token serves no carriers and registers to no trunk.
     let internal_token = secret(secrets, "registration_token").ok();
+    let arnacon = arnacon_listener(
+        namespace,
+        arnacon,
+        internal_token.is_some(),
+        std::env::var(ARNACON_LISTEN_VARIABLE).ok(),
+    )?;
     let advertised_address = advertised_address.trim();
     if advertised_address.is_empty()
         || advertised_address
@@ -554,6 +574,7 @@ pub fn init(
             std::env::var(DIGEST_ALGORITHMS_VARIABLE).ok().as_deref(),
         )
         .map_err(|error| error.to_string())?,
+        arnacon,
     };
     let document = render(&telephony).map_err(|error| error.to_string())?;
     // Readable by its owner alone: it holds the control token, the engine secret and any Redis password
@@ -684,6 +705,40 @@ pub fn whatsapp_gateway(whatsapp: &WhatsAppConfig) -> Option<WhatsAppGateway> {
             .map(ToString::to_string)
             .collect(),
     })
+}
+
+/// siphon-sip's Arnacon app listener, when `arnacon` names a domain: `None` otherwise, which renders the file
+/// a PBX without it always had.
+///
+/// The listener asks siphon-pbx's internal routes with the shared token, so a deployment that names a
+/// domain but has no token cannot have one, and that is refused rather than rendered without the listener:
+/// an Arnacon endpoint whose apps silently could not connect would look configured and serve nothing.
+/// `listen` is `SIPHON_PBX_ARNACON_LISTEN`; unset or blank is every interface on port 9443.
+pub fn arnacon_listener(
+    namespace: &Namespace,
+    arnacon: &ArnaconConfig,
+    has_internal_token: bool,
+    listen: Option<String>,
+) -> Result<Option<ArnaconListener>, String> {
+    let Some(domain) = arnacon.domain() else {
+        return Ok(None);
+    };
+    if !has_internal_token {
+        return Err(
+            "SIPHON_PBX_ARNACON_DOMAIN is set, but there is no registration token for siphon-sip's Arnacon listener to ask siphon-pbx with; run init-secrets"
+                .to_owned(),
+        );
+    }
+    Ok(Some(ArnaconListener {
+        listen: listen
+            .map(|listen| listen.trim().to_owned())
+            .filter(|listen| !listen.is_empty())
+            .unwrap_or_else(|| ARNACON_LISTEN.to_owned()),
+        domain,
+        auth_url: format!("{}{ARNACON_AUTH_PATH}", namespace.internal_url),
+        wake_url: format!("{}{ARNACON_WAKE_PATH}", namespace.internal_url),
+        bearer_token_file: SIPHON_SIP_REGISTRATION_TOKEN_FILE.to_owned(),
+    }))
 }
 
 /// Where siphon-sip's credential backend reaches Postgres: `configured` when it names somewhere, checked,
@@ -1197,6 +1252,7 @@ mod tests {
                 &NodeId::default(),
                 &TeamsConfig::default(),
                 &WhatsAppConfig::default(),
+                &ArnaconConfig::default(),
                 None,
                 &RedisConfig::default(),
                 &LogShipping::default(),
@@ -1228,6 +1284,7 @@ mod tests {
             &NodeId::parse("node-a").expect("valid"),
             &TeamsConfig::default(),
             &WhatsAppConfig::default(),
+            &ArnaconConfig::default(),
             None,
             redis,
             &LogShipping::default(),
@@ -1412,6 +1469,7 @@ mod tests {
             &node,
             &TeamsConfig::default(),
             &WhatsAppConfig::default(),
+            &ArnaconConfig::default(),
             None,
             &RedisConfig::default(),
             &LogShipping::default(),
@@ -1474,6 +1532,7 @@ mod tests {
                 &NodeId::default(),
                 &TeamsConfig::default(),
                 &WhatsAppConfig::default(),
+                &ArnaconConfig::default(),
                 cluster,
                 &RedisConfig::default(),
                 &LogShipping::default(),
@@ -1503,6 +1562,112 @@ mod tests {
             .expect("render")
         );
         assert_ne!(with, without);
+    }
+
+    fn arnacon_domain() -> ArnaconConfig {
+        ArnaconConfig {
+            domain: Some("apps.example.com".to_owned()),
+        }
+    }
+
+    #[test]
+    fn an_arnacon_domain_renders_the_app_listener_asking_this_nodes_internal_routes() {
+        let namespace = Namespace::new("0.0.0.0", "127.0.0.1");
+        let listener = arnacon_listener(&namespace, &arnacon_domain(), true, None)
+            .expect("listener")
+            .expect("an Arnacon endpoint");
+        assert_eq!(
+            listener,
+            ArnaconListener {
+                listen: "0.0.0.0:9443".to_owned(),
+                domain: "apps.example.com".to_owned(),
+                auth_url: "http://127.0.0.1:8080/internal/arnacon/auth".to_owned(),
+                wake_url: "http://127.0.0.1:8080/internal/arnacon/wake".to_owned(),
+                bearer_token_file: "/secrets/registration_token".to_owned(),
+            }
+        );
+        // The proxy's upstream is the port the listener binds.
+        assert!(listener.listen.ends_with(&format!(
+            ":{}",
+            siphon_pbx_core::caddy::ARNACON_UPSTREAM_PORT
+        )));
+        // The host's own namespace moves the bind address; blank is unset.
+        let moved = arnacon_listener(
+            &namespace,
+            &arnacon_domain(),
+            true,
+            Some(" 127.0.0.1:9443 ".to_owned()),
+        )
+        .expect("listener")
+        .expect("an Arnacon endpoint");
+        assert_eq!(moved.listen, "127.0.0.1:9443");
+        let blank = arnacon_listener(&namespace, &arnacon_domain(), true, Some(" ".to_owned()))
+            .expect("listener")
+            .expect("an Arnacon endpoint");
+        assert_eq!(blank.listen, "0.0.0.0:9443");
+        // No domain, no listener, token or not.
+        assert_eq!(
+            arnacon_listener(&namespace, &ArnaconConfig::default(), true, None),
+            Ok(None)
+        );
+        assert_eq!(
+            arnacon_listener(&namespace, &ArnaconConfig::default(), false, None),
+            Ok(None)
+        );
+        // A domain with no token to ask with is refused, not rendered without its listener.
+        let refused =
+            arnacon_listener(&namespace, &arnacon_domain(), false, None).expect_err("no token");
+        assert!(refused.contains("init-secrets"), "{refused}");
+    }
+
+    /// Through `init`: a deployment without a domain writes exactly the file it always did, and one with a
+    /// domain writes that file plus the listener.
+    #[test]
+    fn an_arnacon_domain_reaches_the_rendered_file_only_when_one_is_configured() {
+        let render_with = |arnacon: &ArnaconConfig| {
+            let scratch = Scratch::new("arnacon").with_secrets().with_internal_token();
+            init(
+                &scratch.secrets(),
+                &scratch.config(),
+                &Namespace::new("0.0.0.0", "127.0.0.1"),
+                "192.0.2.10",
+                proxy_cidrs(),
+                Vec::new(),
+                None,
+                None,
+                false,
+                &NodeId::default(),
+                &TeamsConfig::default(),
+                &WhatsAppConfig::default(),
+                arnacon,
+                None,
+                &RedisConfig::default(),
+                &LogShipping::default(),
+            )
+            .map(|_| scratch.written())
+        };
+        let without = render_with(&ArnaconConfig::default()).expect("init");
+        assert!(!without.contains("app_clients"), "{without}");
+        let with = render_with(&arnacon_domain()).expect("init");
+        assert!(with.contains("app_clients"), "{with}");
+        assert!(
+            with.contains("http://127.0.0.1:8080/internal/arnacon/wake"),
+            "{with}"
+        );
+        // Only the listener differs: drop its top-level block and the two files are one.
+        let mut in_block = false;
+        let stripped: Vec<&str> = with
+            .lines()
+            .filter(|line| {
+                if line.starts_with("app_clients:") {
+                    in_block = true;
+                } else if !line.starts_with(' ') && !line.starts_with('-') {
+                    in_block = false;
+                }
+                !in_block
+            })
+            .collect();
+        assert_eq!(stripped, without.lines().collect::<Vec<_>>());
     }
 
     /// What a scratch with secrets and no registration token renders to, so a test that changes one
@@ -1552,6 +1717,7 @@ mod tests {
             log_format: siphon_pbx_core::logging::LogFormat::Pretty,
             cdr: None,
             digest_algorithms: DIGEST_ALGORITHMS.to_vec(),
+            arnacon: None,
         }
     }
 
@@ -1585,6 +1751,7 @@ mod tests {
             &NodeId::default(),
             &TeamsConfig::default(),
             &whatsapp,
+            &ArnaconConfig::default(),
             None,
             &RedisConfig::default(),
             &LogShipping::default(),
@@ -1630,6 +1797,7 @@ mod tests {
             &NodeId::default(),
             &teams_config(),
             &WhatsAppConfig::default(),
+            &ArnaconConfig::default(),
             None,
             &RedisConfig::default(),
             &LogShipping::default(),
@@ -1682,6 +1850,7 @@ mod tests {
             &NodeId::default(),
             &teams_config(),
             &WhatsAppConfig::default(),
+            &ArnaconConfig::default(),
             None,
             &RedisConfig::default(),
             &LogShipping::default(),
@@ -2015,6 +2184,7 @@ mod tests {
                 ..teams_config()
             },
             &WhatsAppConfig::default(),
+            &ArnaconConfig::default(),
             None,
             &RedisConfig::default(),
             &LogShipping::default(),
@@ -2045,6 +2215,7 @@ mod tests {
             &NodeId::default(),
             &TeamsConfig::default(),
             &WhatsAppConfig::default(),
+            &ArnaconConfig::default(),
             None,
             &RedisConfig::default(),
             &LogShipping::default(),
@@ -2079,6 +2250,7 @@ mod tests {
             &NodeId::default(),
             &TeamsConfig::default(),
             &WhatsAppConfig::default(),
+            &ArnaconConfig::default(),
             None,
             &RedisConfig::default(),
             &LogShipping::default(),
@@ -2121,6 +2293,7 @@ mod tests {
             &NodeId::default(),
             &TeamsConfig::default(),
             &WhatsAppConfig::default(),
+            &ArnaconConfig::default(),
             None,
             &RedisConfig::default(),
             &LogShipping::default(),
@@ -2162,6 +2335,7 @@ mod tests {
                 &NodeId::default(),
                 &TeamsConfig::default(),
                 &WhatsAppConfig::default(),
+                &ArnaconConfig::default(),
                 None,
                 &RedisConfig::default(),
                 &LogShipping::default(),
@@ -2336,6 +2510,7 @@ mod tests {
             &NodeId::default(),
             &TeamsConfig::default(),
             &WhatsAppConfig::default(),
+            &ArnaconConfig::default(),
             None,
             &RedisConfig::default(),
             log_shipping,
@@ -2437,6 +2612,7 @@ mod tests {
             &NodeId::default(),
             &TeamsConfig::default(),
             &WhatsAppConfig::default(),
+            &ArnaconConfig::default(),
             None,
             &RedisConfig::default(),
             &LogShipping::default(),
@@ -2472,6 +2648,7 @@ mod tests {
             &NodeId::default(),
             &TeamsConfig::default(),
             &WhatsAppConfig::default(),
+            &ArnaconConfig::default(),
             None,
             &RedisConfig::default(),
             &LogShipping::default(),
@@ -2502,6 +2679,7 @@ mod tests {
             &NodeId::default(),
             &TeamsConfig::default(),
             &WhatsAppConfig::default(),
+            &ArnaconConfig::default(),
             None,
             &RedisConfig::default(),
             &LogShipping::default(),
@@ -2631,6 +2809,7 @@ mod tests {
             &NodeId::default(),
             &TeamsConfig::default(),
             &WhatsAppConfig::default(),
+            &ArnaconConfig::default(),
             None,
             &RedisConfig::default(),
             &LogShipping::default(),
@@ -2714,6 +2893,7 @@ mod tests {
             &NodeId::default(),
             &TeamsConfig::default(),
             &WhatsAppConfig::default(),
+            &ArnaconConfig::default(),
             None,
             &RedisConfig::default(),
             &LogShipping::default(),
@@ -2993,6 +3173,7 @@ mod tests {
                 &NodeId::default(),
                 &TeamsConfig::default(),
                 &WhatsAppConfig::default(),
+                &ArnaconConfig::default(),
                 None,
                 &RedisConfig::default(),
                 &LogShipping::default(),
@@ -3014,6 +3195,7 @@ mod tests {
                 &NodeId::default(),
                 &TeamsConfig::default(),
                 &WhatsAppConfig::default(),
+                &ArnaconConfig::default(),
                 None,
                 &RedisConfig::default(),
                 &LogShipping::default(),
@@ -3037,6 +3219,7 @@ mod tests {
                 &NodeId::default(),
                 &TeamsConfig::default(),
                 &WhatsAppConfig::default(),
+                &ArnaconConfig::default(),
                 None,
                 &RedisConfig::default(),
                 &LogShipping::default(),
@@ -3059,6 +3242,7 @@ mod tests {
                 &NodeId::default(),
                 &TeamsConfig::default(),
                 &WhatsAppConfig::default(),
+                &ArnaconConfig::default(),
                 None,
                 &RedisConfig::default(),
                 &LogShipping::default(),
@@ -3092,6 +3276,7 @@ mod tests {
             &NodeId::default(),
             &TeamsConfig::default(),
             &WhatsAppConfig::default(),
+            &ArnaconConfig::default(),
             None,
             &RedisConfig::default(),
             &LogShipping::default(),
@@ -3120,6 +3305,7 @@ mod tests {
                     &NodeId::default(),
                     &TeamsConfig::default(),
                     &WhatsAppConfig::default(),
+                    &ArnaconConfig::default(),
                     None,
                     &RedisConfig::default(),
                     &LogShipping::default(),
@@ -3148,6 +3334,7 @@ mod tests {
             &NodeId::default(),
             &TeamsConfig::default(),
             &WhatsAppConfig::default(),
+            &ArnaconConfig::default(),
             None,
             &RedisConfig::default(),
             &LogShipping::default(),

@@ -37,6 +37,7 @@ fn proxy_at(directory: &Path, config: &Config) -> Result<Proxy, String> {
         issuer: config.certificate_issuer,
         master_key,
         turns_on_organisation_hosts: config.turn.tls,
+        arnacon_domain: config.arnacon.hostname(),
     })
 }
 
@@ -319,6 +320,7 @@ mod tests {
             issuer: CertificateIssuer::Acme,
             master_key: None,
             turns_on_organisation_hosts: false,
+            arnacon_domain: None,
         }
     }
 

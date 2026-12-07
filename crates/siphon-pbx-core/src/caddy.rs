@@ -205,6 +205,21 @@ impl CertificateIssuer {
     }
 }
 
+/// The port siphon-sip's Arnacon app listener serves plain HTTP on, which this proxy carries the Arnacon
+/// domain's HTTPS to. Never published: the proxy is its one client.
+pub const ARNACON_UPSTREAM_PORT: u16 = 9443;
+
+/// What this node's sites serve beyond what every node's do: `turns:` on organisation hosts, and the Arnacon
+/// app listener's domain. The default is neither, which renders exactly what a node without them always had.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NodeSites<'a> {
+    /// Serve `turns:` on every organisation's own host (`SIPHON_PBX_TURN_TLS`). See [`render_serving_turns`].
+    pub turns: bool,
+    /// The Arnacon app listener's domain, when this deployment is an Arnacon endpoint: every request for it
+    /// goes to siphon-sip's app listener on [`ARNACON_UPSTREAM_PORT`], and nothing else does.
+    pub arnacon: Option<&'a Hostname>,
+}
+
 /// The proxy's Caddyfile, for the proxy directory `directory`, enforcing `rules`, serving `wildcard` when
 /// the deployment has one, with the console served at `console` (which only the console-only list is
 /// rendered against), keeping certificates in `storage`, issuing them from `issuer`.
@@ -216,13 +231,22 @@ pub fn render(
     storage: CertificateStorage,
     issuer: CertificateIssuer,
 ) -> String {
-    render_serving_turns(directory, rules, wildcard, console, storage, issuer, false)
+    render_serving_turns(
+        directory,
+        rules,
+        wildcard,
+        console,
+        storage,
+        issuer,
+        NodeSites::default(),
+    )
 }
 
-/// [`render`] for a node that also serves `turns:` on every organisation's host (`SIPHON_PBX_TURN_TLS`). With `turns`
-/// set, a layer4 server owns 443: it terminates the TLS with the host's own certificate, hands a TURN stream to
+/// [`render`] for a node whose sites serve more ([`NodeSites`]). With `turns` set, a layer4 server owns 443
+/// (`SIPHON_PBX_TURN_TLS`): it terminates the TLS with the host's own certificate, hands a TURN stream to
 /// siphon-rtp, and sends everything else, with the client's address in a PROXY header, to the HTTPS site, which
-/// is then a plain HTTP one on loopback. Without it the render is exactly what it was.
+/// is then a plain HTTP one on loopback. With `arnacon` set, the site sends the Arnacon domain to siphon-sip's
+/// app listener. Without either the render is exactly what it was.
 pub fn render_serving_turns(
     directory: &ProxyDirectory,
     rules: &AddressRules,
@@ -230,8 +254,9 @@ pub fn render_serving_turns(
     console: &Hostname,
     storage: CertificateStorage,
     issuer: CertificateIssuer,
-    turns: bool,
+    node: NodeSites<'_>,
 ) -> String {
+    let turns = node.turns;
     let carries_credentials = wildcard.is_some() && issuer == CertificateIssuer::Acme;
     let mut out = String::new();
     out.push_str(HEADER);
@@ -255,15 +280,15 @@ pub fn render_serving_turns(
     out.push_str(LAYER4_CLOSE);
     out.push_str("}\n\n");
     if turns {
-        out.push_str(&turns_sites(rules, wildcard, console, issuer));
+        out.push_str(&turns_sites(rules, wildcard, console, issuer, node.arnacon));
         return out;
     }
     out.push_str(SITE_OPEN);
-    out.push_str(&site_body(rules, console));
+    out.push_str(&site_body(rules, console, node.arnacon));
     if let Some(wildcard) = wildcard {
         out.push('\n');
         out.push_str(&wildcard_site(wildcard, issuer));
-        out.push_str(&site_body(rules, console));
+        out.push_str(&site_body(rules, console, node.arnacon));
     }
     out
 }
@@ -271,12 +296,14 @@ pub fn render_serving_turns(
 /// What every HTTPS site does with a request once its certificate is settled, through to the site's closing
 /// brace: the refusals, the rate limit and the proxy to siphon-pbx. The on-demand site and the wildcard's
 /// share it, so a name served by either is refused, limited and proxied the same way.
-fn site_body(rules: &AddressRules, console: &Hostname) -> String {
+fn site_body(rules: &AddressRules, console: &Hostname, arnacon: Option<&Hostname>) -> String {
     let mut out = String::new();
+    let arnacon = arnacon.map(arnacon_site).unwrap_or_default();
     match rules.rate_limit {
         None => {
             out.push_str(SITE_INTERNAL_REFUSAL);
             out.push_str(&site_refusals(rules, console));
+            out.push_str(&arnacon);
             out.push_str(SITE_WEBSOCKET);
             out.push_str(SITE_PROXY);
         }
@@ -289,6 +316,7 @@ fn site_body(rules: &AddressRules, console: &Hostname) -> String {
             out.push_str(&indented(SITE_INTERNAL_REFUSAL));
             out.push_str(&indented(&site_refusals(rules, console)));
             out.push_str(&indented(&rate_limit_block(limit)));
+            out.push_str(&indented(&arnacon));
             out.push_str(&indented(SITE_WEBSOCKET));
             out.push_str(&indented(SITE_PROXY));
             out.push_str("\t}\n");
@@ -296,6 +324,17 @@ fn site_body(rules: &AddressRules, console: &Hostname) -> String {
     }
     out.push_str(SITE_CLOSE);
     out
+}
+
+/// The Arnacon domain's handler: every request for `domain` goes to siphon-sip's app listener, so none
+/// reaches the WebSocket's or siphon-pbx's handler. A `route`, written ahead of the WebSocket's own: Caddy runs
+/// `route`s in the order written but ahead of a bare `reverse_proxy`, so this is the first handler either
+/// way. After the refusals and the limit, which apply to an app as to anyone.
+fn arnacon_site(domain: &Hostname) -> String {
+    format!(
+        "\t# The Arnacon app listener's domain (SIPHON_PBX_ARNACON_DOMAIN): every request for it is siphon-sip's\n\t# app listener's, in plain HTTP on the stack's network, and nothing else goes there.\n\t@arnacon host {domain}\n\troute @arnacon {{\n\t\treverse_proxy siphon-pbx:{ARNACON_UPSTREAM_PORT}\n\t}}\n",
+        domain = domain.as_str()
+    )
 }
 
 /// The wildcard certificate's site, up to where it handles a request: its address, `*.<base>`, and its
@@ -561,12 +600,13 @@ fn turns_sites(
     wildcard: Option<&Wildcard>,
     console: &Hostname,
     issuer: CertificateIssuer,
+    arnacon: Option<&Hostname>,
 ) -> String {
     let mut out = String::new();
     out.push_str(&format!(
         "# The site every HTTP request on 443 is handled by: plain HTTP on loopback, reached through the layer4\n# server above, which writes the PROXY header that gives it the client's address.\nhttp://:{TURNS_HTTP_PORT} {{\n\tbind 127.0.0.1\n"
     ));
-    out.push_str(&site_body(rules, console));
+    out.push_str(&site_body(rules, console, arnacon));
     out.push_str(&format!(
         "\n# What layer4's certificates are issued by: a policy for any name, on demand, behind the same ask as ever.\n# Nothing connects to this site; it exists so the policy does.\nhttps://:{TURNS_ANCHOR_PORT} {{\n\tbind {TURNS_ANCHOR_BIND}\n\ttls {{\n\t\ton_demand\n\t}}\n\trespond 421\n}}\n"
     ));
@@ -772,10 +812,19 @@ pub async fn apply(
     storage: CertificateStorage,
     issuer: CertificateIssuer,
 ) -> Result<Written, ProxyError> {
-    apply_serving_turns(directory, rules, wildcard, console, storage, issuer, false).await
+    apply_serving_turns(
+        directory,
+        rules,
+        wildcard,
+        console,
+        storage,
+        issuer,
+        NodeSites::default(),
+    )
+    .await
 }
 
-/// [`apply`] for a node that also serves `turns:` on organisation hosts ([`render_serving_turns`]).
+/// [`apply`] for a node whose sites serve more ([`render_serving_turns`]).
 pub async fn apply_serving_turns(
     directory: &ProxyDirectory,
     rules: &AddressRules,
@@ -783,10 +832,9 @@ pub async fn apply_serving_turns(
     console: &Hostname,
     storage: CertificateStorage,
     issuer: CertificateIssuer,
-    turns: bool,
+    node: NodeSites<'_>,
 ) -> Result<Written, ProxyError> {
-    let rendered =
-        render_serving_turns(directory, rules, wildcard, console, storage, issuer, turns);
+    let rendered = render_serving_turns(directory, rules, wildcard, console, storage, issuer, node);
     let secrets = wildcard.map(Wildcard::secrets).unwrap_or_default();
     let socket = directory.admin_socket();
     if let Err(error) = load_carrying(&socket, &rendered, &secrets).await {
@@ -1139,7 +1187,10 @@ mod tests {
             &console(),
             CertificateStorage::FileSystem,
             CertificateIssuer::Acme,
-            turns,
+            NodeSites {
+                turns,
+                arnacon: None,
+            },
         )
     }
 
@@ -1149,6 +1200,65 @@ mod tests {
             .filter(|line| !line.trim_start().starts_with('#'))
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    fn render_arnacon(rules: &AddressRules, turns: bool, arnacon: Option<&Hostname>) -> String {
+        render_serving_turns(
+            &stack_directory(),
+            rules,
+            None,
+            &console(),
+            CertificateStorage::FileSystem,
+            CertificateIssuer::Acme,
+            NodeSites { turns, arnacon },
+        )
+    }
+
+    #[test]
+    fn the_arnacon_domain_goes_to_the_app_listener_ahead_of_everything_else_and_only_when_set() {
+        let domain = Hostname::parse("apps.example.com").expect("a host");
+        let handler = "route @arnacon {\n\t\treverse_proxy siphon-pbx:9443";
+        // Not an endpoint: exactly the default render, with no trace of the app listener.
+        let off = render_arnacon(&AddressRules::default(), false, None);
+        assert_eq!(
+            off,
+            render(
+                &stack_directory(),
+                &AddressRules::default(),
+                None,
+                &console(),
+                CertificateStorage::FileSystem,
+                CertificateIssuer::Acme,
+            )
+        );
+        assert!(!off.contains("@arnacon"), "{off}");
+        for (rules, turns) in [
+            (AddressRules::default(), false),
+            (limited(AddressRules::default(), 100, 60), false),
+            (AddressRules::default(), true),
+        ] {
+            let on = render_arnacon(&rules, turns, Some(&domain));
+            let text = code_lines(&on);
+            assert!(text.contains("@arnacon host apps.example.com"), "{on}");
+            let at = text
+                .find("route @arnacon {")
+                .expect("the app listener's handler");
+            assert!(
+                on.contains(handler)
+                    || on.contains("route @arnacon {\n\t\t\treverse_proxy siphon-pbx:9443"),
+                "{on}"
+            );
+            // Ahead of the WebSocket's and siphon-pbx's own handlers, which would otherwise answer first...
+            assert!(at < text.find("route @sip_websocket").expect("ws"), "{on}");
+            assert!(
+                at < text.find("reverse_proxy siphon-pbx:8080").expect("site"),
+                "{on}"
+            );
+            // ...and behind the rate limit, which applies to an app as to anyone.
+            if let Some(limit) = text.find("rate_limit") {
+                assert!(limit < at, "{on}");
+            }
+        }
     }
 
     #[test]

@@ -27,9 +27,13 @@ impl ArnaconConfig {
     /// The domain when Arnacon is enabled, in the canonical form `hostnames::Hostname` writes. `None` is a
     /// deployment without Arnacon: unset, blank, or (refused at load) not a host.
     pub fn domain(&self) -> Option<String> {
+        self.hostname().map(|hostname| hostname.as_str().to_owned())
+    }
+
+    /// [`ArnaconConfig::domain`] as the host it is: what the TLS proxy serves for the app listener.
+    pub fn hostname(&self) -> Option<Hostname> {
         self.configured_domain()
             .and_then(|domain| Hostname::parse(domain).ok())
-            .map(|hostname| hostname.as_str().to_owned())
     }
 
     /// Whether Arnacon is enabled at all: a domain is configured.

@@ -17,6 +17,7 @@ import { canActAs, serviceActions } from "../organisationState";
 import { Link, navigate } from "../router";
 import { timeZones } from "../timezones";
 import { AccessCard } from "./AccessCard";
+import { ArnaconCard } from "./ArnaconCard";
 import { ReplaceDefaultFlowCard } from "./DefaultFlowTemplate";
 import { SignInCard } from "./SignInCard";
 import { DiallingPlanCard } from "./DiallingPlanCard";
@@ -401,6 +402,7 @@ export function OrganisationPage({ id }: { id: string }) {
             <DiallingPlanCard id={id} record={record} onRecord={show} />
             <ImsCard id={id} record={record} onRecord={show} />
             <TeamsCard id={id} record={record} onRecord={show} />
+            <ArnaconCard />
             <AccessCard id={id} />
             <OperatorSiprecCard id={id} domain={record.sip_domain} />
             <OperatorWebOriginsCard id={id} />
