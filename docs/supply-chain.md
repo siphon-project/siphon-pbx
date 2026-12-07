@@ -147,6 +147,33 @@ same version siphon-sip, siphon-http and siphon-smpp ship. Default features only
 The tests validate what the PBX writes with `xmllint` (`libxml2-utils`), which is a developer and CI
 tool only and is never shipped.
 
+## The Arnacon signature check
+
+`k256` 0.14.0 and `sha3` 0.12.0 check an Arnacon app's sign-in
+(`crates/siphon-pbx-core/src/arnacon_signature.rs`): `k256` recovers the secp256k1 public key that made an EIP-191
+`personal_sign` signature, and `sha3`'s Keccak-256 hashes the message, turns the key into an address and computes
+the ENS namehash. Approved 2026-12-07. Both without default features: `k256` with `ecdsa` (for recovery) and
+`std` only, so no Schnorr, ECDH, PEM, serde or precomputed tables; `sha3` with neither `oid` nor `alloc`. They use
+the `digest` 0.11 already in the tree for `sha2` and `hmac`.
+
+- **Publisher.** RustCrypto, MIT OR Apache-2.0. Owners on crates.io when they were added: tarcieri and the
+  `rustcrypto/elliptic-curves` team for `k256`, newpavlov and the `rustcrypto/hashes` team for `sha3`.
+- **Unsafe and build scripts.** No `build.rs` in any of the new crates. `k256`, `sha3`, `ecdsa`'s signature
+  traits, `primefield`, `wnaf`, `sec1`, `spki`, `pkcs8` and `serdect` declare `#![forbid(unsafe_code)]`; the
+  `unsafe` that remains is in `crypto-bigint` and `keccak` (constant-time and SIMD paths), `der`, `elliptic-curve`,
+  `sponge-cursor`, and the `base16ct` and `base64ct` codecs.
+- **New to the tree: 22 crates.** `k256`, `sha3`, `ecdsa`, `elliptic-curve`, `crypto-bigint`, `primefield`,
+  `primeorder`, `wnaf`, `ff` and `group` (zkcrypto), `rfc6979`, `signature`, `sec1`, `der`, `spki`, `pkcs8`,
+  `serdect`, `base16ct`, `base64ct`, `cpubits`, `keccak` and `sponge-cursor`. Every one is RustCrypto's but `ff`
+  and `group`, which are the Zcash developers' (`zkcrypto`). `cargo deny` passes for advisories, bans, licences
+  and sources.
+- **What it is trusted with.** A signature and a short string from the public app listener, and only after the
+  identity they claim is found bound here. Recovery is checked against published vectors (EIP-2098's two, and
+  eth-account's `personal_sign` vector), the hash against go-ethereum's empty-input constant and ERC-721's
+  interface id, and the namehash against EIP-137's.
+- **Not covered.** No independent audit of these releases beyond reading them, and the owner lists were read
+  from the registry once and are not monitored.
+
 ## The registrar store
 
 The telephony stack runs **`valkey/valkey`**, which siphon-sip keeps its registrar in so a restarted siphon-sip

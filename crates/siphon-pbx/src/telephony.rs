@@ -1567,6 +1567,7 @@ mod tests {
     fn arnacon_domain() -> ArnaconConfig {
         ArnaconConfig {
             domain: Some("apps.example.com".to_owned()),
+            ..Default::default()
         }
     }
 
