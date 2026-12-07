@@ -79,6 +79,9 @@ https:// {
 	tls {
 		on_demand
 	}
+	# siphon-pbx's /internal routes are siphon-sip's, reached on the telephony address and never through here.
+	@internal path /internal /internal/*
+	respond @internal 404
 	# SIP over WebSocket for browsers (RFC 7118): an upgrade on /sip is siphon-sip's, any other request is
 	# siphon-pbx's. The PROXY header names the browser's own address, which siphon-sip's listen.ws reads from
 	# this proxy alone, and stream_close_delay keeps a connection open through a configuration reload (one per
