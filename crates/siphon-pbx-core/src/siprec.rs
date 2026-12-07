@@ -184,6 +184,63 @@ pub async fn refusal_of(
     Ok((!listed).then_some(Refusal::SourceNotListed))
 }
 
+/// The shortest IPv4 prefix a recording source is exempted from siphon-sip's abuse controls at.
+const EXEMPT_IPV4_PREFIX: u8 = 24;
+/// The shortest IPv6 prefix a recording source is exempted from siphon-sip's abuse controls at.
+const EXEMPT_IPV6_PREFIX: u8 = 48;
+
+/// The recording source networks siphon-sip's abuse controls exempt, as CIDRs, for rendering into
+/// `security.trusted_cidrs` beside the trunk networks.
+///
+/// A recording client (an SBC) sends sessions and keep-alives from one address, which a per-source rate
+/// limit counts and bans for ten minutes, silently dropping every recording. The exemption holds for the
+/// whole machine, so only the networks of organisations that are enabled and have SIPREC on count, and
+/// only the ones narrow enough to be a client's own edge (see `exempt_only`).
+pub async fn exempt_networks(database: &Database) -> Result<Vec<String>> {
+    let connection = database.get().await?;
+    let rows = connection
+        .query(
+            "SELECT DISTINCT tenant_siprec_sources.network::text
+             FROM tenant_siprec_sources
+             JOIN tenant_siprec ON tenant_siprec.tenant_id = tenant_siprec_sources.tenant_id
+             JOIN tenants ON tenants.id = tenant_siprec_sources.tenant_id
+             WHERE tenant_siprec.enabled AND tenants.disabled_at IS NULL
+             ORDER BY 1",
+            &[],
+        )
+        .await?;
+    Ok(exempt_only(rows.iter().map(|row| row.get(0)).collect()))
+}
+
+/// Of the networks `stored` as written, the ones narrow enough to exempt: an IPv4 `/24` or longer, an IPv6
+/// `/48` or longer. A wider one is skipped with a warning, and one that does not parse is skipped loudly.
+pub(crate) fn exempt_only(stored: Vec<String>) -> Vec<String> {
+    stored
+        .into_iter()
+        .filter(|text| match SourceNetwork::parse(text) {
+            Ok(network) => {
+                let shortest = if network.is_ipv4() {
+                    EXEMPT_IPV4_PREFIX
+                } else {
+                    EXEMPT_IPV6_PREFIX
+                };
+                let narrow = network.prefix() >= shortest;
+                if !narrow {
+                    tracing::warn!(
+                        network = %text,
+                        "a SIPREC source network is too wide to exempt from the abuse controls; it is not exempted"
+                    );
+                }
+                narrow
+            }
+            Err(error) => {
+                tracing::error!(network = %text, %error, "a stored SIPREC source network does not parse; it is not exempted");
+                false
+            }
+        })
+        .collect()
+}
+
 /// An organisation that owns a number a participant carries, with the number that selected it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NumberMatch {
@@ -642,6 +699,40 @@ mod tests {
             network: network.to_owned(),
             note: String::new(),
         }
+    }
+
+    #[test]
+    fn a_recording_source_is_exempted_only_when_it_is_narrow() {
+        let kept = exempt_only(
+            [
+                "198.51.100.0/24",
+                "192.0.2.7/32",
+                "2001:db8::/48",
+                "2001:db8::1/128",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+        );
+        assert_eq!(
+            kept,
+            [
+                "198.51.100.0/24",
+                "192.0.2.7/32",
+                "2001:db8::/48",
+                "2001:db8::1/128"
+            ]
+        );
+        let dropped = exempt_only(
+            [
+                "198.51.0.0/16",
+                "198.51.100.0/23",
+                "2001:db8::/32",
+                "garbage",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+        );
+        assert!(dropped.is_empty(), "{dropped:?}");
     }
 
     #[test]

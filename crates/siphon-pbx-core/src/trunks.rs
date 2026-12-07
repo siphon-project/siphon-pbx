@@ -366,6 +366,16 @@ impl SourceNetwork {
         Self { address, prefix }
     }
 
+    /// The prefix length: 24 for `198.51.100.0/24`.
+    pub fn prefix(&self) -> u8 {
+        self.prefix
+    }
+
+    /// Whether this is an IPv4 network.
+    pub fn is_ipv4(&self) -> bool {
+        self.address.is_ipv4()
+    }
+
     /// Whether every address in this network is also in `wider`: the same family, a prefix at least as
     /// long, and this network's first address inside `wider`.
     pub fn lies_within(&self, wider: &Self) -> bool {
