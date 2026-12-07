@@ -17,8 +17,9 @@
 #                    using it, not to the container that owns the namespace. The default user of its
 #                    image is root, so the capability is effective and not only permitted.
 #
-# **What it drops.** siphon-sip's own auto-bans (failed authentication, the request rate limit and a
-# scanner's User-Agent) and, when SIPHON_PBX_APIBAN_KEY is set, the community blocklist. Each lands in the
+# **What it drops.** siphon-sip's own auto-bans (failed authentication, a scanner's User-Agent, non-SIP bytes
+# and repeated TLS failures on a stream) and, when SIPHON_PBX_APIBAN_KEY is set, the community blocklist. The
+# request rate limit is not mirrored: it drops in userspace only. Each lands in the
 # `banned4` / `banned6` sets of `table inet siphon` with the ban's expiry. A trunk's network, an S-CSCF and
 # the TLS proxy are in security.trusted_cidrs and never enter them.
 #
