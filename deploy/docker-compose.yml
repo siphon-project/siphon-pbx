@@ -133,6 +133,12 @@ services:
       # for an internal endpoint a private authority signed. Blank is unset.
       SIPHON_PBX_REMOTE_ANNOUNCEMENTS_ALLOW_PRIVATE_NETWORKS: ${SIPHON_PBX_REMOTE_ANNOUNCEMENTS_ALLOW_PRIVATE_NETWORKS:-}
       SIPHON_PBX_REMOTE_ANNOUNCEMENTS_TRUST_ANCHORS_FILE: ${SIPHON_PBX_REMOTE_ANNOUNCEMENTS_TRUST_ANCHORS_FILE:-}
+      # Require a second factor (an authenticator app or a passkey) of every operator and/or of every
+      # organisation's users: `true` or `false`, blank keeps the file's value (false). An account that has none
+      # gets the grace in days (blank keeps 14, 0 means none) and is then restricted to enrolling one.
+      SIPHON_PBX_REQUIRE_SECOND_FACTOR_OPERATORS: ${SIPHON_PBX_REQUIRE_SECOND_FACTOR_OPERATORS:-}
+      SIPHON_PBX_REQUIRE_SECOND_FACTOR_ORGANISATIONS: ${SIPHON_PBX_REQUIRE_SECOND_FACTOR_ORGANISATIONS:-}
+      SIPHON_PBX_SECOND_FACTOR_GRACE_DAYS: ${SIPHON_PBX_SECOND_FACTOR_GRACE_DAYS:-}
       # How long a recorded call's upload waits after its first failed attempt, in seconds (1 to 3600); it
       # doubles up to an hour and the upload is given up after 8 attempts. Blank keeps 60. Only an end-to-end
       # test sets it short, to watch a retry; production leaves it.

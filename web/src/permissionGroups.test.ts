@@ -27,6 +27,8 @@ const person = (id: string, name: string, role: "admin" | "member"): Organisatio
   admin_from_identity_provider: false,
   identity_provider_groups: [],
   spoken_language: null,
+  second_factor: false,
+  passkeys: 0,
   created_at: "2026-11-01T09:00:00Z",
 });
 

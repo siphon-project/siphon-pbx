@@ -17,6 +17,7 @@ use siphon_pbx_core::migrate::latest_version;
 use siphon_pbx_core::organisation::{self, Organisation};
 use siphon_pbx_core::permissions::{self, Section, Sections};
 use siphon_pbx_core::second_factor::SignedIn as SignInAttempt;
+use siphon_pbx_core::second_factor_policy::{SecondFactorReport, SignedInWith};
 use siphon_pbx_core::sessions::{self, SESSION_LIFETIME, SessionUser};
 use siphon_pbx_core::setup::TenantSetup;
 use siphon_pbx_core::users::{self, Role};
@@ -156,6 +157,9 @@ pub struct MeUser {
     /// The console sections they may manage beyond their own extensions, voicemail and calls: every
     /// section for an administrator, the union of their permission groups' for a member.
     sections: Vec<Section>,
+    /// Whether a second factor is required of them and where this session stands: `grace` carries the
+    /// deadline, and `enrolment_only` means the session reaches nothing but enrolling.
+    second_factor: SecondFactorReport,
 }
 
 /// Who is acting as an organisation from the operator console, for the banner its app shows.
@@ -175,7 +179,7 @@ pub async fn setup(
 ) -> ApiResult<impl IntoResponse> {
     let user = invites::accept(&state.database, &tenant, body.invite.trim(), &body.setup).await?;
     tracing::info!(organisation = %tenant, "an organisation was set up through its invite");
-    let session = sessions::start(&state.database, &user).await?;
+    let session = sessions::start(&state.database, &user, SignedInWith::Invite).await?;
     let me = me(&state, &tenant, &session.token).await?;
     let cookie = start_cookie(
         session_cookie(state.secure_cookies),
@@ -187,7 +191,7 @@ pub async fn setup(
 }
 
 async fn me(state: &AppState, tenant: &TenantId, token: &str) -> ApiResult<Me> {
-    let user = sessions::user(&state.database, tenant, token)
+    let (user, standing) = sessions::user_with_standing(&state.database, tenant, token)
         .await?
         .ok_or_else(ApiError::unauthorized)?;
     let organisation = organisation::get(&state.database, &user.tenant_id).await?;
@@ -207,6 +211,7 @@ async fn me(state: &AppState, tenant: &TenantId, token: &str) -> ApiResult<Me> {
             user,
             extensions,
             sections: sections.iter().collect(),
+            second_factor: standing.report(),
         }),
         organisation,
         view: None,

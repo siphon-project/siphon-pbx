@@ -104,6 +104,16 @@ pub enum Error {
         "the operator does not let organisations allow their voice bot to send a caller to any number, so this organisation cannot turn it on; its named destinations are unaffected"
     )]
     AnyNumberNotAllowed,
+    /// A change would leave an account that must have a second factor without one: switching its last factor
+    /// off, deleting its last passkey, or lifting a requirement the deployment makes. Carries the reason.
+    #[error("{0}")]
+    SecondFactorRequired(&'static str),
+    /// An administrator tried to require a second factor of their organisation without having one
+    /// themselves, which would restrict their own session to enrolling once their grace ran out.
+    #[error(
+        "set up two-step sign-in or a passkey for your own account first: requiring it of the organisation would otherwise lock you out of everything but enrolling"
+    )]
+    EnrolFirst,
     /// A change to an organisation's access rules would refuse the address the change was asked from, so
     /// whoever asked could not reach the organisation to undo it.
     #[error(

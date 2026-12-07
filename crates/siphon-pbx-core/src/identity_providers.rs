@@ -54,6 +54,7 @@ use crate::oidc::{
     ProviderError,
 };
 use crate::seal::{self, Context, MasterKey, SealError};
+use crate::second_factor_policy::SignedInWith;
 use crate::sessions::{self, NewSession, SessionUser};
 use crate::users::{self, Role};
 use crate::{PermissionGroupId, TenantId, UserId, is_uuid, password, time};
@@ -1338,7 +1339,8 @@ pub async fn finish(
     }
     // Whether or not anything is mapped now: what an earlier mapping gave is taken back all the same.
     apply_groups(&transaction, tenant, &resolved.user, &provider, &claims).await?;
-    let session = sessions::start_in(&transaction, &resolved.user.user_id).await?;
+    let session =
+        sessions::start_in(&transaction, &resolved.user.user_id, SignedInWith::Sso).await?;
     transaction.commit().await?;
     Ok(Finished::Done {
         session,

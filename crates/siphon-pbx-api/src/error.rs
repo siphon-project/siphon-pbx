@@ -309,6 +309,15 @@ impl From<Error> for ApiError {
                 "access_would_refuse_you",
                 error.to_string(),
             ),
+            // 409: nothing is wrong with who is asking, only with what the account would be left with.
+            error @ Error::SecondFactorRequired(_) => Self::new(
+                StatusCode::CONFLICT,
+                "second_factor_required",
+                error.to_string(),
+            ),
+            error @ Error::EnrolFirst => {
+                Self::new(StatusCode::CONFLICT, "enrol_first", error.to_string())
+            }
             // How the deployment is set up, not who is asking: its own code, so the console can say the
             // database is what is missing.
             error @ Error::GeoDatabaseMissing(_) => Self::new(

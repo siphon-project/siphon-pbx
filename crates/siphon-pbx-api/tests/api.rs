@@ -15932,6 +15932,7 @@ fn route_section(path: &str) -> &'static str {
                 "/audit",
                 "/captures",
                 "/identity-provider",
+                "/organisation/second-factor-policy",
             ],
             "admin",
         ),
@@ -45027,4 +45028,321 @@ async fn the_operator_approves_a_wide_trunk_network_waiting_for_it_and_withdraws
 
     // An organisation's hostname has no such route; the operator's listing above is the positive control.
     assert_eq!(office.get(path).await.status, StatusCode::NOT_FOUND);
+}
+
+// ── requiring a second factor ────────────────────────────────────────────────────────────────────────────
+
+/// Write the deployment's switches as the binary does at start, and make every account and switch thirty
+/// days old so a grace of fourteen days is over: the standing is decided on the database's clock.
+async fn require_second_factor_past_its_grace(
+    test: &TestDatabase,
+    operators: bool,
+    organisations: bool,
+) {
+    siphon_pbx_core::second_factor_policy::apply_deployment(
+        &test.database,
+        &siphon_pbx_core::second_factor_policy::SecondFactorConfig {
+            require_operators: operators,
+            require_organisations: organisations,
+            grace_days: 14,
+        },
+        "pbx.test",
+    )
+    .await
+    .expect("policy");
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .batch_execute(
+            "UPDATE users SET created_at = now() - interval '30 days';
+             UPDATE operators SET created_at = now() - interval '30 days';
+             UPDATE deployment_second_factor_policy SET
+                 operators_since = CASE WHEN operators_since IS NOT NULL THEN now() - interval '30 days' END,
+                 organisations_since = CASE WHEN organisations_since IS NOT NULL THEN now() - interval '30 days' END",
+        )
+        .await
+        .expect("aged");
+}
+
+#[tokio::test]
+async fn an_enrolment_only_user_reaches_what_enrolling_takes_and_enrolling_lifts_it_in_the_same_session()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, mut office) = onboard(&test).await;
+
+    // Nothing is required: the session says so, and every route answers.
+    let before = office.get("/api/v1/session").await;
+    assert_eq!(before.status, StatusCode::OK, "{}", before.body);
+    assert_eq!(
+        before.body["user"]["second_factor"],
+        json!({ "required": false, "standing": "not_required", "deadline": null })
+    );
+    assert_eq!(
+        office.get("/api/v1/extensions").await.status,
+        StatusCode::OK
+    );
+
+    // The deployment requires it and the grace is over. The session already open is restricted with its
+    // next request, and says so where the console reads who is signed in.
+    require_second_factor_past_its_grace(&test, false, true).await;
+    let restricted = office.get("/api/v1/session").await;
+    assert_eq!(restricted.status, StatusCode::OK, "{}", restricted.body);
+    assert_eq!(
+        restricted.body["user"]["second_factor"],
+        json!({ "required": true, "standing": "enrolment_only", "deadline": null })
+    );
+    for (method, path) in [
+        ("GET", "/api/v1/extensions"),
+        ("GET", "/api/v1/organisation"),
+        ("GET", "/api/v1/users"),
+        ("GET", "/api/v1/mailboxes"),
+        ("PUT", "/api/v1/session/password"),
+        ("DELETE", "/api/v1/session/second-factor"),
+    ] {
+        let refused = office.json(method, path, json!({})).await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{method} {path}");
+        assert_eq!(
+            error_code(&refused),
+            "second_factor_enrolment_required",
+            "{method} {path}: {}",
+            refused.body
+        );
+    }
+    // Not signed out by it: the page keeps its session and shows the enrolment screen.
+    assert_eq!(office.get("/api/v1/session").await.status, StatusCode::OK);
+    assert_eq!(
+        office.get("/api/v1/session/second-factor").await.body,
+        json!({ "enabled": false, "recovery_codes_left": 0 })
+    );
+    assert_eq!(
+        office.get("/api/v1/session/passkeys").await.status,
+        StatusCode::OK
+    );
+
+    // A password sign-in is restricted the same way.
+    let mut laptop = operator.at("office.test");
+    let signed_in = laptop
+        .json(
+            "POST",
+            "/api/v1/session",
+            json!({ "email": "admin@example.com", "password": PASSWORD }),
+        )
+        .await;
+    assert_eq!(signed_in.status, StatusCode::OK, "{}", signed_in.body);
+    assert_eq!(
+        signed_in.body["user"]["second_factor"]["standing"],
+        "enrolment_only"
+    );
+    assert_eq!(
+        laptop.get("/api/v1/extensions").await.status,
+        StatusCode::FORBIDDEN
+    );
+    // Signing out works while restricted, and the session is gone afterwards.
+    assert_eq!(
+        laptop.delete("/api/v1/session").await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        laptop.get("/api/v1/session").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Enrolling lifts it, in the very session that did it: the next request is no longer restricted.
+    turn_on(&mut office, "/api/v1/session").await;
+    let after = office.get("/api/v1/session").await;
+    assert_eq!(
+        after.body["user"]["second_factor"],
+        json!({ "required": true, "standing": "compliant", "deadline": null })
+    );
+    assert_eq!(
+        office.get("/api/v1/extensions").await.status,
+        StatusCode::OK
+    );
+    assert_eq!(office.get("/api/v1/users").await.status, StatusCode::OK);
+
+    // And now that the app is the account's only factor, it cannot be turned off.
+    let refused = office
+        .json(
+            "DELETE",
+            "/api/v1/session/second-factor",
+            json!({ "password": PASSWORD }),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    assert_eq!(error_code(&refused), "second_factor_required");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_enrolment_only_operator_session_is_restricted_and_the_operators_tokens_are_not() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (token, _) = operator_token(&mut operator, "Provisioning", &["organisations:read"]).await;
+
+    require_second_factor_past_its_grace(&test, true, false).await;
+
+    // The console's session is restricted to enrolling and says so.
+    let session = operator.get("/api/v1/operator/session").await;
+    assert_eq!(session.status, StatusCode::OK, "{}", session.body);
+    assert_eq!(
+        session.body["second_factor"],
+        json!({ "required": true, "standing": "enrolment_only", "deadline": null })
+    );
+    let refused = operator.get("/api/v1/operator/organisations").await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(error_code(&refused), "second_factor_enrolment_required");
+    // The positive control: the token that reads the same route is not asked for a second factor, and the
+    // organisation's users are not restricted by the operators' switch.
+    let by_token = operator
+        .as_a_program("GET", "/api/v1/operator/organisations", &token, None)
+        .await;
+    assert_eq!(by_token.status, StatusCode::OK, "{}", by_token.body);
+    assert_eq!(
+        office.get("/api/v1/extensions").await.status,
+        StatusCode::OK
+    );
+
+    // Enrolling lifts the restriction at the console.
+    turn_on(&mut operator, "/api/v1/operator/session").await;
+    assert_eq!(
+        operator.get("/api/v1/operator/organisations").await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        operator.get("/api/v1/operator/session").await.body["second_factor"]["standing"],
+        "compliant"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_administrator_requires_a_second_factor_of_their_organisation_and_the_users_list_shows_who_has_one()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+
+    let off = office
+        .get("/api/v1/organisation/second-factor-policy")
+        .await;
+    assert_eq!(off.status, StatusCode::OK, "{}", off.body);
+    assert_eq!(
+        off.body,
+        json!({ "required": false, "required_by_deployment": false, "grace_days": 14 })
+    );
+
+    // Without a factor of their own, an administrator cannot require one of everybody.
+    let refused = office
+        .json(
+            "PUT",
+            "/api/v1/organisation/second-factor-policy",
+            json!({ "required": true }),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    assert_eq!(error_code(&refused), "enrol_first");
+
+    turn_on(&mut office, "/api/v1/session").await;
+    let on = office
+        .json(
+            "PUT",
+            "/api/v1/organisation/second-factor-policy",
+            json!({ "required": true }),
+        )
+        .await;
+    assert_eq!(on.status, StatusCode::OK, "{}", on.body);
+    assert_eq!(
+        on.body,
+        json!({ "required": true, "required_by_deployment": false, "grace_days": 14 })
+    );
+    assert_eq!(
+        office.get("/api/v1/session").await.body["user"]["second_factor"]["standing"],
+        "compliant"
+    );
+
+    let people = office.get("/api/v1/users").await;
+    let admin = people.body["users"]
+        .as_array()
+        .expect("users")
+        .iter()
+        .find(|user| user["email"] == "admin@example.com")
+        .expect("the administrator");
+    assert_eq!(admin["second_factor"], true);
+    assert_eq!(admin["passkeys"], 0);
+
+    // The organisation's own setting goes off again while the deployment does not require it, and not
+    // while it does.
+    let off_again = office
+        .json(
+            "PUT",
+            "/api/v1/organisation/second-factor-policy",
+            json!({ "required": false }),
+        )
+        .await;
+    assert_eq!(off_again.status, StatusCode::OK, "{}", off_again.body);
+    assert_eq!(off_again.body["required"], false);
+    siphon_pbx_core::second_factor_policy::apply_deployment(
+        &test.database,
+        &siphon_pbx_core::second_factor_policy::SecondFactorConfig {
+            require_operators: false,
+            require_organisations: true,
+            grace_days: 14,
+        },
+        "pbx.test",
+    )
+    .await
+    .expect("policy");
+    let by_deployment = office
+        .get("/api/v1/organisation/second-factor-policy")
+        .await;
+    assert_eq!(
+        by_deployment.body,
+        json!({ "required": true, "required_by_deployment": true, "grace_days": 14 })
+    );
+    let held = office
+        .json(
+            "PUT",
+            "/api/v1/organisation/second-factor-policy",
+            json!({ "required": false }),
+        )
+        .await;
+    assert_eq!(held.status, StatusCode::CONFLICT, "{}", held.body);
+    assert_eq!(error_code(&held), "second_factor_required");
+
+    // An operator acting as the organisation may read the requirement and cannot change it: whether its
+    // people need a second factor is the organisation's to decide.
+    let organisations = operator.get("/api/v1/operator/organisations").await;
+    let id = organisations.body[0]["id"].as_str().expect("id").to_owned();
+    let mut viewing = enter_as_the_operator(&mut operator, &id, "office.test").await;
+    assert_eq!(
+        viewing
+            .get("/api/v1/organisation/second-factor-policy")
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let refused_to_the_operator = viewing
+        .json(
+            "PUT",
+            "/api/v1/organisation/second-factor-policy",
+            json!({ "required": true }),
+        )
+        .await;
+    assert_eq!(
+        refused_to_the_operator.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        refused_to_the_operator.body
+    );
+
+    // An unknown field is refused, not ignored.
+    let unknown = office
+        .json(
+            "PUT",
+            "/api/v1/organisation/second-factor-policy",
+            json!({ "required": true, "grace_days": 1 }),
+        )
+        .await;
+    assert!(unknown.status.is_client_error(), "{}", unknown.body);
+    test.finish().await.expect("cleanup");
 }

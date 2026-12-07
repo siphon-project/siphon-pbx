@@ -10,6 +10,7 @@ use tokio_postgres::GenericClient;
 use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::second_factor::{self, SignedIn, SigningIn};
+use crate::second_factor_policy::{self, Facts, SecondFactorStanding, SignedInWith};
 use crate::users::Role;
 use crate::{TenantId, UserId, password};
 
@@ -36,21 +37,35 @@ pub struct NewSession {
     pub expires_at: SystemTime,
 }
 
-/// Start a session for a user who has just proven who they are (setup, sign-in).
-pub async fn start(database: &Database, user: &UserId) -> Result<NewSession> {
+/// Start a session for a user who has just proven who they are (setup, sign-in), made the way
+/// `signed_in_with` says, which is what a requirement for a second factor reads it by.
+pub async fn start(
+    database: &Database,
+    user: &UserId,
+    signed_in_with: SignedInWith,
+) -> Result<NewSession> {
     let connection = database.get().await?;
-    start_in(&*connection, user).await
+    start_in(&*connection, user, signed_in_with).await
 }
 
 /// Start a user's session through `client`, such as in the transaction that proved who they are.
-pub(crate) async fn start_in(client: &impl GenericClient, user: &UserId) -> Result<NewSession> {
+pub(crate) async fn start_in(
+    client: &impl GenericClient,
+    user: &UserId,
+    signed_in_with: SignedInWith,
+) -> Result<NewSession> {
     let (token, token_hash) = password::new_token()?;
     let expires_at = SystemTime::now() + SESSION_LIFETIME;
     client
         .execute(
-            "INSERT INTO sessions (token_hash, user_id, tenant_id, expires_at)
-             SELECT $1, id, tenant_id, $3 FROM users WHERE id = $2::text::uuid",
-            &[&token_hash, &user.as_str(), &expires_at],
+            "INSERT INTO sessions (token_hash, user_id, tenant_id, expires_at, signed_in_with)
+             SELECT $1, id, tenant_id, $3, $4 FROM users WHERE id = $2::text::uuid",
+            &[
+                &token_hash,
+                &user.as_str(),
+                &expires_at,
+                &signed_in_with.as_str(),
+            ],
         )
         .await?;
     client
@@ -133,30 +148,52 @@ pub(crate) async fn hash_password(secret: &str) -> Result<String> {
 }
 
 /// The user a session token belongs to, if the session is the organisation's, exists and has not
-/// expired.
+/// expired. It says nothing of the second factor requirement: a request that is answered for the user
+/// reads [`user_with_standing`].
 pub async fn user(
     database: &Database,
     tenant: &TenantId,
     token: &str,
 ) -> Result<Option<SessionUser>> {
+    Ok(user_with_standing(database, tenant, token)
+        .await?
+        .map(|(user, _)| user))
+}
+
+/// [`user`], and where the session stands against the second factor requirement
+/// ([`second_factor_policy::standing`]), decided now from facts read in the same query, so a requirement
+/// turned on, and an account enrolling, reach a session already open with its next request.
+pub async fn user_with_standing(
+    database: &Database,
+    tenant: &TenantId,
+    token: &str,
+) -> Result<Option<(SessionUser, SecondFactorStanding)>> {
     let connection = database.get().await?;
     let row = connection
         .query_opt(
-            "SELECT users.id::text, users.tenant_id::text, users.name, users.email, users.role
-             FROM sessions JOIN users ON users.id = sessions.user_id
-             WHERE sessions.token_hash = $1 AND sessions.tenant_id = $2::text::uuid
-               AND sessions.expires_at > now()",
+            &format!(
+                "SELECT users.id::text, users.tenant_id::text, users.name, users.email, users.role, {}
+                 FROM sessions JOIN {} ON users.id = sessions.user_id
+                 WHERE sessions.token_hash = $1 AND sessions.tenant_id = $2::text::uuid
+                   AND sessions.expires_at > now()",
+                second_factor_policy::user_fact_columns(),
+                second_factor_policy::user_tables(),
+            ),
             &[&password::token_hash(token), &tenant.as_str()],
         )
         .await?;
     row.map(|row| {
-        Ok(SessionUser {
-            user_id: UserId::new(row.get::<_, String>(0)),
-            tenant_id: TenantId::new(row.get::<_, String>(1)),
-            name: row.get(2),
-            email: row.get(3),
-            role: Role::parse(row.get(4))?,
-        })
+        let standing = Facts::read(&row, 5)?.standing();
+        Ok((
+            SessionUser {
+                user_id: UserId::new(row.get::<_, String>(0)),
+                tenant_id: TenantId::new(row.get::<_, String>(1)),
+                name: row.get(2),
+                email: row.get(3),
+                role: Role::parse(row.get(4))?,
+            },
+            standing,
+        ))
     })
     .transpose()
 }

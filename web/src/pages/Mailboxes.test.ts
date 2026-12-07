@@ -51,6 +51,8 @@ const sam: OrganisationUser = {
   admin_from_identity_provider: false,
   identity_provider_groups: [],
   spoken_language: null,
+  second_factor: false,
+  passkeys: 0,
 };
 const kim: OrganisationUser = { ...sam, id: "u2", name: "Kim Lee", email: "kim@example.com", extensions: [] };
 const extensions: Extension[] = [

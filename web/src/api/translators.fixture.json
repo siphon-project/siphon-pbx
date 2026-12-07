@@ -75,7 +75,9 @@
     "identity_provider": false,
     "identity_provider_groups": [],
     "name": "Sam Carter",
+    "passkeys": 0,
     "role": "member",
+    "second_factor": false,
     "spoken_language": "nl-NL"
   }
 }

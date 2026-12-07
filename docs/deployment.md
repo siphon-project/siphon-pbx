@@ -188,6 +188,52 @@ rewrites it on every change) removes every ban from the kernel until siphon-sip 
 the userspace bans carry the load in between. Keep the table out of the manager's scope, or have it
 reload only its own tables. Turning the feature off later leaves the table where it is, since siphon-sip
 never deletes one it finds: remove it with `nft delete table inet siphon`, or recreate the namespace.
+## Requiring a second factor
+
+A person can set up an authenticator app (with recovery codes) or a passkey for their own account, and
+nothing makes them. Three settings change that, in the environment or in the YAML file under `second_factor`
+([the reference](configuration.md#second-factor)):
+
+- `SIPHON_PBX_REQUIRE_SECOND_FACTOR_OPERATORS=true` requires one of every operator.
+- `SIPHON_PBX_REQUIRE_SECOND_FACTOR_ORGANISATIONS=true` requires one of every user of every organisation. No
+  organisation can turn that off. Without it, an organisation's administrator can still require it of their
+  own organisation in Settings, and turn it off again.
+- `SIPHON_PBX_SECOND_FACTOR_GRACE_DAYS` (default 14, 0 allowed) is how long an account has to set one up.
+
+**What happens.** An account that has a factor is not affected. One that has none keeps working for the grace,
+and the console shows the date. The grace runs from the latest of when the account was made, when the switch
+was turned on and when its organisation turned the requirement on, so turning the switch on never locks
+anybody out the same minute (unless the grace is 0). After that, the account's session is restricted to
+setting a factor up and signing out: every other request answers 403 `second_factor_enrolment_required`, and
+the console shows the enrolment screen. The restriction is decided with every request, so turning a switch on
+reaches sessions already open, and enrolling lifts it on the very next request with no new sign-in. Turning
+a switch off and on again starts the grace again.
+
+**What counts.** A confirmed authenticator app, or a passkey made for the address the account's passkeys are
+made for now (a passkey made for an address the console no longer answers on is not usable, so it does not
+count). A passkey sign-in is itself a second factor, so it is not asked for another.
+
+**What is exempt.** A user who signs in through their organisation's identity provider is not restricted, since
+the provider is where the factor is asked for. The same user signing in with a password is. API tokens,
+operator tokens and SIP registrations have no second factor to ask for and are not touched.
+
+**Keeping one.** While a factor is required of an account, it cannot turn off its authenticator app unless it
+has a passkey, nor delete its last passkey unless the app is on (409 `second_factor_required`). An
+administrator who turns the requirement on for their organisation needs a factor of their own first (409
+`enrol_first`), or their own session would be restricted the day their grace ran out.
+
+**When someone loses their device.** Where siphon-pbx runs:
+
+```sh
+docker compose run --rm --no-deps siphon-pbx operator reset-second-factor --organisation office.example.com member@example.com --as operator@example.com
+docker compose run --rm --no-deps siphon-pbx operator reset-second-factor --operator lost@example.com --as operator@example.com
+```
+
+It removes the account's authenticator app, recovery codes and passkeys and ends its sessions, and is
+recorded in the audit log (`second_factor.reset`) against the operator `--as` names. Their password stays.
+Where a factor is required and their grace is over, they sign in to a session that can set one up and nothing
+else. An organisation's administrator sees in the users list who has a factor and who has not, and cannot
+reset one: that stays with whoever can run the command.
 
 ## Capture
 

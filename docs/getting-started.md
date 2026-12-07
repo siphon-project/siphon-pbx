@@ -53,6 +53,9 @@ docker compose run --rm --no-deps siphon-pbx reset-password --organisation offic
 
 It prints a new password once and ends every session of the account. Two-step sign-in and passkeys stay.
 
+A person who lost the device behind their two-step sign-in or passkey is helped the same way, with
+`operator reset-second-factor` (see [Deploying](deployment.md#requiring-a-second-factor)).
+
 An organisation that allows its identity provider only, while the provider is down, has no way in: it refuses
 passwords. An operator undoes that from the organisation's page in the console, or where siphon-pbx runs:
 

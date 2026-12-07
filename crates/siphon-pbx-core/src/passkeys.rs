@@ -49,6 +49,7 @@ use crate::error::{Error, Result, conflict_on_duplicate};
 use crate::hostnames::{self, Hostname, Lock, PublicAddress};
 use crate::operators::{self, SessionOperator};
 use crate::second_factor::PasswordChecked;
+use crate::second_factor_policy::{self, SignedInWith};
 use crate::sessions::{self, NewSession, SessionUser, check_password};
 use crate::webauthn::{self, Expected, Refusal};
 use crate::{
@@ -992,6 +993,14 @@ pub async fn delete(
         .await?
         .ok_or(Error::NotFound("passkey"))?
         .get(0);
+    // An account that must have a second factor keeps one: asked after the removal, so an authenticator app
+    // or another usable passkey counts, and this one does not.
+    let left = second_factor_policy::compliance(&transaction, account).await?;
+    if left.required && !left.compliant() {
+        return Err(Error::SecondFactorRequired(
+            "a second factor is required of this account, so its last passkey cannot be deleted while two-step sign-in is off",
+        ));
+    }
     audit::record(
         &transaction,
         account.organisation(),
@@ -1379,9 +1388,12 @@ async fn finish_sign_in(
     )
     .await?;
     let session = match &found.account {
-        Account::User(user) => sessions::start_in(&transaction, &user.user_id).await?,
+        Account::User(user) => {
+            sessions::start_in(&transaction, &user.user_id, SignedInWith::Passkey).await?
+        }
         Account::Operator(operator) => {
-            operators::start_session_in(&transaction, &operator.operator_id).await?
+            operators::start_session_in(&transaction, &operator.operator_id, SignedInWith::Passkey)
+                .await?
         }
     };
     transaction.commit().await?;

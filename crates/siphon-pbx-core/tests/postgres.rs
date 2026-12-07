@@ -49,6 +49,9 @@ use siphon_pbx_core::seal::{self, Context, MasterKey};
 use siphon_pbx_core::second_factor::{
     self, Completion, Confirmation, PasswordChecked, SecondStep, SignedIn, Status,
 };
+use siphon_pbx_core::second_factor_policy::{
+    self, SecondFactorConfig, SecondFactorStanding, SignedInWith,
+};
 use siphon_pbx_core::sessions::NewSession;
 use siphon_pbx_core::setup::{ExtensionRange, InvitedAdministrator, TenantSetup};
 use siphon_pbx_core::smtp_sink::{self, SinkBehaviour, SmtpSink};
@@ -1835,7 +1838,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
             108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
             125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141,
-            142,
+            142, 143,
         ]
     );
     drop(connection);
@@ -3908,7 +3911,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
                 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123,
                 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
-                140, 141, 142,
+                140, 141, 142, 143,
             ]
         );
     }
@@ -7088,7 +7091,7 @@ async fn removing_an_operator_ends_their_sessions_and_takes_their_factors_passke
     let database = &test.database;
     let robin = first_operator(database).await;
     let sam = invite_operator(database, &robin, "Sam Carter", "sam@example.com").await;
-    let session = operators::start_session(database, &sam.operator_id)
+    let session = operators::start_session(database, &sam.operator_id, SignedInWith::Password)
         .await
         .expect("session");
     let invite = operators::invite(database, &sam, "kim@example.com")
@@ -8577,17 +8580,27 @@ async fn a_phones_credential_is_kept_only_as_digests_that_siphon_sip_reads_by_us
     test.finish().await.expect("cleanup");
 }
 
-/// The operator `set_up` created, as their session names them.
+/// The operator `set_up` created, as their session names them. Read from the account itself rather than
+/// through a sign-in, so it serves a database migrated only part of the way, whose sessions table is not the
+/// one signing in writes (0143 added a column to it).
 async fn the_operator(test: &TestDatabase) -> SessionOperator {
-    let session = operators::sign_in(&test.database, "operator@example.com", PASSWORD, now())
+    let row = test
+        .database
+        .get()
         .await
-        .expect("sign in")
-        .map(session_of)
-        .expect("signed in");
-    operators::session_operator(&test.database, &session.token)
+        .expect("connection")
+        .query_one(
+            "SELECT id::text, name, email FROM operators WHERE lower(email) = 'operator@example.com'",
+            &[],
+        )
         .await
-        .expect("session")
-        .expect("an operator")
+        .expect("the operator");
+    SessionOperator {
+        operator_id: siphon_pbx_core::OperatorId::new(row.get::<_, String>(0)),
+        name: row.get(1),
+        email: row.get(2),
+        via_token: None,
+    }
 }
 
 #[tokio::test]
@@ -8984,17 +8997,29 @@ fn everything(tenant: &TenantId) -> Viewer {
     Viewer::Everything(tenant.clone())
 }
 
-/// The administrator `set_up` invited, as their session names them.
+/// The administrator `set_up` invited, as their session names them. Read from the account itself rather than
+/// through a sign-in, so it serves a database migrated only part of the way, whose sessions table is not the
+/// one signing in writes (0143 added a column to it).
 async fn the_administrator(test: &TestDatabase, tenant: &TenantId) -> sessions::SessionUser {
-    let session = sessions::sign_in(&test.database, tenant, "admin@example.com", PASSWORD, now())
+    let row = test
+        .database
+        .get()
         .await
-        .expect("sign in")
-        .map(session_of)
-        .expect("signed in");
-    sessions::user(&test.database, tenant, &session.token)
+        .expect("connection")
+        .query_one(
+            "SELECT id::text, name, email FROM users
+             WHERE tenant_id = $1::text::uuid AND lower(email) = 'admin@example.com'",
+            &[&tenant.as_str()],
+        )
         .await
-        .expect("session")
-        .expect("a user")
+        .expect("the administrator");
+    sessions::SessionUser {
+        user_id: UserId::new(row.get::<_, String>(0)),
+        tenant_id: tenant.clone(),
+        name: row.get(1),
+        email: row.get(2),
+        role: siphon_pbx_core::users::Role::Admin,
+    }
 }
 
 #[tokio::test]
@@ -9315,7 +9340,7 @@ async fn a_user_changes_their_own_password_and_only_their_other_sessions_end() {
         .await
         .expect("a second user")
         .get(0);
-    let colleague = sessions::start(database, &UserId::new(colleague))
+    let colleague = sessions::start(database, &UserId::new(colleague), SignedInWith::Password)
         .await
         .expect("session");
     let other = tenants::create(database, &issuer, &amsterdam("Other Office"), &a_plan())
@@ -9605,8 +9630,12 @@ async fn a_forgotten_password_is_reset_for_one_user_and_every_way_in_the_old_one
     let by = Actor::User(&administrator);
     let enrolled_in = session_token(&test, by).await;
     turn_on(&test, by, &enrolled_in).await;
-    let phone = sessions::start(database, &user).await.expect("session");
-    let laptop = sessions::start(database, &user).await.expect("session");
+    let phone = sessions::start(database, &user, SignedInWith::Password)
+        .await
+        .expect("session");
+    let laptop = sessions::start(database, &user, SignedInWith::Password)
+        .await
+        .expect("session");
     pending_administrator(&test, &tenant).await;
     registration_options(&test, by, "office.test").await;
     let connection = database.get().await.expect("connection");
@@ -9628,7 +9657,7 @@ async fn a_forgotten_password_is_reset_for_one_user_and_every_way_in_the_old_one
         .await
         .expect("a user of the other organisation");
     drop(connection);
-    let colleague = sessions::start(database, &UserId::new(colleague))
+    let colleague = sessions::start(database, &UserId::new(colleague), SignedInWith::Password)
         .await
         .expect("session");
     let elsewhere = sessions::sign_in(database, &other, "admin@example.com", PASSWORD, now())
@@ -9763,10 +9792,10 @@ async fn a_forgotten_operator_password_is_reset_and_only_that_operators_ways_in_
     // organisation's administrator are signed in too.
     let operator = the_operator(&test).await;
     let by = Actor::Operator(&operator);
-    let desk = operators::start_session(database, &operator.operator_id)
+    let desk = operators::start_session(database, &operator.operator_id, SignedInWith::Password)
         .await
         .expect("session");
-    let laptop = operators::start_session(database, &operator.operator_id)
+    let laptop = operators::start_session(database, &operator.operator_id, SignedInWith::Password)
         .await
         .expect("session");
     registration_options(&test, by, "pbx.test").await;
@@ -11218,9 +11247,16 @@ fn refused<T>(finished: Finished<T>) -> PasskeyRefusal {
 /// password.
 async fn session_token(test: &TestDatabase, account: Actor<'_>) -> String {
     match account {
-        Actor::User(user) => sessions::start(&test.database, &user.user_id).await,
+        Actor::User(user) => {
+            sessions::start(&test.database, &user.user_id, SignedInWith::Password).await
+        }
         Actor::Operator(operator) => {
-            operators::start_session(&test.database, &operator.operator_id).await
+            operators::start_session(
+                &test.database,
+                &operator.operator_id,
+                SignedInWith::Password,
+            )
+            .await
         }
     }
     .expect("a session")
@@ -30798,6 +30834,10 @@ async fn a_deleted_organisation_takes_every_row_of_its_own_and_nothing_else() {
     .await
     .expect("accepted");
     let administrator = the_administrator(&test, &tenant).await;
+    // The organisation holds a session, which goes with it.
+    sessions::start(database, &administrator.user_id, SignedInWith::Password)
+        .await
+        .expect("a session");
     let by = Actor::User(&administrator);
     let prompt = prompts::create(database, by, &tenant, "Done", &wav(1000))
         .await
@@ -40106,7 +40146,7 @@ mod identity_provider_sign_in {
             .finish_for_session(f.sign_in_as("pw-1", "pw1@example.com", |_| {}).await)
             .await;
         // Changing a password needs the current one, which this account does not have.
-        let session = sessions::start(&f.test.database, &user.user_id)
+        let session = sessions::start(&f.test.database, &user.user_id, SignedInWith::Password)
             .await
             .unwrap();
         let changed = accounts::change_password(
@@ -40123,7 +40163,7 @@ mod identity_provider_sign_in {
         assert_eq!(changed, PasswordChanged::WrongCurrentPassword);
         // THE POSITIVE CONTROL: the same change by an account that has the password works.
         let alex = the_administrator(&f.test, &f.tenant).await;
-        let session = sessions::start(&f.test.database, &alex.user_id)
+        let session = sessions::start(&f.test.database, &alex.user_id, SignedInWith::Password)
             .await
             .unwrap();
         let changed = accounts::change_password(
@@ -42838,7 +42878,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
         vec![
             105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
             122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138,
-            139, 140, 141, 142,
+            139, 140, 141, 142, 143,
         ]
     );
     drop(connection);
@@ -43241,7 +43281,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
         vec![
             106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
             123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
-            140, 141, 142
+            140, 141, 142, 143
         ]
     );
     assert_eq!(report.schema_version, latest_version());
@@ -43276,6 +43316,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
     expected.insert("tenant_cdr_delivery".to_owned(), 0);
     expected.insert("cdr_delivery_outbox".to_owned(), 0);
     expected.insert("carrier_network_approvals".to_owned(), 0);
+    expected.insert("deployment_second_factor_policy".to_owned(), 1);
     assert_eq!(row_counts(&*connection, "siphon_pbx").await, expected);
     let partitions: i64 = connection
         .query_one(
@@ -49434,5 +49475,545 @@ async fn two_organisations_whose_names_resolve_to_one_address_have_no_owner_but_
             .expect("owner"),
         owned_by(&tenant, trunks::Settledness::Settled)
     );
+    test.finish().await.expect("cleanup");
+}
+
+// ---- Requiring a second factor ----
+
+/// Write the deployment's switches as `siphon-pbx` does at start.
+async fn require(test: &TestDatabase, operators: bool, organisations: bool, grace_days: u32) {
+    second_factor_policy::apply_deployment(
+        &test.database,
+        &SecondFactorConfig {
+            require_operators: operators,
+            require_organisations: organisations,
+            grace_days,
+        },
+        "pbx.test",
+    )
+    .await
+    .expect("policy applied");
+}
+
+/// Make every account and every switch of the deployment thirty days old, so a grace of fourteen days is
+/// over for all of them: the tests read the database's clock, so the past is written rather than waited for.
+async fn age_everything(test: &TestDatabase) {
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .batch_execute(
+            "UPDATE users SET created_at = now() - interval '30 days';
+             UPDATE operators SET created_at = now() - interval '30 days';
+             UPDATE deployment_second_factor_policy SET
+                 operators_since = CASE WHEN operators_since IS NOT NULL THEN now() - interval '30 days' END,
+                 organisations_since = CASE WHEN organisations_since IS NOT NULL THEN now() - interval '30 days' END;
+             UPDATE tenants SET second_factor_required_at =
+                 CASE WHEN second_factor_required_at IS NOT NULL THEN now() - interval '30 days' END",
+        )
+        .await
+        .expect("aged");
+}
+
+async fn user_standing(
+    test: &TestDatabase,
+    tenant: &TenantId,
+    token: &str,
+) -> SecondFactorStanding {
+    sessions::user_with_standing(&test.database, tenant, token)
+        .await
+        .expect("lookup")
+        .expect("a session")
+        .1
+}
+
+async fn operator_standing(test: &TestDatabase, token: &str) -> SecondFactorStanding {
+    operators::session_operator_with_standing(&test.database, token)
+        .await
+        .expect("lookup")
+        .expect("a session")
+        .1
+}
+
+async fn operator_session(test: &TestDatabase) -> NewSession {
+    operators::sign_in(&test.database, "operator@example.com", PASSWORD, now())
+        .await
+        .expect("sign in")
+        .map(session_of)
+        .expect("signed in")
+}
+
+#[tokio::test]
+async fn a_user_is_restricted_to_enrolling_once_the_grace_is_over_and_enrolling_lifts_it_on_the_next_lookup()
+ {
+    let (test, tenant, user) = set_up().await;
+    let (administrator, session) = administrator_session(&test, &tenant).await;
+    let account = Actor::User(&administrator);
+
+    // Nothing is required until the deployment says so.
+    assert_eq!(
+        user_standing(&test, &tenant, &session.token).await,
+        SecondFactorStanding::NotRequired
+    );
+
+    // Switched on, the session that is already open is inside its grace: the requirement reaches it with
+    // its next request, and the deadline is the grace after now.
+    require(&test, false, true, 14).await;
+    let SecondFactorStanding::Grace { deadline } =
+        user_standing(&test, &tenant, &session.token).await
+    else {
+        panic!("a new account has a grace");
+    };
+    let days = deadline
+        .since(jiff::Timestamp::now())
+        .expect("span")
+        .total((
+            jiff::Unit::Second,
+            jiff::SpanRelativeTo::days_are_24_hours(),
+        ))
+        .expect("seconds")
+        / 86_400.0;
+    assert!((13.9..14.1).contains(&days), "{days} days of grace");
+
+    // Turned off and on again, the grace starts again rather than carrying on from the first time.
+    age_everything(&test).await;
+    assert_eq!(
+        user_standing(&test, &tenant, &session.token).await,
+        SecondFactorStanding::EnrolmentOnly
+    );
+    require(&test, false, false, 14).await;
+    assert_eq!(
+        user_standing(&test, &tenant, &session.token).await,
+        SecondFactorStanding::NotRequired
+    );
+    require(&test, false, true, 14).await;
+    assert!(matches!(
+        user_standing(&test, &tenant, &session.token).await,
+        SecondFactorStanding::Grace { .. }
+    ));
+
+    // Writing the same switches again, as every node does at start, keeps the moment the switch was first
+    // seen on, so the grace does not move.
+    age_everything(&test).await;
+    require(&test, false, true, 14).await;
+    assert_eq!(
+        user_standing(&test, &tenant, &session.token).await,
+        SecondFactorStanding::EnrolmentOnly
+    );
+
+    // The same account through its identity provider is exempt; the positive control beside the restriction
+    // above, which is the same account signing in with a password.
+    let sso = sessions::start(&test.database, &user, SignedInWith::Sso)
+        .await
+        .expect("session");
+    assert_eq!(
+        user_standing(&test, &tenant, &sso.token).await,
+        SecondFactorStanding::Exempt
+    );
+    let invited = sessions::start(&test.database, &user, SignedInWith::Invite)
+        .await
+        .expect("session");
+    assert_eq!(
+        user_standing(&test, &tenant, &invited.token).await,
+        SecondFactorStanding::EnrolmentOnly
+    );
+
+    // Enrolling lifts the restriction on the very next lookup, in the session that did it.
+    turn_on(&test, account, &session.token).await;
+    assert_eq!(
+        user_standing(&test, &tenant, &session.token).await,
+        SecondFactorStanding::Compliant
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_passkey_made_for_the_organisations_first_hostname_meets_the_requirement_and_one_for_another_does_not()
+ {
+    let (test, tenant, _user) = set_up().await;
+    let (administrator, session) = administrator_session(&test, &tenant).await;
+    let account = Actor::User(&administrator);
+    require(&test, false, true, 14).await;
+    age_everything(&test).await;
+    assert_eq!(
+        user_standing(&test, &tenant, &session.token).await,
+        SecondFactorStanding::EnrolmentOnly
+    );
+
+    // The first hostname is office.test: a passkey made for it counts.
+    let mut authenticator = SoftwareAuthenticator::default();
+    add_passkey(
+        &test,
+        &mut authenticator,
+        account,
+        "office.test",
+        "Laptop",
+        Algorithm::Es256,
+    )
+    .await;
+    assert_eq!(
+        user_standing(&test, &tenant, &session.token).await,
+        SecondFactorStanding::Compliant
+    );
+    // Positive control for the other half: once its relying party is no longer the organisation's, the same
+    // passkey stops counting and the account is restricted again.
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .execute("UPDATE passkeys SET rp_id = 'gone.test'", &[])
+        .await
+        .expect("moved");
+    assert_eq!(
+        user_standing(&test, &tenant, &session.token).await,
+        SecondFactorStanding::EnrolmentOnly
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_is_restricted_by_the_deployments_operator_switch_alone_and_a_passkey_for_the_console_lifts_it()
+ {
+    let (test, tenant, _user) = set_up().await;
+    let session = operator_session(&test).await;
+    let (_, member_session) = administrator_session(&test, &tenant).await;
+
+    // The organisations' switch does not reach an operator, and the operators' does not reach a user.
+    require(&test, false, true, 14).await;
+    age_everything(&test).await;
+    assert_eq!(
+        operator_standing(&test, &session.token).await,
+        SecondFactorStanding::NotRequired
+    );
+    assert_eq!(
+        user_standing(&test, &tenant, &member_session.token).await,
+        SecondFactorStanding::EnrolmentOnly
+    );
+    require(&test, true, false, 14).await;
+    age_everything(&test).await;
+    assert_eq!(
+        operator_standing(&test, &session.token).await,
+        SecondFactorStanding::EnrolmentOnly
+    );
+    assert_eq!(
+        user_standing(&test, &tenant, &member_session.token).await,
+        SecondFactorStanding::NotRequired
+    );
+
+    let sso = operators::start_session(
+        &test.database,
+        &operators::session_operator(&test.database, &session.token)
+            .await
+            .expect("lookup")
+            .expect("an operator")
+            .operator_id,
+        SignedInWith::Sso,
+    )
+    .await
+    .expect("session");
+    assert_eq!(
+        operator_standing(&test, &sso.token).await,
+        SecondFactorStanding::Exempt
+    );
+
+    let operator = operators::session_operator(&test.database, &session.token)
+        .await
+        .expect("lookup")
+        .expect("an operator");
+    let account = Actor::Operator(&operator);
+    let mut authenticator = SoftwareAuthenticator::default();
+    add_passkey(
+        &test,
+        &mut authenticator,
+        account,
+        "pbx.test",
+        "Console key",
+        Algorithm::Ed25519,
+    )
+    .await;
+    assert_eq!(
+        operator_standing(&test, &session.token).await,
+        SecondFactorStanding::Compliant
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_account_that_must_have_a_second_factor_cannot_turn_off_or_delete_its_last_one() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let (administrator, session) = administrator_session(&test, &tenant).await;
+    let account = Actor::User(&administrator);
+    let mut authenticator = SoftwareAuthenticator::default();
+    let passkey = add_passkey(
+        &test,
+        &mut authenticator,
+        account,
+        "office.test",
+        "Laptop",
+        Algorithm::Es256,
+    )
+    .await;
+    turn_on(&test, account, &session.token).await;
+    require(&test, false, true, 14).await;
+
+    // The app goes: the passkey stays, so the account still has one.
+    assert!(matches!(
+        second_factor::disable(database, account, &session.token, PASSWORD).await,
+        Ok(PasswordChecked::Done(()))
+    ));
+    // The passkey is now the last factor: deleting it is refused and it stays.
+    assert!(matches!(
+        passkeys::delete(database, account, &session.token, &passkey.id, PASSWORD).await,
+        Err(Error::SecondFactorRequired(_))
+    ));
+    assert_eq!(
+        rows_of(&test, "passkeys", "user_id", administrator.user_id.as_str()).await,
+        1
+    );
+
+    // With the app on again, the same deletion is allowed.
+    turn_on(&test, account, &session.token).await;
+    assert!(matches!(
+        passkeys::delete(database, account, &session.token, &passkey.id, PASSWORD).await,
+        Ok(PasswordChecked::Done(()))
+    ));
+    // And now the app is the last: turning it off is refused, and it stays on.
+    assert!(matches!(
+        second_factor::disable(database, account, &session.token, PASSWORD).await,
+        Err(Error::SecondFactorRequired(_))
+    ));
+    assert!(status_of(&test, account).await.enabled);
+
+    // Positive control: where nothing is required, the same last factor goes.
+    require(&test, false, false, 14).await;
+    assert!(matches!(
+        second_factor::disable(database, account, &session.token, PASSWORD).await,
+        Ok(PasswordChecked::Done(()))
+    ));
+    assert!(!status_of(&test, account).await.enabled);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_administrator_turns_the_organisations_requirement_on_only_with_a_factor_of_their_own_and_never_off_under_the_deployments()
+ {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let (administrator, session) = administrator_session(&test, &tenant).await;
+    let operator = operator_session(&test).await;
+
+    // Without a factor of their own, turning it on is refused and nothing is written.
+    assert!(matches!(
+        second_factor_policy::set_organisation_requirement(database, &administrator, &tenant, true)
+            .await,
+        Err(Error::EnrolFirst)
+    ));
+    assert!(
+        !second_factor_policy::organisation_policy(database, &tenant)
+            .await
+            .expect("policy")
+            .required
+    );
+
+    turn_on(&test, Actor::User(&administrator), &session.token).await;
+    let on =
+        second_factor_policy::set_organisation_requirement(database, &administrator, &tenant, true)
+            .await
+            .expect("turned on");
+    assert!(on.required && !on.required_by_deployment);
+    let entry = latest_entry(&test, AuditScope::Tenant(&tenant)).await;
+    assert_eq!(
+        (entry.action.as_str(), entry.subject.as_str()),
+        ("organisation.second_factor_required_set", "on")
+    );
+    // Only this organisation's users and not the operator, who has no organisation.
+    age_everything(&test).await;
+    assert_eq!(
+        operator_standing(&test, &operator.token).await,
+        SecondFactorStanding::NotRequired
+    );
+
+    // Turning it on again keeps the first moment, so nobody's grace restarts.
+    let first: std::time::SystemTime = database
+        .get()
+        .await
+        .expect("connection")
+        .query_one("SELECT second_factor_required_at FROM tenants", &[])
+        .await
+        .expect("row")
+        .get(0);
+    second_factor_policy::set_organisation_requirement(database, &administrator, &tenant, true)
+        .await
+        .expect("again");
+    let second: std::time::SystemTime = database
+        .get()
+        .await
+        .expect("connection")
+        .query_one("SELECT second_factor_required_at FROM tenants", &[])
+        .await
+        .expect("row")
+        .get(0);
+    assert_eq!(first, second);
+
+    // Under the deployment's switch it cannot be turned off, and the refusal says which it is.
+    require(&test, false, true, 14).await;
+    let policy = second_factor_policy::organisation_policy(database, &tenant)
+        .await
+        .expect("policy");
+    assert!(policy.required && policy.required_by_deployment);
+    assert!(matches!(
+        second_factor_policy::set_organisation_requirement(
+            database,
+            &administrator,
+            &tenant,
+            false
+        )
+        .await,
+        Err(Error::SecondFactorRequired(_))
+    ));
+    // Positive control: with the deployment's switch off, the organisation turns its own off.
+    require(&test, false, false, 14).await;
+    let off = second_factor_policy::set_organisation_requirement(
+        database,
+        &administrator,
+        &tenant,
+        false,
+    )
+    .await
+    .expect("turned off");
+    assert!(!off.required);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn resetting_a_second_factor_removes_the_factors_and_ends_the_sessions_and_is_recorded() {
+    let (test, tenant, user) = set_up().await;
+    let database = &test.database;
+    let (administrator, session) = administrator_session(&test, &tenant).await;
+    let account = Actor::User(&administrator);
+    let mut authenticator = SoftwareAuthenticator::default();
+    add_passkey(
+        &test,
+        &mut authenticator,
+        account,
+        "office.test",
+        "Laptop",
+        Algorithm::Es256,
+    )
+    .await;
+    turn_on(&test, account, &session.token).await;
+    let operator_token = operator_session(&test).await;
+    let operator = operators::session_operator(database, &operator_token.token)
+        .await
+        .expect("lookup")
+        .expect("an operator");
+    assert_eq!(
+        rows_of(&test, "second_factors", "user_id", user.as_str()).await,
+        1
+    );
+    assert_eq!(
+        rows_of(&test, "passkeys", "user_id", user.as_str()).await,
+        1
+    );
+
+    let reset = second_factor_policy::reset(
+        database,
+        &operator,
+        second_factor_policy::ResetFor::User {
+            tenant: &tenant,
+            email: "ADMIN@example.com",
+        },
+    )
+    .await
+    .expect("reset")
+    .expect("an account");
+    assert_eq!(reset.email, "admin@example.com");
+    assert!(reset.authenticator_removed);
+    assert_eq!(reset.passkeys_removed, 1);
+    for table in ["second_factors", "recovery_codes", "passkeys", "sessions"] {
+        assert_eq!(
+            rows_of(&test, table, "user_id", user.as_str()).await,
+            0,
+            "{table}"
+        );
+    }
+    assert!(!user_signed_in(&test, &tenant, &session.token).await);
+    let entry = latest_entry(&test, AuditScope::Tenant(&tenant)).await;
+    assert_eq!(
+        (entry.action.as_str(), entry.subject.as_str()),
+        ("second_factor.reset", "admin@example.com")
+    );
+    // The password still signs in, now to a session without a factor, which a required account enrols from.
+    assert!(matches!(
+        sessions::sign_in(database, &tenant, "admin@example.com", PASSWORD, now())
+            .await
+            .expect("sign in"),
+        Some(SignedIn::Session(_))
+    ));
+    // Nobody by that address: nothing is changed.
+    assert!(
+        second_factor_policy::reset(
+            database,
+            &operator,
+            second_factor_policy::ResetFor::User {
+                tenant: &tenant,
+                email: "nobody@example.com",
+            },
+        )
+        .await
+        .expect("reset")
+        .is_none()
+    );
+
+    // An operator's own, recorded against no organisation, and ending their sessions too.
+    let console = operators::session_operator(database, &operator_token.token)
+        .await
+        .expect("lookup")
+        .expect("an operator");
+    turn_on(&test, Actor::Operator(&console), &operator_token.token).await;
+    let again = second_factor_policy::reset(
+        database,
+        &operator,
+        second_factor_policy::ResetFor::Operator {
+            email: "operator@example.com",
+        },
+    )
+    .await
+    .expect("reset")
+    .expect("an operator");
+    assert!(again.authenticator_removed);
+    assert!(!operator_signed_in(&test, &operator_token.token).await);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_users_list_shows_who_has_enrolled_and_how_many_passkeys_they_can_use() {
+    let (test, tenant, _user) = set_up().await;
+    let (administrator, session) = administrator_session(&test, &tenant).await;
+    let account = Actor::User(&administrator);
+    let before = siphon_pbx_core::users::list(&test.database, &tenant)
+        .await
+        .expect("people");
+    assert_eq!(before.users.len(), 1);
+    assert!(!before.users[0].second_factor);
+    assert_eq!(before.users[0].passkeys, 0);
+
+    turn_on(&test, account, &session.token).await;
+    let mut authenticator = SoftwareAuthenticator::default();
+    add_passkey(
+        &test,
+        &mut authenticator,
+        account,
+        "office.test",
+        "Laptop",
+        Algorithm::Es256,
+    )
+    .await;
+    let after = siphon_pbx_core::users::list(&test.database, &tenant)
+        .await
+        .expect("people");
+    assert!(after.users[0].second_factor);
+    assert_eq!(after.users[0].passkeys, 1);
     test.finish().await.expect("cleanup");
 }
