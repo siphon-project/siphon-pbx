@@ -104,7 +104,7 @@ use siphon_pbx_core::live_calls::LiveCalls;
 use siphon_pbx_core::migrate::{MIGRATIONS, MigrationError, latest_version, migrate};
 use siphon_pbx_core::{
     branding, database_roles, hostnames, instances, leader, message_waiting, operators, password,
-    siphon_sip_reload, system, trunk_hosts, trunk_ownership, trunks, voicemail_email,
+    siphon_sip_reload, siprec, system, trunk_hosts, trunk_ownership, trunks, voicemail_email,
 };
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
@@ -1793,8 +1793,9 @@ async fn shutdown_signal() {
 /// What init-telephony reads out of the database, each part best-effort.
 #[derive(Default)]
 struct StoredRenderingInputs {
-    /// Every network a trunk is configured at, which the rendered abuse controls exempt because a carrier
-    /// cannot clear its own ban score. Empty when they could not be read.
+    /// Every network a trunk is configured at, and every narrow SIPREC recording source, which the rendered
+    /// abuse controls exempt because a carrier cannot clear its own ban score and a recording client's
+    /// sessions would otherwise trip the rate limit. Empty when they could not be read.
     trunk_networks: Vec<String>,
     /// The brand's SIP product as stored, `None` when it could not be read: no database, or no `branding`
     /// table yet. `telephony::sip_product` checks it again and decides what is rendered.
@@ -1872,7 +1873,7 @@ async fn stored_rendering_inputs() -> StoredRenderingInputs {
         return StoredRenderingInputs::default();
     }
     // Without this the carrier can be banned by the abuse controls and inbound calling stops.
-    let trunk_networks = match trunks::peer_networks(&database).await {
+    let mut trunk_networks = match trunks::peer_networks(&database).await {
         Ok(networks) => networks,
         Err(error) => {
             eprintln!(
@@ -1882,6 +1883,25 @@ async fn stored_rendering_inputs() -> StoredRenderingInputs {
             Vec::new()
         }
     };
+    // A recording client that sends sessions and keep-alives from one address would otherwise trip the
+    // rate limit and have every recording dropped for the length of the ban. Read apart from the trunks so
+    // a schema without SIPREC tables (an older install, before it migrates) loses only these.
+    match siprec::exempt_networks(&database).await {
+        Ok(networks) => {
+            for network in networks {
+                if !trunk_networks.contains(&network) {
+                    trunk_networks.push(network);
+                }
+            }
+            trunk_networks.sort();
+        }
+        Err(error) => {
+            eprintln!(
+                "cannot read the SIPREC source networks, so the abuse controls will not exempt \
+                 the recording clients: {error}"
+            );
+        }
+    }
     // An older schema has no branding table, and that is an ordinary reason to send the stock product.
     let sip_product = match branding::get(&database).await {
         Ok(brand) => Some(brand.sip_product),
