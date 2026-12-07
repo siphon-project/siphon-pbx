@@ -633,7 +633,7 @@ impl App {
             builder = builder.header(header::ORIGIN, "https://attacker.test");
         }
         let request = builder.body(Body::from(body.to_string())).unwrap();
-        self.send(request).await
+        self.send_internal(request).await
     }
 
     /// A read of an internal provisioning route, with an optional Bearer token and an optional browser
@@ -647,7 +647,19 @@ impl App {
             builder = builder.header(header::ORIGIN, "https://attacker.test");
         }
         let request = builder.body(Body::empty()).unwrap();
-        self.send(request).await
+        self.send_internal(request).await
+    }
+
+    /// `request` sent to the internal listener, where siphon-sip's `/internal` routes are served, rather
+    /// than to the main one, which answers them `404`.
+    async fn send_internal(&mut self, request: Request<Body>) -> Reply {
+        let main = std::mem::replace(
+            &mut self.router,
+            siphon_pbx_api::metrics_router(self.state.clone()),
+        );
+        let reply = self.send(request).await;
+        self.router = main;
+        reply
     }
 
     /// A request shaped as a program sends it with an operator token: the token as a bearer credential, no
@@ -9277,6 +9289,69 @@ async fn registration_state_has_no_http_route_any_more() {
         .fetch("/internal/gateways", Some("t0ken"), false)
         .await;
     assert_eq!(served.status, StatusCode::OK, "{}", served.body);
+    test.finish().await.expect("cleanup");
+}
+
+/// siphon-sip's routes are served on the internal listener and on no other: the main listener, which the
+/// TLS proxy forwards and a stack publishes, answers them `404` with the right token and no Origin, exactly
+/// as a request siphon-sip would send. The internal listener answering the same request `200` is the
+/// positive control, or a stack that served the route nowhere would pass.
+#[tokio::test]
+async fn internal_routes_are_served_on_the_internal_listener_and_not_the_main_one() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let mut server = App::new(&test).with_registration_token("t0ken");
+    let internal = server
+        .fetch("/internal/gateways", Some("t0ken"), false)
+        .await;
+    assert_eq!(internal.status, StatusCode::OK, "{}", internal.body);
+    for path in ["/internal/gateways", "/internal/registrants", "/internal"] {
+        let request = Request::builder()
+            .method("GET")
+            .uri(path)
+            .header(header::HOST, &server.host)
+            .header(header::AUTHORIZATION, "Bearer t0ken")
+            .body(Body::empty())
+            .unwrap();
+        let main = server.send(request).await;
+        assert_eq!(
+            main.status,
+            StatusCode::NOT_FOUND,
+            "{path} on the main listener: {}",
+            main.body
+        );
+    }
+    let pushed = Request::builder()
+        .method("POST")
+        .uri("/internal/registration-access")
+        .header(header::HOST, &server.host)
+        .header(header::AUTHORIZATION, "Bearer t0ken")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "realm": "office.test", "source": "192.0.2.1" }).to_string(),
+        ))
+        .unwrap();
+    let main = server.send(pushed).await;
+    assert_eq!(
+        main.status,
+        StatusCode::NOT_FOUND,
+        "a POST on the main listener: {}",
+        main.body
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// With no shared token there is no siphon-sip to serve, and the internal listener mounts none of its routes.
+#[tokio::test]
+async fn the_internal_listener_serves_no_internal_route_without_the_token() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let mut server = App::new(&test);
+    let served = server
+        .fetch("/internal/gateways", Some("t0ken"), false)
+        .await;
+    assert_eq!(served.status, StatusCode::NOT_FOUND, "{}", served.body);
+    // The control: the same listener is there and serves what it always has.
+    let healthy = server.fetch("/healthz", None, false).await;
+    assert_eq!(healthy.status, StatusCode::OK);
     test.finish().await.expect("cleanup");
 }
 

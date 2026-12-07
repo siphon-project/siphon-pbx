@@ -62,7 +62,10 @@ makes the session cookies secure. `tls` requires it. `deploy/deploy-remote.sh` r
 Where Prometheus metrics and the health check are served. Kept off the API's address so only the monitoring
 stack needs to reach it. It also serves the two questions the TLS proxy asks before it acts: `/tls/allowed`
 (may a certificate be issued for a name) and `/ws/allowed` (may this browser's WebSocket upgrade on `/sip` go through,
-by the organisation's list of origins), so the proxy must reach it.
+by the organisation's list of origins), so the proxy must reach it. With telephony it also serves siphon-sip's
+`/internal` routes (its trunk and gateway polls and its script's questions, behind the shared token), which the
+main listener does not: siphon-sip is rendered with this port, so a stack with telephony refuses to start
+without it. Never publish it.
 - Default: unset (not served) in the binary; `0.0.0.0:9109` in `base`, the internal address on 9109 in
   `host`. Layers: base, host. Read by: siphon-pbx. On change: siphon-pbx restarts.
 

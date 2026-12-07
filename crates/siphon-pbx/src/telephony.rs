@@ -91,8 +91,10 @@ const HEP_PORT: u16 = 9060;
 /// the media window from 30000 up. siphon-sip's own documentation suggests 9091 for this, which is the
 /// engine's metrics port here, so it is deliberately not that.
 const ADMIN_PORT: u16 = 9093;
-/// siphon-pbx's own HTTP listener, which siphon-sip polls the carriers and the registering trunks from.
-const INTERNAL_PORT: u16 = 8080;
+/// siphon-pbx's internal listener (`SIPHON_PBX_METRICS_LISTEN`), which siphon-sip polls the carriers and the
+/// registering trunks from and its script asks its questions of. Not the main listener on 8080: that one is
+/// forwarded by the TLS proxy and published on the host, and siphon-pbx no longer serves `/internal` there.
+const INTERNAL_PORT: u16 = 9109;
 /// Where siphon-sip takes the proxy's re-encrypted SIP/TLS when nothing says otherwise: every
 /// interface of the compose network, on the same port a phone dials, which is how the proxy reaches it
 /// from its own container.
@@ -1307,20 +1309,20 @@ mod tests {
     fn a_named_node_polls_for_its_own_trunks_and_the_default_node_renders_what_it_always_did() {
         let named = NodeId::parse("pbx-node-2").expect("valid");
         assert_eq!(
-            registrant_url("http://127.0.0.1:8080", &named),
-            "http://127.0.0.1:8080/internal/registrants?node=pbx-node-2"
+            registrant_url("http://127.0.0.1:9109", &named),
+            "http://127.0.0.1:9109/internal/registrants?node=pbx-node-2"
         );
         assert_eq!(
-            registrant_url("http://127.0.0.1:8080", &NodeId::default()),
-            "http://127.0.0.1:8080/internal/registrants"
+            registrant_url("http://127.0.0.1:9109", &NodeId::default()),
+            "http://127.0.0.1:9109/internal/registrants"
         );
     }
 
     #[test]
     fn the_lookup_template_keeps_the_aor_placeholder_and_never_names_a_node() {
         assert_eq!(
-            registrant_lookup_url("http://127.0.0.1:8080"),
-            "http://127.0.0.1:8080/internal/registrants/lookup?aor={aor}"
+            registrant_lookup_url("http://127.0.0.1:9109"),
+            "http://127.0.0.1:9109/internal/registrants/lookup?aor={aor}"
         );
     }
 
@@ -2124,7 +2126,7 @@ mod tests {
         assert_eq!(namespace.admin_listen, "127.0.0.1:9093");
         assert_eq!(namespace.engine_address, "127.0.0.1:8081");
         assert_eq!(namespace.hep_endpoint, "127.0.0.1:9060");
-        assert_eq!(namespace.internal_url, "http://127.0.0.1:8080");
+        assert_eq!(namespace.internal_url, "http://127.0.0.1:9109");
     }
 
     #[test]
@@ -2140,7 +2142,7 @@ mod tests {
         assert_eq!(namespace.admin_listen, "127.0.0.9:9093");
         assert_eq!(namespace.engine_address, "127.0.0.9:8081");
         assert_eq!(namespace.hep_endpoint, "127.0.0.9:9060");
-        assert_eq!(namespace.internal_url, "http://127.0.0.9:8080");
+        assert_eq!(namespace.internal_url, "http://127.0.0.9:9109");
     }
 
     #[test]
@@ -2152,7 +2154,7 @@ mod tests {
         assert_eq!(namespace.sip_listen, "198.51.100.7:5060");
         assert_eq!(namespace.metrics_listen, "198.51.100.7:8888");
         assert_eq!(namespace.control_listen, "127.0.0.1:9092");
-        assert_eq!(namespace.internal_url, "http://127.0.0.1:8080");
+        assert_eq!(namespace.internal_url, "http://127.0.0.1:9109");
     }
 
     #[test]
@@ -2188,7 +2190,7 @@ mod tests {
             "127.0.77.1:9093",
             "127.0.77.1:8081",
             "127.0.77.1:9060",
-            "http://127.0.77.1:8080/internal/gateways",
+            "http://127.0.77.1:9109/internal/gateways",
         ] {
             assert!(
                 written.contains(expected),
@@ -2205,7 +2207,7 @@ mod tests {
             "127.0.0.1:9093",
             "127.0.0.1:8081",
             "127.0.0.1:9060",
-            "http://127.0.0.1:8080",
+            "http://127.0.0.1:9109",
         ] {
             assert!(
                 !written.contains(stale),

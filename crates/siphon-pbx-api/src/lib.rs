@@ -40,7 +40,7 @@ use axum::extract::{DefaultBodyLimit, Request};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{any, delete, get, post, put};
 use siphon_pbx_core::db::Database;
 use siphon_pbx_core::hostnames::PublicAddress;
 use siphon_pbx_core::message_waiting;
@@ -313,6 +313,59 @@ pub fn cluster_router(state: AppState) -> Router {
         .layer(middleware::from_fn(security_headers))
         .layer(middleware::from_fn(log_request))
         .with_state(state)
+}
+
+/// The routes siphon-sip reaches: its provisioning polls and its script's questions, authenticated by the
+/// shared token and refusing any Origin (like /mcp). They carry no site: the organisation is worked out from
+/// what each request names.
+///
+/// **Served on the internal listener alone** (`metrics::router`, bound to the telephony address and published
+/// nowhere), never on the main one: the main listener is the one the TLS proxy forwards and the one a stack
+/// publishes on the host, so a route here would answer the internet behind nothing but the shared token. The
+/// main router answers `/internal` and everything under it `404`, so an old siphon-sip still polling the main
+/// port reads a failure (which leaves its trunks registered) rather than the console's page.
+pub(crate) fn internal_router() -> Router<AppState> {
+    Router::new()
+        .route("/internal/gateways", get(internal::gateways))
+        .route("/internal/registrants", get(internal::registrants))
+        .route(
+            "/internal/registrants/lookup",
+            get(internal::registrant_lookup),
+        )
+        // A lookup, but a POST: it carries SIP identities verbatim rather than URL-encoded into a
+        // query string, and its answer is never to be cached anywhere.
+        .route("/internal/message-waiting", post(internal::message_waiting))
+        .route(
+            "/internal/message-waiting/ims",
+            post(internal::ims_message_waiting),
+        )
+        .route(
+            "/internal/message-waiting/subscribed",
+            post(internal::subscribed),
+        )
+        .route("/internal/message-waiting/ended", post(internal::ended))
+        // The S-CSCF's third-party REGISTERs (TS 24.229 5.4.1.7): which devices of an IMS line are
+        // registered. Trusted by the S-CSCF's address, as the IMS message-summary lookup is.
+        .route(
+            "/internal/ims-registrations",
+            post(internal::ims_registration),
+        )
+        // The busy lamp's three, the same shape for the same reasons. The first is the only one of
+        // the six that decides whether one extension may watch *another*, which is where the
+        // boundary between two organisations on one deployment is enforced.
+        .route("/internal/dialog-state", post(internal::dialog_state))
+        .route(
+            "/internal/dialog-state/subscribed",
+            post(internal::dialog_subscribed),
+        )
+        .route("/internal/dialog-state/ended", post(internal::dialog_ended))
+        // Whether the organisation a REGISTER's realm names takes registrations from the address it
+        // came from: its own access rules, asked once the digest has passed.
+        .route(
+            "/internal/registration-access",
+            post(internal::registration_access),
+        )
+        .layer(DefaultBodyLimit::max(MAX_JSON_BYTES))
 }
 
 /// The whole application: API, UI and the middleware around them.
@@ -1517,53 +1570,6 @@ pub fn router(state: AppState) -> Router {
         )
         .layer(middleware::from_fn_with_state(state.clone(), site::resolve));
 
-    // The routes siphon-sip reaches: its provisioning polls and its script's questions, authenticated by
-    // the shared token and refusing any Origin (like /mcp). They carry no site: the organisation is
-    // worked out from what each request names. Mounted only when a token is configured.
-    let internal = state.registration_token.is_some().then(|| {
-        Router::new()
-            .route("/internal/gateways", get(internal::gateways))
-            .route("/internal/registrants", get(internal::registrants))
-            .route(
-                "/internal/registrants/lookup",
-                get(internal::registrant_lookup),
-            )
-            // A lookup, but a POST: it carries SIP identities verbatim rather than URL-encoded into a
-            // query string, and its answer is never to be cached anywhere.
-            .route("/internal/message-waiting", post(internal::message_waiting))
-            .route(
-                "/internal/message-waiting/ims",
-                post(internal::ims_message_waiting),
-            )
-            .route(
-                "/internal/message-waiting/subscribed",
-                post(internal::subscribed),
-            )
-            .route("/internal/message-waiting/ended", post(internal::ended))
-            // The S-CSCF's third-party REGISTERs (TS 24.229 5.4.1.7): which devices of an IMS line are
-            // registered. Trusted by the S-CSCF's address, as the IMS message-summary lookup is.
-            .route(
-                "/internal/ims-registrations",
-                post(internal::ims_registration),
-            )
-            // The busy lamp's three, the same shape for the same reasons. The first is the only one of
-            // the six that decides whether one extension may watch *another*, which is where the
-            // boundary between two organisations on one deployment is enforced.
-            .route("/internal/dialog-state", post(internal::dialog_state))
-            .route(
-                "/internal/dialog-state/subscribed",
-                post(internal::dialog_subscribed),
-            )
-            .route("/internal/dialog-state/ended", post(internal::dialog_ended))
-            // Whether the organisation a REGISTER's realm names takes registrations from the address it
-            // came from: its own access rules, asked once the digest has passed.
-            .route(
-                "/internal/registration-access",
-                post(internal::registration_access),
-            )
-            .layer(DefaultBodyLimit::max(MAX_JSON_BYTES))
-    });
-
     // The provisioning links a phone fetches. Resolved to a site like the API, so a token only
     // works on the hostnames of the organisation it was issued for, but outside /api/v1 and outside
     // the X-Requested-With gate: what follows the link is a phone, not our own page.
@@ -1615,9 +1621,10 @@ pub fn router(state: AppState) -> Router {
         .merge(mcp)
         .merge(well_known)
         .merge(provisioning);
-    if let Some(internal) = internal {
-        top = top.merge(internal);
-    }
+    // Served on the internal listener instead; see `internal_router`.
+    top = top
+        .route("/internal", any(internal_not_here))
+        .route("/internal/{*rest}", any(internal_not_here));
     top.fallback(ui::serve)
         .layer(middleware::from_fn(security_headers))
         .layer(middleware::from_fn_with_state(
@@ -1626,6 +1633,11 @@ pub fn router(state: AppState) -> Router {
         ))
         .layer(middleware::from_fn(log_request))
         .with_state(state)
+}
+
+/// `/internal` on the main listener: not served here, answered as no route at all.
+async fn internal_not_here() -> StatusCode {
+    StatusCode::NOT_FOUND
 }
 
 async fn api_not_found() -> ApiError {
