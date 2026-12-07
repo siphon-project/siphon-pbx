@@ -665,6 +665,30 @@ grep -q 'Caddy took the rendered configuration' <<<"$init_log" ||
 printf '%s\n' "$init_log"
 office_headers >/dev/null || fail "office.test is not served after the upgrade"
 
+step "siphon-pbx's /internal routes are not served through the proxy, on any name"
+# They are siphon-sip's, which reaches siphon-pbx on the telephony address and never through here. Through the
+# proxy each answers 404 from Caddy, on the operator address and on an organisation's hostname alike.
+for host in office.test pbx.test; do
+  for path in /internal/gateways /internal/registrants /internal /INTERNAL/gateways /internal%2Fgateways; do
+    status="$(curl --silent --output /dev/null --write-out '%{http_code}' --cacert "$root" \
+      --resolve "$host:$https_port:127.0.0.1" "https://$host:$https_port$path")"
+    case "$path" in
+      # An encoded slash is one path segment to Caddy and to siphon-pbx's router both, so it names no internal
+      # route: whatever it is answered, it must not be the route's own 401.
+      /internal%2Fgateways)
+        [ "$status" != 401 ] || fail "$path on $host reached an /internal route through the proxy" ;;
+      *)
+        [ "$status" = 404 ] || fail "$path on $host was answered $status through the proxy, not 404" ;;
+    esac
+  done
+done
+# The positive control: the same route, asked of siphon-pbx directly from beside the proxy, is there and
+# refuses a request with no token. Without it a route that had been removed would pass the step above.
+direct="$(compose exec -T caddy sh -c 'wget -S -O /dev/null http://siphon-pbx:8080/internal/gateways 2>&1' || true)"
+grep -q 'HTTP/1.1 401' <<<"$direct" ||
+  fail "siphon-pbx did not answer /internal/gateways 401 when asked directly, so the 404s prove nothing: $direct"
+printf '/internal is 404 through the proxy on both names, and 401 from siphon-pbx directly\n'
+
 step "SIP over TLS reaches siphon-sip through the front: the SIP domain's certificate is issued on demand and a REGISTER is challenged"
 # A SIP domain that is deliberately not one of the organisation's web hostnames: nothing visits it over
 # HTTPS, so the SIP-TLS connection is the only thing that drives its certificate, which also exercises

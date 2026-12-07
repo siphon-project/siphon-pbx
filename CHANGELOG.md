@@ -6,6 +6,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- **The TLS proxy no longer serves siphon-pbx's `/internal` routes.** They are siphon-sip's (trunk registrations
+  with their credentials, carrier gateways, message-waiting and dialog-state lookups), which it asks on the
+  telephony address, but they also answered on 443 through the proxy, behind only the shared token. The proxy now
+  answers `/internal` and everything under it `404` on every name it serves. A deployment picks this up from its
+  next proxy render, which the upgrade itself does.
+
 ## [1.0.7] - 2026-12-07
 
 ### Added

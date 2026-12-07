@@ -275,6 +275,7 @@ fn site_body(rules: &AddressRules, console: &Hostname) -> String {
     let mut out = String::new();
     match rules.rate_limit {
         None => {
+            out.push_str(SITE_INTERNAL_REFUSAL);
             out.push_str(&site_refusals(rules, console));
             out.push_str(SITE_WEBSOCKET);
             out.push_str(SITE_PROXY);
@@ -285,6 +286,7 @@ fn site_body(rules: &AddressRules, console: &Hostname) -> String {
         Some(limit) => {
             out.push_str(SITE_ROUTE_COMMENT);
             out.push_str("\troute {\n");
+            out.push_str(&indented(SITE_INTERNAL_REFUSAL));
             out.push_str(&indented(&site_refusals(rules, console)));
             out.push_str(&indented(&rate_limit_block(limit)));
             out.push_str(&indented(SITE_WEBSOCKET));
@@ -917,6 +919,18 @@ const SITE_OPEN: &str = r#"https:// {
 	}
 "#;
 
+/// siphon-pbx's `/internal` routes, refused on every public site before anything else is asked.
+///
+/// They are siphon-sip's: its provisioning polls and its script's questions, which it sends straight to
+/// siphon-pbx on the telephony address and never through this proxy. Behind a static shared token they
+/// answered on 443 to anyone who found the path, so a leaked or guessed token was all it took. A `404`
+/// rather than a `403`, so the site does not say there is anything there. Always rendered, whatever the
+/// address rules: no deployment has a reason to serve these publicly.
+const SITE_INTERNAL_REFUSAL: &str = r#"	# siphon-pbx's /internal routes are siphon-sip's, reached on the telephony address and never through here.
+	@internal path /internal /internal/*
+	respond @internal 404
+"#;
+
 /// Why a refused request is answered where it is.
 const SITE_REFUSALS_COMMENT: &str = r#"	# The deployment's address rules (siphon-pbx renders them), by the address that connected: a deny wins,
 	# an allow list admits only what it names, and the console's own list applies at the operator address.
@@ -1064,12 +1078,21 @@ mod tests {
         rules
     }
 
-    /// The site's lines, from its `tls` block's end to its own, comments left out.
+    /// The two lines of [`SITE_INTERNAL_REFUSAL`] that are not its comment, at any indentation. Every site
+    /// renders them, so the helpers below leave them out and the tests that pin them do so on their own.
+    fn is_internal_refusal(line: &str) -> bool {
+        matches!(
+            line.trim_start(),
+            "@internal path /internal /internal/*" | "respond @internal 404"
+        )
+    }
+
+    /// The site's lines, from its `tls` block's end to its own, comments and the `/internal` refusal left out.
     fn site_lines(rendered: &str) -> Vec<&str> {
         let site = &rendered[rendered.find("\nhttps:// {\n").expect("the HTTPS site")..];
         between(site, "\t}", "}")
             .into_iter()
-            .filter(|line| !line.trim_start().starts_with('#'))
+            .filter(|line| !line.trim_start().starts_with('#') && !is_internal_refusal(line))
             .collect()
     }
 
@@ -1096,7 +1119,7 @@ mod tests {
             "\t# SIP over WebSocket for browsers (RFC 7118): an upgrade on /sip is siphon-sip's, any other request is",
         )
         .into_iter()
-        .filter(|line| !line.trim_start().starts_with('#'))
+        .filter(|line| !line.trim_start().starts_with('#') && !is_internal_refusal(line))
         .collect()
     }
 
@@ -1243,6 +1266,126 @@ mod tests {
         assert!(text.contains("respond @address_denied"), "{rendered}");
         let without = render_turns(&rules, None, false);
         assert!(!code_lines(&without).contains("@stun_address"), "{without}");
+    }
+
+    /// Every top-level block of `rendered` that proxies to siphon-pbx, as its lines with comments left out.
+    fn proxying_sites(rendered: &str) -> Vec<Vec<&str>> {
+        let mut sites: Vec<Vec<&str>> = Vec::new();
+        for line in rendered.lines() {
+            if !line.starts_with(['\t', ' ', '#']) && line.ends_with('{') {
+                sites.push(Vec::new());
+            }
+            if let Some(site) = sites.last_mut()
+                && !line.trim_start().starts_with('#')
+            {
+                site.push(line);
+            }
+        }
+        sites
+            .into_iter()
+            .filter(|site| {
+                site.iter()
+                    .any(|line| line.trim_start() == "reverse_proxy siphon-pbx:8080")
+            })
+            .collect()
+    }
+
+    /// Asserts each site that proxies to siphon-pbx refuses `/internal` with a 404 before it refuses, limits,
+    /// upgrades or proxies anything, and returns how many such sites there were.
+    fn assert_internal_refused_first(rendered: &str) -> usize {
+        let sites = proxying_sites(rendered);
+        for site in &sites {
+            let position = |wanted: &str| {
+                site.iter()
+                    .position(|line| line.trim_start().starts_with(wanted))
+            };
+            let matcher = position("@internal path /internal /internal/*").unwrap_or_else(|| {
+                panic!("a site proxies to siphon-pbx with no /internal refusal: {rendered}")
+            });
+            let respond = position("respond @internal 404").expect("the matcher's 404");
+            assert_eq!(respond, matcher + 1, "{rendered}");
+            for later in [
+                "@address_",
+                "@console_address",
+                "rate_limit",
+                "@sip_websocket",
+                "reverse_proxy",
+            ] {
+                if let Some(at) = position(later) {
+                    assert!(
+                        respond < at,
+                        "{later} comes before the /internal refusal: {rendered}"
+                    );
+                }
+            }
+        }
+        sites.len()
+    }
+
+    #[test]
+    fn every_site_refuses_internal_with_a_404_before_anything_else() {
+        let deny = rules(&["198.51.100.0/24"], &["203.0.113.0/24"], &["192.0.2.0/24"]);
+        let renders = [
+            (
+                "default",
+                render(
+                    &stack_directory(),
+                    &AddressRules::default(),
+                    None,
+                    &console(),
+                    CertificateStorage::FileSystem,
+                    CertificateIssuer::Acme,
+                ),
+            ),
+            (
+                "address rules",
+                render(
+                    &stack_directory(),
+                    &deny,
+                    None,
+                    &console(),
+                    CertificateStorage::FileSystem,
+                    CertificateIssuer::Acme,
+                ),
+            ),
+            (
+                "rate limit",
+                render(
+                    &stack_directory(),
+                    &limited(deny.clone(), 300, 60),
+                    None,
+                    &console(),
+                    CertificateStorage::FileSystem,
+                    CertificateIssuer::Acme,
+                ),
+            ),
+            (
+                "wildcard",
+                with_wildcard(
+                    &AddressRules::default(),
+                    &cloudflare_wildcard(),
+                    CertificateIssuer::Acme,
+                ),
+            ),
+            (
+                "turns",
+                render_turns(&limited(deny.clone(), 300, 60), None, true),
+            ),
+            (
+                "turns with a wildcard",
+                render_turns(&AddressRules::default(), Some(&cloudflare_wildcard()), true),
+            ),
+        ];
+        for (name, rendered) in &renders {
+            // The positive control: a render with no proxying site would pass the loop vacuously.
+            let sites = assert_internal_refused_first(rendered);
+            assert!(
+                sites >= 1,
+                "the {name} render has no site that proxies to siphon-pbx: {rendered}"
+            );
+        }
+        // And the wildcard renders proxy from two sites, the on-demand one and the wildcard's, both refused.
+        assert_eq!(assert_internal_refused_first(&renders[3].1), 2);
     }
 
     #[test]
@@ -1968,6 +2111,8 @@ mod tests {
                 "\t\t\t}",
                 "\t\t}",
                 "\t}",
+                "\t@internal path /internal /internal/*",
+                "\trespond @internal 404",
                 "\t@sip_websocket {",
                 "\t\tpath /sip",
                 "\t\theader Connection *Upgrade*",
