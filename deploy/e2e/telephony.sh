@@ -5234,6 +5234,17 @@ internal_status() { # <method> <body or empty> <path>: the status of one interna
      head -n 1 <&3' \
     internal "$stack_address" "$1" "$3" "$rail_token" "$body" | awk '{print $2}'
 }
+internal_get() { # <token or empty> <path>: the status of a GET to the internal listener, as siphon-sip sends it
+  compose exec -T siphon-pbx bash -c \
+    'exec 3<>/dev/tcp/"$1"/9109
+     if [ -n "$3" ]; then
+       printf "GET %s HTTP/1.0\r\nHost: internal\r\nAuthorization: Bearer %s\r\n\r\n" "$2" "$3" >&3
+     else
+       printf "GET %s HTTP/1.0\r\nHost: internal\r\n\r\n" "$2" >&3
+     fi
+     head -n 1 <&3' \
+    internal "$stack_address" "$2" "$1" | awk '{print $2}'
+}
 never_status="$(internal_status POST body /internal/never-a-route)"
 for gone_route in /internal/registrations /internal/trunk-registrations; do
   [ "$(internal_status POST body "$gone_route")" = "$never_status" ] ||
@@ -12352,8 +12363,7 @@ sip_after="$(docker inspect --format '{{.State.StartedAt}}' "$(compose ps --quie
 # The token comes off the secrets volume, which is where siphon-sip takes it from.
 internal_token="$(compose exec -T siphon-pbx cat /secrets/registration_token | tr -d '\r\n')"
 [ -n "$internal_token" ] || fail "the stack has no registration token"
-[ "$(curl --silent --output /dev/null --write-out '%{http_code}' \
-  "http://$stack_address:$port/internal/registrants")" = 401 ] ||
+[ "$(internal_get "" /internal/registrants)" = 401 ] ||
   fail "the trunks to register to are served to a caller with no token"
 # Read the route the way siphon-sip does: with the query its rendered file carries. This stack runs as a
 # named node, so its file asks for that node's own trunks, and a read naming no node is refused.
@@ -12362,13 +12372,9 @@ registrants_query="$(compose run --rm --no-deps -T --entrypoint sh init-telephon
   fail "siphon-sip's rendered registrant source could not be read back"
 [ "$registrants_query" = "/internal/registrants?node=$SIPHON_PBX_NODE_ID" ] ||
   fail "siphon-sip is not rendered to ask for this node's own trunks: '$registrants_query'"
-[ "$(curl --silent --output /dev/null --write-out '%{http_code}' \
-  --header "authorization: Bearer $internal_token" \
-  "http://$stack_address:$port$registrants_query")" = 200 ] ||
+[ "$(internal_get "$internal_token" "$registrants_query")" = 200 ] ||
   fail "siphon-sip's own token does not read the trunks to register to"
-[ "$(curl --silent --output /dev/null --write-out '%{http_code}' \
-  --header "authorization: Bearer $internal_token" \
-  "http://$stack_address:$port/internal/registrants")" = 409 ] ||
+[ "$(internal_get "$internal_token" /internal/registrants)" = 409 ] ||
   fail "a named node serves its trunks to a poll that does not name it"
 
 fi
