@@ -420,9 +420,15 @@ pub async fn disable(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Tenant>> {
     let tenant = organisation_id(&id)?;
-    if tenants::disable(&state.database, &operator, &tenant).await? == tenants::Switched::Changed {
-        // Its Arnacon app sessions end on this node now, and on the others within a sync.
-        state.credential_cache.changed();
+    if let tenants::Switched::Changed {
+        withdrew_app_identities,
+    } = tenants::disable(&state.database, &operator, &tenant).await?
+    {
+        // Its Arnacon app sessions end on this node now, and on the others within a sync. Its SIP
+        // credentials stay as they were, so an organisation with no line asks siphon-sip for nothing.
+        if withdrew_app_identities {
+            state.credential_cache.changed();
+        }
         tracing::warn!(organisation = %tenant, operator = %operator.operator_id, "organisation disabled: its calls, sign-ins and tokens are refused from now on");
     }
     Ok(Json(tenants::get(&state.database, &tenant).await?))
@@ -435,7 +441,10 @@ pub async fn enable(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Tenant>> {
     let tenant = organisation_id(&id)?;
-    if tenants::enable(&state.database, &operator, &tenant).await? == tenants::Switched::Changed {
+    if matches!(
+        tenants::enable(&state.database, &operator, &tenant).await?,
+        tenants::Switched::Changed { .. }
+    ) {
         tracing::info!(organisation = %tenant, operator = %operator.operator_id, "organisation enabled");
     }
     Ok(Json(tenants::get(&state.database, &tenant).await?))

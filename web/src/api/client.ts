@@ -23,6 +23,7 @@ import type {
   AddressRules,
   AddressStatus,
   ArnaconConnection,
+  ArnaconDeployment,
   ArnaconLine,
   WrittenWildcard,
   AiModel,
@@ -684,6 +685,8 @@ export const api = {
     },
     /** The deployment as a Microsoft Teams Direct Routing SBC. */
     teams: () => get<TeamsDeployment>("/operator/teams"),
+    /** The deployment as an Arnacon app endpoint: whether it is one, and its app domain. */
+    arnacon: () => get<ArnaconDeployment>("/operator/arnacon"),
     /** The operators of this siphon-pbx. Nobody removes themselves; that is a 409. */
     operators: {
       list: () => get<OperatorRecord[]>("/operator/operators"),

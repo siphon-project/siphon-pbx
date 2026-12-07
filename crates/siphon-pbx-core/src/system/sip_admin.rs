@@ -1632,7 +1632,7 @@ mod tests {
     fn all_holds_every_route_exactly_once() {
         let mut numbers: Vec<u8> = AdminRoute::ALL.iter().copied().map(number).collect();
         numbers.sort_unstable();
-        assert_eq!(numbers, (0..=13).collect::<Vec<u8>>());
+        assert_eq!(numbers, (0..=14).collect::<Vec<u8>>());
     }
 
     #[test]

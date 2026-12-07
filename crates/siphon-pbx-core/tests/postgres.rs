@@ -30703,7 +30703,9 @@ async fn an_organisation_is_disabled_and_enabled_idempotently_and_its_data_is_ke
         tenants::disable(database, &operator, &tenant)
             .await
             .expect("disable"),
-        tenants::Switched::Changed
+        tenants::Switched::Changed {
+            withdrew_app_identities: false
+        }
     );
     assert!(tenants::is_disabled(database, &tenant).await.expect("read"));
     let disabled_at = tenants::get(database, &tenant)
@@ -30737,7 +30739,9 @@ async fn an_organisation_is_disabled_and_enabled_idempotently_and_its_data_is_ke
         tenants::enable(database, &operator, &tenant)
             .await
             .expect("enable"),
-        tenants::Switched::Changed
+        tenants::Switched::Changed {
+            withdrew_app_identities: false
+        }
     );
     assert_eq!(
         tenants::enable(database, &operator, &tenant)
@@ -32416,9 +32420,15 @@ async fn every_write_that_withdraws_an_arnacon_identity_records_it() {
         &["15550100"],
     );
 
-    tenants::disable(database, operator, &other)
-        .await
-        .expect("disable");
+    // The caller is told, so it asks siphon-sip only when there is something to end.
+    assert_eq!(
+        tenants::disable(database, operator, &other)
+            .await
+            .expect("disable"),
+        tenants::Switched::Changed {
+            withdrew_app_identities: true
+        }
+    );
     generation = expect(
         "disabling an organisation",
         withdrawn_since(&test, generation).await,
@@ -34839,6 +34849,7 @@ impl StandInCaddy {
                     [7; 32],
                 ))),
                 turns_on_organisation_hosts: false,
+                arnacon_domain: None,
             },
             status,
             loads,
@@ -43817,6 +43828,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
     let mut expected = public_counts.clone();
     expected.insert("schema_migrations".to_owned(), MIGRATIONS.len() as i64);
     expected.insert("arnacon_lines".to_owned(), 0);
+    expected.insert("app_identity_changes".to_owned(), 0);
     expected.insert("deployment_siprec".to_owned(), 1);
     expected.insert("tenant_siprec".to_owned(), 0);
     expected.insert("tenant_siprec_sources".to_owned(), 0);

@@ -515,7 +515,7 @@ fn main() -> ExitCode {
             // media engine is the node siphon-pbx registers as. And the same configuration says whether
             // this deployment is a Microsoft Teams SBC, whose listener, certificate and trusted networks are
             // rendered from it.
-            let (isc_application_server, node_id, teams, cluster_address, redis) =
+            let (isc_application_server, node_id, teams, arnacon, cluster_address, redis) =
                 match Config::load(
                     std::env::var_os("SIPHON_PBX_CONFIG")
                         .map(PathBuf::from)
@@ -537,6 +537,7 @@ fn main() -> ExitCode {
                             !s_cscfs.is_empty(),
                             loaded.node_id,
                             loaded.teams,
+                            loaded.arnacon,
                             loaded.cluster_address,
                             loaded.redis,
                         )
@@ -575,6 +576,7 @@ fn main() -> ExitCode {
                 isc_application_server,
                 &node_id,
                 &teams,
+                &arnacon,
                 cluster_address,
                 &redis,
                 &log_shipping,
@@ -1434,6 +1436,7 @@ async fn serve(
                 // The wildcard certificate's DNS credentials are opened with it for every render.
                 master_key: master_key.clone(),
                 turns_on_organisation_hosts: config.turn.tls,
+                arnacon_domain: config.arnacon.hostname(),
             }))
         }
         None => {

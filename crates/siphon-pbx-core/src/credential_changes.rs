@@ -113,46 +113,46 @@ pub struct Pending {
 /// Bumps the generation, which holds that row's lock until the transaction ends: so it is called as the
 /// last thing before the audit record and the commit, after every other lock the write takes, and the
 /// order generations commit in is the order they were drawn.
-pub(crate) async fn record(transaction: &impl GenericClient, change: Change<'_>) -> Result<()> {
+///
+/// Answers how many rows it recorded: none for an extension or an organisation that withdrew no identity,
+/// which is how a caller knows whether there is anything for this node's siphon-sip to be told.
+pub(crate) async fn record(transaction: &impl GenericClient, change: Change<'_>) -> Result<u64> {
     match change {
         Change::Extension { tenant, number } => {
-            record_extension(transaction, tenant, number, false).await?;
+            record_extension(transaction, tenant, number, false).await
         }
         Change::RegistrationWithdrawn { tenant, number } => {
-            record_extension(transaction, tenant, number, true).await?;
+            record_extension(transaction, tenant, number, true).await
         }
-        Change::Realm(realm) => {
-            transaction
-                .execute(
-                    "WITH bumped AS (
+        Change::Realm(realm) => transaction
+            .execute(
+                "WITH bumped AS (
                          UPDATE credential_generation SET generation = generation + 1
                          RETURNING generation
                      )
                      INSERT INTO credential_changes (generation, realm, username)
                      SELECT bumped.generation, $1, NULL FROM bumped",
-                    &[&realm],
-                )
-                .await?;
-        }
-        Change::AppIdentity(identity) => {
-            transaction
-                .execute(
-                    "WITH bumped AS (
+                &[&realm],
+            )
+            .await
+            .map_err(Into::into),
+        Change::AppIdentity(identity) => transaction
+            .execute(
+                "WITH bumped AS (
                          UPDATE credential_generation SET generation = generation + 1
                          RETURNING generation
                      )
                      INSERT INTO app_identity_changes (generation, identity)
                      SELECT bumped.generation, $1 FROM bumped",
-                    &[&identity],
-                )
-                .await?;
-        }
+                &[&identity],
+            )
+            .await
+            .map_err(Into::into),
         // These two bump the generation only when there is an identity to record: an extension or an
         // organisation with no Arnacon line withdraws nothing, and takes no lock for it.
-        Change::AppIdentityOfExtension { tenant, number } => {
-            transaction
-                .execute(
-                    "WITH withdrawn AS (
+        Change::AppIdentityOfExtension { tenant, number } => transaction
+            .execute(
+                "WITH withdrawn AS (
                          SELECT identity FROM arnacon_lines
                          WHERE tenant_id = $1::text::uuid AND extension_number = $2
                      ),
@@ -163,14 +163,13 @@ pub(crate) async fn record(transaction: &impl GenericClient, change: Change<'_>)
                      )
                      INSERT INTO app_identity_changes (generation, identity)
                      SELECT bumped.generation, withdrawn.identity FROM bumped CROSS JOIN withdrawn",
-                    &[&tenant.as_str(), &number],
-                )
-                .await?;
-        }
-        Change::AppIdentitiesOfOrganisation(tenant) => {
-            transaction
-                .execute(
-                    "WITH withdrawn AS (
+                &[&tenant.as_str(), &number],
+            )
+            .await
+            .map_err(Into::into),
+        Change::AppIdentitiesOfOrganisation(tenant) => transaction
+            .execute(
+                "WITH withdrawn AS (
                          SELECT identity FROM arnacon_lines WHERE tenant_id = $1::text::uuid
                      ),
                      bumped AS (
@@ -180,12 +179,11 @@ pub(crate) async fn record(transaction: &impl GenericClient, change: Change<'_>)
                      )
                      INSERT INTO app_identity_changes (generation, identity)
                      SELECT bumped.generation, withdrawn.identity FROM bumped CROSS JOIN withdrawn",
-                    &[&tenant.as_str()],
-                )
-                .await?;
-        }
+                &[&tenant.as_str()],
+            )
+            .await
+            .map_err(Into::into),
     }
-    Ok(())
 }
 
 async fn record_extension(
@@ -193,8 +191,8 @@ async fn record_extension(
     tenant: &TenantId,
     number: &str,
     drops_registration: bool,
-) -> Result<()> {
-    transaction
+) -> Result<u64> {
+    let recorded = transaction
         .execute(
             "WITH bumped AS (
                  UPDATE credential_generation SET generation = generation + 1
@@ -207,7 +205,7 @@ async fn record_extension(
             &[&tenant.as_str(), &number, &drops_registration],
         )
         .await?;
-    Ok(())
+    Ok(recorded)
 }
 
 /// What changed after generation `after`, or with `None` (a node that has flushed nothing yet) only the

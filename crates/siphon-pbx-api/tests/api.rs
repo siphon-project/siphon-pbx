@@ -417,6 +417,7 @@ impl App {
                 issuer: siphon_pbx_core::caddy::CertificateIssuer::Acme,
                 master_key: self.state.master_key.clone(),
                 turns_on_organisation_hosts: false,
+                arnacon_domain: None,
             })),
             ..self.state.clone()
         };
@@ -3647,6 +3648,30 @@ async fn certificate_allowed(app: &App, query: &str) -> StatusCode {
         .await
         .expect("response")
         .status()
+}
+
+/// The Arnacon app listener's domain gets a certificate only on a deployment that is an Arnacon endpoint for
+/// it: the same name is refused on one that is not, and another name is refused on one that is.
+#[tokio::test]
+async fn a_certificate_is_allowed_for_the_arnacon_domain_only_where_it_is_configured() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, _office) = onboard(&test).await;
+    assert_eq!(
+        certificate_allowed(&operator, "?domain=apps.example.com").await,
+        StatusCode::NOT_FOUND
+    );
+    let endpoint = operator.as_an_arnacon_endpoint("Apps.Example.com");
+    for (query, expected) in [
+        ("?domain=apps.example.com", StatusCode::OK),
+        ("?domain=APPS.example.com.", StatusCode::OK),
+        ("?domain=other.example.com", StatusCode::NOT_FOUND),
+    ] {
+        assert_eq!(
+            certificate_allowed(&endpoint, query).await,
+            expected,
+            "{query}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -24165,10 +24190,18 @@ async fn the_arnacon_auth_webhook_answers_from_the_bindings_and_fails_closed() {
 
     // A disabled organisation's identity may not call: the recheck closes its channel.
     let id = organisation_id(&mut operator, "office.test").await;
+    let nudged = operator.state.credential_cache.raised();
     let disabled = operator
         .post(&format!("/api/v1/operator/organisations/{id}/disable"))
         .await;
     assert_eq!(disabled.status, StatusCode::OK, "{}", disabled.body);
+    // It withdrew a bound identity, so this node is asked to end its sessions at once. The control is the
+    // credential test, where disabling an organisation with no line asks for nothing.
+    assert_eq!(
+        operator.state.credential_cache.raised(),
+        nudged + 1,
+        "disabling an organisation with an Arnacon line did not ask for its sessions to end"
+    );
     let after = alices
         .push(path, Some("t0ken"), false, recheck("alice.example.global"))
         .await;
