@@ -32,7 +32,7 @@ export const SECTION_INFO: Record<Section, SectionInfo> = {
     label: "Settings",
     description: "Organisation name, languages, dialling plan, outbound flow and mail server.",
   },
-  integrations: { label: "Integrations", description: "Microsoft Teams and transfer destinations." },
+  integrations: { label: "Integrations", description: "Microsoft Teams, Arnacon and transfer destinations." },
   data_sharing: {
     label: "Data sharing",
     description:

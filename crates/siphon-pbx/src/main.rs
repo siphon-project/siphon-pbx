@@ -1576,6 +1576,7 @@ async fn serve(
             &config.teams,
         )
         .map(|sbc| Arc::from(sbc.listen)),
+        arnacon: Arc::new(config.arnacon.clone()),
         node: registration.node.clone(),
         trunk_ownership,
         retention_fallbacks: siphon_pbx_core::retention::Fallbacks {

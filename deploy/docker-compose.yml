@@ -162,6 +162,10 @@ services:
       # and a file holding its secret (mount it under /secrets). Both blank: sign-in as always.
       SIPHON_PBX_TRUSTED_PROXY_SOURCES: ${SIPHON_PBX_TRUSTED_PROXY_SOURCES:-}
       SIPHON_PBX_TRUSTED_PROXY_SECRET_FILE: ${SIPHON_PBX_TRUSTED_PROXY_SECRET_FILE:-}
+      # The SIP domain of the Arnacon app listener, which makes this deployment an Arnacon endpoint: an
+      # organisation can then bind its extensions to app identities. Blank is unset. Calls from the app are
+      # not routed yet.
+      SIPHON_PBX_ARNACON_DOMAIN: ${SIPHON_PBX_ARNACON_DOMAIN:-}
       RUST_LOG: ${RUST_LOG:-info}
       # How siphon-pbx writes its log: `pretty` (the default, and what blank means) or `json`, one object
       # per line with no colour codes, for a log shipper. The telephony layer's init-telephony reads the

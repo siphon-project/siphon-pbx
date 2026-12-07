@@ -304,6 +304,10 @@ pub struct Config {
     /// signalling networks are named; nothing about a deployment without them changes.
     #[serde(default)]
     pub whatsapp: WhatsAppConfig,
+    /// The deployment as an Arnacon app endpoint. Off, as it is by default, until a domain is named. Calls
+    /// are not routed by it yet: it only enables the line bindings.
+    #[serde(default)]
+    pub arnacon: ArnaconConfig,
     /// Where a remote announcement's endpoint may be, beyond the public internet. Both settings are the
     /// operator's alone: an organisation types the endpoint's address, so it cannot be the one to say
     /// which networks that address may reach.
@@ -719,6 +723,56 @@ impl WhatsAppConfig {
                 environment::WHATSAPP_PROXY
             )));
         }
+        Ok(())
+    }
+}
+
+/// The deployment as an Arnacon app endpoint: the domain siphon-sip's app listener routes
+/// `sip:<identity>@<domain>` by, once calls are wired in.
+///
+/// **Enabled exactly when [`ArnaconConfig::domain`] is set**, as Teams is by its SBC FQDN. Today this only
+/// switches the line bindings (`arnacon::bind`) on and tells the console which domain an identity lives
+/// under; no call is routed by it yet.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArnaconConfig {
+    /// The SIP host of the app listener: a name or an address, as siphon-sip is told to serve it.
+    #[serde(default)]
+    pub domain: Option<String>,
+}
+
+impl ArnaconConfig {
+    /// The domain when Arnacon is enabled, in the canonical form `hostnames::Hostname` writes. `None` is a
+    /// deployment without Arnacon: unset, blank, or (refused at load) not a host.
+    pub fn domain(&self) -> Option<String> {
+        self.configured_domain()
+            .and_then(|domain| crate::hostnames::Hostname::parse(domain).ok())
+            .map(|hostname| hostname.as_str().to_owned())
+    }
+
+    /// Whether Arnacon is enabled at all: a domain is configured.
+    pub fn is_enabled(&self) -> bool {
+        self.domain().is_some()
+    }
+
+    /// The domain as configured, trimmed, blank as unset: an unset compose variable arrives as "".
+    fn configured_domain(&self) -> Option<&str> {
+        self.domain
+            .as_deref()
+            .map(str::trim)
+            .filter(|domain| !domain.is_empty())
+    }
+
+    fn check(&self) -> Result<(), ConfigError> {
+        let Some(domain) = self.configured_domain() else {
+            return Ok(());
+        };
+        crate::hostnames::Hostname::parse(domain).map_err(|error| {
+            ConfigError::Invalid(format!(
+                "{} {domain:?} is not a SIP host: {error}",
+                environment::ARNACON_DOMAIN
+            ))
+        })?;
         Ok(())
     }
 }
@@ -1296,6 +1350,7 @@ impl Default for Config {
             cluster_network: Vec::new(),
             teams: TeamsConfig::default(),
             whatsapp: WhatsAppConfig::default(),
+            arnacon: ArnaconConfig::default(),
             remote_announcements: RemoteAnnouncementsConfig::default(),
             second_factor: SecondFactorConfig::default(),
             security: SecurityConfig::default(),
@@ -1475,6 +1530,9 @@ pub mod environment {
     pub const WHATSAPP_SIGNALLING_NETWORKS: &str = "SIPHON_PBX_WHATSAPP_SIGNALLING_NETWORKS";
     /// Meta's SIP host as `host:port`. See `WhatsAppConfig::proxy`.
     pub const WHATSAPP_PROXY: &str = "SIPHON_PBX_WHATSAPP_PROXY";
+    /// The Arnacon app listener's SIP domain; set, the deployment is an Arnacon endpoint. See
+    /// `ArnaconConfig::domain`.
+    pub const ARNACON_DOMAIN: &str = "SIPHON_PBX_ARNACON_DOMAIN";
     /// Comma-separated networks of the proxies whose `X-Forwarded-For` is believed. Blank keeps the
     /// default. See `Config::trusted_proxies`.
     pub const TRUSTED_PROXIES: &str = "SIPHON_PBX_TRUSTED_PROXIES";
@@ -1836,6 +1894,11 @@ impl Config {
         {
             config.whatsapp.proxy = proxy.trim().to_owned();
         }
+        if let Some(domain) =
+            lookup(environment::ARNACON_DOMAIN).filter(|domain| !domain.trim().is_empty())
+        {
+            config.arnacon.domain = Some(domain);
+        }
         if let Some(proxies) = lookup(environment::TRUSTED_PROXIES)
             .as_deref()
             .and_then(listed)
@@ -1961,6 +2024,7 @@ impl Config {
         }
         self.teams.check()?;
         self.check_whatsapp()?;
+        self.arnacon.check()?;
         self.xcap.check()?;
         self.check_single_organisation()?;
         // Refused rather than dropped: a typo dropped would leave the embedding page showing a refused frame,
@@ -2153,6 +2217,13 @@ impl Config {
                 "whatsapp.signalling_networks",
                 environment::WHATSAPP_SIGNALLING_NETWORKS,
                 "WhatsApp numbers belong to organisations, and this mode has one organisation to bind them to, with no hostnames of its own",
+            );
+        }
+        if self.arnacon.is_enabled() {
+            return refuse(
+                "arnacon.domain",
+                environment::ARNACON_DOMAIN,
+                "the Arnacon app listener is a public endpoint of its own, and this mode serves its one organisation only through the embedding product's proxy",
             );
         }
         if self.proxy_dir.is_some() {
@@ -3954,6 +4025,48 @@ mod tests {
     }
 
     #[test]
+    fn arnacon_is_off_unless_a_domain_is_named() {
+        for variables in [
+            &[][..],
+            &[(environment::ARNACON_DOMAIN, "")][..],
+            &[(environment::ARNACON_DOMAIN, "   ")][..],
+        ] {
+            let config = Config::load(None, environment(variables)).expect("defaults");
+            assert!(!config.arnacon.is_enabled(), "{variables:?}");
+            assert_eq!(config.arnacon.domain(), None, "{variables:?}");
+        }
+        let config = Config::load(
+            None,
+            environment(&[(environment::ARNACON_DOMAIN, " Apps.Example.COM ")]),
+        )
+        .expect("enabled");
+        assert!(config.arnacon.is_enabled());
+        assert_eq!(config.arnacon.domain().as_deref(), Some("apps.example.com"));
+    }
+
+    #[test]
+    fn an_arnacon_domain_that_is_not_a_host_is_refused_naming_its_variable() {
+        // The positive control: a host is accepted.
+        assert!(
+            Config::load(
+                None,
+                environment(&[(environment::ARNACON_DOMAIN, "apps.example.com")])
+            )
+            .is_ok()
+        );
+        for refused in ["apps example.com", "apps.example.com:5060", "*.example.com"] {
+            let message =
+                Config::load(None, environment(&[(environment::ARNACON_DOMAIN, refused)]))
+                    .expect_err(refused)
+                    .to_string();
+            assert!(
+                message.contains(environment::ARNACON_DOMAIN),
+                "{refused}: {message}"
+            );
+        }
+    }
+
+    #[test]
     fn a_trusted_proxys_secret_is_read_from_its_file_and_a_short_one_is_refused() {
         let directory =
             std::env::temp_dir().join(format!("siphon-pbx-config-proxy-{}", std::process::id()));
@@ -3990,6 +4103,22 @@ mod tests {
         );
         assert!(with(&directory.join("absent")).trusted_proxy().is_err());
         std::fs::remove_dir_all(&directory).expect("cleanup");
+    }
+
+    #[test]
+    fn single_organisation_mode_refuses_an_arnacon_domain_naming_the_key() {
+        let domain = (environment::ARNACON_DOMAIN, "apps.example.com");
+        let mode = (environment::SINGLE_ORGANISATION, "install-0042");
+        assert!(Config::load(None, environment(&[domain])).is_ok());
+        assert!(Config::load(None, environment(&[mode])).is_ok());
+        let message = Config::load(None, environment(&[domain, mode]))
+            .expect_err("refused")
+            .to_string();
+        assert!(message.contains(environment::ARNACON_DOMAIN), "{message}");
+        assert!(
+            message.contains(environment::SINGLE_ORGANISATION),
+            "{message}"
+        );
     }
 
     #[test]

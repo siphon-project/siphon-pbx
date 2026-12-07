@@ -916,6 +916,25 @@ routed in this change: a call to a WhatsApp user is not placed yet.
   and offer, and Meta's real INVITE is to be confirmed in a trial. A WhatsApp caller cannot use the pickup and
   transfer feature codes, as a caller that came in over a trunk cannot.
 
+### With Arnacon
+
+Arnacon is a sponsor whose phone app calls over HTTPS and a WebRTC data channel instead of SIP. siphon-sip is
+to terminate that protocol on one app listener, and the PBX binds each app identity to an extension, the way it
+binds a Teams user. **Only the bindings exist today: calls from the app and to it are not wired yet** (later
+changes add the listener's rendering and the call routing), so a binding records which extension an identity
+will be and no call reaches it.
+
+- **One deployment domain.** `SIPHON_PBX_ARNACON_DOMAIN` names the SIP domain the app listener is served under;
+  an identity is addressed `sip:<identity>@<domain>`. Set, the deployment is an Arnacon endpoint; unset, binding
+  is refused (`arnacon_not_enabled`) and nothing about the deployment changes.
+- **Identities.** An ENS-style name, `<label>.<domain>.global` (DNS labels, at least three, lower case), or a
+  DID of digits only, at most 21 (`arnacon_lines.identity`, migration 0158).
+- **Who binds what.** An organisation's own administrator, in the integrations section, binds one extension to
+  one identity (`PUT /arnacon/lines/{extension}`). The extension keeps one identity; rebinding replaces it.
+- **Unique across the deployment, unlike a Teams number.** The app listener is one for the whole deployment and
+  an identity names no organisation, so one identity is one extension in one organisation: another extension,
+  here or in another organisation, is refused (`arnacon_identity_taken`) until it is let go.
+
 ### What siphon-sip still needs
 
 siphon-sip 1.9.0 takes calls and registrations with no routing script and anchors a handed-over call's
