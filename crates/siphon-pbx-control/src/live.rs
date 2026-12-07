@@ -700,7 +700,20 @@ fn branch(event: &str, payload: &serde_json::Value) -> Option<Branch> {
 /// Which ring outcome a `DialFailed` payload (`{code, reason, timed_out}`) is: a timeout is no answer,
 /// a busy code is busy, and anything else (unreachable, declined, no registered contact) is
 /// unreachable.
-fn dial_failed(payload: &serde_json::Value) -> CallInput {
+///
+/// **None when the dial ended because the caller hung up** (`cause: "caller_hangup"`, siphon-sip's
+/// `DIAL_BRIDGE_CALLER_GONE`). siphon-sip cancels the phones a bridge dial is ringing when the caller
+/// leaves and reports that `DialFailed` just before the call's own `StasisEnd`
+/// (`src/dispatcher/b2bua/bye.rs`, read at 1.22.2; the cause is there since 1.11.1). Read as a
+/// failure it reached the flow first and took the ring's unavailable port, so the trace and the CDR
+/// showed the call going on to whatever was drawn there (a voicemail the caller never heard) before
+/// the hang-up landed. The `StasisEnd` that follows is what ends the call, at the ring, and the
+/// phones' legs are already settled by their own branch events.
+fn dial_failed(payload: &serde_json::Value) -> Option<CallInput> {
+    if payload.get("cause").and_then(serde_json::Value::as_str) == Some(DIAL_CAUSE_CALLER_GONE) {
+        tracing::debug!("the dial ended because the caller hung up; the call's own end follows");
+        return None;
+    }
     let timed_out = payload
         .get("timed_out")
         .and_then(serde_json::Value::as_bool)
@@ -709,7 +722,7 @@ fn dial_failed(payload: &serde_json::Value) -> CallInput {
         .get("code")
         .and_then(serde_json::Value::as_u64)
         .and_then(|code| u16::try_from(code).ok());
-    if timed_out {
+    Some(if timed_out {
         CallInput::RingNoAnswer
     } else if matches!(code, Some(486 | 600)) {
         // 486 Busy Here, 600 Busy Everywhere.
@@ -718,8 +731,11 @@ fn dial_failed(payload: &serde_json::Value) -> CallInput {
         // The far end's own response rides along: a call going out whose flow catches nothing tells
         // the caller what the carrier said rather than a refusal this PBX made up.
         CallInput::RingUnavailable { code }
-    }
+    })
 }
+
+/// The `cause` siphon-sip puts on a `DialFailed` whose phones it cancelled because the caller hung up.
+const DIAL_CAUSE_CALLER_GONE: &str = "caller_hangup";
 
 /// What siphon-sip's "no registered contact" refusal says, at the front of the message.
 ///
@@ -1057,7 +1073,7 @@ pub(crate) fn input_for(event: &CallEvent, channel: &str) -> Option<CallInput> {
         }
         // A dial's failure or timeout: the caller stays parked, so the flow takes the ring's
         // busy / unreachable / no-answer port.
-        SipEvent::DialFailed => Some(dial_failed(&event.payload)),
+        SipEvent::DialFailed => dial_failed(&event.payload),
         // The bot's socket is open and the engine is streaming the caller's audio to it. Worth a
         // line of its own because everything that can go wrong above the media path looks identical
         // from outside — a socket that connects, a bot that reports healthy, and silence — so this
@@ -3885,21 +3901,51 @@ mod tests {
         use serde_json::json;
         assert_eq!(
             dial_failed(&json!({ "code": 408, "reason": "timeout", "timed_out": true })),
-            CallInput::RingNoAnswer
+            Some(CallInput::RingNoAnswer)
         );
         assert_eq!(
             dial_failed(&json!({ "code": 486, "reason": "Busy Here", "timed_out": false })),
-            CallInput::RingBusy
+            Some(CallInput::RingBusy)
         );
         assert_eq!(
             dial_failed(&json!({ "code": 480, "reason": "Unavailable", "timed_out": false })),
-            CallInput::RingUnavailable { code: Some(480) }
+            Some(CallInput::RingUnavailable { code: Some(480) })
         );
         // No registered contact reads as unreachable.
         assert_eq!(
             dial_failed(&json!({ "code": 404, "reason": "no contact", "timed_out": false })),
-            CallInput::RingUnavailable { code: Some(404) },
+            Some(CallInput::RingUnavailable { code: Some(404) }),
             "the far end's own answer is kept, for a flow that relays it"
+        );
+    }
+
+    /// The phones a bridge dial was ringing, cancelled because the caller hung up, are not a ring that
+    /// failed: nothing reaches the flow, and the call's own `StasisEnd` ends it at the ring.
+    ///
+    /// Driven by the wire name through `input_for`, in the shape siphon-sip's `dial_failed_payload`
+    /// builds (`src/control/sip_adapter/dial_bridge.rs`, 1.22.2). The positive control beside it is the
+    /// same payload with another cause, which must still take the ring's unavailable port: without it a
+    /// mapping that dropped every bridge dial's failure would pass.
+    #[test]
+    fn a_dial_the_caller_hung_up_on_reaches_no_port() {
+        let payload = |cause: &str| {
+            serde_json::json!({
+                "code": 487,
+                "reason": "Request Terminated",
+                "cause": cause,
+                "timed_out": false,
+                "branches": [{"leg_id": "leg-1", "outcome": "cancelled", "code": 487}],
+            })
+        };
+        assert_eq!(
+            input_for(&event("DialFailed", payload("caller_hangup")), "channel-1"),
+            None,
+            "a caller who hung up while the phones rang took the ring's unavailable port"
+        );
+        assert_eq!(
+            input_for(&event("DialFailed", payload("rejected")), "channel-1"),
+            Some(CallInput::RingUnavailable { code: Some(487) }),
+            "a bridge dial that failed for any other reason must still reach the ring's port"
         );
     }
 

@@ -72,7 +72,8 @@ describe("the call records list", () => {
   it("says a call that rang nobody has no legs", () => {
     const markup = renderToStaticMarkup(createElement(CdrDetail, { cdr: older, operator: false }));
     expect(markup).toContain("No legs");
-    expect(markup).toContain("no SIP code");
+    expect(markup).toContain("Not reported");
+    expect(markup).not.toContain("no SIP code");
   });
 
   it("offers the export and the narrowing from its first render, and says the narrowing is of what is loaded", () => {

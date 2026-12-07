@@ -34,6 +34,7 @@ import {
   pullPages,
   reachesBack,
 } from "../cdrs";
+import { hangupCauseWords } from "../callLog";
 import { ago } from "../format";
 import { Link } from "../router";
 
@@ -359,11 +360,8 @@ export function CdrDetail({ cdr, operator }: { cdr: Cdr; operator: boolean }) {
         <dd>{stamp(cdr.ended_at)}</dd>
         <dt>Hung up by</dt>
         <dd>{hangupByLabel(cdr.hangup.by)}</dd>
-        <dt>Ended with</dt>
-        <dd className="mono">
-          {cdr.hangup.sip_code ?? "no SIP code"}
-          {cdr.hangup.reason ? ` ${cdr.hangup.reason}` : ""}
-        </dd>
+        <dt>Hangup cause</dt>
+        <dd>{hangupCauseWords(cdr.hangup.sip_code, cdr.hangup.reason) ?? "Not reported"}</dd>
         <dt>Flow</dt>
         <dd>{cdr.flow ? `version ${cdr.flow.version}, last step ${cdr.flow.last_step ?? "none"}` : "None"}</dd>
         <dt>Recordings</dt>

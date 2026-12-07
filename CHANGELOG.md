@@ -56,6 +56,16 @@ All notable changes to siphon-pbx are documented here. The format follows
   timed out with its status when it reports the transfer did not happen), and every leg says whether it is a
   `branch`, a `consult` or a `transfer`.
 
+### Fixed
+
+- **A caller who hangs up while a phone rings after a prompt no longer goes down the ring's unavailable port.**
+  When the flow had already answered the call (a greeting, a menu) and was ringing an extension or a ring group,
+  the caller hanging up was first read as the phones being unreachable, so the call's trace, and its call detail
+  record, showed it going on to whatever the flow drew there, such as voicemail, before it ended. The call now
+  ends at the ring, recorded as the caller hanging up there.
+- **The hangup cause reads as words.** The call log and the call records page now say, for example, "Hung up (BYE)"
+  or "Rejected (486 Busy Here)" instead of a bare code and siphon-sip's reason word ("no SIP code bye").
+
 ## [1.0.6] - 2026-12-06
 
 ### Added

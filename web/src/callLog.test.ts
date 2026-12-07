@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { CallLeg, CallRecord, LegOutcome, RecordedTraceEntry } from "./api/types";
 import memberCalls from "./api/member-calls.fixture.json";
 import handedOver from "./api/handed-over-trace.fixture.json";
-import { RECORDED_ELSEWHERE, botReportWords, callFacts, callLine, callLegs, callLength, endedByWords, callPath, flowVersionKey, legOutcome, missedByThem, outcomeSentence, outcomeView, placedBy, recordedBy, stepLabel } from "./callLog";
+import { RECORDED_ELSEWHERE, botReportWords, callFacts, callLine, callLegs, callLength, endedByWords, hangupCauseWords, callPath, flowVersionKey, legOutcome, missedByThem, outcomeSentence, outcomeView, placedBy, recordedBy, stepLabel } from "./callLog";
 import type { Directory } from "./directory";
 import type { Flow } from "./flow/model";
 
@@ -558,10 +558,20 @@ describe("the facts a call kept for a recording's receiver", () => {
 
   it("says the status and reason a call ended with, and nothing for a call that kept none", () => {
     expect(callFacts(record({ hangup_sip_code: 486, hangup_reason: "rejected" }))).toEqual([
-      { label: "Hangup cause", value: "486 rejected" },
+      { label: "Hangup cause", value: "Rejected (486 Busy Here)" },
     ]);
-    expect(callFacts(record({ hangup_reason: "bye" }))).toEqual([{ label: "Hangup cause", value: "bye" }]);
+    expect(callFacts(record({ hangup_reason: "bye" }))).toEqual([{ label: "Hangup cause", value: "Hung up (BYE)" }]);
     expect(callFacts(record())).toEqual([]);
+  });
+
+  it("words a hangup cause as the reason and then the status, whatever is missing", () => {
+    expect(hangupCauseWords(null, "bye")).toBe("Hung up (BYE)");
+    expect(hangupCauseWords(487, "cancelled")).toBe("Cancelled (487 Request Terminated)");
+    expect(hangupCauseWords(503, "failed")).toBe("Failed (503 Service Unavailable)");
+    expect(hangupCauseWords(499, "some_new_word")).toBe("Some new word (499)");
+    expect(hangupCauseWords(480, null)).toBe("480 Temporarily Unavailable");
+    expect(hangupCauseWords(null, "transfer_failed")).toBe("Transfer failed");
+    expect(hangupCauseWords(null, null)).toBeNull();
   });
 
   it("shows nothing for a call recorded before they were kept, and a caller who did not withhold is a value", () => {
