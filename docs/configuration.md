@@ -249,6 +249,35 @@ separate settings, so allowing one does not allow the other.
   of its hostnames at the provider.
 - On change: siphon-pbx restarts.
 
+## Second factor
+
+What a second factor requirement is, who it reaches and how an account recovers is in
+[deployment.md](deployment.md#requiring-a-second-factor). These three variables are the deployment's side of
+it; an organisation's administrator can also require it of their own organisation in the console. The YAML
+keys are `second_factor.require_operators`, `second_factor.require_organisations` and
+`second_factor.grace_days`.
+
+### `SIPHON_PBX_REQUIRE_SECOND_FACTOR_OPERATORS`
+`true` or `false` (nothing else), overriding `second_factor.require_operators`. Every operator must have an
+authenticator app or a passkey. Blank is unset.
+- Default: unset (the file's value, which is `false`). Layers: base. Read by: siphon-pbx. On change:
+  siphon-pbx restarts. Turning it on starts every operator's grace then; turning it off and on again starts
+  it again.
+
+### `SIPHON_PBX_REQUIRE_SECOND_FACTOR_ORGANISATIONS`
+`true` or `false` (nothing else), overriding `second_factor.require_organisations`. Every user of every
+organisation must have an authenticator app or a passkey, and no organisation can turn that off. Blank is
+unset.
+- Default: unset (the file's value, which is `false`). Layers: base. Read by: siphon-pbx. On change:
+  siphon-pbx restarts. Grace as for the operators' switch.
+
+### `SIPHON_PBX_SECOND_FACTOR_GRACE_DAYS`
+Whole days an account has to set a second factor up before its session is restricted to setting one up,
+counted from the latest of when the account was made, when the switch was turned on and when its
+organisation required it. `0` restricts at once; at most 3650. Blank is unset.
+- Default: unset (the file's value, which is `14`). Layers: base. Read by: siphon-pbx. On change:
+  siphon-pbx restarts.
+
 ## Capture
 
 ### `SIPHON_PBX_HEP_LISTEN`

@@ -20,6 +20,10 @@
 //! siphon-pbx reset-sign-in-methods --organisation <hostname> --as <operator email>
 //!                                            allow every way in again for an organisation that allows
 //!                                            its identity provider only, which is down
+//! siphon-pbx operator reset-second-factor (--operator <email> | --organisation <hostname> <email>)
+//!                                            --as <operator email>
+//!                                            remove an account's second factor and passkeys and end its
+//!                                            sessions, for one that lost its device
 //! siphon-pbx brand apply <dir> --as <operator email> [--check]
 //!                                            apply the deployment's brand from <dir>/brand.yaml
 //! siphon-pbx voice-bot apply <dir> --as <operator email> [--check]
@@ -66,7 +70,9 @@ mod probe;
 mod proxy;
 mod recording_delivery;
 mod recording_retention;
+mod require_second_factor;
 mod reset;
+mod reset_second_factor;
 mod reset_sign_in;
 mod retention;
 mod secrets;
@@ -195,6 +201,13 @@ usage:
                                              does not list has its rule removed; recorded against that
                                              operator; --check writes nothing and says what would
                                              change; reads the server's configuration
+  siphon-pbx operator reset-second-factor (--operator <email> | --organisation <hostname> <email>)
+                                             --as <operator email>
+                                             remove the account's authenticator app, recovery codes and
+                                             passkeys and end its sessions, recorded against the
+                                             operator --as names; where a second factor is required,
+                                             the account signs in and enrols again; reads the server's
+                                             configuration
   siphon-pbx operator create --email <address> [--name <name>]
                                              create an operator with no password, for a deployment
                                              without a console (SIPHON_PBX_SINGLE_ORGANISATION) or one
@@ -245,6 +258,7 @@ enum Command {
     CdrDeliveryApply(cdr_delivery::Apply),
     RetentionApply(retention::Apply),
     OperatorCreate(operator_create::Create),
+    OperatorResetSecondFactor(reset_second_factor::Reset),
     OperatorTokenIssue(operator_token::Issue),
     GeoClear { operator: String },
     Version,
@@ -373,6 +387,13 @@ fn parse(arguments: &[String]) -> Result<Command, String> {
         [command, subcommand, rest @ ..] if command == "operator" && subcommand == "create" => Ok(
             Command::OperatorCreate(operator_create::parse_create(rest)?),
         ),
+        [command, subcommand, rest @ ..]
+            if command == "operator" && subcommand == "reset-second-factor" =>
+        {
+            Ok(Command::OperatorResetSecondFactor(
+                reset_second_factor::parse(rest)?,
+            ))
+        }
         [command, subcommand, rest @ ..]
             if command == "operator-token" && subcommand == "issue" =>
         {
@@ -672,6 +693,7 @@ fn main() -> ExitCode {
         Command::CdrDeliveryApply(apply) => print_lines(cdr_delivery::run(&apply)),
         Command::RetentionApply(apply) => print_lines(retention::run(&apply)),
         Command::OperatorCreate(create) => print_lines(operator_create::run(&create)),
+        Command::OperatorResetSecondFactor(reset) => print_lines(reset_second_factor::run(&reset)),
         Command::OperatorTokenIssue(issue) => print_lines(operator_token::run(&issue)),
         Command::GeoClear { operator } => print_lines(geo::run_clear(&operator)),
         Command::Serve { config } => {
@@ -875,6 +897,10 @@ async fn serve(
         .await
         .map_err(|error| format!("cannot migrate the database: {error}"))?;
     migrate_when_safe(&database).await?;
+    // The second factor requirement the environment sets, written where every node reads it from. After
+    // the migration (the row is the migration's) and before anything is served, so no request is decided
+    // on the policy of an earlier start.
+    require_second_factor::apply(&database, &config).await?;
 
     // The telephony stack's credential backend (siphon-sip authenticating REGISTERs against the
     // sip_credentials view) connects as a least-privilege login role. When its password is configured,
@@ -2080,6 +2106,49 @@ mod tests {
             other => panic!("expected a sign-in methods reset, got {other:?}"),
         }
         assert!(parse(&arguments(&["reset-sign-in-methods", "office.example.com"])).is_err());
+    }
+
+    #[test]
+    fn operator_reset_second_factor_is_a_subcommand_of_operator_and_needs_an_account_and_an_operator()
+     {
+        match parse(&arguments(&[
+            "operator",
+            "reset-second-factor",
+            "--organisation",
+            "office.example.com",
+            "member@example.com",
+            "--as",
+            "operator@example.com",
+        ])) {
+            Ok(Command::OperatorResetSecondFactor(reset)) => {
+                assert_eq!(reset.operator, "operator@example.com");
+                assert!(matches!(
+                    reset.account,
+                    reset_second_factor::Account::User { .. }
+                ));
+            }
+            other => panic!("expected a second factor reset, got {other:?}"),
+        }
+        // Beside `operator create`, which is still its own command.
+        assert!(matches!(
+            parse(&arguments(&[
+                "operator",
+                "create",
+                "--email",
+                "a@example.com"
+            ])),
+            Ok(Command::OperatorCreate(_))
+        ));
+        assert!(parse(&arguments(&["operator", "reset-second-factor"])).is_err());
+        assert!(
+            parse(&arguments(&[
+                "operator",
+                "reset-second-factor",
+                "--operator",
+                "lost@example.com"
+            ]))
+            .is_err()
+        );
     }
 
     #[test]

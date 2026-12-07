@@ -4,7 +4,13 @@ import { EVERYTHING, NO_SECTIONS, SECTION_INFO, accessOf, holds, missing, sectio
 
 const organisation = { name: "Example Office", time_zone: "Europe/Amsterdam" };
 const languages = { locale: null, default_locale: null, spoken_language: null };
-const user = { user_id: "0f3a", name: "Sam Carter", email: "sam@example.com", extensions: ["201"] };
+const user = {
+  user_id: "0f3a",
+  name: "Sam Carter",
+  email: "sam@example.com",
+  extensions: ["201"],
+  second_factor: { required: false, standing: "not_required" as const, deadline: null },
+};
 const as = (role: "admin" | "member", sections: Section[]): Me => ({ ...languages, organisation, user: { ...user, role, sections } });
 
 describe("what a user holds", () => {

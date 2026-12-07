@@ -14,6 +14,7 @@
 mod certificates;
 mod client_address;
 mod cluster_calls;
+mod enrolment_access;
 mod error;
 mod internal;
 mod mcp;
@@ -1047,6 +1048,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/organisation/default-locale",
             put(routes::system::set_default_locale),
+        )
+        .route(
+            "/organisation/second-factor-policy",
+            get(routes::second_factor_policy::get).put(routes::second_factor_policy::put),
         )
         // The origins that may open the organisation's WebSocket SIP from a browser, checked by the TLS proxy
         // through the internal listener's `/ws/allowed`. Defence in depth: an empty list enforces nothing.

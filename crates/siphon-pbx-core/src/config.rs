@@ -13,6 +13,7 @@ use serde::Deserialize;
 use crate::hostnames::PublicAddress;
 use crate::https::Destinations;
 use crate::seal::MasterKey;
+use crate::second_factor_policy::SecondFactorConfig;
 use crate::voice_bots::{PrivateNetworks, VoiceRuntime};
 
 /// Where siphon-pbx listens when nothing says otherwise: loopback, so a bare binary is not reachable
@@ -303,6 +304,10 @@ pub struct Config {
     /// which networks that address may reach.
     #[serde(default)]
     pub remote_announcements: RemoteAnnouncementsConfig,
+    /// Whether every operator, or every organisation's users, must have a second factor, and the grace
+    /// they get to enrol. See [`crate::second_factor_policy`].
+    #[serde(default)]
+    pub second_factor: SecondFactorConfig,
     /// Where an organisation's identity provider may be, beyond the public internet. The operator's alone,
     /// for the reason above: an administrator types the provider's address.
     #[serde(default)]
@@ -1180,6 +1185,7 @@ impl Default for Config {
             cluster_network: Vec::new(),
             teams: TeamsConfig::default(),
             remote_announcements: RemoteAnnouncementsConfig::default(),
+            second_factor: SecondFactorConfig::default(),
             identity_providers: IdentityProvidersConfig::default(),
             trusted_proxies: default_trusted_proxies(),
             single_organisation: None,
@@ -1277,6 +1283,13 @@ pub mod environment {
     /// A PEM file path; blank is unset. See `RemoteAnnouncementsConfig::trust_anchors_file`.
     pub const REMOTE_ANNOUNCEMENTS_TRUST_ANCHORS_FILE: &str =
         "SIPHON_PBX_REMOTE_ANNOUNCEMENTS_TRUST_ANCHORS_FILE";
+    /// `true` or `false`; blank is unset. See `SecondFactorConfig::require_operators`.
+    pub const REQUIRE_SECOND_FACTOR_OPERATORS: &str = "SIPHON_PBX_REQUIRE_SECOND_FACTOR_OPERATORS";
+    /// `true` or `false`; blank is unset. See `SecondFactorConfig::require_organisations`.
+    pub const REQUIRE_SECOND_FACTOR_ORGANISATIONS: &str =
+        "SIPHON_PBX_REQUIRE_SECOND_FACTOR_ORGANISATIONS";
+    /// Whole days; blank is unset. See `SecondFactorConfig::grace_days`.
+    pub const SECOND_FACTOR_GRACE_DAYS: &str = "SIPHON_PBX_SECOND_FACTOR_GRACE_DAYS";
     /// The directory the geo databases are read from. Blank is unset. See `Config::geoip_dir`.
     pub const GEOIP_DIR: &str = "SIPHON_PBX_GEOIP_DIR";
     /// The TLS proxy's directory. Blank is unset. See `Config::proxy_dir`.
@@ -1515,6 +1528,8 @@ impl Config {
             config.voice_bot_private_networks = networks;
         }
         config.remote_announcements = config.remote_announcements.with_environment(&lookup)?;
+        config.second_factor = config.second_factor.with_environment(&lookup)?;
+        config.second_factor.validate()?;
         if let Some(directory) = lookup(environment::GEOIP_DIR)
             .map(|directory| directory.trim().to_owned())
             .filter(|directory| !directory.is_empty())
@@ -3693,6 +3708,52 @@ mod tests {
             Config::load(Some(&path), environment(&[])),
             Err(ConfigError::Parse { .. })
         ));
+        std::fs::remove_dir_all(&directory).expect("cleanup");
+    }
+
+    #[test]
+    fn the_second_factor_requirement_reads_from_the_file_and_the_environment_wins() {
+        let directory = std::env::temp_dir().join(format!(
+            "siphon-pbx-config-second-factor-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let path = directory.join("siphon-pbx.yaml");
+        // Nothing is required by default, with a fourteen day grace.
+        let default = Config::load(None, environment(&[])).expect("load");
+        assert_eq!(default.second_factor, SecondFactorConfig::default());
+        assert!(!default.second_factor.require_operators);
+        assert_eq!(default.second_factor.grace_days, 14);
+        std::fs::write(
+            &path,
+            "second_factor:\n  require_operators: true\n  grace_days: 3\n",
+        )
+        .expect("write");
+        let from_file = Config::load(Some(&path), environment(&[])).expect("load");
+        assert!(from_file.second_factor.require_operators);
+        assert!(!from_file.second_factor.require_organisations);
+        assert_eq!(from_file.second_factor.grace_days, 3);
+        let overridden = Config::load(
+            Some(&path),
+            environment(&[
+                (environment::REQUIRE_SECOND_FACTOR_OPERATORS, "false"),
+                (environment::REQUIRE_SECOND_FACTOR_ORGANISATIONS, "true"),
+                (environment::SECOND_FACTOR_GRACE_DAYS, "0"),
+            ]),
+        )
+        .expect("load");
+        assert!(!overridden.second_factor.require_operators);
+        assert!(overridden.second_factor.require_organisations);
+        assert_eq!(overridden.second_factor.grace_days, 0);
+        // A misspelt key is refused rather than ignored, and a grace past the limit stops the load.
+        std::fs::write(&path, "second_factor:\n  require_operator: true\n").expect("write");
+        assert!(Config::load(Some(&path), environment(&[])).is_err());
+        let too_long = Config::load(
+            None,
+            environment(&[(environment::SECOND_FACTOR_GRACE_DAYS, "3651")]),
+        )
+        .expect_err("past the limit");
+        assert!(too_long.to_string().contains("grace_days"), "{too_long}");
         std::fs::remove_dir_all(&directory).expect("cleanup");
     }
 

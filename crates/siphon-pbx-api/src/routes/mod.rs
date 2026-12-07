@@ -35,6 +35,7 @@ pub mod recordings;
 pub mod retention;
 pub mod schedules;
 pub mod second_factor;
+pub mod second_factor_policy;
 pub mod security;
 pub mod siprec;
 pub mod storage;

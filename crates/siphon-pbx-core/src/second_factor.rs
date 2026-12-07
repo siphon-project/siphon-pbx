@@ -24,6 +24,7 @@ use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::operators::{self, SessionOperator};
 use crate::seal::{self, Context, MasterKey, SealError};
+use crate::second_factor_policy::{self, SignedInWith};
 use crate::sessions::{self, NewSession, SessionUser, check_password};
 use crate::{OperatorId, TenantId, UserId, password, time, totp};
 
@@ -450,6 +451,14 @@ pub async fn disable(
             )
             .await?;
     }
+    // An account that must have a second factor keeps one: this would leave it with none, and its next
+    // session would be restricted to enrolling. Asked after the removal, so a passkey that stays counts.
+    let left = second_factor_policy::compliance(&transaction, account).await?;
+    if left.required && !left.compliant() {
+        return Err(Error::SecondFactorRequired(
+            "a second factor is required of this account, so two-step sign-in cannot be turned off while it has no passkey",
+        ));
+    }
     audit::record(
         &transaction,
         organisation(account),
@@ -567,9 +576,11 @@ pub(crate) async fn after_password(
         .get(0);
     if !on {
         let session = match account {
-            SigningIn::User { user, .. } => sessions::start_in(&*connection, user).await?,
+            SigningIn::User { user, .. } => {
+                sessions::start_in(&*connection, user, SignedInWith::Password).await?
+            }
             SigningIn::Operator(operator) => {
-                operators::start_session_in(&*connection, operator).await?
+                operators::start_session_in(&*connection, operator, SignedInWith::Password).await?
             }
         };
         return Ok(SignedIn::Session(session));
@@ -826,9 +837,16 @@ async fn complete(
             .await?;
         end_pending(&transaction, storage, &token_hash).await?;
         let session = match &account {
-            Account::User(user) => sessions::start_in(&transaction, &user.user_id).await?,
+            Account::User(user) => {
+                sessions::start_in(&transaction, &user.user_id, SignedInWith::Password).await?
+            }
             Account::Operator(operator) => {
-                operators::start_session_in(&transaction, &operator.operator_id).await?
+                operators::start_session_in(
+                    &transaction,
+                    &operator.operator_id,
+                    SignedInWith::Password,
+                )
+                .await?
             }
         };
         transaction.commit().await?;

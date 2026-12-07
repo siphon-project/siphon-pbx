@@ -2501,6 +2501,45 @@ A.3 and RFC 7517 appendix A), the protocol is `oidc`, and every request to a pro
 - **Removing the provider** keeps the accounts linked (putting the same provider back lets them in again) and
   ends the sign-ins waiting on it; an account with no password has no way in meanwhile.
 
+### Requiring a second factor
+
+Second factors (an authenticator app with recovery codes, or a passkey) are optional per account. A
+deployment or an organisation can require one (`siphon_pbx_core::second_factor_policy`; migration 143).
+Operations (switches, grace, recovery) are in [deploying](deployment.md#requiring-a-second-factor).
+
+- **The deployment's switches** are `second_factor.require_operators`, `require_organisations` and
+  `grace_days` (`SIPHON_PBX_REQUIRE_SECOND_FACTOR_OPERATORS`, `..._ORGANISATIONS`, `SIPHON_PBX_SECOND_FACTOR_GRACE_DAYS`).
+  Every start writes them to the one row of `deployment_second_factor_policy` with a single `UPDATE`, so every
+  node may do it at once: a switch that is on keeps the moment it was first seen on (`operators_since`,
+  `organisations_since`), and one that is off clears it, so turning it off and on again restarts the grace.
+  The row also carries the grace and the host an operator's passkeys are made for, so a node decides exactly
+  as the one that wrote it. An organisation's own switch is `tenants.second_factor_required_at`, set by
+  `PUT /api/v1/organisation/second-factor-policy` (administrators only; an operator acting as the organisation
+  reads it and cannot change it).
+- **A session's standing is decided on every request and stored nowhere.** `sessions::user_with_standing` and
+  `operators::session_operator_with_standing` read the facts in the query that finds the session (when the
+  account was made, since when it is required, the grace, whether it has an authenticator app or a usable
+  passkey, how the session was made, and the database's own `now()`), and a pure function
+  (`second_factor_policy::standing`) turns them into `NotRequired`, `Compliant`, `Exempt` (a session that came
+  through the identity provider), `Grace { deadline }` or `EnrolmentOnly`. The deadline is the grace after the
+  latest of the account's creation, the deployment's `since` and the organisation's `second_factor_required_at`.
+  Nothing per account is written when a switch turns on, and nothing is cleared when someone enrols: the
+  restriction ends on the next lookup. `sessions.signed_in_with` and `operator_sessions.signed_in_with` (`password`,
+  `passkey`, `sso`, `invite`) say how a session was made; only `sso` is exempt.
+- **Enforcement is in the extractors.** `present()` (every organisation extractor) and the cookie branch of
+  `CurrentOperator` refuse an enrolment-only session on any route not in `enrolment_access::ORGANISATION_ROUTES`
+  or `OPERATOR_ROUTES`, with 403 `second_factor_enrolment_required`: who the session is, signing out, the
+  factor's status, enrolling and confirming, recovery codes, and the passkeys to list and add. A test reads the
+  router's source and fails when a listed route is not mounted, so a renamed route cannot lock people out of
+  enrolling. The operator token branch is never restricted. `GET /session` and `GET /operator/session` carry
+  `second_factor: { required, standing, deadline }` (`user.second_factor` for an organisation).
+- **Guards.** `second_factor::disable` and `passkeys::delete` check the account after their own change inside the
+  transaction and refuse (409 `second_factor_required`) to leave a required account with no factor; turning the
+  organisation's requirement on needs the administrator to have one (409 `enrol_first`) and turning it off is refused
+  while the deployment requires it.
+- **Recovery** is `siphon-pbx operator reset-second-factor`, which deletes the account's factor, recovery codes, pending
+  sign-ins, passkeys and sessions in one transaction and audits `second_factor.reset` against the operator `--as`.
+
 ### Recordings across calls
 
 A call is recorded where its flow has a Record step, and its audio is kept in `call_recordings`, one row per

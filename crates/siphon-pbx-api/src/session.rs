@@ -41,7 +41,7 @@ use std::marker::PhantomData;
 use std::time::Duration;
 
 use axum::Json;
-use axum::extract::{FromRequest, FromRequestParts, Request};
+use axum::extract::{FromRequest, FromRequestParts, MatchedPath, Request};
 use axum::http::StatusCode;
 use axum::http::header::{AUTHORIZATION, COOKIE, SET_COOKIE};
 use axum::http::request::Parts;
@@ -51,6 +51,7 @@ use siphon_pbx_core::access::Viewer;
 use siphon_pbx_core::audit;
 use siphon_pbx_core::operators::{self, SessionOperator};
 use siphon_pbx_core::permissions::{self, Section, Sections};
+use siphon_pbx_core::second_factor_policy::SecondFactorStanding;
 use siphon_pbx_core::sessions::{self, SessionUser};
 use siphon_pbx_core::users::Role;
 use siphon_pbx_core::{TenantId, views};
@@ -253,8 +254,19 @@ pub enum Present {
 async fn present(parts: &mut Parts, state: &AppState) -> Result<Present, ApiError> {
     let TenantSite(tenant) = TenantSite::from_request_parts(parts, state).await?;
     if let Some(token) = token(&parts.headers, session_cookie(state.secure_cookies))
-        && let Some(user) = sessions::user(&state.database, &tenant, &token).await?
+        && let Some((user, standing)) =
+            sessions::user_with_standing(&state.database, &tenant, &token).await?
     {
+        // A session restricted to enrolling reaches what enrolling takes and nothing else. Decided here, in
+        // the one place every extractor resolves the user, so no handler can skip it.
+        if standing.is_enrolment_only()
+            && !crate::enrolment_access::organisation_allows(
+                parts.method.as_str(),
+                matched_path(parts),
+            )
+        {
+            return Err(crate::enrolment_access::enrolment_required());
+        }
         let sections = match user.role {
             Role::Admin => Sections::every(),
             Role::Member => {
@@ -579,25 +591,65 @@ refusing_members!(Acting);
 /// [`crate::operator_access::ROUTES`] opens to a token with a scope it carries. What it gets is the same
 /// operator a session would give, with the token named on it ([`SessionOperator::via_token`]), so the
 /// handler answers exactly as it does for the console and the audit log records both.
+///
+/// A session restricted to enrolling a second factor reaches only what [`crate::enrolment_access`] lists
+/// (answered 403 `second_factor_enrolment_required` otherwise); a token is not a session and is never
+/// restricted.
 pub struct CurrentOperator(pub SessionOperator);
 
 impl FromRequestParts<AppState> for CurrentOperator {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
-        OperatorSite::from_request_parts(parts, state).await?;
-        if parts.headers.contains_key(AUTHORIZATION) {
-            return crate::operator_access::by_token(parts, state)
-                .await
-                .map(Self);
-        }
-        let token = token(&parts.headers, operator_cookie(state.secure_cookies))
-            .ok_or_else(ApiError::unauthorized)?;
-        let operator = operators::session_operator(&state.database, &token)
-            .await?
-            .ok_or_else(ApiError::unauthorized)?;
-        Ok(Self(operator))
+        operator_with_standing(parts, state)
+            .await
+            .map(|(operator, _)| Self(operator))
     }
+}
+
+/// [`CurrentOperator`] and where the session stands against the second factor requirement, for the handler
+/// that tells the console (`GET /operator/session`). A token stands as [`SecondFactorStanding::NotRequired`].
+pub struct CurrentOperatorWithStanding(pub SessionOperator, pub SecondFactorStanding);
+
+impl FromRequestParts<AppState> for CurrentOperatorWithStanding {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        operator_with_standing(parts, state)
+            .await
+            .map(|(operator, standing)| Self(operator, standing))
+    }
+}
+
+async fn operator_with_standing(
+    parts: &mut Parts,
+    state: &AppState,
+) -> Result<(SessionOperator, SecondFactorStanding), ApiError> {
+    OperatorSite::from_request_parts(parts, state).await?;
+    if parts.headers.contains_key(AUTHORIZATION) {
+        return crate::operator_access::by_token(parts, state)
+            .await
+            .map(|operator| (operator, SecondFactorStanding::NotRequired));
+    }
+    let token = token(&parts.headers, operator_cookie(state.secure_cookies))
+        .ok_or_else(ApiError::unauthorized)?;
+    let (operator, standing) = operators::session_operator_with_standing(&state.database, &token)
+        .await?
+        .ok_or_else(ApiError::unauthorized)?;
+    if standing.is_enrolment_only()
+        && !crate::enrolment_access::operator_allows(parts.method.as_str(), matched_path(parts))
+    {
+        return Err(crate::enrolment_access::enrolment_required());
+    }
+    Ok((operator, standing))
+}
+
+/// The route the router matched for the request, with the mount prefix, if it matched one.
+fn matched_path(parts: &Parts) -> Option<&str> {
+    parts
+        .extensions
+        .get::<MatchedPath>()
+        .map(MatchedPath::as_str)
 }
 
 /// A JSON body; malformed ones are answered in the API's error shape.

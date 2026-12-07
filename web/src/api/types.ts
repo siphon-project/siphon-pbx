@@ -338,6 +338,37 @@ export interface FlowChoice {
   default_outbound: boolean;
 }
 
+/** Where a session stands against a required second factor. `not_required`: nothing requires one of the
+ *  account. `compliant`: it is required and the account has an authenticator app or a usable passkey.
+ *  `exempt`: required, none, but this session came through the organisation's identity provider.
+ *  `grace`: required, none, until `deadline`. `enrolment_only`: its time is up, so the session reaches only
+ *  what enrolling takes and every other route answers 403 `second_factor_enrolment_required`. */
+export type SecondFactorStanding =
+  | "not_required"
+  | "compliant"
+  | "exempt"
+  | "grace"
+  | "enrolment_only";
+
+/** The second factor requirement on the signed-in account, from `GET /session` and `GET /operator/session`. */
+export interface SecondFactorRequirement {
+  required: boolean;
+  standing: SecondFactorStanding;
+  /** When the grace ends, while `standing` is `grace`; null otherwise. */
+  deadline: string | null;
+}
+
+/** The organisation's second factor requirement, from `GET/PUT /organisation/second-factor-policy`. */
+export interface SecondFactorPolicy {
+  /** Whether the organisation's users need a second factor, by its own setting or the deployment's. */
+  required: boolean;
+  /** The deployment requires it of every organisation, so the organisation cannot turn it off (409
+   *  `second_factor_required`). */
+  required_by_deployment: boolean;
+  /** The days an account has to enrol. */
+  grace_days: number;
+}
+
 /** The signed-in user of an organisation. */
 export interface User {
   user_id: string;
@@ -350,6 +381,7 @@ export interface User {
    *  administrator, the union of their permission groups' for a member. The API enforces it; the console
    *  only decides what to offer. */
   sections: Section[];
+  second_factor: SecondFactorRequirement;
 }
 
 /** A user as the organisation's list of people shows them. */
@@ -371,6 +403,11 @@ export interface OrganisationUser {
   /** The language they speak on a call, a BCP 47 tag such as `en`, `zh-Hant` or `es-419`, or null while
    *  nobody has said. Not the language the console speaks to them. */
   spoken_language: string | null;
+  /** Their authenticator app is on. Read-only: resetting a lost factor is `siphon-pbx operator
+   *  reset-second-factor`. */
+  second_factor: boolean;
+  /** How many passkeys they can sign in with now (made for the organisation's first hostname). */
+  passkeys: number;
 }
 
 /** A spoken language to set, or null to clear it. */
@@ -464,6 +501,7 @@ export interface OperatorMe {
   operator: Operator;
   /** The language the operator chose, or null when they have not. */
   locale: Locale | null;
+  second_factor: SecondFactorRequirement;
 }
 
 /** One operator, as the list of operators shows them. All operators are equal. */

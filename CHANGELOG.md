@@ -18,6 +18,19 @@ All notable changes to siphon-pbx are documented here. The format follows
   cluster peers) are never in the sets, and `rate_limit` bans are not mirrored. Turning it on or off restarts
   siphon-sip, since a reload does not apply the block. A new CI job bans a scanner and checks the kernel drops
   it. `docs/deployment.md` covers lifting a ban and what a host firewall manager must leave alone.
+- **A second factor can be required, by the deployment or by one organisation.** Authenticator apps and passkeys
+  were optional everywhere. `SIPHON_PBX_REQUIRE_SECOND_FACTOR_OPERATORS` and
+  `SIPHON_PBX_REQUIRE_SECOND_FACTOR_ORGANISATIONS` require one of every operator, or of every user of every
+  organisation, and an organisation's administrator can require it of their own organisation in the API
+  (`PUT /organisation/second-factor-policy`; a deployment-wide requirement cannot be turned off from there). An
+  account without one has `SIPHON_PBX_SECOND_FACTOR_GRACE_DAYS` (default 14) to set one up, counted from the
+  latest of its creation and the moment the requirement began; after that its session can only enrol and sign
+  out, and every other route answers 403 `second_factor_enrolment_required`. It is decided on every request, so a
+  switch reaches sessions already open and enrolling lifts it at once. A passkey counts, a sign-in through the
+  organisation's identity provider is exempt, and API tokens, operator tokens and SIP are not touched. An
+  account cannot turn off its last factor while one is required. `siphon-pbx operator reset-second-factor`
+  recovers an account that lost its device, and the users list shows who has enrolled. Nothing changes until a
+  switch is turned on. Migration 143 is expanding.
 - **The TLS proxy no longer serves siphon-pbx's `/internal` routes.** They are siphon-sip's (trunk registrations
   with their credentials, carrier gateways, message-waiting and dialog-state lookups), which it asks on the
   telephony address, but they also answered on 443 through the proxy, behind only the shared token. The proxy now

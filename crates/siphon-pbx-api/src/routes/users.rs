@@ -9,6 +9,7 @@ use axum::response::IntoResponse;
 use serde::{Deserialize, Serialize};
 use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::invite_email::{self, Emailed, Invited};
+use siphon_pbx_core::second_factor_policy::SignedInWith;
 use siphon_pbx_core::users::{self, Joining, People, Role, User, UserInviteDetails};
 use siphon_pbx_core::{Error, UserId, hostnames, sessions};
 use siphon_pbx_flow::ids::LanguageTag;
@@ -202,7 +203,7 @@ pub async fn join(
     };
     let user = users::accept_invite(&state.database, &tenant, body.invite.trim(), &joining).await?;
     tracing::info!(organisation = %tenant, %user, "a user joined through an invite");
-    let session = sessions::start(&state.database, &user).await?;
+    let session = sessions::start(&state.database, &user, SignedInWith::Invite).await?;
     Ok((
         StatusCode::CREATED,
         signed_in(&state, &tenant, &session.token).await?,

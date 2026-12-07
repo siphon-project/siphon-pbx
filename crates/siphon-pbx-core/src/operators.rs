@@ -17,6 +17,7 @@ use crate::db::Database;
 use crate::error::{Error, Result, conflict_on_duplicate};
 use crate::invites::IssuedInvite;
 use crate::second_factor::{self, SignedIn, SigningIn};
+use crate::second_factor_policy::{self, Facts, SecondFactorStanding, SignedInWith};
 use crate::sessions::{NewSession, check_password, hash_password};
 use crate::setup::clean_email;
 use crate::{OperatorId, OperatorTokenId, clean_name, password, time};
@@ -210,24 +211,34 @@ pub async fn sign_in(
     }
 }
 
-/// Start a session for an operator who has just proven who they are.
-pub async fn start_session(database: &Database, operator: &OperatorId) -> Result<NewSession> {
+/// Start a session for an operator who has just proven who they are, made the way `signed_in_with` says.
+pub async fn start_session(
+    database: &Database,
+    operator: &OperatorId,
+    signed_in_with: SignedInWith,
+) -> Result<NewSession> {
     let connection = database.get().await?;
-    start_session_in(&*connection, operator).await
+    start_session_in(&*connection, operator, signed_in_with).await
 }
 
 /// Start an operator's session through `client`, such as in the transaction that proved who they are.
 pub(crate) async fn start_session_in(
     client: &impl GenericClient,
     operator: &OperatorId,
+    signed_in_with: SignedInWith,
 ) -> Result<NewSession> {
     let (token, token_hash) = password::new_token()?;
     let expires_at = SystemTime::now() + OPERATOR_SESSION_LIFETIME;
     client
         .execute(
-            "INSERT INTO operator_sessions (token_hash, operator_id, expires_at)
-             VALUES ($1, $2::text::uuid, $3)",
-            &[&token_hash, &operator.as_str(), &expires_at],
+            "INSERT INTO operator_sessions (token_hash, operator_id, expires_at, signed_in_with)
+             VALUES ($1, $2::text::uuid, $3, $4)",
+            &[
+                &token_hash,
+                &operator.as_str(),
+                &expires_at,
+                &signed_in_with.as_str(),
+            ],
         )
         .await?;
     client
@@ -239,23 +250,47 @@ pub(crate) async fn start_session_in(
     Ok(NewSession { token, expires_at })
 }
 
-/// The operator a session token belongs to, if the session exists and has not expired.
+/// The operator a session token belongs to, if the session exists and has not expired. It says nothing of
+/// the second factor requirement: a request that is answered for the operator reads
+/// [`session_operator_with_standing`].
 pub async fn session_operator(database: &Database, token: &str) -> Result<Option<SessionOperator>> {
+    Ok(session_operator_with_standing(database, token)
+        .await?
+        .map(|(operator, _)| operator))
+}
+
+/// [`session_operator`], and where the session stands against the second factor requirement, decided now
+/// from facts read in the same query; see [`crate::sessions::user_with_standing`].
+pub async fn session_operator_with_standing(
+    database: &Database,
+    token: &str,
+) -> Result<Option<(SessionOperator, SecondFactorStanding)>> {
     let connection = database.get().await?;
     let row = connection
         .query_opt(
-            "SELECT operators.id::text, operators.name, operators.email
-             FROM operator_sessions JOIN operators ON operators.id = operator_sessions.operator_id
-             WHERE operator_sessions.token_hash = $1 AND operator_sessions.expires_at > now()",
+            &format!(
+                "SELECT operators.id::text, operators.name, operators.email, {}
+                 FROM operator_sessions JOIN {} ON operators.id = operator_sessions.operator_id
+                 WHERE operator_sessions.token_hash = $1 AND operator_sessions.expires_at > now()",
+                second_factor_policy::operator_fact_columns(),
+                second_factor_policy::operator_tables(),
+            ),
             &[&password::token_hash(token)],
         )
         .await?;
-    Ok(row.map(|row| SessionOperator {
-        operator_id: OperatorId::new(row.get::<_, String>(0)),
-        name: row.get(1),
-        email: row.get(2),
-        via_token: None,
-    }))
+    row.map(|row| {
+        let standing = Facts::read(&row, 3)?.standing();
+        Ok((
+            SessionOperator {
+                operator_id: OperatorId::new(row.get::<_, String>(0)),
+                name: row.get(1),
+                email: row.get(2),
+                via_token: None,
+            },
+            standing,
+        ))
+    })
+    .transpose()
 }
 
 /// The operator who signs in with `email`, compared as signing in compares it, or `None` when nobody does.

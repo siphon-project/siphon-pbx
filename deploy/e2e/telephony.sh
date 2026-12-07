@@ -13853,7 +13853,7 @@ done
   fail "a cursor that is not one was not refused with 400"
 
 fi
-if step 3 "a forgotten password is reset from the command line: that account's sessions end and the new password signs in"; then
+if step 3 "a forgotten password or a lost second factor is reset from the command line: that account's sessions end and the account signs in again"; then
 [ "$(office_status /session)" = 200 ] || fail "the administrator was not signed in before the reset"
 [ "$(operator_status /operator/session)" = 200 ] || fail "the operator was not signed in before the reset"
 office_password="$(reset_password --organisation office.test admin@example.com)"
@@ -13879,6 +13879,25 @@ operator_call POST /operator/session "$(jq -cn --arg password "$operator_passwor
 operator_call GET '/operator/audit?limit=20' |
   jq -e 'any(.[]; .action == "password.reset" and .subject == "operator@example.com")' >/dev/null ||
   fail "the audit log does not show the operator's reset"
+# A lost second factor is reset the same way, by an operator named on the command line: the account's
+# sessions end and the audit log names the operator. A run naming nobody who signs in is refused first, so
+# the success below is the command acting and not a command that exits 0 whatever it is given.
+if compose run --rm --no-deps -T siphon-pbx operator reset-second-factor \
+  --organisation office.test nobody@example.com --as operator@example.com >/dev/null 2>&1; then
+  fail "reset-second-factor succeeded for an account that does not exist"
+fi
+[ "$(office_status /session)" = 200 ] || fail "the administrator was not signed in before the second factor reset"
+compose run --rm --no-deps -T siphon-pbx operator reset-second-factor \
+  --organisation office.test admin@example.com --as operator@example.com >/dev/null ||
+  fail "siphon-pbx operator reset-second-factor failed for the administrator"
+[ "$(office_status /session)" = 401 ] || fail "the administrator's session outlived the second factor reset"
+[ "$(operator_status /operator/session)" = 200 ] || fail "resetting the administrator's second factor ended the operator's session"
+api_call POST /session "$(jq -cn --arg password "$office_password" \
+  '{email: "admin@example.com", password: $password}')" >/dev/null
+[ "$(office_status /session)" = 200 ] || fail "the administrator could not sign in again after the second factor reset"
+api_call GET '/audit?limit=20' |
+  jq -e 'any(.[]; .action == "second_factor.reset" and .subject == "admin@example.com")' >/dev/null ||
+  fail "the organisation's audit log does not show the second factor reset"
 
 fi
 # The operator-token one-shot is profiled out of `up` like brand-apply, and in the host-namespace shape it

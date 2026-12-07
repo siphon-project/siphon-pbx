@@ -1264,6 +1264,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 141,
         sql: include_str!("../migrations/0142_carrier_network_approvals.sql"),
     },
+    Migration {
+        version: 143,
+        name: "require second factor",
+        // Expanding: columns with defaults and a new table an older release never reads, so it requires
+        // nothing, as it never did.
+        compatible_from: 141,
+        sql: include_str!("../migrations/0143_require_second_factor.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

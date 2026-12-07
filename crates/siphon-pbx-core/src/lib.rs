@@ -108,6 +108,7 @@ pub mod retention_sweep;
 pub mod schedules;
 pub mod seal;
 pub mod second_factor;
+pub mod second_factor_policy;
 pub mod session_forwarding;
 pub mod sessions;
 pub mod setup;

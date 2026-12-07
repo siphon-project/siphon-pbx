@@ -85,6 +85,12 @@ pub struct User {
     /// The language they speak on a call, as a BCP 47 tag, or none while nobody has said. Not the language
     /// the console speaks to them (`locale`): this is what a call is translated from and into.
     pub spoken_language: Option<LanguageTag>,
+    /// Their authenticator app is on. Read-only: an administrator sees who has not enrolled, and resetting a
+    /// lost factor stays with `siphon-pbx operator reset-second-factor`.
+    pub second_factor: bool,
+    /// How many passkeys they can sign in with now: those made for the address the organisation's passkeys
+    /// are made for. Read-only, like `second_factor`.
+    pub passkeys: i64,
 }
 
 /// An invite that has not been used yet and has not expired. The link itself is never kept.
@@ -163,7 +169,13 @@ const USER_COLUMNS: &str = "users.id::text, users.name, users.email, users.role,
                JOIN permission_groups ON permission_groups.id = permission_group_members.group_id
                WHERE permission_group_members.user_id = users.id
                  AND permission_group_members.from_identity_provider), '{}'),
-     users.spoken_language";
+     users.spoken_language,
+     EXISTS (SELECT 1 FROM second_factors
+             WHERE second_factors.user_id = users.id AND second_factors.confirmed_at IS NOT NULL),
+     (SELECT count(*) FROM passkeys WHERE passkeys.user_id = users.id
+        AND passkeys.rp_id = (SELECT tenant_hostnames.hostname FROM tenant_hostnames
+                              WHERE tenant_hostnames.tenant_id = users.tenant_id
+                              ORDER BY tenant_hostnames.created_at, tenant_hostnames.hostname LIMIT 1))";
 
 const USER_FROM: &str = "users LEFT JOIN extensions
        ON extensions.tenant_id = users.tenant_id AND extensions.user_id = users.id";
@@ -184,6 +196,8 @@ fn user_from_row(row: &tokio_postgres::Row) -> Result<User> {
         admin_from_identity_provider: row.get(7),
         identity_provider_groups: row.get(8),
         spoken_language: stored_spoken_language(row.get(9))?,
+        second_factor: row.get(10),
+        passkeys: row.get(11),
     })
 }
 

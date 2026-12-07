@@ -10,7 +10,13 @@ const member = (...sections: Section[]): Access => ({ ...NO_SECTIONS, sections }
 
 const organisation = { name: "Example Office", time_zone: "Europe/Amsterdam" };
 const languages = { locale: null, default_locale: null, spoken_language: null };
-const user = { user_id: "0f3a", name: "Sam Carter", email: "sam@example.com", extensions: ["201"] };
+const user = {
+  user_id: "0f3a",
+  name: "Sam Carter",
+  email: "sam@example.com",
+  extensions: ["201"],
+  second_factor: { required: false, standing: "not_required" as const, deadline: null },
+};
 const as = (role: "admin" | "member", sections: Section[]): Me => ({ ...languages, organisation, user: { ...user, role, sections } });
 
 describe("what the app offers", () => {
@@ -102,7 +108,7 @@ describe("what the app offers", () => {
     const me = memberSession as Me;
     expect(roleOf(me)).toBe("member");
     expect(me.user?.extensions).toEqual(["201"]);
-    expect(Object.keys(me.user ?? {}).sort()).toEqual(["email", "extensions", "name", "role", "sections", "user_id"]);
+    expect(Object.keys(me.user ?? {}).sort()).toEqual(["email", "extensions", "name", "role", "second_factor", "sections", "user_id"]);
     expect(me.user?.sections).toEqual([]);
     const access = accessOf(me);
     expect(offers(access, landingFor(access))).toBe(true);

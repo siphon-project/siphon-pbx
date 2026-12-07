@@ -21,6 +21,9 @@ use siphon_pbx_core::operators::{
 };
 use siphon_pbx_core::organisation::{self, Organisation};
 use siphon_pbx_core::second_factor::SignedIn;
+use siphon_pbx_core::second_factor_policy::{
+    SecondFactorReport, SecondFactorStanding, SignedInWith,
+};
 use siphon_pbx_core::tenants::{self, Tenant};
 use siphon_pbx_core::{Error, OperatorId, TenantId, invites, is_uuid, views};
 use siphon_pbx_flow::countries::{COUNTRIES, Country};
@@ -31,7 +34,8 @@ use crate::error::{ApiError, ApiResult};
 use crate::routes::second_factor;
 use crate::routes::system::{DiallingPlanState, LocaleChoice};
 use crate::session::{
-    ApiJson, CurrentOperator, end_cookie, operator_cookie, start_cookie, token, with_cookie,
+    ApiJson, CurrentOperator, CurrentOperatorWithStanding, end_cookie, operator_cookie,
+    start_cookie, token, with_cookie,
 };
 use crate::site::OperatorSite;
 use crate::{AppState, ClientAddress, sign_in_throttle};
@@ -48,12 +52,23 @@ pub struct Me {
     operator: SessionOperator,
     /// The language the operator chose, or null when they have not.
     locale: Option<Locale>,
+    /// Whether a second factor is required of them and where this session stands: `grace` carries the
+    /// deadline, and `enrolment_only` means the session reaches nothing but enrolling.
+    second_factor: SecondFactorReport,
 }
 
 impl Me {
-    async fn of(state: &AppState, operator: SessionOperator) -> ApiResult<Self> {
+    async fn of(
+        state: &AppState,
+        operator: SessionOperator,
+        standing: SecondFactorStanding,
+    ) -> ApiResult<Self> {
         let locale = locale::operator(&state.database, &operator).await?;
-        Ok(Self { operator, locale })
+        Ok(Self {
+            operator,
+            locale,
+            second_factor: standing.report(),
+        })
     }
 }
 
@@ -73,7 +88,8 @@ pub async fn setup(
     let operator = operators::create_first(&state.database, &body.operator).await?;
     state.setup.close();
     tracing::info!(operator = %operator, "the first operator was created");
-    let session = operators::start_session(&state.database, &operator).await?;
+    let session =
+        operators::start_session(&state.database, &operator, SignedInWith::Invite).await?;
     signed_in(&state, &session.token, StatusCode::CREATED).await
 }
 
@@ -83,7 +99,7 @@ pub(crate) async fn signed_in(
     token: &str,
     status: StatusCode,
 ) -> ApiResult<Response> {
-    let operator = operators::session_operator(&state.database, token)
+    let (operator, standing) = operators::session_operator_with_standing(&state.database, token)
         .await?
         .ok_or_else(ApiError::unauthorized)?;
     let cookie = start_cookie(
@@ -92,7 +108,7 @@ pub(crate) async fn signed_in(
         OPERATOR_SESSION_LIFETIME,
         state.secure_cookies,
     )?;
-    let me = Me::of(state, operator).await?;
+    let me = Me::of(state, operator, standing).await?;
     Ok((status, with_cookie(cookie), Json(me)).into_response())
 }
 
@@ -167,9 +183,9 @@ pub async fn sign_out(
 /// The signed-in operator.
 pub async fn session(
     State(state): State<AppState>,
-    CurrentOperator(operator): CurrentOperator,
+    CurrentOperatorWithStanding(operator, standing): CurrentOperatorWithStanding,
 ) -> ApiResult<Json<Me>> {
-    Ok(Json(Me::of(&state, operator).await?))
+    Ok(Json(Me::of(&state, operator, standing).await?))
 }
 
 /// Choose the language the signed-in operator sees, or clear the choice with a null.
@@ -915,7 +931,8 @@ pub async fn join(
     };
     let operator = operators::accept_invite(&state.database, body.invite.trim(), &joining).await?;
     tracing::info!(%operator, "an operator joined through an invite");
-    let session = operators::start_session(&state.database, &operator).await?;
+    let session =
+        operators::start_session(&state.database, &operator, SignedInWith::Invite).await?;
     signed_in(&state, &session.token, StatusCode::CREATED).await
 }
 
