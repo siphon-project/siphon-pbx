@@ -496,6 +496,16 @@ pub struct Telephony {
     /// box-wide blocklist. It lands in the rendered file in the clear, which is why that file is written
     /// to its owner alone on a volume only siphon-sip mounts, like the control token beside it.
     pub apiban_api_key: Option<String>,
+    /// Whether siphon-sip also drops the sources it bans in the kernel, through nf_tables. False renders no
+    /// `security.firewall` block, which is what every release before this wrote, and the bans stay
+    /// userspace ones.
+    ///
+    /// **Opt-in, because of what it costs.** siphon-sip needs `CAP_NET_ADMIN` to program the sets, which
+    /// the stock container does not hold (the `docker-compose.kernel-firewall.yml` layer grants it), and
+    /// the drop it installs is port-agnostic: in the host network namespace a banned source loses every
+    /// port of the machine and not only SIP. Like [`Telephony::apiban_api_key`] it is one switch for the
+    /// whole machine, read from the environment and not an organisation's to set.
+    pub kernel_firewall: bool,
     /// What siphon-sip calls itself in its `Server` and `User-Agent` headers: the deployment's brand, as
     /// `branding::Brand::sip_product`. Every phone and every carrier reads it, and nothing reads it from
     /// anywhere else, so it is what a deployment sold under another name is called on the wire.
@@ -1385,10 +1395,12 @@ struct RegistrantSource<'a> {
 /// where the ordering between it and this list matters: `trusted_cidrs` is applied *inside* the poller, at
 /// insert, so every address above is unbannable by the feed as well as unscored by the guards below.
 ///
-/// One guard stays unset, for a reason that is not about addressing. `firewall`, the nf_tables path, needs
-/// `CAP_NET_ADMIN`, which the siphon-sip container does not have, and siphon-sip falls back to the
-/// userspace ACL when it cannot get it — which is the path the settings above already use, [`ApiBan`]
-/// included.
+/// [`Firewall`] is rendered when, and only when, the operator opted in ([`Telephony::kernel_firewall`]).
+/// It needs `CAP_NET_ADMIN`, which the siphon-sip container holds only under the kernel-firewall compose
+/// layer, and siphon-sip falls back to the userspace ACL when it cannot get it (it logs a warning and
+/// carries on), which is the path every setting above already uses, [`ApiBan`] included. So the block is
+/// an addition to the userspace bans and never a replacement: a source in the kernel set is also banned
+/// in userspace, and the exemptions above apply to both because they are applied before a ban is raised.
 #[derive(Serialize)]
 struct Security<'a> {
     trusted_cidrs: Vec<&'a str>,
@@ -1398,7 +1410,26 @@ struct Security<'a> {
     /// Absent without a key, which is the whole of the difference: see [`Telephony::apiban_api_key`].
     #[serde(skip_serializing_if = "Option::is_none")]
     apiban: Option<ApiBan<'a>>,
+    /// Absent unless the operator opted in: see [`Telephony::kernel_firewall`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    firewall: Option<Firewall>,
 }
+
+/// `security.firewall` — mirrors every ban into an nf_tables set the kernel drops from, before the packet
+/// reaches siphon-sip's socket.
+///
+/// **Rendered empty, on purpose.** Every field has a default upstream (table `siphon`, sets `banned4` and
+/// `banned6`, chain `input`, and siphon-sip owning the drop rules), and restating one pins this file to
+/// today's name for no gain. An empty block is the whole of the opt-in.
+///
+/// **A reload cannot take it.** siphon-sip's `/admin/config/reload` applies `security.trusted_cidrs`,
+/// `rate_limit`, `scanner_block`, `failed_auth_ban` and the parameters of an `apiban` block (read against
+/// v1.22.2, `src/server/config_reload.rs`); `security.firewall` is in none of those groups, so turning it
+/// on or off is reported as `restart_required` and `apply-telephony` restarts siphon-sip onto the file.
+/// siphon-sip never deletes a table it finds, so turning it off leaves the `inet siphon` table in the
+/// kernel until the namespace is recreated or an operator removes it.
+#[derive(Serialize)]
+struct Firewall {}
 
 /// Per-source request ceiling. See [`RATE_LIMIT_WINDOW_SECS`].
 ///
@@ -1461,12 +1492,12 @@ struct FailedAuthBan {
 /// because restating a default pins this file to today's number and buys nothing; `api_key` is the one
 /// field with none, and so the one thing that has to come from the deployment.
 ///
-/// **It works without `CAP_NET_ADMIN`, which the siphon-sip container does not have, and that is why this
-/// is worth rendering at all.** The kernel set is an optimisation: siphon-sip's `build_transport_acl`
+/// **It works without `CAP_NET_ADMIN`, which the stock siphon-sip container does not have, and that is why
+/// this is worth rendering at all.** The kernel set is an optimisation: siphon-sip's `build_transport_acl`
 /// hands the poller an `Option` firewall handle and takes its `banned()` store into
 /// `TransportAcl::with_apiban`, and the ACL's `is_allowed` consults that store for every source. Without
 /// the capability a listed address is still refused — in userspace, on accept — rather than not refused.
-/// The capability only moves the drop into the kernel so the packets stop arriving, and it is not free:
+/// The capability only moves the drop into the kernel (see [`Firewall`]) so the packets stop arriving, and it is not free:
 /// the kernel drop is port-agnostic, so a listed address that also runs something we need would lose that
 /// too, while the userspace refusal costs it only its SIP.
 ///
@@ -3218,6 +3249,7 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
                 max_ban_duration_secs: FAILED_AUTH_BAN_MAX_DURATION_SECS,
             },
             apiban: apiban_api_key.map(|api_key| ApiBan { api_key }),
+            firewall: telephony.kernel_firewall.then_some(Firewall {}),
         },
         extensions: Extensions {
             http: HTTP_EXTENSION_CONFIG,
@@ -3263,6 +3295,7 @@ mod tests {
             sip_tls_proxy_cidrs: vec!["192.0.2.7/32".to_owned()],
             trunk_networks: Vec::new(),
             apiban_api_key: None,
+            kernel_firewall: false,
             sip_product: crate::branding::DEFAULT_SIP_PRODUCT.to_owned(),
             isc_application_server: false,
             node_id: crate::instances::NodeId::default(),
@@ -5129,6 +5162,76 @@ mod tests {
         assert_eq!(ban["window_secs"].as_u64(), Some(600));
         assert_eq!(ban["ban_duration_secs"].as_u64(), Some(1_800));
         assert_eq!(ban["max_ban_duration_secs"].as_u64(), Some(21_600));
+    }
+
+    #[test]
+    fn without_the_opt_in_no_firewall_block_is_rendered_and_nothing_else_changes() {
+        // The default is today's file: the bans stay userspace ones and no capability is asked of the
+        // container, so a deployment that never heard of the setting is unchanged.
+        let config = rendered();
+        assert!(
+            config["security"].get("firewall").is_none(),
+            "a deployment that did not opt in must render no firewall block"
+        );
+        let (exempt, limit, scanner, ban) = abuse_controls(&config);
+        assert_eq!(exempt, vec!["192.0.2.7/32"]);
+        assert_eq!(limit["max_requests"].as_u64(), Some(100));
+        assert!(scanner["user_agents"].as_array().is_some());
+        assert_eq!(ban["threshold"].as_u64(), Some(10));
+    }
+
+    #[test]
+    fn the_opt_in_renders_an_empty_firewall_block_and_leaves_every_other_guard_alone() {
+        let telephony = Telephony {
+            kernel_firewall: true,
+            ..telephony_with_trunk_networks()
+        };
+        let config = parse(&telephony);
+        let firewall = &config["security"]["firewall"];
+        // Present, and a mapping with nothing in it: every field is siphon-sip's own default, so naming
+        // one here would pin this file to today's table and set names.
+        assert_eq!(
+            firewall.as_object().map(|fields| fields.len()),
+            Some(0),
+            "the firewall block must be a present, empty mapping: {firewall:?}"
+        );
+        // The exemptions and the guards are exactly what they are without it: a ban is raised after
+        // `trusted_cidrs` is consulted, so the kernel set can never hold a carrier.
+        let without = parse(&telephony_with_trunk_networks());
+        assert_eq!(trusted_cidrs(&config), trusted_cidrs(&without));
+        assert!(trusted_cidrs(&config).contains(&"203.0.113.9/32"));
+        assert_eq!(
+            config["security"]["rate_limit"],
+            without["security"]["rate_limit"]
+        );
+        assert_eq!(
+            config["security"]["failed_auth_ban"],
+            without["security"]["failed_auth_ban"]
+        );
+        assert_eq!(
+            config["security"]["scanner_block"],
+            without["security"]["scanner_block"]
+        );
+    }
+
+    #[test]
+    fn the_firewall_block_and_the_blocklist_are_independent() {
+        // The kernel set mirrors whatever the bans produce, so it must render with or without a key, and
+        // a key must render with or without it.
+        for (key, firewall) in [
+            (None, true),
+            (Some(FAKE_APIBAN_KEY), false),
+            (Some(FAKE_APIBAN_KEY), true),
+        ] {
+            let telephony = Telephony {
+                apiban_api_key: key.map(str::to_owned),
+                kernel_firewall: firewall,
+                ..telephony()
+            };
+            let config = parse(&telephony);
+            assert_eq!(config["security"].get("apiban").is_some(), key.is_some());
+            assert_eq!(config["security"].get("firewall").is_some(), firewall);
+        }
     }
 
     #[test]

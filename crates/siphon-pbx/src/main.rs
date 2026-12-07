@@ -533,6 +533,13 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            let kernel_firewall = match telephony::kernel_firewall() {
+                Ok(kernel_firewall) => kernel_firewall,
+                Err(message) => {
+                    eprintln!("{message}");
+                    return ExitCode::FAILURE;
+                }
+            };
             match telephony::init(
                 &secrets,
                 &config,
@@ -541,6 +548,7 @@ fn main() -> ExitCode {
                 proxy_cidrs,
                 exempt_networks,
                 telephony::apiban_api_key(),
+                kernel_firewall,
                 stored.sip_product,
                 isc_application_server,
                 &node_id,

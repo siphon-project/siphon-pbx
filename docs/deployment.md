@@ -87,7 +87,8 @@ wider than a few dozen ports wants.
 `SIPHON_PBX_APIBAN_KEY` is optional and normally unset. Set it and siphon-sip polls the APIBAN community
 blocklist, refusing the sources on it before their SIP is parsed, which is the one abuse control that does
 not have to watch a source misbehave first. Unset, no such block is written and the other controls are
-unchanged. It needs no kernel capability, because the refusal is enforced in userspace, and it can never
+unchanged. It needs no kernel capability, because the refusal is enforced in userspace (the opt-in
+[kernel firewall](#dropping-banned-sources-in-the-kernel) moves the drop into the kernel), and it can never
 catch a configured carrier: an exempt trunk network is exempt from the feed as well as from the guards. It is
 one key for the machine rather than a per-organisation setting, and changing it rewrites siphon-sip's
 configuration, so siphon-sip restarts to read it.
@@ -125,6 +126,68 @@ Only what a phone, a carrier or a browser must reach binds a public address: SIP
 and 80/443/5061 from the TLS layer. Everything else — the console, the control plane, the metrics, the
 database — binds loopback and says so in that file. Because it takes the machine's real ports, one
 stack fits per machine: it will refuse to bind next to anything already on 5060, 8080 or 9090.
+
+## Dropping banned sources in the kernel
+
+siphon-sip bans abusive sources in userspace by default: it refuses them when they connect, before any SIP is
+parsed, but their packets still reach its socket. The `docker-compose.kernel-firewall.yml` layer, with
+`SIPHON_PBX_SIP_KERNEL_FIREWALL=on` in `deploy/.env`, has siphon-sip also program those bans into nf_tables,
+so the kernel drops the packets first. It is off by default and changes nothing until you add both.
+
+```sh
+# deploy/.env, added after the telephony layer (and the host layer, if you use it)
+COMPOSE_FILE=docker-compose.yml:docker-compose.telephony.yml:docker-compose.host.yml:docker-compose.kernel-firewall.yml
+SIPHON_PBX_SIP_KERNEL_FIREWALL=on
+```
+
+The layer gives siphon-sip `CAP_NET_ADMIN` (and nothing else does), and turns the variable on for
+init-telephony, which then writes `security.firewall: {}` into siphon-sip's configuration. Any value other
+than `on` or `off` stops init-telephony. siphon-sip does not apply that block on a reload, so enabling or
+disabling it restarts siphon-sip, and a restart drops the registrations it holds in memory until each phone
+refreshes. Without the capability siphon-sip logs `kernel firewall (nf_tables) unavailable` and carries on
+with its userspace bans.
+
+**What is in the sets.** `table inet siphon` holds two sets, `banned4` and `banned6`, each element with the
+expiry of the ban it mirrors (30 minutes for a failed-authentication ban, longer while the source keeps
+going, and up to 6 hours in all). They hold the sources banned by `failed_auth_ban`: wrong credentials,
+non-SIP bytes on a stream transport, a scanner `User-Agent` over TCP or TLS, repeated TLS failures. When
+`SIPHON_PBX_APIBAN_KEY` is set they also hold the community blocklist, for the feed's own 7 days. They do
+**not** hold sources dropped by `rate_limit`: at the pinned version that limiter works inside siphon-sip and
+is not mirrored to the kernel. A trunk's network, an S-CSCF, the TLS proxy and a cluster peer are in
+`security.trusted_cidrs`, are never banned and so never enter a set.
+
+**How far a drop reaches.** It is one rule in the input hook of the namespace siphon-sip runs in, and it
+matches the source address alone:
+
+- In the host shape that namespace is the machine's, so a banned source loses every port: SSH, the
+  console, 443 and SIP alike. That includes an address you administer the machine from, if a phone behind
+  the same NAT keeps failing authentication. Nothing exempts such an address by itself (only trunk, S-CSCF,
+  proxy and cluster networks are trusted), so keep a way in that does not depend on that address, such as a
+  console on the provider's side, before you turn this on.
+- In the telephony shape it is `telephony-net`'s namespace: SIP, media and the console's 8080, but not the TLS
+  proxy's 443, which is on the stack's own bridge.
+
+**Looking and unbanning.** Run `nft` where siphon-sip's namespace is: on the host in the host shape, and in
+the bridge shape inside `telephony-net`'s, for example
+`sudo nsenter --net=/proc/$(docker inspect --format '{{.State.Pid}}' <telephony-net container>)/ns/net nft ...`.
+
+```sh
+nft list set inet siphon banned4                              # who is banned, and until when
+nft delete element inet siphon banned4 { 192.0.2.1 }          # lift one address (use banned6 for IPv6)
+nft flush set inet siphon banned4; nft flush set inet siphon banned6   # lift everyone
+```
+
+These remove the kernel entry only. siphon-sip's own ban stays until it expires and still refuses that
+source when it connects. To lift both together use siphon-sip's admin API, which clears the userspace ban and
+the kernel element in one step: `DELETE /admin/bans/<address>` on its admin listener (loopback, with the admin
+token from the secrets volume).
+
+**A host firewall manager must leave `table inet siphon` alone.** siphon-sip owns it and recreates it if a
+ruleset reload deletes it, but a tool that flushes the whole ruleset (`nft flush ruleset`, or a manager that
+rewrites it on every change) removes every ban from the kernel until siphon-sip next programs the table, and
+the userspace bans carry the load in between. Keep the table out of the manager's scope, or have it
+reload only its own tables. Turning the feature off later leaves the table where it is, since siphon-sip
+never deletes one it finds: remove it with `nft delete table inet siphon`, or recreate the namespace.
 
 ## Capture
 

@@ -3530,6 +3530,30 @@ beside the organisation's own endpoints.
 
 - siphon-sip's automatic banning of abusive sources is on.
 - No default passwords anywhere; SIP credentials are generated.
+- **Opt-in: siphon-sip can drop what it bans in the kernel too.** `SIPHON_PBX_SIP_KERNEL_FIREWALL=on`, with
+  the layer `deploy/docker-compose.kernel-firewall.yml`, makes init-telephony render an empty
+  `security.firewall: {}` block (every field is siphon-sip's default: table `inet siphon`, sets `banned4` and
+  `banned6`, chain `input`). siphon-sip then mirrors the bans it raises into those sets over netlink, with the
+  ban's own expiry, and installs the drop rule itself. Unset, blank or `off` renders no block, which is the
+  file every release before wrote; any other value stops init-telephony. The layer gives siphon-sip, and
+  only siphon-sip, `CAP_NET_ADMIN`, because it is the process making the netlink calls: in the telephony
+  shape it shares `telephony-net`'s network namespace, and a capability belongs to the process using it,
+  not to the container that owns the namespace. Without the capability siphon-sip logs that the kernel
+  firewall is unavailable and keeps its userspace bans, so a block rendered without the layer is harmless.
+  What the sets hold is what siphon-sip's **auto-ban store** holds: the sources banned by
+  `failed_auth_ban` (wrong credentials, non-SIP bytes on a stream transport, a scanner `User-Agent` over a
+  connection-oriented transport, repeated TLS failures) and, when `SIPHON_PBX_APIBAN_KEY` is set, the
+  community blocklist. **`rate_limit` bans are not in them**: at the pinned version that limiter drops a
+  source's requests in siphon-sip itself and is not wired to the kernel. Nothing trusted is ever in them:
+  `security.trusted_cidrs` (every trunk network, the S-CSCFs, the TLS proxy, the cluster networks) is
+  consulted before a ban is raised, and the feed drops trusted addresses as it ingests. **The drop is
+  port-agnostic**: it is a rule in the input hook of the namespace siphon-sip runs in. In the host shape that
+  is the machine's own, so a banned source loses SSH, the console and 443 as well as SIP; in the telephony
+  shape it is `telephony-net`'s, which holds SIP, media and the console on 8080 but not the TLS proxy's
+  443. siphon-sip's `/admin/config/reload` does not apply `security.firewall`: turning it on or off is
+  reported as `restart_required`, so apply-telephony restarts siphon-sip onto the file (a restart drops the
+  registrations it holds in memory until each phone refreshes). `docs/deployment.md` covers lifting a ban
+  and what a host firewall manager must leave alone.
 - Toll-fraud guard: outbound destinations are allow-listed and each extension has rate and spend
   limits.
 - TLS and SRTP wherever the peer supports them.

@@ -25,6 +25,10 @@
 //! most deployments have none, so unset renders no `security.apiban` block and leaves the abuse controls
 //! as they are. See [`apiban_api_key`].
 //!
+//! Another is the operator's choice to have siphon-sip drop the sources it bans in the kernel too, read
+//! from `SIPHON_PBX_SIP_KERNEL_FIREWALL`. Off is the default and renders no `security.firewall` block; any
+//! value but `on` or `off` stops the start. See [`kernel_firewall`].
+//!
 //! And one is the deployment's brand: what siphon-sip calls itself in its `Server` and `User-Agent`
 //! headers, read from the database like the trunk networks. siphon-sip reads it at start only, so a brand
 //! saved in the console reaches the wire on the next render and restart, which every deploy is. See
@@ -174,6 +178,8 @@ const PROXY_RESOLVE_ATTEMPTS: u32 = 120;
 const ROUTE_TABLE: &str = "/proc/net/route";
 /// Where an operator puts the APIBAN key, when the deployment has one. See [`apiban_api_key`].
 const APIBAN_KEY_VARIABLE: &str = "SIPHON_PBX_APIBAN_KEY";
+/// Where an operator opts in to the kernel firewall. See [`kernel_firewall`].
+const KERNEL_FIREWALL_VARIABLE: &str = "SIPHON_PBX_SIP_KERNEL_FIREWALL";
 
 /// The directory siphon-sip writes call detail records in, as siphon-sip sees it. The compose layer
 /// `docker-compose.cdr.yml` mounts the host's directory at this same path, so the path given is the path
@@ -426,7 +432,8 @@ pub enum Written {
 /// proxy opens the re-encrypted SIP hop from (see [`sip_tls_proxy_cidrs`]). `trunk_networks` are the
 /// networks the configured trunks are reached at or send from, which the abuse controls exempt because a
 /// carrier cannot clear its own ban score. `apiban_api_key` is the community blocklist's key if the
-/// deployment has one (see [`apiban_api_key`]); `None` renders no such block. `stored_sip_product` is the
+/// deployment has one (see [`apiban_api_key`]); `None` renders no such block. `kernel_firewall` is whether
+/// siphon-sip also drops what it bans in the kernel (see [`kernel_firewall`]). `stored_sip_product` is the
 /// brand's SIP product as the database holds it, `None` when it could not be read (see [`sip_product`]).
 /// `isc_application_server` is whether an S-CSCF hands this PBX calls on ISC, which keeps the IMS headers
 /// on the responses relayed back to it (`Telephony::isc_application_server`). `node_id` is the siphon-pbx
@@ -446,6 +453,7 @@ pub fn init(
     sip_tls_proxy_cidrs: Vec<String>,
     trunk_networks: Vec<String>,
     apiban_api_key: Option<String>,
+    kernel_firewall: bool,
     stored_sip_product: Option<String>,
     isc_application_server: bool,
     node_id: &NodeId,
@@ -526,6 +534,7 @@ pub fn init(
         trunk_networks,
         // Blank is dropped by the renderer, so an unset variable and no variable are one thing.
         apiban_api_key,
+        kernel_firewall,
         sip_product: sip_product(stored_sip_product),
         isc_application_server,
         node_id: node_id.clone(),
@@ -952,6 +961,37 @@ pub fn apiban_api_key() -> Option<String> {
     std::env::var(APIBAN_KEY_VARIABLE).ok()
 }
 
+/// Whether this deployment has siphon-sip drop the sources it bans in the kernel as well, from
+/// `SIPHON_PBX_SIP_KERNEL_FIREWALL`.
+///
+/// `on` is yes. Unset, blank and `off` are no, which renders no `security.firewall` block and is the file
+/// every earlier release wrote. Case and surrounding space do not matter. **Anything else is refused**,
+/// naming the variable and the value: an operator who typed `true` or `1` meant to turn it on, and a
+/// deployment that quietly stayed off would never show the typo, since the thing it protects against only
+/// matters once someone is attacking it.
+///
+/// One switch for the whole machine and not a setting of an organisation's, for the reason the APIBAN key
+/// is: siphon-sip has a single `security:` block, and what the kernel drops is not scoped to a tenant.
+/// The capability siphon-sip needs to act on it comes from the `docker-compose.kernel-firewall.yml` layer;
+/// without it siphon-sip logs a warning and keeps the userspace bans.
+pub fn kernel_firewall() -> Result<bool, String> {
+    parse_kernel_firewall(std::env::var(KERNEL_FIREWALL_VARIABLE).ok())
+}
+
+fn parse_kernel_firewall(value: Option<String>) -> Result<bool, String> {
+    let Some(value) = value else {
+        return Ok(false);
+    };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "off" => Ok(false),
+        "on" => Ok(true),
+        _ => Err(format!(
+            "{KERNEL_FIREWALL_VARIABLE} must be `on` or `off`, not {:?}",
+            value.trim()
+        )),
+    }
+}
+
 /// The IPv4 networks a `/proc/net/route` table says its host is directly attached to, as CIDRs.
 ///
 /// An attached network is a route with a mask and no gateway: the kernel reaches it over the link
@@ -1129,6 +1169,7 @@ mod tests {
                 proxy_cidrs(),
                 Vec::new(),
                 None,
+                false,
                 None,
                 false,
                 &NodeId::default(),
@@ -1158,6 +1199,7 @@ mod tests {
             proxy_cidrs(),
             Vec::new(),
             None,
+            false,
             None,
             false,
             &NodeId::parse("node-a").expect("valid"),
@@ -1340,6 +1382,7 @@ mod tests {
             proxy_cidrs(),
             Vec::new(),
             None,
+            false,
             None,
             false,
             &node,
@@ -1400,6 +1443,7 @@ mod tests {
                 proxy_cidrs(),
                 Vec::new(),
                 None,
+                false,
                 None,
                 false,
                 &NodeId::default(),
@@ -1470,6 +1514,7 @@ mod tests {
             sip_tls_proxy_cidrs: proxy_cidrs(),
             trunk_networks: Vec::new(),
             apiban_api_key: None,
+            kernel_firewall: false,
             sip_product: "SIPhon PBX".to_owned(),
             isc_application_server: false,
             node_id: NodeId::default(),
@@ -1505,6 +1550,7 @@ mod tests {
             proxy_cidrs(),
             Vec::new(),
             None,
+            false,
             None,
             false,
             &NodeId::default(),
@@ -1572,6 +1618,7 @@ mod tests {
             proxy_cidrs(),
             Vec::new(),
             None,
+            false,
             None,
             false,
             &NodeId::default(),
@@ -1603,6 +1650,7 @@ mod tests {
             proxy_cidrs(),
             Vec::new(),
             None,
+            false,
             None,
             false,
             &NodeId::default(),
@@ -1635,6 +1683,7 @@ mod tests {
             proxy_cidrs(),
             carriers.clone(),
             None,
+            false,
             None,
             false,
             &NodeId::default(),
@@ -1675,6 +1724,7 @@ mod tests {
             proxy_cidrs(),
             Vec::new(),
             Some(FAKE_APIBAN_KEY.to_owned()),
+            false,
             None,
             false,
             &NodeId::default(),
@@ -1714,6 +1764,7 @@ mod tests {
                 proxy_cidrs(),
                 Vec::new(),
                 key.clone(),
+                false,
                 None,
                 false,
                 &NodeId::default(),
@@ -1886,6 +1937,7 @@ mod tests {
             proxy_cidrs(),
             Vec::new(),
             None,
+            false,
             None,
             false,
             &NodeId::default(),
@@ -1985,6 +2037,7 @@ mod tests {
             proxy_cidrs(),
             Vec::new(),
             None,
+            false,
             None,
             true,
             &NodeId::default(),
@@ -2018,6 +2071,7 @@ mod tests {
             proxy_cidrs(),
             Vec::new(),
             None,
+            false,
             None,
             false,
             &NodeId::default(),
@@ -2046,6 +2100,7 @@ mod tests {
             proxy_cidrs(),
             Vec::new(),
             None,
+            false,
             stored,
             false,
             &NodeId::default(),
@@ -2173,6 +2228,7 @@ mod tests {
             proxy_cidrs(),
             Vec::new(),
             None,
+            false,
             None,
             false,
             &NodeId::default(),
@@ -2254,6 +2310,7 @@ mod tests {
             proxy_cidrs(),
             Vec::new(),
             None,
+            false,
             None,
             false,
             &NodeId::default(),
@@ -2389,6 +2446,135 @@ mod tests {
     }
 
     #[test]
+    fn only_on_turns_the_kernel_firewall_on_and_unset_blank_and_off_leave_it_off() {
+        for on in ["on", "ON", " On\n"] {
+            assert_eq!(
+                parse_kernel_firewall(Some(on.to_owned())),
+                Ok(true),
+                "{on:?}"
+            );
+        }
+        // Unset is the normal case, and an unset compose variable arrives as an empty string.
+        for off in [
+            None,
+            Some(String::new()),
+            Some("  ".to_owned()),
+            Some("off".to_owned()),
+            Some("OFF".to_owned()),
+        ] {
+            assert_eq!(parse_kernel_firewall(off.clone()), Ok(false), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn any_other_kernel_firewall_value_is_refused_naming_the_variable_and_the_value() {
+        // A typo must not read as a quiet "off": `true` and `1` are what someone turning it on would type.
+        for wrong in ["true", "1", "yes", "enabled", "onn", "0"] {
+            let error = parse_kernel_firewall(Some(wrong.to_owned()))
+                .expect_err("a value that is neither on nor off must be refused");
+            assert!(error.contains(KERNEL_FIREWALL_VARIABLE), "{error}");
+            assert!(error.contains(wrong), "{error}");
+        }
+    }
+
+    #[test]
+    fn opting_in_to_the_kernel_firewall_reaches_the_rendered_file_and_off_leaves_it_alone() {
+        // The block cannot appear unless the choice travelled the whole way: the argument, this function,
+        // the renderer and the file siphon-sip reads.
+        let scratch = Scratch::new("firewall").with_secrets();
+        init(
+            &scratch.secrets(),
+            &scratch.config(),
+            &Namespace::from_environment(),
+            "192.0.2.10",
+            proxy_cidrs(),
+            Vec::new(),
+            None,
+            true,
+            None,
+            false,
+            &NodeId::default(),
+            &TeamsConfig::default(),
+            None,
+            &RedisConfig::default(),
+            &LogShipping::default(),
+        )
+        .expect("init");
+        let written = scratch.written();
+        assert!(
+            written.contains("firewall: {}"),
+            "no firewall block:\n{written}"
+        );
+        let expected = render(&Telephony {
+            kernel_firewall: true,
+            ..rendered_telephony()
+        })
+        .expect("render");
+        assert_eq!(written, expected);
+        // The positive control for the absence below: the same call with the choice off differs by exactly
+        // that block.
+        let off = Scratch::new("firewall-off").with_secrets();
+        init(
+            &off.secrets(),
+            &off.config(),
+            &Namespace::from_environment(),
+            "192.0.2.10",
+            proxy_cidrs(),
+            Vec::new(),
+            None,
+            false,
+            None,
+            false,
+            &NodeId::default(),
+            &TeamsConfig::default(),
+            None,
+            &RedisConfig::default(),
+            &LogShipping::default(),
+        )
+        .expect("init");
+        assert!(!off.written().contains("firewall"), "{}", off.written());
+        assert_eq!(
+            off.written(),
+            render(&rendered_telephony()).expect("render")
+        );
+    }
+
+    #[test]
+    fn the_compose_stack_passes_the_kernel_firewall_variable_defaulting_to_off() {
+        let compose = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../deploy/docker-compose.telephony.yml"),
+        )
+        .expect("the telephony compose file");
+        assert!(
+            compose.contains(&format!(
+                "{KERNEL_FIREWALL_VARIABLE}: ${{{KERNEL_FIREWALL_VARIABLE}:-off}}"
+            )),
+            "{KERNEL_FIREWALL_VARIABLE} is not passed into init-telephony"
+        );
+    }
+
+    #[test]
+    fn the_kernel_firewall_layer_turns_it_on_and_grants_siphon_sip_the_capability_it_needs() {
+        let layer = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../deploy/docker-compose.kernel-firewall.yml"),
+        )
+        .expect("the kernel firewall compose layer");
+        assert!(
+            layer.contains(&format!(
+                "{KERNEL_FIREWALL_VARIABLE}: ${{{KERNEL_FIREWALL_VARIABLE}:-on}}"
+            )),
+            "the layer does not turn the firewall on for init-telephony"
+        );
+        assert!(layer.contains("cap_add:"), "the layer grants no capability");
+        assert!(
+            layer.contains("- NET_ADMIN"),
+            "the layer does not grant NET_ADMIN"
+        );
+    }
+
+    #[test]
     fn the_file_is_left_alone_until_what_it_says_changes() {
         let scratch = Scratch::new("unchanged").with_secrets();
         assert_eq!(
@@ -2400,6 +2586,7 @@ mod tests {
                 proxy_cidrs(),
                 Vec::new(),
                 None,
+                false,
                 None,
                 false,
                 &NodeId::default(),
@@ -2419,6 +2606,7 @@ mod tests {
                 proxy_cidrs(),
                 Vec::new(),
                 None,
+                false,
                 None,
                 false,
                 &NodeId::default(),
@@ -2440,6 +2628,7 @@ mod tests {
                 vec!["198.51.100.9/32".to_owned()],
                 Vec::new(),
                 None,
+                false,
                 None,
                 false,
                 &NodeId::default(),
@@ -2460,6 +2649,7 @@ mod tests {
                 proxy_cidrs(),
                 Vec::new(),
                 None,
+                false,
                 None,
                 false,
                 &NodeId::default(),
@@ -2491,6 +2681,7 @@ mod tests {
             proxy_cidrs(),
             Vec::new(),
             None,
+            false,
             None,
             false,
             &NodeId::default(),
@@ -2517,6 +2708,7 @@ mod tests {
                     proxy_cidrs(),
                     Vec::new(),
                     None,
+                    false,
                     None,
                     false,
                     &NodeId::default(),
@@ -2543,6 +2735,7 @@ mod tests {
             vec!["192.0.2.7".to_owned()],
             Vec::new(),
             None,
+            false,
             None,
             false,
             &NodeId::default(),

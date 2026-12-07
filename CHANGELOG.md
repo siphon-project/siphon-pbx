@@ -8,6 +8,16 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Security
 
+- **siphon-sip can now drop what it bans in the kernel, as an opt-in.** Add `docker-compose.kernel-firewall.yml`
+  and set `SIPHON_PBX_SIP_KERNEL_FIREWALL=on`, and siphon-sip mirrors the sources banned by failed
+  authentication (and the APIBAN feed, when a key is set) into an nf_tables set, so the kernel drops their
+  packets before they reach it. The layer gives siphon-sip `CAP_NET_ADMIN`, which nothing else gets. Off by
+  default and then nothing changes; any value but `on` or `off` stops the start. The drop matches the source
+  address alone, so in the host shape a banned source loses every port of the machine, and in the telephony
+  shape every port of the stack's namespace but the TLS proxy's. Trusted networks (trunks, S-CSCFs, the proxy,
+  cluster peers) are never in the sets, and `rate_limit` bans are not mirrored. Turning it on or off restarts
+  siphon-sip, since a reload does not apply the block. A new CI job bans a scanner and checks the kernel drops
+  it. `docs/deployment.md` covers lifting a ban and what a host firewall manager must leave alone.
 - **The TLS proxy no longer serves siphon-pbx's `/internal` routes.** They are siphon-sip's (trunk registrations
   with their credentials, carrier gateways, message-waiting and dialog-state lookups), which it asks on the
   telephony address, but they also answered on 443 through the proxy, behind only the shared token. The proxy now

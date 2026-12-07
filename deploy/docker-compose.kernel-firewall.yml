@@ -1,0 +1,46 @@
+# Kernel firewall: an opt-in layer that has siphon-sip drop the sources it bans in the kernel as well,
+# through nf_tables, so their packets never reach its socket.
+#
+# Add it after the telephony layer, to either shape, in any position among the other optional layers:
+#
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.telephony.yml:docker-compose.kernel-firewall.yml
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.telephony.yml:docker-compose.host.yml:docker-compose.kernel-firewall.yml
+#
+# It does two things, and both are needed:
+#
+#   init-telephony   SIPHON_PBX_SIP_KERNEL_FIREWALL=on, so siphon-sip's configuration carries
+#                    `security.firewall: {}`. Set the variable to `off` in the environment to render
+#                    without the block while keeping this layer in the file list.
+#   siphon-sip       CAP_NET_ADMIN, which programming nf_tables takes. It is on siphon-sip and nowhere else,
+#                    because siphon-sip is the process that makes the netlink calls: in the telephony shape
+#                    it shares telephony-net's network namespace, and a capability belongs to the process
+#                    using it, not to the container that owns the namespace. The default user of its
+#                    image is root, so the capability is effective and not only permitted.
+#
+# **What it drops.** siphon-sip's own auto-bans (failed authentication, a scanner's User-Agent, non-SIP bytes
+# and repeated TLS failures on a stream) and, when SIPHON_PBX_APIBAN_KEY is set, the community blocklist. The
+# request rate limit is not mirrored: it drops in userspace only. Each lands in the
+# `banned4` / `banned6` sets of `table inet siphon` with the ban's expiry. A trunk's network, an S-CSCF and
+# the TLS proxy are in security.trusted_cidrs and never enter them.
+#
+# **How far the drop reaches, and it is port-agnostic.** It is a rule in the input hook of the network
+# namespace siphon-sip runs in, so a banned source loses every port there, not only SIP:
+#
+#   host shape       the machine's own namespace: SSH, the web console, TLS on 443, everything.
+#   telephony shape  telephony-net's namespace: SIP, RTP, the console's 8080 and the rest of what siphon-pbx
+#                    and the media engine serve there. Not the TLS proxy's 443, which lives on the stack's
+#                    bridge and answers on its own.
+#
+# **Without this layer** nothing changes: no block is rendered, siphon-sip holds no extra capability and its
+# bans stay userspace ones. Without the capability, a block that is rendered is harmless: siphon-sip logs
+# that the kernel firewall is unavailable and carries on with the userspace ACL.
+#
+# docs/deployment.md says how to see what is banned, how to lift a ban, and what must leave the table alone.
+
+services:
+  init-telephony:
+    environment:
+      SIPHON_PBX_SIP_KERNEL_FIREWALL: ${SIPHON_PBX_SIP_KERNEL_FIREWALL:-on}
+  siphon-sip:
+    cap_add:
+      - NET_ADMIN

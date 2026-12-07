@@ -47,6 +47,7 @@ TLS_HOST = ["docker-compose.tls-host.yml"]
 VOICE_HOST = ["docker-compose.voice-host.yml"]
 TEAMS = ["docker-compose.teams.yml"]
 CDR = ["docker-compose.cdr.yml"]
+KERNEL_FIREWALL = ["docker-compose.kernel-firewall.yml"]
 TURN = ["docker-compose.turn.yml"]
 TURN_HOST = ["docker-compose.turn-host.yml"]
 TURNS = ["docker-compose.turns.yml"]
@@ -66,6 +67,7 @@ PUBLISHED = {
     "telephony+tls+turn": BASE + TLS + TURN,
     "telephony+tls+turn+turns": BASE + TLS + TURN + TURNS,
     "telephony+tls+turns-only": BASE + TLS + TURNS_ONLY,
+    "telephony+kernel-firewall": BASE + KERNEL_FIREWALL,
 }
 HOST_NAMESPACE = {
     "telephony+host": BASE + HOST,
@@ -76,6 +78,7 @@ HOST_NAMESPACE = {
     "telephony+turn+host": BASE + HOST + TURN + TURN_HOST,
     "telephony+tls+turn+turns+host": BASE + TLS + HOST + TLS_HOST + TURN + TURN_HOST + TURNS + TURNS_HOST,
     "telephony+tls+turns-only+host": BASE + TLS + HOST + TLS_HOST + TURNS_ONLY + TURNS_ONLY_HOST,
+    "telephony+host+kernel-firewall": BASE + HOST + KERNEL_FIREWALL,
 }
 
 TEAMS_VARIABLES = [
@@ -705,6 +708,42 @@ class Layers(unittest.TestCase):
                     self.assertEqual(environment["SIPHON_PBX_LOG_FORMAT"], "json")
         project = self.load("telephony", BASE)
         self.assertEqual(project["services"]["siphon-pbx"]["environment"]["SIPHON_PBX_LOG_FORMAT"], "")
+
+    def test_the_kernel_firewall_layer_grants_the_capability_to_siphon_sip_alone_in_every_shape(self):
+        # siphon-sip makes the netlink calls, so the capability is its own and not the namespace owner's;
+        # init-telephony is told to render the block. Both shapes, because the host layer moves the
+        # namespace and must not take the capability with it.
+        for label, files in {
+            "telephony+kernel-firewall": BASE + KERNEL_FIREWALL,
+            "telephony+host+kernel-firewall": BASE + HOST + KERNEL_FIREWALL,
+        }.items():
+            project = self.load(label, files)
+            for name, service in project["services"].items():
+                with self.subTest(layers=label, service=name):
+                    granted = "NET_ADMIN" in (service.get("cap_add") or [])
+                    self.assertEqual(granted, name == "siphon-sip")
+            environment = project["services"]["init-telephony"]["environment"]
+            self.assertEqual(environment["SIPHON_PBX_SIP_KERNEL_FIREWALL"], "on")
+
+    def test_the_kernel_firewall_layer_can_be_kept_in_the_file_list_and_switched_off(self):
+        project = self.load(
+            "telephony+kernel-firewall", BASE + KERNEL_FIREWALL, {"SIPHON_PBX_SIP_KERNEL_FIREWALL": "off"}
+        )
+        environment = project["services"]["init-telephony"]["environment"]
+        self.assertEqual(environment["SIPHON_PBX_SIP_KERNEL_FIREWALL"], "off")
+
+    def test_without_the_kernel_firewall_layer_it_is_off_and_no_service_holds_the_capability(self):
+        # The positive control for the two tests above: the same assertions, on stacks that never named
+        # the layer, come out the other way round.
+        for label, files in {**PUBLISHED, **HOST_NAMESPACE}.items():
+            if "kernel-firewall" in label:
+                continue
+            project = self.load(label, files)
+            environment = project["services"]["init-telephony"]["environment"]
+            self.assertEqual(environment["SIPHON_PBX_SIP_KERNEL_FIREWALL"], "off", label)
+            for name, service in project["services"].items():
+                with self.subTest(layers=label, service=name):
+                    self.assertNotIn("NET_ADMIN", service.get("cap_add") or [])
 
     def test_no_service_hears_of_call_records_without_the_cdr_layer(self):
         extra = {"SIPHON_PBX_CDR_DIR": "/srv/cdr"}

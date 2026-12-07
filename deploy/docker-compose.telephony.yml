@@ -124,6 +124,12 @@ services:
       # security.trusted_cidrs, and that list is applied inside the poller at insert. It is one key for
       # the whole machine, so it belongs in this file's .env and not in any per-organisation setting.
       SIPHON_PBX_APIBAN_KEY: ${SIPHON_PBX_APIBAN_KEY:-}
+      # Whether siphon-sip also drops the sources it bans in the kernel (nf_tables), `on` or `off`. Off by
+      # default, which renders no security.firewall block. It needs CAP_NET_ADMIN on siphon-sip, which only
+      # docker-compose.kernel-firewall.yml grants, so set it there and not on its own: on without the
+      # capability, siphon-sip logs a warning and keeps the userspace bans. Anything but on or off stops
+      # this one-shot. See that layer for what the drop reaches.
+      SIPHON_PBX_SIP_KERNEL_FIREWALL: ${SIPHON_PBX_SIP_KERNEL_FIREWALL:-off}
       # How siphon-sip writes its log: json renders log.format: json, so siphon-sip's lines are one JSON
       # object each like siphon-pbx's (siphon-pbx reads the same variable). Unset or `pretty` renders no log
       # block, the file every release wrote. siphon-rtp has no such option and stays text.

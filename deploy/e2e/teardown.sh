@@ -42,7 +42,7 @@ stale="$(docker ps --all --quiet --filter "label=com.docker.compose.project" --f
 projects="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}' $stale 2>/dev/null | sort -ru)"
 for project in $projects; do
   case "$project" in
-    "$prefix"-e2e-* | "$prefix"-tls-e2e-* | "$prefix"-teams-e2e-* | "$prefix"-cluster-e2e-* | "$prefix"-e2e | "$prefix"-tls-e2e | "$prefix"-teams-e2e | "$prefix"-cluster-e2e | "$prefix"-cluster-e2e-b)
+    "$prefix"-e2e-* | "$prefix"-kernel-firewall-e2e-* | "$prefix"-tls-e2e-* | "$prefix"-teams-e2e-* | "$prefix"-cluster-e2e-* | "$prefix"-e2e | "$prefix"-tls-e2e | "$prefix"-teams-e2e | "$prefix"-cluster-e2e | "$prefix"-cluster-e2e-b)
       printf 'sweeping %s, left behind by an earlier run\n' "$project"
       down "$project"
       ;;

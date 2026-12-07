@@ -10,7 +10,7 @@ How to read an entry:
   different defaults, both are given: the compose one is what a `docker compose` deployment gets.
 - **Layers** are the files under `deploy/` that pass or use it. `base` is `docker-compose.yml`,
   `telephony` is `docker-compose.telephony.yml`, `tls` is `docker-compose.tls.yml`, `host` is
-  `docker-compose.host.yml`, `tls-host`, `teams`, `voice`, `geoip`, `redis`, `cdr`, `turn` and `turn-host` likewise. "None" means no layer passes it:
+  `docker-compose.host.yml`, `tls-host`, `teams`, `voice`, `geoip`, `redis`, `cdr`, `kernel-firewall`, `turn` and `turn-host` likewise. "None" means no layer passes it:
   set it in a YAML file named by `SIPHON_PBX_CONFIG`, or in an override file of your own.
 - **Read by** is the service (and, inside it, the program) that acts on it.
 - **On change** is what has to happen before a new value takes effect. Run `docker compose up -d` in every
@@ -538,6 +538,18 @@ The APIBAN community blocklist's key. Set, siphon-sip polls the feed and refuses
 configured carriers are never refused by it. One key for the whole machine.
 - Default: unset (no `security.apiban` block). Layers: telephony. Read by: init-telephony. On change:
   siphon-sip re-render (a reload).
+
+### `SIPHON_PBX_SIP_KERNEL_FIREWALL`
+Whether siphon-sip also drops the sources it bans in the kernel (nf_tables), `on` or `off`. `on` renders an empty
+`security.firewall` block, and siphon-sip mirrors the bans from `failed_auth_ban` (and the APIBAN feed, when
+`SIPHON_PBX_APIBAN_KEY` is set) into `table inet siphon`. Case and surrounding space do not matter; blank is
+`off`; any other value stops init-telephony. It needs `CAP_NET_ADMIN` on siphon-sip, which only the
+`docker-compose.kernel-firewall.yml` layer grants (and which sets this to `on` unless you say otherwise), so add
+the layer rather than the variable alone: without the capability siphon-sip logs a warning and keeps its
+userspace bans. The drop is port-agnostic, so in the host shape a banned source loses every port of the
+machine. docs/deployment.md, "Dropping banned sources in the kernel".
+- Default: `off`. Layers: telephony (passes `off`), kernel-firewall (passes `on`). Read by: init-telephony. On
+  change: siphon-sip re-render, and siphon-sip restarts, because a reload does not apply `security.firewall`.
 
 ### `SIPHON_PBX_LOG_FORMAT`
 How the engines write their log: `pretty` or `json` (one object per line, no colour codes, for a log shipper).
