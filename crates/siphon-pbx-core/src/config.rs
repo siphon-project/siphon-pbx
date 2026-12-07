@@ -3600,7 +3600,13 @@ mod tests {
         }
         let config = Config::load(
             None,
-            environment(&[(crate::arnacon_config::ARNACON_DOMAIN, " Apps.Example.COM ")]),
+            environment(&[
+                (crate::arnacon_config::ARNACON_DOMAIN, " Apps.Example.COM "),
+                (
+                    crate::arnacon_config::ARNACON_RPC_URL,
+                    "https://rpc.example.com",
+                ),
+            ]),
         )
         .expect("enabled");
         assert!(config.arnacon.is_enabled());
@@ -3613,14 +3619,26 @@ mod tests {
         assert!(
             Config::load(
                 None,
-                environment(&[(crate::arnacon_config::ARNACON_DOMAIN, "apps.example.com")])
+                environment(&[
+                    (crate::arnacon_config::ARNACON_DOMAIN, "apps.example.com"),
+                    (
+                        crate::arnacon_config::ARNACON_RPC_URL,
+                        "https://rpc.example.com"
+                    ),
+                ])
             )
             .is_ok()
         );
         for refused in ["apps example.com", "apps.example.com:5060", "*.example.com"] {
             let message = Config::load(
                 None,
-                environment(&[(crate::arnacon_config::ARNACON_DOMAIN, refused)]),
+                environment(&[
+                    (crate::arnacon_config::ARNACON_DOMAIN, refused),
+                    (
+                        crate::arnacon_config::ARNACON_RPC_URL,
+                        "https://rpc.example.com",
+                    ),
+                ]),
             )
             .expect_err(refused)
             .to_string();
@@ -3634,10 +3652,14 @@ mod tests {
     #[test]
     fn single_organisation_mode_refuses_an_arnacon_domain_naming_the_key() {
         let domain = (crate::arnacon_config::ARNACON_DOMAIN, "apps.example.com");
+        let rpc = (
+            crate::arnacon_config::ARNACON_RPC_URL,
+            "https://rpc.example.com",
+        );
         let mode = (environment::SINGLE_ORGANISATION, "install-0042");
-        assert!(Config::load(None, environment(&[domain])).is_ok());
+        assert!(Config::load(None, environment(&[domain, rpc])).is_ok());
         assert!(Config::load(None, environment(&[mode])).is_ok());
-        let message = Config::load(None, environment(&[domain, mode]))
+        let message = Config::load(None, environment(&[domain, rpc, mode]))
             .expect_err("refused")
             .to_string();
         assert!(

@@ -158,8 +158,12 @@ services:
       SIPHON_PBX_SINGLE_ORGANISATION: ${SIPHON_PBX_SINGLE_ORGANISATION:-}
       # The SIP domain of the Arnacon app listener, which makes this deployment an Arnacon endpoint: an
       # organisation can then bind its extensions to app identities. Blank is unset. Calls from the app are
-      # not routed yet.
+      # not routed yet. Set, it needs SIPHON_PBX_ARNACON_RPC_URL too.
       SIPHON_PBX_ARNACON_DOMAIN: ${SIPHON_PBX_ARNACON_DOMAIN:-}
+      # The Polygon JSON-RPC endpoint an app's signature is checked against (who owns its name), https://.
+      # A provider's key often sits in its path, so it is never logged. The NameWrapper defaults to Arnacon's.
+      SIPHON_PBX_ARNACON_RPC_URL: ${SIPHON_PBX_ARNACON_RPC_URL:-}
+      SIPHON_PBX_ARNACON_NAME_WRAPPER: ${SIPHON_PBX_ARNACON_NAME_WRAPPER:-}
       RUST_LOG: ${RUST_LOG:-info}
       # How siphon-pbx writes its log: `pretty` (the default, and what blank means) or `json`, one object
       # per line with no colour codes, for a log shipper. The telephony layer's init-telephony reads the

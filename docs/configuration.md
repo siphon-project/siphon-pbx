@@ -964,11 +964,27 @@ bind its extensions to app identities (`/arnacon`), and the operator API reports
 A host name or an address, written as siphon-sip is told to serve it. It switches the bindings on, and the TLS
 proxy serves HTTPS for the domain and carries it to siphon-sip's app listener. With the `arnacon` layer,
 init-telephony also renders that listener (siphon-sip's `app_clients`, which needs a siphon-sip with upstream
-P34; no release has it yet). **Calls from the app are not routed yet, and every sign-in and wake is refused**
-until siphon-pbx can check an app's signature and push to its device. Refused at start together with
-`SIPHON_PBX_SINGLE_ORGANISATION`.
+P34; no release has it yet). An app's sign-in is checked against the chain (`SIPHON_PBX_ARNACON_RPC_URL`, which
+is required with it). **Calls from the app are not routed yet, and every wake is refused** until siphon-pbx can
+push to an app's device. Refused at start together with `SIPHON_PBX_SINGLE_ORGANISATION`.
 - Default: unset (off). Layers: base, arnacon. Read by: siphon-pbx, and init-telephony with the arnacon layer.
   On change: siphon-pbx restarts, and siphon-sip re-render (a restart) with the arnacon layer.
+
+### `SIPHON_PBX_ARNACON_RPC_URL`
+The Polygon JSON-RPC endpoint siphon-pbx asks who owns an Arnacon name (an `eth_call` of the NameWrapper's
+`ownerOf`): an app's sign-in is allowed only when the wallet that signed it owns the identity it claims.
+`https://`, or `http://` to a loopback address; a provider's API key often sits in its path, so the URL is never
+logged or echoed. Each owner is believed for 60 seconds. An endpoint that cannot be reached refuses the sign-in
+(siphon-sip answers the app 503), never lets it through. A DID's owner is kept off the chain by Arnacon's own
+mapping service, so a DID cannot sign in yet (`did-unsupported`).
+- Default: unset. Required when `SIPHON_PBX_ARNACON_DOMAIN` is set, or siphon-pbx refuses to start. Layers: base.
+  Read by: siphon-pbx. On change: siphon-pbx restarts.
+
+### `SIPHON_PBX_ARNACON_NAME_WRAPPER`
+The address of the NameWrapper contract whose `ownerOf` says who owns an Arnacon name. Unset is Arnacon's own on
+Polygon, `0xCAb1585C37118d066Bc3AD79919B4CAE5cd42BC2`; set it only to point at another deployment of the
+contract.
+- Default: Arnacon's NameWrapper on Polygon. Layers: base. Read by: siphon-pbx. On change: siphon-pbx restarts.
 
 ### `SIPHON_PBX_ARNACON_LISTEN`
 Where siphon-sip's Arnacon app listener binds, as `address:port`. It serves plain HTTP that only the TLS
