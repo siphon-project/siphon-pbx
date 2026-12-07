@@ -209,7 +209,7 @@ impl App {
     /// The same browser, at a server that is an Arnacon app endpoint under `domain`.
     fn as_an_arnacon_endpoint(&self, domain: &str) -> Self {
         let state = AppState {
-            arnacon: Arc::new(siphon_pbx_core::config::ArnaconConfig {
+            arnacon: Arc::new(siphon_pbx_core::arnacon_config::ArnaconConfig {
                 domain: Some(domain.to_owned()),
             }),
             ..self.state.clone()

@@ -1,7 +1,7 @@
 //! Arnacon: the extensions an Arnacon app identity calls as.
 //!
 //! The sponsor's phone app calls over HTTPS and a WebRTC data channel instead of SIP. siphon-sip will
-//! terminate that protocol on one app listener (`config::ArnaconConfig`), and an organisation's
+//! terminate that protocol on one app listener (`arnacon_config::ArnaconConfig`), and an organisation's
 //! administrator binds each app identity to one of its extensions, as it binds a Teams user
 //! (`teams`). See migration 0147 for why an identity is unique across the deployment where a Teams number
 //! is unique only within an organisation.

@@ -250,7 +250,7 @@ pub struct AppState {
     pub teams: Arc<siphon_pbx_core::config::TeamsConfig>,
     /// The deployment as an Arnacon app endpoint: the domain the app listener is served under. Off unless a
     /// domain is configured. Calls are not routed by it yet; it enables the line bindings.
-    pub arnacon: Arc<siphon_pbx_core::config::ArnaconConfig>,
+    pub arnacon: Arc<siphon_pbx_core::arnacon_config::ArnaconConfig>,
     /// The node this process runs as. `/internal/registrants` serves its siphon-sip the trunks this node
     /// owns and nothing else.
     pub node: siphon_pbx_core::instances::NodeId,
