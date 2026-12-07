@@ -5221,11 +5221,18 @@ bound_nodes="$(psql_rows "SELECT DISTINCT node_id FROM extension_registrations W
 # not there.
 rail_token="$(compose exec -T siphon-pbx cat /secrets/registration_token | tr -d '\r\n')"
 [ -n "$rail_token" ] || fail "the stack has no registration token"
-internal_status() { # <method> <path>: the status of one internal request carrying the token
-  curl --silent --output /dev/null --write-out '%{http_code}' --request "$1" \
-    --header "authorization: Bearer $rail_token" --header 'content-type: application/json' \
-    ${2:+--data '{"aor":"sip:201@office.test","contacts":[]}'} \
-    "http://$stack_address:$port$3"
+# Asked on siphon-pbx's internal listener (9109), where siphon-sip asks: the main listener answers every
+# /internal path 404, which is checked right after. From inside siphon-pbx's container, with bash's own
+# TCP redirection as metric() does, since the image carries no HTTP client and 9109 is published nowhere.
+internal_status() { # <method> <body or empty> <path>: the status of one internal request carrying the token
+  local body=""
+  [ -n "$2" ] && body='{"aor":"sip:201@office.test","contacts":[]}'
+  compose exec -T siphon-pbx bash -c \
+    'exec 3<>/dev/tcp/"$1"/9109
+     printf "%s %s HTTP/1.0\r\nHost: internal\r\nAuthorization: Bearer %s\r\nContent-Type: application/json\r\nContent-Length: %s\r\n\r\n%s" \
+       "$2" "$3" "$4" "${#5}" "$5" >&3
+     head -n 1 <&3' \
+    internal "$stack_address" "$1" "$3" "$rail_token" "$body" | awk '{print $2}'
 }
 never_status="$(internal_status POST body /internal/never-a-route)"
 for gone_route in /internal/registrations /internal/trunk-registrations; do
@@ -5234,6 +5241,11 @@ for gone_route in /internal/registrations /internal/trunk-registrations; do
 done
 [ "$(internal_status GET "" /internal/gateways)" = 200 ] ||
   fail "the internal provisioning route did not answer with the token, so the 404 above proves nothing"
+# And the main listener, the one the stack publishes, does not serve it, with the same token.
+main_status="$(curl --silent --output /dev/null --write-out '%{http_code}' \
+  --header "authorization: Bearer $rail_token" "http://$stack_address:$port/internal/gateways")"
+[ "$main_status" = 404 ] ||
+  fail "siphon-pbx's published main listener answered /internal/gateways $main_status, not 404"
 # Take this node's copy away behind its back and restart siphon-pbx while siphon-sip, and the phone's
 # binding in its registrar, carry on. Nothing re-registers, so 201 is listed again only if siphon-pbx read
 # the whole state over the control plane when it connected. Checked absent first, so the deletion is real.
