@@ -14,7 +14,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use serde::Serialize;
 use siphon_pbx_core::arnacon::{self, ArnaconLine, NewArnaconLine};
-use siphon_pbx_core::config::ArnaconConfig;
+use siphon_pbx_core::arnacon_config::ArnaconConfig;
 use siphon_pbx_core::error::Error;
 
 use crate::AppState;
