@@ -88,9 +88,19 @@ wider than a few dozen ports wants.
 blocklist, refusing the sources on it before their SIP is parsed, which is the one abuse control that does
 not have to watch a source misbehave first. Unset, no such block is written and the other controls are
 unchanged. It needs no kernel capability, because the refusal is enforced in userspace, and it can never
-catch a configured carrier: every trunk's network is exempt from the feed as well as from the guards. It is
+catch a configured carrier: an exempt trunk network is exempt from the feed as well as from the guards. It is
 one key for the machine rather than a per-organisation setting, and changing it rewrites siphon-sip's
 configuration, so siphon-sip restarts to read it.
+
+Which trunk networks are exempt. siphon-sip's ban list, rate limit, scanner block and blocklist feed exempt a
+trunk's networks for the whole machine, because a carrier never authenticates to us and so can never clear a
+score against itself. An organisation's trunk network is exempt as entered only when it is narrow, an IPv4 `/24`
+or an IPv6 `/48` or longer. A wider one (an organisation may enter one up to a `/16` or a `/32`) still routes to
+its trunk, but is exempt only once the operator approves it, or a network holding it, under **Security →
+Carrier networks** (`/operator/security/carrier-networks`, the console session's alone). The exemptions are
+rendered with siphon-sip's configuration, so an approval or a withdrawal takes effect at the next `docker compose
+up -d` (a siphon-sip re-render, which siphon-sip reloads without a restart), as a new trunk network always has. An upgrade drops a wide trunk network from the exemptions until it is
+approved: check that list after upgrading.
 
 `SIPHON_PBX_SIP_CREDENTIALS_DATABASE` is optional and normally unset. It names where siphon-sip reads the
 SIP credentials it checks a REGISTER against, as `host:port/database` (default `postgres:5432/siphon_pbx`),

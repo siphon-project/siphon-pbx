@@ -1257,6 +1257,13 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 141,
         sql: include_str!("../migrations/0141_cdr_sequence_order.sql"),
     },
+    Migration {
+        version: 142,
+        name: "carrier network approvals",
+        // Expanding: a new table an older release never reads, so it exempts every trunk network as before.
+        compatible_from: 141,
+        sql: include_str!("../migrations/0142_carrier_network_approvals.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

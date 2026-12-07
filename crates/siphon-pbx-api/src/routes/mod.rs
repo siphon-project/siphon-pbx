@@ -7,6 +7,7 @@ pub mod audit;
 pub mod branding;
 pub mod calls;
 pub mod captures;
+pub mod carrier_networks;
 pub mod cdr_delivery;
 pub mod cdrs;
 pub mod copilot;

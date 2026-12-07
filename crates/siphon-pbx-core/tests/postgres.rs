@@ -24,6 +24,7 @@ use siphon_pbx_core::call_recordings;
 use siphon_pbx_core::calls::{self, CallRecord};
 use siphon_pbx_core::capture::attribution::{self, Attribution, ExchangeKind};
 use siphon_pbx_core::capture::{self, CaptureScope, Packet, Peer};
+use siphon_pbx_core::carrier_networks;
 use siphon_pbx_core::cose::Algorithm;
 use siphon_pbx_core::error::Error;
 use siphon_pbx_core::extensions::{self, CallForwarding, ExtensionUpdate, NewExtension};
@@ -58,7 +59,7 @@ use siphon_pbx_core::transcripts;
 use siphon_pbx_core::trunk_hosts;
 use siphon_pbx_core::trunks::{
     self, Authentication, CarrierMedia, Direction, DiversionHeaders, Identification, Password,
-    Transport, Trunk, TrunkMedia, TrunkSettings, Written,
+    SourceNetwork, Transport, Trunk, TrunkMedia, TrunkSettings, Written,
 };
 use siphon_pbx_core::users;
 use siphon_pbx_core::views::{self, Viewing};
@@ -1834,6 +1835,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
             108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
             125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141,
+            142,
         ]
     );
     drop(connection);
@@ -3906,7 +3908,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
                 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123,
                 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
-                140, 141,
+                140, 141, 142,
             ]
         );
     }
@@ -13127,8 +13129,118 @@ async fn every_network_a_carrier_is_configured_at_is_collected_for_the_abuse_con
         .expect("the trunk networks");
     assert_eq!(
         networks,
-        vec!["198.51.100.0/24", "2001:db8::/32", "203.0.113.9/32"],
-        "ordered, deduplicated, and nothing resolved for the trunk known by name"
+        vec!["198.51.100.0/24", "203.0.113.9/32"],
+        "ordered, deduplicated, nothing resolved for the trunk known by name, and the IPv6 /32 left out: \
+         wider than a /48, it is exempt for the whole machine only once the operator approves it"
+    );
+    // It is what the operator is shown as waiting, by organisation and trunk.
+    let awaiting = carrier_networks::awaiting(database)
+        .await
+        .expect("awaiting");
+    assert_eq!(
+        awaiting
+            .iter()
+            .map(|entry| (entry.network.to_string(), entry.trunk_name.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("2001:db8::/32".to_owned(), "By address")]
+    );
+
+    // Approved, it is exempt and no longer waiting: the positive control for its absence above.
+    let operator = the_operator(&test).await;
+    let approved = SourceNetwork::parse_deployment_network("2001:db8::/32").expect("network");
+    carrier_networks::approve(database, Actor::Operator(&operator), &approved)
+        .await
+        .expect("approved");
+    assert_eq!(
+        trunks::peer_networks(database).await.expect("networks"),
+        vec!["198.51.100.0/24", "2001:db8::/32", "203.0.113.9/32"]
+    );
+    assert!(
+        carrier_networks::awaiting(database)
+            .await
+            .expect("awaiting")
+            .is_empty()
+    );
+    // Approving it twice is a conflict, not a second row.
+    assert!(matches!(
+        carrier_networks::approve(database, Actor::Operator(&operator), &approved).await,
+        Err(Error::Conflict(_))
+    ));
+
+    // Withdrawn, it is left out again, and a second withdrawal finds nothing.
+    carrier_networks::withdraw(database, Actor::Operator(&operator), &approved)
+        .await
+        .expect("withdrawn");
+    assert_eq!(
+        trunks::peer_networks(database).await.expect("networks"),
+        vec!["198.51.100.0/24", "203.0.113.9/32"]
+    );
+    assert!(matches!(
+        carrier_networks::withdraw(database, Actor::Operator(&operator), &approved).await,
+        Err(Error::NotFound(_))
+    ));
+    let log = audit::list(database, AuditScope::Everything, None, 50)
+        .await
+        .expect("audit log");
+    for action in ["carrier-network.approved", "carrier-network.withdrawn"] {
+        assert_eq!(
+            log.iter().filter(|entry| entry.action == action).count(),
+            1,
+            "{action}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_wide_network_an_operator_approved_more_widely_is_exempt_and_routing_never_depends_on_it()
+{
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let trunk = trunks::create(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        None,
+        &TrunkSettings {
+            host: "carrier.example.com".to_owned(),
+            ..ip_trunk("Wide", &["198.51.0.0/16"])
+        },
+    )
+    .await
+    .expect("the trunk");
+    // Not exempt, and still the trunk a call from inside it is matched to: only the exemption waits.
+    assert!(
+        trunks::peer_networks(database)
+            .await
+            .expect("networks")
+            .is_empty()
+    );
+    let hosts = trunk_hosts::TrunkHosts::default();
+    let inside: std::net::IpAddr = "198.51.7.9".parse().expect("address");
+    assert_eq!(
+        trunks::peer_at(database, &hosts, inside, jiff::Timestamp::now())
+            .await
+            .expect("peer"),
+        trunks::PeerAt::Trunk {
+            tenant: tenant.clone(),
+            trunk: trunk.id.clone()
+        }
+    );
+    // An approval of a wider network covers it.
+    let operator = the_operator(&test).await;
+    carrier_networks::approve(
+        database,
+        Actor::Operator(&operator),
+        &SourceNetwork::parse_deployment_network("198.0.0.0/8").expect("network"),
+    )
+    .await
+    .expect("approved");
+    assert_eq!(
+        trunks::peer_networks(database).await.expect("networks"),
+        vec!["198.51.0.0/16"]
     );
 }
 
@@ -42726,7 +42838,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
         vec![
             105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
             122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138,
-            139, 140, 141,
+            139, 140, 141, 142,
         ]
     );
     drop(connection);
@@ -43129,7 +43241,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
         vec![
             106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
             123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
-            140, 141
+            140, 141, 142
         ]
     );
     assert_eq!(report.schema_version, latest_version());
@@ -43163,6 +43275,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
     expected.insert("deployment_cdr_delivery".to_owned(), 1);
     expected.insert("tenant_cdr_delivery".to_owned(), 0);
     expected.insert("cdr_delivery_outbox".to_owned(), 0);
+    expected.insert("carrier_network_approvals".to_owned(), 0);
     assert_eq!(row_counts(&*connection, "siphon_pbx").await, expected);
     let partitions: i64 = connection
         .query_one(

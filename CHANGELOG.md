@@ -19,6 +19,13 @@ All notable changes to siphon-pbx are documented here. The format follows
   published), siphon-sip is rendered with that port, and 8080 answers them `404`. A stack with telephony now
   refuses to start without the internal listener. Upgrading needs nothing: siphon-sip keeps its trunks
   registered across the moment its next poll moves port.
+- **A wide trunk network is exempt from the SIP abuse controls only once the operator approves it.** A trunk's
+  networks are exempt from siphon-sip's ban list, rate limit, scanner block and blocklist feed for the whole
+  machine, and any organisation could enter one as wide as a `/16`. Now only an IPv4 `/24` or an IPv6 `/48` or
+  narrower is exempt as entered; a wider one is listed under **Security → Carrier networks** in the console until
+  the operator approves it (or a network holding it), and keeps routing to its trunk meanwhile. Approvals are
+  audited and take effect at the next `docker compose up -d`, which siphon-sip reloads without a restart. **After upgrading, check that list**: a wide trunk
+  network that was exempt before is not until it is approved.
 
 ## [1.0.7] - 2026-12-07
 

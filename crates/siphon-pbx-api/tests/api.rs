@@ -44962,3 +44962,69 @@ async fn an_operator_sets_a_trunks_registration_number_by_name_and_it_is_the_sha
     );
     test.finish().await.expect("cleanup");
 }
+
+#[tokio::test]
+async fn the_operator_approves_a_wide_trunk_network_waiting_for_it_and_withdraws_the_approval() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let path = "/api/v1/operator/security/carrier-networks";
+    let created = office
+        .json(
+            "POST",
+            "/api/v1/trunks",
+            address_trunk("Wide carrier", &["198.51.0.0/16", "203.0.113.0/24"]),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+
+    // Only the /16 waits: the /24 is narrow enough to be exempt on the organisation's say-so.
+    let listed = operator.get(path).await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(listed.body["approved"], json!([]));
+    assert_eq!(listed.body["exempt_ipv4_prefix"], 24);
+    assert_eq!(listed.body["exempt_ipv6_prefix"], 48);
+    let awaiting = listed.body["awaiting"].as_array().expect("awaiting");
+    assert_eq!(awaiting.len(), 1, "{}", listed.body);
+    assert_eq!(awaiting[0]["network"], "198.51.0.0/16");
+    assert_eq!(awaiting[0]["trunk_name"], "Wide carrier");
+    assert_eq!(awaiting[0]["trunk_id"], created.body["id"]);
+
+    let approved = operator
+        .json("POST", path, json!({ "network": "198.51.0.0/16" }))
+        .await;
+    assert_eq!(approved.status, StatusCode::CREATED, "{}", approved.body);
+    assert_eq!(approved.body["network"], "198.51.0.0/16");
+    let listed = operator.get(path).await;
+    assert_eq!(listed.body["awaiting"], json!([]));
+    assert_eq!(listed.body["approved"][0]["network"], "198.51.0.0/16");
+    assert_eq!(
+        operator
+            .json("POST", path, json!({ "network": "198.51.0.0/16" }))
+            .await
+            .status,
+        StatusCode::CONFLICT
+    );
+    assert!(
+        operator
+            .json("POST", path, json!({ "network": "not a network" }))
+            .await
+            .status
+            .is_client_error()
+    );
+
+    let withdraw = format!("{path}?network=198.51.0.0%2F16");
+    assert_eq!(
+        operator.delete(&withdraw).await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        operator.delete(&withdraw).await.status,
+        StatusCode::NOT_FOUND
+    );
+    let listed = operator.get(path).await;
+    assert_eq!(listed.body["approved"], json!([]));
+    assert_eq!(listed.body["awaiting"][0]["network"], "198.51.0.0/16");
+
+    // An organisation's hostname has no such route; the operator's listing above is the positive control.
+    assert_eq!(office.get(path).await.status, StatusCode::NOT_FOUND);
+}

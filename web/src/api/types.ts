@@ -3054,6 +3054,31 @@ export interface RateLimitBounds {
   ipv6_prefix: number;
 }
 
+/** A wide trunk network the operator approved as exempt from the SIP abuse controls. */
+export interface CarrierNetworkApproval {
+  network: string;
+  approved_at: string;
+  approved_by: string;
+}
+
+/** A trunk network too wide to be exempt on an organisation's say-so, within no approval yet. */
+export interface CarrierNetworkAwaiting {
+  network: string;
+  organisation_id: string;
+  organisation_name: string;
+  trunk_id: string;
+  trunk_name: string;
+}
+
+/** `GET /operator/security/carrier-networks`. A trunk network at least as narrow as the two prefixes is
+ *  exempt without an approval. */
+export interface CarrierNetworks {
+  approved: CarrierNetworkApproval[];
+  awaiting: CarrierNetworkAwaiting[];
+  exempt_ipv4_prefix: number;
+  exempt_ipv6_prefix: number;
+}
+
 /** `GET /operator/security/addresses`. `configured` is whether this server has a proxy to load rules into;
  *  `your_address` is the address the request came from as the proxy saw it, which a rule may not refuse. */
 export interface AddressStatus {
