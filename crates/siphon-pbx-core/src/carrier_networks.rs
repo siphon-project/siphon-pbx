@@ -11,9 +11,10 @@
 //! A wider network that is not approved still identifies its trunk for routing exactly as before
 //! ([`crate::trunks::peer_at`] never reads this): only the exemption waits for the operator.
 //!
-//! The exemptions are rendered when siphon-sip's configuration is ([`crate::trunks::peer_networks`]), at the
-//! stack's start, so an approval takes effect the next time the SIP service starts, as a trunk's own
-//! networks always have.
+//! The exemptions are rendered when siphon-sip's configuration is ([`crate::trunks::peer_networks`]), by
+//! init-telephony on `docker compose up`, and apply-telephony has siphon-sip reload `trusted_cidrs` without a
+//! restart. So an approval takes effect at the next `docker compose up -d`, as a trunk's own networks always
+//! have.
 
 use std::time::SystemTime;
 

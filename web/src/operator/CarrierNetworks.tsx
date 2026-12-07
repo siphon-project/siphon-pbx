@@ -64,7 +64,10 @@ export function CarrierNetworksCard() {
       </p>
       <div className="notice info">
         <Icon name="shield" />
-        <span>An approval or a withdrawal takes effect when the SIP service next starts.</span>
+        <span>
+          An approval or a withdrawal takes effect the next time the stack is brought up (docker compose up -d), which
+          has the SIP service reload its configuration without dropping calls or registrations.
+        </span>
       </div>
       <div className="stack-tight">
         <h3 style={{ margin: 0 }}>Waiting for approval</h3>
@@ -150,7 +153,7 @@ export function CarrierNetworksCard() {
       {withdrawing ? (
         <Confirm
           title={`Withdraw ${withdrawing}?`}
-          message="From the SIP service's next start, the trunk networks within it can be banned and rate limited again like any other address. Calls from them still reach their trunks."
+          message="From the next docker compose up -d, the trunk networks within it can be banned and rate limited again like any other address. Calls from them still reach their trunks."
           confirm="Withdraw"
           onConfirm={() =>
             void act(() => api.operator.security.withdrawCarrierNetwork(withdrawing), `${withdrawing} withdrawn`)

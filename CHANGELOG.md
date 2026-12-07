@@ -24,7 +24,7 @@ All notable changes to siphon-pbx are documented here. The format follows
   machine, and any organisation could enter one as wide as a `/16`. Now only an IPv4 `/24` or an IPv6 `/48` or
   narrower is exempt as entered; a wider one is listed under **Security → Carrier networks** in the console until
   the operator approves it (or a network holding it), and keeps routing to its trunk meanwhile. Approvals are
-  audited and take effect at the SIP service's next start. **After upgrading, check that list**: a wide trunk
+  audited and take effect at the next `docker compose up -d`, which siphon-sip reloads without a restart. **After upgrading, check that list**: a wide trunk
   network that was exempt before is not until it is approved.
 
 ## [1.0.7] - 2026-12-07

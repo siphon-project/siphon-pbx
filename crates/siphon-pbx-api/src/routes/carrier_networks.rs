@@ -3,8 +3,8 @@
 //! and never an operator token's: an exemption applies to the whole machine, every organisation's exposure
 //! in it.
 //!
-//! An approval takes effect when siphon-sip's configuration is next rendered, at the SIP service's next
-//! start, as a trunk's own networks always have.
+//! An approval takes effect when siphon-sip's configuration is next rendered and reloaded, at the next
+//! `docker compose up -d`, as a trunk's own networks always have.
 
 use axum::Json;
 use axum::extract::{Query, State};

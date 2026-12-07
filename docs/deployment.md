@@ -98,8 +98,8 @@ score against itself. An organisation's trunk network is exempt as entered only 
 or an IPv6 `/48` or longer. A wider one (an organisation may enter one up to a `/16` or a `/32`) still routes to
 its trunk, but is exempt only once the operator approves it, or a network holding it, under **Security →
 Carrier networks** (`/operator/security/carrier-networks`, the console session's alone). The exemptions are
-rendered with siphon-sip's configuration, so an approval or a withdrawal takes effect at the SIP service's next
-start, as a new trunk network always has. An upgrade drops a wide trunk network from the exemptions until it is
+rendered with siphon-sip's configuration, so an approval or a withdrawal takes effect at the next `docker compose
+up -d` (a siphon-sip re-render, which siphon-sip reloads without a restart), as a new trunk network always has. An upgrade drops a wide trunk network from the exemptions until it is
 approved: check that list after upgrading.
 
 `SIPHON_PBX_SIP_CREDENTIALS_DATABASE` is optional and normally unset. It names where siphon-sip reads the

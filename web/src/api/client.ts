@@ -550,7 +550,7 @@ export const api = {
       setCertificate: (written: WrittenWildcard) => put<CertificateStatus>("/operator/security/certificate", written),
       clearCertificate: () => remove("/operator/security/certificate"),
       /** The wide trunk networks exempt from the SIP abuse controls, and those waiting for an approval. An
-       *  approval takes effect at the SIP service's next start; approving one twice is a 409. */
+       *  approval takes effect at the next `docker compose up -d`; approving one twice is a 409. */
       carrierNetworks: () => get<CarrierNetworks>("/operator/security/carrier-networks"),
       approveCarrierNetwork: (network: string) =>
         post<CarrierNetworkApproval>("/operator/security/carrier-networks", { network }),
