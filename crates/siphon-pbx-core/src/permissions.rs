@@ -51,7 +51,7 @@ pub enum Section {
     /// The organisation's settings: name, languages, dialling plan, outbound flow, mail server and
     /// version information.
     Settings,
-    /// Teams and the transfer destinations.
+    /// Teams, Arnacon and the transfer destinations.
     Integrations,
     /// Where caller data and audio can be sent: AI providers, the transcriber, recording delivery,
     /// announcement endpoints and voice bots (a bot's address is where a live call's audio goes). Its own

@@ -1839,7 +1839,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
             108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
             125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141,
-            142, 143, 144, 145, 146,
+            142, 143, 144, 145, 146, 147,
         ]
     );
     drop(connection);
@@ -3912,7 +3912,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
                 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123,
                 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
-                140, 141, 142, 143, 144, 145, 146,
+                140, 141, 142, 143, 144, 145, 146, 147,
             ]
         );
     }
@@ -32031,6 +32031,280 @@ async fn a_teams_number_binds_to_one_extension_per_organisation_and_is_found_by_
     test.finish().await.expect("cleanup");
 }
 
+/// **An Arnacon identity is one extension's across the whole deployment**, unlike a Teams number: the app
+/// listener is one for the deployment, so an identity must say which organisation and extension a call is.
+/// The refusal across two organisations has its positive control: the same identity binds once it is free.
+#[tokio::test]
+async fn an_arnacon_identity_binds_to_one_extension_across_the_deployment() {
+    use siphon_pbx_core::arnacon::{self, ArnaconLine, NewArnaconLine};
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let administrator = the_administrator(&test, &tenant).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
+        .await
+        .expect("second organisation");
+    for (organisation, number) in [(&tenant, "251"), (&tenant, "252"), (&other, "251")] {
+        extensions::create(
+            database,
+            Actor::Operator(&operator),
+            organisation,
+            &NewExtension {
+                number: ExtensionId::from(number),
+                name: "Sam Carter".to_owned(),
+                voicemail: false,
+            },
+        )
+        .await
+        .expect("extension");
+    }
+    let new_line = |identity: &str| NewArnaconLine {
+        identity: identity.to_owned(),
+    };
+
+    // Bound by the organisation's administrator, stored lower case.
+    let bound = arnacon::bind(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        "251",
+        &new_line("Alice.Example.Global"),
+    )
+    .await
+    .expect("bind");
+    assert_eq!(
+        bound,
+        ArnaconLine {
+            extension: ExtensionId::from("251"),
+            identity: "alice.example.global".to_owned(),
+        }
+    );
+    assert_eq!(
+        arnacon::list(database, &tenant).await.expect("list"),
+        std::slice::from_ref(&bound)
+    );
+    assert_eq!(
+        arnacon::for_extension(database, &tenant, "251")
+            .await
+            .expect("for extension"),
+        Some(bound.clone())
+    );
+    let found = arnacon::by_identity(database, "ALICE.example.global")
+        .await
+        .expect("by identity")
+        .expect("bound");
+    assert_eq!(found.tenant, tenant);
+    assert_eq!(found.line, bound);
+    assert!(
+        arnacon::by_identity(database, "bob.example.global")
+            .await
+            .expect("by identity")
+            .is_none()
+    );
+    assert!(
+        arnacon::by_identity(database, "not an identity")
+            .await
+            .expect("by identity")
+            .is_none()
+    );
+
+    // Another extension of the same organisation is refused the identity.
+    let refused = arnacon::bind(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        "252",
+        &new_line("alice.example.global"),
+    )
+    .await;
+    assert!(matches!(refused, Err(Error::Conflict(_))), "{refused:?}");
+    // So is another organisation: an identity is deployment-wide.
+    let refused = arnacon::bind(
+        database,
+        Actor::Operator(&operator),
+        &other,
+        "251",
+        &new_line("alice.example.global"),
+    )
+    .await;
+    assert!(matches!(refused, Err(Error::Conflict(_))), "{refused:?}");
+    assert!(
+        arnacon::list(database, &other)
+            .await
+            .expect("list")
+            .is_empty(),
+        "a refused bind left a line behind"
+    );
+
+    // The positive control: once the holder lets go, the other organisation binds the very same identity,
+    // and a call from it is that organisation's.
+    arnacon::unbind(database, Actor::User(&administrator), &tenant, "251")
+        .await
+        .expect("unbind");
+    assert!(
+        arnacon::by_identity(database, "alice.example.global")
+            .await
+            .expect("by identity")
+            .is_none()
+    );
+    arnacon::bind(
+        database,
+        Actor::Operator(&operator),
+        &other,
+        "251",
+        &new_line("alice.example.global"),
+    )
+    .await
+    .expect("free again");
+    let found = arnacon::by_identity(database, "alice.example.global")
+        .await
+        .expect("by identity")
+        .expect("bound");
+    assert_eq!(found.tenant, other);
+
+    // A DID binds too; rebinding replaces the extension's identity rather than adding a second.
+    arnacon::bind(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        "251",
+        &new_line("15550102"),
+    )
+    .await
+    .expect("a DID");
+    arnacon::bind(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        "251",
+        &new_line("15550109"),
+    )
+    .await
+    .expect("rebind");
+    assert_eq!(
+        arnacon::list(database, &tenant)
+            .await
+            .expect("list")
+            .iter()
+            .map(|line| line.identity.clone())
+            .collect::<Vec<_>>(),
+        vec!["15550109".to_owned()]
+    );
+
+    // An extension the organisation does not have cannot be bound, nor can something not an identity;
+    // unbinding twice says there is nothing to unbind.
+    assert!(matches!(
+        arnacon::bind(
+            database,
+            Actor::User(&administrator),
+            &tenant,
+            "299",
+            &new_line("carol.example.global"),
+        )
+        .await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(matches!(
+        arnacon::bind(
+            database,
+            Actor::User(&administrator),
+            &tenant,
+            "252",
+            &new_line("+15550104"),
+        )
+        .await,
+        Err(Error::Invalid(_))
+    ));
+    arnacon::unbind(database, Actor::User(&administrator), &tenant, "251")
+        .await
+        .expect("unbind");
+    assert!(matches!(
+        arnacon::unbind(database, Actor::User(&administrator), &tenant, "251").await,
+        Err(Error::NotFound(_))
+    ));
+
+    // Every bind and unbind is in the organisation's own log, against whoever made it.
+    let connection = database.get().await.expect("connection");
+    let recorded: Vec<(String, String)> = connection
+        .query(
+            "SELECT action, subject FROM audit_log
+             WHERE tenant_id = $1::text::uuid AND action LIKE 'arnacon_line.%'
+             ORDER BY id",
+            &[&tenant.as_str()],
+        )
+        .await
+        .expect("audit")
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    let entry = |action: &str, subject: &str| (action.to_owned(), subject.to_owned());
+    assert_eq!(
+        recorded,
+        vec![
+            entry("arnacon_line.bound", "251 alice.example.global"),
+            entry("arnacon_line.unbound", "251 alice.example.global"),
+            entry("arnacon_line.bound", "251 15550102"),
+            entry("arnacon_line.bound", "251 15550109"),
+            entry("arnacon_line.unbound", "251 15550109"),
+        ]
+    );
+
+    // The database holds the same rule as `arnacon::check_identity`: it refuses upper case and a name
+    // without `.global`, and takes the same statement with a valid one.
+    arnacon::bind(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        "252",
+        &new_line("dave.example.global"),
+    )
+    .await
+    .expect("a line to update");
+    for refused in [
+        "Dave.example.global",
+        "dave.example.com",
+        "+15550109",
+        "dave.global",
+    ] {
+        let result = connection
+            .execute(
+                "UPDATE arnacon_lines SET identity = $2 WHERE tenant_id = $1::text::uuid",
+                &[&tenant.as_str(), &refused],
+            )
+            .await;
+        assert!(result.is_err(), "the table took {refused:?}");
+    }
+    connection
+        .execute(
+            "UPDATE arnacon_lines SET identity = 'erin.example.global' WHERE tenant_id = $1::text::uuid",
+            &[&tenant.as_str()],
+        )
+        .await
+        .expect("an identity the CHECK takes");
+    drop(connection);
+
+    // Deleting an extension takes its line with it, and only its own organisation's.
+    extensions::delete(
+        database,
+        Actor::Operator(&operator),
+        &other,
+        &ExtensionId::from("251"),
+    )
+    .await
+    .expect("delete");
+    assert!(
+        arnacon::list(database, &other)
+            .await
+            .expect("list")
+            .is_empty()
+    );
+    assert_eq!(
+        arnacon::list(database, &tenant).await.expect("list").len(),
+        1
+    );
+    test.finish().await.expect("cleanup");
+}
+
 /// **The directory a flow is validated and run against knows which extensions ring Teams**, from the
 /// organisation's own lines and nobody else's: what the mixed-ring refusal and the live ring both read.
 #[tokio::test]
@@ -42879,7 +43153,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
         vec![
             105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
             122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138,
-            139, 140, 141, 142, 143, 144, 145, 146,
+            139, 140, 141, 142, 143, 144, 145, 146, 147,
         ]
     );
     drop(connection);
@@ -43282,7 +43556,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
         vec![
             106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
             123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
-            140, 141, 142, 143, 144, 145, 146
+            140, 141, 142, 143, 144, 145, 146, 147
         ]
     );
     assert_eq!(report.schema_version, latest_version());
@@ -43292,6 +43566,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
     // one as well), and the tables later migrations made are beside them in the schema, not in public.
     let mut expected = public_counts.clone();
     expected.insert("schema_migrations".to_owned(), MIGRATIONS.len() as i64);
+    expected.insert("arnacon_lines".to_owned(), 0);
     expected.insert("deployment_siprec".to_owned(), 1);
     expected.insert("tenant_siprec".to_owned(), 0);
     expected.insert("tenant_siprec_sources".to_owned(), 0);

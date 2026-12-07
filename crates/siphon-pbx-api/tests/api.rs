@@ -159,6 +159,8 @@ impl App {
             originate: None,
             // Not a Teams SBC: the gateway route serves the trunks alone unless a test makes it one.
             teams: Arc::default(),
+            // Not an Arnacon endpoint: a binding is refused unless a test makes it one.
+            arnacon: Arc::default(),
             // The default node, as a single-node deployment runs. It has decided nothing about its trunks
             // until a test beats for it (`beat_for_trunks`), exactly as the binary has not before its
             // first beat.
@@ -193,6 +195,22 @@ impl App {
                 certificate_dir: Some(std::path::PathBuf::from("/etc/siphon/teams")),
                 server_ca: server_ca.map(std::path::PathBuf::from),
                 ..siphon_pbx_core::config::TeamsConfig::default()
+            }),
+            ..self.state.clone()
+        };
+        Self {
+            router: router(state.clone()),
+            state,
+            host: self.host.clone(),
+            cookie: self.cookie.clone(),
+        }
+    }
+
+    /// The same browser, at a server that is an Arnacon app endpoint under `domain`.
+    fn as_an_arnacon_endpoint(&self, domain: &str) -> Self {
+        let state = AppState {
+            arnacon: Arc::new(siphon_pbx_core::config::ArnaconConfig {
+                domain: Some(domain.to_owned()),
             }),
             ..self.state.clone()
         };
@@ -16382,7 +16400,7 @@ fn route_section(path: &str) -> &'static str {
             "settings",
         ),
         (
-            &["/teams", "/settings/transfer-destinations"],
+            &["/teams", "/arnacon", "/settings/transfer-destinations"],
             "integrations",
         ),
         (
@@ -23927,6 +23945,280 @@ async fn an_administrator_binds_their_own_extensions_to_teams_users_once_connect
     let again = office.delete(line_201).await;
     assert_eq!(again.status, StatusCode::NOT_FOUND, "{}", again.body);
     assert_eq!(office.get("/api/v1/teams").await.body["lines"], json!([]));
+    test.finish().await.expect("cleanup");
+}
+
+// ── Arnacon ──────────────────────────────────────────────────────────────────────────────────────────
+
+/// **The operator sees whether the deployment is an Arnacon endpoint; a token with the organisations read
+/// scope does too.** Off, then on, side by side.
+#[tokio::test]
+async fn the_operator_reads_whether_the_deployment_is_an_arnacon_endpoint() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut plain_operator, _office) = onboard(&test).await;
+    let off = plain_operator.get("/api/v1/operator/arnacon").await;
+    assert_eq!(off.status, StatusCode::OK, "{}", off.body);
+    assert_eq!(off.body, json!({ "enabled": false, "domain": null }));
+
+    let mut operator = plain_operator.as_an_arnacon_endpoint("Apps.Example.com");
+    let on = operator.get("/api/v1/operator/arnacon").await;
+    assert_eq!(on.status, StatusCode::OK, "{}", on.body);
+    assert_eq!(
+        on.body,
+        json!({ "enabled": true, "domain": "apps.example.com" })
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// **An organisation's administrator binds its extensions to Arnacon app identities on a deployment that is
+/// an Arnacon endpoint, and a member without the integrations section cannot.**
+///
+/// Each refusal is beside the same request succeeding: a deployment with no app domain is refused, beside
+/// the one with it; a member is refused the path the administrator uses, beside a member in a group with the
+/// integrations section; an identity another organisation holds is refused with its own code, beside the
+/// same identity binding once it is let go. An operator acting as the organisation may bind, recorded
+/// against them.
+///
+/// What `GET /arnacon` and `GET /operator/arnacon` answer is pinned to `web/src/api/arnacon.fixture.json`,
+/// which the web app's tests read. Regenerate with SIPHON_PBX_WRITE_FIXTURES=1.
+#[tokio::test]
+async fn an_administrator_binds_their_own_extensions_to_arnacon_identities() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (plain_operator, plain_office) = onboard(&test).await;
+    let mut operator = plain_operator.as_an_arnacon_endpoint("apps.example.com");
+    let mut office = plain_office.as_an_arnacon_endpoint("apps.example.com");
+    let line_201 = "/api/v1/arnacon/lines/201";
+
+    let empty = office.get("/api/v1/arnacon").await;
+    assert_eq!(empty.status, StatusCode::OK, "{}", empty.body);
+    assert_eq!(
+        empty.body,
+        json!({ "enabled": true, "domain": "apps.example.com", "lines": [] })
+    );
+
+    // No app domain: refused. The control is the same request on the endpoint, below.
+    let mut office_without = plain_office.at("office.test");
+    office_without.cookie = plain_office.cookie.clone();
+    let not_enabled = office_without
+        .json(
+            "PUT",
+            line_201,
+            json!({ "identity": "alice.example.global" }),
+        )
+        .await;
+    assert_eq!(
+        (not_enabled.status, error_code(&not_enabled)),
+        (StatusCode::CONFLICT, "arnacon_not_enabled"),
+        "{}",
+        not_enabled.body
+    );
+
+    // A member without the section is refused the very request the administrator then makes.
+    let mut member = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+    let as_member = member
+        .json(
+            "PUT",
+            line_201,
+            json!({ "identity": "alice.example.global" }),
+        )
+        .await;
+    assert_eq!(
+        (as_member.status, error_code(&as_member)),
+        (StatusCode::FORBIDDEN, "section_required"),
+        "{}",
+        as_member.body
+    );
+    let read_as_member = member.get("/api/v1/arnacon").await;
+    assert_eq!(
+        (read_as_member.status, error_code(&read_as_member)),
+        (StatusCode::FORBIDDEN, "section_required")
+    );
+    let sam = user_id(&mut office, "sam@example.com").await;
+    permission_group(&mut office, "Integrators", &["integrations"], &[&sam]).await;
+    let read_with_section = member.get("/api/v1/arnacon").await;
+    assert_eq!(
+        read_with_section.status,
+        StatusCode::OK,
+        "{}",
+        read_with_section.body
+    );
+
+    let bound = office
+        .json(
+            "PUT",
+            line_201,
+            json!({ "identity": "Alice.Example.Global" }),
+        )
+        .await;
+    assert_eq!(bound.status, StatusCode::OK, "{}", bound.body);
+    assert_eq!(
+        bound.body,
+        json!({ "extension": "201", "identity": "alice.example.global" })
+    );
+
+    // Not an extension, not an identity, and an identity another extension has.
+    let missing = office
+        .json(
+            "PUT",
+            "/api/v1/arnacon/lines/299",
+            json!({ "identity": "bob.example.global" }),
+        )
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND, "{}", missing.body);
+    let malformed = office
+        .json(
+            "PUT",
+            "/api/v1/arnacon/lines/202",
+            json!({ "identity": "+15550102" }),
+        )
+        .await;
+    assert_eq!(
+        malformed.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        malformed.body
+    );
+    let unknown_field = office
+        .json(
+            "PUT",
+            "/api/v1/arnacon/lines/202",
+            json!({ "identity": "bob.example.global", "extra": 1 }),
+        )
+        .await;
+    assert!(
+        unknown_field.status.is_client_error(),
+        "{}",
+        unknown_field.body
+    );
+    let taken = office
+        .json(
+            "PUT",
+            "/api/v1/arnacon/lines/202",
+            json!({ "identity": "alice.example.global" }),
+        )
+        .await;
+    assert_eq!(
+        (taken.status, error_code(&taken)),
+        (StatusCode::CONFLICT, "arnacon_identity_taken"),
+        "{}",
+        taken.body
+    );
+    let free = office
+        .json(
+            "PUT",
+            "/api/v1/arnacon/lines/202",
+            json!({ "identity": "15550102" }),
+        )
+        .await;
+    assert_eq!(free.status, StatusCode::OK, "{}", free.body);
+
+    // An operator acting as the organisation may bind, recorded against them in the organisation's log.
+    let id = organisation_id(&mut operator, "office.test").await;
+    let entered = enter_as_the_operator(&mut operator, &id, "office.test").await;
+    let mut inside = entered.as_an_arnacon_endpoint("apps.example.com");
+    let by_operator = inside
+        .json(
+            "PUT",
+            "/api/v1/arnacon/lines/202",
+            json!({ "identity": "carol.example.global" }),
+        )
+        .await;
+    assert_eq!(by_operator.status, StatusCode::OK, "{}", by_operator.body);
+    let log = office.get("/api/v1/audit").await;
+    assert!(
+        log.body.as_array().expect("a log").iter().any(|entry| {
+            entry["action"] == "arnacon_line.bound"
+                && entry["subject"] == "202 carol.example.global"
+                && entry["actor_kind"] == "operator"
+        }),
+        "{}",
+        log.body
+    );
+
+    let connection = office.get("/api/v1/arnacon").await;
+    assert_eq!(connection.status, StatusCode::OK, "{}", connection.body);
+    assert_eq!(
+        connection.body,
+        json!({ "enabled": true, "domain": "apps.example.com",
+                "lines": [{ "extension": "201", "identity": "alice.example.global" },
+                          { "extension": "202", "identity": "carol.example.global" }] })
+    );
+    let deployment = operator.get("/api/v1/operator/arnacon").await;
+    let pinned = json!({ "organisation": connection.body, "operator": deployment.body });
+    let expected = format!("{}\n", serde_json::to_string_pretty(&pinned).expect("json"));
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api/arnacon.fixture.json");
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "web/src/api/arnacon.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+    );
+
+    // Unbinding is accepted on a deployment that is no endpoint any more, and twice says there is nothing.
+    let unbound_by_operator = inside.delete("/api/v1/arnacon/lines/202").await;
+    assert_eq!(
+        unbound_by_operator.status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        unbound_by_operator.body
+    );
+    let unbound = office_without.delete(line_201).await;
+    assert_eq!(unbound.status, StatusCode::NO_CONTENT, "{}", unbound.body);
+    let again = office.delete(line_201).await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND, "{}", again.body);
+    assert_eq!(office.get("/api/v1/arnacon").await.body["lines"], json!([]));
+    test.finish().await.expect("cleanup");
+}
+
+/// **An identity is one extension's across the whole deployment, so another organisation is refused one
+/// that is bound, and binds it once it is let go.**
+#[tokio::test]
+async fn an_arnacon_identity_bound_in_one_organisation_is_refused_to_another_until_let_go() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (plain_operator, plain_office) = onboard(&test).await;
+    let mut operator = plain_operator.as_an_arnacon_endpoint("apps.example.com");
+    let mut office = plain_office.as_an_arnacon_endpoint("apps.example.com");
+    let (other, _other_id) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let mut other = other.as_an_arnacon_endpoint("apps.example.com");
+    let own_extension = other
+        .json(
+            "POST",
+            "/api/v1/extensions",
+            json!({ "number": "201", "name": "Their Reception", "voicemail": false }),
+        )
+        .await;
+    assert_eq!(
+        own_extension.status,
+        StatusCode::CREATED,
+        "{}",
+        own_extension.body
+    );
+    let identity = json!({ "identity": "alice.example.global" });
+
+    let bound = office
+        .json("PUT", "/api/v1/arnacon/lines/201", identity.clone())
+        .await;
+    assert_eq!(bound.status, StatusCode::OK, "{}", bound.body);
+    let refused = other
+        .json("PUT", "/api/v1/arnacon/lines/201", identity.clone())
+        .await;
+    assert_eq!(
+        (refused.status, error_code(&refused)),
+        (StatusCode::CONFLICT, "arnacon_identity_taken"),
+        "{}",
+        refused.body
+    );
+    assert_eq!(other.get("/api/v1/arnacon").await.body["lines"], json!([]));
+
+    let unbound = office.delete("/api/v1/arnacon/lines/201").await;
+    assert_eq!(unbound.status, StatusCode::NO_CONTENT, "{}", unbound.body);
+    let rebound = other
+        .json("PUT", "/api/v1/arnacon/lines/201", identity)
+        .await;
+    assert_eq!(rebound.status, StatusCode::OK, "{}", rebound.body);
     test.finish().await.expect("cleanup");
 }
 
@@ -40374,6 +40666,8 @@ async fn every_answer_of_an_operator_route_fits_the_schema_the_document_gives_it
     )
     .await;
     api.call(&mut operator, "GET", "/operator/teams", &[], None, 200)
+        .await;
+    api.call(&mut operator, "GET", "/operator/arnacon", &[], None, 200)
         .await;
     api.call(
         &mut operator,

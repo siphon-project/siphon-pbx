@@ -139,6 +139,13 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **An organisation can bind its extensions to Arnacon app identities; calls are not wired yet.** The sponsor's
+  phone app calls over HTTPS and a data channel instead of SIP. Naming the app listener's domain
+  (`SIPHON_PBX_ARNACON_DOMAIN`) makes the deployment an Arnacon endpoint, and an organisation's administrator
+  (the integrations section) binds an extension to an identity, an ENS-style name or a DID, in the new Arnacon
+  page or at `/arnacon`; `GET /operator/arnacon` reports the deployment. An identity is one extension's across
+  the whole deployment, so one held elsewhere is refused (`arnacon_identity_taken`). Nothing routes a call by a
+  binding yet, and siphon-sip is not configured for the app: those come in later changes.
 - **Every call gets one call detail record, which can be sent, pulled and read in the console.** When a call
   ends, a frozen record of it is made a few seconds later: the organisation, direction, caller and dialled
   number, times, billable time, how it ended (answered, no answer, busy, failed or cancelled), who hung up, who

@@ -37,7 +37,7 @@ const LINKS: &[&str] = &[
 
 /// Routes of the operator's API a token may use that only make sense where an organisation has hostnames or
 /// is let in by a link: giving and taking a hostname, issuing an invite, Teams (which needs a certificate
-/// per hostname), as the router writes them.
+/// per hostname) and Arnacon (refused with it at load, so nothing there to read), as the router writes them.
 const OPERATOR_NEEDING_HOSTNAMES: &[(&str, &str)] = &[
     ("POST", "/operator/organisations/{id}/hostnames"),
     (
@@ -46,6 +46,7 @@ const OPERATOR_NEEDING_HOSTNAMES: &[(&str, &str)] = &[
     ),
     ("POST", "/operator/organisations/{id}/invite"),
     ("GET", "/operator/teams"),
+    ("GET", "/operator/arnacon"),
     ("PUT", "/operator/organisations/{id}/teams-label"),
     ("DELETE", "/operator/organisations/{id}/teams-label"),
 ];

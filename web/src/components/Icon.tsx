@@ -131,6 +131,13 @@ const paths = {
       <path d="M14 11H3.5M6 8.5 3.5 11 6 13.5" />
     </>
   ),
+  // A phone seen from the front: the app that calls without SIP.
+  mobile: (
+    <>
+      <rect x="4.5" y="1.5" width="7" height="13" rx="1.8" />
+      <path d="M7 12.2h2" />
+    </>
+  ),
   hangup: <g transform="rotate(135 8 8)">{phone}</g>,
   flows: (
     <>

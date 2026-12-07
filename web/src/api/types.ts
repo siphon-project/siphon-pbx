@@ -669,6 +669,26 @@ export interface TeamsConnection extends TeamsDeployment {
   lines: TeamsLine[];
 }
 
+/** The deployment as an Arnacon app endpoint (`GET /operator/arnacon`). */
+export interface ArnaconDeployment {
+  /** Whether it is one at all: an app listener domain is configured. */
+  enabled: boolean;
+  /** The SIP domain of the app listener; an identity is routed under it as `sip:<identity>@<domain>`. */
+  domain: string | null;
+}
+
+/** An extension an Arnacon app identity calls as. Calls are not wired to it yet. */
+export interface ArnaconLine {
+  extension: string;
+  /** The app identity, lower case: an ENS-style name (`alice.example.global`) or a DID (digits only). */
+  identity: string;
+}
+
+/** An organisation's Arnacon connection (`GET /arnacon`). */
+export interface ArnaconConnection extends ArnaconDeployment {
+  lines: ArnaconLine[];
+}
+
 /** An extension reached through an IMS core: the public identity the S-CSCF hands its calls over for. */
 export interface ImsLine {
   extension: string;

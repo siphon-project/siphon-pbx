@@ -187,6 +187,8 @@ pub const ROUTES: &[Route] = &[
     // Microsoft Teams: whether this deployment is a Teams SBC, and an organisation's subdomain under it.
     // Part of setting an organisation up, as its IMS domain is, so the organisations scopes.
     route("GET", "/operator/teams", READ),
+    // Arnacon: whether this deployment is an Arnacon app endpoint, and the domain it is served under.
+    route("GET", "/operator/arnacon", READ),
     route("PUT", "/operator/organisations/{id}/teams-label", WRITE),
     route("DELETE", "/operator/organisations/{id}/teams-label", WRITE),
     // Its transfer destinations: what its voice bot may hand a caller to, set from a provisioning system.

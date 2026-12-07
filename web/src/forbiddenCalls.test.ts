@@ -30,6 +30,7 @@ function sectionOfRoute(path: string): Section | "admin" | "open" {
     ["/system", "settings"],
     ["/mail", "settings"],
     ["/teams", "integrations"],
+    ["/arnacon", "integrations"],
     ["/settings/transfer-destinations", "integrations"],
     ["/settings/access", "admin"],
     ["/voice-bots", "data_sharing"],

@@ -1503,6 +1503,7 @@ async fn serve(
         isc_sources: config.isc.trusted_networks().into(),
         originate,
         teams: Arc::new(config.teams.clone()),
+        arnacon: Arc::new(config.arnacon.clone()),
         node: registration.node.clone(),
         trunk_ownership,
         retention_fallbacks: siphon_pbx_core::retention::Fallbacks {
