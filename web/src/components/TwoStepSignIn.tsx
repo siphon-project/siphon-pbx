@@ -8,6 +8,7 @@ import type { SecondFactorApi } from "../api/client";
 import type { Enrolment, SecondFactorStatus } from "../api/types";
 import { encodeQr } from "../qr";
 import { codeProblem, groupedSecret, passwordProblem, recoveryCodesLeft } from "../secondFactor";
+import { factorRefusal } from "../secondFactorStanding";
 import { Field } from "./Fields";
 import { Icon } from "./Icon";
 import { Modal } from "./Modal";
@@ -335,8 +336,9 @@ function WithPassword({
         onRegenerated(recovery_codes);
       }
     } catch (failure) {
-      // A wrong password (403) is said here, and what was typed stays for another try.
-      setError(message(failure));
+      // A wrong password (403) is said here, and what was typed stays for another try. So is the refusal to turn
+      // off the last second factor while one is required (409).
+      setError(factorRefusal(failure) ?? message(failure));
       setBusy(false);
     }
   };

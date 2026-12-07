@@ -15,6 +15,7 @@ import { avatarTint, day, initials } from "../format";
 import { inviteNotice } from "../invites";
 import { nameProblem } from "../identityLink";
 import { groupsOf } from "../permissionGroups";
+import { factorSummary } from "../secondFactorStanding";
 import { unavailable, useViewing } from "../view";
 
 const EMAIL = /^[^@\s]+@[^@\s]+$/;
@@ -122,6 +123,7 @@ export function Users({ me }: { me: Me }) {
                   <th style={{ width: 170 }}>Role</th>
                   <th style={{ width: 180 }}>Extensions</th>
                   <th style={{ width: 200 }}>Groups</th>
+                  <th style={{ width: 170 }}>Two-step sign-in</th>
                   <th style={{ width: 120 }}>Since</th>
                   <th style={{ width: 100 }} />
                 </tr>
@@ -186,6 +188,9 @@ export function Users({ me }: { me: Me }) {
                         ) : (
                           <span className="faint">none</span>
                         )}
+                      </td>
+                      <td>
+                        <span className={`pill ${factorSummary(user).tone}`}>{factorSummary(user).label}</span>
                       </td>
                       <td className="mono muted">{day(user.created_at)}</td>
                       <td className="actions">

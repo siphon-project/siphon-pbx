@@ -6,6 +6,7 @@
 
 import { describe, expect, it } from "vitest";
 import source from "./App.tsx?raw";
+import enrolmentSource from "./components/EnrolmentRequired.tsx?raw";
 
 /** A hook the shell itself calls, not one inside a callback it hands to something else. */
 const HOOK =
@@ -73,5 +74,49 @@ describe("a session opened from the operator console", () => {
     const body = view.slice(0, view.indexOf("break;"));
     expect(body).toContain("replaceState");
     expect(body).toContain("api.enterView(begin.token)");
+  });
+});
+
+// A session that must set up a second factor first is refused every other call, so nothing that loads data
+// may start for it: not the shell, not the console, not the directory.
+describe("a session that may only enrol a second factor", () => {
+  it("is sent to the enrolment screen before the directory or the shell is touched", () => {
+    const enter = source.slice(source.indexOf("const enter = useCallback"));
+    const body = enter.slice(0, enter.indexOf("}, []);"));
+    const guard = body.indexOf("mustEnrol(me.user?.second_factor)");
+    expect(guard, "enter() checks the standing").toBeGreaterThan(-1);
+    expect(guard).toBeLessThan(body.indexOf("allowDirectory("));
+    expect(guard).toBeLessThan(body.indexOf('state: "signed-in"'));
+    expect(body.slice(guard, body.indexOf("allowDirectory("))).toContain('state: "enrolment-user"');
+  });
+
+  it("never reaches the console for an operator in that standing", () => {
+    const operatorBoot = source.slice(source.indexOf("export function operatorBoot"));
+    const body = operatorBoot.slice(0, operatorBoot.indexOf("\n}\n"));
+    expect(body).toContain("mustEnrol(answer.second_factor)");
+    expect(body).toContain('state: "enrolment-operator"');
+    // Every way an operator gets in goes through it, so none can skip the guard.
+    expect(source).not.toMatch(/setBoot\(\{ state: "operator",/);
+    expect(source).not.toMatch(/\? \{ state: "operator",/);
+  });
+
+  it("renders the enrolment screen, not the shell or the console, for both", () => {
+    for (const state of ["enrolment-user", "enrolment-operator"]) {
+      const at = source.indexOf(`case "${state}":`);
+      expect(at, state).toBeGreaterThan(-1);
+      const body = source.slice(at, source.indexOf("break;", at));
+      expect(body).toContain("<EnrolmentRequired");
+      expect(body).not.toMatch(/<Shell|<Console/);
+    }
+  });
+
+  it("reads the session again when a requirement arrives while the app is open", () => {
+    expect(source).toContain("whenEnrolmentRequired(");
+  });
+
+  it("makes no other call from the enrolment screen than the account's own enrolment ones", () => {
+    expect(enrolmentSource).not.toMatch(/from "\.\.\/api\/client"[^;]*\bapi\b/);
+    expect(enrolmentSource).toContain("<Passkeys");
+    expect(enrolmentSource).toContain("enrolling");
   });
 });
