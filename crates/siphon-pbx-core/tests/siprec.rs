@@ -10,6 +10,7 @@
 use std::net::IpAddr;
 
 use siphon_pbx_core::audit::Actor;
+use siphon_pbx_core::carrier_networks;
 use siphon_pbx_core::error::Error;
 use siphon_pbx_core::hostnames::Hostname;
 use siphon_pbx_core::numbers::{self, NumberEntry};
@@ -20,6 +21,7 @@ use siphon_pbx_core::siprec::{
     self, Attribution, Decision, NewSource, NumberMatch, OrganisationSettings, Refusal,
 };
 use siphon_pbx_core::testing::TestDatabase;
+use siphon_pbx_core::trunks::SourceNetwork;
 use siphon_pbx_core::users::Role;
 use siphon_pbx_core::{TenantId, tenants};
 use siphon_pbx_flow::numbers::NumberPlan;
@@ -618,4 +620,64 @@ async fn an_organisation_is_asked_for_its_switch_its_networks_and_whether_it_is_
         .await
         .expect("disable");
     assert_eq!(ask(RECORDER).await, Some(Refusal::OrganisationDisabled));
+}
+
+#[tokio::test]
+async fn only_the_narrow_or_approved_sources_of_an_enabled_organisation_are_exempted_from_the_abuse_controls()
+ {
+    let world = set_up().await;
+    let exempt = || {
+        let database = world.test.database.clone();
+        async move { siprec::exempt_networks(&database).await.expect("exempt") }
+    };
+    // Nothing listed, nothing exempt.
+    assert!(exempt().await.is_empty());
+    // Switched off, whatever it lists.
+    siprec::set_organisation(
+        &world.test.database,
+        Actor::Operator(&world.operator),
+        &world.tenant,
+        &settings(false, &["198.51.100.0/24"]),
+    )
+    .await
+    .expect("settings");
+    assert!(exempt().await.is_empty());
+    // Switched on: the narrow ones are exempt (the positive control), the wide ones are not.
+    switch_on(
+        &world,
+        &[
+            "198.51.100.0/24",
+            "192.0.2.7",
+            "2001:db8::/48",
+            "203.0.0.0/16",
+            "2001:db8::/32",
+        ],
+    )
+    .await;
+    assert_eq!(
+        exempt().await,
+        ["192.0.2.7/32", "198.51.100.0/24", "2001:db8::/48"]
+    );
+    // The operator approving a wide network makes it exempt, the way it does a trunk's.
+    carrier_networks::approve(
+        &world.test.database,
+        Actor::Operator(&world.operator),
+        &SourceNetwork::parse_deployment_network("203.0.0.0/16").unwrap(),
+    )
+    .await
+    .expect("approved");
+    assert_eq!(
+        exempt().await,
+        [
+            "192.0.2.7/32",
+            "198.51.100.0/24",
+            "2001:db8::/48",
+            "203.0.0.0/16"
+        ]
+    );
+    // A disabled organisation's networks are not exempt either.
+    tenants::disable(&world.test.database, &world.operator, &world.tenant)
+        .await
+        .expect("disable");
+    assert!(exempt().await.is_empty());
 }

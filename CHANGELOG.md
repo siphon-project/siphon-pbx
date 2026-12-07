@@ -8,6 +8,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Security
 
+- **A recording client sending many sessions from one address is no longer rate limited or banned.** The source
+  networks an organisation lists for SIPREC recording (while it has SIPREC on and is not disabled) now join
+  siphon-sip's `security.trusted_cidrs`, as a trunk's networks do, so the rate limit, the auto-ban, the scanner
+  block and the connection ceilings leave them alone. Before, a busy SBC sending recordings and OPTIONS from one
+  address could trip the limit and have every recording dropped for the length of the ban. The same rule as a
+  trunk's applies: only a network of an IPv4 `/24` or longer, or an IPv6 `/48` or longer, or one within a network
+  the operator approved, is exempted; a wider one still records but is not exempt. A change applies at the next
+  `docker compose up -d`, as a trunk's does.
 - **siphon-sip can now drop what it bans in the kernel, as an opt-in.** Add `docker-compose.kernel-firewall.yml`
   and set `SIPHON_PBX_SIP_KERNEL_FIREWALL=on`, and siphon-sip mirrors the sources banned by failed
   authentication (and the APIBAN feed, when a key is set) into an nf_tables set, so the kernel drops their
