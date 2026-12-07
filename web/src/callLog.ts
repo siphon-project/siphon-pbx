@@ -386,6 +386,50 @@ export interface CallFact {
   value: string;
 }
 
+/** What siphon-sip's reason words mean, in a sentence's first word. A word not listed is shown with its underscores as spaces. */
+const HANGUP_REASON_WORDS: Record<string, string> = {
+  bye: "Hung up",
+  cancelled: "Cancelled",
+  rejected: "Rejected",
+  failed: "Failed",
+  media_failed: "Media failed",
+  transfer_failed: "Transfer failed",
+  terminated: "Ended by the PBX",
+};
+
+/** The reason phrases of the SIP codes a call most often ends with (RFC 3261 section 21), so a code reads as more than a number. */
+const SIP_REASON_PHRASES: Record<number, string> = {
+  403: "Forbidden",
+  404: "Not Found",
+  408: "Request Timeout",
+  410: "Gone",
+  480: "Temporarily Unavailable",
+  484: "Address Incomplete",
+  486: "Busy Here",
+  487: "Request Terminated",
+  488: "Not Acceptable Here",
+  500: "Server Internal Error",
+  502: "Bad Gateway",
+  503: "Service Unavailable",
+  504: "Server Time-out",
+  600: "Busy Everywhere",
+  603: "Decline",
+  604: "Does Not Exist Anywhere",
+};
+
+/**
+ * Why a call ended, in words: the reason first, then the SIP status it ended with, if any. A call that ended with
+ * a BYE carries no status, so it reads "Hung up (BYE)" rather than a missing code. `null` when the call kept
+ * neither, so the row is left out rather than shown empty.
+ */
+export function hangupCauseWords(sipCode: number | null, reason: string | null): string | null {
+  const status = sipCode === null ? null : [String(sipCode), SIP_REASON_PHRASES[sipCode]].filter(Boolean).join(" ");
+  if (!reason) return status;
+  const words = HANGUP_REASON_WORDS[reason] ?? reason.replace(/_/g, " ").replace(/^./, (first) => first.toUpperCase());
+  if (status !== null) return `${words} (${status})`;
+  return reason === "bye" ? `${words} (BYE)` : words;
+}
+
 /**
  * The facts a call kept for a recording's receiver, as rows for the call detail. A fact the record does not
  * have is left out rather than shown as a value: a call recorded before they were kept reads as having none,
@@ -401,10 +445,8 @@ export function callFacts(call: CallRecord): CallFact[] {
     facts.push({ label: "Answered", value: `after ${duration(after)}` });
   }
   if (call.ended_by) facts.push({ label: "Ended by", value: endedByWords(call.ended_by) });
-  if (call.hangup_sip_code !== null || call.hangup_reason) {
-    const parts = [call.hangup_sip_code === null ? null : String(call.hangup_sip_code), call.hangup_reason];
-    facts.push({ label: "Hangup cause", value: parts.filter(Boolean).join(" ") });
-  }
+  const cause = hangupCauseWords(call.hangup_sip_code, call.hangup_reason);
+  if (cause !== null) facts.push({ label: "Hangup cause", value: cause });
   for (const bot of call.voice_bots ?? []) {
     facts.push({ label: "Voice bot", value: `${bot.name ?? "a bot that is gone"} ${botReportWords(bot.report)}` });
   }

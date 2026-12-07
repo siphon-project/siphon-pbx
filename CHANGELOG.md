@@ -63,6 +63,8 @@ All notable changes to siphon-pbx are documented here. The format follows
   the caller hanging up was first read as the phones being unreachable, so the call's trace, and its call detail
   record, showed it going on to whatever the flow drew there, such as voicemail, before it ended. The call now
   ends at the ring, recorded as the caller hanging up there.
+- **The hangup cause reads as words.** The call log and the call records page now say, for example, "Hung up (BYE)"
+  or "Rejected (486 Busy Here)" instead of a bare code and siphon-sip's reason word ("no SIP code bye").
 
 ## [1.0.6] - 2026-12-06
 
