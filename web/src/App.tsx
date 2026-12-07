@@ -5,6 +5,7 @@
 
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, api, whenEnrolmentRequired, whenUnauthorized } from "./api/client";
+import { afterSessionRefused } from "./sessionEnded";
 import type { Me, Operator, OperatorMe, SecondFactorRequirement, SignInMethods } from "./api/types";
 import { startFor } from "./boot";
 import { setBrand, useBrand } from "./brand";
@@ -70,7 +71,7 @@ type Boot =
   | { state: "organisation-disabled" }
   | { state: "access-refused"; byDeployment: boolean }
   | { state: "operator-setup"; code: string }
-  | { state: "operator-signed-out" }
+  | { state: "operator-signed-out"; notice?: string }
   | { state: "operator-join"; token: string }
   | { state: "operator"; operator: Operator; locale: Locale | null; requirement: SecondFactorRequirement }
   // A session whose second factor is required and missing, with its time up: the server refuses it everything
@@ -79,7 +80,7 @@ type Boot =
   | { state: "enrolment-user"; me: Me }
   | { state: "invite"; token: string }
   | { state: "join"; token: string }
-  | { state: "signed-out" }
+  | { state: "signed-out"; notice?: string }
   | { state: "signed-in"; me: Me };
 
 /** The language a screen speaks: the signed-in person's own choice, then a user's organisation's default,
@@ -115,7 +116,7 @@ async function signedInAs<T>(load: () => Promise<T>): Promise<T | null> {
 
 /** An organisation's sign-in: the ways in it allows, and why somebody sent back from its identity provider
  *  was refused. The refusal is read once and taken off the address, so a reload does not say it again. */
-function OrganisationSignIn({ onSignedIn }: { onSignedIn: (me: Me) => void }) {
+function OrganisationSignIn({ onSignedIn, notice }: { onSignedIn: (me: Me) => void; notice?: string }) {
   const [methods, setMethods] = useState<SignInMethods | null>(null);
   const [coming] = useState(() => oidcReturn(window.location));
   useEffect(() => {
@@ -139,6 +140,7 @@ function OrganisationSignIn({ onSignedIn }: { onSignedIn: (me: Me) => void }) {
       methods={methods}
       oidcError={coming.error}
       returnTo={coming.returnTo}
+      notice={notice}
     />
   );
 }
@@ -240,9 +242,11 @@ export function App() {
     whenUnauthorized(() => {
       clearDirectory();
       setAccess(EVERYTHING);
-      setBoot((current): Boot =>
-        current.state === "operator" || current.state === "enrolment-operator" ? { state: "operator-signed-out" } : { state: "signed-out" },
-      );
+      // Said to somebody who was signed in only: the server answers an expired and an idle session alike.
+      setBoot((current): Boot => {
+        const next = afterSessionRefused(current.state);
+        return next.notice === null ? { state: next.state } : { state: next.state, notice: next.notice };
+      });
     });
     void start();
   }, [start]);
@@ -335,6 +339,7 @@ export function App() {
         <SignIn
           title="Operator sign-in"
           note="With the operator account of this PBX."
+          notice={boot.notice}
           signIn={async (email, password) => {
             const answer = await api.operator.signIn(email, password);
             if (isSecondFactorAsked(answer)) return answer.second_factor;
@@ -410,7 +415,7 @@ export function App() {
       body = <Join token={boot.token} onDone={signedIn} onSignIn={() => setBoot({ state: "signed-out" })} />;
       break;
     case "signed-out":
-      body = <OrganisationSignIn onSignedIn={signedIn} />;
+      body = <OrganisationSignIn onSignedIn={signedIn} notice={boot.notice} />;
       break;
     case "signed-in":
       body = (

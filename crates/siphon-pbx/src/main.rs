@@ -56,6 +56,7 @@
 //! is configured it also takes the calls siphon-sip hands over.
 
 mod announcement_endpoint;
+mod apply_security;
 mod brand;
 mod capture;
 mod cdr_delivery;
@@ -901,6 +902,8 @@ async fn serve(
     // the migration (the row is the migration's) and before anything is served, so no request is decided
     // on the policy of an earlier start.
     require_second_factor::apply(&database, &config).await?;
+    // The lockout and idle timeout settings, the same way.
+    apply_security::apply(&database, &config).await?;
 
     // The telephony stack's credential backend (siphon-sip authenticating REGISTERs against the
     // sip_credentials view) connects as a least-privilege login role. When its password is configured,

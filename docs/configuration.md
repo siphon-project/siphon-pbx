@@ -278,6 +278,42 @@ organisation required it. `0` restricts at once; at most 3650. Blank is unset.
 - Default: unset (the file's value, which is `14`). Layers: base. Read by: siphon-pbx. On change:
   siphon-pbx restarts.
 
+## Account lockout and idle sessions
+
+What the lockout does, what it leaves alone and how to unlock an account is in
+[deployment.md](deployment.md#locking-accounts-and-ending-idle-sessions). The YAML keys are
+`security.account_lockout_failures`, `security.account_lockout_window_minutes`,
+`security.account_lockout_minutes`, `security.operator_session_idle_minutes` and
+`security.session_idle_minutes`. Every node reads the values siphon-pbx wrote to the database at its last
+start, so they are the same on all of them.
+
+### `SIPHON_PBX_ACCOUNT_LOCKOUT_FAILURES`
+Wrong passwords for one account, counted over the window, that lock password sign-in for it. At least 1 and
+at most 1000000; to turn the lockout off, set it high. Blank is unset.
+- Default: unset (the file's value, which is `10`). Layers: base. Read by: siphon-pbx. On change: siphon-pbx
+  restarts.
+
+### `SIPHON_PBX_ACCOUNT_LOCKOUT_WINDOW_MINUTES`
+Minutes wrong passwords are counted over, from the first of them. At least 1, at most 525600. Blank is unset.
+- Default: unset (the file's value, which is `15`). Layers: base. Read by: siphon-pbx. On change: siphon-pbx
+  restarts.
+
+### `SIPHON_PBX_ACCOUNT_LOCKOUT_MINUTES`
+Minutes password sign-in stays locked once the limit is reached. At least 1, at most 525600. Blank is unset.
+- Default: unset (the file's value, which is `15`). Layers: base. Read by: siphon-pbx. On change: siphon-pbx
+  restarts.
+
+### `SIPHON_PBX_OPERATOR_SESSION_IDLE_MINUTES`
+Minutes an operator's session may go unused before it ends. `0` turns it off; at most 525600. Blank is unset.
+- Default: unset (the file's value, which is `60`). Layers: base. Read by: siphon-pbx. On change: siphon-pbx
+  restarts.
+
+### `SIPHON_PBX_SESSION_IDLE_MINUTES`
+Minutes an organisation user's session may go unused before it ends. `0` turns it off, which is the default
+so that a browser phone waiting for a call is never signed out; at most 525600. Blank is unset.
+- Default: unset (the file's value, which is `0`, off). Layers: base. Read by: siphon-pbx. On change:
+  siphon-pbx restarts.
+
 ## Capture
 
 ### `SIPHON_PBX_HEP_LISTEN`

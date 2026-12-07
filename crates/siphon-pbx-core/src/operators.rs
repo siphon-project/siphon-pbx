@@ -16,8 +16,10 @@ use crate::audit::{self, Actor};
 use crate::db::Database;
 use crate::error::{Error, Result, conflict_on_duplicate};
 use crate::invites::IssuedInvite;
+use crate::password_lockout::{self, Account};
 use crate::second_factor::{self, SignedIn, SigningIn};
 use crate::second_factor_policy::{self, Facts, SecondFactorStanding, SignedInWith};
+use crate::security_policy;
 use crate::sessions::{NewSession, check_password, hash_password};
 use crate::setup::clean_email;
 use crate::{OperatorId, OperatorTokenId, clean_name, password, time};
@@ -182,32 +184,66 @@ pub async fn create_first(database: &Database, operator: &NewOperator) -> Result
 /// Sign an operator in at `now`: a session, or, with a second factor on, a pending sign-in that its code
 /// completes ([`second_factor::complete_operator_sign_in`]). `None` when the address or the password is
 /// wrong; which one is not revealed, not even through timing.
+///
+/// # Errors
+/// [`Error::AccountLocked`] when wrong passwords have locked password sign-in for the address
+/// ([`crate::password_lockout`]), checked before the password is, so the same whether it was right or wrong.
 pub async fn sign_in(
     database: &Database,
     email: &str,
     secret: &str,
     now: jiff::Timestamp,
 ) -> Result<Option<SignedIn>> {
-    let stored = {
+    let guard = {
+        let connection = database.get().await?;
+        password_lockout::guard(&*connection, Account::Operator { email }, now).await?
+    };
+    let known = {
         let connection = database.get().await?;
         connection
             .query_opt(
-                "SELECT id::text, password_hash FROM operators WHERE lower(email) = lower($1)",
+                "SELECT id::text, password_hash, name, email FROM operators WHERE lower(email) = lower($1)",
                 &[&email.trim()],
             )
             .await?
             .map(|row| {
                 (
-                    OperatorId::new(row.get::<_, String>(0)),
+                    SessionOperator {
+                        operator_id: OperatorId::new(row.get::<_, String>(0)),
+                        name: row.get(2),
+                        email: row.get(3),
+                        via_token: None,
+                    },
                     row.get::<_, String>(1),
                 )
             })
     };
+    let stored = known
+        .as_ref()
+        .map(|(operator, hash)| (operator.operator_id.clone(), hash.clone()));
     match check_password(stored, secret).await? {
-        Some(operator) => Ok(Some(
-            second_factor::after_password(database, SigningIn::Operator(&operator), now).await?,
-        )),
-        None => Ok(None),
+        Some(operator) => {
+            {
+                let connection = database.get().await?;
+                guard.right_password(&*connection).await?;
+            }
+            Ok(Some(
+                second_factor::after_password(database, SigningIn::Operator(&operator), now)
+                    .await?,
+            ))
+        }
+        None => {
+            guard
+                .wrong_password(
+                    database,
+                    known
+                        .as_ref()
+                        .map(|(operator, _)| Actor::Operator(operator)),
+                    now,
+                )
+                .await?;
+            Ok(None)
+        }
     }
 }
 
@@ -260,37 +296,49 @@ pub async fn session_operator(database: &Database, token: &str) -> Result<Option
 }
 
 /// [`session_operator`], and where the session stands against the second factor requirement, decided now
-/// from facts read in the same query; see [`crate::sessions::user_with_standing`].
+/// from facts read in the same query; see [`crate::sessions::user_with_standing`], which also says how a
+/// session that sat idle ends and when use is written.
 pub async fn session_operator_with_standing(
     database: &Database,
     token: &str,
 ) -> Result<Option<(SessionOperator, SecondFactorStanding)>> {
     let connection = database.get().await?;
+    let token_hash = password::token_hash(token);
     let row = connection
         .query_opt(
             &format!(
-                "SELECT operators.id::text, operators.name, operators.email, {}
-                 FROM operator_sessions JOIN {} ON operators.id = operator_sessions.operator_id
-                 WHERE operator_sessions.token_hash = $1 AND operator_sessions.expires_at > now()",
-                second_factor_policy::operator_fact_columns(),
-                second_factor_policy::operator_tables(),
+                "SELECT operators.id::text, operators.name, operators.email,
+                        operator_sessions.last_seen_at < now() - {refresh}, {facts}
+                 FROM operator_sessions JOIN {tables} ON operators.id = operator_sessions.operator_id
+                 WHERE operator_sessions.token_hash = $1 AND operator_sessions.expires_at > now()
+                   AND {not_idle}",
+                refresh = security_policy::SEEN_REFRESH,
+                facts = second_factor_policy::operator_fact_columns(),
+                tables = second_factor_policy::operator_tables(),
+                not_idle = security_policy::OPERATOR_SESSION_NOT_IDLE,
             ),
-            &[&password::token_hash(token)],
+            &[&token_hash],
         )
         .await?;
-    row.map(|row| {
-        let standing = Facts::read(&row, 3)?.standing();
-        Ok((
-            SessionOperator {
-                operator_id: OperatorId::new(row.get::<_, String>(0)),
-                name: row.get(1),
-                email: row.get(2),
-                via_token: None,
-            },
-            standing,
-        ))
-    })
-    .transpose()
+    let Some(row) = row else { return Ok(None) };
+    if row.get::<_, bool>(3) {
+        connection
+            .execute(
+                "UPDATE operator_sessions SET last_seen_at = now() WHERE token_hash = $1",
+                &[&token_hash],
+            )
+            .await?;
+    }
+    let standing = Facts::read(&row, 4)?.standing();
+    Ok(Some((
+        SessionOperator {
+            operator_id: OperatorId::new(row.get::<_, String>(0)),
+            name: row.get(1),
+            email: row.get(2),
+            via_token: None,
+        },
+        standing,
+    )))
 }
 
 /// The operator who signs in with `email`, compared as signing in compares it, or `None` when nobody does.

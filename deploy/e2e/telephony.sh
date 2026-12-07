@@ -13900,6 +13900,65 @@ api_call GET '/audit?limit=20' |
   fail "the organisation's audit log does not show the second factor reset"
 
 fi
+# Wrong passwords for one account are counted in the database, not per source address, so spreading them over
+# addresses (and nodes) locks the account all the same. Ten wrong passwords come from two addresses, five each,
+# which is half of what the per-address throttle allows one address (SIGN_IN_FAILURES, 10 in the API): so the
+# 429 below is the account's lock, `account_locked`, and could not be the throttle, `too_many_sign_ins`, which a
+# single address reaches only on its eleventh. The administrator is the account, as in the step above: the
+# reset that ends the lock also ends their sessions, and the password it prints is signed in with again at the
+# end, so nothing after this step sees a locked account.
+if step 3 "ten wrong passwords from two addresses lock an account that no single address could, and a password reset lifts it"; then
+lockout_headers="$work/lockout-headers"
+# lockout_sign_in <x-forwarded-for> <email> <password>: the status and the body, from the address named.
+lockout_sign_in() {
+  curl --silent --show-error --dump-header "$lockout_headers" --write-out '\n%{http_code}' \
+    --resolve "office.test:$port:$stack_address" --request POST \
+    --header "x-requested-with: siphon-pbx" --header "x-forwarded-for: $1" \
+    --header "content-type: application/json" \
+    --data "$(jq -cn --arg email "$2" --arg password "$3" '{email: $email, password: $password}')" \
+    "http://office.test:$port/api/v1/session"
+}
+# The positive control: the right password signs in from a stranger's address before any wrong one, so the refusals
+# after are the lock and not a password that never worked.
+lockout_reply="$(lockout_sign_in 192.0.2.100 admin@example.com "$office_password")"
+[ "$(tail -n 1 <<<"$lockout_reply")" = 200 ] || fail "the right password did not sign in before the lockout: $lockout_reply"
+for lockout_guess in 1 2 3 4 5; do
+  for lockout_address in 192.0.2.101 192.0.2.102; do
+    lockout_reply="$(lockout_sign_in "$lockout_address" admin@example.com "not the password")"
+    [ "$(tail -n 1 <<<"$lockout_reply")" = 401 ] ||
+      fail "wrong password $lockout_guess from $lockout_address was not refused 401: $lockout_reply"
+  done
+done
+for lockout_password in "$office_password" "not the password"; do
+  lockout_reply="$(lockout_sign_in 192.0.2.103 admin@example.com "$lockout_password")"
+  [ "$(tail -n 1 <<<"$lockout_reply")" = 429 ] ||
+    fail "a third address was not refused 429 once ten wrong passwords had come in: $lockout_reply"
+  [ "$(head -n -1 <<<"$lockout_reply" | jq -r .error.code)" = account_locked ] ||
+    fail "the refusal was not the account's lock (the per-address throttle would say too_many_sign_ins): $lockout_reply"
+  grep -qi '^retry-after: [0-9]' "$lockout_headers" || fail "the locked reply carries no Retry-After"
+done
+# Not an oracle: an address that is no account, after ten wrong passwords, is refused with the same code.
+for lockout_guess in 1 2 3 4 5; do
+  for lockout_address in 192.0.2.104 192.0.2.105; do
+    lockout_sign_in "$lockout_address" nobody@example.com "not the password" >/dev/null
+  done
+done
+lockout_reply="$(lockout_sign_in 192.0.2.103 nobody@example.com "not the password")"
+[ "$(head -n -1 <<<"$lockout_reply" | jq -r .error.code)" = account_locked ] ||
+  fail "an address that is no account was not locked like one that is: $lockout_reply"
+# The session the administrator already holds is untouched by the lock, and the lock is in the audit log.
+[ "$(office_status /session)" = 200 ] || fail "locking password sign-in ended the administrator's open session"
+api_call GET '/audit?limit=20' |
+  jq -e 'any(.[]; .action == "account.locked" and .subject == "admin@example.com")' >/dev/null ||
+  fail "the organisation's audit log does not show the lock"
+# The reset lifts the lock: its new password signs in at once, from an address that was refused a moment ago.
+office_password="$(reset_password --organisation office.test admin@example.com)"
+[ "${#office_password}" -eq 24 ] || fail "reset-password printed no new password for the locked administrator"
+api_call POST /session "$(jq -cn --arg password "$office_password" \
+  '{email: "admin@example.com", password: $password}')" >/dev/null
+[ "$(office_status /session)" = 200 ] || fail "the new password did not sign the locked administrator in"
+
+fi
 # The operator-token one-shot is profiled out of `up` like brand-apply, and in the host-namespace shape it
 # is another database client that could be left where `postgres` resolves to nothing, so it runs here in
 # both shapes. What it proves end to end: the token lands in a file made new with mode 0600 and nowhere in

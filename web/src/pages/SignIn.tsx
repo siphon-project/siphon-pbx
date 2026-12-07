@@ -22,6 +22,7 @@ export function SignIn({
   methods,
   oidcError,
   returnTo,
+  notice,
 }: {
   title: string;
   note: string;
@@ -40,6 +41,8 @@ export function SignIn({
   oidcError?: string | null;
   /** The path on this site to go on to once signed in through the identity provider. */
   returnTo?: string;
+  /** Said above the form when the person was sent here because their session ended. */
+  notice?: string;
 }) {
   const offered = offers(methods ?? DEFAULT_METHODS);
   const [email, setEmail] = useState("");
@@ -151,6 +154,11 @@ export function SignIn({
               <input className="input" type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} required />
             </Field>
           </>
+        ) : null}
+        {notice && !pending && !error ? (
+          <div className="notice">
+            <span>{notice}</span>
+          </div>
         ) : null}
         {error || (oidcError && !pending) ? (
           <div className="notice crit">

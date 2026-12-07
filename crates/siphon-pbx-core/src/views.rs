@@ -24,6 +24,7 @@ use std::time::{Duration, SystemTime};
 use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::operators::SessionOperator;
+use crate::security_policy;
 use crate::{OperatorId, TenantId, password};
 
 /// How long a one-time link stays usable before it must be opened: long enough to follow the link,
@@ -130,15 +131,19 @@ pub async fn exchange(
     // through it for the operator, and to tie the new session to the same operator session.
     let Some(row) = transaction
         .query_opt(
-            "SELECT operator_view_links.operator_session_hash, operators.id::text, operators.name,
-                    operators.email
-             FROM operator_view_links
-             JOIN operator_sessions ON operator_sessions.token_hash = operator_view_links.operator_session_hash
-             JOIN operators ON operators.id = operator_sessions.operator_id
-             WHERE operator_view_links.token_hash = $1 AND operator_view_links.tenant_id = $2::text::uuid
-               AND operator_view_links.expires_at > now()
-               AND operator_sessions.expires_at > now()
-             FOR UPDATE OF operator_view_links",
+            &format!(
+                "SELECT operator_view_links.operator_session_hash, operators.id::text, operators.name,
+                        operators.email
+                 FROM operator_view_links
+                 JOIN operator_sessions ON operator_sessions.token_hash = operator_view_links.operator_session_hash
+                 JOIN operators ON operators.id = operator_sessions.operator_id
+                 WHERE operator_view_links.token_hash = $1 AND operator_view_links.tenant_id = $2::text::uuid
+                   AND operator_view_links.expires_at > now()
+                   AND operator_sessions.expires_at > now()
+                   AND {not_idle}
+                 FOR UPDATE OF operator_view_links",
+                not_idle = security_policy::OPERATOR_SESSION_NOT_IDLE,
+            ),
             &[&password::token_hash(token), &tenant.as_str()],
         )
         .await?
@@ -187,19 +192,35 @@ pub async fn viewer(
     let connection = database.get().await?;
     let row = connection
         .query_opt(
-            "SELECT operators.id::text, operators.name, operators.email,
-                    operator_view_sessions.expires_at
-             FROM operator_view_sessions
-             JOIN operator_sessions ON operator_sessions.token_hash = operator_view_sessions.operator_session_hash
-             JOIN operators ON operators.id = operator_sessions.operator_id
-             WHERE operator_view_sessions.token_hash = $1
-               AND operator_view_sessions.tenant_id = $2::text::uuid
-               AND operator_view_sessions.expires_at > now()
-               AND operator_sessions.expires_at > now()",
+            &format!(
+                "SELECT operators.id::text, operators.name, operators.email,
+                        operator_view_sessions.expires_at, operator_view_sessions.operator_session_hash,
+                        operator_sessions.last_seen_at < now() - {refresh}
+                 FROM operator_view_sessions
+                 JOIN operator_sessions ON operator_sessions.token_hash = operator_view_sessions.operator_session_hash
+                 JOIN operators ON operators.id = operator_sessions.operator_id
+                 WHERE operator_view_sessions.token_hash = $1
+                   AND operator_view_sessions.tenant_id = $2::text::uuid
+                   AND operator_view_sessions.expires_at > now()
+                   AND operator_sessions.expires_at > now()
+                   AND {not_idle}",
+                refresh = security_policy::SEEN_REFRESH,
+                not_idle = security_policy::OPERATOR_SESSION_NOT_IDLE,
+            ),
             &[&password::token_hash(token), &tenant.as_str()],
         )
         .await?;
     let Some(row) = row else { return Ok(None) };
+    // A request in a view is the operator's own activity, so it keeps the operator session from idling out.
+    if row.get::<_, bool>(5) {
+        let operator_session_hash: Vec<u8> = row.get(4);
+        connection
+            .execute(
+                "UPDATE operator_sessions SET last_seen_at = now() WHERE token_hash = $1",
+                &[&operator_session_hash],
+            )
+            .await?;
+    }
     Ok(Some(Viewing {
         tenant: tenant.clone(),
         operator: SessionOperator {

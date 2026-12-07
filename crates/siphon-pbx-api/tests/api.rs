@@ -1825,9 +1825,24 @@ async fn sign_in_from(
     app.send(request).await
 }
 
+/// Raise the account lockout out of reach, for a test of the per-address throttle: both count wrong
+/// passwords for the same account, and the throttle is what such a test is about.
+async fn without_account_lockout(test: &TestDatabase) {
+    siphon_pbx_core::security_policy::apply_deployment(
+        &test.database,
+        &siphon_pbx_core::security_policy::SecurityConfig {
+            account_lockout_failures: siphon_pbx_core::security_policy::MAXIMUM_LOCKOUT_FAILURES,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("security policy");
+}
+
 #[tokio::test]
 async fn a_forwarded_address_is_believed_from_a_trusted_proxy_and_from_nobody_else() {
     let test = TestDatabase::migrated().await.expect("test database");
+    without_account_lockout(&test).await;
     let (_operator, mut office) = onboard(&test).await;
     let failures = siphon_pbx_api::SIGN_IN_FAILURES;
 
@@ -1891,6 +1906,7 @@ async fn a_forwarded_address_is_believed_from_a_trusted_proxy_and_from_nobody_el
 #[tokio::test]
 async fn a_password_sign_in_is_refused_past_its_failures_and_another_address_still_signs_in() {
     let test = TestDatabase::migrated().await.expect("test database");
+    without_account_lockout(&test).await;
     let (mut operator, mut office) = onboard(&test).await;
     let failures = siphon_pbx_api::SIGN_IN_FAILURES;
 
@@ -1944,6 +1960,119 @@ async fn a_password_sign_in_is_refused_past_its_failures_and_another_address_sti
             elsewhere.body
         );
     }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn wrong_passwords_from_several_addresses_lock_the_account_with_one_reply_whatever_is_sent() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let per_address = siphon_pbx_api::SIGN_IN_FAILURES;
+    let guesses = 10;
+    assert!(
+        guesses / 2 < per_address,
+        "no single address reaches its own limit"
+    );
+
+    for (app, path, email) in [
+        (&mut office, "/api/v1/session", "admin@example.com"),
+        (
+            &mut operator,
+            "/api/v1/operator/session",
+            "operator@example.com",
+        ),
+    ] {
+        // The positive control: from an address of its own, the right password signs in before the lock.
+        let before = sign_in_from(app, path, "192.0.2.50", None, email, PASSWORD).await;
+        assert_eq!(before.status, StatusCode::OK, "{path}: {}", before.body);
+        // Wrong passwords from two addresses, half each: neither is near the per-address limit.
+        for guess in 0..guesses {
+            let address = if guess % 2 == 0 {
+                "198.51.100.1"
+            } else {
+                "198.51.100.2"
+            };
+            let refused = sign_in_from(app, path, address, None, email, "nope").await;
+            assert_eq!(
+                refused.status,
+                StatusCode::UNAUTHORIZED,
+                "{path} guess {guess}"
+            );
+        }
+        // A third address, with the right password and with a wrong one, gets the same reply.
+        let right = sign_in_from(app, path, "198.51.100.3", None, email, PASSWORD).await;
+        let wrong = sign_in_from(app, path, "198.51.100.4", None, email, "nope").await;
+        for reply in [&right, &wrong] {
+            assert_eq!(
+                reply.status,
+                StatusCode::TOO_MANY_REQUESTS,
+                "{path}: {}",
+                reply.body
+            );
+            assert_eq!(reply.body["error"]["code"], "account_locked");
+            assert!(
+                reply.set_cookie.is_none(),
+                "no session for a locked account"
+            );
+        }
+        assert_eq!(
+            right.body, wrong.body,
+            "{path}: the reply does not say which password it was"
+        );
+        let wait: u64 = right.headers[header::RETRY_AFTER]
+            .to_str()
+            .expect("ascii")
+            .parse()
+            .expect("whole seconds");
+        assert!((1..=15 * 60).contains(&wait) && wait > 14 * 60, "{wait}");
+        assert_eq!(
+            wrong.headers[header::RETRY_AFTER],
+            right.headers[header::RETRY_AFTER]
+        );
+    }
+
+    // An address that is no account is locked by the same count and answers with the same body.
+    for guess in 0..guesses {
+        let address = if guess % 2 == 0 {
+            "198.51.100.5"
+        } else {
+            "198.51.100.6"
+        };
+        let refused = sign_in_from(
+            &mut office,
+            "/api/v1/session",
+            address,
+            None,
+            "nobody@example.com",
+            "nope",
+        )
+        .await;
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+    }
+    let unknown = sign_in_from(
+        &mut office,
+        "/api/v1/session",
+        "198.51.100.7",
+        None,
+        "nobody@example.com",
+        PASSWORD,
+    )
+    .await;
+    assert_eq!(unknown.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(unknown.body["error"]["code"], "account_locked");
+    let known = sign_in_from(
+        &mut office,
+        "/api/v1/session",
+        "198.51.100.8",
+        None,
+        "admin@example.com",
+        PASSWORD,
+    )
+    .await;
+    assert_eq!(
+        unknown.body, known.body,
+        "an account and a made-up address read alike"
+    );
     test.finish().await.expect("cleanup");
 }
 

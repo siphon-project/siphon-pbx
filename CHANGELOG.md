@@ -23,6 +23,18 @@ All notable changes to siphon-pbx are documented here. The format follows
   trunk's applies: only a network of an IPv4 `/24` or longer, or an IPv6 `/48` or longer, or one within a network
   the operator approved, is exempted; a wider one still records but is not exempt. A change applies at the next
   `docker compose up -d`, as a trunk's does.
+- **An account is locked after repeated wrong passwords, and idle sessions end.** The only sign-in throttle
+  counted one address, in one node's memory, so wrong passwords spread over many addresses or nodes were never
+  slowed. Now 10 wrong passwords for one account within 15 minutes lock password sign-in for that account for
+  15 minutes, counted in the database whoever sends them: 429 `account_locked` with `Retry-After`, answered
+  before the password is looked at, so it is the same for a right password, a wrong one and an address that is no
+  account. Passkey and identity provider sign-in keep working, so a deliberate lockout costs its victim little.
+  The lock is audited as `account.locked`, and `siphon-pbx reset-password` lifts it. The failures, window and
+  lock time are `SIPHON_PBX_ACCOUNT_LOCKOUT_FAILURES`, `SIPHON_PBX_ACCOUNT_LOCKOUT_WINDOW_MINUTES` and
+  `SIPHON_PBX_ACCOUNT_LOCKOUT_MINUTES`. Sessions now record when they were last used: an operator's session ends
+  after 60 idle minutes (`SIPHON_PBX_OPERATOR_SESSION_IDLE_MINUTES`, `0` is off), and an organisation's does not
+  unless `SIPHON_PBX_SESSION_IDLE_MINUTES` opts in, so a browser phone that is waiting is never signed out. The
+  console says the session ended when a signed-in session is refused. Migration 144 is expanding.
 - **siphon-sip can now drop what it bans in the kernel, as an opt-in.** Add `docker-compose.kernel-firewall.yml`
   and set `SIPHON_PBX_SIP_KERNEL_FIREWALL=on`, and siphon-sip mirrors the sources banned by failed
   authentication (and the APIBAN feed, when a key is set) into an nf_tables set, so the kernel drops their
