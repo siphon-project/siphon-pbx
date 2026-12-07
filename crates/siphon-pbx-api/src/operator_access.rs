@@ -505,6 +505,10 @@ pub const ROUTES: &[Route] = &[
     route("PUT", "/operator/security/addresses", SESSION),
     route("DELETE", "/operator/security/addresses", SESSION),
     route("POST", "/operator/security/addresses/apply", SESSION),
+    // The wide trunk networks exempted from siphon-sip's abuse controls for the whole machine.
+    route("GET", "/operator/security/carrier-networks", SESSION),
+    route("POST", "/operator/security/carrier-networks", SESSION),
+    route("DELETE", "/operator/security/carrier-networks", SESSION),
     // The deployment's wildcard certificate, whose DNS credentials a write sets.
     route("GET", "/operator/security/certificate", SESSION),
     route("PUT", "/operator/security/certificate", SESSION),

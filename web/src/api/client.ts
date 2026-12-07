@@ -44,6 +44,8 @@ import type {
   CallRecord,
   LiveCallList,
   CallTranscript,
+  CarrierNetworkApproval,
+  CarrierNetworks,
   CertificateStatus,
   CopilotAvailability,
   CopilotDraft,
@@ -547,6 +549,13 @@ export const api = {
       certificate: () => get<CertificateStatus>("/operator/security/certificate"),
       setCertificate: (written: WrittenWildcard) => put<CertificateStatus>("/operator/security/certificate", written),
       clearCertificate: () => remove("/operator/security/certificate"),
+      /** The wide trunk networks exempt from the SIP abuse controls, and those waiting for an approval. An
+       *  approval takes effect at the SIP service's next start; approving one twice is a 409. */
+      carrierNetworks: () => get<CarrierNetworks>("/operator/security/carrier-networks"),
+      approveCarrierNetwork: (network: string) =>
+        post<CarrierNetworkApproval>("/operator/security/carrier-networks", { network }),
+      withdrawCarrierNetwork: (network: string) =>
+        remove(`/operator/security/carrier-networks?network=${encodeURIComponent(network)}`),
     },
     /** The built-in plan of each common country, which a new organisation's plan starts from. */
     diallingPlans: () => get<CountryPlan[]>("/operator/dialling-plans"),

@@ -903,7 +903,11 @@ On siphon-sip 1.9.0 that means:
   this decision are the sweep itself; and the decision **fails open**, so while a name's addresses are
   unknown nothing is dropped at all. Refusing a scanner costs one response, silencing a carrier costs
   inbound calling. The exemption rendered into siphon-sip's own configuration stays name-blind, because
-  that one is written into a file that outlives its lookup;
+  that one is written into a file that outlives its lookup, and it holds only the networks that are narrow
+  (an IPv4 `/24`, an IPv6 `/48` or longer) or lie within one the operator approved
+  (`carrier_networks::exempt`): it is a machine-wide decision, so an organisation makes it alone only for a
+  carrier's own edge. Routing never reads the approvals, so a wide network waiting for one still reaches its
+  trunk;
 - a flow that hangs up before answering gets 480, not a 6xx, so a trunk can still try elsewhere;
 - an announcement or an IVR menu answers the call (200), plays its prompt on the media anchored at the
   engine, and an IVR menu branches on the key the caller presses;

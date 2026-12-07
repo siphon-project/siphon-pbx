@@ -1,5 +1,6 @@
 // The deployment's own security settings, at the console. One card per setting: the country and network
-// rules, the address rules the TLS proxy enforces, and the wildcard certificate it serves.
+// rules, the address rules the TLS proxy enforces, the carrier networks exempt from the SIP abuse controls,
+// and the wildcard certificate the proxy serves.
 
 import { useCallback, useEffect, useState } from "react";
 import { ApiError, api } from "../api/client";
@@ -29,6 +30,7 @@ import {
 import { Field, SwitchRow } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { Confirm } from "../components/Modal";
+import { CarrierNetworksCard } from "./CarrierNetworks";
 import { Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
 import {
@@ -56,6 +58,7 @@ export function SecurityPage() {
         <div className="columns">
           <div className="stack">
             <AddressesCard />
+            <CarrierNetworksCard />
           </div>
           <div className="stack">
             <GeoCard />

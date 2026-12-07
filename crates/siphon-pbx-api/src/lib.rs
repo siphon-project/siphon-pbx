@@ -977,6 +977,13 @@ pub fn router(state: AppState) -> Router {
             "/operator/security/addresses/apply",
             post(routes::security::reload_proxy),
         )
+        // The wide trunk networks the operator exempts from siphon-sip's abuse controls.
+        .route(
+            "/operator/security/carrier-networks",
+            get(routes::carrier_networks::list)
+                .post(routes::carrier_networks::approve)
+                .delete(routes::carrier_networks::withdraw),
+        )
         // The deployment's wildcard certificate, which the TLS proxy obtains through a DNS provider.
         .route(
             "/operator/security/certificate",

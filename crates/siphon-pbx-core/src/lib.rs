@@ -26,6 +26,7 @@ pub mod call_context;
 pub mod call_recordings;
 pub mod calls;
 pub mod capture;
+pub mod carrier_networks;
 pub mod cbor;
 pub mod cdr;
 pub mod cdr_delivery;

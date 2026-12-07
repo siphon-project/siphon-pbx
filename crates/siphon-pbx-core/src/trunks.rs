@@ -366,6 +366,16 @@ impl SourceNetwork {
         Self { address, prefix }
     }
 
+    /// The prefix length: 24 for `198.51.100.0/24`.
+    pub fn prefix(&self) -> u8 {
+        self.prefix
+    }
+
+    /// Whether this is an IPv4 network.
+    pub fn is_ipv4(&self) -> bool {
+        self.address.is_ipv4()
+    }
+
     /// Whether every address in this network is also in `wider`: the same family, a prefix at least as
     /// long, and this network's first address inside `wider`.
     pub fn lies_within(&self, wider: &Self) -> bool {
@@ -1300,6 +1310,10 @@ fn opened(row: &Row, key: &MasterKey, hold_secs: Option<u32>) -> Result<Register
 /// operator chose, so it is exempted from those controls the way the fronting proxy is; this is the fact
 /// that exemption is derived from, rather than a second list to keep in step.
 ///
+/// **Only the networks [`crate::carrier_networks::exempt`] allows.** An organisation's network is exempted on
+/// its own say-so only when it is narrow (an IPv4 `/24`, an IPv6 `/48` or longer); a wider one only within a
+/// network the operator approved, since the exemption holds for every organisation on the machine.
+///
 /// **Two sources, both already stored.** The source networks an operator declared for the trunk, which
 /// is what an address-authenticated trunk is identified by and so always has, and the trunk's `host`
 /// where that host is an address rather than a name — the address siphon-pbx already sends this trunk's
@@ -1329,9 +1343,14 @@ pub async fn peer_networks(database: &Database) -> Result<Vec<String>> {
             &[],
         )
         .await?;
-    let mut networks: Vec<String> = Vec::new();
+    drop(connection);
+    let declared = rows
+        .iter()
+        .flat_map(|row| row.get::<_, Vec<String>>(1))
+        .collect();
+    let mut networks = crate::carrier_networks::exempt_only(database, declared).await?;
     for row in &rows {
-        networks.extend(row.get::<_, Vec<String>>(1));
+        // A host written as an address is one address, which is always narrow enough.
         if let Some(network) = host_network(row.get::<_, &str>(0)) {
             networks.push(network);
         }
