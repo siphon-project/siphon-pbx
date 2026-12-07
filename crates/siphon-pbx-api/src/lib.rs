@@ -251,6 +251,9 @@ pub struct AppState {
     /// The deployment as an Arnacon app endpoint: the domain the app listener is served under. Off unless a
     /// domain is configured. Calls are not routed by it yet; it enables the line bindings.
     pub arnacon: Arc<siphon_pbx_core::arnacon_config::ArnaconConfig>,
+    /// The chain-backed half of the Arnacon wrapper: what verifies an app's signature and what pushes to its
+    /// devices. Neither is built yet, so both are `None`, and `/internal/arnacon/*` fails closed.
+    pub arnacon_wrapper: Arc<siphon_pbx_core::arnacon_wrapper::Wrapper>,
     /// The node this process runs as. `/internal/registrants` serves its siphon-sip the trunks this node
     /// owns and nothing else.
     pub node: siphon_pbx_core::instances::NodeId,
@@ -373,6 +376,9 @@ pub(crate) fn internal_router() -> Router<AppState> {
             "/internal/registration-access",
             post(internal::registration_access),
         )
+        // The Arnacon app listener's auth and wake webhooks.
+        .route("/internal/arnacon/auth", post(internal::arnacon::auth))
+        .route("/internal/arnacon/wake", post(internal::arnacon::wake))
         .layer(DefaultBodyLimit::max(MAX_JSON_BYTES))
 }
 

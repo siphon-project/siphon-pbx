@@ -24,6 +24,8 @@ use siphon_pbx_core::{
 
 use crate::AppState;
 
+pub mod arnacon;
+
 /// What siphon-sip's SUBSCRIBE handler asks about a phone that wants its mailbox's message summary
 /// (RFC 3842). The digest is siphon-sip's to verify and the subscription dialog is siphon-sip's to hold;
 /// who may watch what, and what the answer says, are decided here, where the organisations are.

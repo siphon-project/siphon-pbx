@@ -6,6 +6,9 @@
 //! (`teams`). See migration 0147 for why an identity is unique across the deployment where a Teams number
 //! is unique only within an organisation.
 //!
+//! Taking an identity's binding away (here, or by deleting its extension or disabling its organisation) is
+//! recorded in `credential_changes`, so every node ends the app sessions of it on its own siphon-sip.
+//!
 //! **Calls are not wired to these bindings yet.** This module is the data model: nothing routes a call by
 //! it until the calls change lands.
 
@@ -13,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use siphon_pbx_flow::ids::ExtensionId;
 
 use crate::audit::{self, Actor};
+use crate::credential_changes::{self, Change};
 use crate::db::Database;
 use crate::error::{Error, Result, conflict_on_duplicate};
 use crate::{TenantId, is_uuid};
@@ -152,6 +156,51 @@ pub async fn by_identity(database: &Database, identity: &str) -> Result<Option<A
     }))
 }
 
+/// Where an app identity stands: what siphon-sip is told when it asks whether the identity may call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Standing {
+    /// No extension is bound to it, or it is not an identity at all.
+    Unbound,
+    /// It is bound, but its organisation is disabled, which takes no new call.
+    OrganisationDisabled(ArnaconBinding),
+    /// It is bound in an enabled organisation: it may call, as its extension.
+    Bound(ArnaconBinding),
+}
+
+/// [`by_identity`], with whether the organisation it is bound in is enabled.
+pub async fn standing(database: &Database, identity: &str) -> Result<Standing> {
+    let Ok(identity) = check_identity(identity) else {
+        return Ok(Standing::Unbound);
+    };
+    let connection = database.get().await?;
+    let row = connection
+        .query_opt(
+            "SELECT arnacon_lines.tenant_id::text, arnacon_lines.extension_number, arnacon_lines.identity,
+                    tenants.disabled_at IS NOT NULL
+             FROM arnacon_lines JOIN tenants ON tenants.id = arnacon_lines.tenant_id
+             WHERE arnacon_lines.identity = $1",
+            &[&identity],
+        )
+        .await?;
+    Ok(match row {
+        None => Standing::Unbound,
+        Some(row) => {
+            let binding = ArnaconBinding {
+                tenant: TenantId::new(row.get::<_, String>(0)),
+                line: ArnaconLine {
+                    extension: ExtensionId::from(row.get::<_, String>(1)),
+                    identity: row.get(2),
+                },
+            };
+            if row.get::<_, bool>(3) {
+                Standing::OrganisationDisabled(binding)
+            } else {
+                Standing::Bound(binding)
+            }
+        }
+    })
+}
+
 /// Bind an extension to an app identity, replacing the binding it had.
 ///
 /// An identity another extension holds, in this organisation or any other, is refused with
@@ -179,6 +228,15 @@ pub async fn bind(
     if !exists {
         return Err(Error::NotFound("extension"));
     }
+    // The identity this replaces, if another: its app sessions end, as if it had been taken away.
+    let replaced: Option<String> = transaction
+        .query_opt(
+            "SELECT identity FROM arnacon_lines
+             WHERE tenant_id = $1::text::uuid AND extension_number = $2 AND identity <> $3",
+            &[&tenant.as_str(), &extension, &identity],
+        )
+        .await?
+        .map(|row| row.get(0));
     transaction
         .execute(
             "INSERT INTO arnacon_lines (tenant_id, extension_number, identity)
@@ -190,6 +248,9 @@ pub async fn bind(
         .map_err(conflict_on_duplicate(|| {
             format!("{identity} is already bound to another extension")
         }))?;
+    if let Some(replaced) = &replaced {
+        credential_changes::record(&transaction, Change::AppIdentity(replaced)).await?;
+    }
     audit::record(
         &transaction,
         Some(tenant),
@@ -226,6 +287,8 @@ pub async fn unbind(
         .await?
         .ok_or(Error::NotFound("Arnacon line"))?;
     let identity: String = removed.get(0);
+    // A session already up rides the channel its signed offer set up, so it is ended on every node.
+    credential_changes::record(&transaction, Change::AppIdentity(&identity)).await?;
     audit::record(
         &transaction,
         Some(tenant),

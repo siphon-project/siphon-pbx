@@ -421,6 +421,8 @@ pub async fn disable(
 ) -> ApiResult<Json<Tenant>> {
     let tenant = organisation_id(&id)?;
     if tenants::disable(&state.database, &operator, &tenant).await? == tenants::Switched::Changed {
+        // Its Arnacon app sessions end on this node now, and on the others within a sync.
+        state.credential_cache.changed();
         tracing::warn!(organisation = %tenant, operator = %operator.operator_id, "organisation disabled: its calls, sign-ins and tokens are refused from now on");
     }
     Ok(Json(tenants::get(&state.database, &tenant).await?))

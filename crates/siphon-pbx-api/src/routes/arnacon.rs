@@ -111,6 +111,8 @@ pub async fn bind(
         Error::Conflict(message) => identity_taken(message),
         other => ApiError::from(other),
     })?;
+    // An identity it replaced has its app sessions ended, on this node now and on the others within a sync.
+    state.credential_cache.changed();
     tracing::info!(organisation = %organisation, extension = %number, "Arnacon line bound");
     Ok(Json(line))
 }
@@ -126,6 +128,8 @@ pub async fn unbind(
 ) -> ApiResult<StatusCode> {
     let organisation = acting.organisation();
     arnacon::unbind(&state.database, acting.audit_actor(), organisation, &number).await?;
+    // Its app sessions end, on this node now and on the others within a sync.
+    state.credential_cache.changed();
     tracing::info!(organisation = %organisation, extension = %number, "Arnacon line unbound");
     Ok(StatusCode::NO_CONTENT)
 }

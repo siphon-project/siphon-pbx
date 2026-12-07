@@ -161,6 +161,7 @@ impl App {
             teams: Arc::default(),
             // Not an Arnacon endpoint: a binding is refused unless a test makes it one.
             arnacon: Arc::default(),
+            arnacon_wrapper: Arc::default(),
             // The default node, as a single-node deployment runs. It has decided nothing about its trunks
             // until a test beats for it (`beat_for_trunks`), exactly as the binary has not before its
             // first beat.
@@ -212,6 +213,20 @@ impl App {
             arnacon: Arc::new(siphon_pbx_core::arnacon_config::ArnaconConfig {
                 domain: Some(domain.to_owned()),
             }),
+            ..self.state.clone()
+        };
+        Self {
+            router: router(state.clone()),
+            state,
+            host: self.host.clone(),
+            cookie: self.cookie.clone(),
+        }
+    }
+
+    /// The same browser, at a server whose Arnacon wrapper verifies and pushes with `wrapper`.
+    fn with_arnacon_wrapper(&self, wrapper: siphon_pbx_core::arnacon_wrapper::Wrapper) -> Self {
+        let state = AppState {
+            arnacon_wrapper: Arc::new(wrapper),
             ..self.state.clone()
         };
         Self {
@@ -23979,6 +23994,302 @@ async fn the_operator_reads_whether_the_deployment_is_an_arnacon_endpoint() {
 /// same identity binding once it is let go. An operator acting as the organisation may bind, recorded
 /// against them.
 ///
+/// A verifier that answers what it is given: whose signature it says a request carries.
+#[derive(Debug)]
+struct SignedBy(Result<String, siphon_pbx_core::arnacon_wrapper::VerifyFailure>);
+
+impl siphon_pbx_core::arnacon_wrapper::Verifier for SignedBy {
+    fn signer<'a>(
+        &'a self,
+        _: &'a siphon_pbx_core::arnacon_wrapper::Signed,
+    ) -> siphon_pbx_core::arnacon_wrapper::Pending<
+        'a,
+        Result<String, siphon_pbx_core::arnacon_wrapper::VerifyFailure>,
+    > {
+        let answer = self.0.clone();
+        Box::pin(async move { answer })
+    }
+}
+
+/// A pusher that answers what it is given and records each wake's nonce and each cancel's reason.
+#[derive(Debug)]
+struct RecordingPusher {
+    wakes_answer: Result<siphon_pbx_core::arnacon_wrapper::Pushed, String>,
+    cancels_answer: Result<(), String>,
+    seen: std::sync::Mutex<Vec<String>>,
+}
+
+impl siphon_pbx_core::arnacon_wrapper::Pusher for RecordingPusher {
+    fn wake<'a>(
+        &'a self,
+        wake: &'a siphon_pbx_core::arnacon_wrapper::Wake,
+    ) -> siphon_pbx_core::arnacon_wrapper::Pending<
+        'a,
+        Result<siphon_pbx_core::arnacon_wrapper::Pushed, String>,
+    > {
+        self.seen
+            .lock()
+            .unwrap()
+            .push(format!("wake {}", wake.call_nonce));
+        let answer = self.wakes_answer.clone();
+        Box::pin(async move { answer })
+    }
+
+    fn cancel<'a>(
+        &'a self,
+        cancel: &'a siphon_pbx_core::arnacon_wrapper::Cancel,
+    ) -> siphon_pbx_core::arnacon_wrapper::Pending<'a, Result<(), String>> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push(format!("cancel {}", cancel.reason));
+        let answer = self.cancels_answer.clone();
+        Box::pin(async move { answer })
+    }
+}
+
+/// **siphon-sip's Arnacon auth webhook answers from the deployment's own bindings, and fails closed**: a
+/// recheck is allowed only for an identity bound in an enabled organisation (a refusal closes the channel);
+/// a verify is refused outright while no verifier is configured, and with one it is allowed only for the
+/// identity claimed, in its stored form, bound in an enabled organisation. Each refusal sits beside the
+/// request that succeeds, so it is told apart from a route that refuses everything.
+#[tokio::test]
+async fn the_arnacon_auth_webhook_answers_from_the_bindings_and_fails_closed() {
+    use siphon_pbx_core::arnacon_wrapper::{VerifyFailure, Wrapper};
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (plain_operator, plain_office) = onboard(&test).await;
+    let mut operator = plain_operator.as_an_arnacon_endpoint("apps.example.com");
+    let mut office = plain_office.as_an_arnacon_endpoint("apps.example.com");
+    let bound = office
+        .json(
+            "PUT",
+            "/api/v1/arnacon/lines/201",
+            json!({ "identity": "alice.example.global" }),
+        )
+        .await;
+    assert_eq!(bound.status, StatusCode::OK, "{}", bound.body);
+    let path = "/internal/arnacon/auth";
+    let recheck = |identity: &str| json!({ "listener": "arnacon", "identity": identity, "recheck": true, "received_at": 1 });
+    let verify = |from: &str| {
+        json!({ "listener": "arnacon", "from": from, "to": "15550100", "x_sign": "0xabc",
+                "x_data": "uuid:1", "received_at": 1 })
+    };
+    let mut server = office.with_registration_token("t0ken");
+
+    // siphon-sip's alone: no token, a wrong one or a browser Origin is refused.
+    for (token, origin) in [(None, false), (Some("nope"), false), (Some("t0ken"), true)] {
+        let refused = server
+            .push(path, token, origin, recheck("alice.example.global"))
+            .await;
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+    }
+    let allowed = server
+        .push(path, Some("t0ken"), false, recheck("alice.example.global"))
+        .await;
+    assert_eq!(allowed.status, StatusCode::OK, "{}", allowed.body);
+    assert_eq!(allowed.body, json!({ "ok": true }));
+    let unbound = server
+        .push(path, Some("t0ken"), false, recheck("bob.example.global"))
+        .await;
+    assert_eq!(
+        unbound.body,
+        json!({ "ok": false, "status": "not-bound", "close": true })
+    );
+
+    // No verifier: no signature is checked, so none is let in, even the bound identity's.
+    let closed = server
+        .push(path, Some("t0ken"), false, verify("alice.example.global"))
+        .await;
+    assert_eq!(closed.status, StatusCode::OK, "{}", closed.body);
+    assert_eq!(
+        closed.body,
+        json!({ "ok": false, "status": "verifier-unavailable" })
+    );
+
+    let signed_by = |answer: Result<&str, VerifyFailure>| {
+        server.with_arnacon_wrapper(Wrapper {
+            verifier: Some(Arc::new(SignedBy(answer.map(str::to_owned)))),
+            pusher: None,
+        })
+    };
+    let mut alices = signed_by(Ok("alice.example.global"));
+    let yes = alices
+        .push(path, Some("t0ken"), false, verify("alice.example.global"))
+        .await;
+    assert_eq!(
+        yes.body,
+        json!({ "ok": true, "identity": "alice.example.global" })
+    );
+    let not_canonical = alices
+        .push(path, Some("t0ken"), false, verify("Alice.example.global"))
+        .await;
+    assert_eq!(
+        not_canonical.body,
+        json!({ "ok": false, "status": "identity-not-canonical" })
+    );
+    let mismatch = signed_by(Ok("bob.example.global"))
+        .push(path, Some("t0ken"), false, verify("alice.example.global"))
+        .await;
+    assert_eq!(
+        mismatch.body,
+        json!({ "ok": false, "status": "identity-mismatch" })
+    );
+    let not_bound = signed_by(Ok("bob.example.global"))
+        .push(path, Some("t0ken"), false, verify("bob.example.global"))
+        .await;
+    assert_eq!(
+        not_bound.body,
+        json!({ "ok": false, "status": "not-bound" })
+    );
+    let refused = signed_by(Err(VerifyFailure::Refused("bad signature".to_owned())))
+        .push(path, Some("t0ken"), false, verify("alice.example.global"))
+        .await;
+    assert_eq!(
+        refused.body,
+        json!({ "ok": false, "status": "signature-refused" })
+    );
+    let unavailable = signed_by(Err(VerifyFailure::Unavailable("no chain".to_owned())))
+        .push(path, Some("t0ken"), false, verify("alice.example.global"))
+        .await;
+    assert_eq!(unavailable.status, StatusCode::SERVICE_UNAVAILABLE);
+
+    // What is not a request of either kind is a 400, never a yes.
+    for body in [
+        json!({ "listener": "arnacon", "recheck": true, "received_at": 1 }),
+        json!({ "listener": "arnacon", "from": "alice.example.global", "received_at": 1 }),
+        json!({ "nothing": true }),
+    ] {
+        let unreadable = alices.push(path, Some("t0ken"), false, body).await;
+        assert_eq!(unreadable.status, StatusCode::BAD_REQUEST);
+    }
+
+    // A disabled organisation's identity may not call: the recheck closes its channel.
+    let id = organisation_id(&mut operator, "office.test").await;
+    let disabled = operator
+        .post(&format!("/api/v1/operator/organisations/{id}/disable"))
+        .await;
+    assert_eq!(disabled.status, StatusCode::OK, "{}", disabled.body);
+    let after = alices
+        .push(path, Some("t0ken"), false, recheck("alice.example.global"))
+        .await;
+    assert_eq!(
+        after.body,
+        json!({ "ok": false, "status": "organisation-disabled", "close": true })
+    );
+    let verified = alices
+        .push(path, Some("t0ken"), false, verify("alice.example.global"))
+        .await;
+    assert_eq!(
+        verified.body,
+        json!({ "ok": false, "status": "organisation-disabled" })
+    );
+}
+
+/// **siphon-sip's Arnacon wake webhook pushes only to an identity bound in an enabled organisation, and fails
+/// closed**: with no pusher configured a bound identity's wake is `wake-unavailable` (480 Wake Failed in
+/// siphon-sip), an unbound one's `no-device`; with one, each of its answers reaches siphon-sip in siphon-sip's
+/// own shape, and a cancel is passed on whatever the binding is now.
+#[tokio::test]
+async fn the_arnacon_wake_webhook_pushes_to_bound_identities_and_fails_closed() {
+    use siphon_pbx_core::arnacon_wrapper::{Pushed, Wrapper};
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_, plain_office) = onboard(&test).await;
+    let mut office = plain_office.as_an_arnacon_endpoint("apps.example.com");
+    let bound = office
+        .json(
+            "PUT",
+            "/api/v1/arnacon/lines/201",
+            json!({ "identity": "alice.example.global" }),
+        )
+        .await;
+    assert_eq!(bound.status, StatusCode::OK, "{}", bound.body);
+    let path = "/internal/arnacon/wake";
+    let wake = |identity: &str| {
+        json!({ "type": "wake", "listener": "arnacon", "identity": identity, "caller": "15550100",
+                "caller_display": "Front Desk", "call_nonce": "00ff", "session_id": "15550100|x",
+                "sdp": "v=0\r\n", "candidates": [], "sent_at": 1, "expires_at": 2 })
+    };
+    let cancel = json!({ "type": "cancel", "listener": "arnacon", "identity": "alice.example.global",
+                         "call_nonce": "00ff", "reason": "answered-elsewhere" });
+    let mut server = office.with_registration_token("t0ken");
+
+    let refused = server
+        .push(path, None, false, wake("alice.example.global"))
+        .await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+    let unavailable = server
+        .push(path, Some("t0ken"), false, wake("alice.example.global"))
+        .await;
+    assert_eq!(unavailable.status, StatusCode::OK, "{}", unavailable.body);
+    assert_eq!(
+        unavailable.body,
+        json!({ "ok": false, "status": "wake-unavailable" })
+    );
+    let nobody = server
+        .push(path, Some("t0ken"), false, wake("bob.example.global"))
+        .await;
+    assert_eq!(nobody.body, json!({ "ok": false, "status": "no-device" }));
+    let nothing_to_stop = server
+        .push(path, Some("t0ken"), false, cancel.clone())
+        .await;
+    assert_eq!(nothing_to_stop.body, json!({ "ok": true }));
+
+    let pushing = |wakes_answer: Result<Pushed, &str>, cancels_answer: Result<(), &str>| {
+        let pusher = Arc::new(RecordingPusher {
+            wakes_answer: wakes_answer.map_err(str::to_owned),
+            cancels_answer: cancels_answer.map_err(str::to_owned),
+            seen: std::sync::Mutex::default(),
+        });
+        let app = server.with_arnacon_wrapper(Wrapper {
+            verifier: None,
+            pusher: Some(pusher.clone()),
+        });
+        (app, pusher)
+    };
+    let (mut two, pusher) = pushing(Ok(Pushed::Devices(2)), Ok(()));
+    let pushed = two
+        .push(path, Some("t0ken"), false, wake("alice.example.global"))
+        .await;
+    assert_eq!(pushed.body, json!({ "ok": true, "pushed": 2 }));
+    // The unbound identity is not pushed to at all: the control for the push above.
+    let unbound = two
+        .push(path, Some("t0ken"), false, wake("bob.example.global"))
+        .await;
+    assert_eq!(unbound.body, json!({ "ok": false, "status": "no-device" }));
+    let cancelled = two.push(path, Some("t0ken"), false, cancel.clone()).await;
+    assert_eq!(cancelled.body, json!({ "ok": true }));
+    assert_eq!(
+        pusher.seen.lock().unwrap().clone(),
+        ["wake 00ff", "cancel answered-elsewhere"]
+    );
+
+    let (mut none, _) = pushing(Ok(Pushed::NoDevice), Ok(()));
+    let no_device = none
+        .push(path, Some("t0ken"), false, wake("alice.example.global"))
+        .await;
+    assert_eq!(
+        no_device.body,
+        json!({ "ok": false, "status": "no-device" })
+    );
+    let (mut failing, _) = pushing(Err("the push service refused"), Err("down"));
+    let failed = failing
+        .push(path, Some("t0ken"), false, wake("alice.example.global"))
+        .await;
+    assert_eq!(failed.body, json!({ "ok": false, "status": "wake-failed" }));
+    let cancel_failed = failing.push(path, Some("t0ken"), false, cancel).await;
+    assert_eq!(cancel_failed.status, StatusCode::BAD_GATEWAY);
+
+    let unknown = server
+        .push(
+            path,
+            Some("t0ken"),
+            false,
+            json!({ "type": "ring", "listener": "arnacon" }),
+        )
+        .await;
+    assert_eq!(unknown.status, StatusCode::BAD_REQUEST);
+}
+
 /// What `GET /arnacon` and `GET /operator/arnacon` answer is pinned to `web/src/api/arnacon.fixture.json`,
 /// which the web app's tests read. Regenerate with SIPHON_PBX_WRITE_FIXTURES=1.
 #[tokio::test]

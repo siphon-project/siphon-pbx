@@ -1529,6 +1529,15 @@ pub async fn delete(
             forwarded_from.join(", ")
         )));
     }
+    // Its Arnacon line goes with it (the cascade), so the identity is read and recorded first.
+    crate::credential_changes::record(
+        &transaction,
+        crate::credential_changes::Change::AppIdentityOfExtension {
+            tenant,
+            number: number.as_str(),
+        },
+    )
+    .await?;
     let deleted = transaction
         .execute(
             "DELETE FROM extensions WHERE tenant_id = $1::text::uuid AND number = $2",

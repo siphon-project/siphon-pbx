@@ -1504,6 +1504,8 @@ async fn serve(
         originate,
         teams: Arc::new(config.teams.clone()),
         arnacon: Arc::new(config.arnacon.clone()),
+        // No verifier and no pusher yet: /internal/arnacon/* fails closed until they land.
+        arnacon_wrapper: Arc::default(),
         node: registration.node.clone(),
         trunk_ownership,
         retention_fallbacks: siphon_pbx_core::retention::Fallbacks {

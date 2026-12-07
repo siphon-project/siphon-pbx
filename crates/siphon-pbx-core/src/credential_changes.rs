@@ -29,6 +29,20 @@
 //!
 //! An extension's number never changes (there is no such write), and disabling an organisation leaves
 //! the view as it was, so neither records anything.
+//!
+//! # Arnacon app identities ride the same generation
+//!
+//! An app session is not a credential, but it outlives what allowed it in the same way: siphon-sip keeps it
+//! up until its own lifetime runs out, asking siphon-pbx again only before a call. So the writes that take an
+//! identity's binding away record it here as well (`app_identity_changes`, migration 0148), under the same
+//! generation, and each node asks its own siphon-sip to end its sessions:
+//!
+//! * a line taken away ([`crate::arnacon::unbind`]) or replaced by another identity
+//!   ([`crate::arnacon::bind`]): [`Change::AppIdentity`];
+//! * an extension deleted, its line with it ([`crate::extensions::delete`]): [`Change::AppIdentityOfExtension`],
+//!   recorded before the delete, since the line goes with it;
+//! * an organisation disabled ([`crate::tenants::disable`]) or deleted ([`crate::tenants::delete`]):
+//!   [`Change::AppIdentitiesOfOrganisation`]. Enabling it again ends nothing and records nothing.
 
 use std::time::Duration;
 
@@ -55,6 +69,16 @@ pub enum Change<'a> {
     },
     /// Every credential in one realm.
     Realm(&'a str),
+    /// One Arnacon app identity is no longer bound, so every node ends the app sessions of it.
+    AppIdentity(&'a str),
+    /// The app identity one extension is bound to, if it has one: read now, so it is recorded before a
+    /// delete the line goes with.
+    AppIdentityOfExtension {
+        tenant: &'a TenantId,
+        number: &'a str,
+    },
+    /// Every app identity bound to one of the organisation's extensions, read now for the same reason.
+    AppIdentitiesOfOrganisation(&'a TenantId),
 }
 
 /// One recorded change: a user of a realm, or the whole realm.
@@ -79,6 +103,9 @@ pub struct Pending {
     pub complete: bool,
     /// The changes after the generation asked about, oldest first.
     pub changes: Vec<Changed>,
+    /// The app identities withdrawn after the generation asked about, oldest first, each once. Like
+    /// [`Pending::changes`], only every one of them when [`Pending::complete`] is true.
+    pub app_identities: Vec<String>,
 }
 
 /// Record `change` in `transaction`, which the caller commits with the write it describes.
@@ -104,6 +131,56 @@ pub(crate) async fn record(transaction: &impl GenericClient, change: Change<'_>)
                      INSERT INTO credential_changes (generation, realm, username)
                      SELECT bumped.generation, $1, NULL FROM bumped",
                     &[&realm],
+                )
+                .await?;
+        }
+        Change::AppIdentity(identity) => {
+            transaction
+                .execute(
+                    "WITH bumped AS (
+                         UPDATE credential_generation SET generation = generation + 1
+                         RETURNING generation
+                     )
+                     INSERT INTO app_identity_changes (generation, identity)
+                     SELECT bumped.generation, $1 FROM bumped",
+                    &[&identity],
+                )
+                .await?;
+        }
+        // These two bump the generation only when there is an identity to record: an extension or an
+        // organisation with no Arnacon line withdraws nothing, and takes no lock for it.
+        Change::AppIdentityOfExtension { tenant, number } => {
+            transaction
+                .execute(
+                    "WITH withdrawn AS (
+                         SELECT identity FROM arnacon_lines
+                         WHERE tenant_id = $1::text::uuid AND extension_number = $2
+                     ),
+                     bumped AS (
+                         UPDATE credential_generation SET generation = generation + 1
+                         WHERE EXISTS (SELECT 1 FROM withdrawn)
+                         RETURNING generation
+                     )
+                     INSERT INTO app_identity_changes (generation, identity)
+                     SELECT bumped.generation, withdrawn.identity FROM bumped CROSS JOIN withdrawn",
+                    &[&tenant.as_str(), &number],
+                )
+                .await?;
+        }
+        Change::AppIdentitiesOfOrganisation(tenant) => {
+            transaction
+                .execute(
+                    "WITH withdrawn AS (
+                         SELECT identity FROM arnacon_lines WHERE tenant_id = $1::text::uuid
+                     ),
+                     bumped AS (
+                         UPDATE credential_generation SET generation = generation + 1
+                         WHERE EXISTS (SELECT 1 FROM withdrawn)
+                         RETURNING generation
+                     )
+                     INSERT INTO app_identity_changes (generation, identity)
+                     SELECT bumped.generation, withdrawn.identity FROM bumped CROSS JOIN withdrawn",
+                    &[&tenant.as_str()],
                 )
                 .await?;
         }
@@ -160,6 +237,7 @@ pub async fn since(database: &Database, after: Option<i64>) -> Result<Pending> {
             generation,
             complete: false,
             changes: Vec::new(),
+            app_identities: Vec::new(),
         });
     };
     let changes = transaction
@@ -177,15 +255,32 @@ pub async fn since(database: &Database, after: Option<i64>) -> Result<Pending> {
             drops_registration: row.get(2),
         })
         .collect();
+    let mut app_identities: Vec<String> = Vec::new();
+    for row in transaction
+        .query(
+            "SELECT identity FROM app_identity_changes
+             WHERE generation > $1 AND generation <= $2
+             ORDER BY generation, identity",
+            &[&after, &generation],
+        )
+        .await?
+    {
+        let identity: String = row.get(0);
+        if !app_identities.contains(&identity) {
+            app_identities.push(identity);
+        }
+    }
     transaction.commit().await?;
     Ok(Pending {
         generation,
         complete: after >= pruned_through,
         changes,
+        app_identities,
     })
 }
 
-/// Delete changes older than `older_than`, and say how far that went. Returns how many were deleted.
+/// Delete changes older than `older_than`, credentials and app identities alike, and say how far that went.
+/// Returns how many were deleted.
 ///
 /// Any node may run it, and two at once only delete the same rows.
 pub async fn prune(database: &Database, older_than: Duration) -> Result<u64> {
@@ -198,7 +293,15 @@ pub async fn prune(database: &Database, older_than: Duration) -> Result<u64> {
                  WHERE changed_at < now() - make_interval(secs => $1::bigint::double precision)
                  RETURNING generation
              ),
-             reach AS (SELECT count(*) AS deleted, max(generation) AS through FROM gone),
+             gone_identities AS (
+                 DELETE FROM app_identity_changes
+                 WHERE changed_at < now() - make_interval(secs => $1::bigint::double precision)
+                 RETURNING generation
+             ),
+             every_gone AS (
+                 SELECT generation FROM gone UNION ALL SELECT generation FROM gone_identities
+             ),
+             reach AS (SELECT count(*) AS deleted, max(generation) AS through FROM every_gone),
              noted AS (
                  UPDATE credential_generation
                  SET pruned_through = GREATEST(pruned_through, (SELECT through FROM reach))

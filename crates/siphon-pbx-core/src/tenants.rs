@@ -879,6 +879,15 @@ async fn switch(
             &[&id.as_str(), &disable],
         )
         .await?;
+    // A disabled organisation's Arnacon lines may place no call, and their app sessions end on every node.
+    // Enabling it again lets the apps connect again; nothing is recorded for that.
+    if disable {
+        crate::credential_changes::record(
+            &transaction,
+            crate::credential_changes::Change::AppIdentitiesOfOrganisation(id),
+        )
+        .await?;
+    }
     let action = if disable {
         "organisation.disabled"
     } else {
@@ -1010,6 +1019,13 @@ pub async fn delete(
             &[&id.as_str()],
         )
         .await?;
+    // Its Arnacon lines go with it (the cascade), so their identities are read and recorded first. Disabling
+    // it recorded them already; a session that came up since, which the recheck refuses a call to, still ends.
+    crate::credential_changes::record(
+        &transaction,
+        crate::credential_changes::Change::AppIdentitiesOfOrganisation(id),
+    )
+    .await?;
     transaction
         .execute(
             "DELETE FROM tenants WHERE id = $1::text::uuid",
