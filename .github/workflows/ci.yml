@@ -65,13 +65,13 @@ jobs:
           allowlist='
           crates/siphon-pbx-control/src/actor.rs 9250 # the per-call actor and the execution of its commands (+1: a call out goes to the proxy of its trunk when it has one; +15: the web-call routing and the brief and record facts it carries; +105: the two translation call inputs and their arms, the split applied at each bridge, at the answer of a connecting dial and after a transfer, and the dispatch of the Translate action; +20: the arm that takes a request to switch translation from the registry mailbox and the flag that holds a split back until a bridging dial has bridged; the rest is in actor/translation.rs; +3: the call giving back its translation slot and counting its translated seconds as it ends; +58: the party and status siphon-sip names on a call end, carried to the record and to a placed call; +307: the call id given at the start and its link, the call direction, and the blind transfer leg with its two reports; +37: the trunk a call out left through, noted where each carrier leg is placed)
           crates/siphon-pbx-flow/src/executor.rs 5117 # the flow executor, one function per block kind (+20: a dial out over every outbound trunk and its no-route arm)
-          crates/siphon-pbx-core/src/siphon_sip.rs 3232 # renders siphon-sip configuration, one section per feature (+24: the TLS hop advertising the public port; +2: the public TLS port shared with the capture; +25: the registrar ceiling on a registration interval, its setting and the refusal below the floor)
+          crates/siphon-pbx-core/src/siphon_sip.rs 3264 # renders siphon-sip configuration, one section per feature (+24: the TLS hop advertising the public port; +2: the public TLS port shared with the capture; +25: the registrar ceiling on a registration interval, its setting and the refusal below the floor; +32: the opt-in kernel firewall block, its setting and its documentation)
           crates/siphon-pbx-control/src/resolve.rs 2529 # grew by accretion; split pending (+8: the proxy of a trunk as the control plane hop of a route; +20: the release of a refused reattached web call token, its trait method and implementation; +11: the spending process on the web-call method; +74: the stranger gate over WebSocket, the gate every call passes, now shared with web calls, and their two trait methods; the rest is in resolve/web_calls.rs; +30: the catch-all taking an unsettled owner only for the organisations own numbers; +2: a trunk route identified by its registration number when it has one; +11: a catch-all routed by the owner of the dialled number among the organisations at the address of a shared carrier)
           crates/siphon-pbx-core/src/voice_bots.rs 2553 # grew by accretion; split pending (+206: the operator by-name write with its authority and one-bot rule)
           crates/siphon-pbx-core/src/config.rs 2134 # one field per setting (+14: the TLS listen setting the capture reads; +11: the turn section field, wiring and variables; the rest is in turn_config.rs)
           crates/siphon-pbx-control/src/live.rs 2037 # grew by accretion; split pending (+6: a web call takes the media profiles of a registered browser; +45: the two split verbs, its two events and the completed transfer event, with their tests; +5: the recording client address kept on a SIPREC channel; +4: the list of organisations a SIPREC session was taken for; +43: the one reading of a call end event, with its status and the party that sent the BYE; +10: the failed replacement event; +16: a dial the caller hung up on reaches no port)
           crates/siphon-pbx-core/src/trunks.rs 2018 # grew by accretion (+25 for the lease hold served to siphon-sip, #417; +24 for the outbound proxy of a trunk, read, written and served; +46 for the registration number of a trunk: its setting, column, address of record, secrets guard and the SQL that matches it; its validation is in registration_user.rs; +26: the owner of an address carrying whether every named host was settled; +32: every organisation at an address, for a carrier two organisations share); split pending (+19: the prefix and family of a source network, and only exempt networks rendered as trusted)
-          crates/siphon-pbx/src/main.rs 1913 # grew by accretion; split pending (+4: the TLS hop handed to the capture collector; +6: the trunk refresh held until the HTTP listener is bound; +13: the periodic web-call reconcile task, which lives in web_call_sweep.rs, and the instance id the live-call registry carries; +1: the TURN switch handed to the proxy; +8: TURN startup wiring; +5: the web-call restart reconcile and sweep, which live in web_call_sweep.rs; +3: the translation session store wired into the call actors; +1: the live-call counters it meters translated seconds on; +8: the CDR freeze worker spawned and stopped; +41: the CDR delivery worker spawned and stopped, woken by the freeze worker, and the cdr-delivery apply command; +13: refusing a registration token with no internal listener)
+          crates/siphon-pbx/src/main.rs 1921 # grew by accretion; split pending (+4: the TLS hop handed to the capture collector; +6: the trunk refresh held until the HTTP listener is bound; +13: the periodic web-call reconcile task, which lives in web_call_sweep.rs, and the instance id the live-call registry carries; +1: the TURN switch handed to the proxy; +8: TURN startup wiring; +5: the web-call restart reconcile and sweep, which live in web_call_sweep.rs; +3: the translation session store wired into the call actors; +1: the live-call counters it meters translated seconds on; +8: the CDR freeze worker spawned and stopped; +41: the CDR delivery worker spawned and stopped, woken by the freeze worker, and the cdr-delivery apply command; +13: refusing a registration token with no internal listener; +8: the kernel firewall choice read and refused when it is neither on nor off)
           crates/siphon-pbx-core/src/identity_providers.rs 1799 # grew by accretion; split pending
           crates/siphon-pbx-flow/src/validate.rs 1796 # one rule per block kind (+23: a dial out over every outbound trunk, its two issue codes and rule)
           crates/siphon-pbx-flow/src/model.rs 1785 # the flow graph model, one type per block (+6: the every outbound trunk field of a dial out)
@@ -541,6 +541,40 @@ jobs:
         if: always()
         run: deploy/e2e/teardown.sh siphon-pbx-ims-e2e-${{ github.run_id }}-${{ github.run_attempt }}
 
+  # The kernel firewall layer (docker-compose.kernel-firewall.yml): a scanner is banned, the ban reaches
+  # nf_tables, and the kernel drops the banned source while a trusted one and a bystander connect. Its own
+  # job because it needs the layer and nft on the runner, which no other job does. The rule lands in the
+  # stack's own network namespace, never the runner's, and the script refuses to run nft anywhere else:
+  # deploy/e2e/kernel_firewall.sh says why the host-namespace shape is left out.
+  kernel-firewall:
+    name: kernel firewall (nf_tables in the stack namespace)
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
+    timeout-minutes: 30
+    needs: image
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: siphon-pbx-image
+      - name: load the image
+        run: gunzip --stdout siphon-pbx-image.tar.gz | docker load
+      # nft reads the sets and lifts a ban from outside the stack, which has no such binary. Installed only
+      # when not already runnable.
+      - name: nft
+        run: |
+          if ! nft --version >/dev/null 2>&1; then
+            sudo -n apt-get update
+            sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends nftables
+          fi
+          nft --version
+      - run: deploy/e2e/kernel_firewall.sh
+        env:
+          SIPHON_PBX_E2E_PREBUILT_IMAGE: siphon-pbx:ci-${{ github.run_id }}-${{ github.run_attempt }}
+          SIPHON_PBX_E2E_PROJECT: siphon-pbx-kernel-firewall-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: tear the stack down
+        if: always()
+        run: deploy/e2e/teardown.sh siphon-pbx-kernel-firewall-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+
   # HTTPS in front of the telephony stack: Caddy from its digest-pinned official image, issuing from
   # its own authority through the gate siphon-pbx answers, so a certificate goes only to a name
   # siphon-pbx serves. The script asserts the handshakes, the cookies and the redirect.
@@ -830,6 +864,7 @@ jobs:
         cluster-valkey,
         teams,
         ims,
+        kernel-firewall,
         tls,
         tls-turns,
         tls-turns-acme,
