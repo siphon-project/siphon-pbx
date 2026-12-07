@@ -197,15 +197,16 @@ nothing makes them. Three settings change that, in the environment or in the YAM
 - `SIPHON_PBX_REQUIRE_SECOND_FACTOR_OPERATORS=true` requires one of every operator.
 - `SIPHON_PBX_REQUIRE_SECOND_FACTOR_ORGANISATIONS=true` requires one of every user of every organisation. No
   organisation can turn that off. Without it, an organisation's administrator can still require it of their
-  own organisation in Settings, and turn it off again.
+  own organisation in Settings (Two-step sign-in), and turn it off again; the users page shows who has a
+  factor.
 - `SIPHON_PBX_SECOND_FACTOR_GRACE_DAYS` (default 14, 0 allowed) is how long an account has to set one up.
 
 **What happens.** An account that has a factor is not affected. One that has none keeps working for the grace,
-and the console shows the date. The grace runs from the latest of when the account was made, when the switch
+and the console shows a notice with the date, which can be dismissed for the session. The grace runs from the latest of when the account was made, when the switch
 was turned on and when its organisation turned the requirement on, so turning the switch on never locks
 anybody out the same minute (unless the grace is 0). After that, the account's session is restricted to
 setting a factor up and signing out: every other request answers 403 `second_factor_enrolment_required`, and
-the console shows the enrolment screen. The restriction is decided with every request, so turning a switch on
+the console shows an enrolment screen with the authenticator app, a passkey and sign out, and nothing else. The restriction is decided with every request, so turning a switch on
 reaches sessions already open, and enrolling lifts it on the very next request with no new sign-in. Turning
 a switch off and on again starts the grace again.
 

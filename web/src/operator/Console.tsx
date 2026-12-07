@@ -2,10 +2,11 @@
 // captured, the operators who run it and the tokens programs act as them with, the mail server it sends through, the voice bot it provides every
 // organisation, its brand, its security settings, and the system itself.
 
-import { type ReactNode, useEffect } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import { api } from "../api/client";
-import type { Operator } from "../api/types";
+import type { Operator, SecondFactorRequirement } from "../api/types";
 import { Brand } from "../components/Brand";
+import { GraceBanner } from "../components/GraceBanner";
 import type { Locale } from "../i18n";
 import { Icon, type IconName } from "../components/Icon";
 import { AccountContext } from "../components/Page";
@@ -51,7 +52,9 @@ const SECTIONS: { to: string; label: string; icon: IconName }[] = [
 export function Console({
   operator,
   locale,
+  requirement,
   onLocale,
+  onSessionChanged,
   release,
   onSignedOut,
 }: {
@@ -59,10 +62,15 @@ export function Console({
   /** The language the operator chose, or null for their browser's. */
   locale: Locale | null;
   onLocale: (locale: Locale | null) => void;
+  /** Whether a second factor is owed, and until when. */
+  requirement: SecondFactorRequirement;
+  /** The session's standing may have changed (a second factor was set up): read it again. */
+  onSessionChanged: () => void;
   release: string;
   onSignedOut: () => void;
 }) {
   const { path } = useLocation();
+  const [graceDismissed, setGraceDismissed] = useState(false);
 
   useEffect(() => {
     if (!SECTIONS.some((section) => path.startsWith(section.to))) navigate("/organisations", { replace: true });
@@ -121,6 +129,14 @@ export function Console({
         </div>
       </aside>
       <div className="content">
+        {graceDismissed ? null : (
+          <GraceBanner
+            requirement={requirement}
+            secondFactor={api.operator.secondFactor}
+            onDismiss={() => setGraceDismissed(true)}
+            onChanged={onSessionChanged}
+          />
+        )}
         <AccountContext.Provider value={account}>{page}</AccountContext.Provider>
       </div>
     </div>

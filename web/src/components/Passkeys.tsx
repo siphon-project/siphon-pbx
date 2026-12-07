@@ -15,6 +15,7 @@ import {
   passkeyUse,
 } from "../passkeys";
 import { passwordProblem } from "../secondFactor";
+import { factorRefusal } from "../secondFactorStanding";
 import { Field } from "./Fields";
 import { Icon } from "./Icon";
 import { Modal } from "./Modal";
@@ -46,7 +47,9 @@ function Unavailable({ reason }: { reason: string | null }) {
   ) : null;
 }
 
-export function Passkeys({ passkeys, onClose }: { passkeys: PasskeysApi; onClose: () => void }) {
+/** `enrolling`: the session may only add a passkey (a required second factor is missing), so renaming and
+ *  deleting, which it is refused, are not offered. */
+export function Passkeys({ passkeys, onClose, enrolling = false }: { passkeys: PasskeysApi; onClose: () => void; enrolling?: boolean }) {
   const [view, setView] = useState<View>({ view: "loading" });
   const unavailable = passkeysUnavailable(window);
 
@@ -94,14 +97,16 @@ export function Passkeys({ passkeys, onClose }: { passkeys: PasskeysApi; onClose
                       </span>
                       {standing ? <span style={{ color: "var(--warn)", fontSize: 12.5 }}>{standing}</span> : null}
                     </span>
-                    <span className="row" style={{ gap: 6 }}>
-                      <button className="btn small" type="button" onClick={() => setView({ view: "rename", passkey })}>
-                        Rename
-                      </button>
-                      <button className="btn small danger" type="button" onClick={() => setView({ view: "delete", passkey })}>
-                        Delete
-                      </button>
-                    </span>
+                    {enrolling ? null : (
+                      <span className="row" style={{ gap: 6 }}>
+                        <button className="btn small" type="button" onClick={() => setView({ view: "rename", passkey })}>
+                          Rename
+                        </button>
+                        <button className="btn small danger" type="button" onClick={() => setView({ view: "delete", passkey })}>
+                          Delete
+                        </button>
+                      </span>
+                    )}
                   </li>
                 );
               })}
@@ -262,8 +267,9 @@ function Delete({ passkeys, passkey, onDone }: { passkeys: PasskeysApi; passkey:
       toast("Passkey deleted");
       onDone();
     } catch (failure) {
-      // A wrong password (403) is said here, and what was typed stays for another try.
-      setError(passkeyFailure(failure));
+      // A wrong password (403) is said here, and what was typed stays for another try. So is the refusal to
+      // delete the last passkey while a second factor is required (409).
+      setError(factorRefusal(failure) ?? passkeyFailure(failure));
       setBusy(false);
     }
   };

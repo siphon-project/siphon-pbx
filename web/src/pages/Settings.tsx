@@ -18,6 +18,7 @@ import { Field } from "../components/Fields";
 import { IdentityProviderCard } from "../components/IdentityProviderCard";
 import { Icon } from "../components/Icon";
 import { MailServer } from "../components/MailServer";
+import { SecondFactorPolicyCard } from "../components/SecondFactorPolicyCard";
 import { RetentionCard } from "../components/RetentionCard";
 import { Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
@@ -99,6 +100,8 @@ export function Settings({ me, onDefaultLocale }: { me: Me; onDefaultLocale: (lo
             {access.administrator ? <AccessCard /> : null}
 
             {access.administrator ? <IdentityProviderCard /> : null}
+
+            {access.administrator ? <SecondFactorPolicyCard /> : null}
 
             <OwnWebOrigins />
 

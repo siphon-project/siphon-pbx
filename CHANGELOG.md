@@ -29,8 +29,10 @@ All notable changes to siphon-pbx are documented here. The format follows
   switch reaches sessions already open and enrolling lifts it at once. A passkey counts, a sign-in through the
   organisation's identity provider is exempt, and API tokens, operator tokens and SIP are not touched. An
   account cannot turn off its last factor while one is required. `siphon-pbx operator reset-second-factor`
-  recovers an account that lost its device, and the users list shows who has enrolled. Nothing changes until a
-  switch is turned on. Migration 143 is expanding.
+  recovers an account that lost its device, and the users list shows who has enrolled. In the console, an account
+  in its grace sees a notice with the deadline, one past it gets a screen that only enrols (an authenticator app or
+  a passkey) or signs out, and an administrator turns the organisation's requirement on in Settings. Nothing
+  changes until a switch is turned on. Migration 143 is expanding.
 - **The TLS proxy no longer serves siphon-pbx's `/internal` routes.** They are siphon-sip's (trunk registrations
   with their credentials, carrier gateways, message-waiting and dialog-state lookups), which it asks on the
   telephony address, but they also answered on 443 through the proxy, behind only the shared token. The proxy now

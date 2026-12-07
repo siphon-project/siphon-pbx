@@ -3,19 +3,21 @@
 // organisation's hostname (its invite or an invite to join it, then sign-in, then the app), or neither.
 // What the app offers inside an organisation depends on the signed-in user's role (nav.ts).
 
-import { type ReactNode, useCallback, useEffect, useState } from "react";
-import { ApiError, api, whenUnauthorized } from "./api/client";
-import type { Me, Operator, SignInMethods } from "./api/types";
+import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { ApiError, api, whenEnrolmentRequired, whenUnauthorized } from "./api/client";
+import type { Me, Operator, OperatorMe, SecondFactorRequirement, SignInMethods } from "./api/types";
 import { startFor } from "./boot";
 import { setBrand, useBrand } from "./brand";
 import { Brand } from "./components/Brand";
+import { EnrolmentRequired } from "./components/EnrolmentRequired";
+import { GraceBanner } from "./components/GraceBanner";
 import { Icon } from "./components/Icon";
 import { LiveStatus } from "./components/LiveStatus";
 import { MissingDiallingPlan } from "./components/MissingDiallingPlan";
 import { HelpLinks } from "./components/HelpLinks";
 import { AccountContext } from "./components/Page";
 import { type Account, endSession } from "./components/SignedIn";
-import { Toasts } from "./components/Toasts";
+import { Toasts, toastError } from "./components/Toasts";
 import { ViewBanner } from "./components/ViewBanner";
 import { allowDirectory, clearDirectory, useDirectory } from "./directory";
 import { type Locale, browserLanguages, resolveLocale, setLocale, useLocale } from "./i18n";
@@ -58,6 +60,7 @@ import { You } from "./pages/You";
 import { Link, match, navigate, useLocation } from "./router";
 import { oidcReturn } from "./oidc";
 import { isSecondFactorAsked } from "./secondFactor";
+import { graceNotice, mustEnrol } from "./secondFactorStanding";
 import { setViewing } from "./view";
 
 type Boot =
@@ -69,7 +72,11 @@ type Boot =
   | { state: "operator-setup"; code: string }
   | { state: "operator-signed-out" }
   | { state: "operator-join"; token: string }
-  | { state: "operator"; operator: Operator; locale: Locale | null }
+  | { state: "operator"; operator: Operator; locale: Locale | null; requirement: SecondFactorRequirement }
+  // A session whose second factor is required and missing, with its time up: the server refuses it everything
+  // but enrolling, so these render the enrolment screen and nothing that loads data.
+  | { state: "enrolment-operator"; operator: Operator; locale: Locale | null }
+  | { state: "enrolment-user"; me: Me }
   | { state: "invite"; token: string }
   | { state: "join"; token: string }
   | { state: "signed-out" }
@@ -82,8 +89,18 @@ function localeOf(boot: Boot): Locale {
   if (boot.state === "signed-in") {
     return resolveLocale({ choice: boot.me.locale, organisationDefault: boot.me.default_locale, browser });
   }
-  if (boot.state === "operator") return resolveLocale({ choice: boot.locale, browser });
+  if (boot.state === "enrolment-user") {
+    return resolveLocale({ choice: boot.me.locale, organisationDefault: boot.me.default_locale, browser });
+  }
+  if (boot.state === "operator" || boot.state === "enrolment-operator") return resolveLocale({ choice: boot.locale, browser });
   return resolveLocale({ browser });
+}
+
+/** Where an operator's session leads: the console, or the enrolment screen while a second factor is owed. */
+export function operatorBoot(answer: OperatorMe): Boot {
+  return mustEnrol(answer.second_factor)
+    ? { state: "enrolment-operator", operator: answer.operator, locale: answer.locale }
+    : { state: "operator", operator: answer.operator, locale: answer.locale, requirement: answer.second_factor };
 }
 
 /** Who a session probe finds signed in, or null when there is no valid session. */
@@ -143,6 +160,11 @@ export function App() {
   /** Into the organisation's app as `me`. Whether the directory may load is settled here, before any page
    *  that reads it renders: a member's would only be refused. */
   const enter = useCallback((me: Me) => {
+    // Nothing of the app may start for a session that can only enrol: its first calls would all be refused.
+    if (mustEnrol(me.user?.second_factor)) {
+      setBoot({ state: "enrolment-user", me });
+      return;
+    }
     const access = accessOf(me);
     setAccess(access);
     allowDirectory(directorySource(me), listedParts(access));
@@ -199,7 +221,7 @@ export function App() {
         }
         case "operator": {
           const signedIn = await signedInAs(api.operator.me);
-          setBoot(signedIn ? { state: "operator", operator: signedIn.operator, locale: signedIn.locale } : { state: "operator-signed-out" });
+          setBoot(signedIn ? operatorBoot(signedIn) : { state: "operator-signed-out" });
           break;
         }
         case "organisation": {
@@ -218,10 +240,33 @@ export function App() {
     whenUnauthorized(() => {
       clearDirectory();
       setAccess(EVERYTHING);
-      setBoot((current): Boot => (current.state === "operator" ? { state: "operator-signed-out" } : { state: "signed-out" }));
+      setBoot((current): Boot =>
+        current.state === "operator" || current.state === "enrolment-operator" ? { state: "operator-signed-out" } : { state: "signed-out" },
+      );
     });
     void start();
   }, [start]);
+
+  // The session as the server has it now: after enrolling a factor, which lets an account in, and when a
+  // requirement came in while the app was open, which sends it to the enrolment screen.
+  const bootRef = useRef(boot);
+  bootRef.current = boot;
+  const refresh = useCallback(async () => {
+    const current = bootRef.current;
+    try {
+      if (current.state === "operator" || current.state === "enrolment-operator") setBoot(operatorBoot(await api.operator.me()));
+      else if (current.state === "signed-in" || current.state === "enrolment-user") enter(await api.me());
+    } catch (error) {
+      // A session that ended is the sign-in page's business (whenUnauthorized); anything else is reported.
+      if (!(error instanceof ApiError && error.status === 401)) toastError(error);
+    }
+  }, [enter]);
+  useEffect(() => {
+    whenEnrolmentRequired(() => {
+      const current = bootRef.current.state;
+      if (current === "signed-in" || current === "operator") void refresh();
+    });
+  }, [refresh]);
 
   const signedIn = (me: Me) => {
     enter(me);
@@ -283,7 +328,7 @@ export function App() {
       break;
     case "operator-setup":
       // A new account has chosen no language yet.
-      body = <OperatorSetup code={boot.code} onDone={(operator) => setBoot({ state: "operator", operator, locale: null })} />;
+      body = <OperatorSetup code={boot.code} onDone={() => void api.operator.me().then((answer) => setBoot(operatorBoot(answer)), toastError)} />;
       break;
     case "operator-signed-out":
       body = (
@@ -293,18 +338,12 @@ export function App() {
           signIn={async (email, password) => {
             const answer = await api.operator.signIn(email, password);
             if (isSecondFactorAsked(answer)) return answer.second_factor;
-            setBoot({ state: "operator", operator: answer.operator, locale: answer.locale });
+            setBoot(operatorBoot(answer));
             return null;
           }}
-          completeSignIn={async (pending, step) => {
-            const { operator, locale } = await api.operator.completeSignIn(pending, step);
-            setBoot({ state: "operator", operator, locale });
-          }}
+          completeSignIn={async (pending, step) => setBoot(operatorBoot(await api.operator.completeSignIn(pending, step)))}
           passkeyOptions={api.operator.passkeySignInOptions}
-          signInWithPasskey={async (credential) => {
-            const { operator, locale } = await api.operator.signInWithPasskey(credential);
-            setBoot({ state: "operator", operator, locale });
-          }}
+          signInWithPasskey={async (credential) => setBoot(operatorBoot(await api.operator.signInWithPasskey(credential)))}
         />
       );
       break;
@@ -312,8 +351,8 @@ export function App() {
       body = (
         <OperatorJoin
           token={boot.token}
-          onDone={(operator) => {
-            setBoot({ state: "operator", operator, locale: null });
+          onDone={() => {
+            void api.operator.me().then((answer) => setBoot(operatorBoot(answer)), toastError);
             navigate("/organisations", { replace: true });
           }}
           onSignIn={() => {
@@ -328,9 +367,39 @@ export function App() {
         <Console
           operator={boot.operator}
           locale={boot.locale}
+          requirement={boot.requirement}
           onLocale={(locale) => setBoot((current): Boot => (current.state === "operator" ? { ...current, locale } : current))}
+          onSessionChanged={() => void refresh()}
           release={release}
           onSignedOut={() => setBoot({ state: "operator-signed-out" })}
+        />
+      );
+      break;
+    case "enrolment-operator":
+      body = (
+        <EnrolmentRequired
+          subject="operator"
+          name={boot.operator.name}
+          email={boot.operator.email}
+          secondFactor={api.operator.secondFactor}
+          passkeys={api.operator.passkeys}
+          signOut={api.operator.signOut}
+          onSignedOut={() => setBoot({ state: "operator-signed-out" })}
+          onChecked={refresh}
+        />
+      );
+      break;
+    case "enrolment-user":
+      body = (
+        <EnrolmentRequired
+          subject="organisation"
+          name={boot.me.user?.name ?? ""}
+          email={boot.me.user?.email ?? ""}
+          secondFactor={api.secondFactor}
+          passkeys={api.passkeys}
+          signOut={api.signOut}
+          onSignedOut={() => setBoot({ state: "signed-out" })}
+          onChecked={refresh}
         />
       );
       break;
@@ -349,6 +418,7 @@ export function App() {
           me={boot.me}
           release={release}
           onLanguages={languagesChanged}
+          onSessionChanged={() => void refresh()}
           onSignedOut={() => {
             clearDirectory();
             setAccess(EVERYTHING);
@@ -370,11 +440,14 @@ function Shell({
   me,
   release,
   onLanguages,
+  onSessionChanged,
   onSignedOut,
 }: {
   me: Me;
   release: string;
   onLanguages: (change: Partial<Pick<Me, "locale" | "default_locale">>) => void;
+  /** The session's standing may have changed (a second factor was set up): read it again. */
+  onSessionChanged: () => void;
   onSignedOut: () => void;
 }) {
   const { path } = useLocation();
@@ -383,6 +456,7 @@ function Shell({
   // hooks per component, so one left on the other side of that return would be skipped whenever a flow
   // is open and run again when it closes, which is an error, not a warning: the app blanks.
   const [menuOpen, setMenuOpen] = useState(false);
+  const [graceDismissed, setGraceDismissed] = useState(false);
   const brand = useBrand();
   const viewing = me.view ?? null;
   // An operator acting as the organisation reads as an administrator does (accessOf).
@@ -422,7 +496,25 @@ function Shell({
       }
     : null;
   const leave = () => void endSession(api.signOut, onSignedOut);
-  const banner = viewing ? <ViewBanner viewing={viewing} organisation={me.organisation.name} onLeave={leave} /> : null;
+  const viewBanner = viewing ? <ViewBanner viewing={viewing} organisation={me.organisation.name} onLeave={leave} /> : null;
+  // While a required second factor is still owed but its grace has not run out: never for an operator's view,
+  // which has no account in the organisation.
+  const graceBanner =
+    user && !graceDismissed && graceNotice(user.second_factor) !== null ? (
+      <GraceBanner
+        requirement={user.second_factor}
+        secondFactor={api.secondFactor}
+        onDismiss={() => setGraceDismissed(true)}
+        onChanged={onSessionChanged}
+      />
+    ) : null;
+  const banner =
+    viewBanner || graceBanner ? (
+      <>
+        {viewBanner}
+        {graceBanner}
+      </>
+    ) : null;
 
   // Full screen, without the sidebar, so the editor carries the account in its own top bar.
   const editor = match("/flows/:id", path);

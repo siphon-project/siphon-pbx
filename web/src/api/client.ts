@@ -129,6 +129,7 @@ import type {
   ScheduleRecord,
   ScheduleStatus,
   SecondFactorAsked,
+  SecondFactorPolicy,
   SecondFactorStatus,
   SecondStep,
   SeriesName,
@@ -226,6 +227,13 @@ export function whenUnauthorized(handler: () => void): void {
   onUnauthorized = handler;
 }
 
+/** Whoever wants to know that the session may only enrol a second factor now (a requirement came in while it was
+ *  open): the app shows the enrolment screen. */
+let onEnrolmentRequired: (() => void) | null = null;
+export function whenEnrolmentRequired(handler: () => void): void {
+  onEnrolmentRequired = handler;
+}
+
 interface RequestOptions {
   body?: unknown;
   raw?: Blob;
@@ -267,6 +275,7 @@ async function request<T>(method: string, path: string, options: RequestOptions 
   // Signing in and asking whether anyone is signed in answer 401 as a normal outcome.
   if (response.status === 401 && path !== "/session" && path !== "/operator/session") onUnauthorized?.();
   const code = detail?.code ?? "http";
+  if (response.status === 403 && code === "second_factor_enrolment_required") onEnrolmentRequired?.();
   const message = detail?.message ?? `the request failed (${response.status})`;
   throw new ApiError(
     response.status,
@@ -446,6 +455,12 @@ export const api = {
     diallingPlans: () => get<CountryPlan[]>("/organisation/dialling-plans"),
     /** An administrator's, or a member's whose group grants `settings`: any other member is refused (`section_required`). */
     setDefaultLocale: (locale: Locale | null) => put<LocaleChoice>("/organisation/default-locale", { locale }),
+    /** Whether the organisation's people need a second factor, and the grace they have to set one up. An
+     *  administrator's. Turning it on needs the administrator to have a factor first (409 `enrol_first`), and it
+     *  cannot be turned off while the deployment requires it (409 `second_factor_required`). */
+    secondFactorPolicy: () => get<SecondFactorPolicy>("/organisation/second-factor-policy"),
+    setSecondFactorRequired: (required: boolean) =>
+      put<SecondFactorPolicy>("/organisation/second-factor-policy", { required }),
     outboundFlow: () => get<OutboundFlowState>("/organisation/outbound-flow"),
     setOutboundFlow: (flow_id: string | null) =>
       put<OutboundFlowState>("/organisation/outbound-flow", { flow_id }),
