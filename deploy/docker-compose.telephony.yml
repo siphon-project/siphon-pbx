@@ -292,7 +292,7 @@ services:
 
   siphon-sip:
     logging: *logging
-    image: ghcr.io/siphon-project/siphon-sip:1.22.3@sha256:a1c03f306ee51fbf7826268daea221f552e71a650180b3edf7388e6e7ad3590f
+    image: ghcr.io/siphon-project/siphon-sip:1.22.4@sha256:f3428b7db9f46796ffd83fb5c9f13cfd4841ce42b65fc87ec49fa26880a787e0
     network_mode: "service:telephony-net"
     command: ["--config", "/etc/siphon/pbx/siphon.yaml"]
     environment:
