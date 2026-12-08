@@ -965,8 +965,8 @@ A host name or an address, written as siphon-sip is told to serve it. It switche
 proxy serves HTTPS for the domain and carries it to siphon-sip's app listener. With the `arnacon` layer,
 init-telephony also renders that listener (siphon-sip's `app_clients`, which needs a siphon-sip with upstream
 P34; no release has it yet). An app's sign-in is checked against the chain (`SIPHON_PBX_ARNACON_RPC_URL`, which
-is required with it). **Calls from the app are not routed yet, and every wake is refused** until siphon-pbx can
-push to an app's device. Refused at start together with `SIPHON_PBX_SINGLE_ORGANISATION`.
+is required with it), and a wake runs the identity's push plan from the chain (`SIPHON_PBX_ARNACON_NOTIFIER`).
+**Calls from the app are not routed yet.** Refused at start together with `SIPHON_PBX_SINGLE_ORGANISATION`.
 - Default: unset (off). Layers: base, arnacon. Read by: siphon-pbx, and init-telephony with the arnacon layer.
   On change: siphon-pbx restarts, and siphon-sip re-render (a restart) with the arnacon layer.
 
@@ -976,7 +976,8 @@ The Polygon JSON-RPC endpoint siphon-pbx asks who owns an Arnacon name (an `eth_
 `https://`, or `http://` to a loopback address; a provider's API key often sits in its path, so the URL is never
 logged or echoed. Each owner is believed for 60 seconds. An endpoint that cannot be reached refuses the sign-in
 (siphon-sip answers the app 503), never lets it through. A DID's owner is kept off the chain by Arnacon's own
-mapping service, so a DID cannot sign in yet (`did-unsupported`).
+mapping service, so a DID cannot sign in yet (`did-unsupported`). The same endpoint answers the lookups a wake
+makes: the wallet the identity's push goes to, and the push plan the notifier holds for it.
 - Default: unset. Required when `SIPHON_PBX_ARNACON_DOMAIN` is set, or siphon-pbx refuses to start. Layers: base.
   Read by: siphon-pbx. On change: siphon-pbx restarts.
 
@@ -985,6 +986,19 @@ The address of the NameWrapper contract whose `ownerOf` says who owns an Arnacon
 Polygon, `0xCAb1585C37118d066Bc3AD79919B4CAE5cd42BC2`; set it only to point at another deployment of the
 contract.
 - Default: Arnacon's NameWrapper on Polygon. Layers: base. Read by: siphon-pbx. On change: siphon-pbx restarts.
+
+### `SIPHON_PBX_ARNACON_NOTIFIER`
+The address of the notifier contract a woken app's push plan is read from (`getApplicationTokenPlan`): the steps
+siphon-pbx runs to reach the identity's devices. Unset is the default notifier Arnacon's own server reads every
+plan from, `0xf648a26677aa51e62fFEaE40B2c7C8E26e0f464d` on Polygon.
+- Default: Arnacon's default notifier on Polygon. Layers: base. Read by: siphon-pbx. On change: siphon-pbx
+  restarts.
+
+### `SIPHON_PBX_ARNACON_ENS_REGISTRY`
+The address of the ENS registry a push's wallet is resolved through: the identity's resolver `addr`, else its
+owner. Unset is the registry Arnacon's own server is configured with,
+`0x6e0A65396233B8A29d76cA2DDd87bc5F19A82c36` on Polygon.
+- Default: Arnacon's ENS registry on Polygon. Layers: base. Read by: siphon-pbx. On change: siphon-pbx restarts.
 
 ### `SIPHON_PBX_ARNACON_LISTEN`
 Where siphon-sip's Arnacon app listener binds, as `address:port`. It serves plain HTTP that only the TLS

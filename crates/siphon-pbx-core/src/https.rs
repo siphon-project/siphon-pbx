@@ -303,6 +303,12 @@ impl Request {
         Self::empty("POST", url)
     }
 
+    /// A request with `method` and no body, for a method a caller is handed rather than chooses (an Arnacon
+    /// push plan names its own).
+    pub fn bodiless(method: &'static str, url: &str) -> Result<Self, HttpError> {
+        Self::empty(method, url)
+    }
+
     /// A request with `method` and no body, once `url` has been checked.
     fn empty(method: &'static str, url: &str) -> Result<Self, HttpError> {
         let uri: Uri = url
@@ -352,6 +358,17 @@ impl Request {
     /// Add a header whose value is a credential: never logged, and refused over an unprotected hop.
     pub fn secret_header(mut self, name: &'static str, value: &str) -> Result<Self, HttpError> {
         self.secret_headers.push(built(name, value)?);
+        Ok(self)
+    }
+
+    /// Add a header whose name the caller was handed rather than wrote, treated as a credential: an Arnacon
+    /// push plan's headers carry the push service's bearer token among the rest, and nothing tells which.
+    pub fn secret_header_named(mut self, name: &str, value: &str) -> Result<Self, HttpError> {
+        let header =
+            HeaderName::try_from(name).map_err(|_| HttpError::Header(format!("{name:?}")))?;
+        let value =
+            HeaderValue::from_str(value).map_err(|_| HttpError::Header(header.to_string()))?;
+        self.secret_headers.push((header, value));
         Ok(self)
     }
 
