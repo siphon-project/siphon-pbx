@@ -342,6 +342,7 @@
     },
     "ports": [
       "ready",
+      "ready_record",
       "unavailable"
     ]
   },
@@ -353,6 +354,7 @@
     },
     "ports": [
       "ready",
+      "ready_record",
       "unavailable"
     ]
   },

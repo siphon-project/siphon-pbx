@@ -17,7 +17,7 @@ use siphon_pbx_core::trunks::{DiversionHeaders, Identification};
 use siphon_pbx_core::voice_bot_media::BotMedia;
 use siphon_pbx_core::voice_sessions::{
     BriefOption, OriginateAnswer, OriginateRefusal, SessionBrief, SessionOwner, SessionToken,
-    TransferAnswer, VoiceReport, VoiceSessions,
+    StopRecordingAnswer, TransferAnswer, VoiceReport, VoiceSessions,
 };
 use siphon_pbx_flow::directory::{Directory as _, StaticDirectory};
 use siphon_pbx_flow::executor::{
@@ -48,6 +48,7 @@ use crate::recordings::{self, Recordings};
 use crate::resolve::{FlowResolver, Peer, Resolution, TeamsReach};
 use crate::unroutable::{self, UnroutableCalls};
 
+mod recording_stop;
 mod translation;
 use translation::TranslationCall;
 
@@ -546,6 +547,9 @@ struct ActiveVoice {
     destinations: Option<Vec<TransferDestinationName>>,
     /// The transfer the bot asked for and is waiting on, while it is under way.
     transfer: Option<PendingTransfer>,
+    /// Whether the transfer the bot asked for was put through. The session is then narrowed rather than
+    /// closed when the flow leaves the block: see [`Calling::leave_voice`].
+    transfer_completed: bool,
 }
 
 /// A bot told about this call by a Prepare bot block, while no Voice bot block has taken it yet.
@@ -1342,9 +1346,11 @@ pub(crate) async fn run_flow(
         last_trunk: None,
         dialling: None,
         recording: None,
+        recording_stopped_by_the_bot: None,
         media: MediaIntents::default(),
         translation: None,
         voice: None,
+        stop_only: None,
         prepared: None,
         bot_attached: false,
         inputs,
@@ -1508,6 +1514,12 @@ pub(crate) async fn run_flow(
                         calling.bot_asks_to_originate(request, services, &tenant).await;
                         continue;
                     }
+                    // A voice bot asks for the call's recording to be stopped. Answered at once and never given to
+                    // the flow: the recording is a record of the call and not a step in it.
+                    Some(CallInput::VoiceReported { report: VoiceReport::StopRecording(request) }) => {
+                        calling.bot_asks_to_stop_recording(request, services).await;
+                        continue;
+                    }
                     // The consult of a warm transfer: its leg and its bot's verdict, read here into what the
                     // flow is told, or nothing for one that is no longer the flow's to decide.
                     Some(CallInput::Consult(input)) => match calling.consult_heard(input, services) {
@@ -1523,8 +1535,8 @@ pub(crate) async fn run_flow(
                             None => continue,
                         }
                     }
-                    Some(CallInput::VoiceReported { report: VoiceReport::Ready { connect } }) => {
-                        match calling.prepared_ready(connect) {
+                    Some(CallInput::VoiceReported { report: VoiceReport::Ready { connect, record } }) => {
+                        match calling.prepared_ready(connect, record) {
                             Some(event) => event,
                             None => continue,
                         }
@@ -1902,6 +1914,7 @@ pub(crate) async fn run_flow(
         .await;
     let unsupported = calling.unsupported;
     let ended_by_the_console = calling.ended_by_the_console.take();
+    let recording_stopped_by_the_bot = calling.recording_stopped_by_the_bot;
     let record = CallRecord {
         tenant,
         sip_call_id: handover.sip_call_id.clone(),
@@ -1917,6 +1930,9 @@ pub(crate) async fn run_flow(
         outcome,
         trace: {
             let mut trace = executor.trace().to_vec();
+            if let Some(at) = recording_stopped_by_the_bot {
+                recording_stop::note_the_stop(&mut trace, at);
+            }
             // The last line of a call an administrator ended says who: the call log's path is where a
             // colleague finds out why a call stopped.
             if let Some(by) = &ended_by_the_console {
@@ -2035,6 +2051,8 @@ struct Calling<'a> {
     /// dial by [`Calling::placing_a_dial`], so the two always move together.
     dial_answer_reported: bool,
     recording: Option<ActiveRecording>,
+    /// When the call's recording was stopped at a bot's request, so the call's path says so.
+    recording_stopped_by_the_bot: Option<jiff::Timestamp>,
     /// What this call has asked the media engine to attach to its audio, and what has to be asked for
     /// again when the engine's session for the call is replaced. See [`crate::media_intent`].
     media: MediaIntents,
@@ -2045,6 +2063,9 @@ struct Calling<'a> {
     /// The voice session open for the block now running, while one is. Closed as soon as the flow leaves
     /// that block, so a late report names nothing.
     voice: Option<ActiveVoice>,
+    /// The session of a bot whose transfer was put through, narrowed to stopping the call's recording and kept
+    /// until the call ends. Closed with the call, by [`Calling::release_voice`].
+    stop_only: Option<(SessionToken, tokio::task::JoinHandle<()>)>,
     /// The bot a Prepare bot block told about the call, until a Voice bot block takes it or it is let go.
     prepared: Option<PreparedBot>,
     /// Whether a bot is the caller's media far side. **Not the same as holding a session, and it never
@@ -4873,6 +4894,9 @@ impl Calling<'_> {
                 // path — an author who draws one and then another is not asking for two recordings —
                 // and replacing the intent here would throw away the parts captured so far, leaving
                 // their engine files on the volume with no row ever written for them.
+                if self.refuse_a_record_step_after_the_stop().await {
+                    return Step::Next;
+                }
                 if self.media.recording.is_some() {
                     tracing::debug!(
                         sip_call_id = self.sip_call_id,
@@ -5746,7 +5770,7 @@ impl Calling<'_> {
             // next block's business, not this one's, and a bot handing the caller to another bot wants the
             // bridge left in place so the engine can re-point it. See `Action::DetachVoiceBot`.
             Action::StopVoiceBot => {
-                self.release_voice(services);
+                self.leave_voice(services);
                 Step::Next
             }
             // Tell the bot about the call and keep the caller ringing while it gets ready. The post is made
@@ -6026,6 +6050,7 @@ impl Calling<'_> {
                 audio,
                 destinations,
                 transfer: None,
+                transfer_completed: false,
             });
             self.answered = true;
             self.bot_attached = true;
@@ -6237,6 +6262,7 @@ impl Calling<'_> {
             audio: reached.audio,
             destinations: destinations.clone(),
             transfer: None,
+            transfer_completed: false,
         });
         // The bot's preset and its own audio settings go to both shapes: the preset names the profile, the
         // settings ride beside it as `media_flags`.
@@ -6538,7 +6564,7 @@ impl Calling<'_> {
                     "the voice bot is the deployment's own runtime, which has no prepare step and is given \
                      everything when the media connection opens; it is ready"
                 );
-                Some(Event::VoiceBotReady)
+                Some(Event::VoiceBotReady { record: false })
             }
             Ok(Prepared::NotNeeded) => None,
             Err(reason) if held.state == PreparedState::Waiting => {
@@ -6565,17 +6591,18 @@ impl Calling<'_> {
     }
 
     /// The bot says it is ready, naming the instance that took its preparation when it did.
-    fn prepared_ready(&mut self, connect: Option<String>) -> Option<Event> {
+    fn prepared_ready(&mut self, connect: Option<String>, record: bool) -> Option<Event> {
         match self.prepared.as_mut() {
             Some(held) if held.state == PreparedState::Waiting => {
                 tracing::info!(
                     sip_call_id = self.sip_call_id,
                     bot = %held.bot,
                     connect = connect.as_deref(),
+                    record,
                     "the voice bot says it is ready for the call"
                 );
                 held.state = PreparedState::Ready { connect };
-                Some(Event::VoiceBotReady)
+                Some(Event::VoiceBotReady { record })
             }
             _ => {
                 tracing::warn!(
@@ -7068,6 +7095,7 @@ impl Calling<'_> {
     /// the answer to "is a bot holding this call's audio", and so decides whether the next voice block
     /// re-points or answers.
     fn release_voice(&mut self, services: &Services) -> bool {
+        self.close_the_stop_only_session(services);
         let Some(voice) = self.voice.take() else {
             return false;
         };
@@ -8094,6 +8122,9 @@ impl Calling<'_> {
         );
         if verdict == siphon_pbx_flow::executor::TransferVerdict::Completed {
             self.transfer_permit = pending.permit;
+            if let Some(voice) = self.voice.as_mut() {
+                voice.transfer_completed = true;
+            }
         }
         if !self.answer_a_transfer(
             &pending.reply,
@@ -8513,6 +8544,16 @@ impl Calling<'_> {
                         reason: "an unchecked transfer request reached the flow".to_owned(),
                     }
                 }
+                // A request to stop the recording is answered where it arrives too.
+                VoiceReport::StopRecording(request) => {
+                    request.reply.answer(StopRecordingAnswer::Refused {
+                        reason: "the request could not be served".to_owned(),
+                    });
+                    Event::CommandFailed {
+                        reason: "a request to stop the recording reached the flow unread"
+                            .to_owned(),
+                    }
+                }
                 // The same for a request for a new call: answered where it arrives, never given to the flow.
                 VoiceReport::Originate(request) => {
                     request.reply.answer(OriginateAnswer::Refused {
@@ -8705,10 +8746,13 @@ async fn import_the_recording(
         );
     }
     if stored == recorded.written.len() && recorded.stopped_because.is_none() {
+        // A recording stopped on request covers less than the call on purpose, so it is not the fault the
+        // line below reports; it says so, so the call's log still answers why the recording ends early.
         tracing::info!(
             call_id,
             parts = stored,
             total_ms,
+            stopped_on_request = recorded.stopped,
             "the call's recording is stored"
         );
     } else {
@@ -9996,6 +10040,9 @@ pub(crate) mod tests {
         /// How `bridge` answers. `None` accepts it, which is the ordinary case; a refusal is a leg that
         /// has gone or one in the wrong state, which is what a pickup arriving a moment too late gets.
         bridge: Option<VerbError>,
+        /// How `record_stop` answers. `None` stops the recording; a refusal is an engine that would not,
+        /// which leaves the recording running.
+        record_stop: Option<VerbError>,
         /// How many of the first `bridge` attempts are refused `invalid_state` before one is accepted.
         ///
         /// The live shape: a pickup answers the caller and bridges it microseconds later, so the
@@ -10025,6 +10072,8 @@ pub(crate) mod tests {
         /// The bot says it is ready this many milliseconds after it took the post, naming this instance
         /// when it gives one. Nothing said is a bot that takes the post and never answers.
         ready: Option<(u64, Option<&'static str>)>,
+        /// The ready callback asks for the call to be recorded.
+        ready_asks_to_record: bool,
         /// The caller hangs up this many milliseconds after the post was made.
         caller_hangs_up_after_ms: Option<u64>,
     }
@@ -10053,6 +10102,7 @@ pub(crate) mod tests {
                     return Ok(Prepared::NotNeeded);
                 }
                 if let Some((after_ms, connect)) = self.script.ready {
+                    let record = self.script.ready_asks_to_record;
                     let sessions = Arc::clone(&self.sessions);
                     let owner = SessionOwner {
                         tenant: request.tenant.clone(),
@@ -10061,7 +10111,7 @@ pub(crate) mod tests {
                     let token = request.session.clone();
                     tokio::spawn(async move {
                         tokio::time::sleep(Duration::from_millis(after_ms)).await;
-                        let _ = sessions.ready(&token, &owner, connect.map(str::to_owned));
+                        let _ = sessions.ready(&token, &owner, connect.map(str::to_owned), record);
                     });
                 }
                 if let Some(after_ms) = self.script.caller_hangs_up_after_ms {
@@ -10138,7 +10188,11 @@ pub(crate) mod tests {
         sessions: Option<Arc<VoiceSessions>>,
         /// The brief behind each address the engine was told to dial for a bot, in order.
         briefs: Mutex<Vec<SessionBrief>>,
+        /// How many voice sessions were open each time the engine was asked to stop a recording: what says the
+        /// session of a bot whose transfer went through was kept for the stop rather than closed.
+        sessions_open_at_stop: Mutex<Vec<usize>>,
         bridge: Result<(), VerbError>,
+        record_stop: Result<(), VerbError>,
         /// Counted down by each refused `bridge`, so the attempt after the last one is accepted.
         bridge_collisions: Mutex<u32>,
         /// The organisation's ringing calls, when the plan asks for the pickup probe at reject.
@@ -10219,7 +10273,9 @@ pub(crate) mod tests {
                 cancelled_dial_reports: Mutex::new(plan.after_cancel.clone().into()),
                 sessions: None,
                 briefs: Mutex::new(Vec::new()),
+                sessions_open_at_stop: Mutex::new(Vec::new()),
                 bridge: plan.bridge.clone().map_or(Ok(()), Err),
+                record_stop: plan.record_stop.clone().map_or(Ok(()), Err),
                 bridge_collisions: Mutex::new(plan.bridge_collides_first),
                 ringing: None,
                 pickups_found: Mutex::new(Vec::new()),
@@ -10446,7 +10502,14 @@ pub(crate) mod tests {
         }
         fn record_stop(&self, recording_id: &str) -> VerbFuture<'_> {
             self.record(Verb::StopRecordingOf(recording_id.to_owned()));
+            if let Some(sessions) = &self.sessions {
+                self.sessions_open_at_stop
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(sessions.live());
+            }
             Box::pin(async move {
+                self.record_stop.clone()?;
                 let _ = self
                     .events
                     .send(CallInput::RecordingFinished {
@@ -16578,6 +16641,7 @@ pub(crate) mod tests {
         bot_addresses: Vec<String>,
         /// What the bot at each of those addresses was told, read from the live session as it would read it.
         briefs: Vec<SessionBrief>,
+        sessions_open_at_stop: Vec<usize>,
         /// Where each read of the organisation's half of a bot's context asked for a trunk to be found.
         context_asks: Vec<Option<std::net::IpAddr>>,
         verbs: Vec<Verb>,
@@ -17007,6 +17071,11 @@ pub(crate) mod tests {
             call_handling_changes: call_handling.changes(),
             bot_addresses: control.bot_addresses(),
             briefs: control.briefs(),
+            sessions_open_at_stop: control
+                .sessions_open_at_stop
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
             context_asks: context_asks
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -21740,6 +21809,87 @@ pub(crate) mod tests {
         }
     }
 
+    /// [`prepare_bot_flow`] with its `ready_record` port drawn to a hang-up of its own.
+    fn prepare_bot_flow_with_ready_record() -> Flow {
+        let mut flow = prepare_bot_flow();
+        flow.nodes.push(Node {
+            id: NodeId::from("end-ready_record"),
+            position: Position::default(),
+            label: None,
+            block: Block::HangUp,
+        });
+        flow.edges.push(Edge {
+            from: NodeId::from("prepare"),
+            port: PortId::from(port::READY_RECORD),
+            to: NodeId::from("end-ready_record"),
+        });
+        flow
+    }
+
+    fn bot_ready_asking_to_record(asks: bool) -> Plan {
+        Plan {
+            voice_bots: vec![(BOT_ID, BOT), (OTHER_BOT_ID, OTHER_BOT)],
+            prepare: PrepareScript {
+                ready: Some((200, None)),
+                ready_asks_to_record: asks,
+                ..PrepareScript::default()
+            },
+            after_bot: vec![CallInput::VoiceReported {
+                report: VoiceReport::Finished,
+            }],
+            ..Plan::default()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bot_that_is_ready_and_asks_to_record_leaves_by_ready_record_when_it_is_drawn() {
+        let finished = run_call(
+            Lookup::Live(prepare_bot_flow_with_ready_record()),
+            handover(Some(NUMBER)),
+            bot_ready_asking_to_record(true),
+            FakeHistory::default(),
+        )
+        .await;
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(
+            visited(record),
+            vec!["inbound", "prepare", "end-ready_record"]
+        );
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bot_that_asks_to_record_leaves_by_ready_when_ready_record_is_not_drawn() {
+        let finished = run_call(
+            Lookup::Live(prepare_bot_flow()),
+            handover(Some(NUMBER)),
+            bot_ready_asking_to_record(true),
+            FakeHistory::default(),
+        )
+        .await;
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(visited(record), vec!["inbound", "prepare", "end-ready"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bot_that_does_not_ask_to_record_leaves_by_ready_even_when_ready_record_is_drawn() {
+        let finished = run_call(
+            Lookup::Live(prepare_bot_flow_with_ready_record()),
+            handover(Some(NUMBER)),
+            bot_ready_asking_to_record(false),
+            FakeHistory::default(),
+        )
+        .await;
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(visited(record), vec!["inbound", "prepare", "end-ready"]);
+    }
+
     fn ring_verbs(finished: &Finished) -> usize {
         finished
             .verbs
@@ -25928,6 +26078,82 @@ pub(crate) mod tests {
         assert!(!audited.subject.contains("201"), "{}", audited.subject);
     }
 
+    /// A recorded conversation with a bot, which may transfer the caller.
+    fn recorded_conversation_flow() -> Flow {
+        flow(
+            vec![
+                node(
+                    "tape",
+                    Block::RecordCall(siphon_pbx_flow::model::RecordCall {
+                        announcement: None,
+                        max_secs: 3_600,
+                    }),
+                ),
+                node(
+                    "talk",
+                    Block::VoiceBot(VoiceBot {
+                        bot: Some(VoiceBotId::from(BOT_ID)),
+                        instructions: "Help the caller.".to_owned(),
+                        max_secs: 60,
+                        destinations: None,
+                    }),
+                ),
+                node("bye", Block::HangUp),
+            ],
+            vec![
+                edge("inbound", port::NEXT, "tape"),
+                edge("tape", port::NEXT, "talk"),
+                edge("tape", port::FAILED, "bye"),
+                edge("talk", port::COMPLETED, "bye"),
+                edge("talk", port::UNAVAILABLE, "bye"),
+            ],
+        )
+    }
+
+    /// **The recording is the bot's to stop after its transfer went through**, because the recording goes on
+    /// with the caller and the destination. The stop reaches the call that now carries it, stops it at the
+    /// engine through the verb that stops a recording, and keeps what was recorded; and the session the bot
+    /// named it by is gone with the call, so the store drains to baseline.
+    #[tokio::test(start_paused = true)]
+    async fn a_bot_stops_the_recording_after_its_transfer_went_through_and_the_store_drains() {
+        let (after_bot, answer) = bot_transferring(named("support"), TransferMode::Cold);
+        let (stop, stopped) = stop_request();
+        let finished = run_call(
+            Lookup::Live(recorded_conversation_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                after_bot,
+                after_record: Some(Vec::new()),
+                transfer_settings: destinations(false),
+                ring: Some(RingResult::Answered),
+                branches: vec![
+                    branch_ended("leg-1", "sip:201@office.test", LegOutcome::Answered, 200),
+                    stop,
+                ],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            settled(answer.await.expect("answered")),
+            TransferVerdict::Completed
+        );
+        assert_eq!(
+            finished.summary.ending,
+            Ending::Flow(FlowEnding::Transferred)
+        );
+        // The proof the recording stopped is the engine being asked to, and the part being kept: not the answer.
+        assert_eq!(stopped.await, Ok(StopRecordingAnswer::Stopped));
+        assert_eq!(stops_of(&finished), 1, "{:?}", finished.verbs);
+        assert_eq!(finished.recording_parts.len(), 1);
+        // The session was still there when the stop reached the engine (narrowed, not closed), and the store is
+        // empty once the call is over.
+        assert_eq!(finished.sessions_open_at_stop, vec![1]);
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_bots_transfer_nobody_answers_is_answered_no_answer_and_the_caller_stays_with_the_bot()
      {
@@ -27319,6 +27545,344 @@ pub(crate) mod tests {
             verdict(false, TransferStage::NoOutcome, None),
             TransferVerdict::Failed
         );
+    }
+
+    // ── a voice bot stops the call's recording ─────────────────────────────────────────────────────────
+
+    use siphon_pbx_core::voice_sessions::{
+        StopRecordingAnswer, StopRecordingReply, StopRecordingRequest,
+    };
+
+    /// Recorded from the start, then a bot, then a ring of 201 on the bot's `completed`:
+    /// the shape of a call a bot may ask to stop recording, which then bridges.
+    fn record_bot_then_ring_flow() -> Flow {
+        flow(
+            vec![
+                node(
+                    "tape",
+                    Block::RecordCall(siphon_pbx_flow::model::RecordCall {
+                        announcement: None,
+                        max_secs: 3_600,
+                    }),
+                ),
+                node(
+                    "bot",
+                    Block::VoiceBot(siphon_pbx_flow::model::VoiceBot {
+                        bot: Some(VoiceBotId::from(BOT_ID)),
+                        instructions: "Answer the caller.".to_owned(),
+                        max_secs: 60,
+                        destinations: None,
+                    }),
+                ),
+                node(
+                    "reception",
+                    Block::RingExtension(RingExtension {
+                        extension: ExtensionId::from("201".to_owned()),
+                        timeout_secs: 20,
+                    }),
+                ),
+                node(
+                    "again",
+                    Block::RecordCall(siphon_pbx_flow::model::RecordCall {
+                        announcement: None,
+                        max_secs: 3_600,
+                    }),
+                ),
+                node("bye", Block::HangUp),
+                node("nope", Block::HangUp),
+                node("recorded-again", Block::HangUp),
+                node("not-recorded-again", Block::HangUp),
+            ],
+            vec![
+                edge("inbound", port::NEXT, "tape"),
+                edge("tape", port::NEXT, "bot"),
+                edge("tape", port::FAILED, "nope"),
+                edge("bot", port::COMPLETED, "reception"),
+                edge("bot", port::UNAVAILABLE, "nope"),
+                edge("reception", port::NO_ANSWER, "bye"),
+                edge("reception", port::BUSY, "bye"),
+                edge("reception", port::UNAVAILABLE, "bye"),
+            ],
+        )
+    }
+
+    /// The same bot with no Record step ahead of it: a call nobody is recording.
+    fn bot_only_flow() -> Flow {
+        flow(
+            vec![
+                node(
+                    "bot",
+                    Block::VoiceBot(siphon_pbx_flow::model::VoiceBot {
+                        bot: Some(VoiceBotId::from(BOT_ID)),
+                        instructions: "Answer the caller.".to_owned(),
+                        max_secs: 60,
+                        destinations: None,
+                    }),
+                ),
+                node("bye", Block::HangUp),
+            ],
+            vec![
+                edge("inbound", port::NEXT, "bot"),
+                edge("bot", port::COMPLETED, "bye"),
+                edge("bot", port::UNAVAILABLE, "bye"),
+            ],
+        )
+    }
+
+    /// A request to stop the recording, as the route sends it, and where its answer will be.
+    fn stop_request() -> (
+        CallInput,
+        tokio::sync::oneshot::Receiver<StopRecordingAnswer>,
+    ) {
+        let (reply, answer) = StopRecordingReply::new();
+        (
+            CallInput::VoiceReported {
+                report: VoiceReport::StopRecording(StopRecordingRequest { reply }),
+            },
+            answer,
+        )
+    }
+
+    fn finished_report() -> CallInput {
+        CallInput::VoiceReported {
+            report: VoiceReport::Finished,
+        }
+    }
+
+    fn stops_of(finished: &Finished) -> usize {
+        finished
+            .verbs
+            .iter()
+            .filter(|verb| matches!(verb, Verb::StopRecordingOf(_)))
+            .count()
+    }
+
+    fn records_started(finished: &Finished) -> usize {
+        finished
+            .verbs
+            .iter()
+            .filter(|verb| **verb == Verb::Record)
+            .count()
+    }
+
+    fn bot_plan(after_bot: Vec<CallInput>) -> Plan {
+        Plan {
+            voice_bots: vec![(BOT_ID, BOT)],
+            after_bot,
+            // Nothing ends the part by itself: only a stop, or the call's end, does.
+            after_record: Some(Vec::new()),
+            // The phone the flow rings after the bot answers, and the caller hangs up.
+            branches: bridged_by_201(false),
+            ..Plan::default()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bot_that_asks_stops_the_calls_recording_through_the_engine_and_what_was_recorded_is_kept()
+     {
+        let (stop, answer) = stop_request();
+        let finished = run_call(
+            Lookup::Live(record_bot_then_ring_flow()),
+            handover(Some(NUMBER)),
+            bot_plan(vec![stop, finished_report()]),
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(answer.await, Ok(StopRecordingAnswer::Stopped));
+        assert_eq!(
+            stops_of(&finished),
+            1,
+            "the recording is stopped by the engine's own verb: {:?}",
+            finished.verbs
+        );
+        assert!(
+            finished
+                .verbs
+                .contains(&Verb::StopRecordingOf("test-recording".to_owned())),
+            "{:?}",
+            finished.verbs
+        );
+        // What was recorded up to the stop is imported and delivered like any recording.
+        assert_eq!(
+            finished.recording_parts.len(),
+            1,
+            "{:?}",
+            finished.recording_parts
+        );
+        assert_eq!(finished.imported, vec![(CALL_ROW_ID.to_owned(), 1)]);
+        // The call itself is untouched, and its path says the bot stopped the recording.
+        let record = the_only_record(&finished);
+        assert!(
+            record.trace.iter().any(|entry| matches!(
+                &entry.step,
+                siphon_pbx_flow::executor::Step::Note { text }
+                    if text == "recording stopped at the bot's request"
+            )),
+            "{:#?}",
+            record.trace
+        );
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_second_request_to_stop_is_answered_already_stopped_and_stops_nothing_again() {
+        let (first, first_answer) = stop_request();
+        let (second, second_answer) = stop_request();
+        let finished = run_call(
+            Lookup::Live(record_bot_then_ring_flow()),
+            handover(Some(NUMBER)),
+            bot_plan(vec![first, second, finished_report()]),
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(first_answer.await, Ok(StopRecordingAnswer::Stopped));
+        assert_eq!(second_answer.await, Ok(StopRecordingAnswer::AlreadyStopped));
+        assert_eq!(stops_of(&finished), 1, "{:?}", finished.verbs);
+        assert_eq!(finished.recording_parts.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_nobody_is_recording_is_answered_no_recording_and_nothing_is_stopped() {
+        // The positive control for the tests around it: the same bot and the same request, on a call
+        // that was never recorded, is told so, and the engine is never asked to stop anything.
+        let (stop, answer) = stop_request();
+        let finished = run_call(
+            Lookup::Live(bot_only_flow()),
+            handover(Some(NUMBER)),
+            bot_plan(vec![stop, finished_report()]),
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(answer.await, Ok(StopRecordingAnswer::NoRecording));
+        assert_eq!(stops_of(&finished), 0, "{:?}", finished.verbs);
+        assert!(finished.recording_parts.is_empty());
+        assert_eq!(records_started(&finished), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_engine_that_will_not_stop_the_recording_leaves_it_running_and_says_so() {
+        let (stop, answer) = stop_request();
+        let mut plan = bot_plan(vec![stop, finished_report()]);
+        plan.record_stop = Some(VerbError::Refused {
+            code: "Unavailable".to_owned(),
+            message: "the media engine is not answering".to_owned(),
+        });
+        let finished = run_call(
+            Lookup::Live(record_bot_then_ring_flow()),
+            handover(Some(NUMBER)),
+            plan,
+            FakeHistory::default(),
+        )
+        .await;
+        let Ok(StopRecordingAnswer::Refused { reason }) = answer.await else {
+            panic!("the bot is told the recording was not stopped");
+        };
+        assert!(reason.contains("not answering"), "{reason}");
+        // Not marked stopped: the call's end still closes and imports the part that was running, and
+        // the trace does not claim a stop that did not happen.
+        let record = the_only_record(&finished);
+        assert!(
+            !record.trace.iter().any(|entry| matches!(
+                &entry.step,
+                siphon_pbx_flow::executor::Step::Note { text }
+                    if text == "recording stopped at the bot's request"
+            )),
+            "{:#?}",
+            record.trace
+        );
+        assert_eq!(finished.recording_parts.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bridge_after_the_stop_does_not_start_the_recording_again() {
+        // The control: the same call with no stop is recorded in two parts, because the bridge starts a
+        // second one. Without it the assertion below could pass on a flow that never re-attaches.
+        let mut bridged = bot_plan(vec![finished_report()]);
+        bridged.branches = bridged_by_201(true);
+        let control = run_call(
+            Lookup::Live(record_bot_then_ring_flow()),
+            handover(Some(NUMBER)),
+            bridged,
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            control.recording_parts.len(),
+            2,
+            "a bridged, recorded call carries on as a second part: {:?}",
+            control.recording_parts
+        );
+        assert_eq!(records_started(&control), 2);
+
+        let (stop, answer) = stop_request();
+        let mut stopped = bot_plan(vec![stop, finished_report()]);
+        stopped.branches = bridged_by_201(true);
+        let finished = run_call(
+            Lookup::Live(record_bot_then_ring_flow()),
+            handover(Some(NUMBER)),
+            stopped,
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(answer.await, Ok(StopRecordingAnswer::Stopped));
+        assert_eq!(
+            records_started(&finished),
+            1,
+            "nothing restarts what the bot stopped: {:?}",
+            finished.verbs
+        );
+        assert_eq!(finished.recording_parts.len(), 1);
+        // The call was still bridged and answered: stopping the recording touched nothing else.
+        assert_eq!(finished.summary.final_code, Some(200));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_record_step_after_the_stop_takes_failed_rather_than_claiming_to_record() {
+        let mut recorded_again = record_bot_then_ring_flow();
+        recorded_again.edges.retain(|edge| {
+            edge.from != NodeId::from("bot") || edge.port.as_str() != port::COMPLETED
+        });
+        recorded_again
+            .edges
+            .push(edge("bot", port::COMPLETED, "again"));
+        recorded_again
+            .edges
+            .push(edge("again", port::NEXT, "recorded-again"));
+        recorded_again
+            .edges
+            .push(edge("again", port::FAILED, "not-recorded-again"));
+
+        // The control: with no stop, the second Record step takes `next`.
+        let control = run_call(
+            Lookup::Live(recorded_again.clone()),
+            handover(Some(NUMBER)),
+            bot_plan(vec![finished_report()]),
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            control.path().last().map(String::as_str),
+            Some("recorded-again"),
+            "{:?}",
+            control.path()
+        );
+
+        let (stop, answer) = stop_request();
+        let finished = run_call(
+            Lookup::Live(recorded_again),
+            handover(Some(NUMBER)),
+            bot_plan(vec![stop, finished_report()]),
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(answer.await, Ok(StopRecordingAnswer::Stopped));
+        assert_eq!(
+            finished.path().last().map(String::as_str),
+            Some("not-recorded-again"),
+            "{:?}",
+            finished.path()
+        );
+        assert_eq!(records_started(&finished), 1);
     }
 
     // ── the facts a call keeps for a recording's receiver ───────────────────────────────────────────────

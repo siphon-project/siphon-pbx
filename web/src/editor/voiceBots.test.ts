@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import type { VoiceBot } from "../api/types";
 import type { Directory } from "../directory";
 import { newBlock } from "../flow/catalogue";
-import type { Block, Flow, FlowNode } from "../flow/model";
+import { type Block, type Flow, type FlowNode, ports } from "../flow/model";
 import { noBotNamedLabel } from "../voiceBot";
 import { BlockForm } from "./BlockForm";
 import { blockParams, blockTitle } from "./summary";
@@ -249,6 +249,14 @@ describe("a prepare bot block", () => {
     expect(form).toContain("Assistant");
     expect(form).toContain("After hours");
     expect(form).toContain("Wait for the bot");
+  });
+
+  it("draws three outputs, the middle one for a bot that asks for the call to be recorded", () => {
+    expect(ports(prepare(ASSISTANT.id))).toEqual(["ready", "ready_record", "unavailable"]);
+  });
+
+  it("says what the ready and record output is for, beside the wait", () => {
+    expect(inspector(prepare(null), [ASSISTANT])).toContain("asks for the call to be recorded");
   });
 
   it("is titled with the bot it names and summarised by how long it waits", () => {

@@ -1459,7 +1459,9 @@ answer "what happens if" questions exactly.
 - **A Prepare bot block rings the caller while a bot gets ready.** It tells the named bot about the call
   without answering it, leaves by `ready` once the bot says so and by `unavailable` if the bot refuses, cannot
   be reached or is not ready within the block's wait (1 to 60 s), and a later voice block naming the same bot
-  reuses what was prepared. See Preparing a bot before the call is answered.
+  reuses what was prepared. A third exit, `ready_record`, is for a bot that says it is ready **and** asks for the
+  call to be recorded (`{"record": true}` in its ready post); it is optional, and unconnected it is `ready`.
+  See Preparing a bot before the call is answered.
 - **A spoken menu is policed by the PBX, not by the prompt.** The block declares its options, one output
   port each; the bot is told what they are, and when it answers, the answer is checked against the ports
   the block draws. Anything else takes `no_match`. So an option a model invents, or one a caller talks it
@@ -1879,6 +1881,41 @@ whichever way it is answered**: nothing is sent to it.
   organisation's audit log has one entry per request with the bot as the actor: `call.originated` for one that
   was placed and `call.originate_refused` for one that was not, subject `<name or number> asked by the voice
   bot on call <SIP Call-ID>[: <reason>]`, never where a named destination leads.
+
+### A voice bot stops the call's recording
+
+`POST /voice/sessions/{token}/recording/stop` (no body): the bot asks for the recording its call is having to end,
+for a caller who withdraws consent or a conversation that must not be kept. Authenticated exactly as a report, a
+transfer and a request for a call back are (the session token and that session's bot's own secret; any miss, and
+a session that is no longer live, is the same bare `404`), forwarded to the owning node like them, and answered at
+once.
+
+- **What it stops** is the call's own recording, the one a Record step or the organisation's default recording
+  started, through the media engine's `record_stop` verb on the part it is writing. It is not a voicemail
+  message being left, which the `#` key ends. The recording is then marked stopped on the call, so a bridge
+  after a transfer does not re-attach it and a later Record step takes its `failed` port (the reason is that the
+  bot stopped it) rather than claiming to record.
+- **What was recorded is kept.** The parts written up to the stop are imported when the call ends and delivered
+  through recording delivery like any recording, with the part the stop closed among them. The delivery's
+  metadata has no field for why a recording ends early, so the stop is carried by the call's path, which has a
+  note `recording stopped at the bot's request`, and by the PBX's own log.
+- **Answers**, all `200` unless the engine refused: `{"stopped": true}` when a recording was running and has been
+  stopped; `{"stopped": false, "reason": "already_stopped"}` for a second request; `{"stopped": false, "reason":
+  "no_recording"}` for a call nobody records. `503 {"stopped": false, "reason": "engine_refused", "message"}`
+  when the media engine would not stop it: the recording is then still running, nothing is marked stopped and the
+  bot may ask again. `503 {"stopped": false, "reason": "call_moved_on" | "not_answered"}` when the call ended
+  before it read the request (its recording ended with it) or did not answer. `403 {"reason": "not_on_a_consult"}`
+  for a consult's bot.
+- **How long the token lives.** A session is closed when the call leaves the voice block, so the route works for as
+  long as the bot has the call: through a transfer that is under way, a warm transfer that was declined (the
+  caller is handed back to the bot), and a refused one. After a transfer that **completes**, the
+  session is narrowed rather than closed: the token stays valid until the call hangs up, but only for this
+  route, which stops the recording of the bridged call that now carries it (on the owning node, forwarded as
+  before). Every other route on that token (report, transfer, originate, ready, brief) is the bare `404`, as a
+  dead session gives, and at hangup the session goes away and the stop is `404` too.
+- **The bot's WebSocket carries none of this.** It is the media engine's audio socket, with no control messages in
+  either direction, and a transfer is an HTTP request there too, so the stop is offered on HTTP only.
+- The route is the bot's and is not in the OpenAPI document, as the other session routes are not.
 
 ## TURN for browser phones
 
@@ -3271,7 +3308,11 @@ opens its model session. What happens, in order, on a live call:
    the block by `unavailable` with the reason in the call's trace. The deployment's own runtime has no prepare
    step and is ready at once.
 4. **Ready.** `POST /voice/sessions/{token}/ready` with the bot's Bearer secret (same `404`-on-anything rules as
-   a report, and forwarded to the owning node like one), body `{"connect":"wss://..."}` optional. A `connect` must
+   a report, and forwarded to the owning node like one), body `{"connect":"wss://...","record":true}`, both
+   optional. `record: true` asks for the call to be recorded: the block leaves by `ready_record` when the flow
+   connected that port and by `ready` when it did not, and `record` false or absent is `ready` whatever is
+   connected, so a bot and a flow written without it are unchanged. Any other type for `record` is the same bare
+   `404` an unreadable body is. A `connect` must
    read as a bot address, pass the usual transport rule, and be a name under the bot's `instance_domain` (a bot
    with none may name none), else `422` with a short reason and the bot may retry within the wait. `204` tells
    the call once; a repeat is `204` and tells it nothing.

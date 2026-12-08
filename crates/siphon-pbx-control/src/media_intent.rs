@@ -121,6 +121,11 @@ pub struct Recording {
     /// answer to "why does this recording end before the call did", and it is kept rather than merely
     /// logged because the call record is what an operator reads weeks later.
     pub stopped_because: Option<String>,
+    /// Whether the recording was stopped on request (a bot's), so that nothing starts another part of it. The parts
+    /// already written are kept and imported when the call ends, exactly as for a call that was recorded to
+    /// its end; this only ends the *asking*. Without it a bridge after the stop would re-attach the
+    /// recording the bot had just ended.
+    pub stopped: bool,
 }
 
 impl Recording {
@@ -130,6 +135,7 @@ impl Recording {
             open: None,
             written: Vec::new(),
             stopped_because: None,
+            stopped: false,
         }
     }
 
@@ -261,6 +267,19 @@ pub enum Reattached {
     Lost { what: &'static str, reason: String },
 }
 
+/// What stopping the call's recording on request came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopOutcome {
+    /// A recording was on the call and has been stopped.
+    Stopped,
+    /// It had already been stopped on request, so nothing was done.
+    AlreadyStopped,
+    /// The call has no recording.
+    NotRecording,
+    /// The engine would not stop it, so it may still be running.
+    Refused { reason: String },
+}
+
 type ReattachFuture<'a> = Pin<Box<dyn Future<Output = Vec<Reattached>> + Send + 'a>>;
 
 impl MediaIntents {
@@ -287,7 +306,11 @@ impl MediaIntents {
         Box::pin(async move {
             let mut outcomes = Vec::new();
             // One arm per attachment. A new kind of attachment adds an arm here and a field above.
-            if let Some(recording) = &mut self.recording {
+            if let Some(recording) = self
+                .recording
+                .as_mut()
+                .filter(|recording| !recording.stopped)
+            {
                 outcomes.push(reattach_recording(recording, control, workspace).await);
             }
             if let Some(tee) = &mut self.tee {
@@ -315,6 +338,38 @@ impl MediaIntents {
     ) -> Option<Reattached> {
         let recording = self.recording.as_mut()?;
         Some(reattach_recording(recording, control, workspace).await)
+    }
+
+    /// Stop the call's recording because the party serving the call asked, and keep what it recorded.
+    ///
+    /// The part the engine is writing is stopped **through the verb that stops a recording** and kept as a
+    /// written part, which is the same thing a bridge does to the open part; the parts already written are
+    /// untouched. The recording is then marked stopped so a later bridge does not start another part.
+    ///
+    /// **A refusal from the engine leaves everything as it was**: the recording may still be running, so it
+    /// is not marked stopped and the caller is told, and may ask again. That is the opposite of the bridge's
+    /// stop, which ignores a refusal because the session the part belonged to is known to be gone; here the
+    /// session is the call's current one and a recording that is still running is the thing being asked about.
+    pub async fn stop_recording(&mut self, control: &dyn CallControl) -> StopOutcome {
+        let Some(recording) = self.recording.as_mut() else {
+            return StopOutcome::NotRecording;
+        };
+        if recording.stopped {
+            return StopOutcome::AlreadyStopped;
+        }
+        if let Some(open) = &recording.open {
+            let id = open.id.clone();
+            if let Err(error) = control.record_stop(&id).await {
+                return StopOutcome::Refused {
+                    reason: describe(&error),
+                };
+            }
+            self.recording_part_finished(&id, 0);
+        }
+        if let Some(recording) = self.recording.as_mut() {
+            recording.stopped = true;
+        }
+        StopOutcome::Stopped
     }
 
     /// Start the transcriber's copy, and only that: a Transcribe step asking for its own attachment. See

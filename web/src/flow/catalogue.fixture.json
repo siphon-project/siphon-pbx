@@ -324,6 +324,7 @@
       "ports": {
         "ports": [
           "ready",
+          "ready_record",
           "unavailable"
         ],
         "rule": "fixed"

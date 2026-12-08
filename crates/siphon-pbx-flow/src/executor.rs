@@ -776,8 +776,12 @@ pub enum Event {
     /// [`Self::CommandFailed`]: nothing went wrong, so the block leaves through `nothing_ringing` and
     /// the flow says what the caller hears.
     NothingToPickUp,
-    /// The voice bot a [`Command::PrepareVoiceBot`] named has said it is ready for the call.
-    VoiceBotReady,
+    /// The voice bot a [`Command::PrepareVoiceBot`] named has said it is ready for the call. `record` is
+    /// the bot asking for the call to be recorded: the block leaves by `ready_record` when that port is
+    /// connected and by `ready` otherwise.
+    VoiceBotReady {
+        record: bool,
+    },
     /// The voice bot a [`Command::PrepareVoiceBot`] named will not be ready: it refused, or it could
     /// not be reached. The block takes `unavailable`.
     VoiceBotNotPrepared {
@@ -2756,24 +2760,39 @@ impl CallExecutor {
         out: &mut Vec<Command>,
     ) {
         match event {
-            Event::VoiceBotReady => {
+            Event::VoiceBotReady { record } => {
                 out.push(Command::CancelTimer { timer });
+                // `ready_record` is optional, so a bot that asks for a recording on a flow that never drew
+                // the port still takes the call, by `ready`, rather than failing it on a cable that was
+                // never required.
+                let by_record = record
+                    && self
+                        .flow
+                        .next(&node, &PortId::from(port::READY_RECORD))
+                        .is_some();
                 self.record(
                     now,
                     Some(&node),
                     Step::Note {
-                        text: format!("voice bot {bot} is ready"),
+                        text: if by_record {
+                            format!("voice bot {bot} is ready and asks for the call to be recorded")
+                        } else if record {
+                            format!(
+                                "voice bot {bot} is ready and asks for the call to be recorded, \
+                                 but ready_record is not connected; taking ready"
+                            )
+                        } else {
+                            format!("voice bot {bot} is ready")
+                        },
                     },
                 );
                 self.prepared_bot = Some(bot);
-                self.exit(
-                    &node,
-                    port::READY,
-                    "the bot is ready".to_owned(),
-                    now,
-                    directory,
-                    out,
-                );
+                let (port, reason) = if by_record {
+                    (port::READY_RECORD, "the bot is ready and asks to record")
+                } else {
+                    (port::READY, "the bot is ready")
+                };
+                self.exit(&node, port, reason.to_owned(), now, directory, out);
             }
             Event::VoiceBotNotPrepared { reason } => {
                 out.push(Command::CancelTimer { timer });

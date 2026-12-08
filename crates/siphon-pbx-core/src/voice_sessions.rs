@@ -220,11 +220,19 @@ pub enum VoiceReport {
     /// the call's actor checks it against the organisation's own destinations, exactly as a transfer is,
     /// before anything is placed.
     Originate(OriginateRequest),
+    /// The bot asks for the recording of its call to be stopped, and is waiting on the answer. Acts on the
+    /// call's own recording (a Record step's, or the organisation's default recording), which is not the
+    /// voicemail a flow may be taking.
+    StopRecording(StopRecordingRequest),
     /// The bot says it is ready for a call it was told about before the call was answered, naming the
     /// instance that is to take the media connection when it has one. Only ever made by
     /// [`VoiceSessions::ready`], which has checked the session is one being prepared and the address is
-    /// one the bot may name; never one a bot can send as a report.
-    Ready { connect: Option<String> },
+    /// one the bot may name; never one a bot can send as a report. `record` is the bot asking for the call
+    /// to be recorded, which the Prepare bot block turns into its `ready_record` exit.
+    Ready {
+        connect: Option<String>,
+        record: bool,
+    },
 }
 
 /// Where a bot asks for the caller to go: one of the organisation's destinations by name, or a number.
@@ -353,6 +361,29 @@ pub enum OriginateAnswer {
     },
 }
 
+/// Where a bot's request to stop recording is answered.
+pub type StopRecordingReply = Reply<StopRecordingAnswer>;
+
+/// A bot's request to stop the recording of its call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StopRecordingRequest {
+    pub reply: StopRecordingReply,
+}
+
+/// What a bot's request to stop recording is answered with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopRecordingAnswer {
+    /// A recording was running on the call and has been stopped. What it had recorded is kept and delivered
+    /// as the call's recording.
+    Stopped,
+    /// The bot had already stopped it: nothing was running, and nothing was done.
+    AlreadyStopped,
+    /// The call is not being recorded, and never was.
+    NoRecording,
+    /// The media engine would not stop it, so it is still running. The bot may ask again.
+    Refused { reason: String },
+}
+
 /// What kind of refusal an originate was, which decides the status it is answered with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OriginateRefusal {
@@ -388,6 +419,10 @@ enum Phase {
     Live,
     /// Told about a call that is not handed over yet. `ready` is whether the bot has said it is.
     Preparing { ready: bool },
+    /// The call the bot served was transferred and is still up, now carrying the bot's recording. The
+    /// session answers the one thing a bot may still ask of that call, to stop its recording, and is the
+    /// bare miss everything else is. See [`VoiceSessions::restrict_to_stop`].
+    StopOnly,
 }
 
 /// Who a session was minted for: the organisation whose call it is, and which of its bots is serving it.
@@ -434,9 +469,10 @@ impl VoiceReport {
         match self {
             Self::Finished | Self::Failed { .. } => true,
             Self::Accept | Self::Decline { .. } => kind == SessionKind::Consult,
-            Self::Chose { .. } | Self::Transfer(_) | Self::Originate(_) => {
-                kind == SessionKind::Call
-            }
+            Self::Chose { .. }
+            | Self::Transfer(_)
+            | Self::Originate(_)
+            | Self::StopRecording(_) => kind == SessionKind::Call,
             // Never a bot's to send: [`VoiceSessions::ready`] makes it.
             Self::Ready { .. } => false,
         }
@@ -547,7 +583,8 @@ impl VoiceSessions {
             .is_some_and(|session| matches!(session.phase, Phase::Preparing { .. }))
     }
 
-    /// A bot says it is ready for the call a preparing session names. `connect` is the address of the
+    /// A bot says it is ready for the call a preparing session names, asking for the call to be recorded
+    /// when `record` is set. `connect` is the address of the
     /// instance that is to take the media connection, **already checked by the caller**: this registry does
     /// not know the bot's instance domain or the deployment's networks, and so cannot check it.
     ///
@@ -560,6 +597,7 @@ impl VoiceSessions {
         token: &SessionToken,
         owner: &SessionOwner,
         connect: Option<String>,
+        record: bool,
     ) -> Result<Readied, ReportError> {
         let mut sessions = self
             .sessions
@@ -570,7 +608,7 @@ impl VoiceSessions {
             return Err(ReportError::WrongBot);
         }
         match session.phase {
-            Phase::Live => return Err(ReportError::NoSuchSession),
+            Phase::Live | Phase::StopOnly => return Err(ReportError::NoSuchSession),
             Phase::Preparing { ready: true } => return Ok(Readied::Again),
             Phase::Preparing { ready: false } => {}
         }
@@ -579,7 +617,7 @@ impl VoiceSessions {
         // than being the one that was swallowed.
         session
             .reports
-            .try_send(VoiceReport::Ready { connect })
+            .try_send(VoiceReport::Ready { connect, record })
             .map_err(|_| ReportError::NotWaiting)?;
         session.phase = Phase::Preparing { ready: true };
         Ok(Readied::First)
@@ -608,6 +646,27 @@ impl VoiceSessions {
         session.brief = brief;
         session.phase = Phase::Live;
         Ok(())
+    }
+
+    /// Narrow a live session to stopping the call's recording, once the call the bot served has been
+    /// transferred and is still up.
+    ///
+    /// The same session and the same token, so no second store entry and nothing to leak: it is closed by the
+    /// same [`Self::close`] when the call ends. From here a brief, a report, a transfer, a request for a call
+    /// back and a ready callback are the miss a closed session gives; only [`VoiceReport::StopRecording`] is
+    /// delivered. Whether it was narrowed: `false` for a session that is gone or was not live.
+    pub fn restrict_to_stop(&self, token: &SessionToken) -> bool {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match sessions.get_mut(token) {
+            Some(session) if session.phase == Phase::Live => {
+                session.phase = Phase::StopOnly;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Name the SIP Call-ID of the call a session serves, once it is known.
@@ -649,6 +708,9 @@ impl VoiceSessions {
         if !session.belongs_to(owner) {
             return Err(ReportError::WrongBot);
         }
+        if session.phase == Phase::StopOnly {
+            return Err(ReportError::NoSuchSession);
+        }
         Ok(session.brief.clone())
     }
 
@@ -689,6 +751,11 @@ impl VoiceSessions {
             // A call that is still ringing has no conversation to report on.
             if matches!(session.phase, Phase::Preparing { .. }) {
                 return Err(ReportError::NotWaiting);
+            }
+            // A session narrowed to stopping the recording takes that and nothing else.
+            if session.phase == Phase::StopOnly && !matches!(report, VoiceReport::StopRecording(_))
+            {
+                return Err(ReportError::NoSuchSession);
             }
             // Checked after the owner, so a stranger learns nothing about what a session is for.
             if !report.is_for(session.brief.kind) {
@@ -1459,18 +1526,116 @@ mod tests {
             &token,
             &owner(&office, &assistant),
             Some("wss://a.bots.example.com/stream".to_owned()),
+            false,
         );
         assert_eq!(first, Ok(Readied::First));
         assert_eq!(
             reports.recv().await,
             Some(VoiceReport::Ready {
-                connect: Some("wss://a.bots.example.com/stream".to_owned())
+                connect: Some("wss://a.bots.example.com/stream".to_owned()),
+                record: false,
             })
         );
         // The control, in the same test: a repeat is accepted and says nothing more to the call.
-        let again = sessions.ready(&token, &owner(&office, &assistant), None);
+        let again = sessions.ready(&token, &owner(&office, &assistant), None, false);
         assert_eq!(again, Ok(Readied::Again));
         assert!(reports.try_recv().is_err(), "a second event was sent");
+    }
+
+    #[tokio::test]
+    async fn a_session_narrowed_to_stopping_the_recording_takes_that_and_nothing_else() {
+        let sessions = VoiceSessions::default();
+        let (office, _) = tenants();
+        let (assistant, _, _) = bots();
+        let who = owner(&office, &assistant);
+        let token = SessionToken::new("abc123");
+        let mut reports = sessions.open(token.clone(), &who, brief());
+        let (reply, _answer) = Reply::new();
+        let stop = || {
+            VoiceReport::StopRecording(StopRecordingRequest {
+                reply: reply.clone(),
+            })
+        };
+        // The positive control, before the narrowing: the brief is read, a report and a stop are delivered.
+        assert!(sessions.brief(&token, &who).is_ok());
+        assert_eq!(sessions.report(&token, &who, VoiceReport::Finished), Ok(()));
+        assert_eq!(sessions.report(&token, &who, stop()), Ok(()));
+        assert_eq!(reports.recv().await, Some(VoiceReport::Finished));
+        assert_eq!(reports.recv().await, Some(stop()));
+
+        assert!(sessions.restrict_to_stop(&token));
+        // Still one session, still named by its token, still its bot's.
+        assert_eq!(sessions.live(), 1);
+        assert!(sessions.owner(&token).is_some());
+        // Everything else is the miss a closed session gives.
+        assert_eq!(
+            sessions.brief(&token, &who),
+            Err(ReportError::NoSuchSession)
+        );
+        assert_eq!(
+            sessions.report(&token, &who, VoiceReport::Finished),
+            Err(ReportError::NoSuchSession)
+        );
+        assert_eq!(
+            sessions.report(
+                &token,
+                &who,
+                VoiceReport::Chose {
+                    option: "sales".to_owned()
+                }
+            ),
+            Err(ReportError::NoSuchSession)
+        );
+        assert_eq!(
+            sessions.ready(&token, &who, None, false),
+            Err(ReportError::NoSuchSession)
+        );
+        // Another bot's secret is still not this one's.
+        let (_, other) = tenants();
+        assert!(
+            sessions
+                .owner(&token)
+                .is_some_and(|o| o != owner(&other, &assistant))
+        );
+        // The stop is the one thing delivered.
+        assert_eq!(sessions.report(&token, &who, stop()), Ok(()));
+        assert_eq!(reports.recv().await, Some(stop()));
+        assert!(
+            reports.try_recv().is_err(),
+            "a refused report was delivered"
+        );
+        // And it goes with the call: closing it empties the store.
+        sessions.close(&token);
+        assert_eq!(sessions.live(), 0);
+        assert_eq!(
+            sessions.report(&token, &who, stop()),
+            Err(ReportError::NoSuchSession)
+        );
+        // A session that is gone, or not live, is not narrowed.
+        assert!(!sessions.restrict_to_stop(&token));
+        let preparing_token = SessionToken::new("def456");
+        let _preparing = preparing(&sessions, &preparing_token);
+        assert!(!sessions.restrict_to_stop(&preparing_token));
+    }
+
+    #[tokio::test]
+    async fn a_ready_callback_asking_to_record_carries_that_to_the_call() {
+        let sessions = VoiceSessions::default();
+        let (office, _) = tenants();
+        let (assistant, _, _) = bots();
+        let token = SessionToken::new("abc123");
+        let mut reports = preparing(&sessions, &token);
+        assert_eq!(
+            sessions.ready(&token, &owner(&office, &assistant), None, true),
+            Ok(Readied::First)
+        );
+        assert_eq!(
+            reports.recv().await,
+            Some(VoiceReport::Ready {
+                connect: None,
+                record: true
+            })
+        );
     }
 
     #[tokio::test]
@@ -1482,26 +1647,27 @@ mod tests {
         let _reports = preparing(&sessions, &token);
         // The control: the bot it was minted for is taken.
         assert_eq!(
-            sessions.ready(&token, &owner(&office, &after_hours), None),
+            sessions.ready(&token, &owner(&office, &after_hours), None, false),
             Err(ReportError::WrongBot)
         );
         assert_eq!(
             sessions.ready(
                 &SessionToken::new("nothing"),
                 &owner(&office, &assistant),
-                None
+                None,
+                false
             ),
             Err(ReportError::NoSuchSession)
         );
         let live = SessionToken::new("live");
         let _live = sessions.open(live.clone(), &owner(&office, &assistant), brief());
         assert_eq!(
-            sessions.ready(&live, &owner(&office, &assistant), None),
+            sessions.ready(&live, &owner(&office, &assistant), None, false),
             Err(ReportError::NoSuchSession),
             "a session already serving a conversation is not one being prepared"
         );
         assert_eq!(
-            sessions.ready(&token, &owner(&office, &assistant), None),
+            sessions.ready(&token, &owner(&office, &assistant), None, false),
             Ok(Readied::First)
         );
     }
@@ -1551,7 +1717,7 @@ mod tests {
         sessions.close(&token);
         assert!(sessions.brief(&token, &who).is_err());
         assert_eq!(
-            sessions.ready(&token, &who, None),
+            sessions.ready(&token, &who, None, false),
             Err(ReportError::NoSuchSession)
         );
         assert_eq!(sessions.live(), 0);

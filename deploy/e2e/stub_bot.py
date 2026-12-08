@@ -46,6 +46,11 @@ then goes on listening for `--originate-hold-secs`, so the call it asked for rin
 this bot on a connection of its own (run with `--calls 2`), before the first reports as it was told. The summary
 of the first says what each request was answered with (`originates`).
 
+**Stopping the recording** is `--stop-recording N`: the caller's connection posts
+`/voice/sessions/{token}/recording/stop` N times in a row after it has listened, and the summary says what each
+was answered with (`recording_stops`), so the first's `stopped: true` and a repeat's `already_stopped` are both
+on record. `--record` makes the ready callback of a Prepare bot say `{"record": true}`.
+
 **A Prepare bot block is two more kinds of connection on the same port**: a plain HTTP `POST /prepare`, which is
 the PBX telling the bot about a call that is still ringing, and a later one carrying `{"event": "cancelled"}`
 when the call is not coming. Both are signed (`X-Siphon-Timestamp`, `X-Siphon-Signature`: the hex
@@ -393,9 +398,32 @@ def serve_prepare(
     seen["brief_status"] = status
     seen["brief"] = brief
     said = {"connect": arguments.connect} if arguments.connect else {}
+    # Asking for the call to be recorded, which a Prepare bot block turns into its `ready_record` port.
+    if getattr(arguments, "record", False):
+        said["record"] = True
     seen["ready_status"], _ = call_pbx(arguments.pbx, ready_path, arguments.secret, said)
     seen["ready_said"] = said
     return seen
+
+
+def ask_after_transfer(arguments, token: str, seen: dict) -> None:
+    """With `--stop-recording-after-transfer`: the transfer went through and the socket is closed, so wait,
+    then stop the recording on the same token (it still carries the stop, for the call that now holds the
+    recording) and try a report on it, which that token no longer takes (a bare 404, no body)."""
+    if not getattr(arguments, "stop_recording_after_transfer", False):
+        return
+    time.sleep(getattr(arguments, "after_transfer_wait_secs", 2.0))
+    status, body = call_pbx(
+        arguments.pbx, f"/voice/sessions/{token}/recording/stop", arguments.secret, {}
+    )
+    seen["recording_stops_after_transfer"] = [{"status": status, "body": body}]
+    status, body = call_pbx(
+        arguments.pbx,
+        f"/voice/sessions/{token}/report",
+        arguments.secret,
+        {"outcome": "finished"},
+    )
+    seen["report_after_transfer"] = {"status": status, "body": body}
 
 
 def serve_one_call(connection: socket.socket, arguments: argparse.Namespace) -> dict:
@@ -524,6 +552,23 @@ def serve_one_call(connection: socket.socket, arguments: argparse.Namespace) -> 
             listen(connection, arguments.originate_hold_secs, seen)
             seen["audio_frames_in_after_originate"] = seen["audio_frames_in"] - before
 
+    # Stopping the recording, when asked for: that many requests in a row, each answered at once, so a repeat
+    # shows the idempotent answer beside the first. The caller's own connection makes them, after it has
+    # listened, so the recording had been running while the bot was on the call.
+    stop_recording_times = getattr(arguments, "stop_recording", 0)
+    if stop_recording_times and token and arguments.pbx and not returning and kind != "consult":
+        seen["recording_stops"] = []
+        for _ in range(stop_recording_times):
+            status, body = call_pbx(
+                arguments.pbx,
+                f"/voice/sessions/{token}/recording/stop",
+                arguments.secret,
+                {},
+            )
+            seen["recording_stops"].append({"status": status, "body": body})
+        # The call goes on after the stop for this long, so the recording is the shorter of the two.
+        listen(connection, getattr(arguments, "stop_recording_hold_secs", 0.0), seen)
+
     # Transfers, when asked for: each request in turn, held open until the PBX answers with its verdict,
     # while the tone carries on — the caller is still with the bot while the destination rings. A
     # transfer that went through hands the caller on and the engine closes this socket; one that did not
@@ -571,6 +616,7 @@ def serve_one_call(connection: socket.socket, arguments: argparse.Namespace) -> 
             return seen
         if completed and outcome["closed"]:
             seen["closed_by_engine"] = True
+            ask_after_transfer(arguments, token, seen)
             speaking.clear()
             voice.join(timeout=2)
             return seen
@@ -578,6 +624,7 @@ def serve_one_call(connection: socket.socket, arguments: argparse.Namespace) -> 
             # Nothing to report: the call is the destination's. Wait for the engine to take the socket
             # down, which is the bot stream closing, and say whether it did.
             seen["closed_by_engine"] = wait_for_close(connection, arguments.close_wait_secs, seen)
+            ask_after_transfer(arguments, token, seen)
             speaking.clear()
             voice.join(timeout=2)
             return seen
@@ -677,6 +724,31 @@ def main() -> int:
         help="an instance address to name in the ready callback, which the PBX checks against the bot's "
         "instance domain",
     )
+    parser.add_argument(
+        "--record",
+        action="store_true",
+        help='say {"record": true} in the ready callback, asking for the call to be recorded',
+    )
+    parser.add_argument(
+        "--stop-recording",
+        type=int,
+        default=0,
+        help="ask for the call's recording to be stopped this many times in a row, after listening "
+        "(POST /voice/sessions/{token}/recording/stop)",
+    )
+    parser.add_argument(
+        "--stop-recording-hold-secs",
+        type=float,
+        default=0.0,
+        help="how long the bot goes on listening after stopping the recording, so the call outlasts it",
+    )
+    parser.add_argument(
+        "--stop-recording-after-transfer",
+        action="store_true",
+        help="once a cold transfer has gone through and the socket has closed, wait, then stop the recording "
+        "on the same token and try a report on it (answered as a dead session)",
+    )
+    parser.add_argument("--after-transfer-wait-secs", type=float, default=2.0)
     parser.add_argument("--result", default="", help="a file to write what the bot saw into")
     arguments = parser.parse_args()
 

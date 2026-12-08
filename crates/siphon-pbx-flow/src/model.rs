@@ -29,6 +29,7 @@ pub mod port {
     pub const BUSY: &str = "busy";
     pub const UNAVAILABLE: &str = "unavailable";
     pub const READY: &str = "ready";
+    pub const READY_RECORD: &str = "ready_record";
     pub const COMPLETED: &str = "completed";
     pub const FAILOVER: &str = "failover";
     pub const BREAKOUT: &str = "breakout";
@@ -407,6 +408,9 @@ impl Block {
                 .map(|&name| PortId::from(name))
                 .collect(),
             Self::VoiceBot(_) | Self::VoiceMenu(_) => vec![PortId::from(port::TRANSFERRED)],
+            // A flow written before the bot could ask for a recording has no cable here, and a bot that
+            // never asks never leaves by it: an unwired `ready_record` is the block's `ready`.
+            Self::PrepareVoiceBot(_) => vec![PortId::from(port::READY_RECORD)],
             _ => Vec::new(),
         }
     }
@@ -456,7 +460,9 @@ impl Block {
             Self::VoiceBot(_) => fixed(&[port::COMPLETED, port::UNAVAILABLE, port::TRANSFERRED]),
             // `unavailable` covers all three ways a bot fails to get ready (it refused, it could not be
             // reached, the wait ran out): the flow's answer to each is the same, to carry on without it.
-            Self::PrepareVoiceBot(_) => fixed(&[port::READY, port::UNAVAILABLE]),
+            Self::PrepareVoiceBot(_) => {
+                fixed(&[port::READY, port::READY_RECORD, port::UNAVAILABLE])
+            }
             // The declared options and nothing else. What makes this a menu rather than a bot is
             // that a call can only leave it by a port drawn here: the executor matches what the bot
             // reports against this list and sends anything else out of `no_match`, so an option the
@@ -1045,6 +1051,11 @@ pub struct VoiceBot {
 ///
 /// It never answers the call. On a call that is already answered it still prepares the bot, it just has
 /// no ringing to give the caller.
+///
+/// **Three ways out.** `ready` is the bot saying it is ready. `ready_record` is the bot saying it is
+/// ready *and* that the call is to be recorded (`{"record": true}` in its ready post), so a flow can
+/// route that call through a Record step. `ready_record` is optional: left unconnected, a bot that asks
+/// for a recording takes `ready`, which is what keeps every flow and bot written before it unchanged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PrepareVoiceBot {

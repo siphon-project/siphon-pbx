@@ -14223,6 +14223,242 @@ async fn a_bots_request_for_a_call_is_authenticated_like_a_transfer_and_answered
     test.finish().await.expect("cleanup");
 }
 
+/// The stop-recording route: authenticated as a report and a transfer are, answered at once with the call's own
+/// answer. `200 {stopped: true}` for a recording that was running, `200 {stopped: false, reason}` for a repeat
+/// and for a call nobody records, `503` for an engine that would not stop it; a consult's bot is refused, and a
+/// request that fails the secret or whose session is gone is the bare `404` every miss is.
+#[tokio::test]
+async fn a_bot_stops_its_calls_recording_and_is_told_what_became_of_it() {
+    use siphon_pbx_core::voice_sessions::{StopRecordingAnswer, VoiceReport};
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let secret = "the-assistants-own-secret";
+    let bot_id = a_bot_with_secret(&mut office, secret).await;
+    let mut reports = open_a_session(&office, "00000000000000c1", &office_id, &bot_id);
+    let path = "/voice/sessions/00000000000000c1/recording/stop";
+    // Stands in for the call's actor, answering each request as the script says, in order.
+    let call = tokio::spawn(async move {
+        let script = [
+            StopRecordingAnswer::Stopped,
+            StopRecordingAnswer::AlreadyStopped,
+            StopRecordingAnswer::NoRecording,
+            StopRecordingAnswer::Refused {
+                reason: "the media engine is not answering".to_owned(),
+            },
+        ];
+        let mut asked = 0usize;
+        for answer in script {
+            let Some(VoiceReport::StopRecording(request)) = reports.recv().await else {
+                break;
+            };
+            asked += 1;
+            request.reply.answer(answer);
+        }
+        asked
+    });
+
+    // A wrong secret and none reach nothing: the bare `404`, with no body.
+    for credential in ["not-the-secret", ""] {
+        let wrong = office
+            .session_request(path, credential, Some(json!({})), None)
+            .await;
+        assert_eq!(wrong.status, StatusCode::NOT_FOUND, "{credential:?}");
+        assert_eq!(wrong.body, Value::Null);
+    }
+
+    // The positive control beside those: the right secret, answered by what the call says.
+    let stopped = office
+        .session_request(path, secret, Some(json!({})), None)
+        .await;
+    assert_eq!(stopped.status, StatusCode::OK, "{}", stopped.body);
+    assert_eq!(stopped.body, json!({"stopped": true}));
+    assert_eq!(stopped.cache_control.as_deref(), Some("no-store"));
+    let again = office
+        .session_request(path, secret, Some(json!({})), None)
+        .await;
+    assert_eq!(again.status, StatusCode::OK);
+    assert_eq!(
+        again.body,
+        json!({"stopped": false, "reason": "already_stopped"})
+    );
+    let nothing_recorded = office
+        .session_request(path, secret, Some(json!({})), None)
+        .await;
+    assert_eq!(nothing_recorded.status, StatusCode::OK);
+    assert_eq!(
+        nothing_recorded.body,
+        json!({"stopped": false, "reason": "no_recording"})
+    );
+    let refused = office
+        .session_request(path, secret, Some(json!({})), None)
+        .await;
+    assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(refused.body["stopped"], false);
+    assert_eq!(refused.body["reason"], "engine_refused");
+    assert_eq!(refused.body["message"], "the media engine is not answering");
+    assert_eq!(
+        call.await.expect("the call's side"),
+        4,
+        "the two refused requests above never reached the call"
+    );
+
+    // A consult's bot has no recording to stop: refused, with its reason.
+    let _consult = open_a_consult(&office, "00000000000000c2", &office_id, &bot_id);
+    let on_a_consult = office
+        .session_request(
+            "/voice/sessions/00000000000000c2/recording/stop",
+            secret,
+            Some(json!({})),
+            None,
+        )
+        .await;
+    assert_eq!(on_a_consult.status, StatusCode::FORBIDDEN);
+    assert_eq!(on_a_consult.body["reason"], "not_on_a_consult");
+
+    // A call that ended before it read the request: the answer channel closed, `503 call_moved_on`.
+    let mut ended = open_a_session(&office, "00000000000000c3", &office_id, &bot_id);
+    let dropper = tokio::spawn(async move {
+        // Reads the request and drops it unanswered, as a call that ends does.
+        let _ = ended.recv().await;
+    });
+    let moved_on = office
+        .session_request(
+            "/voice/sessions/00000000000000c3/recording/stop",
+            secret,
+            Some(json!({})),
+            None,
+        )
+        .await;
+    assert_eq!(moved_on.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(moved_on.body["reason"], "call_moved_on");
+    dropper.await.expect("the dropping side");
+
+    // Once the session is gone the route names nothing.
+    office
+        .state
+        .voice_sessions
+        .close(&siphon_pbx_core::voice_sessions::SessionToken::new(
+            "00000000000000c1",
+        ));
+    let gone = office
+        .session_request(path, secret, Some(json!({})), None)
+        .await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+    test.finish().await.expect("cleanup");
+}
+
+/// **After a completed transfer the token takes a recording stop and nothing else**, and goes with the call.
+/// Before the narrowing every route reaches the call (the positive control); after it only the stop does, and
+/// every other route is the bare `404` a dead session gives; after the call is gone the stop is that too.
+#[tokio::test]
+async fn a_token_narrowed_after_a_transfer_takes_a_stop_and_every_other_route_is_a_bare_404() {
+    use siphon_pbx_core::voice_sessions::{SessionToken, StopRecordingAnswer, VoiceReport};
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let secret = "the-assistants-own-secret";
+    let bot_id = a_bot_with_secret(&mut office, secret).await;
+    let mut reports = open_a_session(&office, "00000000000000d1", &office_id, &bot_id);
+    let base = "/voice/sessions/00000000000000d1";
+    // Stands in for the call: answers every stop with `Stopped` and counts every report it is handed.
+    let call = tokio::spawn(async move {
+        let (mut stops, mut others) = (0usize, 0usize);
+        while let Some(report) = reports.recv().await {
+            match report {
+                VoiceReport::StopRecording(request) => {
+                    stops += 1;
+                    request.reply.answer(StopRecordingAnswer::Stopped);
+                }
+                _ => others += 1,
+            }
+        }
+        (stops, others)
+    });
+
+    // Before any transfer: the brief is read, a report is taken, a stop reaches the call.
+    let brief = office.session_request(base, secret, None, None).await;
+    assert_eq!(brief.status, StatusCode::OK, "{}", brief.body);
+    let reported = office
+        .session_request(
+            &format!("{base}/report"),
+            secret,
+            Some(json!({"outcome": "chose", "option": "sales"})),
+            None,
+        )
+        .await;
+    assert_eq!(reported.status, StatusCode::NO_CONTENT, "{}", reported.body);
+    let before = office
+        .session_request(
+            &format!("{base}/recording/stop"),
+            secret,
+            Some(json!({})),
+            None,
+        )
+        .await;
+    assert_eq!(before.status, StatusCode::OK);
+    assert_eq!(before.body, json!({"stopped": true}));
+
+    // The transfer completes: the session is narrowed.
+    assert!(
+        office
+            .state
+            .voice_sessions
+            .restrict_to_stop(&SessionToken::new("00000000000000d1"))
+    );
+    let after = office
+        .session_request(
+            &format!("{base}/recording/stop"),
+            secret,
+            Some(json!({})),
+            None,
+        )
+        .await;
+    assert_eq!(after.status, StatusCode::OK, "{}", after.body);
+    assert_eq!(after.body, json!({"stopped": true}));
+    for (name, method_body) in [
+        ("", None),
+        (
+            "/report",
+            Some(json!({"outcome": "chose", "option": "sales"})),
+        ),
+        (
+            "/transfer",
+            Some(json!({"destination": "support", "mode": "cold"})),
+        ),
+        ("/originate", Some(json!({"destination": "sales"}))),
+        ("/ready", Some(json!({}))),
+    ] {
+        let refused = office
+            .session_request(&format!("{base}{name}"), secret, method_body, None)
+            .await;
+        assert_eq!(refused.status, StatusCode::NOT_FOUND, "route {name:?}");
+        assert_eq!(refused.body, Value::Null, "route {name:?}");
+    }
+
+    // The call hangs up: the stop is the same bare 404.
+    office
+        .state
+        .voice_sessions
+        .close(&SessionToken::new("00000000000000d1"));
+    let gone = office
+        .session_request(
+            &format!("{base}/recording/stop"),
+            secret,
+            Some(json!({})),
+            None,
+        )
+        .await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+    assert_eq!(gone.body, Value::Null);
+    let (stops, _others) = call.await.expect("the call's side");
+    assert_eq!(
+        stops, 2,
+        "only the two stops sent while the call lived reached it"
+    );
+    test.finish().await.expect("cleanup");
+}
+
 /// **A bot of one organisation cannot ask for a call on another's session**, and cannot be answered from it:
 /// with two organisations on one instance, each bot's own secret places on its own session (the positive
 /// control) and is a bare `404` on the other's, which nothing then hears.
@@ -14509,7 +14745,10 @@ async fn a_ready_callback_is_authenticated_like_a_report_and_answered_with_a_bar
     assert_eq!(accepted.status, StatusCode::NO_CONTENT, "{}", accepted.body);
     assert_eq!(
         reports.recv().await,
-        Some(VoiceReport::Ready { connect: None })
+        Some(VoiceReport::Ready {
+            connect: None,
+            record: false
+        })
     );
 
     // A second callback is accepted and says nothing more to the call.
@@ -14546,6 +14785,68 @@ async fn a_ready_callback_is_authenticated_like_a_report_and_answered_with_a_bar
         .await;
     assert_eq!(after_release.status, StatusCode::NOT_FOUND);
     assert!(released.recv().await.is_none());
+}
+
+/// **A bot asks for the call to be recorded in its ready post**, `{"record": true}`. Absent and `false` ask for
+/// nothing, and a value that is not a boolean is the same bare `404` any unreadable body is, with nothing
+/// told to the call.
+#[tokio::test]
+async fn a_ready_callback_may_ask_for_the_call_to_be_recorded() {
+    use siphon_pbx_core::voice_sessions::VoiceReport;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let secret = "the-assistants-own-secret";
+    let bot = office
+        .json(
+            "POST",
+            "/api/v1/voice-bots",
+            json!({ "name": "Assistant", "endpoint": "ws://127.0.0.1:9001/stream", "secret": secret }),
+        )
+        .await;
+    let bot_id = bot.body["id"].as_str().expect("id").to_owned();
+    for (token, body, status, expected) in [
+        (
+            "00000000000000f1",
+            json!({ "record": true }),
+            204,
+            Some(true),
+        ),
+        (
+            "00000000000000f2",
+            json!({ "record": false }),
+            204,
+            Some(false),
+        ),
+        ("00000000000000f3", json!({}), 204, Some(false)),
+        ("00000000000000f4", json!({ "record": "yes" }), 404, None),
+    ] {
+        let mut reports = open_a_preparing_session(&office, token, &office_id, &bot_id);
+        let reply = office
+            .session_request(
+                &format!("/voice/sessions/{token}/ready"),
+                secret,
+                Some(body.clone()),
+                None,
+            )
+            .await;
+        assert_eq!(reply.status.as_u16(), status, "{body}: {}", reply.body);
+        match expected {
+            Some(record) => assert_eq!(
+                reports.recv().await,
+                Some(VoiceReport::Ready {
+                    connect: None,
+                    record
+                }),
+                "{body}"
+            ),
+            None => assert!(
+                reports.try_recv().is_err(),
+                "an unreadable body reached the call: {body}"
+            ),
+        }
+    }
+    test.finish().await.expect("cleanup");
 }
 
 /// **A `connect` is the bot's to name only inside its own instance domain**, on a transport a bot address may
@@ -14662,7 +14963,8 @@ async fn a_ready_callbacks_connect_must_be_inside_the_bots_instance_domain_on_a_
             assert_eq!(
                 reports.recv().await,
                 Some(VoiceReport::Ready {
-                    connect: Some(connect.to_owned())
+                    connect: Some(connect.to_owned()),
+                    record: false
                 }),
                 "{why}"
             );
@@ -27696,7 +27998,8 @@ async fn a_ready_callback_reaching_the_wrong_node_is_served_by_the_node_holding_
             .try_recv()
             .expect("the callback reached node A's call"),
         VoiceReport::Ready {
-            connect: Some("wss://a.bots.example.com/stream".to_owned())
+            connect: Some("wss://a.bots.example.com/stream".to_owned()),
+            record: false
         }
     );
     test.finish().await.expect("cleanup");

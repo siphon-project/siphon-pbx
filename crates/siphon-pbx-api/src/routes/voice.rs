@@ -485,7 +485,7 @@ enum Report {
 /// One answer for every failure: an unknown token, a token of another organisation, a missing secret, a
 /// wrong secret, a malformed body and a call that has moved on. Distinguishing them would hand a bot a
 /// way to find out which tokens exist and which organisations are on this instance.
-fn nothing() -> Response {
+pub(super) fn nothing() -> Response {
     StatusCode::NOT_FOUND.into_response()
 }
 
@@ -508,12 +508,13 @@ const FORWARD_MAX_RESPONSE_BYTES: usize = 256 * 1024;
 
 /// Which of the session routes a request was for.
 #[derive(Debug, Clone, Copy)]
-enum SessionRoute {
+pub(super) enum SessionRoute {
     Brief,
     Report,
     Transfer,
     Originate,
     Ready,
+    RecordingStop,
 }
 
 /// The longest a transfer request is held open waiting for its verdict: 210 s.
@@ -559,7 +560,7 @@ const MAX_TRANSFER_NUMBER: usize = 32;
 /// presents no credential, the token names no other node, or the request was already forwarded once. A
 /// forward that is refused after that — the node is not a live member, its address is outside the cluster
 /// network, it cannot be reached, or it does not serve the request — is answered `404` too, and logged.
-async fn answered_elsewhere(
+pub(super) async fn answered_elsewhere(
     state: &AppState,
     headers: &HeaderMap,
     token: &SessionToken,
@@ -610,13 +611,19 @@ async fn answered_elsewhere(
         SessionRoute::Transfer => format!("http://{target}/voice/sessions/{token}/transfer"),
         SessionRoute::Originate => format!("http://{target}/voice/sessions/{token}/originate"),
         SessionRoute::Ready => format!("http://{target}/voice/sessions/{token}/ready"),
+        SessionRoute::RecordingStop => {
+            format!("http://{target}/voice/sessions/{token}/recording/stop")
+        }
     };
     let request = match route {
         SessionRoute::Brief => https::Request::get(&url),
         SessionRoute::Report
         | SessionRoute::Transfer
         | SessionRoute::Originate
-        | SessionRoute::Ready => https::Request::post(&url, "application/json", body.to_vec()),
+        | SessionRoute::Ready
+        | SessionRoute::RecordingStop => {
+            https::Request::post(&url, "application/json", body.to_vec())
+        }
     }
     .and_then(|request| request.secret_header("authorization", &format!("Bearer {presented}")))
     .and_then(|request| request.header(FORWARDED_HEADER, forwarding.node().as_str()))
@@ -635,7 +642,8 @@ async fn answered_elsewhere(
             SessionRoute::Brief
             | SessionRoute::Report
             | SessionRoute::Originate
-            | SessionRoute::Ready => FORWARD_DEADLINE,
+            | SessionRoute::Ready
+            | SessionRoute::RecordingStop => FORWARD_DEADLINE,
         },
         max_response_bytes: FORWARD_MAX_RESPONSE_BYTES,
     };
@@ -680,6 +688,25 @@ async fn answered_elsewhere(
             Some(
                 (
                     StatusCode::from_u16(answer.status).unwrap_or(StatusCode::OK),
+                    no_store(),
+                    [(
+                        axum::http::header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    )],
+                    answer.body,
+                )
+                    .into_response(),
+            )
+        }
+        // A request to stop the recording is answered at once on the owning node, `200` for what was
+        // asked and `503` for a recording the engine would not stop. The bot proved the session first.
+        Ok(answer)
+            if matches!(route, SessionRoute::RecordingStop)
+                && matches!(answer.status, 200 | 503) =>
+        {
+            Some(
+                (
+                    StatusCode::from_u16(answer.status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
                     no_store(),
                     [(
                         axum::http::header::CONTENT_TYPE,
@@ -764,14 +791,14 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 /// the runtime's token cannot open a session of somebody else's bot, and no bot secret can open one of the
 /// runtime's — swap the two arms below and both of those become possible, which is what the named tests in
 /// `tests/api.rs` fail on.
-struct Authorised {
-    owner: SessionOwner,
+pub(super) struct Authorised {
+    pub(super) owner: SessionOwner,
     /// Whether this session's bot is one this deployment runs, and so is to be given what it needs to run
     /// the conversation. Never inferred from the credential presented: read from the bot.
     is_the_runtime: bool,
 }
 
-async fn authorised(
+pub(super) async fn authorised(
     state: &AppState,
     headers: &HeaderMap,
     token: &SessionToken,
@@ -970,6 +997,11 @@ struct ReadyBody {
     /// wants this call to reach the instance that was prepared. A `ws://` or `wss://` address.
     #[serde(default)]
     connect: Option<String>,
+    /// The bot asks for the call to be recorded. Absent or `false` asks for nothing, so a bot written before
+    /// this existed is unchanged; the Prepare bot block leaves by `ready_record` for `true` when the flow
+    /// connected that port, and by `ready` otherwise.
+    #[serde(default)]
+    record: bool,
 }
 
 /// A refused `connect`, with a reason short enough for a log line. Never names the deployment's networks or
@@ -1071,7 +1103,10 @@ pub async fn ready(
             }
         }
     };
-    match state.voice_sessions.ready(&token, &owner, connect) {
+    match state
+        .voice_sessions
+        .ready(&token, &owner, connect, said.record)
+    {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => {
             tracing::debug!(
