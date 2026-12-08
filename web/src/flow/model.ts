@@ -267,8 +267,10 @@ export function ports(block: Block): string[] {
       return [...block.options.map((option) => option.port), "no_input", "invalid"];
     case "voice_bot":
       return ["completed", "unavailable", "transferred"];
+    // `ready_record` is optional on the server: a bot that asks for a recording takes `ready` when it has no
+    // cable, so a flow drawn before the port existed still publishes.
     case "prepare_voice_bot":
-      return ["ready", "unavailable"];
+      return ["ready", "ready_record", "unavailable"];
     // The declared options and nothing else. What makes this a menu rather than a conversation is that a
     // call can only leave it by a port drawn here: the PBX checks what the bot reports against this list
     // and sends anything else out of no_match.

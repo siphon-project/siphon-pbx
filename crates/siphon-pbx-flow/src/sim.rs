@@ -267,7 +267,12 @@ pub enum OverrideAnswer {
 pub enum PrepareAnswer {
     /// Says it is ready this long after it was told. Later than the block's wait reads as silence: the
     /// block has already left by `unavailable` and the late answer finds nobody waiting for it.
-    ReadyAfter { after_ms: u64 },
+    ReadyAfter {
+        after_ms: u64,
+        /// The bot asks for the call to be recorded in its ready post.
+        #[serde(default)]
+        record: bool,
+    },
     /// Will not take the call, or could not be reached, with the reason the flow shows.
     Refuses {
         #[serde(default)]
@@ -915,13 +920,13 @@ impl<'scenario> World<'scenario> {
                     None => self.schedule(
                         now,
                         Pending::PrepareSettled {
-                            event: Event::VoiceBotReady,
+                            event: Event::VoiceBotReady { record: false },
                         },
                     ),
-                    Some(PrepareAnswer::ReadyAfter { after_ms }) => self.schedule(
+                    Some(PrepareAnswer::ReadyAfter { after_ms, record }) => self.schedule(
                         offset(now, *after_ms)?,
                         Pending::PrepareSettled {
-                            event: Event::VoiceBotReady,
+                            event: Event::VoiceBotReady { record: *record },
                         },
                     ),
                     Some(PrepareAnswer::Refuses { reason }) => self.schedule(

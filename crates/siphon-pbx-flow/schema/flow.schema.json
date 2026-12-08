@@ -405,7 +405,7 @@
     },
     "PrepareVoiceBot": {
       "type": "object",
-      "description": "Tell a voice bot about the call while it is still ringing, so it is ready when the caller is put through to it, and carry on once it says it is. The call is not answered here: the caller hears ringing while the bot gets ready. A later voice block that names the same bot reuses what was prepared. Output ports: ready, unavailable (the bot refused, could not be reached, or was not ready in time).",
+      "description": "Tell a voice bot about the call while it is still ringing, so it is ready when the caller is put through to it, and carry on once it says it is. The call is not answered here: the caller hears ringing while the bot gets ready. A later voice block that names the same bot reuses what was prepared. Output ports: ready, ready_record (optional: the bot said it is ready and asked for the call to be recorded; when it is not connected the call takes ready), unavailable (the bot refused, could not be reached, or was not ready in time).",
       "required": ["type"],
       "additionalProperties": false,
       "properties": {

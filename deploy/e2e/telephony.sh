@@ -3959,6 +3959,69 @@ jq -e --arg flow "$prepare_flow" '.final_code == 200 and .flow_id == $flow
 jq -e '[.trace[] | select(.step == "entered") | .node] | index("prepare") < index("greeting")' \
   <<<"$record" >/dev/null || fail "the greeting was not behind the Prepare bot block: $record"
 
+# 1b. **A bot that asks for the call to be recorded** (`{"record": true}` in its ready post) leaves the block by
+# `ready_record` when the flow drew it, which here goes through the greeting; the same flow with a bot that does
+# not ask leaves by `ready` and is not greeted. The greeting is what tells the two apart on the call's own path.
+ready_record_flow="$(publish_flow "$(jq -cn --arg prompt "$prompt_id" --arg bot "$bot_id" '{
+  name: "Prepared, with a way out for a recorded call",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550129"]}},
+    {id: "prepare", position: {x: 200, y: 0}, block: {type: "prepare_voice_bot", bot: $bot, max_wait_secs: 20}},
+    {id: "greeting", position: {x: 400, y: 0}, block: {type: "announcement", prompt: $prompt}},
+    {id: "talk", position: {x: 600, y: 0}, block: {type: "voice_bot", bot: $bot,
+      instructions: "Greet the caller by name and ask how you can help.", max_secs: 30}},
+    {id: "done", position: {x: 800, y: 0}, block: {type: "hang_up"}},
+    {id: "no-bot", position: {x: 400, y: 200}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "prepare"},
+    {from: "prepare", port: "ready", to: "talk"},
+    {from: "prepare", port: "ready_record", to: "greeting"},
+    {from: "prepare", port: "unavailable", to: "no-bot"},
+    {from: "greeting", port: "next", to: "talk"},
+    {from: "talk", port: "completed", to: "done"},
+    {from: "talk", port: "unavailable", to: "no-bot"}
+  ]
+}')")"
+for asks in yes no; do
+  if [ "$asks" = yes ]; then
+    flags="--finish --prepare ready --prepare-delay-secs 1 --record"
+  else
+    flags="--finish --prepare ready --prepare-delay-secs 1"
+  fi
+  call_id="e2e-prepare-bot-record-$asks-$run@example.invalid"
+  serve_prepared_call invite_prepare_bot_uac.xml +15550129 "$call_id" "$flags" 2
+  told="$(stub_summaries "$call_id" | jq -c 'select(.prepare_post == true and .event == "prepare")')"
+  [ -n "$told" ] || {
+    cat "$work/bot-$call_id.log" >&2
+    fail "the stub bot was never told about the call (record: $asks)"
+  }
+  record="$(call_record "$call_id")"
+  if [ "$asks" = yes ]; then
+    # The ready post carried the request and was accepted, and the call left by ready_record, through the greeting.
+    jq -e '.ready_said.record == true and .ready_status == 204' <<<"$told" >/dev/null ||
+      fail "the bot's ready post did not ask for a recording, or was refused: $told"
+    jq -e --arg flow "$ready_record_flow" '.final_code == 200 and .flow_id == $flow
+      and .outcome.node == "done"
+      and (.trace | any(.node == "prepare" and .step == "left" and .port == "ready_record"))
+      and ((.trace | any(.node == "prepare" and .step == "left" and .port == "ready")) | not)
+      and (.trace | any(.node == "greeting" and .step == "entered"))' <<<"$record" >/dev/null ||
+      fail "a bot that asked for a recording did not take ready_record: $record"
+  else
+    # The positive control: the same flow and bot, not asking, takes ready and is never greeted, so the branch
+    # above is the request and not the flow always going that way.
+    jq -e '(.ready_said | has("record") | not) and .ready_status == 204' <<<"$told" >/dev/null ||
+      fail "the bot that does not ask for a recording said so anyway: $told"
+    jq -e --arg flow "$ready_record_flow" '.final_code == 200 and .flow_id == $flow
+      and .outcome.node == "done"
+      and (.trace | any(.node == "prepare" and .step == "left" and .port == "ready"))
+      and ((.trace | any(.node == "prepare" and .step == "left" and .port == "ready_record")) | not)
+      and ((.trace | any(.node == "greeting" and .step == "entered")) | not)' <<<"$record" >/dev/null ||
+      fail "a bot that did not ask for a recording did not take ready: $record"
+  fi
+done
+api_call DELETE "/flows/$ready_record_flow" >/dev/null || fail "the ready_record flow could not be removed"
+
 # 2. A bot that refuses the notice: the block leaves by `unavailable` at once, without waiting out its wait.
 call_id="e2e-prepare-bot-refused-$run@example.invalid"
 serve_prepared_call invite_prepare_bot_timeout_uac.xml +15550126 "$call_id" \
@@ -10876,6 +10939,99 @@ sleep 8
   fail "an unrecorded call was sent to the receiver: $(cat "$receiver_dir/received.jsonl")"
 [ -z "$(delivery_of "$unrecorded_call")" ] || fail "an unrecorded call was queued for upload: $(delivery_of "$unrecorded_call")"
 
+# ── 1c. The bot stops the recording mid-call. The flow is the recorded assistant's (number +15550157), and the
+# call above is the positive control: the same shape with no stop yields a whole-call recording and an upload, so
+# the shorter recording and the answers here are the stop and not a flow that never recorded. The stub asks twice,
+# then goes on listening, so the call outlasts the recording by seconds.
+stopped_bot_flow="$(publish_flow "$(jq -cn --arg bot "$bot_id" '{
+  name: "Recorded assistant that stops the recording",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550157"]}},
+    {id: "tape", position: {x: 200, y: 0}, block: {type: "record_call", announcement: null, max_secs: 600}},
+    {id: "talk", position: {x: 400, y: 0}, block: {type: "voice_bot", bot: $bot,
+      instructions: "Help the caller.", max_secs: 60}},
+    {id: "done", position: {x: 600, y: 0}, block: {type: "hang_up"}},
+    {id: "no-bot", position: {x: 600, y: 100}, block: {type: "hang_up"}},
+    {id: "no-tape", position: {x: 400, y: 200}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "tape"},
+    {from: "tape", port: "next", to: "talk"},
+    {from: "tape", port: "failed", to: "no-tape"},
+    {from: "talk", port: "completed", to: "done"},
+    {from: "talk", port: "unavailable", to: "no-bot"}
+  ]
+}')")"
+bot_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+  python /scenarios/stub_bot.py --host "$stack_address" --port "$BOT_PORT" \
+  --pbx "http://$stack_address:8080" --secret "$bot_secret" \
+  --finish --listen-secs 4 --stop-recording 2 --stop-recording-hold-secs 5 --linger-secs 1 --calls 1)"
+listening=""
+for _ in $(seq 40); do
+  if [ "$(said "$bot_container" "is listening on")" -ge 1 ]; then
+    listening=1
+    break
+  fi
+  sleep 0.25
+done
+[ -n "$listening" ] || fail "the stub bot did not start listening"
+stopped_call_id="e2e-recorded-bot-stopped-$run@example.invalid"
+# SIPp's exit status is the zero-failed-calls assertion: the call was answered, stayed up and was ended normally.
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_greeting_then_bot_uac.xml \
+  -i "$stack_address" -p 5153 -mi "$stack_address" -mp 6266 \
+  -s +15550157 -cid_str "$stopped_call_id" \
+  -m 1 -timeout 90s -timeout_error "$stack_address:5060" >"$work/sipp-$stopped_call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$stopped_call_id.log" >&2
+  docker logs "$bot_container" 2>&1 | tail -n 20 >&2
+  docker rm --force "$bot_container" >/dev/null 2>&1 || true
+  fail "the call whose bot stops the recording did not complete"
+fi
+timeout 30 docker wait "$bot_container" >/dev/null 2>&1 || true
+docker logs "$bot_container" >"$work/bot-$stopped_call_id.log" 2>&1 || true
+docker rm --force "$bot_container" >/dev/null 2>&1 || true
+bot_container=""
+seen="$(sed -n 's/^served: //p' "$work/bot-$stopped_call_id.log" | tail -n 1)"
+# The first stop stopped a running recording; the second finds it stopped. Both are 200, neither an error.
+jq -e '(.recording_stops | length) == 2
+  and .recording_stops[0].status == 200 and .recording_stops[0].body == {"stopped": true}
+  and .recording_stops[1].status == 200
+  and .recording_stops[1].body == {"stopped": false, "reason": "already_stopped"}' <<<"$seen" >/dev/null ||
+  fail "the bot's requests to stop the recording were not answered as stopped, then already stopped: $seen"
+# The call carried on to its normal end: the bot kept being served after the stop and reported finished.
+jq -e '.audio_frames_in > 25 and .audio_frames_out > 25 and .report_status == 204' <<<"$seen" >/dev/null ||
+  fail "the call did not carry on after the stop: $seen"
+record="$(call_record "$stopped_call_id")"
+jq -e --arg flow "$stopped_bot_flow" '.flow_id == $flow and .final_code == 200
+  and .outcome.outcome == "hung_up" and .outcome.node == "done"
+  and (.trace | any(.node == "talk" and .step == "left" and .port == "completed"))
+  and (.trace | any(.step == "note" and (.text // "") == "recording stopped at the bot'"'"'s request"))' \
+  <<<"$record" >/dev/null || fail "the call whose bot stopped the recording was kept as $record"
+stopped_call="$(jq -r .id <<<"$record")"
+# What was recorded before the stop is still stored, as one part of some length.
+parts="$(api_call GET "/calls/$stopped_call/recording")"
+[ "$(jq length <<<"$parts")" = 1 ] ||
+  fail "a recording stopped by its bot must be kept as one part, not $(jq length <<<"$parts"): $parts"
+jq -e '.[0].position == 1 and .[0].format == "ogg_opus" and .[0].channels == 2 and .[0].duration_ms > 1000' \
+  <<<"$parts" >/dev/null || fail "the part kept before the stop is not stereo Ogg Opus of some length: $parts"
+api_call GET "/calls/$stopped_call/recording/1" >"$work/recorded-bot-stopped-part-1.opus"
+assert_recorded_part "$work/recorded-bot-stopped-part-1.opus" "$(jq -r '.[0].duration_ms' <<<"$parts")" 2 every
+# And delivered, and shorter than the call by more than the five seconds the bot went on listening, less slack.
+wait_for_upload "$stopped_call" '.status == 200'
+upload="$(jq -s -c --arg call "$stopped_call" '[.[] | select(.call_id == $call and .status == 200)] | .[0]' \
+  "$receiver_dir/received.jsonl")"
+jq -e '.bearer_ok and .signature_ok and ([.parts[].name] == ["metadata", "audio_1"])
+  and (.metadata | .complete == true and (.recordings | length == 1)
+    and (.recordings[0].duration_ms + 2500 < .duration_ms))' <<<"$upload" >/dev/null ||
+  fail "the recording stopped by its bot was not delivered, or is not shorter than the call: $upload"
+compose run --rm --no-deps --entrypoint /bin/sh init-recordings -ec \
+  'test -z "$(find /recordings -type f \( -name "*.wav" -o -name "*.opus" \) -print)"' ||
+  fail "the call whose bot stopped the recording left engine files on the volume"
+api_call DELETE "/calls/$stopped_call/recording" >/dev/null
+api_call DELETE "/flows/$stopped_bot_flow" >/dev/null || fail "the stop-recording flow could not be removed"
+
 # ── 2. The bot puts the caller through to a phone. Bridging a party onto the call replaces the engine's
 # media session, which is what ends a part, so the transfer adds a second one: the conversation with the bot,
 # then the one with the phone. The first part is the same stereo bot conversation as above.
@@ -10945,6 +11101,8 @@ for position in 1 2; do
   assert_recorded_part "$work/recorded-bot-transfer-part-$position.opus" \
     "$(jq -r --argjson position "$position" '.[] | select(.position == $position) | .duration_ms' <<<"$parts")" 2 "$which"
 done
+# What the phone's part lasted with nobody stopping the recording: the control for the step after the delivery.
+transferred_second_part_ms="$(jq -r '.[] | select(.position == 2) | .duration_ms' <<<"$parts")"
 # **The upload of a transferred call**: sent after the transferred leg ended (the call's record is written when
 # the call ends, and its upload is queued then), once, with the outcome the call had and BOTH parts, each
 # byte for byte the part the API serves.
@@ -10973,6 +11131,96 @@ wait_for_delivery "$recorded_call" '.state == "delivered"'
 compose run --rm --no-deps --entrypoint /bin/sh init-recordings -ec \
   'test -z "$(find /recordings -type f \( -name "*.wav" -o -name "*.opus" \) -print)"' ||
   fail "the transferred recorded call left engine files on the volume"
+
+# ── 2d. The bot stops the recording AFTER its cold transfer went through. Same flow as above on another number
+# (+15550158), same phone, but the bot, once the transfer has settled and its socket is closed, waits two seconds
+# and posts /recording/stop on the same token, then tries a report on it. The token is narrowed to the stop
+# until the call hangs up, so the stop is 200 and the report is the bare 404 a dead session gives. The control
+# is the step above: the same call with no stop kept its phone part for the whole call.
+stopped_after_transfer_flow="$(publish_flow "$(jq -cn --arg bot "$bot_id" '{
+  name: "Recorded assistant that transfers then stops the recording",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550158"]}},
+    {id: "tape", position: {x: 200, y: 0}, block: {type: "record_call", announcement: null, max_secs: 600}},
+    {id: "talk", position: {x: 400, y: 0}, block: {type: "voice_bot", bot: $bot,
+      instructions: "Help the caller, and hand them on to support if they ask.", max_secs: 60}},
+    {id: "done", position: {x: 600, y: 0}, block: {type: "hang_up"}},
+    {id: "no-bot", position: {x: 600, y: 100}, block: {type: "hang_up"}},
+    {id: "no-tape", position: {x: 400, y: 200}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "tape"},
+    {from: "tape", port: "next", to: "talk"},
+    {from: "tape", port: "failed", to: "no-tape"},
+    {from: "talk", port: "completed", to: "done"},
+    {from: "talk", port: "unavailable", to: "no-bot"}
+  ]
+}')")"
+phone_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_answers_bridged_uas.xml \
+  -i "$stack_address" -p 5141 -mi "$stack_address" -mp 6241 \
+  -m 1 -timeout 120s)"
+bot_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+  python /scenarios/stub_bot.py --host "$stack_address" --port "$BOT_PORT" \
+  --pbx "http://$stack_address:8080" --secret "$bot_secret" \
+  --finish --listen-secs 2 --linger-secs 1 --calls 1 --stop-recording-after-transfer \
+  --transfer '[{"destination": "support", "mode": "cold", "summary": "wants to change an order"}]')"
+listening=""
+for _ in $(seq 40); do
+  if [ "$(said "$bot_container" "is listening on")" -ge 1 ]; then
+    listening=1
+    break
+  fi
+  sleep 0.25
+done
+[ -n "$listening" ] || fail "the stub bot did not start listening"
+stopped_after_call_id="e2e-recorded-bot-transfer-stop-$run@example.invalid"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_transferred_uac.xml \
+  -i "$stack_address" -p 5155 -mi "$stack_address" -mp 6268 \
+  -s +15550158 -cid_str "$stopped_after_call_id" \
+  -m 1 -timeout 120s -timeout_error "$stack_address:5060" >"$work/sipp-$stopped_after_call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$stopped_after_call_id.log" >&2
+  docker logs "$phone_container" 2>&1 | tail -n 40 >&2
+  docker logs "$bot_container" 2>&1 | tail -n 20 >&2
+  docker rm --force "$phone_container" "$bot_container" >/dev/null 2>&1 || true
+  bot_container=""
+  fail "the call whose bot stops the recording after its transfer did not complete"
+fi
+phone_passed "$phone_container" "the extension a voice bot put a call through to before stopping its recording"
+docker rm --force "$phone_container" >/dev/null 2>&1 || true
+timeout 60 docker wait "$bot_container" >/dev/null 2>&1 || true
+docker logs "$bot_container" >"$work/bot-$stopped_after_call_id.log" 2>&1 || true
+docker rm --force "$bot_container" >/dev/null 2>&1 || true
+bot_container=""
+seen="$(sed -n 's/^served: //p' "$work/bot-$stopped_after_call_id.log" | tail -n 1)"
+jq -e '(.transfers | length) == 1 and .transfers[0].status == 200 and .transfers[0].body.outcome == "completed"
+  and .recording_stops_after_transfer == [{"status": 200, "body": {"stopped": true}}]
+  and .report_after_transfer.status == 404 and .report_after_transfer.body == null' <<<"$seen" >/dev/null ||
+  fail "after its transfer the bot's stop was not 200 stopped, or a report on the token was not the bare 404: $seen"
+record="$(call_record "$stopped_after_call_id")"
+jq -e --arg flow "$stopped_after_transfer_flow" '.flow_id == $flow and .final_code == 200
+  and .outcome == {outcome: "transferred", to: "support", mode: "cold"}
+  and (.trace | any(.step == "note" and (.text // "") == "recording stopped at the bot'"'"'s request"))' \
+  <<<"$record" >/dev/null || fail "the call whose bot stopped the recording after its transfer was kept as $record"
+stopped_after_call="$(jq -r .id <<<"$record")"
+parts="$(api_call GET "/calls/$stopped_after_call/recording")"
+[ "$(jq length <<<"$parts")" = 2 ] ||
+  fail "the bot's conversation and the phone's, stopped, must still be two parts, not $(jq length <<<"$parts"): $parts"
+# The phone's part ended at the stop, so it is shorter than the same part of the call nobody stopped.
+jq -e --argjson whole "$transferred_second_part_ms" '[.[].position] == [1, 2] and .[0].duration_ms > 500
+  and .[1].duration_ms > 0 and (.[1].duration_ms + 800 < $whole)' <<<"$parts" >/dev/null ||
+  fail "the phone's part was not cut short by the stop (the unstopped one lasted ${transferred_second_part_ms} ms): $parts"
+# The positive control beside it: the unstopped transfer above carries no stop note.
+jq -e '(.trace | any(.step == "note" and (.text // "") == "recording stopped at the bot'"'"'s request") | not)' \
+  <<<"$(call_record "e2e-recorded-bot-transfer-$run@example.invalid")" >/dev/null ||
+  fail "the transfer whose bot never stopped the recording has a stop note in its path"
+wait_for_upload "$stopped_after_call" '.status == 200'
+wait_for_delivery "$stopped_after_call" '.state == "delivered"'
+api_call DELETE "/flows/$stopped_after_transfer_flow" >/dev/null || fail "the stop-after-transfer flow could not be removed"
 
 # ── 3. A body signed with a key the receiver does not hold FAILS at the receiver, and a receiver that is down and
 # then up still gets the call. Both through one resend of the transferred call (still delivered, its audio still

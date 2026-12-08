@@ -6,6 +6,23 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **A voice bot can stop its call's recording.** `POST /voice/sessions/{token}/recording/stop`, with the bot's
+  own Bearer secret like a report or a transfer, stops the recording the call is having, whether a Record step
+  or the organisation's default recording started it. `200 {"stopped": true}` when it was running;
+  `200 {"stopped": false, "reason": "already_stopped" | "no_recording"}` for a repeat or a call nobody records;
+  `503 {"stopped": false, "reason": "engine_refused"}` when the media engine would not stop it, in which case it
+  is still running and the bot may ask again. What was recorded up to then is kept and delivered like any
+  recording, nothing starts it again (a bridge after a transfer included), and a later Record step takes
+  `failed`. The call's path notes the stop; the recording delivery's metadata has no field for it. After a
+  transfer that completed, the token stays valid until the call hangs up, for this one request only: it stops
+  the recording of the call now carrying it, and every other route on that token is the bare `404`.
+- **A Prepare bot block has a third exit, `ready_record`.** A bot says `{"record": true}` in its ready post and
+  the call leaves by `ready_record` when that port is connected, so a flow can send it through a Record step.
+  `ready_record` is optional: left unconnected, or with `record` false or absent, the call takes `ready`, so
+  flows and bots written before it are unchanged.
+
 ### Fixed
 
 - **A call through a trunk that challenges every request no longer ends when it is connected.** siphon-sip

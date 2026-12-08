@@ -210,7 +210,7 @@ pub const fn info(kind: BlockKind) -> BlockInfo {
             Family::VoiceAi,
             "Ring the caller while a voice bot gets ready, then carry on.",
             PortRule::Fixed {
-                ports: &[port::READY, port::UNAVAILABLE],
+                ports: &[port::READY, port::READY_RECORD, port::UNAVAILABLE],
             },
         ),
         BlockKind::VoiceMenu => (

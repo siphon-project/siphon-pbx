@@ -309,6 +309,182 @@ class OriginateRequests(unittest.TestCase):
         )
 
 
+class _RecordingPbx(BaseHTTPRequestHandler):
+    """A PBX holding one recorded call: the first request to stop it stops it, a repeat finds it stopped."""
+
+    stops: list = []
+
+    def do_GET(self) -> None:  # noqa: N802 - the name http.server calls
+        self._answer(200, {"kind": "call", "options": []})
+
+    def do_POST(self) -> None:  # noqa: N802
+        length = int(self.headers.get("content-length", "0"))
+        self.rfile.read(length)
+        if self.path.endswith("/recording/stop"):
+            _RecordingPbx.stops.append((self.path, self.headers.get("authorization")))
+            if len(_RecordingPbx.stops) == 1:
+                self._answer(200, {"stopped": True})
+            else:
+                self._answer(200, {"stopped": False, "reason": "already_stopped"})
+        else:
+            self.send_response(204)
+            self.end_headers()
+
+    def _answer(self, status: int, body: dict) -> None:
+        raw = json.dumps(body).encode("utf-8")
+        self.send_response(status)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def log_message(self, *_arguments) -> None:
+        pass
+
+
+class StopRecordingRequests(unittest.TestCase):
+    """The stub's half of stopping a recording: who asks, how many times, and what it is answered."""
+
+    def setUp(self) -> None:
+        _RecordingPbx.stops = []
+        stub_bot.SESSIONS.clear()
+        self.server = HTTPServer(("127.0.0.1", 0), _RecordingPbx)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.server.server_port}"
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+    def _serve(self, token: str, times: int) -> dict:
+        arguments = argparse.Namespace(
+            pbx=self.base, secret="secret", other_secret="", listen_secs=0.2, linger_secs=0.1,
+            transfer="", transfer_timeout_secs=5.0, close_wait_secs=2.0, consult="accept",
+            fail=False, finish=True, report="sales", originate="", originate_hold_secs=0.2,
+            stop_recording=times,
+        )
+        engine = _Engine(token)
+        closer = threading.Timer(1.0, engine.close)
+        closer.start()
+        try:
+            return stub_bot.serve_one_call(engine.theirs, arguments)
+        finally:
+            closer.cancel()
+            engine.theirs.close()
+            engine.ours.close()
+
+    def test_the_bot_asks_as_often_as_told_and_reads_each_answer(self) -> None:
+        seen = self._serve("record-1", 2)
+        self.assertEqual(
+            [(entry["status"], entry["body"]) for entry in seen["recording_stops"]],
+            [
+                (200, {"stopped": True}),
+                (200, {"stopped": False, "reason": "already_stopped"}),
+            ],
+        )
+        self.assertEqual(
+            _RecordingPbx.stops,
+            [("/voice/sessions/record-1/recording/stop", "Bearer secret")] * 2,
+        )
+        # And it went on to report as told.
+        self.assertEqual(seen["report"], {"outcome": "finished"})
+
+    def test_a_bot_not_told_to_stop_the_recording_asks_for_nothing(self) -> None:
+        seen = self._serve("record-2", 0)
+        self.assertNotIn("recording_stops", seen)
+        self.assertEqual(_RecordingPbx.stops, [])
+
+
+class _TransferredPbx(BaseHTTPRequestHandler):
+    """A PBX whose call was put through: its token still takes a stop and nothing else (a bare 404)."""
+
+    asked: list = []
+
+    def do_GET(self) -> None:  # noqa: N802
+        self._answer(200, {"kind": "call", "options": []})
+
+    def do_POST(self) -> None:  # noqa: N802
+        length = int(self.headers.get("content-length", "0"))
+        self.rfile.read(length)
+        _TransferredPbx.asked.append((self.path, self.headers.get("authorization")))
+        if self.path.endswith("/transfer"):
+            self._answer(200, {"outcome": "completed"})
+        elif self.path.endswith("/recording/stop"):
+            self._answer(200, {"stopped": True})
+        else:
+            self.send_response(404)
+            self.send_header("content-length", "0")
+            self.end_headers()
+
+    def _answer(self, status: int, body: dict) -> None:
+        raw = json.dumps(body).encode("utf-8")
+        self.send_response(status)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def log_message(self, *_arguments) -> None:
+        pass
+
+
+class StopRecordingAfterTransfer(unittest.TestCase):
+    def setUp(self) -> None:
+        _TransferredPbx.asked = []
+        stub_bot.SESSIONS.clear()
+        self.server = HTTPServer(("127.0.0.1", 0), _TransferredPbx)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.server.server_port}"
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+    def _serve(self, token: str, after: bool) -> dict:
+        arguments = argparse.Namespace(
+            pbx=self.base, secret="secret", other_secret="", listen_secs=0.2, linger_secs=0.1,
+            transfer='[{"destination": "support", "mode": "cold"}]', transfer_timeout_secs=5.0,
+            close_wait_secs=2.0, consult="accept", fail=False, finish=True, report="sales",
+            originate="", originate_hold_secs=0.2, stop_recording=0,
+            stop_recording_after_transfer=after, after_transfer_wait_secs=0.1,
+        )
+        engine = _Engine(token)
+        closer = threading.Timer(0.6, engine.close)
+        closer.start()
+        try:
+            return stub_bot.serve_one_call(engine.theirs, arguments)
+        finally:
+            closer.cancel()
+            engine.theirs.close()
+            engine.ours.close()
+
+    def test_the_bot_stops_the_recording_after_the_transfer_and_a_report_is_refused(self) -> None:
+        seen = self._serve("after-1", True)
+        self.assertEqual(seen["transfers"][0]["body"], {"outcome": "completed"})
+        self.assertEqual(
+            seen["recording_stops_after_transfer"], [{"status": 200, "body": {"stopped": True}}]
+        )
+        self.assertEqual(seen["report_after_transfer"], {"status": 404, "body": None})
+        paths = [path for path, _ in _TransferredPbx.asked]
+        self.assertEqual(
+            paths,
+            [
+                "/voice/sessions/after-1/transfer",
+                "/voice/sessions/after-1/recording/stop",
+                "/voice/sessions/after-1/report",
+            ],
+        )
+        self.assertTrue(all(auth == "Bearer secret" for _, auth in _TransferredPbx.asked))
+
+    def test_a_bot_not_told_to_stop_after_the_transfer_asks_for_nothing_more(self) -> None:
+        seen = self._serve("after-2", False)
+        self.assertNotIn("recording_stops_after_transfer", seen)
+        self.assertNotIn("report_after_transfer", seen)
+        self.assertEqual(
+            [path for path, _ in _TransferredPbx.asked], ["/voice/sessions/after-2/transfer"]
+        )
+
+
 class _PreparePbx(BaseHTTPRequestHandler):
     """A PBX holding one preparing session: it serves the brief and takes the ready callback."""
 
@@ -372,16 +548,21 @@ class PrepareNotices(unittest.TestCase):
         self.server.shutdown()
         self.server.server_close()
 
-    def _arguments(self, mode: str = "ready", connect: str = "") -> argparse.Namespace:
+    def _arguments(
+        self, mode: str = "ready", connect: str = "", record: bool = False
+    ) -> argparse.Namespace:
         return argparse.Namespace(
-            pbx=self.base, secret="a-long-enough-secret", prepare=mode, prepare_delay_secs=0.1, connect=connect
+            pbx=self.base, secret="a-long-enough-secret", prepare=mode, prepare_delay_secs=0.1,
+            connect=connect, record=record,
         )
 
-    def _post(self, raw: bytes, mode: str = "ready", connect: str = "") -> tuple[dict, bytes]:
+    def _post(
+        self, raw: bytes, mode: str = "ready", connect: str = "", record: bool = False
+    ) -> tuple[dict, bytes]:
         ours, theirs = socket.socketpair()
         try:
             ours.sendall(raw)
-            seen = stub_bot.serve_one_call(theirs, self._arguments(mode, connect))
+            seen = stub_bot.serve_one_call(theirs, self._arguments(mode, connect, record))
             theirs.close()
             answer = b""
             while True:
@@ -410,6 +591,16 @@ class PrepareNotices(unittest.TestCase):
                 ("POST", "/voice/sessions/tok1/ready", "Bearer a-long-enough-secret"),
             ],
         )
+        self.assertEqual(_PreparePbx.requests[1][3], {})
+
+    def test_a_ready_asks_for_the_call_to_be_recorded_only_when_told_to(self) -> None:
+        seen, _ = self._post(_signed_post("a-long-enough-secret", self.PAYLOAD), record=True)
+        self.assertEqual(seen["ready_said"], {"record": True})
+        self.assertEqual(_PreparePbx.requests[1][3], {"record": True})
+        # The control: the same bot, not told to, says nothing about recording.
+        _PreparePbx.requests = []
+        seen, _ = self._post(_signed_post("a-long-enough-secret", self.PAYLOAD))
+        self.assertEqual(seen["ready_said"], {})
         self.assertEqual(_PreparePbx.requests[1][3], {})
 
     def test_a_ready_names_the_instance_when_told_to(self) -> None:

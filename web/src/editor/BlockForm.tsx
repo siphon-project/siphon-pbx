@@ -1817,6 +1817,11 @@ function Settings({
             Tells the bot about the call without answering it, so put this before the first announcement. A
             Voice bot or Spoken menu later in the flow that names the same bot picks up what was prepared.
           </p>
+          <p className="faint" style={{ fontSize: 12, margin: 0 }}>
+            The ready and record output is for a bot that says it is ready and asks for the call to be
+            recorded, so you can send that call through a Record step. Leave it unconnected and that bot takes
+            the ready output like any other.
+          </p>
         </>
       );
     case "voice_menu": {

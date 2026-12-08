@@ -137,6 +137,7 @@ pub async fn pump(
                     VoiceReport::Chose { .. }
                     | VoiceReport::Transfer(_)
                     | VoiceReport::Originate(_)
+                    | VoiceReport::StopRecording(_)
                     | VoiceReport::Ready { .. },
                 ) => continue,
                 None => {

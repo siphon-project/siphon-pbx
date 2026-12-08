@@ -304,6 +304,11 @@ impl Build {
                     .edges
                     .iter()
                     .any(|edge| edge.from == node.id && edge.port == port);
+                // Optional, and left unconnected unless a test draws it: an unwired `ready_record` is how a
+                // flow written before it existed looks, and the call takes `ready`.
+                if port.as_str() == port::READY_RECORD {
+                    continue;
+                }
                 if !wired {
                     extra.push((node.id.clone(), port));
                 }
@@ -8459,11 +8464,90 @@ fn a_bot_that_is_ready_takes_the_ready_port_and_the_call_is_still_ringing() {
     assert_eq!(releases(&simulation), 0, "a bot that is ready is kept");
 }
 
+/// A flow that prepares a bot and draws all three of its ports, each to a hang-up named after it.
+fn prepare_flow_with_ready_record_wired(bot: &str) -> Arc<Flow> {
+    Build::new()
+        .node("prepare", prepare_block(Some(bot), 10))
+        .wire("in", port::NEXT, "prepare")
+        .node("recorded", Block::HangUp)
+        .wire("prepare", port::READY_RECORD, "recorded")
+        .finish_as_stored()
+}
+
+fn ready_asking_to_record(record: bool) -> Scenario {
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.prepare = Some(PrepareAnswer::ReadyAfter {
+        after_ms: 500,
+        record,
+    });
+    scenario
+}
+
+#[test]
+fn a_bot_that_is_ready_and_asks_to_record_takes_ready_record_when_it_is_connected() {
+    let scenario = ready_asking_to_record(true);
+    let simulation = run(prepare_flow_with_ready_record_wired(ASSISTANT), &scenario);
+    assert_eq!(simulation.path(), vec!["in", "prepare", "recorded"]);
+    assert_eq!(releases(&simulation), 0, "a bot that is ready is kept");
+    assert!(!commands_of(&simulation).contains(&&Command::Answer));
+}
+
+#[test]
+fn a_bot_that_asks_to_record_takes_ready_when_ready_record_is_not_connected() {
+    let scenario = ready_asking_to_record(true);
+    let simulation = run(prepare_only_flow(Some(ASSISTANT), 10), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:prepare:ready");
+    assert_eq!(releases(&simulation), 0, "the bot is still kept and used");
+}
+
+#[test]
+fn a_bot_that_does_not_ask_to_record_takes_ready_even_when_ready_record_is_connected() {
+    // The positive control for the two above: the same flow, the same bot, and only `record` differs.
+    let scenario = ready_asking_to_record(false);
+    let simulation = run(prepare_flow_with_ready_record_wired(ASSISTANT), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:prepare:ready");
+}
+
+#[test]
+fn a_bot_that_says_nothing_about_recording_takes_ready_even_when_ready_record_is_connected() {
+    // No scenario answer at all: the default bot is ready at once and never asks for a recording.
+    let simulation = run(
+        prepare_flow_with_ready_record_wired(ASSISTANT),
+        &scenario(WEDNESDAY_1728),
+    );
+    assert_eq!(ended_at_node(&simulation), "end:prepare:ready");
+}
+
+#[test]
+fn ready_record_leaves_the_bot_prepared_so_a_later_voice_block_reuses_it() {
+    let flow = Build::new()
+        .node("prepare", prepare_block(Some(ASSISTANT), 10))
+        .wire("in", port::NEXT, "prepare")
+        .node("bot", voice_bot_of(Some(ASSISTANT), 300))
+        .wire("prepare", port::READY_RECORD, "bot")
+        .wire("prepare", port::READY, "bot")
+        .finish();
+    let mut scenario = ready_asking_to_record(true);
+    scenario.bot = Some(BotAnswer::Finishes { after_ms: 1_000 });
+    let simulation = run(flow, &scenario);
+    assert_eq!(
+        left_by(&simulation, port::READY_RECORD),
+        "the bot is ready and asks to record"
+    );
+    assert_eq!(
+        voice_bots_started(&simulation),
+        vec![(VoiceBotId::from(ASSISTANT), true)]
+    );
+}
+
 #[test]
 fn a_bot_that_is_ready_after_a_delay_holds_the_call_for_exactly_that_long() {
     // The positive control for the timeout test below: one millisecond inside the wait still gets through.
     let mut scenario = scenario(WEDNESDAY_1728);
-    scenario.prepare = Some(PrepareAnswer::ReadyAfter { after_ms: 9_999 });
+    scenario.prepare = Some(PrepareAnswer::ReadyAfter {
+        after_ms: 9_999,
+        record: false,
+    });
     let simulation = run(prepare_only_flow(Some(ASSISTANT), 10), &scenario);
     assert_eq!(ended_at_node(&simulation), "end:prepare:ready");
     assert_eq!(elapsed_ms(&simulation, &scenario), 9_999);
@@ -8512,7 +8596,10 @@ fn an_answer_that_comes_after_the_wait_is_ignored() {
     // on its way to the bot; the late answer must neither move the call nor make the bot that follows
     // look prepared.
     let mut scenario = scenario(WEDNESDAY_1728);
-    scenario.prepare = Some(PrepareAnswer::ReadyAfter { after_ms: 10_001 });
+    scenario.prepare = Some(PrepareAnswer::ReadyAfter {
+        after_ms: 10_001,
+        record: false,
+    });
     scenario.bot = Some(BotAnswer::Finishes { after_ms: 1_000 });
     let simulation = run(prepare_then_greet_then_bot(ASSISTANT, ASSISTANT), &scenario);
     assert_eq!(
@@ -8733,7 +8820,10 @@ fn a_caller_who_hangs_up_while_the_bot_is_preparing_cancels_the_wait_and_release
     // Nothing is left pending: the timer that was cancelled firing anyway, or the bot answering, is
     // ignored by a finished call.
     assert_eq!(feed(&mut executor, Event::TimerFired { timer }), Vec::new());
-    assert_eq!(feed(&mut executor, Event::VoiceBotReady), Vec::new());
+    assert_eq!(
+        feed(&mut executor, Event::VoiceBotReady { record: false }),
+        Vec::new()
+    );
 }
 
 #[test]
@@ -8850,16 +8940,60 @@ fn a_prepare_block_naming_no_bot_is_refused_when_there_are_several_and_the_rule_
 }
 
 #[test]
-fn a_prepare_block_has_the_ports_ready_and_unavailable_and_names_its_bot() {
+fn a_prepare_block_has_the_ports_ready_ready_record_and_unavailable_and_names_its_bot() {
     let block = prepare_block(Some(ASSISTANT), 10);
     assert_eq!(
         block.ports(),
-        vec![PortId::from(port::READY), PortId::from(port::UNAVAILABLE)]
+        vec![
+            PortId::from(port::READY),
+            PortId::from(port::READY_RECORD),
+            PortId::from(port::UNAVAILABLE)
+        ]
+    );
+    assert_eq!(
+        block.optional_ports(),
+        vec![PortId::from(port::READY_RECORD)],
+        "only ready_record may be left unconnected"
     );
     assert_eq!(block.kind(), BlockKind::PrepareVoiceBot);
     assert!(!block.kind().needs_the_engines_audio());
     assert_eq!(block.references().len(), 1);
     assert_eq!(prepare_block(None, 10).references().len(), 0);
+}
+
+fn publish_errors_of(flow: &Flow) -> Vec<IssueCode> {
+    validate(flow, &directory())
+        .issues
+        .iter()
+        .filter(|issue| issue.severity == Severity::Error)
+        .map(|issue| issue.code)
+        .collect()
+}
+
+#[test]
+fn a_prepare_block_may_leave_ready_record_unconnected_but_not_ready_or_unavailable() {
+    // Unconnected: the flow every bot and flow written before `ready_record` has.
+    let without = Build::new()
+        .node("prepare", prepare_block(Some(ASSISTANT), 10))
+        .wire("in", port::NEXT, "prepare")
+        .finish_without_validating();
+    assert_eq!(publish_errors_of(&without), Vec::<IssueCode>::new());
+    // Connected as well: a flow that uses it.
+    let with = prepare_flow_with_ready_record_wired(ASSISTANT);
+    assert_eq!(publish_errors_of(&with), Vec::<IssueCode>::new());
+    // The positive control: the validator still refuses a required port left unconnected, so the first
+    // assertion is not passing because nothing is checked.
+    let mut missing_ready = Build::new()
+        .node("prepare", prepare_block(Some(ASSISTANT), 10))
+        .wire("in", port::NEXT, "prepare")
+        .finish_without_validating();
+    missing_ready
+        .edges
+        .retain(|edge| edge.port.as_str() != port::READY);
+    assert_eq!(
+        publish_errors_of(&missing_ready),
+        vec![IssueCode::UnconnectedPort]
+    );
 }
 
 // ── trunks that carry extensions ────────────────────────────────────────────────────────────────
