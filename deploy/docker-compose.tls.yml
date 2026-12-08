@@ -65,7 +65,7 @@ services:
   # stops this, and Caddy with it, rather than starting the proxy open.
   init-proxy:
     logging: *logging
-    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.7}
+    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.9}
     user: "0:0"
     command: ["init-proxy", "/proxy"]
     environment:
