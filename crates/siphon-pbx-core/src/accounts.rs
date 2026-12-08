@@ -13,6 +13,7 @@ use crate::audit::{self, Actor};
 use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::operators::SessionOperator;
+use crate::password_lockout::{self, Account};
 use crate::sessions::{SessionUser, check_password, hash_password};
 use crate::{OperatorId, TenantId, UserId, password, second_factor, sip_credentials};
 
@@ -184,7 +185,8 @@ impl Found {
 /// ends, with its pending sign-ins and any passkey it was part way through adding, since each of those
 /// was proven with the old password. Its second factor and its passkeys stay. The reset is in the
 /// audit log as `password.reset` under the account itself, since the command line has no account of
-/// its own. `None`, with nothing changed, when there is no such account.
+/// its own. The account's lock after wrong passwords ([`crate::password_lockout`]) is lifted with it.
+/// `None`, with nothing changed, when there is no such account.
 pub async fn reset_password(
     database: &Database,
     account: ResetFor<'_>,
@@ -229,6 +231,15 @@ pub async fn reset_password(
                     )
                     .await?;
             }
+            // The reset is how a locked account is opened again at once, by whoever can run it.
+            password_lockout::clear(
+                &transaction,
+                Account::User {
+                    tenant,
+                    email: &user.email,
+                },
+            )
+            .await?;
             Found::User(user)
         }
         ResetFor::Operator { email } => {
@@ -267,6 +278,13 @@ pub async fn reset_password(
                     )
                     .await?;
             }
+            password_lockout::clear(
+                &transaction,
+                Account::Operator {
+                    email: &operator.email,
+                },
+            )
+            .await?;
             Found::Operator(operator)
         }
     };

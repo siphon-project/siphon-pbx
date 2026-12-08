@@ -133,6 +133,22 @@ impl ApiError {
         }
     }
 
+    /// Too many wrong passwords for this account, from anywhere, have locked its password sign-in for
+    /// `retry_after` more. 429 rather than 401: the password was not looked at, so saying it is wrong would
+    /// be untrue, and a right one is refused too (refusing only wrong ones would tell a guesser which guess
+    /// was right). Passkey and identity provider sign-in are not affected, which the message says.
+    pub fn account_locked(retry_after: std::time::Duration) -> Self {
+        let minutes = retry_after.as_secs().div_ceil(60).max(1);
+        let unit = if minutes == 1 { "minute" } else { "minutes" };
+        Self::too_many(
+            "account_locked",
+            format!(
+                "too many wrong passwords have locked password sign-in for this account; try again in {minutes} {unit}, or sign in another way"
+            ),
+            retry_after,
+        )
+    }
+
     /// The password sent to confirm a change is not right. 403 for the same reason as a wrong current
     /// password.
     pub fn wrong_password() -> Self {
@@ -315,6 +331,9 @@ impl From<Error> for ApiError {
                 "second_factor_required",
                 error.to_string(),
             ),
+            // 429 with Retry-After, the same whatever the password sent was and whether or not the address
+            // is an account.
+            Error::AccountLocked { retry_after } => Self::account_locked(retry_after),
             error @ Error::EnrolFirst => {
                 Self::new(StatusCode::CONFLICT, "enrol_first", error.to_string())
             }

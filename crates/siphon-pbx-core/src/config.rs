@@ -14,6 +14,7 @@ use crate::hostnames::PublicAddress;
 use crate::https::Destinations;
 use crate::seal::MasterKey;
 use crate::second_factor_policy::SecondFactorConfig;
+use crate::security_policy::SecurityConfig;
 use crate::voice_bots::{PrivateNetworks, VoiceRuntime};
 
 /// Where siphon-pbx listens when nothing says otherwise: loopback, so a bare binary is not reachable
@@ -308,6 +309,10 @@ pub struct Config {
     /// they get to enrol. See [`crate::second_factor_policy`].
     #[serde(default)]
     pub second_factor: SecondFactorConfig,
+    /// How an account is locked after repeated wrong passwords and how long a session may sit unused. See
+    /// [`crate::security_policy`].
+    #[serde(default)]
+    pub security: SecurityConfig,
     /// Where an organisation's identity provider may be, beyond the public internet. The operator's alone,
     /// for the reason above: an administrator types the provider's address.
     #[serde(default)]
@@ -1186,6 +1191,7 @@ impl Default for Config {
             teams: TeamsConfig::default(),
             remote_announcements: RemoteAnnouncementsConfig::default(),
             second_factor: SecondFactorConfig::default(),
+            security: SecurityConfig::default(),
             identity_providers: IdentityProvidersConfig::default(),
             trusted_proxies: default_trusted_proxies(),
             single_organisation: None,
@@ -1290,6 +1296,16 @@ pub mod environment {
         "SIPHON_PBX_REQUIRE_SECOND_FACTOR_ORGANISATIONS";
     /// Whole days; blank is unset. See `SecondFactorConfig::grace_days`.
     pub const SECOND_FACTOR_GRACE_DAYS: &str = "SIPHON_PBX_SECOND_FACTOR_GRACE_DAYS";
+    /// Whole wrong passwords, at least 1; blank is unset. See `SecurityConfig::account_lockout_failures`.
+    pub const ACCOUNT_LOCKOUT_FAILURES: &str = "SIPHON_PBX_ACCOUNT_LOCKOUT_FAILURES";
+    /// Whole minutes, at least 1; blank is unset. See `SecurityConfig::account_lockout_window_minutes`.
+    pub const ACCOUNT_LOCKOUT_WINDOW_MINUTES: &str = "SIPHON_PBX_ACCOUNT_LOCKOUT_WINDOW_MINUTES";
+    /// Whole minutes, at least 1; blank is unset. See `SecurityConfig::account_lockout_minutes`.
+    pub const ACCOUNT_LOCKOUT_MINUTES: &str = "SIPHON_PBX_ACCOUNT_LOCKOUT_MINUTES";
+    /// Whole minutes, 0 is off; blank is unset. See `SecurityConfig::operator_session_idle_minutes`.
+    pub const OPERATOR_SESSION_IDLE_MINUTES: &str = "SIPHON_PBX_OPERATOR_SESSION_IDLE_MINUTES";
+    /// Whole minutes, 0 is off; blank is unset. See `SecurityConfig::session_idle_minutes`.
+    pub const SESSION_IDLE_MINUTES: &str = "SIPHON_PBX_SESSION_IDLE_MINUTES";
     /// The directory the geo databases are read from. Blank is unset. See `Config::geoip_dir`.
     pub const GEOIP_DIR: &str = "SIPHON_PBX_GEOIP_DIR";
     /// The TLS proxy's directory. Blank is unset. See `Config::proxy_dir`.
@@ -1530,6 +1546,8 @@ impl Config {
         config.remote_announcements = config.remote_announcements.with_environment(&lookup)?;
         config.second_factor = config.second_factor.with_environment(&lookup)?;
         config.second_factor.validate()?;
+        config.security = config.security.with_environment(&lookup)?;
+        config.security.validate()?;
         if let Some(directory) = lookup(environment::GEOIP_DIR)
             .map(|directory| directory.trim().to_owned())
             .filter(|directory| !directory.is_empty())
@@ -3708,6 +3726,45 @@ mod tests {
             Config::load(Some(&path), environment(&[])),
             Err(ConfigError::Parse { .. })
         ));
+        std::fs::remove_dir_all(&directory).expect("cleanup");
+    }
+
+    #[test]
+    fn the_security_settings_read_from_the_file_and_the_environment_wins() {
+        let directory =
+            std::env::temp_dir().join(format!("siphon-pbx-config-security-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let path = directory.join("siphon-pbx.yaml");
+        let default = Config::load(None, environment(&[])).expect("load");
+        assert_eq!(default.security, SecurityConfig::default());
+        std::fs::write(
+            &path,
+            "security:\n  account_lockout_failures: 5\n  session_idle_minutes: 20\n",
+        )
+        .expect("write");
+        let from_file = Config::load(Some(&path), environment(&[])).expect("load");
+        assert_eq!(from_file.security.account_lockout_failures, 5);
+        assert_eq!(from_file.security.session_idle_minutes, 20);
+        assert_eq!(from_file.security.account_lockout_minutes, 15);
+        let overridden = Config::load(
+            Some(&path),
+            environment(&[(environment::ACCOUNT_LOCKOUT_FAILURES, "7")]),
+        )
+        .expect("load");
+        assert_eq!(overridden.security.account_lockout_failures, 7);
+        assert_eq!(overridden.security.session_idle_minutes, 20);
+        // A misspelt key is refused, and a lockout of nothing stops the load.
+        std::fs::write(&path, "security:\n  lockout_failures: 5\n").expect("write");
+        assert!(Config::load(Some(&path), environment(&[])).is_err());
+        let zero = Config::load(
+            None,
+            environment(&[(environment::ACCOUNT_LOCKOUT_MINUTES, "0")]),
+        )
+        .expect_err("zero");
+        assert!(
+            zero.to_string().contains("account_lockout_minutes"),
+            "{zero}"
+        );
         std::fs::remove_dir_all(&directory).expect("cleanup");
     }
 

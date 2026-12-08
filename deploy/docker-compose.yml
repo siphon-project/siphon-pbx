@@ -139,6 +139,14 @@ services:
       SIPHON_PBX_REQUIRE_SECOND_FACTOR_OPERATORS: ${SIPHON_PBX_REQUIRE_SECOND_FACTOR_OPERATORS:-}
       SIPHON_PBX_REQUIRE_SECOND_FACTOR_ORGANISATIONS: ${SIPHON_PBX_REQUIRE_SECOND_FACTOR_ORGANISATIONS:-}
       SIPHON_PBX_SECOND_FACTOR_GRACE_DAYS: ${SIPHON_PBX_SECOND_FACTOR_GRACE_DAYS:-}
+      # Lock an account's password sign-in after repeated wrong passwords (blank keeps 10 wrong passwords in 15
+      # minutes, locked for 15), and end a session unused for this long (blank keeps 60 minutes for operators
+      # and none for organisations; 0 is off).
+      SIPHON_PBX_ACCOUNT_LOCKOUT_FAILURES: ${SIPHON_PBX_ACCOUNT_LOCKOUT_FAILURES:-}
+      SIPHON_PBX_ACCOUNT_LOCKOUT_WINDOW_MINUTES: ${SIPHON_PBX_ACCOUNT_LOCKOUT_WINDOW_MINUTES:-}
+      SIPHON_PBX_ACCOUNT_LOCKOUT_MINUTES: ${SIPHON_PBX_ACCOUNT_LOCKOUT_MINUTES:-}
+      SIPHON_PBX_OPERATOR_SESSION_IDLE_MINUTES: ${SIPHON_PBX_OPERATOR_SESSION_IDLE_MINUTES:-}
+      SIPHON_PBX_SESSION_IDLE_MINUTES: ${SIPHON_PBX_SESSION_IDLE_MINUTES:-}
       # How long a recorded call's upload waits after its first failed attempt, in seconds (1 to 3600); it
       # doubles up to an hour and the upload is given up after 8 attempts. Blank keeps 60. Only an end-to-end
       # test sets it short, to watch a retry; production leaves it.

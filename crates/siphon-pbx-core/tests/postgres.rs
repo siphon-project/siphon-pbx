@@ -52,6 +52,7 @@ use siphon_pbx_core::second_factor::{
 use siphon_pbx_core::second_factor_policy::{
     self, SecondFactorConfig, SecondFactorStanding, SignedInWith,
 };
+use siphon_pbx_core::security_policy::{self, SecurityConfig};
 use siphon_pbx_core::sessions::NewSession;
 use siphon_pbx_core::setup::{ExtensionRange, InvitedAdministrator, TenantSetup};
 use siphon_pbx_core::smtp_sink::{self, SinkBehaviour, SmtpSink};
@@ -1838,7 +1839,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
             108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
             125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141,
-            142, 143,
+            142, 143, 144,
         ]
     );
     drop(connection);
@@ -3911,7 +3912,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
                 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123,
                 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
-                140, 141, 142, 143,
+                140, 141, 142, 143, 144,
             ]
         );
     }
@@ -42878,7 +42879,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
         vec![
             105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
             122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138,
-            139, 140, 141, 142, 143,
+            139, 140, 141, 142, 143, 144,
         ]
     );
     drop(connection);
@@ -43281,7 +43282,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
         vec![
             106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
             123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
-            140, 141, 142, 143
+            140, 141, 142, 143, 144
         ]
     );
     assert_eq!(report.schema_version, latest_version());
@@ -43317,6 +43318,8 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
     expected.insert("cdr_delivery_outbox".to_owned(), 0);
     expected.insert("carrier_network_approvals".to_owned(), 0);
     expected.insert("deployment_second_factor_policy".to_owned(), 1);
+    expected.insert("password_failures".to_owned(), 0);
+    expected.insert("deployment_security_policy".to_owned(), 1);
     assert_eq!(row_counts(&*connection, "siphon_pbx").await, expected);
     let partitions: i64 = connection
         .query_one(
@@ -50015,5 +50018,869 @@ async fn the_users_list_shows_who_has_enrolled_and_how_many_passkeys_they_can_us
         .expect("people");
     assert!(after.users[0].second_factor);
     assert_eq!(after.users[0].passkeys, 1);
+    test.finish().await.expect("cleanup");
+}
+
+// ---- Account lockout and idle sessions -------------------------------------------------------------
+
+/// How long a lock has left, for a sign-in that must have been refused for one. A different answer is a
+/// failure of the test.
+fn locked_for(attempt: Result<Option<SignedIn>, Error>) -> std::time::Duration {
+    match attempt {
+        Err(Error::AccountLocked { retry_after }) => retry_after,
+        Ok(Some(_)) => panic!("signed in, but the account should be locked"),
+        Ok(None) => panic!("answered as a wrong password, but the account should be locked"),
+        Err(error) => panic!("failed another way: {error}"),
+    }
+}
+
+/// A wrong password for `email` at `at`: `Ok(None)`, which is not a lock.
+async fn wrong_user_password(
+    test: &TestDatabase,
+    tenant: &TenantId,
+    email: &str,
+    at: jiff::Timestamp,
+) {
+    let attempt = sessions::sign_in(&test.database, tenant, email, "not the password", at).await;
+    assert!(
+        matches!(attempt, Ok(None)),
+        "a wrong password before the lock"
+    );
+}
+
+async fn wrong_operator_password(test: &TestDatabase, email: &str, at: jiff::Timestamp) {
+    let attempt = operators::sign_in(&test.database, email, "not the password", at).await;
+    assert!(
+        matches!(attempt, Ok(None)),
+        "a wrong password before the lock"
+    );
+}
+
+async fn count_of(test: &TestDatabase, query: &str) -> i64 {
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(query, &[])
+        .await
+        .expect("count")
+        .get(0)
+}
+
+#[tokio::test]
+async fn the_deployment_row_starts_with_the_release_defaults_and_apply_writes_every_setting() {
+    let (test, _tenant, _user) = set_up().await;
+    let row = test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(
+            "SELECT lockout_failures, lockout_window_minutes, lockout_minutes, operator_idle_minutes,
+                    user_idle_minutes, length(subject_key) FROM deployment_security_policy",
+            &[],
+        )
+        .await
+        .expect("the one row");
+    let read = |index: usize| row.get::<_, i32>(index);
+    assert_eq!(
+        [read(0), read(1), read(2), read(3), read(4)],
+        [10, 15, 15, 60, 0]
+    );
+    assert_eq!(read(5), 32, "a 256-bit key made by the migration");
+    let key_before: Vec<u8> = test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .query_one("SELECT subject_key FROM deployment_security_policy", &[])
+        .await
+        .expect("key")
+        .get(0);
+
+    let set = SecurityConfig {
+        account_lockout_failures: 3,
+        account_lockout_window_minutes: 4,
+        account_lockout_minutes: 5,
+        operator_session_idle_minutes: 6,
+        session_idle_minutes: 7,
+    };
+    security_policy::apply_deployment(&test.database, &set)
+        .await
+        .expect("apply");
+    let row = test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(
+            "SELECT lockout_failures, lockout_window_minutes, lockout_minutes, operator_idle_minutes,
+                    user_idle_minutes, subject_key FROM deployment_security_policy",
+            &[],
+        )
+        .await
+        .expect("the one row");
+    let read = |index: usize| row.get::<_, i32>(index);
+    assert_eq!(
+        [read(0), read(1), read(2), read(3), read(4)],
+        [3, 4, 5, 6, 7]
+    );
+    assert_eq!(
+        row.get::<_, Vec<u8>>(5),
+        key_before,
+        "the key stays when the settings are written"
+    );
+    // A setting the row cannot hold is refused and nothing is written.
+    let refused = security_policy::apply_deployment(
+        &test.database,
+        &SecurityConfig {
+            account_lockout_minutes: 0,
+            ..set
+        },
+    )
+    .await;
+    assert!(refused.is_err());
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn ten_wrong_passwords_lock_the_account_and_then_even_the_right_one_is_refused() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    // The positive control: before the lock, the right password signs in, so the refusals below are the lock
+    // and not a password that never worked.
+    sessions::sign_in(database, &tenant, "admin@example.com", PASSWORD, now())
+        .await
+        .expect("sign in")
+        .map(session_of)
+        .expect("signed in before any wrong password");
+
+    for attempt in 0..10 {
+        // Different spellings of the one address are the one account.
+        let email = ["admin@example.com", " ADMIN@example.com "][attempt % 2];
+        wrong_user_password(&test, &tenant, email, now()).await;
+    }
+    let wrong_after = locked_for(
+        sessions::sign_in(
+            database,
+            &tenant,
+            "admin@example.com",
+            "not the password",
+            now(),
+        )
+        .await,
+    );
+    let right_after = locked_for(
+        sessions::sign_in(database, &tenant, "admin@example.com", PASSWORD, now()).await,
+    );
+    assert_eq!(
+        wrong_after, right_after,
+        "the reply does not depend on the password"
+    );
+    assert_eq!(right_after, std::time::Duration::from_secs(15 * 60));
+    // It is counted once: more wrong passwords while locked write no second audit entry.
+    assert_eq!(
+        count_of(
+            &test,
+            "SELECT count(*) FROM audit_log WHERE action = 'account.locked'"
+        )
+        .await,
+        1
+    );
+    let entry = test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(
+            "SELECT actor_kind, subject, tenant_id::text FROM audit_log WHERE action = 'account.locked'",
+            &[],
+        )
+        .await
+        .expect("the entry");
+    assert_eq!(entry.get::<_, String>(0), "user");
+    assert_eq!(entry.get::<_, String>(1), "admin@example.com");
+    assert_eq!(entry.get::<_, String>(2), tenant.as_str());
+
+    // Time passes on the injected clock: still locked a second before, open at the end.
+    let almost = later(15 * 60 - 1);
+    assert_eq!(
+        locked_for(
+            sessions::sign_in(database, &tenant, "admin@example.com", PASSWORD, almost).await
+        ),
+        std::time::Duration::from_secs(1)
+    );
+    sessions::sign_in(
+        database,
+        &tenant,
+        "admin@example.com",
+        PASSWORD,
+        later(15 * 60),
+    )
+    .await
+    .expect("sign in")
+    .map(session_of)
+    .expect("the lock has ended");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_lock_that_ends_gives_a_full_allowance_again() {
+    let (test, tenant, _user) = set_up().await;
+    for _ in 0..10 {
+        wrong_user_password(&test, &tenant, "admin@example.com", now()).await;
+    }
+    let after = later(15 * 60);
+    for _ in 0..9 {
+        wrong_user_password(&test, &tenant, "admin@example.com", after).await;
+    }
+    // Nine is not ten: the right password still signs in.
+    sessions::sign_in(
+        &test.database,
+        &tenant,
+        "admin@example.com",
+        PASSWORD,
+        after,
+    )
+    .await
+    .expect("sign in")
+    .map(session_of)
+    .expect("signed in");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn wrong_passwords_spread_over_more_than_the_window_never_lock() {
+    let (test, tenant, _user) = set_up().await;
+    // Nine in one window, nine in the next: never ten in fifteen minutes.
+    for _ in 0..9 {
+        wrong_user_password(&test, &tenant, "admin@example.com", now()).await;
+    }
+    for _ in 0..9 {
+        wrong_user_password(&test, &tenant, "admin@example.com", later(15 * 60)).await;
+    }
+    sessions::sign_in(
+        &test.database,
+        &tenant,
+        "admin@example.com",
+        PASSWORD,
+        later(15 * 60),
+    )
+    .await
+    .expect("sign in")
+    .map(session_of)
+    .expect("signed in");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_right_password_clears_the_count() {
+    let (test, tenant, _user) = set_up().await;
+    for _ in 0..9 {
+        wrong_user_password(&test, &tenant, "admin@example.com", now()).await;
+    }
+    sessions::sign_in(
+        &test.database,
+        &tenant,
+        "admin@example.com",
+        PASSWORD,
+        now(),
+    )
+    .await
+    .expect("sign in")
+    .map(session_of)
+    .expect("signed in");
+    // Nine more would be eighteen without the clear; with it, the account is not locked.
+    for _ in 0..9 {
+        wrong_user_password(&test, &tenant, "admin@example.com", now()).await;
+    }
+    sessions::sign_in(
+        &test.database,
+        &tenant,
+        "admin@example.com",
+        PASSWORD,
+        now(),
+    )
+    .await
+    .expect("sign in")
+    .map(session_of)
+    .expect("still not locked");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_address_that_is_no_account_locks_exactly_as_one_that_is_and_is_not_audited() {
+    let (test, tenant, _user) = set_up().await;
+    for _ in 0..10 {
+        wrong_user_password(&test, &tenant, "nobody@example.com", now()).await;
+    }
+    let unknown = locked_for(
+        sessions::sign_in(
+            &test.database,
+            &tenant,
+            "nobody@example.com",
+            PASSWORD,
+            now(),
+        )
+        .await,
+    );
+    assert_eq!(unknown, std::time::Duration::from_secs(15 * 60));
+    // No account, so no audit entry: nothing for the log to be about.
+    assert_eq!(
+        count_of(
+            &test,
+            "SELECT count(*) FROM audit_log WHERE action = 'account.locked'"
+        )
+        .await,
+        0
+    );
+    // The lock is the address's: the real account, with the same wrong password count of nothing, is open.
+    sessions::sign_in(
+        &test.database,
+        &tenant,
+        "admin@example.com",
+        PASSWORD,
+        now(),
+    )
+    .await
+    .expect("sign in")
+    .map(session_of)
+    .expect("another address is not locked");
+    // And an organisation with the same address is a different account.
+    let other = tenants::create(
+        &test.database,
+        &the_operator(&test).await,
+        &amsterdam("Other Office"),
+        &a_plan(),
+    )
+    .await
+    .expect("second organisation");
+    let elsewhere = sessions::sign_in(
+        &test.database,
+        &other,
+        "nobody@example.com",
+        PASSWORD,
+        now(),
+    )
+    .await;
+    assert!(
+        matches!(elsewhere, Ok(None)),
+        "the other organisation is not locked"
+    );
+    // Nothing in the table is an address in clear.
+    let readable = count_of(
+        &test,
+        "SELECT count(*) FROM password_failures WHERE position(convert_to('nobody', 'UTF8') in subject) > 0",
+    )
+    .await;
+    assert_eq!(readable, 0);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_deployments_settings_decide_how_many_and_how_long() {
+    let (test, tenant, _user) = set_up().await;
+    security_policy::apply_deployment(
+        &test.database,
+        &SecurityConfig {
+            account_lockout_failures: 3,
+            account_lockout_minutes: 2,
+            ..SecurityConfig::default()
+        },
+    )
+    .await
+    .expect("apply");
+    for _ in 0..2 {
+        wrong_user_password(&test, &tenant, "admin@example.com", now()).await;
+    }
+    // Two is under three: the positive control.
+    sessions::sign_in(
+        &test.database,
+        &tenant,
+        "admin@example.com",
+        PASSWORD,
+        now(),
+    )
+    .await
+    .expect("sign in")
+    .map(session_of)
+    .expect("not locked at two");
+    for _ in 0..3 {
+        wrong_user_password_or_lock(&test, &tenant, now()).await;
+    }
+    assert_eq!(
+        locked_for(
+            sessions::sign_in(
+                &test.database,
+                &tenant,
+                "admin@example.com",
+                PASSWORD,
+                now()
+            )
+            .await
+        ),
+        std::time::Duration::from_secs(120)
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// A wrong password that may be the one that locks: `Ok(None)` or the lock itself.
+async fn wrong_user_password_or_lock(test: &TestDatabase, tenant: &TenantId, at: jiff::Timestamp) {
+    let attempt = sessions::sign_in(
+        &test.database,
+        tenant,
+        "admin@example.com",
+        "not the password",
+        at,
+    )
+    .await;
+    assert!(matches!(
+        attempt,
+        Ok(None) | Err(Error::AccountLocked { .. })
+    ));
+}
+
+#[tokio::test]
+async fn a_passkey_signs_in_while_the_password_is_locked() {
+    let (test, tenant, _user) = set_up().await;
+    let (administrator, _session) = administrator_session(&test, &tenant).await;
+    let mut authenticator = SoftwareAuthenticator::default();
+    add_passkey(
+        &test,
+        &mut authenticator,
+        Actor::User(&administrator),
+        "office.test",
+        "Laptop",
+        Algorithm::Es256,
+    )
+    .await;
+    // The positive control: the passkey signs in before any lock.
+    passkey_sign_in(&test, &tenant, "office.test", &mut authenticator, 0).await;
+    for _ in 0..10 {
+        wrong_user_password(&test, &tenant, "admin@example.com", now()).await;
+    }
+    locked_for(
+        sessions::sign_in(
+            &test.database,
+            &tenant,
+            "admin@example.com",
+            PASSWORD,
+            now(),
+        )
+        .await,
+    );
+    passkey_sign_in(&test, &tenant, "office.test", &mut authenticator, 0).await;
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn reset_password_lifts_a_users_lock_and_is_still_audited_as_a_reset() {
+    let (test, tenant, _user) = set_up().await;
+    for _ in 0..10 {
+        wrong_user_password(&test, &tenant, "admin@example.com", now()).await;
+    }
+    locked_for(
+        sessions::sign_in(
+            &test.database,
+            &tenant,
+            "admin@example.com",
+            PASSWORD,
+            now(),
+        )
+        .await,
+    );
+    let reset = accounts::reset_password(
+        &test.database,
+        ResetFor::User {
+            tenant: &tenant,
+            email: "admin@example.com",
+        },
+    )
+    .await
+    .expect("reset")
+    .expect("the account");
+    // Not at a later time: the lock is gone at the same moment it was set.
+    sessions::sign_in(
+        &test.database,
+        &tenant,
+        "admin@example.com",
+        &reset.password,
+        now(),
+    )
+    .await
+    .expect("sign in")
+    .map(session_of)
+    .expect("the new password signs in at once");
+    assert_eq!(
+        count_of(
+            &test,
+            "SELECT count(*) FROM audit_log WHERE action = 'password.reset'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count_of(&test, "SELECT count(*) FROM password_failures").await,
+        0
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_locks_the_same_way_and_a_reset_lifts_it() {
+    let (test, _tenant, _user) = set_up().await;
+    // The positive control.
+    operators::sign_in(&test.database, "operator@example.com", PASSWORD, now())
+        .await
+        .expect("sign in")
+        .map(session_of)
+        .expect("signed in");
+    for _ in 0..10 {
+        wrong_operator_password(&test, "Operator@Example.com", now()).await;
+    }
+    let right = locked_for(
+        operators::sign_in(&test.database, "operator@example.com", PASSWORD, now()).await,
+    );
+    let wrong = locked_for(
+        operators::sign_in(
+            &test.database,
+            "operator@example.com",
+            "not the password",
+            now(),
+        )
+        .await,
+    );
+    assert_eq!(right, wrong);
+    let entry = test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(
+            "SELECT actor_kind, tenant_id IS NULL FROM audit_log WHERE action = 'account.locked'",
+            &[],
+        )
+        .await
+        .expect("the entry");
+    assert_eq!(entry.get::<_, String>(0), "operator");
+    assert!(
+        entry.get::<_, bool>(1),
+        "an operator's lock belongs to no organisation"
+    );
+    // A user with the same address is another account, and not locked.
+    let elsewhere = sessions::sign_in(
+        &test.database,
+        &TenantId::new(count_tenant(&test).await),
+        "operator@example.com",
+        PASSWORD,
+        now(),
+    )
+    .await;
+    assert!(
+        matches!(elsewhere, Ok(None)),
+        "no such user, and no lock either"
+    );
+
+    let reset = accounts::reset_password(
+        &test.database,
+        ResetFor::Operator {
+            email: "operator@example.com",
+        },
+    )
+    .await
+    .expect("reset")
+    .expect("the operator");
+    operators::sign_in(
+        &test.database,
+        "operator@example.com",
+        &reset.password,
+        now(),
+    )
+    .await
+    .expect("sign in")
+    .map(session_of)
+    .expect("signed in after the reset");
+    test.finish().await.expect("cleanup");
+}
+
+async fn count_tenant(test: &TestDatabase) -> String {
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .query_one("SELECT id::text FROM tenants LIMIT 1", &[])
+        .await
+        .expect("a tenant")
+        .get(0)
+}
+
+#[tokio::test]
+async fn the_table_of_failures_holds_only_what_still_counts() {
+    let (test, tenant, _user) = set_up().await;
+    for index in 0..5 {
+        wrong_user_password(&test, &tenant, &format!("guess{index}@example.com"), now()).await;
+    }
+    assert_eq!(
+        count_of(&test, "SELECT count(*) FROM password_failures").await,
+        5
+    );
+    // A wrong password after the window ended drops every row whose window is over, keeping its own.
+    wrong_user_password(&test, &tenant, "later@example.com", later(16 * 60)).await;
+    assert_eq!(
+        count_of(&test, "SELECT count(*) FROM password_failures").await,
+        1
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// Age operator session `token` so it was last used `seconds` ago.
+async fn last_used_operator(test: &TestDatabase, token: &str, seconds: i64) {
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE operator_sessions SET last_seen_at = now() - make_interval(secs => $2::int)
+             WHERE token_hash = $1",
+            &[&password::token_hash(token), &(seconds as i32)],
+        )
+        .await
+        .expect("aged");
+}
+
+async fn last_used_user(test: &TestDatabase, token: &str, seconds: i64) {
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE sessions SET last_seen_at = now() - make_interval(secs => $2::int)
+             WHERE token_hash = $1",
+            &[&password::token_hash(token), &(seconds as i32)],
+        )
+        .await
+        .expect("aged");
+}
+
+async fn seconds_since_used(test: &TestDatabase, table: &str, token: &str) -> f64 {
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(
+            &format!(
+                "SELECT extract(epoch FROM now() - last_seen_at)::float8 FROM {table} WHERE token_hash = $1"
+            ),
+            &[&password::token_hash(token)],
+        )
+        .await
+        .expect("session")
+        .get(0)
+}
+
+#[tokio::test]
+async fn an_operator_session_unused_past_the_timeout_is_refused_and_one_in_use_is_kept() {
+    let (test, _tenant, _user) = set_up().await;
+    security_policy::apply_deployment(
+        &test.database,
+        &SecurityConfig {
+            operator_session_idle_minutes: 1,
+            ..SecurityConfig::default()
+        },
+    )
+    .await
+    .expect("apply");
+    let operator_session = || async {
+        operators::sign_in(&test.database, "operator@example.com", PASSWORD, now())
+            .await
+            .expect("sign in")
+            .map(session_of)
+            .expect("signed in")
+    };
+    let idle = operator_session().await;
+    let in_use = operator_session().await;
+    let fresh = operator_session().await;
+    last_used_operator(&test, &idle.token, 61).await;
+    last_used_operator(&test, &in_use.token, 30).await;
+
+    assert!(
+        operators::session_operator(&test.database, &idle.token)
+            .await
+            .expect("lookup")
+            .is_none(),
+        "unused for 61 seconds with a minute allowed"
+    );
+    // The positive control: a session used 30 seconds ago, on the same policy, is found.
+    assert!(
+        operators::session_operator(&test.database, &in_use.token)
+            .await
+            .expect("lookup")
+            .is_some()
+    );
+    // Used within the minute, it is not written again: the use stays 30 seconds old.
+    assert!(seconds_since_used(&test, "operator_sessions", &in_use.token).await > 29.0);
+    // A new session was used just now, and the lookup leaves it be.
+    assert!(
+        operators::session_operator(&test.database, &fresh.token)
+            .await
+            .expect("lookup")
+            .is_some()
+    );
+
+    // Past a minute but within the timeout (10 minutes allowed), the lookup writes the use.
+    security_policy::apply_deployment(
+        &test.database,
+        &SecurityConfig {
+            operator_session_idle_minutes: 10,
+            ..SecurityConfig::default()
+        },
+    )
+    .await
+    .expect("apply");
+    last_used_operator(&test, &in_use.token, 300).await;
+    assert!(
+        operators::session_operator(&test.database, &in_use.token)
+            .await
+            .expect("lookup")
+            .is_some()
+    );
+    assert!(
+        seconds_since_used(&test, "operator_sessions", &in_use.token).await < 5.0,
+        "the request counted as use"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_session_never_idles_out_with_the_timeout_off_and_idles_out_by_default() {
+    let (test, _tenant, _user) = set_up().await;
+    let session = operators::sign_in(&test.database, "operator@example.com", PASSWORD, now())
+        .await
+        .expect("sign in")
+        .map(session_of)
+        .expect("signed in");
+    // The default is an hour: 59 minutes is kept, 61 is not.
+    last_used_operator(&test, &session.token, 59 * 60).await;
+    assert!(
+        operators::session_operator(&test.database, &session.token)
+            .await
+            .expect("lookup")
+            .is_some()
+    );
+    last_used_operator(&test, &session.token, 61 * 60).await;
+    assert!(
+        operators::session_operator(&test.database, &session.token)
+            .await
+            .expect("lookup")
+            .is_none()
+    );
+    // Off, the same session is found however long it sat.
+    security_policy::apply_deployment(
+        &test.database,
+        &SecurityConfig {
+            operator_session_idle_minutes: 0,
+            ..SecurityConfig::default()
+        },
+    )
+    .await
+    .expect("apply");
+    assert!(
+        operators::session_operator(&test.database, &session.token)
+            .await
+            .expect("lookup")
+            .is_some()
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_users_session_never_idles_out_unless_the_deployment_sets_a_timeout() {
+    let (test, tenant, _user) = set_up().await;
+    let (_, session) = administrator_session(&test, &tenant).await;
+    // By default organisations never idle out: six days unused (the session lasts seven) is still a session.
+    last_used_user(&test, &session.token, 6 * 24 * 60 * 60).await;
+    assert!(
+        sessions::user(&test.database, &tenant, &session.token)
+            .await
+            .expect("lookup")
+            .is_some()
+    );
+
+    security_policy::apply_deployment(
+        &test.database,
+        &SecurityConfig {
+            session_idle_minutes: 5,
+            ..SecurityConfig::default()
+        },
+    )
+    .await
+    .expect("apply");
+    // That first lookup counted as use, so the session sat unused again for six days.
+    last_used_user(&test, &session.token, 6 * 24 * 60 * 60).await;
+    assert!(
+        sessions::user(&test.database, &tenant, &session.token)
+            .await
+            .expect("lookup")
+            .is_none(),
+        "now it is past five minutes"
+    );
+    let (_, second) = administrator_session(&test, &tenant).await;
+    last_used_user(&test, &second.token, 240).await;
+    assert!(
+        sessions::user(&test.database, &tenant, &second.token)
+            .await
+            .expect("lookup")
+            .is_some(),
+        "four minutes with five allowed"
+    );
+    assert!(
+        seconds_since_used(&test, "sessions", &second.token).await < 5.0,
+        "the request counted as use"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_view_in_an_organisation_is_the_operators_activity_and_ends_with_their_idle_session() {
+    let (test, tenant, _user) = set_up().await;
+    security_policy::apply_deployment(
+        &test.database,
+        &SecurityConfig {
+            operator_session_idle_minutes: 10,
+            ..SecurityConfig::default()
+        },
+    )
+    .await
+    .expect("apply");
+    let operator_session =
+        operators::sign_in(&test.database, "operator@example.com", PASSWORD, now())
+            .await
+            .expect("sign in")
+            .map(session_of)
+            .expect("signed in");
+    let issued = views::issue(&test.database, &tenant, &operator_session.token)
+        .await
+        .expect("issue");
+    let started = views::exchange(&test.database, &tenant, &issued.token)
+        .await
+        .expect("exchange")
+        .expect("a view");
+    // Four minutes of silence, then a request in the view: it counts as the operator's own use.
+    last_used_operator(&test, &operator_session.token, 240).await;
+    assert!(
+        views::viewer(&test.database, &tenant, &started.token)
+            .await
+            .expect("viewer")
+            .is_some()
+    );
+    assert!(seconds_since_used(&test, "operator_sessions", &operator_session.token).await < 5.0);
+    // Past the timeout the view is gone with its operator session.
+    last_used_operator(&test, &operator_session.token, 11 * 60).await;
+    assert!(
+        views::viewer(&test.database, &tenant, &started.token)
+            .await
+            .expect("viewer")
+            .is_none()
+    );
     test.finish().await.expect("cleanup");
 }

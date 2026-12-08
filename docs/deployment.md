@@ -236,6 +236,35 @@ Where a factor is required and their grace is over, they sign in to a session th
 else. An organisation's administrator sees in the users list who has a factor and who has not, and cannot
 reset one: that stays with whoever can run the command.
 
+## Locking accounts and ending idle sessions
+
+**Lockout.** Ten wrong passwords for one account within 15 minutes lock password sign-in for that account for
+15 minutes. They are counted in the database against the account (an organisation's user by organisation and
+address, an operator by address), so it does not matter which addresses they came from or which node
+answered; the per-address throttle stays beside it and counts one address. While locked, the sign-in answers
+429 `account_locked` with `Retry-After`, before the password is looked at, so the reply is the same for a
+right password, a wrong one and an address that is no account. Passkey and identity provider sign-in keep
+working, and so do API and operator tokens. The code of a second factor has its own lock. A lock is written
+to the audit log as `account.locked` against the account; an address that is no account is only logged.
+The settings are `SIPHON_PBX_ACCOUNT_LOCKOUT_FAILURES`, `SIPHON_PBX_ACCOUNT_LOCKOUT_WINDOW_MINUTES` and
+`SIPHON_PBX_ACCOUNT_LOCKOUT_MINUTES` ([the reference](configuration.md#account-lockout-and-idle-sessions)).
+To turn the lockout off, set the failures high.
+
+**Unlocking.** Wait for the lock to end, or reset the password where siphon-pbx runs, which also lifts the
+lock (the audit entry stays `password.reset`):
+
+```sh
+docker compose run --rm --no-deps siphon-pbx reset-password --organisation office.example.com member@example.com
+docker compose run --rm --no-deps siphon-pbx reset-password --operator lost@example.com
+```
+
+**Idle sessions.** An operator's session ends after 60 minutes without a request
+(`SIPHON_PBX_OPERATOR_SESSION_IDLE_MINUTES`, `0` is off). An organisation user's does not end for idleness by
+default, so a browser phone waiting for a call is never signed out; set `SIPHON_PBX_SESSION_IDLE_MINUTES` to
+opt in. Any request made with the session's cookie counts, including the browser phone's, and an idle session
+is answered like an expired one (401). An operator viewing an organisation is using their own session, so
+that counts as theirs. API and operator tokens have no session and are not affected.
+
 ## Capture
 
 siphon-pbx is also the capture collector: siphon-sip and siphon-rtp send every SIP message and RTCP

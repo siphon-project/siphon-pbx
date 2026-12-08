@@ -1272,6 +1272,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 141,
         sql: include_str!("../migrations/0143_require_second_factor.sql"),
     },
+    Migration {
+        version: 144,
+        name: "account lockout",
+        // Expanding: new tables an older release never reads and columns with defaults, so it locks
+        // nothing and ends nothing, as it never did.
+        compatible_from: 141,
+        sql: include_str!("../migrations/0144_account_lockout.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

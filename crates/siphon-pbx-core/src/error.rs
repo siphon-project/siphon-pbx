@@ -114,6 +114,11 @@ pub enum Error {
         "set up two-step sign-in or a passkey for your own account first: requiring it of the organisation would otherwise lock you out of everything but enrolling"
     )]
     EnrolFirst,
+    /// Too many wrong passwords for one account have locked its password sign-in ([`crate::password_lockout`]).
+    /// Nothing was checked, so the reply is the same whether the password sent was right or wrong, and for an
+    /// address that is no account. Carries how long until the lock ends.
+    #[error("too many wrong passwords have locked password sign-in for this account")]
+    AccountLocked { retry_after: std::time::Duration },
     /// A change to an organisation's access rules would refuse the address the change was asked from, so
     /// whoever asked could not reach the organisation to undo it.
     #[error(
