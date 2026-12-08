@@ -16,9 +16,9 @@
 //! `CLIENT_ETH_SIGN` steps are signed by a key made when the process starts and never kept: Arnacon's server
 //! does the same, and nothing on the other side checks whose key it is.
 //!
-//! **Apple's push service speaks only HTTP/2**, and the one HTTP client in this tree speaks HTTP/1.1, so a
-//! step addressed to it fails here, loudly, and its `fallbackUrl` is tried as for any failed step. A plan that
-//! reaches an iPhone only that way cannot wake it from this deployment yet.
+//! **Apple's push service speaks only HTTP/2**, so a step addressed to it is sent over HTTP/2 (TLS, ALPN `h2`),
+//! as both references send it. Every other step is HTTP/1.1. A step that fails either way falls to its
+//! `fallbackUrl`, if it has one.
 //!
 //! A cancel carries the caller and session of the wake it stops, which siphon-sip's cancel does not repeat:
 //! they are remembered here per call nonce from the wake, for as long as the wake can be answered. A cancel
@@ -355,12 +355,6 @@ impl ChainPusher {
     /// One HTTP step. A failure is an answer without a status, as both references record it.
     async fn send(&self, call: &HttpCall) -> HttpResult {
         let host = host_of(&call.url);
-        if call.needs_http2 {
-            tracing::error!(%host, "an Arnacon push step is addressed to Apple's push service, which speaks only HTTP/2; this deployment speaks HTTP/1.1, so the step fails and its fallback, if any, is tried");
-            return HttpResult::unanswered(format!(
-                "{host} speaks only HTTP/2, which this deployment does not"
-            ));
-        }
         let method = match call.method.as_str() {
             "GET" => "GET",
             "POST" => "POST",
@@ -397,6 +391,9 @@ impl ChainPusher {
                 Ok(request) => request,
                 Err(error) => return HttpResult::unanswered(described(&error, &host)),
             };
+        }
+        if call.needs_http2 {
+            request = request.over_http2();
         }
         let limits = Limits {
             deadline: STEP_DEADLINE,

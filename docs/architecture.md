@@ -915,8 +915,8 @@ push and the revocation below exist, and a later change adds the call routing.
   the public internet only, 10 seconds each, the whole wake within 12 (siphon-sip waits 15). A delivered plan is
   `pushed: 1`; no wallet or an empty plan is `no-device`; anything else is `wake-failed` (480 in siphon-sip).
   A cancel runs the same plan with type 2 and a `cancel` message, carrying the caller and session its wake did.
-  **A step to Apple's push service fails here**: it speaks only HTTP/2, which the one HTTP client in this tree
-  does not, so such a step falls to its `fallbackUrl`, and an iPhone reachable no other way cannot be woken yet.
+  A step to Apple's push service goes over HTTP/2 (TLS with ALPN `h2`, which the server must agree to), the only
+  protocol it speaks; every other step is HTTP/1.1. A step that fails either way falls to its `fallbackUrl`.
   A DID has no wallet on the chain, so it has no device here.
 - **Revocation.** Taking a line away, rebinding it, deleting its extension, and disabling or deleting its
   organisation record the identities in `app_identity_changes` (migration 0148, sharing the credential changes'

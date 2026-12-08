@@ -46,3 +46,8 @@ tokio-postgres.workspace = true
 tokio-rustls.workspace = true
 tracing.workspace = true
 webpki-roots.workspace = true
+
+[dev-dependencies]
+# hyper's server side, already compiled into the binary through axum, so the outbound client's HTTP/2 test
+# can run a real HTTP/2 server on loopback.
+hyper = { workspace = true, features = ["server"] }

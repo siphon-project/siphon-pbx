@@ -122,19 +122,57 @@ fn it_exists_only_where_arnacon_is_enabled_with_an_rpc_url() {
     assert!(ChainPusher::for_config(&no_rpc).is_none());
 }
 
-/// Apple's push service is reached only over HTTP/2, which this client does not speak: the step fails
-/// without anything being sent, and says why.
+/// Apple's push service is reached only over HTTP/2: a step marked for it goes out as HTTP/2, here to a real
+/// HTTP/2 server on loopback, carrying the plan's headers and body.
 #[tokio::test]
-async fn a_step_to_apples_push_service_fails_without_a_request() {
+async fn a_step_to_apples_push_service_goes_out_over_http2() {
+    use crate::https::tests::{fixture, serving_http2};
+    let (address, seen) = serving_http2().await;
     let pusher = ChainPusher::new(
         "https://rpc.example.com".to_owned(),
         contracts(),
-        Destinations::public(),
+        // Loopback, and the fixture CA its certificate is signed by.
+        Destinations::configured(true, Some(&fixture("ca-rsa.crt"))).expect("a policy"),
     )
     .expect("a pusher");
     let result = pusher
         .send(&HttpCall {
-            url: "https://api.push.apple.com/3/device/abc".to_owned(),
+            url: format!("https://{address}/3/device/abc"),
+            method: "POST".to_owned(),
+            content_type: "application/json".to_owned(),
+            body: "{\"aps\":{}}".to_owned(),
+            headers: vec![
+                ("apns-push-type".to_owned(), "voip".to_owned()),
+                ("authorization".to_owned(), "bearer t0ken".to_owned()),
+            ],
+            needs_http2: true,
+        })
+        .await;
+    assert_eq!(result.status, Some(200), "{result:?}");
+    let seen = seen.await.expect("the server saw the step");
+    assert_eq!(seen.version, hyper::Version::HTTP_2);
+    assert_eq!(seen.method, "POST");
+    assert_eq!(seen.uri, format!("https://{address}/3/device/abc"));
+    assert_eq!(seen.headers.get("apns-push-type").expect("sent"), "voip");
+    assert_eq!(
+        seen.headers.get("authorization").expect("sent"),
+        "bearer t0ken"
+    );
+    assert_eq!(seen.body, b"{\"aps\":{}}");
+}
+
+/// A step marked for HTTP/2 that cannot go that way fails, and is not sent in HTTP/1.1 instead.
+#[tokio::test]
+async fn a_step_marked_for_http2_is_never_sent_in_http1() {
+    let pusher = ChainPusher::new(
+        "https://rpc.example.com".to_owned(),
+        contracts(),
+        Destinations::configured(true, None).expect("a policy"),
+    )
+    .expect("a pusher");
+    let result = pusher
+        .send(&HttpCall {
+            url: "http://127.0.0.1:9/3/device/abc".to_owned(),
             method: "POST".to_owned(),
             content_type: "application/json".to_owned(),
             body: "{}".to_owned(),
@@ -147,7 +185,7 @@ async fn a_step_to_apples_push_service_fails_without_a_request() {
         result
             .error
             .as_deref()
-            .is_some_and(|error| error.contains("HTTP/2")),
+            .is_some_and(|error| error.contains("over TLS only")),
         "{result:?}"
     );
 }
