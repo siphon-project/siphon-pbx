@@ -298,7 +298,7 @@ fn voice_router() -> Router<AppState> {
         )
         .route(
             "/voice/sessions/{token}/recording/stop",
-            post(routes::voice::recording_stop),
+            post(routes::voice_recording::recording_stop),
         )
         .layer(DefaultBodyLimit::max(routes::voice::MAX_REPORT_BYTES))
 }

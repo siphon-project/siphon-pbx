@@ -11133,7 +11133,7 @@ compose run --rm --no-deps --entrypoint /bin/sh init-recordings -ec \
   fail "the transferred recorded call left engine files on the volume"
 
 # ── 2d. The bot stops the recording AFTER its cold transfer went through. Same flow as above on another number
-# (+15550158), same phone, but the bot, once the transfer has settled and its socket is closed, waits two seconds
+# (+15550158), a fresh answering UAS on the extension's registered port (5140, the one `support` rings), but the bot, once the transfer has settled and its socket is closed, waits two seconds
 # and posts /recording/stop on the same token, then tries a report on it. The token is narrowed to the stop
 # until the call hangs up, so the stop is 200 and the report is the bare 404 a dead session gives. The control
 # is the step above: the same call with no stop kept its phone part for the whole call.
@@ -11159,7 +11159,7 @@ stopped_after_transfer_flow="$(publish_flow "$(jq -cn --arg bot "$bot_id" '{
 phone_container="$(docker run --detach $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
   -sf /scenarios/phone_answers_bridged_uas.xml \
-  -i "$stack_address" -p 5141 -mi "$stack_address" -mp 6241 \
+  -i "$stack_address" -p 5140 -mi "$stack_address" -mp 6240 \
   -m 1 -timeout 120s)"
 bot_container="$(docker run --detach $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" "$python_image" \

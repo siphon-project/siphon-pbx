@@ -48,6 +48,7 @@ use crate::recordings::{self, Recordings};
 use crate::resolve::{FlowResolver, Peer, Resolution, TeamsReach};
 use crate::unroutable::{self, UnroutableCalls};
 
+mod recording_stop;
 mod translation;
 use translation::TranslationCall;
 
@@ -1929,20 +1930,8 @@ pub(crate) async fn run_flow(
         outcome,
         trace: {
             let mut trace = executor.trace().to_vec();
-            // Where in the path the bot stopped the recording, by time, so the call's log says why the
-            // recording ends before the call does. The delivery's metadata has no field for it.
             if let Some(at) = recording_stopped_by_the_bot {
-                let position = trace.partition_point(|entry| entry.at <= at);
-                trace.insert(
-                    position,
-                    siphon_pbx_flow::executor::TraceEntry {
-                        at,
-                        node: None,
-                        step: siphon_pbx_flow::executor::Step::Note {
-                            text: "recording stopped at the bot's request".to_owned(),
-                        },
-                    },
-                );
+                recording_stop::note_the_stop(&mut trace, at);
             }
             // The last line of a call an administrator ended says who: the call log's path is where a
             // colleague finds out why a call stopped.
@@ -4905,32 +4894,7 @@ impl Calling<'_> {
                 // path — an author who draws one and then another is not asking for two recordings —
                 // and replacing the intent here would throw away the parts captured so far, leaving
                 // their engine files on the volume with no row ever written for them.
-                // Stopped on request, which a later Record step does not undo: the party that asked is
-                // the caller's own bot, and recording again would be the flow overriding it. Said as
-                // the step's `failed` port, never as a recording that is running when it is not.
-                if self
-                    .media
-                    .recording
-                    .as_ref()
-                    .is_some_and(|recording| recording.stopped)
-                {
-                    tracing::info!(
-                        sip_call_id = self.sip_call_id,
-                        "the call's recording was stopped at the bot's request; a Record step does not start it again"
-                    );
-                    if self
-                        .inputs
-                        .send(CallInput::CallRecordingUnavailable {
-                            reason: "the recording was stopped at the bot's request".to_owned(),
-                        })
-                        .await
-                        .is_err()
-                    {
-                        tracing::warn!(
-                            sip_call_id = self.sip_call_id,
-                            "the call is over; its recording's answer reaches nobody"
-                        );
-                    }
+                if self.refuse_a_record_step_after_the_stop().await {
                     return Step::Next;
                 }
                 if self.media.recording.is_some() {
@@ -7127,39 +7091,11 @@ impl Calling<'_> {
         ))
     }
 
-    /// Leave the voice block the flow is leaving. A bot whose transfer was put through keeps its session, narrowed
-    /// to stopping the call's recording, until the call ends: the recording goes on with the caller and the
-    /// destination, and the bot may still have to end it. Any other session is closed.
-    fn leave_voice(&mut self, services: &Services) {
-        if !self
-            .voice
-            .as_ref()
-            .is_some_and(|voice| voice.transfer_completed)
-        {
-            self.release_voice(services);
-            return;
-        }
-        let Some(voice) = self.voice.take() else {
-            return;
-        };
-        if services.voice_sessions.restrict_to_stop(&voice.token) {
-            self.stop_only = Some((voice.token, voice.forwarding));
-        } else {
-            services.voice_sessions.close(&voice.token);
-            voice.forwarding.abort();
-        }
-    }
-
     /// Close the voice session this call has open, if any. Returns whether there was one — which is also
     /// the answer to "is a bot holding this call's audio", and so decides whether the next voice block
     /// re-points or answers.
     fn release_voice(&mut self, services: &Services) -> bool {
-        // The call is over, or a later block has the audio: a narrowed session of an earlier transfer goes
-        // with it, so the store drains to baseline.
-        if let Some((token, forwarding)) = self.stop_only.take() {
-            services.voice_sessions.close(&token);
-            forwarding.abort();
-        }
+        self.close_the_stop_only_session(services);
         let Some(voice) = self.voice.take() else {
             return false;
         };
@@ -7906,51 +7842,6 @@ impl Calling<'_> {
             leg,
             timeout_ms,
         })
-    }
-
-    /// A voice bot asks for the call's recording to be stopped, and is answered at once.
-    ///
-    /// The recording stopped is the call's own: the one a Record step or the organisation's default
-    /// recording asked for, held in [`Calling::media`] and ended through the same verb a bridge ends a part
-    /// with. **Not the voicemail recording and not `Action::StopRecording`**, which only ends a message
-    /// being left. What the call had recorded up to now stays, and is imported and delivered when the call
-    /// ends like any other recording; nothing starts it again, a bridge included.
-    ///
-    /// Idempotent: a second request, or one on a call with no recording, changes nothing and says which it
-    /// was. An engine that refuses leaves the recording as it was, running, and says so.
-    async fn bot_asks_to_stop_recording(
-        &mut self,
-        request: siphon_pbx_core::voice_sessions::StopRecordingRequest,
-        services: &Services,
-    ) {
-        let outcome = self.media.stop_recording(self.control).await;
-        let answer = match outcome {
-            media_intent::StopOutcome::Stopped => {
-                self.recording_stopped_by_the_bot = Some(services.clock.now());
-                tracing::info!(
-                    sip_call_id = self.sip_call_id,
-                    "a voice bot stopped the call's recording; what was recorded is kept"
-                );
-                StopRecordingAnswer::Stopped
-            }
-            media_intent::StopOutcome::AlreadyStopped => StopRecordingAnswer::AlreadyStopped,
-            media_intent::StopOutcome::NotRecording => StopRecordingAnswer::NoRecording,
-            media_intent::StopOutcome::Refused { reason } => {
-                tracing::error!(
-                    sip_call_id = self.sip_call_id,
-                    reason,
-                    "a voice bot asked for the call's recording to stop and the media engine would not stop \
-                     it; it may still be running"
-                );
-                StopRecordingAnswer::Refused { reason }
-            }
-        };
-        if !request.reply.answer(answer) {
-            tracing::info!(
-                sip_call_id = self.sip_call_id,
-                "the voice bot was no longer waiting for the answer to its request to stop recording"
-            );
-        }
     }
 
     /// A voice bot asks for a new call to be placed, a callback: check it against the organisation's own

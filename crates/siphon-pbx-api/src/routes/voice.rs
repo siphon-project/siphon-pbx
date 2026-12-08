@@ -53,8 +53,8 @@ use siphon_pbx_core::voice_bots::{
 };
 use siphon_pbx_core::voice_sessions::{
     OriginateAnswer, OriginateRefusal, OriginateReply, OriginateRequest, SessionBrief,
-    SessionOwner, SessionToken, StopRecordingAnswer, StopRecordingReply, StopRecordingRequest,
-    TransferAnswer, TransferAsked, TransferReply, TransferRequest, VoiceReport,
+    SessionOwner, SessionToken, TransferAnswer, TransferAsked, TransferReply, TransferRequest,
+    VoiceReport,
 };
 
 use crate::AppState;
@@ -485,7 +485,7 @@ enum Report {
 /// One answer for every failure: an unknown token, a token of another organisation, a missing secret, a
 /// wrong secret, a malformed body and a call that has moved on. Distinguishing them would hand a bot a
 /// way to find out which tokens exist and which organisations are on this instance.
-fn nothing() -> Response {
+pub(super) fn nothing() -> Response {
     StatusCode::NOT_FOUND.into_response()
 }
 
@@ -508,7 +508,7 @@ const FORWARD_MAX_RESPONSE_BYTES: usize = 256 * 1024;
 
 /// Which of the session routes a request was for.
 #[derive(Debug, Clone, Copy)]
-enum SessionRoute {
+pub(super) enum SessionRoute {
     Brief,
     Report,
     Transfer,
@@ -560,7 +560,7 @@ const MAX_TRANSFER_NUMBER: usize = 32;
 /// presents no credential, the token names no other node, or the request was already forwarded once. A
 /// forward that is refused after that — the node is not a live member, its address is outside the cluster
 /// network, it cannot be reached, or it does not serve the request — is answered `404` too, and logged.
-async fn answered_elsewhere(
+pub(super) async fn answered_elsewhere(
     state: &AppState,
     headers: &HeaderMap,
     token: &SessionToken,
@@ -791,14 +791,14 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 /// the runtime's token cannot open a session of somebody else's bot, and no bot secret can open one of the
 /// runtime's — swap the two arms below and both of those become possible, which is what the named tests in
 /// `tests/api.rs` fail on.
-struct Authorised {
-    owner: SessionOwner,
+pub(super) struct Authorised {
+    pub(super) owner: SessionOwner,
     /// Whether this session's bot is one this deployment runs, and so is to be given what it needs to run
     /// the conversation. Never inferred from the credential presented: read from the bot.
     is_the_runtime: bool,
 }
 
-async fn authorised(
+pub(super) async fn authorised(
     state: &AppState,
     headers: &HeaderMap,
     token: &SessionToken,
@@ -1471,126 +1471,6 @@ pub async fn originate(
                 "not_answered",
                 "the call did not answer the request in time",
                 None,
-            )
-        }
-    }
-}
-
-/// The longest a request to stop the recording is held open. The call answers from its own mailbox at once,
-/// as a request for a call back does, so this is only ever reached by a call that has stopped answering.
-pub const STOP_RECORDING_ANSWER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
-
-fn recording_answer(
-    status: StatusCode,
-    stopped: bool,
-    reason: Option<&'static str>,
-    message: Option<String>,
-) -> Response {
-    let mut body = serde_json::json!({ "stopped": stopped });
-    if let Some(fields) = body.as_object_mut() {
-        if let Some(reason) = reason {
-            fields.insert("reason".to_owned(), reason.into());
-        }
-        if let Some(message) = message {
-            fields.insert("message".to_owned(), message.into());
-        }
-    }
-    (status, no_store(), Json(body)).into_response()
-}
-
-/// Stop the recording of the call the bot is on, and answer once it is stopped.
-///
-/// `POST /voice/sessions/{token}/recording/stop`, no body. Authenticated exactly as a report, a transfer and a
-/// request for a call back are: the session token names the call, that session's bot's own secret proves who
-/// is asking, and a request that fails either, or whose session is no longer live, is the same bare `404`.
-/// Once that has passed:
-///
-///   * `200 {"stopped": true}`: a recording was running on the call and has been stopped. What it had
-///     recorded up to now is kept, imported when the call ends and delivered as the call's recording; nothing
-///     starts it again, a later bridge included.
-///   * `200 {"stopped": false, "reason": "already_stopped"}`: the bot had already stopped it.
-///   * `200 {"stopped": false, "reason": "no_recording"}`: the call is not being recorded.
-///   * `503 {"stopped": false, "reason": "engine_refused", "message"}`: the media engine would not stop it,
-///     so it may still be running; the bot may ask again.
-///   * `503 {"stopped": false, "reason": "not_answered" | "call_moved_on"}`: the call did not answer in time,
-///     or ended before it read the request, in which case its recording ended with it.
-///
-/// After a transfer that completed the token is narrowed to this route alone until the call hangs up: the stop
-/// reaches the bridged call that now carries the recording, and every other route on the token is the `404`.
-///
-/// It stops the call's own recording, the one a Record step or the organisation's default recording asked
-/// for, and **not** a voicemail message being left. A consult's session may not ask (`403 not_on_a_consult`).
-pub async fn recording_stop(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(token): Path<String>,
-    body: Bytes,
-) -> Response {
-    let token = SessionToken::new(token);
-    if let Some(answer) =
-        answered_elsewhere(&state, &headers, &token, SessionRoute::RecordingStop, &body).await
-    {
-        return answer;
-    }
-    let Some(owner) = authorised(&state, &headers, &token).await.map(|a| a.owner) else {
-        return nothing();
-    };
-    let (reply, answer) = StopRecordingReply::new();
-    if let Err(error) = state.voice_sessions.report(
-        &token,
-        &owner,
-        VoiceReport::StopRecording(StopRecordingRequest { reply }),
-    ) {
-        if error == siphon_pbx_core::voice_sessions::ReportError::NotForThisSession {
-            return (
-                StatusCode::FORBIDDEN,
-                no_store(),
-                Json(serde_json::json!({
-                    "reason": "not_on_a_consult",
-                    "message": "a bot consulting a destination has no recording to stop",
-                })),
-            )
-                .into_response();
-        }
-        tracing::debug!(
-            organisation = %owner.tenant,
-            bot = %owner.bot,
-            %error,
-            "a voice bot's request to stop the recording was not delivered"
-        );
-        return nothing();
-    }
-    match tokio::time::timeout(STOP_RECORDING_ANSWER_DEADLINE, answer).await {
-        Ok(Ok(StopRecordingAnswer::Stopped)) => recording_answer(StatusCode::OK, true, None, None),
-        Ok(Ok(StopRecordingAnswer::AlreadyStopped)) => {
-            recording_answer(StatusCode::OK, false, Some("already_stopped"), None)
-        }
-        Ok(Ok(StopRecordingAnswer::NoRecording)) => {
-            recording_answer(StatusCode::OK, false, Some("no_recording"), None)
-        }
-        Ok(Ok(StopRecordingAnswer::Refused { reason })) => recording_answer(
-            StatusCode::SERVICE_UNAVAILABLE,
-            false,
-            Some("engine_refused"),
-            Some(reason),
-        ),
-        Ok(Err(_)) => recording_answer(
-            StatusCode::SERVICE_UNAVAILABLE,
-            false,
-            Some("call_moved_on"),
-            Some("the call ended or moved on before the request was read".to_owned()),
-        ),
-        Err(_) => {
-            tracing::error!(
-                organisation = %owner.tenant,
-                bot = %owner.bot,
-                "a voice bot's request to stop the recording had no answer within its deadline"
-            );
-            recording_answer(
-                StatusCode::SERVICE_UNAVAILABLE,
-                false,
-                Some("not_answered"),
-                Some("the call did not answer the request in time".to_owned()),
             )
         }
     }
