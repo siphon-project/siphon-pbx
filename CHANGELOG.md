@@ -6,6 +6,8 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.9] - 2026-12-08
+
 ### Added
 
 - **A voice bot can stop its call's recording.** `POST /voice/sessions/{token}/recording/stop`, with the bot's
@@ -25,10 +27,6 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
-- **A call through a trunk that challenges every request no longer ends when it is connected.** siphon-sip
-  1.22.3 answers a 401 or 407 to the re-INVITEs, UPDATEs and REFERs it sends inside a call with credentials:
-  the trunk's, or, for a call that came in on an outbound registration, that registration's. Before, a carrier
-  that challenges every INVITE refused the re-INVITE that joins the two legs, and the call ended there.
 - **Every SDP siphon-sip sends within a call continues one session (RFC 3264 §8).** siphon-sip 1.22.4 keeps the
   `o=` username and session id of the first SDP it sent a party and moves the version on by one each time the
   session changes. Before, a caller answered from the media engine that held and resumed before a bridge got the
@@ -39,14 +37,6 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Security
 
-- **A recording client sending many sessions from one address is no longer rate limited or banned.** The source
-  networks an organisation lists for SIPREC recording (while it has SIPREC on and is not disabled) now join
-  siphon-sip's `security.trusted_cidrs`, as a trunk's networks do, so the rate limit, the auto-ban, the scanner
-  block and the connection ceilings leave them alone. Before, a busy SBC sending recordings and OPTIONS from one
-  address could trip the limit and have every recording dropped for the length of the ban. The same rule as a
-  trunk's applies: only a network of an IPv4 `/24` or longer, or an IPv6 `/48` or longer, or one within a network
-  the operator approved, is exempted; a wider one still records but is not exempt. A change applies at the next
-  `docker compose up -d`, as a trunk's does.
 - **An account is locked after repeated wrong passwords, and idle sessions end.** The only sign-in throttle
   counted one address, in one node's memory, so wrong passwords spread over many addresses or nodes were never
   slowed. Now 10 wrong passwords for one account within 15 minutes lock password sign-in for that account for
@@ -102,6 +92,22 @@ All notable changes to siphon-pbx are documented here. The format follows
   the operator approves it (or a network holding it), and keeps routing to its trunk meanwhile. Approvals are
   audited and take effect at the next `docker compose up -d`, which siphon-sip reloads without a restart. **After upgrading, check that list**: a wide trunk
   network that was exempt before is not until it is approved.
+
+## [1.0.8] - 2026-12-07
+
+### Fixed
+
+- **A call through a trunk that challenges every request no longer ends when it is connected.** siphon-sip
+  1.22.3 answers a 401 or 407 to the re-INVITEs, UPDATEs and REFERs it sends inside a call with credentials:
+  the trunk's, or, for a call that came in on an outbound registration, that registration's. Before, a carrier
+  that challenges every INVITE refused the re-INVITE that joins the two legs, and the call ended there.
+- **A recording client sending many sessions from one address is no longer rate limited or banned.** The source
+  networks an organisation lists for SIPREC recording (while it has SIPREC on and is not disabled) now join
+  siphon-sip's `security.trusted_cidrs`, as a trunk's networks do, so the rate limit, the auto-ban, the scanner
+  block and the connection ceilings leave them alone. Before, a busy SBC sending recordings and OPTIONS from one
+  address could trip the limit and have every recording dropped for the length of the ban. Only networks of an
+  IPv4 `/24` or longer, or an IPv6 `/48` or longer, are exempted; a wider one is skipped with a warning and
+  still records, it is just not exempt. A change applies at the next `docker compose up -d`, as a trunk's does.
 
 ## [1.0.7] - 2026-12-07
 
