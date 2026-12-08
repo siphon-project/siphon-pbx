@@ -169,25 +169,17 @@ impl ChainVerifier {
     }
 
     async fn ask_chain(&self, identity: &str) -> Result<Address, VerifyFailure> {
-        let body = eth_call_body(self.name_wrapper, identity);
-        let request = Request::post(&self.rpc_url, "application/json", body)
-            .map_err(|error| VerifyFailure::Unavailable(described(&error)))?;
-        let response = https::send(
-            request,
-            Limits {
-                deadline: RPC_DEADLINE,
-                max_response_bytes: MAX_RPC_RESPONSE_BYTES,
-            },
+        let answer = eth_call(
+            &self.rpc_url,
+            self.name_wrapper,
+            &owner_of_call(identity),
+            MAX_RPC_RESPONSE_BYTES,
         )
         .await
-        .map_err(|error| VerifyFailure::Unavailable(described(&error)))?;
-        if !response.is_success() {
-            return Err(VerifyFailure::Unavailable(format!(
-                "the Polygon RPC endpoint answered {}",
-                response.status
-            )));
-        }
-        owner_from_answer(&response.body).map_err(VerifyFailure::Unavailable)
+        .map_err(VerifyFailure::Unavailable)?;
+        address_word(&answer)
+            .ok_or_else(|| "the NameWrapper answered something that is not an address".to_owned())
+            .map_err(VerifyFailure::Unavailable)
     }
 }
 
@@ -206,15 +198,43 @@ fn described(error: &HttpError) -> String {
     }
 }
 
-/// The JSON-RPC request: `eth_call` of `ownerOf(uint256(namehash(identity)))` on `contract`, at the latest
-/// block.
-pub fn eth_call_body(contract: Address, identity: &str) -> Vec<u8> {
+/// One `eth_call` of `data` on `contract` at the latest block, through the JSON-RPC endpoint at `rpc_url`:
+/// the bytes it returned, or why there are none (the endpoint unreachable, a non-2xx, a JSON-RPC error, an
+/// answer that is not hex), in words that never carry the URL.
+pub async fn eth_call(
+    rpc_url: &str,
+    contract: Address,
+    data: &[u8],
+    max_response_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let request = Request::post(rpc_url, "application/json", eth_call_body(contract, data))
+        .map_err(|error| described(&error))?;
+    let response = https::send(
+        request,
+        Limits {
+            deadline: RPC_DEADLINE,
+            max_response_bytes,
+        },
+    )
+    .await
+    .map_err(|error| described(&error))?;
+    if !response.is_success() {
+        return Err(format!(
+            "the Polygon RPC endpoint answered {}",
+            response.status
+        ));
+    }
+    result_of(&response.body)
+}
+
+/// The JSON-RPC request: `eth_call` of `data` on `contract`, from the zero address, at the latest block.
+pub fn eth_call_body(contract: Address, data: &[u8]) -> Vec<u8> {
     serde_json::json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": "eth_call",
         "params": [
-            { "to": contract.to_hex(), "data": format!("0x{}", hex(&owner_of_call(identity))) },
+            { "from": Address::ZERO.to_hex(), "to": contract.to_hex(), "data": format!("0x{}", hex(data)) },
             "latest",
         ],
     })
@@ -234,9 +254,9 @@ struct RpcError {
     message: Option<String>,
 }
 
-/// The owner in a JSON-RPC answer, or why there is none: an error object, or a result that is not one ABI
-/// address word. Either is the chain not answering the question, never an owner.
-pub fn owner_from_answer(body: &[u8]) -> Result<Address, String> {
+/// The bytes a JSON-RPC answer returned, or why there are none: an error object, or a result that is not
+/// hex. Either is the chain not answering the question.
+pub fn result_of(body: &[u8]) -> Result<Vec<u8>, String> {
     let answer: RpcAnswer = serde_json::from_slice(body)
         .map_err(|_| "the Polygon RPC endpoint's answer is not JSON-RPC".to_owned())?;
     if let Some(error) = answer.error {
@@ -250,9 +270,16 @@ pub fn owner_from_answer(body: &[u8]) -> Result<Address, String> {
         .result
         .ok_or_else(|| "the Polygon RPC endpoint answered no result".to_owned())?;
     unhex(result.strip_prefix("0x").unwrap_or(&result))
-        .as_deref()
-        .and_then(address_word)
-        .ok_or_else(|| "the NameWrapper answered something that is not an address".to_owned())
+        .ok_or_else(|| "the Polygon RPC endpoint answered a result that is not hex".to_owned())
+}
+
+/// The owner in a JSON-RPC answer, or why there is none: an error object, or a result that is not one ABI
+/// address word. Either is the chain not answering the question, never an owner.
+pub fn owner_from_answer(body: &[u8]) -> Result<Address, String> {
+    result_of(body).and_then(|result| {
+        address_word(&result)
+            .ok_or_else(|| "the NameWrapper answered something that is not an address".to_owned())
+    })
 }
 
 #[cfg(test)]
@@ -263,10 +290,13 @@ mod tests {
     fn the_eth_call_asks_the_name_wrapper_who_owns_the_name() {
         let contract = Address([0xaa; 20]);
         let body: serde_json::Value =
-            serde_json::from_slice(&eth_call_body(contract, "foo.eth")).expect("JSON");
+            serde_json::from_slice(&eth_call_body(contract, &owner_of_call("foo.eth")))
+                .expect("JSON");
         assert_eq!(body["method"], "eth_call");
         assert_eq!(body["params"][1], "latest");
         assert_eq!(body["params"][0]["to"], format!("0x{}", "aa".repeat(20)));
+        // From the zero address, as ethers' provider.call for the notifier is made.
+        assert_eq!(body["params"][0]["from"], format!("0x{}", "00".repeat(20)));
         // EIP-137's namehash of foo.eth after ownerOf's selector.
         assert_eq!(
             body["params"][0]["data"],
@@ -380,7 +410,7 @@ mod tests {
         let enabled = ArnaconConfig {
             domain: Some("apps.example.com".to_owned()),
             rpc_url: Some("https://rpc.example.com".to_owned()),
-            name_wrapper: None,
+            ..ArnaconConfig::default()
         };
         assert!(ChainVerifier::for_config(&enabled).is_some());
         let no_rpc = ArnaconConfig {

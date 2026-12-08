@@ -61,6 +61,15 @@ All notable changes to siphon-pbx are documented here. The format follows
   `SIPHON_PBX_ARNACON_RPC_URL`, which `SIPHON_PBX_ARNACON_DOMAIN` now requires. Each owner is believed for a minute,
   an identity bound nowhere costs no lookup, and an endpoint that cannot be reached refuses the sign-in. A DID
   cannot sign in yet (`did-unsupported`), and a wake is still refused until the push lands.
+- **An Arnacon app that is not connected is woken by the push plan its wallet has on the chain.** A wake from
+  siphon-sip resolves the identity's wallet through the ENS registry, reads its plan from Arnacon's notifier
+  (`getApplicationTokenPlan`) and runs it, as Arnacon's own server does: push-service token exchanges, pushes
+  with one fallback each, and the plan's local steps (ids, an ephemeral signature, ABI encoding and decoding,
+  JSON fields, conditions, chain reads). The offer siphon-sip woke the app with travels in the push; a cancel
+  stops it the same way. The notifier and the ENS registry default to Arnacon's own on Polygon and can be moved
+  (`SIPHON_PBX_ARNACON_NOTIFIER`, `SIPHON_PBX_ARNACON_ENS_REGISTRY`), and siphon-sip now waits 15 seconds for a
+  wake. A step to Apple's push service needs HTTP/2, which siphon-pbx does not speak yet, so it falls to the
+  plan's fallback. Calls to and from the app are still not routed.
 
 ### Changed
 

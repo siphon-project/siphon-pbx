@@ -19,8 +19,10 @@ pub const LISTENER_NAME: &str = "arnacon";
 
 /// How long siphon-sip waits for siphon-pbx's answer to a verify or a recheck before refusing (503).
 pub const AUTH_TIMEOUT_MS: u64 = 5_000;
-/// How long it waits for the answer to a wake before failing the call (480 Wake Failed).
-pub const WAKE_TIMEOUT_MS: u64 = 5_000;
+/// How long it waits for the answer to a wake before failing the call (480 Wake Failed). A wake runs the
+/// identity's push plan to its end before it answers, and that takes a few chain lookups and the push
+/// service's own round trips, so this outlasts `arnacon_notifier::PUSH_DEADLINE`.
+pub const WAKE_TIMEOUT_MS: u64 = 15_000;
 /// How long a woken app has to answer siphon-sip's offer before the call fails (480 App Not Reached).
 pub const WAKE_ANSWER_TIMEOUT_MS: u64 = 30_000;
 /// How long an app's data channel is kept with no call on it. While it is up the app counts as present, and a
@@ -158,7 +160,7 @@ mod tests {
                 "max_session_ms": 43200000,
                 "wake": {
                     "url": "http://127.0.0.1:8080/internal/arnacon/wake",
-                    "timeout_ms": 5000,
+                    "timeout_ms": 15000,
                     "answer_timeout_ms": 30000,
                     "bearer_token_file": "/secrets/registration_token"
                 }
@@ -168,6 +170,8 @@ mod tests {
         assert!((10_000..=3_600_000).contains(&IDLE_TIMEOUT_MS));
         assert!((60_000..=86_400_000).contains(&MAX_SESSION_MS));
         assert!((1_000..=300_000).contains(&WAKE_ANSWER_TIMEOUT_MS));
+        // A wake is answered after its push plan has run, so siphon-sip waits longer than the push may take.
+        assert!(u128::from(WAKE_TIMEOUT_MS) > crate::arnacon_notifier::PUSH_DEADLINE.as_millis());
         // No endpoint renders no listener.
         assert!(app_clients(None).expect("nothing").is_empty());
     }

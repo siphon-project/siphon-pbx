@@ -156,6 +156,17 @@ pub fn signer_of(x_sign: &str, x_data: &str) -> Result<Address, SignatureError> 
     recover_address(&personal_sign_hash(x_data.as_bytes()), &signature)
 }
 
+/// `message` signed by `key` as an Ethereum `personal_sign`, as ethers' `signMessage` and eth-account's
+/// `sign_message` write it: `0x`, then `r || s || v` in hex with `v` 27 or 28. The signature is RFC 6979
+/// deterministic with a low `s`, as both of theirs are, so the same key and message give the same bytes.
+pub fn personal_sign(key: &k256::ecdsa::SigningKey, message: &str) -> String {
+    let (signature, recovery) =
+        key.sign_prehash_recoverable(&personal_sign_hash(message.as_bytes()));
+    let mut bytes = signature.to_bytes().to_vec();
+    bytes.push(27 + u8::from(recovery.is_y_odd()));
+    format!("0x{}", hex(&bytes))
+}
+
 /// The EIP-137 namehash of `name`, a dot-separated name already in its normalised (lower-case) form. The
 /// empty name hashes to 32 zero bytes.
 pub fn namehash(name: &str) -> [u8; 32] {
@@ -314,6 +325,24 @@ mod tests {
         // `address_of` does for the EIP-2098 vectors below, whose page states no address.
         let key = SigningKey::from_slice(&bytes32(ETH_ACCOUNT_KEY)).expect("a key");
         assert_eq!(address_of(key.verifying_key()), signer);
+    }
+
+    /// Signing is the same vector the other way round: eth-account's key over "I♥SF" gives exactly its
+    /// stated signature, byte for byte, because both sides sign deterministically (RFC 6979, low `s`).
+    #[test]
+    fn signing_eth_accounts_message_with_its_key_gives_its_stated_signature() {
+        let key = SigningKey::from_slice(&bytes32(ETH_ACCOUNT_KEY)).expect("a key");
+        assert_eq!(
+            personal_sign(&key, ETH_ACCOUNT_MESSAGE),
+            ETH_ACCOUNT_SIGNATURE
+        );
+        // The control: another message is another signature, which still recovers to the key.
+        let other = personal_sign(&key, "I♥SF!");
+        assert_ne!(other, ETH_ACCOUNT_SIGNATURE);
+        assert_eq!(
+            signer_of(&other, "I♥SF!").ok(),
+            Address::parse(ETH_ACCOUNT_SIGNER)
+        );
     }
 
     #[test]
