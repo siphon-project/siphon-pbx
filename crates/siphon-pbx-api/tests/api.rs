@@ -24010,15 +24010,6 @@ async fn the_operator_reads_whether_the_deployment_is_an_arnacon_endpoint() {
     test.finish().await.expect("cleanup");
 }
 
-/// **An organisation's administrator binds its extensions to Arnacon app identities on a deployment that is
-/// an Arnacon endpoint, and a member without the integrations section cannot.**
-///
-/// Each refusal is beside the same request succeeding: a deployment with no app domain is refused, beside
-/// the one with it; a member is refused the path the administrator uses, beside a member in a group with the
-/// integrations section; an identity another organisation holds is refused with its own code, beside the
-/// same identity binding once it is let go. An operator acting as the organisation may bind, recorded
-/// against them.
-///
 /// A verifier that answers what it is given: whose signature it says a request carries.
 #[derive(Debug)]
 struct SignedBy(Result<String, siphon_pbx_core::arnacon_wrapper::VerifyFailure>);
@@ -24323,6 +24314,15 @@ async fn the_arnacon_wake_webhook_pushes_to_bound_identities_and_fails_closed() 
     assert_eq!(unknown.status, StatusCode::BAD_REQUEST);
 }
 
+/// **An organisation's administrator binds its extensions to Arnacon app identities on a deployment that is
+/// an Arnacon endpoint, and a member without the integrations section cannot.**
+///
+/// Each refusal is beside the same request succeeding: a deployment with no app domain is refused, beside
+/// the one with it; a member is refused the path the administrator uses, beside a member in a group with the
+/// integrations section; an identity another organisation holds is refused with its own code, beside the
+/// same identity binding once it is let go. An operator acting as the organisation may bind, recorded
+/// against them.
+///
 /// What `GET /arnacon` and `GET /operator/arnacon` answer is pinned to `web/src/api/arnacon.fixture.json`,
 /// which the web app's tests read. Regenerate with SIPHON_PBX_WRITE_FIXTURES=1.
 #[tokio::test]
