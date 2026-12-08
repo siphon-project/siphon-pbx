@@ -12,6 +12,13 @@ All notable changes to siphon-pbx are documented here. The format follows
   1.22.3 answers a 401 or 407 to the re-INVITEs, UPDATEs and REFERs it sends inside a call with credentials:
   the trunk's, or, for a call that came in on an outbound registration, that registration's. Before, a carrier
   that challenges every INVITE refused the re-INVITE that joins the two legs, and the call ended there.
+- **Every SDP siphon-sip sends within a call continues one session (RFC 3264 §8).** siphon-sip 1.22.4 keeps the
+  `o=` username and session id of the first SDP it sent a party and moves the version on by one each time the
+  session changes. Before, a caller answered from the media engine that held and resumed before a bridge got the
+  engine's own `o=`, and then a bridge re-INVITE under another username at an older version, which a strict phone
+  may refuse.
+- **A hold relayed to a party that is holding the call itself is offered `inactive`, not `sendonly`** (RFC 3264
+  §8.4, siphon-sip 1.22.4). A phone that has the call on hold could refuse the `sendonly` offer and end the call.
 
 ### Security
 
