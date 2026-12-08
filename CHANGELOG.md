@@ -6,6 +6,13 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **A call through a trunk that challenges every request no longer ends when it is connected.** siphon-sip
+  1.22.3 answers a 401 or 407 to the re-INVITEs, UPDATEs and REFERs it sends inside a call with credentials:
+  the trunk's, or, for a call that came in on an outbound registration, that registration's. Before, a carrier
+  that challenges every INVITE refused the re-INVITE that joins the two legs, and the call ended there.
+
 ### Security
 
 - **A recording client sending many sessions from one address is no longer rate limited or banned.** The source
