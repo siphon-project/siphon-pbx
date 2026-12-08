@@ -28,6 +28,8 @@ members = [
 # `ring` resolves to the ring above, so the one cryptography implementation in this binary seals
 # secrets and speaks TLS. There is no connection pool and no second HTTP implementation: a
 # generation is one request on one connection, bounded by a deadline and a response ceiling.
+# hyper's `http2` is approved for Apple's push service, which speaks nothing else (an Arnacon push step).
+# It is the one feature here that adds crates: h2, fnv, indexmap and hashbrown (docs/supply-chain.md).
 # lettre is approved for outbound email: SMTP, its MIME builder, tokio, and TLS over the rustls and ring
 # already here (never native-tls, openssl or aws-lc-rs), with the webpki-roots 1.x already in the tree as
 # its roots. No connection pool and no `hostname` feature: one connection per message, and EHLO names the
@@ -62,7 +64,7 @@ members = [
 axum ={ version = "0.8.9", default-features = false, features = ["http1", "json", "matched-path", "query", "tokio", "tracing"] }
 http-body-util = "0.1.5"
 hickory-resolver = { version = "0.26", default-features = false, features = ["tokio", "system-config"] }
-hyper = { version = "1.11.1", default-features = false, features = ["client", "http1"] }
+hyper = { version = "1.11.1", default-features = false, features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1.20", default-features = false, features = ["tokio"] }
 k256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "std"] }
 jiff = { version = "0.2.35", default-features = false, features = ["std", "serde", "tzdb-bundle-always"] }
