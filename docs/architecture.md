@@ -893,7 +893,7 @@ to its device, so both fail closed (later changes add the verifier, the push, an
   `close: true`, and a database it cannot read is a 503. Wake pushes the call to the identity's devices, and
   `type: cancel` stops it. With no verifier or push configured both refuse, with an `error!` each time.
 - **Revocation.** Taking a line away, rebinding it, deleting its extension, and disabling or deleting its
-  organisation record the identities in `app_identity_changes` (migration 0143, sharing the credential changes'
+  organisation record the identities in `app_identity_changes` (migration 0148, sharing the credential changes'
   generation), and every node asks its own siphon-sip to end their sessions
   (`POST /admin/app_clients/revoke`). A siphon-sip with no app listener answers 404, which is logged and
   treated as done; any other failure is retried. A node that fell behind pruned changes cannot revoke, and is
