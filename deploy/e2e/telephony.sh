@@ -14100,6 +14100,70 @@ done
 [ "$(token_call "$cdr_pull_token" GET "/operator/cdrs?cursor=not-a-cursor" | tail -n 1)" = 400 ] ||
   fail "a cursor that is not one was not refused with 400"
 
+# Prompts with a token, so a provisioning system can upload the audio a transfer's hold prompt names. An operator token
+# with `prompts:write` uploads a WAV, `prompts:read` lists it, `organisations:write` sets it as the hold prompt, and a
+# token without the scope is refused (the control that the scope is what opens the route). Then the same upload, list
+# and refusal with the organisation's own token.
+prompt_org="$(operator_call GET /operator/organisations | jq -r '.[] | select(.hostnames | index("office.test")) | .id')"
+[ -n "$prompt_org" ] || fail "the organisation of the prompt steps was not found"
+wav_file "$work/token-prompt.wav" 1000 8000 1
+prompt_write_token="$(operator_call POST /operator/tokens '{"name": "Prompt writer", "scopes": ["prompts:write", "prompts:read", "organisations:write"]}' | jq -r .token)"
+prompt_other_token="$(operator_call POST /operator/tokens '{"name": "No prompts", "scopes": ["organisations:read", "organisations:write"]}' | jq -r .token)"
+{ [ -n "$prompt_write_token" ] && [ "$prompt_write_token" != null ] && [ -n "$prompt_other_token" ] && [ "$prompt_other_token" != null ]; } ||
+  fail "the operator tokens for prompts were not issued"
+# operator_prompt_upload <token> <name>: the WAV as the raw body of an operator token's upload; the body, then the status.
+operator_prompt_upload() {
+  curl --silent --show-error --resolve "pbx.test:$port:$stack_address" --request POST \
+    --header "authorization: Bearer $1" --header "content-type: audio/wav" --data-binary "@$work/token-prompt.wav" \
+    --write-out '\n%{http_code}' "http://pbx.test:$port/api/v1/operator/organisations/$prompt_org/prompts?name=$(uri_encoded "$2")"
+}
+[ "$(operator_prompt_upload "$prompt_other_token" "Refused hold" | tail -n 1)" = 403 ] ||
+  fail "an operator token without prompts:write was not refused an upload"
+prompt_reply="$(operator_prompt_upload "$prompt_write_token" "Token hold")"
+[ "$(tail -n 1 <<<"$prompt_reply")" = 201 ] || fail "the operator token's upload answered: $prompt_reply"
+token_prompt_id="$(head -n -1 <<<"$prompt_reply" | jq -r .id)"
+[ "$(token_call "$prompt_other_token" GET "/operator/organisations/$prompt_org/prompts" | tail -n 1)" = 403 ] ||
+  fail "an operator token without prompts:read was not refused the list"
+token_call "$prompt_write_token" GET "/operator/organisations/$prompt_org/prompts" | head -n -1 |
+  jq -e --arg id "$token_prompt_id" 'any(.[]; .id == $id and .name == "Token hold")' >/dev/null ||
+  fail "the prompt the operator token uploaded is not in its list"
+token_call "$prompt_write_token" PUT "/operator/organisations/$prompt_org/transfer-destinations" \
+  "$(jq -cn --arg id "$token_prompt_id" '{destinations: [], allow_any_number: false, hold_prompt: $id}')" | head -n -1 |
+  jq -e --arg id "$token_prompt_id" '.hold_prompt == $id' >/dev/null ||
+  fail "the uploaded prompt was not accepted as the hold prompt"
+# Named as the hold prompt, it is kept: the delete is refused until the setting is cleared.
+[ "$(token_call "$prompt_write_token" DELETE "/operator/organisations/$prompt_org/prompts/$token_prompt_id" | tail -n 1)" = 409 ] ||
+  fail "a prompt that is the hold prompt was deleted"
+token_call "$prompt_write_token" PUT "/operator/organisations/$prompt_org/transfer-destinations" \
+  '{"destinations": [], "allow_any_number": false}' >/dev/null
+[ "$(token_call "$prompt_write_token" DELETE "/operator/organisations/$prompt_org/prompts/$token_prompt_id" | tail -n 1)" = 204 ] ||
+  fail "the prompt was not deleted once it was no longer the hold prompt"
+
+# The organisation's own token, at its own hostname.
+prompt_org_write="$(api_call POST /tokens '{"name": "Prompt backend", "scopes": ["prompts:write", "prompts:read"]}' | jq -r .token)"
+prompt_org_other="$(api_call POST /tokens '{"name": "Calls only", "scopes": ["calls:originate"]}' | jq -r .token)"
+# organisation_prompt_call <token> <method> <path>: the WAV body for a POST; the body, then the status.
+organisation_prompt_call() {
+  local arguments=(--silent --show-error --resolve "office.test:$port:$stack_address" --request "$2"
+    --header "authorization: Bearer $1" --write-out '\n%{http_code}')
+  if [ "$2" = POST ]; then
+    arguments+=(--header "content-type: audio/wav" --data-binary "@$work/token-prompt.wav")
+  fi
+  curl "${arguments[@]}" "http://office.test:$port/api/v1$3"
+}
+[ "$(organisation_prompt_call "$prompt_org_other" POST "/prompts?name=Refused" | tail -n 1)" = 403 ] ||
+  fail "an organisation token without prompts:write was not refused an upload"
+prompt_reply="$(organisation_prompt_call "$prompt_org_write" POST "/prompts?name=Backend%20prompt")"
+[ "$(tail -n 1 <<<"$prompt_reply")" = 201 ] || fail "the organisation token's upload answered: $prompt_reply"
+backend_prompt_id="$(head -n -1 <<<"$prompt_reply" | jq -r .id)"
+[ "$(organisation_prompt_call "$prompt_org_other" GET /prompts | tail -n 1)" = 403 ] ||
+  fail "an organisation token without prompts:read was not refused the list"
+organisation_prompt_call "$prompt_org_write" GET /prompts | head -n -1 |
+  jq -e --arg id "$backend_prompt_id" 'any(.[]; .id == $id)' >/dev/null ||
+  fail "the prompt the organisation token uploaded is not in its list"
+[ "$(organisation_prompt_call "$prompt_org_write" DELETE "/prompts/$backend_prompt_id" | tail -n 1)" = 204 ] ||
+  fail "the organisation token could not delete its prompt"
+
 fi
 if step 3 "a forgotten password or a lost second factor is reset from the command line: that account's sessions end and the account signs in again"; then
 [ "$(office_status /session)" = 200 ] || fail "the administrator was not signed in before the reset"

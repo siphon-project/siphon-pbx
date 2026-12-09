@@ -89,6 +89,18 @@ export const OPERATOR_SCOPES: { scope: OperatorTokenScope; label: string; opens:
     opens:
       "Pull every organisation's call detail records by cursor, or one organisation's: who called whom, when, for how long and how it ended. They are billing data of every organisation at once, so no other scope implies it. It cannot change where records are delivered.",
   },
+  {
+    scope: "prompts:read",
+    label: "Read prompts",
+    opens:
+      "List an organisation's prompts and download their audio. What a prompt holds is what callers are played, so no other scope implies it.",
+  },
+  {
+    scope: "prompts:write",
+    label: "Write prompts",
+    opens:
+      "Upload, replace and delete an organisation's prompts, so a hold prompt or a flow has audio to point at. A prompt that is still used cannot be deleted. No other scope implies it.",
+  },
 ];
 
 /** What no operator token can do, whatever its scopes: said on the page so nobody issues one hoping it might. */

@@ -16431,6 +16431,10 @@ fn token_route(method: &str, path: &str) -> bool {
     if (method, path) == ("GET", "/api/v1/cdrs") {
         return false;
     }
+    // So do the prompts: the console's own routes, which a token reaches as well.
+    if path.starts_with("/api/v1/prompts") {
+        return false;
+    }
     siphon_pbx_api::ORGANISATION_TOKEN_ROUTES
         .iter()
         .any(|route| {
@@ -25048,7 +25052,7 @@ async fn operator_token(operator: &mut App, name: &str, scopes: &[&str]) -> (Str
 }
 
 /// Every scope an operator token can carry.
-const EVERY_OPERATOR_SCOPE: [&str; 15] = [
+const EVERY_OPERATOR_SCOPE: [&str; 17] = [
     "organisations:read",
     "organisations:write",
     "voice-bot:write",
@@ -25064,6 +25068,8 @@ const EVERY_OPERATOR_SCOPE: [&str; 15] = [
     "flows:write",
     "calls:web",
     "cdrs:read",
+    "prompts:read",
+    "prompts:write",
 ];
 
 /// The operator audit log's entries for `action`, newest first.
@@ -25503,6 +25509,7 @@ async fn every_operator_route_answers_a_token_as_its_entry_in_the_table_says() {
             .replace("{external_ref}", "WALK-REF")
             .replace("{kind}", "logo")
             .replace("{trunk_id}", "00000000-0000-4000-8000-0000000000aa")
+            .replace("{prompt_id}", "00000000-0000-4000-8000-0000000000dd")
             .replace("{bot_id}", "00000000-0000-4000-8000-0000000000cc")
             .replace("{call_id}", "00000000-0000-4000-8000-0000000000bb")
             .replace("{name}", "calls")
@@ -40027,6 +40034,141 @@ async fn every_answer_of_an_operator_route_fits_the_schema_the_document_gives_it
         records.body
     );
 
+    // Prompts: audio goes up as a WAV body, so these are walked by hand, each answer held to the document.
+    {
+        let tpl = "/operator/organisations/{id}/prompts";
+        let tpl_one = "/operator/organisations/{id}/prompts/{prompt_id}";
+        let tpl_audio = "/operator/organisations/{id}/prompts/{prompt_id}/audio";
+        let base = format!("/api/v1/operator/organisations/{id}/prompts");
+        let token = api.token.clone();
+        let created = with_audio(
+            &mut operator,
+            "POST",
+            &format!("{base}?name=documented"),
+            &token,
+            Some("audio/wav"),
+            wav(),
+        )
+        .await;
+        api.hold("POST", tpl, 201, &created);
+        let prompt = created.body["id"].as_str().expect("id").to_owned();
+        let wrong = with_audio(
+            &mut operator,
+            "POST",
+            &format!("{base}?name=x"),
+            &token,
+            Some("text/plain"),
+            b"x".to_vec(),
+        )
+        .await;
+        api.hold("POST", tpl, 415, &wrong);
+        let bad = with_audio(
+            &mut operator,
+            "POST",
+            &format!("{base}?name=x"),
+            &token,
+            Some("audio/wav"),
+            b"x".to_vec(),
+        )
+        .await;
+        api.hold("POST", tpl, 422, &bad);
+        let twice = with_audio(
+            &mut operator,
+            "POST",
+            &format!("{base}?name=documented"),
+            &token,
+            Some("audio/wav"),
+            wav(),
+        )
+        .await;
+        api.hold("POST", tpl, 409, &twice);
+        let listed = with_audio(&mut operator, "GET", &base, &token, None, Vec::new()).await;
+        api.hold("GET", tpl, 200, &listed);
+        let unknown = with_audio(
+            &mut operator,
+            "GET",
+            "/api/v1/operator/organisations/00000000-0000-4000-8000-000000000999/prompts",
+            &token,
+            None,
+            Vec::new(),
+        )
+        .await;
+        api.hold("GET", tpl, 404, &unknown);
+        let replaced = with_audio(
+            &mut operator,
+            "PUT",
+            &format!("{base}/{prompt}/audio"),
+            &token,
+            Some("audio/wav"),
+            silent_wav(500),
+        )
+        .await;
+        api.hold("PUT", tpl_audio, 200, &replaced);
+        let replaced_wrong = with_audio(
+            &mut operator,
+            "PUT",
+            &format!("{base}/{prompt}/audio"),
+            &token,
+            Some("text/plain"),
+            b"x".to_vec(),
+        )
+        .await;
+        api.hold("PUT", tpl_audio, 415, &replaced_wrong);
+        // The audio is a WAV file, not JSON: the document names that as its content, so what is checked is
+        // the status and the type.
+        let request = Request::builder()
+            .method("GET")
+            .uri(format!("{base}/{prompt}/audio"))
+            .header(header::HOST, &operator.host)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let audio = operator
+            .router
+            .clone()
+            .oneshot(connected(request))
+            .await
+            .expect("response");
+        assert_eq!(audio.status(), StatusCode::OK);
+        assert_eq!(audio.headers()[header::CONTENT_TYPE], "audio/wav");
+        assert!(
+            api.document["paths"][tpl_audio]["get"]["responses"]["200"]["content"]["audio/wav"]
+                .is_object()
+        );
+        api.checked
+            .insert(("GET".to_owned(), tpl_audio.to_owned(), 200));
+        let missing = with_audio(
+            &mut operator,
+            "GET",
+            &format!("{base}/00000000-0000-4000-8000-000000000999/audio"),
+            &token,
+            None,
+            Vec::new(),
+        )
+        .await;
+        api.hold("GET", tpl_audio, 404, &missing);
+        let deleted = with_audio(
+            &mut operator,
+            "DELETE",
+            &format!("{base}/{prompt}"),
+            &token,
+            None,
+            Vec::new(),
+        )
+        .await;
+        api.hold("DELETE", tpl_one, 204, &deleted);
+        let again = with_audio(
+            &mut operator,
+            "DELETE",
+            &format!("{base}/{prompt}"),
+            &token,
+            None,
+            Vec::new(),
+        )
+        .await;
+        api.hold("DELETE", tpl_one, 404, &again);
+    }
+
     // Organisations.
     api.call(&mut operator, "GET", o, &[], None, 200).await;
     let created = api
@@ -41249,7 +41391,7 @@ async fn every_operation_of_the_document_is_a_route_the_router_serves_with_that_
             if parameter["in"] == "path" {
                 let name = parameter["name"].as_str().expect("name");
                 let value = match name {
-                    "id" | "trunk_id" => "00000000-0000-4000-8000-000000000000",
+                    "id" | "trunk_id" | "prompt_id" => "00000000-0000-4000-8000-000000000000",
                     "range" => "15550140-15550149",
                     "kind" => "recordings",
                     _ => "999",
@@ -41294,7 +41436,7 @@ async fn every_operation_of_the_document_is_a_route_the_router_serves_with_that_
         );
         organisation_walked += 1;
     }
-    assert_eq!(organisation_walked, 6);
+    assert_eq!(organisation_walked, 11);
     // The positive control: a method the router does not serve on a documented path is not a route.
     let absent = operator
         .as_a_program("PATCH", "/api/v1/operator/organisations", &token, None)
@@ -41671,6 +41813,8 @@ async fn an_organisation_token_route_needs_exactly_the_scope_its_table_row_names
         "calls:web",
         "calls:translate",
         "cdrs:read",
+        "prompts:read",
+        "prompts:write",
     ];
     let body = json!({ "to": "+15550100", "destination": { "voice_bot": bot } });
 
@@ -45776,5 +45920,914 @@ async fn an_administrator_requires_a_second_factor_of_their_organisation_and_the
         )
         .await;
     assert!(unknown.status.is_client_error(), "{}", unknown.body);
+    test.finish().await.expect("cleanup");
+}
+
+// ── prompts with a token ─────────────────────────────────────────────────────────────────────────────────
+
+/// A request with a raw body and a bearer token, as a program uploads audio: no cookie, no
+/// `X-Requested-With`, `content_type` as given (none for a bodiless request).
+async fn with_audio(
+    app: &mut App,
+    method: &str,
+    path: &str,
+    token: &str,
+    content_type: Option<&str>,
+    body: Vec<u8>,
+) -> Reply {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, &app.host)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"));
+    if let Some(content_type) = content_type {
+        builder = builder.header(header::CONTENT_TYPE, content_type);
+    }
+    let cookie = app.cookie.clone();
+    let reply = app.send(builder.body(Body::from(body)).unwrap()).await;
+    app.cookie = cookie;
+    reply
+}
+
+/// Upload a prompt named `name` with an operator token to organisation `id`; the answer.
+async fn operator_uploads(
+    operator: &mut App,
+    token: &str,
+    id: &str,
+    name: &str,
+    body: Vec<u8>,
+) -> Reply {
+    with_audio(
+        operator,
+        "POST",
+        &format!("/api/v1/operator/organisations/{id}/prompts?name={name}"),
+        token,
+        Some("audio/wav"),
+        body,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn an_operator_token_with_the_prompt_scopes_lists_uploads_reads_replaces_and_deletes_prompts()
+{
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (token, _) = operator_token(
+        &mut operator,
+        "Provisioning",
+        &["prompts:read", "prompts:write"],
+    )
+    .await;
+    let base = format!("/api/v1/operator/organisations/{id}/prompts");
+
+    let empty = operator.as_a_program("GET", &base, &token, None).await;
+    assert_eq!((empty.status, &empty.body), (StatusCode::OK, &json!([])));
+
+    let created = operator_uploads(&mut operator, &token, &id, "please-hold", wav()).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.body["name"], "please-hold");
+    assert_eq!(created.body["duration_ms"], 1500);
+    let prompt = created.body["id"].as_str().expect("id").to_owned();
+
+    // The organisation's own console sees what the token uploaded, and the token sees the list.
+    let listed = operator.as_a_program("GET", &base, &token, None).await;
+    assert_eq!(listed.body[0]["id"], prompt.as_str(), "{}", listed.body);
+    assert_eq!(
+        office.get("/api/v1/prompts").await.body[0]["id"],
+        prompt.as_str()
+    );
+
+    // Its audio reads back as the PCM that was uploaded.
+    let audio_path = format!("{base}/{prompt}/audio");
+    let request = Request::builder()
+        .method("GET")
+        .uri(&audio_path)
+        .header(header::HOST, &operator.host)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = operator
+        .router
+        .clone()
+        .oneshot(connected(request))
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "audio/wav");
+    let tag = response.headers()[header::ETAG]
+        .to_str()
+        .expect("ascii")
+        .to_owned();
+    assert_eq!(
+        to_bytes(response.into_body(), 1 << 20).await.expect("body"),
+        wav()
+    );
+
+    // Replaced in place: the same prompt, another tag.
+    let replacement = silent_wav(500);
+    let replaced = with_audio(
+        &mut operator,
+        "PUT",
+        &audio_path,
+        &token,
+        Some("audio/wav"),
+        replacement,
+    )
+    .await;
+    assert_eq!(replaced.status, StatusCode::OK, "{}", replaced.body);
+    assert_eq!(
+        (
+            replaced.body["id"].as_str(),
+            replaced.body["duration_ms"].as_u64()
+        ),
+        (Some(prompt.as_str()), Some(500))
+    );
+    let request = Request::builder()
+        .method("GET")
+        .uri(&audio_path)
+        .header(header::HOST, &operator.host)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::IF_NONE_MATCH, &tag)
+        .body(Body::empty())
+        .unwrap();
+    let after = operator
+        .router
+        .clone()
+        .oneshot(connected(request))
+        .await
+        .expect("response");
+    assert_eq!(
+        after.status(),
+        StatusCode::OK,
+        "the old tag no longer matches"
+    );
+    assert_ne!(after.headers()[header::ETAG].to_str().expect("ascii"), tag);
+
+    // Audited in the organisation's log as the operator, with the token beside it.
+    let log = office.get("/api/v1/audit?limit=1").await;
+    assert_eq!(
+        log.body[0]["action"], "prompt.audio_replaced",
+        "{}",
+        log.body
+    );
+    assert_eq!(log.body[0]["actor_kind"], "operator");
+    assert_eq!(log.body[0]["token"], "Provisioning");
+
+    let deleted = operator
+        .as_a_program("DELETE", &format!("{base}/{prompt}"), &token, None)
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+    let gone = operator
+        .as_a_program("DELETE", &format!("{base}/{prompt}"), &token, None)
+        .await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND, "{}", gone.body);
+    assert_eq!(
+        operator.as_a_program("GET", &base, &token, None).await.body,
+        json!([])
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_token_needs_the_prompt_scope_of_each_route_and_no_other_scope_stands_in() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (writer, _) = operator_token(&mut operator, "Writer", &["prompts:write"]).await;
+    let (reader, _) = operator_token(&mut operator, "Reader", &["prompts:read"]).await;
+    let others: Vec<&str> = EVERY_OPERATOR_SCOPE
+        .into_iter()
+        .filter(|scope| !scope.starts_with("prompts:"))
+        .collect();
+    let (everything_else, _) = operator_token(&mut operator, "Everything else", &others).await;
+    let created = operator_uploads(&mut operator, &writer, &id, "kept", wav()).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let prompt = created.body["id"].as_str().expect("id").to_owned();
+    let base = format!("/api/v1/operator/organisations/{id}/prompts");
+
+    // (method, path, the one token that may, a body for it)
+    let routes = [
+        ("GET", base.clone(), &reader, None),
+        ("POST", format!("{base}?name=other"), &writer, Some(wav())),
+        ("GET", format!("{base}/{prompt}/audio"), &reader, None),
+        (
+            "PUT",
+            format!("{base}/{prompt}/audio"),
+            &writer,
+            Some(wav()),
+        ),
+        ("DELETE", format!("{base}/{prompt}"), &writer, None),
+    ];
+    for (method, path, allowed, body) in &routes {
+        for (name, token) in [
+            ("reader", &reader),
+            ("writer", &writer),
+            ("everything else", &everything_else),
+        ] {
+            if std::ptr::eq(token, *allowed) {
+                continue;
+            }
+            let reply = with_audio(
+                &mut operator,
+                method,
+                path,
+                token,
+                Some("audio/wav"),
+                body.clone().unwrap_or_default(),
+            )
+            .await;
+            assert_eq!(
+                (reply.status, error_code(&reply)),
+                (StatusCode::FORBIDDEN, "missing_scope"),
+                "{method} {path} with the {name} token: {}",
+                reply.body
+            );
+        }
+    }
+    // The positive controls: the same routes, with the scope each names, are not refused at the door. The
+    // delete goes last, as it removes what the others read.
+    for (method, path, allowed, body) in &routes {
+        let reply = with_audio(
+            &mut operator,
+            method,
+            path,
+            allowed,
+            Some("audio/wav"),
+            body.clone().unwrap_or_default(),
+        )
+        .await;
+        assert!(
+            reply.status.is_success(),
+            "{method} {path}: {} {}",
+            reply.status,
+            reply.body
+        );
+    }
+    // A token that is not an operator's at all is not one.
+    let nobody = with_audio(
+        &mut operator,
+        "GET",
+        &base,
+        "spbx_op_0000",
+        None,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(nobody.status, StatusCode::UNAUTHORIZED, "{}", nobody.body);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_token_reaches_a_prompt_only_through_the_organisation_that_owns_it() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, other_id) =
+        onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (token, _) = operator_token(
+        &mut operator,
+        "Provisioning",
+        &["prompts:read", "prompts:write"],
+    )
+    .await;
+    let theirs = operator_uploads(&mut operator, &token, &other_id, "theirs", wav()).await;
+    assert_eq!(theirs.status, StatusCode::CREATED, "{}", theirs.body);
+    let theirs = theirs.body["id"].as_str().expect("id").to_owned();
+    let ours = operator_uploads(&mut operator, &token, &id, "ours", wav()).await;
+    let ours = ours.body["id"].as_str().expect("id").to_owned();
+
+    // Each organisation lists only its own, with the token and with its console.
+    for (app, own, foreign) in [(&mut office, &ours, &theirs), (&mut other, &theirs, &ours)] {
+        let listed = app.get("/api/v1/prompts").await;
+        assert_eq!(
+            listed.body.as_array().map(Vec::len),
+            Some(1),
+            "{}",
+            listed.body
+        );
+        assert_eq!(listed.body[0]["id"], own.as_str());
+        let _ = foreign;
+    }
+    // Another organisation's prompt id at this organisation's path is no prompt there, for every route
+    // that takes one, and is left as it was.
+    let base = format!("/api/v1/operator/organisations/{id}/prompts");
+    for (method, path) in [
+        ("GET", format!("{base}/{theirs}/audio")),
+        ("PUT", format!("{base}/{theirs}/audio")),
+        ("DELETE", format!("{base}/{theirs}")),
+    ] {
+        let reply = with_audio(
+            &mut operator,
+            method,
+            &path,
+            &token,
+            Some("audio/wav"),
+            wav(),
+        )
+        .await;
+        assert_eq!(
+            (reply.status, error_code(&reply)),
+            (StatusCode::NOT_FOUND, "not_found"),
+            "{method} {path}: {}",
+            reply.body
+        );
+    }
+    assert_eq!(
+        other.get("/api/v1/prompts").await.body[0]["id"],
+        theirs.as_str()
+    );
+    // An organisation that does not exist is not found either, for a list and an upload.
+    let nowhere = "00000000-0000-4000-8000-000000000999";
+    for (method, path) in [
+        (
+            "GET",
+            format!("/api/v1/operator/organisations/{nowhere}/prompts"),
+        ),
+        (
+            "POST",
+            format!("/api/v1/operator/organisations/{nowhere}/prompts?name=x"),
+        ),
+    ] {
+        let reply = with_audio(
+            &mut operator,
+            method,
+            &path,
+            &token,
+            Some("audio/wav"),
+            wav(),
+        )
+        .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::NOT_FOUND,
+            "{method} {path}: {}",
+            reply.body
+        );
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_token_upload_is_held_to_the_consoles_limits() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (token, _) = operator_token(
+        &mut operator,
+        "Provisioning",
+        &["prompts:read", "prompts:write"],
+    )
+    .await;
+    let base = format!("/api/v1/operator/organisations/{id}/prompts");
+
+    let wrong_type = with_audio(
+        &mut operator,
+        "POST",
+        &format!("{base}?name=a"),
+        &token,
+        Some("text/plain"),
+        b"hello".to_vec(),
+    )
+    .await;
+    assert_eq!(
+        (wrong_type.status, error_code(&wrong_type)),
+        (StatusCode::UNSUPPORTED_MEDIA_TYPE, "media_type")
+    );
+    let not_audio =
+        operator_uploads(&mut operator, &token, &id, "a", b"not a wav file".to_vec()).await;
+    assert_eq!(
+        (not_audio.status, error_code(&not_audio)),
+        (StatusCode::UNPROCESSABLE_ENTITY, "invalid"),
+        "{}",
+        not_audio.body
+    );
+    let oversize = operator_uploads(
+        &mut operator,
+        &token,
+        &id,
+        "a",
+        vec![0; MAX_PROMPT_UPLOAD_BYTES + 1],
+    )
+    .await;
+    assert_eq!(oversize.status, StatusCode::PAYLOAD_TOO_LARGE);
+    let nameless = with_audio(
+        &mut operator,
+        "POST",
+        &base,
+        &token,
+        Some("audio/wav"),
+        wav(),
+    )
+    .await;
+    assert!(nameless.status.is_client_error(), "{}", nameless.body);
+    // Nothing of that was stored, and the same upload with a good body and a name is accepted.
+    assert_eq!(
+        operator.as_a_program("GET", &base, &token, None).await.body,
+        json!([])
+    );
+    let accepted = operator_uploads(&mut operator, &token, &id, "a", wav()).await;
+    assert_eq!(accepted.status, StatusCode::CREATED, "{}", accepted.body);
+    let twice = operator_uploads(&mut operator, &token, &id, "a", wav()).await;
+    assert_eq!(
+        (twice.status, error_code(&twice)),
+        (StatusCode::CONFLICT, "conflict")
+    );
+    let wrong_replace = with_audio(
+        &mut operator,
+        "PUT",
+        &format!("{base}/{}/audio", accepted.body["id"].as_str().expect("id")),
+        &token,
+        Some("application/json"),
+        b"{}".to_vec(),
+    )
+    .await;
+    assert_eq!(wrong_replace.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_prompt_uploaded_with_an_operator_token_becomes_the_hold_prompt_and_is_then_kept() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (token, _) = operator_token(
+        &mut operator,
+        "Provisioning",
+        &[
+            "prompts:read",
+            "prompts:write",
+            "organisations:read",
+            "organisations:write",
+        ],
+    )
+    .await;
+    let uploaded = operator_uploads(&mut operator, &token, &id, "please-hold", wav()).await;
+    assert_eq!(uploaded.status, StatusCode::CREATED, "{}", uploaded.body);
+    let prompt = uploaded.body["id"].as_str().expect("id").to_owned();
+    let settings = format!("/api/v1/operator/organisations/{id}/transfer-destinations");
+
+    let set = operator
+        .as_a_program(
+            "PUT",
+            &settings,
+            &token,
+            Some(json!({ "destinations": [], "allow_any_number": false, "hold_prompt": prompt })),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    assert_eq!(set.body["hold_prompt"], prompt.as_str());
+    assert_eq!(
+        operator
+            .as_a_program("GET", &settings, &token, None)
+            .await
+            .body["hold_prompt"],
+        prompt.as_str()
+    );
+
+    // Named as the hold prompt, it cannot be deleted; once the setting is cleared it can. The refusal is
+    // the console's own.
+    let path = format!("/api/v1/operator/organisations/{id}/prompts/{prompt}");
+    let held = operator.as_a_program("DELETE", &path, &token, None).await;
+    assert_eq!(
+        (held.status, error_code(&held)),
+        (StatusCode::CONFLICT, "conflict"),
+        "{}",
+        held.body
+    );
+    assert!(
+        held.body.to_string().contains("hold prompt"),
+        "{}",
+        held.body
+    );
+    let cleared = operator
+        .as_a_program(
+            "PUT",
+            &settings,
+            &token,
+            Some(json!({ "destinations": [], "allow_any_number": false })),
+        )
+        .await;
+    assert_eq!(cleared.body["hold_prompt"], Value::Null, "{}", cleared.body);
+    let deleted = operator.as_a_program("DELETE", &path, &token, None).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_organisation_token_with_the_prompt_scopes_lists_uploads_reads_replaces_and_deletes_its_prompts()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let token = token_with(
+        &mut office,
+        "Provisioning",
+        json!(["prompts:read", "prompts:write"]),
+    )
+    .await;
+
+    let empty = office
+        .as_a_backend("GET", "/api/v1/prompts", Some(&token), None)
+        .await;
+    assert_eq!((empty.status, &empty.body), (StatusCode::OK, &json!([])));
+    let created = with_audio(
+        &mut office,
+        "POST",
+        "/api/v1/prompts?name=please-hold",
+        &token,
+        Some("audio/wav"),
+        wav(),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let prompt = created.body["id"].as_str().expect("id").to_owned();
+    // The console sees it, and the token's audio read is the PCM that was uploaded.
+    assert_eq!(
+        office.get("/api/v1/prompts").await.body[0]["id"],
+        prompt.as_str()
+    );
+    let audio_path = format!("/api/v1/prompts/{prompt}/audio");
+    let request = Request::builder()
+        .method("GET")
+        .uri(&audio_path)
+        .header(header::HOST, &office.host)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = office
+        .router
+        .clone()
+        .oneshot(connected(request))
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(response.into_body(), 1 << 20).await.expect("body"),
+        wav()
+    );
+
+    let replaced = with_audio(
+        &mut office,
+        "PUT",
+        &audio_path,
+        &token,
+        Some("audio/wav"),
+        silent_wav(500),
+    )
+    .await;
+    assert_eq!(replaced.status, StatusCode::OK, "{}", replaced.body);
+    assert_eq!(replaced.body["duration_ms"], 500);
+
+    // Audited under the administrator who issued the token, with the token's name beside it.
+    let log = office.get("/api/v1/audit?limit=1").await;
+    assert_eq!(
+        log.body[0]["action"], "prompt.audio_replaced",
+        "{}",
+        log.body
+    );
+    assert_eq!(log.body[0]["token"], "Provisioning");
+    assert_eq!(log.body[0]["actor_kind"], "user");
+    assert_eq!(log.body[0]["actor"], "Alex Morgan");
+
+    let deleted = with_audio(
+        &mut office,
+        "DELETE",
+        &format!("/api/v1/prompts/{prompt}"),
+        &token,
+        None,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+    assert_eq!(office.get("/api/v1/prompts").await.body, json!([]));
+    let log = office.get("/api/v1/audit?limit=1").await;
+    assert_eq!(
+        (
+            log.body[0]["action"].as_str(),
+            log.body[0]["token"].as_str()
+        ),
+        (Some("prompt.deleted"), Some("Provisioning"))
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_organisation_token_needs_the_prompt_scope_of_each_route_and_never_a_browser() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let reader = token_with(&mut office, "Reader", json!(["prompts:read"])).await;
+    let writer = token_with(&mut office, "Writer", json!(["prompts:write"])).await;
+    let elsewhere = token_with(
+        &mut office,
+        "Everything else",
+        json!([
+            "flows:read",
+            "calls:originate",
+            "recordings:read",
+            "calls:web",
+            "calls:translate",
+            "cdrs:read"
+        ]),
+    )
+    .await;
+    let created = with_audio(
+        &mut office,
+        "POST",
+        "/api/v1/prompts?name=kept",
+        &writer,
+        Some("audio/wav"),
+        wav(),
+    )
+    .await;
+    let prompt = created.body["id"].as_str().expect("id").to_owned();
+    let routes = [
+        ("GET", "/api/v1/prompts".to_owned(), &reader, Vec::new()),
+        (
+            "POST",
+            "/api/v1/prompts?name=other".to_owned(),
+            &writer,
+            wav(),
+        ),
+        (
+            "GET",
+            format!("/api/v1/prompts/{prompt}/audio"),
+            &reader,
+            Vec::new(),
+        ),
+        (
+            "PUT",
+            format!("/api/v1/prompts/{prompt}/audio"),
+            &writer,
+            wav(),
+        ),
+        (
+            "DELETE",
+            format!("/api/v1/prompts/{prompt}"),
+            &writer,
+            Vec::new(),
+        ),
+    ];
+    for (method, path, allowed, body) in &routes {
+        for (name, token) in [
+            ("reader", &reader),
+            ("writer", &writer),
+            ("other scopes", &elsewhere),
+        ] {
+            if std::ptr::eq(token, *allowed) {
+                continue;
+            }
+            let reply = with_audio(
+                &mut office,
+                method,
+                path,
+                token,
+                Some("audio/wav"),
+                body.clone(),
+            )
+            .await;
+            assert_eq!(
+                (reply.status, error_code(&reply)),
+                (StatusCode::FORBIDDEN, "insufficient_scope"),
+                "{method} {path} with the {name} token: {}",
+                reply.body
+            );
+        }
+    }
+    // A page in a browser may not use a token it was handed, even the right one.
+    let request = Request::builder()
+        .method("GET")
+        .uri("/api/v1/prompts")
+        .header(header::HOST, &office.host)
+        .header(header::AUTHORIZATION, format!("Bearer {reader}"))
+        .header(header::ORIGIN, "https://office.example.com")
+        .body(Body::empty())
+        .unwrap();
+    let browser = office.send(request).await;
+    assert_eq!(
+        (browser.status, error_code(&browser)),
+        (StatusCode::FORBIDDEN, "forbidden"),
+        "{}",
+        browser.body
+    );
+    // The positive controls, delete last.
+    for (method, path, allowed, body) in &routes {
+        let reply = with_audio(
+            &mut office,
+            method,
+            path,
+            allowed,
+            Some("audio/wav"),
+            body.clone(),
+        )
+        .await;
+        assert!(
+            reply.status.is_success(),
+            "{method} {path}: {} {}",
+            reply.status,
+            reply.body
+        );
+    }
+    let unknown = office
+        .as_a_backend(
+            "GET",
+            "/api/v1/prompts",
+            Some("spbx_0000000000000000"),
+            None,
+        )
+        .await;
+    assert_eq!(unknown.status, StatusCode::UNAUTHORIZED, "{}", unknown.body);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_organisation_token_reaches_only_its_own_organisations_prompts() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _other_id) =
+        onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let ours = token_with(
+        &mut office,
+        "Ours",
+        json!(["prompts:read", "prompts:write"]),
+    )
+    .await;
+    let theirs = token_with(
+        &mut other,
+        "Theirs",
+        json!(["prompts:read", "prompts:write"]),
+    )
+    .await;
+    let ours_prompt = with_audio(
+        &mut office,
+        "POST",
+        "/api/v1/prompts?name=ours",
+        &ours,
+        Some("audio/wav"),
+        wav(),
+    )
+    .await;
+    assert_eq!(
+        ours_prompt.status,
+        StatusCode::CREATED,
+        "{}",
+        ours_prompt.body
+    );
+    let ours_prompt = ours_prompt.body["id"].as_str().expect("id").to_owned();
+    let theirs_prompt = with_audio(
+        &mut other,
+        "POST",
+        "/api/v1/prompts?name=theirs",
+        &theirs,
+        Some("audio/wav"),
+        wav(),
+    )
+    .await;
+    let theirs_prompt = theirs_prompt.body["id"].as_str().expect("id").to_owned();
+
+    // Another organisation's token, sent to this hostname, is not a token here: not for a list, not for
+    // an upload, not for a delete.
+    for (method, path) in [
+        ("GET", "/api/v1/prompts".to_owned()),
+        ("POST", "/api/v1/prompts?name=sneaky".to_owned()),
+        ("DELETE", format!("/api/v1/prompts/{ours_prompt}")),
+    ] {
+        let reply = with_audio(
+            &mut office,
+            method,
+            &path,
+            &theirs,
+            Some("audio/wav"),
+            wav(),
+        )
+        .await;
+        assert_eq!(
+            (reply.status, error_code(&reply)),
+            (StatusCode::UNAUTHORIZED, "unauthorized"),
+            "{method} {path}: {}",
+            reply.body
+        );
+    }
+    // Its own token, naming another organisation's prompt, finds none: to read, replace or delete.
+    for (method, path) in [
+        ("GET", format!("/api/v1/prompts/{theirs_prompt}/audio")),
+        ("PUT", format!("/api/v1/prompts/{theirs_prompt}/audio")),
+        ("DELETE", format!("/api/v1/prompts/{theirs_prompt}")),
+    ] {
+        let reply = with_audio(&mut office, method, &path, &ours, Some("audio/wav"), wav()).await;
+        assert_eq!(
+            (reply.status, error_code(&reply)),
+            (StatusCode::NOT_FOUND, "not_found"),
+            "{method} {path}: {}",
+            reply.body
+        );
+    }
+    // Neither was changed, and each lists only its own.
+    let listed = office
+        .as_a_backend("GET", "/api/v1/prompts", Some(&ours), None)
+        .await;
+    assert_eq!(
+        listed.body.as_array().map(Vec::len),
+        Some(1),
+        "{}",
+        listed.body
+    );
+    assert_eq!(listed.body[0]["id"], ours_prompt.as_str());
+    assert_eq!(
+        other.get("/api/v1/prompts").await.body[0]["id"],
+        theirs_prompt.as_str()
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_organisation_token_upload_is_held_to_the_consoles_limits_and_a_hold_prompt_is_kept() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let token = token_with(
+        &mut office,
+        "Provisioning",
+        json!(["prompts:read", "prompts:write"]),
+    )
+    .await;
+
+    let wrong_type = with_audio(
+        &mut office,
+        "POST",
+        "/api/v1/prompts?name=a",
+        &token,
+        Some("text/plain"),
+        b"hello".to_vec(),
+    )
+    .await;
+    assert_eq!(
+        (wrong_type.status, error_code(&wrong_type)),
+        (StatusCode::UNSUPPORTED_MEDIA_TYPE, "media_type")
+    );
+    let not_audio = with_audio(
+        &mut office,
+        "POST",
+        "/api/v1/prompts?name=a",
+        &token,
+        Some("audio/wav"),
+        b"not a wav".to_vec(),
+    )
+    .await;
+    assert_eq!(
+        not_audio.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        not_audio.body
+    );
+    let oversize = with_audio(
+        &mut office,
+        "POST",
+        "/api/v1/prompts?name=a",
+        &token,
+        Some("audio/wav"),
+        vec![0; MAX_PROMPT_UPLOAD_BYTES + 1],
+    )
+    .await;
+    assert_eq!(oversize.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(office.get("/api/v1/prompts").await.body, json!([]));
+
+    // Accepted with a good body, and once it is the hold prompt (set at the console) the token cannot delete it.
+    let created = with_audio(
+        &mut office,
+        "POST",
+        "/api/v1/prompts?name=a",
+        &token,
+        Some("audio/wav"),
+        wav(),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let prompt = created.body["id"].as_str().expect("id").to_owned();
+    let settings = "/api/v1/settings/transfer-destinations";
+    let set = office
+        .json(
+            "PUT",
+            settings,
+            json!({ "destinations": [], "allow_any_number": false, "hold_prompt": prompt }),
+        )
+        .await;
+    assert_eq!(set.body["hold_prompt"], prompt.as_str(), "{}", set.body);
+    let path = format!("/api/v1/prompts/{prompt}");
+    let held = with_audio(&mut office, "DELETE", &path, &token, None, Vec::new()).await;
+    assert_eq!(
+        (held.status, error_code(&held)),
+        (StatusCode::CONFLICT, "conflict"),
+        "{}",
+        held.body
+    );
+    office
+        .json(
+            "PUT",
+            settings,
+            json!({ "destinations": [], "allow_any_number": false }),
+        )
+        .await;
+    let deleted = with_audio(&mut office, "DELETE", &path, &token, None, Vec::new()).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
     test.finish().await.expect("cleanup");
 }

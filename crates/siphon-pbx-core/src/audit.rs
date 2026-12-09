@@ -340,7 +340,18 @@ pub async fn record_token_action(
     subject: &str,
 ) -> Result<()> {
     let connection = database.get().await?;
-    let written = connection
+    record_token(&*connection, tenant, token, action, subject).await
+}
+
+/// [`record_token_action`] inside the transaction that makes the change.
+pub(crate) async fn record_token(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+    token: &crate::api_tokens::TokenGrant,
+    action: &str,
+    subject: &str,
+) -> Result<()> {
+    let written = client
         .execute(
             "INSERT INTO audit_log
                  (tenant_id, actor_kind, actor_id, actor_name, action, subject, token_id, token_name)
@@ -362,6 +373,42 @@ pub async fn record_token_action(
         return Err(Error::NotFound("API token"));
     }
     Ok(())
+}
+
+/// Who a change to an organisation's configuration is made by: an account ([`Actor`]), or one of the
+/// organisation's API tokens, recorded as [`record_token_action`] does.
+#[derive(Debug, Clone, Copy)]
+pub enum Author<'a> {
+    Account(Actor<'a>),
+    Token(&'a crate::api_tokens::TokenGrant),
+}
+
+impl<'a> From<Actor<'a>> for Author<'a> {
+    fn from(actor: Actor<'a>) -> Self {
+        Self::Account(actor)
+    }
+}
+
+impl<'a> From<&'a crate::api_tokens::TokenGrant> for Author<'a> {
+    fn from(token: &'a crate::api_tokens::TokenGrant) -> Self {
+        Self::Token(token)
+    }
+}
+
+impl Author<'_> {
+    /// Record a change by this author, in the transaction that makes it.
+    pub(crate) async fn record(
+        self,
+        client: &impl GenericClient,
+        tenant: &TenantId,
+        action: &str,
+        subject: &str,
+    ) -> Result<()> {
+        match self {
+            Self::Account(actor) => record(client, Some(tenant), actor, action, subject).await,
+            Self::Token(token) => record_token(client, tenant, token, action, subject).await,
+        }
+    }
 }
 
 /// A transfer a voice bot asked for on one of an organisation's calls, and what came of it: what the

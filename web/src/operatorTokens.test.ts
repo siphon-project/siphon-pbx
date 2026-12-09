@@ -32,6 +32,8 @@ describe("operator tokens", () => {
       "flows:write",
       "calls:web",
       "cdrs:read",
+      "prompts:read",
+      "prompts:write",
     ]);
     for (const scope of issued.scopes) {
       expect(OPERATOR_SCOPES.some((entry) => entry.scope === scope)).toBe(true);
