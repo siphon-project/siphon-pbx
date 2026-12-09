@@ -145,10 +145,12 @@ mod tests {
         assert_eq!(off.domain, None);
         let blank = ArnaconDeployment::of(&ArnaconConfig {
             domain: Some("  ".to_owned()),
+            ..Default::default()
         });
         assert!(!blank.enabled);
         let on = ArnaconDeployment::of(&ArnaconConfig {
             domain: Some(" Apps.Example.com ".to_owned()),
+            ..Default::default()
         });
         assert!(on.enabled);
         assert_eq!(on.domain.as_deref(), Some("apps.example.com"));

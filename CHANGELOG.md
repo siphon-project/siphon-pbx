@@ -23,6 +23,12 @@ All notable changes to siphon-pbx are documented here. The format follows
   the app after that. Taking a line away, rebinding it, deleting its extension or disabling or deleting its
   organisation now has every node's siphon-sip end that identity's app sessions (migration 0148). The operator's
   organisation page shows whether the deployment is an Arnacon endpoint.
+- **An Arnacon app's sign-in is checked against the chain.** siphon-pbx recovers the wallet that signed the
+  request (EIP-191 `personal_sign`) and allows it only when that wallet owns the identity on Polygon (the
+  NameWrapper's `ownerOf`), asked of a JSON-RPC endpoint the deployment names in the new
+  `SIPHON_PBX_ARNACON_RPC_URL`, which `SIPHON_PBX_ARNACON_DOMAIN` now requires. Each owner is believed for a minute,
+  an identity bound nowhere costs no lookup, and an endpoint that cannot be reached refuses the sign-in. A DID
+  cannot sign in yet (`did-unsupported`), and a wake is still refused until the push lands.
 - **Prompts can be uploaded with an operator token or an organisation API token.** Two new scopes, `prompts:read` and
   `prompts:write`, on both kinds of token (migration 0145, contracting, as 0140 was): an operator token lists,
   uploads, replaces the audio of and deletes an organisation's prompts at

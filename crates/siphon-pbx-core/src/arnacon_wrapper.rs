@@ -15,11 +15,16 @@
 //! What each answers is decided here, against the deployment's Arnacon lines ([`crate::arnacon`]): an
 //! identity may call only while it is bound to an extension of an enabled organisation.
 //!
-//! **Two of the three need the chain, and neither is built yet.** Recovering the signer of an EIP-191
-//! signature and checking the wallet owns the identity is a [`Verifier`]; executing the identity's on-chain
-//! push plan is a [`Pusher`]. Until one is configured, verify answers `verifier-unavailable` and wake answers
-//! `wake-unavailable`, each with an `error!`: siphon-sip refuses the request (403) and fails the call (480
-//! Wake Failed). That is failing closed, never a yes: no app is let in on a signature nobody checked.
+//! **Two of the three need the chain.** Recovering the signer of an EIP-191 signature and checking the wallet
+//! owns the identity is a [`Verifier`], `arnacon_chain::ChainVerifier` on a deployment that is an Arnacon
+//! endpoint; executing the identity's on-chain push plan is a [`Pusher`], not built yet. Without one, verify
+//! answers `verifier-unavailable` and wake answers `wake-unavailable`, each with an `error!`: siphon-sip
+//! refuses the request (403) and fails the call (480 Wake Failed). That is failing closed, never a yes: no
+//! app is let in on a signature nobody checked.
+//!
+//! A verify reads the identity's binding **before** its signature, so only an identity bound here costs a
+//! chain lookup: the app listener is public, and any well-formed name would otherwise spend the RPC
+//! provider's quota.
 
 use std::fmt::Debug;
 use std::future::Future;
@@ -53,17 +58,21 @@ pub struct Signed {
 /// Why a signature was not verified.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum VerifyFailure {
-    /// The signature is not a valid one, or not the owner's: the app is told `reason`.
-    #[error("refused: {0}")]
-    Refused(String),
+    /// The signature is not a valid one, or not the owner's: siphon-sip is told `status` (one of
+    /// [`status`]), and `reason` is for the log.
+    #[error("refused ({status}): {reason}")]
+    Refused {
+        status: &'static str,
+        reason: String,
+    },
     /// What it is checked against (the chain) could not be asked. siphon-sip answers the app 503, which it
     /// may retry, rather than let it through.
     #[error("unavailable: {0}")]
     Unavailable(String),
 }
 
-/// Whose signature a request carries: recovers the signer and checks it owns an identity. Implemented in
-/// a later change; see the module documentation for what happens until then.
+/// Whose signature a request carries: recovers the signer and checks it owns an identity
+/// (`arnacon_chain::ChainVerifier`).
 pub trait Verifier: Send + Sync + Debug {
     /// The identity whose owner signed `signed.x_data`, in the form it is stored in
     /// ([`check_identity`]).
@@ -131,6 +140,18 @@ pub trait Pusher: Send + Sync + Debug {
 pub struct Wrapper {
     pub verifier: Option<std::sync::Arc<dyn Verifier>>,
     pub pusher: Option<std::sync::Arc<dyn Pusher>>,
+}
+
+impl Wrapper {
+    /// The wrapper a deployment runs: the chain verifier wherever Arnacon is enabled (whose RPC URL the
+    /// configuration already required), and no pusher yet.
+    pub fn for_config(config: &crate::arnacon_config::ArnaconConfig) -> Self {
+        Self {
+            verifier: crate::arnacon_chain::ChainVerifier::for_config(config)
+                .map(|verifier| std::sync::Arc::new(verifier) as std::sync::Arc<dyn Verifier>),
+            pusher: None,
+        }
+    }
 }
 
 /// One request to the auth URL, as siphon-sip sends either kind: a verify carries a signature, a recheck
@@ -220,8 +241,12 @@ pub mod status {
     pub const IDENTITY_NOT_CANONICAL: &str = "identity-not-canonical";
     /// The signature is someone else's.
     pub const IDENTITY_MISMATCH: &str = "identity-mismatch";
-    /// The signature was refused.
+    /// The signature could not be read, or no key recovers from it.
     pub const SIGNATURE_REFUSED: &str = "signature-refused";
+    /// The signature is valid, but its signer does not own the identity on the chain.
+    pub const NOT_OWNER: &str = "not-owner";
+    /// The identity is a DID, whose owner is kept by an off-chain mapping service this deployment cannot ask.
+    pub const DID_UNSUPPORTED: &str = "did-unsupported";
     /// The identity has no device to push to (siphon-sip's own word for it: 480 App Not Reached).
     pub const NO_DEVICE: &str = "no-device";
     /// No pusher is configured, so no app can be woken.
@@ -282,19 +307,33 @@ async fn verify(database: &Database, wrapper: &Wrapper, signed: &Signed) -> Repl
         tracing::info!(listener = %signed.listener, from = %signed.from, "an Arnacon request claims an identity not in its stored form");
         return Reply::Answer(AuthAnswer::refused(status::IDENTITY_NOT_CANONICAL, false));
     }
+    // The binding first: only an identity bound here is worth a chain lookup.
+    match arnacon::standing(database, &signed.from).await {
+        Ok(Standing::Bound(_)) => {}
+        Ok(Standing::OrganisationDisabled(_)) => {
+            return Reply::Answer(AuthAnswer::refused(status::ORGANISATION_DISABLED, false));
+        }
+        Ok(Standing::Unbound) => {
+            return Reply::Answer(AuthAnswer::refused(status::NOT_BOUND, false));
+        }
+        Err(error) => {
+            tracing::error!(%error, listener = %signed.listener, from = %signed.from, "could not read an Arnacon identity's binding; siphon-sip refuses the request");
+            return Reply::Unavailable;
+        }
+    }
     let Some(verifier) = wrapper.verifier.as_ref() else {
         tracing::error!(
             listener = %signed.listener,
             from = %signed.from,
-            "an Arnacon app was refused: this deployment verifies no Arnacon signature yet, so no app request is let in"
+            "an Arnacon app was refused: this deployment verifies no Arnacon signature, so no app request is let in"
         );
         return Reply::Answer(AuthAnswer::refused(status::VERIFIER_UNAVAILABLE, false));
     };
     let signer = match verifier.signer(signed).await {
         Ok(signer) => signer,
-        Err(VerifyFailure::Refused(reason)) => {
-            tracing::info!(listener = %signed.listener, from = %signed.from, %reason, "an Arnacon signature was refused");
-            return Reply::Answer(AuthAnswer::refused(status::SIGNATURE_REFUSED, false));
+        Err(VerifyFailure::Refused { status, reason }) => {
+            tracing::info!(listener = %signed.listener, from = %signed.from, %status, %reason, "an Arnacon signature was refused");
+            return Reply::Answer(AuthAnswer::refused(status, false));
         }
         Err(VerifyFailure::Unavailable(reason)) => {
             tracing::error!(listener = %signed.listener, from = %signed.from, %reason, "could not verify an Arnacon signature; siphon-sip refuses the request");
@@ -305,17 +344,7 @@ async fn verify(database: &Database, wrapper: &Wrapper, signed: &Signed) -> Repl
         tracing::warn!(listener = %signed.listener, from = %signed.from, %signer, "an Arnacon request is signed by another identity than the one it claims");
         return Reply::Answer(AuthAnswer::refused(status::IDENTITY_MISMATCH, false));
     }
-    match arnacon::standing(database, &signer).await {
-        Ok(Standing::Bound(_)) => Reply::Answer(AuthAnswer::allowed(Some(signer))),
-        Ok(Standing::OrganisationDisabled(_)) => {
-            Reply::Answer(AuthAnswer::refused(status::ORGANISATION_DISABLED, false))
-        }
-        Ok(Standing::Unbound) => Reply::Answer(AuthAnswer::refused(status::NOT_BOUND, false)),
-        Err(error) => {
-            tracing::error!(%error, listener = %signed.listener, from = %signed.from, "could not read an Arnacon identity's binding; siphon-sip refuses the request");
-            Reply::Unavailable
-        }
-    }
+    Reply::Answer(AuthAnswer::allowed(Some(signer)))
 }
 
 /// Answer one request to the wake URL.

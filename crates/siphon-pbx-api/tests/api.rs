@@ -212,6 +212,7 @@ impl App {
         let state = AppState {
             arnacon: Arc::new(siphon_pbx_core::arnacon_config::ArnaconConfig {
                 domain: Some(domain.to_owned()),
+                ..Default::default()
             }),
             ..self.state.clone()
         };
@@ -24157,13 +24158,13 @@ async fn the_arnacon_auth_webhook_answers_from_the_bindings_and_fails_closed() {
         not_bound.body,
         json!({ "ok": false, "status": "not-bound" })
     );
-    let refused = signed_by(Err(VerifyFailure::Refused("bad signature".to_owned())))
-        .push(path, Some("t0ken"), false, verify("alice.example.global"))
-        .await;
-    assert_eq!(
-        refused.body,
-        json!({ "ok": false, "status": "signature-refused" })
-    );
+    let refused = signed_by(Err(VerifyFailure::Refused {
+        status: "not-owner",
+        reason: "another wallet".to_owned(),
+    }))
+    .push(path, Some("t0ken"), false, verify("alice.example.global"))
+    .await;
+    assert_eq!(refused.body, json!({ "ok": false, "status": "not-owner" }));
     let unavailable = signed_by(Err(VerifyFailure::Unavailable("no chain".to_owned())))
         .push(path, Some("t0ken"), false, verify("alice.example.global"))
         .await;
@@ -24207,6 +24208,204 @@ async fn the_arnacon_auth_webhook_answers_from_the_bindings_and_fails_closed() {
         verified.body,
         json!({ "ok": false, "status": "organisation-disabled" })
     );
+}
+
+/// A Polygon JSON-RPC endpoint that answers every `eth_call` with `owner` as the NameWrapper's `ownerOf`, and
+/// records each call's `data`, so a test sees what was asked and whether the chain was asked at all.
+#[derive(Clone)]
+struct FakePolygon {
+    owner: &'static str,
+    asked: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl FakePolygon {
+    async fn serving(owner: &'static str) -> (Self, String) {
+        let chain = Self {
+            owner,
+            asked: Arc::default(),
+        };
+        let answering = chain.clone();
+        let router = Router::new().route(
+            "/rpc/secret-key",
+            axum::routing::post(move |axum::Json(call): axum::Json<Value>| {
+                let chain = answering.clone();
+                async move {
+                    chain.asked.lock().unwrap().push(
+                        call["params"][0]["data"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
+                    );
+                    let word = format!(
+                        "0x{}{}",
+                        "00".repeat(12),
+                        chain.owner.trim_start_matches("0x")
+                    );
+                    axum::Json(json!({ "jsonrpc": "2.0", "id": call["id"], "result": word }))
+                }
+            }),
+        );
+        let port = listening(router).await;
+        (chain, format!("http://127.0.0.1:{port}/rpc/secret-key"))
+    }
+
+    fn asked(&self) -> usize {
+        self.asked.lock().unwrap().len()
+    }
+}
+
+/// **A verify is decided by the chain: the signature's signer must own the identity on Polygon.** End to end
+/// through `/internal/arnacon/auth`, with the real verifier against a fake JSON-RPC endpoint. The signature is
+/// eth-account's published `personal_sign` vector (message "I♥SF", signer `0x5ce9…B12E`): the owner the chain
+/// names decides, so the same request is allowed when the chain names its signer and refused (`not-owner`)
+/// when it names another wallet. Beside them: a burst of verifies costs one lookup, an identity bound nowhere
+/// costs none, a DID is refused before any lookup, a signature that cannot be read is refused, and a chain
+/// that cannot be reached is a 503, never a yes.
+#[tokio::test]
+async fn the_arnacon_verifier_allows_the_identitys_owner_on_the_chain_and_no_one_else() {
+    use siphon_pbx_core::arnacon_chain::ChainVerifier;
+    use siphon_pbx_core::arnacon_signature::Address;
+    use siphon_pbx_core::arnacon_wrapper::Wrapper;
+    const SIGNER: &str = "0x5ce9454909639D2D17A3F753ce7d93fa0b9aB12E";
+    const SIGNATURE: &str = "0xe6ca9bba58c88611fad66a6ce8f996908195593807c4b38bd528d2cff09d4eb33e5bfbbf4d3e39b1a2fd816a7680c19ebebaf3a141b239934ad43cb33fcec8ce1c";
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_, plain_office) = onboard(&test).await;
+    let mut office = plain_office.as_an_arnacon_endpoint("apps.example.com");
+    let bound = office
+        .json(
+            "PUT",
+            "/api/v1/arnacon/lines/201",
+            json!({ "identity": "alice.example.global" }),
+        )
+        .await;
+    assert_eq!(bound.status, StatusCode::OK, "{}", bound.body);
+    let path = "/internal/arnacon/auth";
+    let verify = |from: &str, x_sign: &str| {
+        json!({ "listener": "arnacon", "from": from, "to": "15550100", "x_sign": x_sign,
+                "x_data": "I♥SF", "received_at": 1 })
+    };
+    let server = office.with_registration_token("t0ken");
+    let verified_by = |url: &str| {
+        server.with_arnacon_wrapper(Wrapper {
+            verifier: Some(Arc::new(ChainVerifier::new(
+                url.to_owned(),
+                Address([0xcc; 20]),
+            ))),
+            pusher: None,
+        })
+    };
+
+    let (owned_by_signer, url) = FakePolygon::serving(SIGNER).await;
+    let mut chain = verified_by(&url);
+    let yes = chain
+        .push(
+            path,
+            Some("t0ken"),
+            false,
+            verify("alice.example.global", SIGNATURE),
+        )
+        .await;
+    assert_eq!(yes.status, StatusCode::OK, "{}", yes.body);
+    assert_eq!(
+        yes.body,
+        json!({ "ok": true, "identity": "alice.example.global" })
+    );
+    // What was asked: ownerOf(namehash("alice.example.global")) on the configured contract's selector.
+    let asked = owned_by_signer.asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1);
+    assert!(asked[0].starts_with("0x6352211e"), "{asked:?}");
+    assert_eq!(asked[0].len(), 2 + 72);
+    // A burst of follow-ups is one lookup, as long as the owner is fresh.
+    for _ in 0..5 {
+        let again = chain
+            .push(
+                path,
+                Some("t0ken"),
+                false,
+                verify("alice.example.global", SIGNATURE),
+            )
+            .await;
+        assert_eq!(again.body["ok"], true, "{}", again.body);
+    }
+    assert_eq!(owned_by_signer.asked(), 1);
+    // An identity bound nowhere is refused without reaching the chain.
+    let stranger = chain
+        .push(
+            path,
+            Some("t0ken"),
+            false,
+            verify("mallory.example.global", SIGNATURE),
+        )
+        .await;
+    assert_eq!(stranger.body, json!({ "ok": false, "status": "not-bound" }));
+    assert_eq!(owned_by_signer.asked(), 1);
+    // A signature that cannot be read is refused for that.
+    let unreadable = chain
+        .push(
+            path,
+            Some("t0ken"),
+            false,
+            verify("alice.example.global", "0xabc"),
+        )
+        .await;
+    assert_eq!(
+        unreadable.body,
+        json!({ "ok": false, "status": "signature-refused" })
+    );
+
+    // The same request, where the chain names another wallet as the owner.
+    let (owned_by_another, other_url) =
+        FakePolygon::serving("0x00000000000000000000000000000000000000aa").await;
+    let refused = verified_by(&other_url)
+        .push(
+            path,
+            Some("t0ken"),
+            false,
+            verify("alice.example.global", SIGNATURE),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::OK, "{}", refused.body);
+    assert_eq!(refused.body, json!({ "ok": false, "status": "not-owner" }));
+    assert_eq!(owned_by_another.asked(), 1);
+
+    // A chain that cannot be reached: 503, which siphon-sip answers the app with, never a yes.
+    let closed_port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        listener.local_addr().expect("address").port()
+    };
+    let down = verified_by(&format!("http://127.0.0.1:{closed_port}/rpc"))
+        .push(
+            path,
+            Some("t0ken"),
+            false,
+            verify("alice.example.global", SIGNATURE),
+        )
+        .await;
+    assert_eq!(
+        down.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        down.body
+    );
+
+    // A DID's owner is not on the chain: refused, and the chain is not asked.
+    let rebound = office
+        .json(
+            "PUT",
+            "/api/v1/arnacon/lines/201",
+            json!({ "identity": "15550100" }),
+        )
+        .await;
+    assert_eq!(rebound.status, StatusCode::OK, "{}", rebound.body);
+    let did = chain
+        .push(path, Some("t0ken"), false, verify("15550100", SIGNATURE))
+        .await;
+    assert_eq!(
+        did.body,
+        json!({ "ok": false, "status": "did-unsupported" })
+    );
+    assert_eq!(owned_by_signer.asked(), 1);
+    test.finish().await.expect("cleanup");
 }
 
 /// **siphon-sip's Arnacon wake webhook pushes only to an identity bound in an enabled organisation, and fails

@@ -23,6 +23,7 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 jiff.workspace = true
+k256.workspace = true
 idna_adapter.workspace = true
 lettre.workspace = true
 maxminddb.workspace = true
@@ -33,6 +34,7 @@ serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
+sha3.workspace = true
 siphon-pbx-flow = { path = "../siphon-pbx-flow" }
 # The pure-Rust RFC 6716 Opus decoder, used only to turn a remote announcement's Ogg Opus answer into the
 # WAV the media engine plays. No default features, so none of its patent-encumbered codecs (AMR, G.729,

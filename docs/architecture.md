@@ -866,9 +866,9 @@ Microsoft's real SDP.
 Arnacon is a sponsor whose phone app calls over HTTPS and a WebRTC data channel instead of SIP. siphon-sip
 terminates that protocol on one app listener (its `app_clients`, upstream P34, in no released siphon-sip yet),
 and the PBX binds each app identity to an extension, the way it binds a Teams user. **Calls from the app and to
-it are not wired yet, and every sign-in and wake is refused today:** the bindings, the listener's rendering,
-the webhooks it asks and the revocation below exist, but siphon-pbx cannot yet check an app's signature or push
-to its device, so both fail closed (later changes add the verifier, the push, and then the call routing).
+it are not wired yet, and every wake is refused today:** the bindings, the listener's rendering, the webhooks it
+asks, the signature check and the revocation below exist, but siphon-pbx cannot yet push to an app's device, so
+a wake fails closed (later changes add the push, and then the call routing).
 
 - **One deployment domain.** `SIPHON_PBX_ARNACON_DOMAIN` names the SIP domain the app listener is served under;
   an identity is addressed `sip:<identity>@<domain>`. Set, the deployment is an Arnacon endpoint; unset, binding
@@ -892,6 +892,16 @@ to its device, so both fail closed (later changes add the verifier, the push, an
   and rechecks an identity before each call: not bound, or its organisation disabled, answers `ok: false` with
   `close: true`, and a database it cannot read is a 503. Wake pushes the call to the identity's devices, and
   `type: cancel` stops it. With no verifier or push configured both refuse, with an `error!` each time.
+- **The signature check.** A verify reads the identity's binding first, so only an identity bound here costs a
+  chain lookup (the listener is public). Then the signer of `x_sign` over `x_data` is recovered as an EIP-191
+  `personal_sign` (secp256k1, `k256`; keccak-256, `sha3`) and compared with the identity's owner on Polygon: one
+  `eth_call` of the NameWrapper's `ownerOf(uint256(namehash(identity)))` to `SIPHON_PBX_ARNACON_RPC_URL`, kept for
+  60 seconds so the verifies of a call's follow-ups are one lookup. What is accepted is what Arnacon's own server
+  accepts (ethers v5): 65 bytes with `v` 27, 28, 0 or 1, or the 64-byte EIP-2098 compact form, hex with an
+  optional (or doubled) `0x`, and a high `s`. Refusals: `signature-refused` (unreadable), `not-owner`,
+  `did-unsupported` (a DID's owner is in Arnacon's off-chain mapping service); a chain that cannot be reached is a
+  503. The arithmetic is tested against EIP-137, EIP-2098, ERC-721's interface id and eth-account's published
+  `personal_sign` vector, never against a round trip of its own.
 - **Revocation.** Taking a line away, rebinding it, deleting its extension, and disabling or deleting its
   organisation record the identities in `app_identity_changes` (migration 0148, sharing the credential changes'
   generation), and every node asks its own siphon-sip to end their sessions
