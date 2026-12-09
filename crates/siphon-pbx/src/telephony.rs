@@ -1555,8 +1555,8 @@ mod tests {
             ArnaconListener {
                 listen: "0.0.0.0:9443".to_owned(),
                 domain: "apps.example.com".to_owned(),
-                auth_url: "http://127.0.0.1:8080/internal/arnacon/auth".to_owned(),
-                wake_url: "http://127.0.0.1:8080/internal/arnacon/wake".to_owned(),
+                auth_url: "http://127.0.0.1:9109/internal/arnacon/auth".to_owned(),
+                wake_url: "http://127.0.0.1:9109/internal/arnacon/wake".to_owned(),
                 bearer_token_file: "/secrets/registration_token".to_owned(),
             }
         );
@@ -1608,6 +1608,7 @@ mod tests {
                 proxy_cidrs(),
                 Vec::new(),
                 None,
+                false,
                 None,
                 false,
                 &NodeId::default(),
@@ -1624,7 +1625,7 @@ mod tests {
         let with = render_with(&arnacon_domain()).expect("init");
         assert!(with.contains("app_clients"), "{with}");
         assert!(
-            with.contains("http://127.0.0.1:8080/internal/arnacon/wake"),
+            with.contains("http://127.0.0.1:9109/internal/arnacon/wake"),
             "{with}"
         );
         // Only the listener differs: drop its top-level block and the two files are one.
@@ -2672,6 +2673,7 @@ mod tests {
             false,
             &NodeId::default(),
             &TeamsConfig::default(),
+            &ArnaconConfig::default(),
             None,
             &RedisConfig::default(),
             &LogShipping::default(),
@@ -2704,6 +2706,7 @@ mod tests {
             false,
             &NodeId::default(),
             &TeamsConfig::default(),
+            &ArnaconConfig::default(),
             None,
             &RedisConfig::default(),
             &LogShipping::default(),
