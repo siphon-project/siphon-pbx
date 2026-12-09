@@ -512,12 +512,14 @@ fn refusal(error: SipAdminError) -> ApiError {
         | SipAdminError::AutoBanOff { .. }
         | SipAdminError::Malformed { .. } => axum::http::StatusCode::BAD_GATEWAY,
         // None can reach this function today: the System view reads siphon-sip and ends live calls, and
-        // nothing it offers refreshes a provisioning source or flushes the credential cache. Mapped rather
+        // nothing it offers refreshes a provisioning source, flushes the credential cache or ends an app
+        // session (the credential sync does that). Mapped rather
         // than left to a catch-all so that exposing either here later cannot answer something misleading
         // by default. Each is this deployment's own disagreement with siphon-sip, which is what 502 says.
         SipAdminError::NothingToRefresh { .. }
         | SipAdminError::SourceUnreadable { .. }
-        | SipAdminError::NoCredentialCache { .. } => axum::http::StatusCode::BAD_GATEWAY,
+        | SipAdminError::NoCredentialCache { .. }
+        | SipAdminError::NoAppListener { .. } => axum::http::StatusCode::BAD_GATEWAY,
     };
     let code = match &error {
         SipAdminError::Refused { status: 404, .. } => "not_found",

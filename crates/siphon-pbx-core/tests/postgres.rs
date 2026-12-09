@@ -1839,7 +1839,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
             108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
             125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141,
-            142, 143, 144, 145, 146, 147,
+            142, 143, 144, 145, 146, 147, 148,
         ]
     );
     drop(connection);
@@ -3912,7 +3912,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
                 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123,
                 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
-                140, 141, 142, 143, 144, 145, 146, 147,
+                140, 141, 142, 143, 144, 145, 146, 147, 148,
             ]
         );
     }
@@ -30703,7 +30703,9 @@ async fn an_organisation_is_disabled_and_enabled_idempotently_and_its_data_is_ke
         tenants::disable(database, &operator, &tenant)
             .await
             .expect("disable"),
-        tenants::Switched::Changed
+        tenants::Switched::Changed {
+            withdrew_app_identities: false
+        }
     );
     assert!(tenants::is_disabled(database, &tenant).await.expect("read"));
     let disabled_at = tenants::get(database, &tenant)
@@ -30737,7 +30739,9 @@ async fn an_organisation_is_disabled_and_enabled_idempotently_and_its_data_is_ke
         tenants::enable(database, &operator, &tenant)
             .await
             .expect("enable"),
-        tenants::Switched::Changed
+        tenants::Switched::Changed {
+            withdrew_app_identities: false
+        }
     );
     assert_eq!(
         tenants::enable(database, &operator, &tenant)
@@ -32305,6 +32309,173 @@ async fn an_arnacon_identity_binds_to_one_extension_across_the_deployment() {
     test.finish().await.expect("cleanup");
 }
 
+/// **Every write that takes an Arnacon identity's binding away records the identity**, so every node ends the
+/// app sessions its own siphon-sip holds for it: a line taken away or replaced, its extension deleted, its
+/// organisation disabled or deleted. Each is checked to name exactly the identities it withdrew, and the writes
+/// that withdraw nothing (binding the same identity again, enabling an organisation) name none, so a refusal
+/// to record is distinguishable from an empty answer.
+///
+/// **Remove the `credential_changes::record` call from any of those writes and this fails, naming it.**
+#[tokio::test]
+async fn every_write_that_withdraws_an_arnacon_identity_records_it() {
+    use siphon_pbx_core::arnacon::{self, NewArnaconLine};
+    use siphon_pbx_core::credential_changes;
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let administrator = the_administrator(&test, &tenant).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
+        .await
+        .expect("second organisation");
+    for (organisation, number) in [
+        (&tenant, "251"),
+        (&tenant, "252"),
+        (&tenant, "253"),
+        (&other, "251"),
+        (&other, "252"),
+    ] {
+        extensions::create(
+            database,
+            Actor::Operator(&operator),
+            organisation,
+            &NewExtension {
+                number: ExtensionId::from(number),
+                name: "Sam Carter".to_owned(),
+                voicemail: false,
+            },
+        )
+        .await
+        .expect("extension");
+    }
+    let by = Actor::User(&administrator);
+    let operator = &operator;
+    let bind = |organisation: &'static str, number: &'static str, identity: &'static str| {
+        let organisation = if organisation == "tenant" {
+            tenant.clone()
+        } else {
+            other.clone()
+        };
+        async move {
+            arnacon::bind(
+                database,
+                Actor::Operator(operator),
+                &organisation,
+                number,
+                &NewArnaconLine {
+                    identity: identity.to_owned(),
+                },
+            )
+            .await
+            .expect("bind");
+        }
+    };
+    bind("tenant", "251", "alice.example.global").await;
+    bind("tenant", "252", "bob.example.global").await;
+    bind("tenant", "253", "15550100").await;
+    bind("other", "251", "dave.example.global").await;
+    bind("other", "252", "erin.example.global").await;
+
+    // What was withdrawn after `generation`, and where the changes stand now.
+    async fn withdrawn_since(test: &TestDatabase, generation: i64) -> (Vec<String>, i64) {
+        let pending = credential_changes::since(&test.database, Some(generation))
+            .await
+            .expect("what changed");
+        assert!(pending.complete);
+        (pending.app_identities, pending.generation)
+    }
+    let mut generation = credential_generation(&test).await;
+    fn expect(what: &str, withdrawn: (Vec<String>, i64), named: &[&str]) -> i64 {
+        assert_eq!(withdrawn.0, named, "{what}");
+        withdrawn.1
+    }
+
+    arnacon::unbind(database, by, &tenant, "251")
+        .await
+        .expect("unbind");
+    generation = expect(
+        "taking a line away",
+        withdrawn_since(&test, generation).await,
+        &["alice.example.global"],
+    );
+
+    bind("tenant", "252", "bob.example.global").await;
+    generation = expect(
+        "binding the identity a line already has",
+        withdrawn_since(&test, generation).await,
+        &[],
+    );
+    bind("tenant", "252", "robert.example.global").await;
+    generation = expect(
+        "replacing a line's identity",
+        withdrawn_since(&test, generation).await,
+        &["bob.example.global"],
+    );
+
+    extensions::delete(database, by, &tenant, &ExtensionId::from("253"))
+        .await
+        .expect("delete the extension");
+    generation = expect(
+        "deleting a bound extension",
+        withdrawn_since(&test, generation).await,
+        &["15550100"],
+    );
+
+    // The caller is told, so it asks siphon-sip only when there is something to end.
+    assert_eq!(
+        tenants::disable(database, operator, &other)
+            .await
+            .expect("disable"),
+        tenants::Switched::Changed {
+            withdrew_app_identities: true
+        }
+    );
+    generation = expect(
+        "disabling an organisation",
+        withdrawn_since(&test, generation).await,
+        &["dave.example.global", "erin.example.global"],
+    );
+    tenants::enable(database, operator, &other)
+        .await
+        .expect("enable");
+    generation = expect(
+        "enabling an organisation",
+        withdrawn_since(&test, generation).await,
+        &[],
+    );
+    tenants::disable(database, operator, &other)
+        .await
+        .expect("disable again");
+    let (_, now) = withdrawn_since(&test, generation).await;
+    generation = now;
+    tenants::delete(database, operator, &other, 0)
+        .await
+        .expect("delete the organisation");
+    let (deleted, _) = withdrawn_since(&test, generation).await;
+    assert_eq!(
+        deleted,
+        ["dave.example.global", "erin.example.global"],
+        "deleting an organisation"
+    );
+    // The organisation's own line that was never withdrawn is still bound.
+    assert!(
+        arnacon::by_identity(database, "robert.example.global")
+            .await
+            .expect("lookup")
+            .is_some()
+    );
+
+    // Pruning takes the identities with the credentials, and says how far: a node behind it is told so.
+    credential_changes::prune(database, std::time::Duration::ZERO)
+        .await
+        .expect("prune");
+    let behind = credential_changes::since(database, Some(0))
+        .await
+        .expect("what changed");
+    assert!(!behind.complete);
+    assert!(behind.app_identities.is_empty());
+    test.finish().await.expect("cleanup");
+}
+
 /// **The directory a flow is validated and run against knows which extensions ring Teams**, from the
 /// organisation's own lines and nobody else's: what the mixed-ring refusal and the live ring both read.
 #[tokio::test]
@@ -32909,6 +33080,95 @@ async fn every_write_that_changes_what_siphon_sip_reads_records_which_credential
         .expect("delete");
     every_change_is_recorded(&test, "deleting an organisation", &before, generation).await;
 
+    test.finish().await.expect("cleanup");
+}
+
+/// What each node's flush loop does with an Arnacon identity taken away, against a real database and a real
+/// socket: every node asks its own siphon-sip to end that identity's app sessions, by the body P34's route
+/// reads; a node with no app listener (404) has none to end and moves on; and a revoke that fails is sent
+/// again on the next pass rather than dropped.
+#[tokio::test]
+async fn each_node_ends_the_app_sessions_of_a_withdrawn_arnacon_identity_and_retries_a_failed_revoke()
+ {
+    use siphon_pbx_core::arnacon::{self, NewArnaconLine};
+    use siphon_pbx_core::system::credential_cache::{Flushed, Pass, sync_once};
+    use siphon_pbx_core::system::sip_admin::SipAdmin;
+
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    extensions::create(database, by, &tenant, &an_extension("251"))
+        .await
+        .expect("extension");
+    arnacon::bind(
+        database,
+        by,
+        &tenant,
+        "251",
+        &NewArnaconLine {
+            identity: "alice.example.global".to_owned(),
+        },
+    )
+    .await
+    .expect("bind");
+
+    let ended = r#"{"closed":1}"#.to_owned();
+    let (first_url, first_seen) =
+        a_siphon_sip_admin_replying(vec![(204, String::new()), (200, ended.clone())]);
+    let (second_url, second_seen) = a_siphon_sip_admin_replying(vec![
+        (204, String::new()),
+        (404, r#"{"error":"app clients not enabled"}"#.to_owned()),
+    ]);
+    let (third_url, third_seen) = a_siphon_sip_admin_replying(vec![
+        (204, String::new()),
+        (500, String::new()),
+        (200, ended),
+    ]);
+    let nodes = [
+        SipAdmin::new(&first_url, "s3cret").expect("a client"),
+        SipAdmin::new(&second_url, "s3cret").expect("a client"),
+        SipAdmin::new(&third_url, "s3cret").expect("a client"),
+    ];
+    let mut places = Vec::new();
+    for node in &nodes {
+        let (at, _) = sync_once(database, node, Flushed::default()).await;
+        places.push(at);
+    }
+
+    arnacon::unbind(database, by, &tenant, "251")
+        .await
+        .expect("unbind");
+    let revoke = r#"/admin/app_clients/revoke {"identity":"alice.example.global"}"#.to_owned();
+
+    let (first_at, pass) = sync_once(database, &nodes[0], places[0]).await;
+    assert_eq!(pass, Pass::Flushed(Vec::new()));
+    assert_ne!(first_at, places[0], "the node did not move on");
+    assert_eq!(first_seen.lock().unwrap().last(), Some(&revoke));
+
+    let (second_at, pass) = sync_once(database, &nodes[1], places[1]).await;
+    assert_eq!(
+        pass,
+        Pass::Flushed(Vec::new()),
+        "no app listener is not a failure"
+    );
+    assert_eq!(second_at, first_at);
+    assert_eq!(second_seen.lock().unwrap().last(), Some(&revoke));
+
+    let (still_at, pass) = sync_once(database, &nodes[2], places[2]).await;
+    assert!(matches!(pass, Pass::Failed { .. }), "{pass:?}");
+    assert_eq!(still_at, places[2], "a failed revoke moved the node on");
+    let (third_at, pass) = sync_once(database, &nodes[2], still_at).await;
+    assert_eq!(pass, Pass::Flushed(Vec::new()));
+    assert_eq!(third_at, first_at);
+    assert_eq!(
+        third_seen.lock().unwrap().clone()[1..],
+        [revoke.clone(), revoke]
+    );
+    // And with nothing withdrawn since, a pass asks nothing: the control for the requests above.
+    let (_, pass) = sync_once(database, &nodes[0], first_at).await;
+    assert_eq!(pass, Pass::Current);
+    assert_eq!(first_seen.lock().unwrap().len(), 2);
     test.finish().await.expect("cleanup");
 }
 
@@ -34589,6 +34849,7 @@ impl StandInCaddy {
                     [7; 32],
                 ))),
                 turns_on_organisation_hosts: false,
+                arnacon_domain: None,
             },
             status,
             loads,
@@ -43153,7 +43414,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
         vec![
             105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
             122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138,
-            139, 140, 141, 142, 143, 144, 145, 146, 147,
+            139, 140, 141, 142, 143, 144, 145, 146, 147, 148,
         ]
     );
     drop(connection);
@@ -43556,7 +43817,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
         vec![
             106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
             123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
-            140, 141, 142, 143, 144, 145, 146, 147
+            140, 141, 142, 143, 144, 145, 146, 147, 148
         ]
     );
     assert_eq!(report.schema_version, latest_version());
@@ -43567,6 +43828,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
     let mut expected = public_counts.clone();
     expected.insert("schema_migrations".to_owned(), MIGRATIONS.len() as i64);
     expected.insert("arnacon_lines".to_owned(), 0);
+    expected.insert("app_identity_changes".to_owned(), 0);
     expected.insert("deployment_siprec".to_owned(), 1);
     expected.insert("tenant_siprec".to_owned(), 0);
     expected.insert("tenant_siprec_sources".to_owned(), 0);

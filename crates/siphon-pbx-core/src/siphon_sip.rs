@@ -21,6 +21,9 @@ use std::collections::BTreeMap;
 
 use crate::voice_bot_media::BotMedia;
 
+mod app_clients;
+pub use app_clients::ArnaconListener;
+
 /// The SQL the database credential backend runs: the `sip_credentials` view, by username and realm.
 /// `$1` is the digest username (the extension number), `$2` the realm (the organisation's SIP domain).
 ///
@@ -559,6 +562,9 @@ pub struct Telephony {
     /// (see [`parse_digest_algorithms`]). Rendered as `auth.algorithms`, which siphon-sip applies only on
     /// a restart. An empty list is refused by [`render`].
     pub digest_algorithms: Vec<&'static str>,
+    /// The Arnacon app listener, when the deployment is an Arnacon endpoint. `None` renders exactly the file a
+    /// PBX without it always had. See [`ArnaconListener`].
+    pub arnacon: Option<ArnaconListener>,
 }
 
 /// siphon-sip's call detail records: a JSON-lines file under a directory the deployment mounts into
@@ -779,6 +785,14 @@ pub enum RenderError {
         "the cluster listener \"{value}\" is not an address and a port siphon-sip can bind; give the node's cluster address with the SIP port, such as 198.51.100.7:5060"
     )]
     ClusterListen { value: String },
+    #[error(
+        "the Arnacon app listener \"{value}\" is not an address and a port siphon-sip can bind; give one such as 0.0.0.0:9443"
+    )]
+    ArnaconListen { value: String },
+    #[error(
+        "the Arnacon webhook {value:?} is not plain HTTP to a loopback address, which is where siphon-pbx's internal routes are and the only place siphon-sip sends their token over http"
+    )]
+    ArnaconWebhook { value: String },
     #[error(
         "the CDR directory {value:?} is not one siphon-sip can write call detail records in: {reason}. Name an absolute path, the directory the deployment mounts into siphon-sip"
     )]
@@ -1290,6 +1304,9 @@ struct Document<'a> {
     /// Absent unless the deployment keeps call detail records. See [`CdrSettings`].
     #[serde(skip_serializing_if = "Option::is_none")]
     cdr: Option<Cdr<'a>>,
+    /// Absent unless the deployment is an Arnacon endpoint. See [`ArnaconListener`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    app_clients: Vec<app_clients::AppClient<'a>>,
     admin: Admin<'a>,
     security: Security<'a>,
     extensions: Extensions,
@@ -2915,6 +2932,13 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
             fields.push(("Teams signalling network", cidr));
         }
     }
+    if let Some(arnacon) = &telephony.arnacon {
+        fields.push(("Arnacon listen address", &arnacon.listen));
+        fields.push(("Arnacon domain", &arnacon.domain));
+        fields.push(("Arnacon token file", &arnacon.bearer_token_file));
+        fields.push(("Arnacon auth URL", &arnacon.auth_url));
+        fields.push(("Arnacon wake URL", &arnacon.wake_url));
+    }
     // A trunk's own values are not checked here any more: none of them enters this file. They travel
     // to siphon-sip as JSON over the registrant route, where `${` is an ordinary two characters. The
     // trunks table still refuses it in a username or a realm, which are the two that also reach a SIP
@@ -2942,6 +2966,7 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
         return Err(RenderError::NoAdminToken);
     }
     let cdr = telephony.cdr.as_ref().map(cdr_block).transpose()?;
+    let app_clients = app_clients::app_clients(telephony.arnacon.as_ref())?;
     let redis = telephony
         .registrar_store
         .as_ref()
@@ -3212,6 +3237,7 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
         log: (telephony.log_format == crate::logging::LogFormat::Json)
             .then_some(Log { format: "json" }),
         cdr,
+        app_clients,
         admin: Admin {
             listen: &telephony.admin_listen,
             auth: AdminAuth {
@@ -3306,6 +3332,7 @@ mod tests {
             log_format: crate::logging::LogFormat::Pretty,
             cdr: None,
             digest_algorithms: DIGEST_ALGORITHMS.to_vec(),
+            arnacon: None,
         }
     }
 
@@ -6541,6 +6568,71 @@ mod tests {
         assert_eq!(offered(vec!["MD5"]), ["MD5"]);
         assert_eq!(offered(vec!["SHA-256", "MD5"]), ["SHA-256", "MD5"]);
         assert_eq!(offered(DIGEST_ALGORITHMS.to_vec()), ["MD5", "SHA-256"]);
+    }
+
+    fn arnacon_listener() -> ArnaconListener {
+        ArnaconListener {
+            listen: "0.0.0.0:9443".to_owned(),
+            domain: "apps.example.com".to_owned(),
+            auth_url: "http://127.0.0.1:8080/internal/arnacon/auth".to_owned(),
+            wake_url: "http://127.0.0.1:8080/internal/arnacon/wake".to_owned(),
+            bearer_token_file: "/secrets/registration_token".to_owned(),
+        }
+    }
+
+    /// A siphon-sip without P34 refuses a file carrying `app_clients`, so a PBX that is no Arnacon endpoint
+    /// must not write the key at all, and one that is writes the listener and nothing else changes.
+    #[test]
+    fn the_arnacon_listener_is_rendered_only_for_an_arnacon_endpoint_and_changes_nothing_else() {
+        let without = render(&telephony()).expect("render");
+        assert!(!without.contains("app_clients"), "{without}");
+        let with = parse(&Telephony {
+            arnacon: Some(arnacon_listener()),
+            ..telephony()
+        });
+        let clients = with["app_clients"].as_array().expect("app_clients");
+        assert_eq!(clients.len(), 1);
+        assert_eq!(clients[0]["name"].as_str(), Some("arnacon"));
+        assert_eq!(clients[0]["domain"].as_str(), Some("apps.example.com"));
+        assert_eq!(
+            clients[0]["auth"]["url"].as_str(),
+            Some("http://127.0.0.1:8080/internal/arnacon/auth")
+        );
+        // Taking the key back out leaves exactly the file without it.
+        let mut stripped = with.clone();
+        stripped
+            .as_object_mut()
+            .expect("a mapping")
+            .remove("app_clients");
+        assert_eq!(stripped, parse(&telephony()));
+    }
+
+    #[test]
+    fn an_arnacon_listener_siphon_sip_would_expand_or_refuse_is_not_rendered() {
+        let expanding = render(&Telephony {
+            arnacon: Some(ArnaconListener {
+                domain: "${DOMAIN}".to_owned(),
+                ..arnacon_listener()
+            }),
+            ..telephony()
+        });
+        assert!(matches!(expanding, Err(RenderError::Expansion { .. })));
+        let remote = render(&Telephony {
+            arnacon: Some(ArnaconListener {
+                wake_url: "http://192.0.2.10:8080/internal/arnacon/wake".to_owned(),
+                ..arnacon_listener()
+            }),
+            ..telephony()
+        });
+        assert!(matches!(remote, Err(RenderError::ArnaconWebhook { .. })));
+        // The control: the same listener with its own values renders.
+        assert!(
+            render(&Telephony {
+                arnacon: Some(arnacon_listener()),
+                ..telephony()
+            })
+            .is_ok()
+        );
     }
 
     #[test]

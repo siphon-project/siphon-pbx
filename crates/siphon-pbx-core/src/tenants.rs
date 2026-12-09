@@ -828,7 +828,9 @@ pub async fn is_disabled(database: &Database, id: &TenantId) -> Result<bool> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Switched {
     /// The organisation was in the other state and is now in the one asked for.
-    Changed,
+    /// `withdrew_app_identities` is whether disabling it withdrew Arnacon identities, whose app sessions
+    /// every node's siphon-sip is to end: never on enabling, and never for an organisation with no line.
+    Changed { withdrew_app_identities: bool },
     /// It already was; nothing was written, not even to the audit log.
     Unchanged,
 }
@@ -879,6 +881,15 @@ async fn switch(
             &[&id.as_str(), &disable],
         )
         .await?;
+    // A disabled organisation's Arnacon lines may place no call, and their app sessions end on every node.
+    // Enabling it again lets the apps connect again; nothing is recorded for that.
+    let withdrew_app_identities = disable
+        && crate::credential_changes::record(
+            &transaction,
+            crate::credential_changes::Change::AppIdentitiesOfOrganisation(id),
+        )
+        .await?
+            > 0;
     let action = if disable {
         "organisation.disabled"
     } else {
@@ -886,7 +897,9 @@ async fn switch(
     };
     audit::record(&transaction, Some(id), Actor::Operator(by), action, &name).await?;
     transaction.commit().await?;
-    Ok(Switched::Changed)
+    Ok(Switched::Changed {
+        withdrew_app_identities,
+    })
 }
 
 /// Delete an organisation and everything it has.
@@ -1010,6 +1023,13 @@ pub async fn delete(
             &[&id.as_str()],
         )
         .await?;
+    // Its Arnacon lines go with it (the cascade), so their identities are read and recorded first. Disabling
+    // it recorded them already; a session that came up since, which the recheck refuses a call to, still ends.
+    crate::credential_changes::record(
+        &transaction,
+        crate::credential_changes::Change::AppIdentitiesOfOrganisation(id),
+    )
+    .await?;
     transaction
         .execute(
             "DELETE FROM tenants WHERE id = $1::text::uuid",

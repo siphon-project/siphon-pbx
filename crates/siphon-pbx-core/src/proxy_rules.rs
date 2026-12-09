@@ -262,6 +262,9 @@ pub struct Proxy {
     /// Whether this node serves `turns:` on every organisation's own host on 443 (`SIPHON_PBX_TURN_TLS`): the
     /// render then puts a layer4 server on 443 that tells a TURN stream from HTTP after the TLS is terminated.
     pub turns_on_organisation_hosts: bool,
+    /// The Arnacon app listener's domain, when this deployment is an Arnacon endpoint: the proxy carries it to
+    /// siphon-sip's app listener (`caddy::NodeSites::arnacon`).
+    pub arnacon_domain: Option<Hostname>,
 }
 
 impl Proxy {
@@ -279,8 +282,16 @@ impl Proxy {
             &self.console,
             self.storage,
             self.issuer,
-            self.turns_on_organisation_hosts,
+            self.sites(),
         )
+    }
+
+    /// What this node's sites serve beyond every node's.
+    fn sites(&self) -> caddy::NodeSites<'_> {
+        caddy::NodeSites {
+            turns: self.turns_on_organisation_hosts,
+            arnacon: self.arnacon_domain.as_ref(),
+        }
     }
 
     /// Load the render of `configuration` into the proxy and write it as the file it restarts on.
@@ -295,7 +306,7 @@ impl Proxy {
             &self.console,
             self.storage,
             self.issuer,
-            self.turns_on_organisation_hosts,
+            self.sites(),
         )
         .await
     }

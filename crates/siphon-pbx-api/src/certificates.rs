@@ -81,8 +81,12 @@ pub async fn allowed(
     }
 }
 
-/// 200 when siphon-pbx serves `name`, as an organisation's hostname or SIP domain; 404 when it does not.
+/// 200 when siphon-pbx serves `name`, as an organisation's hostname or SIP domain or as the Arnacon app
+/// listener's domain (which the proxy carries to siphon-sip); 404 when it does not.
 async fn served(state: &AppState, name: &Hostname) -> StatusCode {
+    if state.arnacon.hostname().as_ref() == Some(name) {
+        return StatusCode::OK;
+    }
     match hostnames::tenant_for(&state.database, name).await {
         Ok(Some(_)) => StatusCode::OK,
         Ok(None) => match tenants::with_sip_domain(&state.database, name).await {

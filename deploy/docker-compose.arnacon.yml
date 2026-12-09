@@ -1,0 +1,34 @@
+# Arnacon app endpoint: an opt-in layer that has siphon-sip serve the Arnacon app protocol.
+#
+# **Needs a siphon-sip with `app_clients` (upstream P34), which no released siphon-sip has yet.** The stock
+# image this stack pins refuses to start on a file carrying that key, so do not add this layer until the
+# telephony layer pins a release that has it.
+#
+# Add it after the telephony layer, and before the host layer when there is one:
+#
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.telephony.yml:docker-compose.arnacon.yml
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.telephony.yml:docker-compose.arnacon.yml:docker-compose.host.yml
+#
+# **What this layer does, and only this.** It tells init-telephony the Arnacon domain, so siphon-sip is
+# rendered with one app listener (`app_clients`, named "arnacon") on port 9443 of the stack's network. That
+# listener asks siphon-pbx's internal routes whose signature an app's request carries and whether its
+# identity is still bound to a line, and asks it to wake an app that is not connected, with the shared
+# registration token. Nothing publishes the port: the TLS layer's proxy serves HTTPS for the domain and
+# carries it there. siphon-pbx itself reads SIPHON_PBX_ARNACON_DOMAIN from the base file, so line bindings
+# and the proxy's site work without this layer; only siphon-sip's listener needs it.
+#
+#   SIPHON_PBX_ARNACON_DOMAIN   the app listener's SIP domain, which the proxy also serves. Required here.
+#   SIPHON_PBX_ARNACON_LISTEN   where the listener binds; default 0.0.0.0:9443. The host layer moves it to
+#                               the internal address.
+#
+# Until siphon-pbx can verify a signature and push to a device, every sign-in and every wake is refused.
+# Calls from the app are not routed yet either.
+#
+# **Adding this layer to a running stack restarts siphon-sip** (a new listener cannot be reloaded), which
+# drops every registration until each phone refreshes. Announce it.
+
+services:
+  init-telephony:
+    environment:
+      SIPHON_PBX_ARNACON_DOMAIN: ${SIPHON_PBX_ARNACON_DOMAIN:?set SIPHON_PBX_ARNACON_DOMAIN to the app listener's SIP domain, or leave this layer out}
+      SIPHON_PBX_ARNACON_LISTEN: ${SIPHON_PBX_ARNACON_LISTEN:-}

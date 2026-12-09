@@ -15,6 +15,14 @@ All notable changes to siphon-pbx are documented here. The format follows
   page or at `/arnacon`; `GET /operator/arnacon` reports the deployment. An identity is one extension's across
   the whole deployment, so one held elsewhere is refused (`arnacon_identity_taken`). Nothing routes a call by a
   binding yet, and siphon-sip is not configured for the app: those come in later changes.
+- **siphon-sip can be configured as the Arnacon app listener, and a withdrawn identity loses its session.** A new
+  `docker-compose.arnacon.yml` layer renders siphon-sip's `app_clients` listener for the domain, which the TLS
+  proxy serves and carries to it; it needs a siphon-sip with `app_clients`, which no release has yet. The
+  listener asks siphon-pbx `POST /internal/arnacon/auth` and `POST /internal/arnacon/wake`. **Both refuse every
+  request for now**: checking an app's signature and pushing to its device come in later changes, and calls from
+  the app after that. Taking a line away, rebinding it, deleting its extension or disabling or deleting its
+  organisation now has every node's siphon-sip end that identity's app sessions (migration 0148). The operator's
+  organisation page shows whether the deployment is an Arnacon endpoint.
 - **Prompts can be uploaded with an operator token or an organisation API token.** Two new scopes, `prompts:read` and
   `prompts:write`, on both kinds of token (migration 0145, contracting, as 0140 was): an operator token lists,
   uploads, replaces the audio of and deletes an organisation's prompts at

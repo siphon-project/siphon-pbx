@@ -961,10 +961,21 @@ authenticated.
 The SIP domain of the Arnacon app listener: the domain siphon-sip will route `sip:<identity>@<domain>` by, once
 calls are wired in. Setting it makes the deployment an Arnacon endpoint, so an organisation's administrator can
 bind its extensions to app identities (`/arnacon`), and the operator API reports it (`GET /operator/arnacon`).
-A host name or an address, written as siphon-sip is told to serve it. **Calls from the app are not routed yet:**
-today this switches the bindings on and nothing more, and siphon-sip's configuration is not rendered for it.
-Refused at start together with `SIPHON_PBX_SINGLE_ORGANISATION`.
-- Default: unset (off). Layers: base. Read by: siphon-pbx. On change: siphon-pbx restarts.
+A host name or an address, written as siphon-sip is told to serve it. It switches the bindings on, and the TLS
+proxy serves HTTPS for the domain and carries it to siphon-sip's app listener. With the `arnacon` layer,
+init-telephony also renders that listener (siphon-sip's `app_clients`, which needs a siphon-sip with upstream
+P34; no release has it yet). **Calls from the app are not routed yet, and every sign-in and wake is refused**
+until siphon-pbx can check an app's signature and push to its device. Refused at start together with
+`SIPHON_PBX_SINGLE_ORGANISATION`.
+- Default: unset (off). Layers: base, arnacon. Read by: siphon-pbx, and init-telephony with the arnacon layer.
+  On change: siphon-pbx restarts, and siphon-sip re-render (a restart) with the arnacon layer.
+
+### `SIPHON_PBX_ARNACON_LISTEN`
+Where siphon-sip's Arnacon app listener binds, as `address:port`. It serves plain HTTP that only the TLS
+proxy reaches, and it is never published. Moved only in `host`, to the internal address. Read only when the
+`arnacon` layer names a domain.
+- Default: `0.0.0.0:9443`; the internal address on 9443 in `host`. Layers: arnacon, host. Read by:
+  init-telephony. On change: siphon-sip re-render (a restart).
 
 ## IMS (ISC)
 

@@ -863,11 +863,12 @@ Microsoft's real SDP.
 
 ### With Arnacon
 
-Arnacon is a sponsor whose phone app calls over HTTPS and a WebRTC data channel instead of SIP. siphon-sip is
-to terminate that protocol on one app listener, and the PBX binds each app identity to an extension, the way it
-binds a Teams user. **Only the bindings exist today: calls from the app and to it are not wired yet** (later
-changes add the listener's rendering and the call routing), so a binding records which extension an identity
-will be and no call reaches it.
+Arnacon is a sponsor whose phone app calls over HTTPS and a WebRTC data channel instead of SIP. siphon-sip
+terminates that protocol on one app listener (its `app_clients`, upstream P34, in no released siphon-sip yet),
+and the PBX binds each app identity to an extension, the way it binds a Teams user. **Calls from the app and to
+it are not wired yet, and every sign-in and wake is refused today:** the bindings, the listener's rendering,
+the webhooks it asks and the revocation below exist, but siphon-pbx cannot yet check an app's signature or push
+to its device, so both fail closed (later changes add the verifier, the push, and then the call routing).
 
 - **One deployment domain.** `SIPHON_PBX_ARNACON_DOMAIN` names the SIP domain the app listener is served under;
   an identity is addressed `sip:<identity>@<domain>`. Set, the deployment is an Arnacon endpoint; unset, binding
@@ -879,6 +880,24 @@ will be and no call reaches it.
 - **Unique across the deployment, unlike a Teams number.** The app listener is one for the whole deployment and
   an identity names no organisation, so one identity is one extension in one organisation: another extension,
   here or in another organisation, is refused (`arnacon_identity_taken`) until it is let go.
+- **The listener.** `docker-compose.arnacon.yml` tells init-telephony the domain, which renders one `app_clients`
+  entry named `arnacon` on port 9443 of the stack's network (`SIPHON_PBX_ARNACON_LISTEN`; the host layer moves
+  it to the internal address). Nothing publishes it: the TLS proxy serves HTTPS for the domain, after its
+  refusals and rate limit and ahead of every other route, and carries it there; the domain is one the proxy may
+  take a certificate for. Without the layer siphon-sip's file is exactly what it was, because a siphon-sip
+  without P34 refuses the key.
+- **What the listener asks.** `POST /internal/arnacon/auth` and `POST /internal/arnacon/wake`, over loopback with
+  the shared registration token, which siphon-sip reads as the listener's `bearer_token_file`. Auth verifies a
+  signed request (the identity it answers must be exactly the request's `from`, in the stored lower-case form)
+  and rechecks an identity before each call: not bound, or its organisation disabled, answers `ok: false` with
+  `close: true`, and a database it cannot read is a 503. Wake pushes the call to the identity's devices, and
+  `type: cancel` stops it. With no verifier or push configured both refuse, with an `error!` each time.
+- **Revocation.** Taking a line away, rebinding it, deleting its extension, and disabling or deleting its
+  organisation record the identities in `app_identity_changes` (migration 0148, sharing the credential changes'
+  generation), and every node asks its own siphon-sip to end their sessions
+  (`POST /admin/app_clients/revoke`). A siphon-sip with no app listener answers 404, which is logged and
+  treated as done; any other failure is retried. A node that fell behind pruned changes cannot revoke, and is
+  bounded by the recheck before each call and the listener's 12-hour session limit.
 
 ### What siphon-sip still needs
 

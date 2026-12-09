@@ -125,6 +125,11 @@ pub enum SipAdminError {
     /// with a configuration this siphon-pbx did not render (an older one, until it is restarted).
     #[error("siphon-sip caches no credentials, so there is nothing to drop: {detail}")]
     NoCredentialCache { detail: String },
+    /// siphon-sip runs no app-client listener, so no app session of any identity can be up. Not a failure of
+    /// the revoke: siphon-sip answers 404 here precisely so that `{closed: 0}` always means "none of that
+    /// identity's sessions were up" and never "nothing could have been".
+    #[error("siphon-sip runs no app-client listener, so no app session is up: {detail}")]
+    NoAppListener { detail: String },
     /// siphon-sip answered, and said no.
     #[error("siphon-sip answered {status} to {method} {path}: {message}")]
     Refused {
@@ -185,11 +190,13 @@ pub enum AdminRoute {
     InvalidateCredentials,
     /// The gateway groups siphon-sip probes with OPTIONS, and whether each destination answered.
     Gateways,
+    /// End every app session of one identity now: an Arnacon line taken away, or its organisation disabled.
+    RevokeAppClient,
 }
 
 impl AdminRoute {
     /// Every route, which is what a test walks to check nothing drain-shaped is among them.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Health,
         Self::Ready,
         Self::MetricsJson,
@@ -204,6 +211,7 @@ impl AdminRoute {
         Self::RefreshGateways,
         Self::InvalidateCredentials,
         Self::Gateways,
+        Self::RevokeAppClient,
     ];
 
     /// The HTTP method, as siphon-sip's router registers it. Anything else on the same path is a 405.
@@ -221,7 +229,8 @@ impl AdminRoute {
             Self::HangUpCall
             | Self::RefreshRegistrants
             | Self::RefreshGateways
-            | Self::InvalidateCredentials => "POST",
+            | Self::InvalidateCredentials
+            | Self::RevokeAppClient => "POST",
         }
     }
 
@@ -243,6 +252,7 @@ impl AdminRoute {
             Self::RefreshGateways => "/admin/gateways/refresh",
             Self::InvalidateCredentials => "/admin/auth/cache/invalidate",
             Self::Gateways => "/admin/gateways",
+            Self::RevokeAppClient => "/admin/app_clients/revoke",
         }
     }
 
@@ -255,7 +265,8 @@ impl AdminRoute {
             | Self::HangUpCall
             | Self::RefreshRegistrants
             | Self::RefreshGateways
-            | Self::InvalidateCredentials => true,
+            | Self::InvalidateCredentials
+            | Self::RevokeAppClient => true,
             Self::Health
             | Self::Ready
             | Self::MetricsJson
@@ -293,6 +304,8 @@ enum AdminRequest {
     RefreshGateways,
     InvalidateCredentials(CachedCredentials),
     Gateways,
+    /// The app identity whose sessions end.
+    RevokeAppClient(String),
 }
 
 impl AdminRequest {
@@ -312,6 +325,7 @@ impl AdminRequest {
             Self::RefreshGateways => AdminRoute::RefreshGateways,
             Self::InvalidateCredentials(_) => AdminRoute::InvalidateCredentials,
             Self::Gateways => AdminRoute::Gateways,
+            Self::RevokeAppClient(_) => AdminRoute::RevokeAppClient,
         }
     }
 
@@ -319,6 +333,11 @@ impl AdminRequest {
     fn body(&self) -> Option<Vec<u8>> {
         match self {
             Self::InvalidateCredentials(scope) => Some(scope.body()),
+            Self::RevokeAppClient(identity) => Some(
+                serde_json::json!({ "identity": identity })
+                    .to_string()
+                    .into_bytes(),
+            ),
             _ => None,
         }
     }
@@ -362,6 +381,8 @@ impl AdminRequest {
             // What to drop is in the body.
             Self::InvalidateCredentials(_) => "/admin/auth/cache/invalidate".to_owned(),
             Self::Gateways => "/admin/gateways".to_owned(),
+            // Which identity is in the body.
+            Self::RevokeAppClient(_) => "/admin/app_clients/revoke".to_owned(),
         }
     }
 }
@@ -901,6 +922,30 @@ impl SipAdmin {
         }
     }
 
+    /// End every app session `identity` has on this siphon-sip, and say how many there were.
+    ///
+    /// What makes taking an Arnacon line away take effect at once rather than at the session's own end: a
+    /// session already up rides the data channel its signed offer set up, and siphon-sip rechecks it only
+    /// when it places a call. Like a credential flush this introduces nothing siphon-pbx did not author: it
+    /// only ends what siphon-pbx's own bindings no longer allow.
+    pub async fn revoke_app_client(&self, identity: &str) -> Result<u64, SipAdminError> {
+        #[derive(serde::Deserialize)]
+        struct Revoked {
+            closed: u64,
+        }
+        let request = AdminRequest::RevokeAppClient(identity.to_owned());
+        let response = self.send(request.clone()).await?;
+        match response.status {
+            200 => Ok(self.decode::<Revoked>(&request, &response)?.closed),
+            // siphon-sip's own answer when no app-client listener runs, said as itself.
+            404 => Err(SipAdminError::NoAppListener {
+                detail: message_in(&response.body)
+                    .unwrap_or_else(|| "app clients not enabled".to_owned()),
+            }),
+            _ => Err(self.refusal(&request, &response)),
+        }
+    }
+
     /// One provisioning refresh, reading the two answers that are not simply success or failure.
     async fn refresh(
         &self,
@@ -1339,6 +1384,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_app_identity_is_revoked_by_the_body_siphon_sip_reads_and_its_count_read_back() {
+        // P34's route reads exactly `{"identity"}` (it denies unknown fields) and answers `{"closed": n}`;
+        // 404 is no app-client listener at all, which is told apart from a revoke that was refused.
+        let (base_url, heads) = serving(vec![
+            (200, r#"{"closed":2}"#),
+            (404, r#"{"error":"app clients not enabled"}"#),
+            (
+                400,
+                r#"{"error":"the body must be {\"identity\": \"<identity>\"}"}"#,
+            ),
+        ]);
+        let admin = SipAdmin::new(&base_url, "s3cret").expect("a client");
+        assert_eq!(
+            admin
+                .revoke_app_client("alice.example.global")
+                .await
+                .expect("the revoke"),
+            2
+        );
+        let error = admin
+            .revoke_app_client("alice.example.global")
+            .await
+            .expect_err("404");
+        assert!(
+            matches!(error, SipAdminError::NoAppListener { .. }),
+            "{error:?}"
+        );
+        let error = admin
+            .revoke_app_client("alice.example.global")
+            .await
+            .expect_err("400");
+        assert!(
+            matches!(error, SipAdminError::Refused { status: 400, .. }),
+            "{error:?}"
+        );
+        let heads = heads.lock().expect("the recorded heads").clone();
+        assert!(
+            heads[0].starts_with("POST /admin/app_clients/revoke HTTP/1.1\r\n"),
+            "{}",
+            heads[0]
+        );
+        assert!(
+            heads[0].ends_with("\r\n\r\n{\"identity\":\"alice.example.global\"}"),
+            "{}",
+            heads[0]
+        );
+    }
+
+    #[tokio::test]
     async fn a_siphon_sip_that_caches_nothing_is_told_apart_from_a_refused_flush() {
         // 404 with siphon-sip's own words is a node running without a cache: nothing it holds is stale.
         // Anything else non-2xx is a flush that did not happen, which the caller retries.
@@ -1461,6 +1555,7 @@ mod tests {
             AdminRoute::RefreshGateways => 11,
             AdminRoute::InvalidateCredentials => 12,
             AdminRoute::Gateways => 13,
+            AdminRoute::RevokeAppClient => 14,
         }
     }
 
@@ -1537,7 +1632,7 @@ mod tests {
     fn all_holds_every_route_exactly_once() {
         let mut numbers: Vec<u8> = AdminRoute::ALL.iter().copied().map(number).collect();
         numbers.sort_unstable();
-        assert_eq!(numbers, (0..=13).collect::<Vec<u8>>());
+        assert_eq!(numbers, (0..=14).collect::<Vec<u8>>());
     }
 
     #[test]
@@ -1606,6 +1701,7 @@ mod tests {
         assert_eq!(
             changing,
             [
+                "/admin/app_clients/revoke",
                 "/admin/auth/cache/invalidate",
                 "/admin/bans/{ip}",
                 "/admin/calls/{call_id}/hangup",
@@ -1645,6 +1741,7 @@ mod tests {
             (AdminRoute::RefreshGateways, "POST"),
             (AdminRoute::InvalidateCredentials, "POST"),
             (AdminRoute::Gateways, "GET"),
+            (AdminRoute::RevokeAppClient, "POST"),
         ] {
             assert_eq!(route.method(), method, "{route:?}");
         }
