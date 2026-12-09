@@ -24,6 +24,7 @@ export function TransferDestinationsCard() {
   const [destinations, setDestinations] = useState<TransferDestination[]>([]);
   const [anyNumber, setAnyNumber] = useState(false);
   const [holdPrompt, setHoldPrompt] = useState<string | null>(null);
+  const [silentHold, setSilentHold] = useState(false);
   const [busy, setBusy] = useState(false);
   const viewing = useViewing();
   const directory = useDirectory();
@@ -35,6 +36,7 @@ export function TransferDestinationsCard() {
       setDestinations(read.destinations);
       setAnyNumber(read.allow_any_number);
       setHoldPrompt(read.hold_prompt);
+      setSilentHold(read.silent_hold);
     } catch (error) {
       toastError(error);
     }
@@ -58,11 +60,13 @@ export function TransferDestinationsCard() {
         })),
         allow_any_number: anyNumber,
         hold_prompt: holdPrompt,
+        silent_hold: silentHold,
       });
       setStored(written);
       setDestinations(written.destinations);
       setAnyNumber(written.allow_any_number);
       setHoldPrompt(written.hold_prompt);
+      setSilentHold(written.silent_hold);
       toast("Transfer destinations saved");
       await refresh("transferDestinations");
     } catch (error) {
@@ -121,7 +125,7 @@ export function TransferDestinationsCard() {
               value={holdPrompt ?? ""}
               onChange={(event) => setHoldPrompt(event.target.value === "" ? null : event.target.value)}
             >
-              <option value="">Silence</option>
+              <option value="">{silentHold ? "Silence" : "Ringback tone"}</option>
               {directory.prompts.map((prompt) => (
                 <option key={prompt.id} value={prompt.id}>
                   {prompt.name}
@@ -129,6 +133,15 @@ export function TransferDestinationsCard() {
               ))}
             </select>
           </Field>
+          <label className="row" style={{ gap: 8 }}>
+            <input
+              type="checkbox"
+              checked={silentHold}
+              disabled={holdPrompt !== null}
+              onChange={(event) => setSilentHold(event.target.checked)}
+            />
+            Silence instead of ringback when no hold prompt is set
+          </label>
           {!permitted ? (
             <div className="notice warn">
               <Icon name="warning" />

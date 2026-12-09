@@ -85,6 +85,11 @@ pub enum Action {
     PlayOnHold {
         prompt: PromptId,
     },
+    /// Loop a ringback preset to the caller while the bot consults, for an organisation with no hold
+    /// prompt: `play {tone, repeat: "inf"}`, stopped by [`Action::Stop`].
+    PlayToneOnHold {
+        tone: String,
+    },
     /// Place a warm transfer's consult on a leg of its own, answered by the caller's bot on a consult
     /// session of its own. See [`crate::consult`].
     PlaceConsult {
@@ -365,6 +370,7 @@ pub fn translate(command: &Command) -> Action {
         Command::PlayOnHold { prompt } => Action::PlayOnHold {
             prompt: prompt.clone(),
         },
+        Command::PlayToneOnHold { tone } => Action::PlayToneOnHold { tone: tone.clone() },
         Command::PlaceConsult {
             target,
             summary,

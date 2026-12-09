@@ -30186,7 +30186,7 @@ async fn an_administrator_sets_transfer_destinations_checked_against_its_own_dir
         empty.body,
         json!({
             "destinations": [], "allow_any_number": false, "any_number_permitted": true,
-            "hold_prompt": null
+            "hold_prompt": null, "silent_hold": false
         })
     );
 
@@ -46344,6 +46344,80 @@ async fn an_operator_token_upload_is_held_to_the_consoles_limits() {
     )
     .await;
     assert_eq!(wrong_replace.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    test.finish().await.expect("cleanup");
+}
+
+/// An organisation with no hold prompt hears the ringback unless it asks for silence: off until written,
+/// read back and audited when on, and a left-out field of a whole-settings write turns it off again.
+#[tokio::test]
+async fn silent_hold_is_off_by_default_and_is_set_read_back_audited_and_reset_by_a_write_that_leaves_it_out()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let path = "/api/v1/settings/transfer-destinations";
+    assert_eq!(office.get(path).await.body["silent_hold"], false);
+
+    let on = office
+        .json(
+            "PUT",
+            path,
+            json!({ "destinations": [], "allow_any_number": false, "silent_hold": true }),
+        )
+        .await;
+    assert_eq!(on.status, StatusCode::OK, "{}", on.body);
+    assert_eq!(on.body["silent_hold"], true);
+    assert_eq!(on.body["hold_prompt"], Value::Null);
+    assert_eq!(office.get(path).await.body["silent_hold"], true);
+    let log = office.get("/api/v1/audit?limit=1").await;
+    assert_eq!(log.body[0]["action"], "transfer-destinations.replaced");
+    let subject = log.body[0]["subject"].as_str().expect("subject");
+    assert!(subject.contains("silent hold on"), "{subject}");
+
+    let off = office
+        .json(
+            "PUT",
+            path,
+            json!({ "destinations": [], "allow_any_number": false }),
+        )
+        .await;
+    assert_eq!(off.body["silent_hold"], false, "{}", off.body);
+    let log = office.get("/api/v1/audit?limit=1").await;
+    let subject = log.body[0]["subject"].as_str().expect("subject");
+    assert!(subject.contains("silent hold off"), "{subject}");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_token_sets_and_reads_back_an_organisations_silent_hold() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (token, _) = operator_token(
+        &mut operator,
+        "Provisioning",
+        &["organisations:read", "organisations:write"],
+    )
+    .await;
+    let settings = format!("/api/v1/operator/organisations/{id}/transfer-destinations");
+    let read = operator.as_a_program("GET", &settings, &token, None).await;
+    assert_eq!(read.body["silent_hold"], false, "{}", read.body);
+    let set = operator
+        .as_a_program(
+            "PUT",
+            &settings,
+            &token,
+            Some(json!({ "destinations": [], "allow_any_number": false, "silent_hold": true })),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    assert_eq!(set.body["silent_hold"], true);
+    assert_eq!(
+        operator
+            .as_a_program("GET", &settings, &token, None)
+            .await
+            .body["silent_hold"],
+        true
+    );
     test.finish().await.expect("cleanup");
 }
 

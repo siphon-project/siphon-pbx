@@ -2968,11 +2968,13 @@ export interface TransferDestination {
 }
 
 /** The organisation's transfer settings as written: the whole list, whether any number is allowed, and the
- *  prompt a caller hears on hold while the bot consults a destination (null: silence). */
+ *  prompt a caller hears on hold while the bot consults a destination (null: the regional ringback tone, or
+ *  silence when silent_hold is on). */
 export interface TransferSettings {
   destinations: TransferDestination[];
   allow_any_number: boolean;
   hold_prompt: string | null;
+  silent_hold: boolean;
 }
 
 /** As read back: also whether the operator lets organisations allow any number at all. */

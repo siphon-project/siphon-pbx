@@ -25,6 +25,7 @@
 use std::collections::{BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
+use siphon_pbx_flow::hold::HoldAudio;
 use siphon_pbx_flow::ids::{ExtensionId, PromptId, QueueId, TransferDestinationName};
 use siphon_pbx_flow::model::Reference;
 use tokio_postgres::GenericClient;
@@ -126,6 +127,10 @@ pub struct TransferSettings {
     /// it is unset, as every other field of this whole-settings write is.
     #[serde(default)]
     pub hold_prompt: Option<PromptId>,
+    /// With no `hold_prompt`, the caller hears nothing instead of the regional ringback tone. Ignored while a
+    /// prompt is set, which always wins. Left out of a write, it is off.
+    #[serde(default)]
+    pub silent_hold: bool,
 }
 
 /// An organisation's transfer settings, as read back.
@@ -138,17 +143,21 @@ pub struct TransferSettingsView {
     /// Whether the operator lets organisations allow any number. While it is false, `allow_any_number` is
     /// treated as off whatever it says, and cannot be turned on.
     pub any_number_permitted: bool,
-    /// What a caller hears while the bot consults a destination; `None` is silence.
+    /// The prompt a caller hears while the bot consults a destination; `None` is the regional ringback tone,
+    /// or silence where `silent_hold` is on.
     pub hold_prompt: Option<PromptId>,
+    /// Whether an organisation with no `hold_prompt` has the caller wait in silence.
+    pub silent_hold: bool,
 }
 
 /// What a call reads when its bot asks for a transfer: the organisation's destinations, targets and all,
-/// whether any number is allowed (off while the operator forbids it), and the hold prompt for a warm one.
+/// whether any number is allowed (off while the operator forbids it), and what a warm one holds the caller
+/// with, already resolved from the hold prompt, the silent-hold choice and the dialling plan's country.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ForATransfer {
     pub destinations: Vec<TransferDestination>,
     pub any_number: bool,
-    pub hold_prompt: Option<PromptId>,
+    pub hold: HoldAudio,
 }
 
 /// One destination as a bot is told it: no target.
@@ -472,14 +481,16 @@ pub async fn set_policy(
     Ok(policy)
 }
 
-/// The organisation's own choices on `tenants`: whether any number is allowed, and its hold prompt.
+/// The organisation's own choices on `tenants`: whether any number is allowed, its hold prompt, and whether
+/// it chose silence over the ringback tone.
 async fn chosen(
     client: &impl GenericClient,
     tenant: &TenantId,
-) -> Result<(bool, Option<PromptId>)> {
+) -> Result<(bool, Option<PromptId>, bool)> {
     let row = client
         .query_opt(
-            "SELECT allow_any_number, transfer_hold_prompt::text FROM tenants WHERE id = $1::text::uuid",
+            "SELECT allow_any_number, transfer_hold_prompt::text, transfer_silent_hold
+             FROM tenants WHERE id = $1::text::uuid",
             &[&tenant.as_str()],
         )
         .await?
@@ -487,11 +498,12 @@ async fn chosen(
     Ok((
         row.get(0),
         row.get::<_, Option<String>>(1).map(PromptId::from),
+        row.get(2),
     ))
 }
 
 async fn view(client: &impl GenericClient, tenant: &TenantId) -> Result<TransferSettingsView> {
-    let (allow_any_number, hold_prompt) = chosen(client, tenant).await?;
+    let (allow_any_number, hold_prompt, silent_hold) = chosen(client, tenant).await?;
     Ok(TransferSettingsView {
         destinations: destinations(client, tenant).await?,
         allow_any_number,
@@ -499,6 +511,7 @@ async fn view(client: &impl GenericClient, tenant: &TenantId) -> Result<Transfer
             .await?
             .organisations_may_allow_any_number,
         hold_prompt,
+        silent_hold,
     })
 }
 
@@ -540,6 +553,7 @@ fn summary(
     destinations: &[TransferDestination],
     allow_any_number: bool,
     hold_prompt: Option<&PromptId>,
+    silent_hold: bool,
 ) -> String {
     let listed = if destinations.is_empty() {
         "no destinations".to_owned()
@@ -562,9 +576,10 @@ fn summary(
             .join(", ")
     };
     format!(
-        "{listed}; any number {}; hold prompt {}",
+        "{listed}; any number {}; hold prompt {}; silent hold {}",
         if allow_any_number { "on" } else { "off" },
-        hold_prompt.map_or("none", PromptId::as_str)
+        hold_prompt.map_or("none", PromptId::as_str),
+        if silent_hold { "on" } else { "off" }
     )
 }
 
@@ -674,12 +689,14 @@ pub async fn replace(
     }
     transaction
         .execute(
-            "UPDATE tenants SET allow_any_number = $2, transfer_hold_prompt = $3::text::uuid
+            "UPDATE tenants SET allow_any_number = $2, transfer_hold_prompt = $3::text::uuid,
+                    transfer_silent_hold = $4
              WHERE id = $1::text::uuid",
             &[
                 &tenant.as_str(),
                 &settings.allow_any_number,
                 &settings.hold_prompt.as_ref().map(PromptId::as_str),
+                &settings.silent_hold,
             ],
         )
         .await?;
@@ -692,6 +709,7 @@ pub async fn replace(
             &checked,
             settings.allow_any_number,
             settings.hold_prompt.as_ref(),
+            settings.silent_hold,
         ),
     )
     .await?;
@@ -744,14 +762,34 @@ pub async fn for_a_transfer(database: &Database, tenant: &TenantId) -> Result<Fo
     }
     let connection = database.get().await?;
     let listed = destinations(&*connection, tenant).await?;
-    let (allow_any_number, hold_prompt) = chosen(&*connection, tenant).await?;
+    let (allow_any_number, hold_prompt, silent_hold) = chosen(&*connection, tenant).await?;
     let permitted = policy_of(&*connection, false)
         .await?
         .organisations_may_allow_any_number;
+    // The ringback is the country's own, which only the dialling plan knows; an organisation without one
+    // gets the European tone. Not read at all when the prompt or silence settles it.
+    let country_code = if hold_prompt.is_none() && !silent_hold {
+        // A plan that cannot be read must not fail the transfer: the caller gets the European tone, and the
+        // error is said so the plan can be put right.
+        match crate::organisation::dialling_plan(database, tenant).await {
+            Ok(plan) => plan.map(|plan| plan.country_code),
+            Err(error) => {
+                tracing::error!(
+                    tenant = tenant.as_str(),
+                    %error,
+                    "the organisation's dialling plan could not be read for a warm transfer's hold; \
+                     the caller is played the European ringback"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
     Ok(ForATransfer {
         destinations: listed,
         any_number: allow_any_number && permitted,
-        hold_prompt,
+        hold: HoldAudio::resolve(hold_prompt, silent_hold, country_code.as_deref()),
     })
 }
 
@@ -792,6 +830,7 @@ mod tests {
             destinations,
             allow_any_number: false,
             hold_prompt: None,
+            silent_hold: false,
         }
     }
 
@@ -1056,13 +1095,21 @@ mod tests {
             modes: vec![TransferMode::Cold, TransferMode::Warm],
             ..destination("sales", TransferTarget::Number("+15550100".to_owned()))
         }];
-        let line = summary(&listed, true, None);
-        assert_eq!(line, "sales (cold/warm); any number on; hold prompt none");
+        let line = summary(&listed, true, None, false);
+        assert_eq!(
+            line,
+            "sales (cold/warm); any number on; hold prompt none; silent hold off"
+        );
         assert!(!line.contains("5550100"));
         let hold = PromptId::from("33333333-3333-4333-8333-333333333333");
         assert_eq!(
-            summary(&[], false, Some(&hold)),
-            "no destinations; any number off; hold prompt 33333333-3333-4333-8333-333333333333"
+            summary(&[], false, Some(&hold), false),
+            "no destinations; any number off; hold prompt 33333333-3333-4333-8333-333333333333; \
+             silent hold off"
+        );
+        assert_eq!(
+            summary(&[], false, None, true),
+            "no destinations; any number off; hold prompt none; silent hold on"
         );
     }
 }

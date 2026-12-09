@@ -223,15 +223,19 @@ impl CallControl for LiveCall {
             // caller on hold heard the music once and then silence for the rest of their wait. Nothing
             // else anywhere notices that — not the verb, not the call, not the log — which is why it is
             // checked here rather than trusted.
-            if let Some(duration_ms) = reply.get("duration_ms").and_then(serde_json::Value::as_u64)
-            {
-                warn!(
-                    duration_ms,
-                    "the hold music was asked for on a loop and the media engine armed a playback that \
-                     ends, so the caller will hear it once and then silence; this siphon-sip is not \
-                     constructing an endless play"
-                );
-            }
+            warn_if_the_loop_ends(&reply, "the hold music");
+            Ok(())
+        })
+    }
+
+    fn play_tone_looping(&self, tone: String) -> VerbFuture<'_> {
+        Box::pin(async move {
+            let reply = self
+                .call
+                .command("play", looping_tone_arguments(&tone))
+                .await
+                .map_err(verb_error)?;
+            warn_if_the_loop_ends(&reply, "the ringback tone");
             Ok(())
         })
     }
@@ -1436,6 +1440,27 @@ fn looping_play_arguments(path: &str) -> serde_json::Value {
     arguments
 }
 
+/// The `play` arguments for a tone preset that runs until something stops it: a warm transfer's ringback.
+/// `tone` is where `file` is for a prompt, and `repeat` is the same endless token.
+fn looping_tone_arguments(tone: &str) -> serde_json::Value {
+    let mut arguments = serde_json::json!({ "tone": tone });
+    arguments["repeat"] = serde_json::json!(PlayRepeat::Forever);
+    arguments
+}
+
+/// Say so when the reply to an endless `play` carries a `duration_ms`: the engine armed a playback that
+/// ends, which is the fault siphon-sip 1.13.0 fixed (see `play_looping`), and nothing else notices it.
+fn warn_if_the_loop_ends(reply: &serde_json::Value, what: &str) {
+    if let Some(duration_ms) = reply.get("duration_ms").and_then(serde_json::Value::as_u64) {
+        warn!(
+            duration_ms,
+            "{what} was asked for on a loop and the media engine armed a playback that ends, so the \
+             caller will hear it once and then silence; this siphon-sip is not constructing an endless \
+             play"
+        );
+    }
+}
+
 /// The `dial` arguments for ringing `aors` as B-legs, for at most `timeout_ms`.
 ///
 /// Always anchored at siphon-rtp: the phone is offered the relay's address and the transport a desk
@@ -2509,6 +2534,18 @@ mod tests {
                 .unwrap_or_default()
                 .contains("inf")
         );
+    }
+
+    /// The ringback a warm transfer holds a caller with names the tone where a prompt names its file, and
+    /// asks for the same endless token: without `repeat` the engine plays one cycle (a second of tone) and
+    /// the caller hears silence for the rest of the wait.
+    #[test]
+    fn the_ringback_tone_asks_the_engine_to_play_until_it_is_stopped() {
+        assert_eq!(
+            looping_tone_arguments("ringback_eu"),
+            serde_json::json!({ "tone": "ringback_eu", "repeat": "inf" })
+        );
+        assert!(looping_tone_arguments("ringback_na").get("file").is_none());
     }
 
     fn ims_line(impu: &str) -> RingTarget {

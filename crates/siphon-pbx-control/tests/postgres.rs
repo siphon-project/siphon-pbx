@@ -4228,6 +4228,7 @@ async fn the_operators_bot_is_reached_with_its_own_setting_and_told_the_calling_
         }],
         allow_any_number: true,
         hold_prompt: None,
+        silent_hold: false,
     };
     transfer_destinations::replace(
         database,
@@ -7746,4 +7747,95 @@ async fn a_siprec_session_sent_to_an_address_is_taken_for_each_organisation_that
         refused_with(&ask("192.0.2.10", &["+15550100250"]).await),
         403
     );
+}
+
+/// What a warm transfer holds the caller with is resolved once per transfer, from the organisation's own
+/// settings and its dialling plan's country: its prompt, else silence if it asked for that, else the
+/// ringback of its country, the European one for an organisation with no plan.
+#[tokio::test]
+async fn the_hold_a_warm_transfer_resolves_follows_the_settings_and_the_dialling_plan_country() {
+    use siphon_pbx_core::transfer_destinations::{self, TransferSettings};
+    use siphon_pbx_flow::hold::HoldAudio;
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let write = |silent_hold: bool| TransferSettings {
+        destinations: Vec::new(),
+        allow_any_number: false,
+        hold_prompt: None,
+        silent_hold,
+    };
+    let held = || async {
+        transfer_destinations::for_a_transfer(database, &tenant)
+            .await
+            .expect("settings for a transfer")
+            .hold
+    };
+    let ringback = |tone: &str| HoldAudio::Ringback {
+        tone: tone.to_owned(),
+    };
+    let with_country = |country_code: &str| siphon_pbx_flow::numbers::NumberPlan {
+        country_code: country_code.to_owned(),
+        ..a_plan()
+    };
+
+    // An organisation nobody has configured: the ringback, as the default for every organisation.
+    assert_eq!(held().await, ringback("ringback_eu"));
+    for (country, tone) in [
+        ("1", "ringback_na"),
+        ("44", "ringback_uk"),
+        ("31", "ringback_eu"),
+    ] {
+        organisation::set_dialling_plan(
+            database,
+            Actor::Operator(&operator),
+            &tenant,
+            &with_country(country),
+        )
+        .await
+        .expect("dialling plan");
+        assert_eq!(held().await, ringback(tone), "calling code {country}");
+    }
+
+    // A stored plan that cannot be read does not fail the transfer: the European ringback. The positive
+    // control is the same organisation with a valid plan again, which picks its own preset.
+    let connection = database.get().await.expect("connection");
+    connection
+        .execute(
+            "UPDATE tenants SET dialling_plan = '{\"unreadable\": true}'::jsonb WHERE id = $1::text::uuid",
+            &[&tenant.as_str()],
+        )
+        .await
+        .expect("corrupt the plan");
+    drop(connection);
+    assert!(
+        organisation::dialling_plan(database, &tenant)
+            .await
+            .is_err(),
+        "the stored plan must be unreadable for this to prove anything"
+    );
+    assert_eq!(held().await, ringback("ringback_eu"));
+    organisation::set_dialling_plan(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        &with_country("44"),
+    )
+    .await
+    .expect("a valid plan again");
+    assert_eq!(held().await, ringback("ringback_uk"));
+
+    // Silence is asked for, and the plan's country no longer matters; written back off, the ringback returns.
+    transfer_destinations::replace(database, Actor::Operator(&operator), &tenant, &write(true))
+        .await
+        .expect("silent hold on");
+    assert_eq!(held().await, HoldAudio::Silence);
+    let view = transfer_destinations::get(database, &tenant)
+        .await
+        .expect("view");
+    assert!(view.silent_hold && view.hold_prompt.is_none(), "{view:?}");
+    transfer_destinations::replace(database, Actor::Operator(&operator), &tenant, &write(false))
+        .await
+        .expect("silent hold off");
+    assert_eq!(held().await, ringback("ringback_uk"));
+    test.finish().await.expect("cleanup");
 }
