@@ -6,6 +6,12 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **A warm transfer's consult leg is attributed to its organisation.** The consult's own SIP dialog was never
+  claimed, unlike every other outgoing leg, so its packet capture read as belonging to no organisation and only
+  the operator could open it. It is now claimed as the leg is created.
+
 ## [1.0.9] - 2026-12-08
 
 ### Added

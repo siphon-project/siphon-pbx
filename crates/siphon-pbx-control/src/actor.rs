@@ -7409,6 +7409,7 @@ impl Calling<'_> {
             events,
             sip_call_id,
         } = placed;
+        let known = self.legs.len();
         self.legs.created(LegRecord {
             leg_id: channel.clone(),
             sip_call_id: sip_call_id.clone(),
@@ -7419,6 +7420,11 @@ impl Calling<'_> {
             ended: None,
             kind: siphon_pbx_core::calls::LegKind::Consult,
         });
+        // Claimed as it is created, like every other outgoing leg: a claim only reaches a minute back, and
+        // an unclaimed leg's capture shows as no organisation's.
+        if self.legs.len() > known {
+            self.claim_leg(&sip_call_id, services, tenant).await;
+        }
         let pump = tokio::spawn(crate::consult::pump(events, reports, self.inputs.clone()));
         tracing::info!(
             sip_call_id = self.sip_call_id,
@@ -27413,6 +27419,65 @@ pub(crate) mod tests {
                 .verbs
                 .iter()
                 .any(|verb| matches!(verb, Verb::AttachBot(..)))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_warm_transfer_consult_leg_is_claimed_for_the_organisation_and_a_refused_one_is_not()
+    {
+        use crate::consult::ConsultInput;
+        // The consult's own SIP dialog is on a Call-ID siphon-sip generated; unclaimed, its capture reads
+        // as belonging to no organisation and only the operator can open it.
+        let (finished, answer) = warm_call(
+            vec![
+                consult(ConsultInput::Answered),
+                consult(ConsultInput::Accepted),
+                CallInput::Ended {
+                    reason: "bye".to_owned(),
+                    code: None,
+                    initiator: None,
+                },
+            ],
+            Plan::default(),
+        )
+        .await;
+        assert_eq!(settled(answer), TransferVerdict::Completed);
+        let record = finished.records.first().expect("recorded");
+        let consult_leg = record
+            .legs
+            .iter()
+            .find(|leg| leg.kind == siphon_pbx_core::calls::LegKind::Consult)
+            .expect("the consult is a leg of the call");
+        assert_eq!(consult_leg.sip_call_id, "consult-1@example.invalid");
+        let claimed: Vec<&str> = finished
+            .claims
+            .iter()
+            .map(|(_, call_id, _)| call_id.as_str())
+            .collect();
+        assert!(
+            claimed.contains(&consult_leg.sip_call_id.as_str()),
+            "the consult leg was not claimed: {claimed:?}"
+        );
+        // Positive control: the claim is for the call's organisation, and a leg the placer refused (no
+        // Call-ID ever existed) leaves nothing claimed, so the assertion above is not satisfied by a
+        // claim made for every call regardless.
+        let (refused, _answer) = warm_call(
+            vec![CallInput::VoiceReported {
+                report: VoiceReport::Finished,
+            }],
+            Plan {
+                consult_refused: Some(VerbError::TargetNotFound("no contact".to_owned())),
+                ..Plan::default()
+            },
+        )
+        .await;
+        assert!(
+            !refused
+                .claims
+                .iter()
+                .any(|(_, call_id, _)| call_id == "consult-1@example.invalid"),
+            "{:?}",
+            refused.claims
         );
     }
 
