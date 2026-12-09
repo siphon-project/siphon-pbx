@@ -10,6 +10,8 @@ export const TOKEN_SCOPES: { scope: ApiTokenScope; label: string }[] = [
   { scope: "calls:web", label: "Ask for web-call tokens that let a browser call into a flow (POST /api/v1/web-calls)" },
   { scope: "calls:translate", label: "Switch a live call's translation on and off (POST and DELETE /api/v1/calls/live/{id}/translation)" },
   { scope: "cdrs:read", label: "Pull call detail records by cursor (GET /api/v1/cdrs)" },
+  { scope: "prompts:read", label: "List prompts and download their audio (GET /api/v1/prompts)" },
+  { scope: "prompts:write", label: "Upload, replace and delete prompts (POST /api/v1/prompts)" },
 ];
 
 /** What one of a token's scopes lets it do, in a few words for its row in the list. */
@@ -27,6 +29,10 @@ export function scopeSummary(scope: ApiTokenScope): string {
       return "switches call translation";
     case "cdrs:read":
       return "pulls call detail records";
+    case "prompts:read":
+      return "reads prompts";
+    case "prompts:write":
+      return "uploads and deletes prompts";
   }
 }
 

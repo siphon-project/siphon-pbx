@@ -927,6 +927,23 @@ pub fn router(state: AppState) -> Router {
         )
         // Every organisation's call detail records by cursor: the console, or a token with `cdrs:read`.
         .route("/operator/cdrs", get(routes::cdrs::operator_list))
+        // An organisation's prompts, for a provisioning system: list, upload, fetch and replace audio, delete.
+        .route(
+            "/operator/organisations/{id}/prompts",
+            get(routes::prompts::operator_list)
+                .post(routes::prompts::operator_create)
+                .layer(DefaultBodyLimit::max(MAX_PROMPT_UPLOAD_BYTES)),
+        )
+        .route(
+            "/operator/organisations/{id}/prompts/{prompt_id}",
+            delete(routes::prompts::operator_delete),
+        )
+        .route(
+            "/operator/organisations/{id}/prompts/{prompt_id}/audio",
+            get(routes::prompts::operator_audio)
+                .put(routes::prompts::operator_replace_audio)
+                .layer(DefaultBodyLimit::max(MAX_PROMPT_UPLOAD_BYTES)),
+        )
         .route(
             "/operator/cdr-deliveries/resend-from",
             post(routes::cdr_delivery::operator_resend_from),

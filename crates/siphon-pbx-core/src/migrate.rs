@@ -1280,6 +1280,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 141,
         sql: include_str!("../migrations/0144_account_lockout.sql"),
     },
+    Migration {
+        version: 145,
+        name: "prompts scopes",
+        // **Contracting.** It widens both token scopes CHECKs, and the release before it reads a token's scopes
+        // into a closed enum that refuses one it does not know.
+        compatible_from: 145,
+        sql: include_str!("../migrations/0145_prompts_scopes.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

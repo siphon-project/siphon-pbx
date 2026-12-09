@@ -53,6 +53,14 @@ pub enum Scope {
     /// (who called whom, when and for how long), so no other scope implies it.
     #[serde(rename = "cdrs:read")]
     CdrsRead,
+    /// List the organisation's voice prompts and download their audio. What a prompt holds is what callers
+    /// are played, so no other scope implies it.
+    #[serde(rename = "prompts:read")]
+    PromptsRead,
+    /// Upload, replace and delete the organisation's voice prompts: what a flow, a hold prompt or a transfer
+    /// plays to a caller. No other scope implies it.
+    #[serde(rename = "prompts:write")]
+    PromptsWrite,
 }
 
 impl Scope {
@@ -64,6 +72,8 @@ impl Scope {
             Self::CallsWeb => "calls:web",
             Self::CallsTranslate => "calls:translate",
             Self::CdrsRead => "cdrs:read",
+            Self::PromptsRead => "prompts:read",
+            Self::PromptsWrite => "prompts:write",
         }
     }
 
@@ -75,6 +85,8 @@ impl Scope {
             "calls:web" => Some(Self::CallsWeb),
             "calls:translate" => Some(Self::CallsTranslate),
             "cdrs:read" => Some(Self::CdrsRead),
+            "prompts:read" => Some(Self::PromptsRead),
+            "prompts:write" => Some(Self::PromptsWrite),
             _ => None,
         }
     }
@@ -432,6 +444,8 @@ mod tests {
             Scope::CallsWeb,
             Scope::CallsTranslate,
             Scope::CdrsRead,
+            Scope::PromptsRead,
+            Scope::PromptsWrite,
         ] {
             assert_eq!(
                 serde_json::to_string(&scope).expect("json"),
@@ -446,7 +460,7 @@ mod tests {
     fn every_scope_this_release_issues_is_one_the_database_allows() {
         // The column's CHECK lists them; a scope added here and not there is a token that fails to be
         // issued, with a constraint violation in place of the reason.
-        let allowed = include_str!("../migrations/0140_cdrs_read_scope.sql");
+        let allowed = include_str!("../migrations/0145_prompts_scopes.sql");
         for scope in [
             Scope::FlowsRead,
             Scope::CallsOriginate,
@@ -454,6 +468,8 @@ mod tests {
             Scope::CallsWeb,
             Scope::CallsTranslate,
             Scope::CdrsRead,
+            Scope::PromptsRead,
+            Scope::PromptsWrite,
         ] {
             assert!(
                 allowed.contains(&format!("'{}'", scope.as_str())),

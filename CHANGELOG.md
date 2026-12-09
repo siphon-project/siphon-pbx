@@ -6,6 +6,17 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Prompts can be uploaded with an operator token or an organisation API token.** Two new scopes, `prompts:read` and
+  `prompts:write`, on both kinds of token (migration 0145, contracting, as 0140 was): an operator token lists,
+  uploads, replaces the audio of and deletes an organisation's prompts at
+  `/operator/organisations/{id}/prompts`, and an organisation's own token does the same at `/prompts`, so a
+  provisioning system can upload the prompt a transfer's `hold_prompt` names. The checks are the console's (WAV
+  only, the upload limit, a prompt still in use cannot be deleted); a change is in the audit log as the issuing
+  account with the token beside it. The token pages offer the scopes and the OpenAPI document and
+  `docs/integrator-api.md` describe the routes.
+
 ### Fixed
 
 - **A warm transfer's consult leg is attributed to its organisation.** The consult's own SIP dialog was never

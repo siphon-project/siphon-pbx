@@ -10,7 +10,8 @@ nobody there.
 
 Each section says which scope a route needs. The scopes are listed in [Scopes](#scopes). The routes are for
 [trunks](#trunks), for [extensions and their SIP credentials](#extensions-and-their-sip-credentials) and for
-[numbers and the default flow](#numbers-and-the-default-flow), and for [web calls](#web-calls) (a token that lets a
+[numbers and the default flow](#numbers-and-the-default-flow), for [prompts](#prompts) (the audio a flow or a
+transfer's hold prompt plays), and for [web calls](#web-calls) (a token that lets a
 browser call into a flow). Nothing else of an organisation has a route here: a
 request for any other path under an organisation is refused to a token.
 
@@ -81,6 +82,8 @@ A response to every route in this document carries `Cache-Control: no-store`.
 | `numbers:write` | Making an organisation the **owner** of a number or a block of numbers, and taking one away; and attaching a number or a block of numbers to one of the organisation's flows, and detaching it. Each attach or detach is a new published version of that flow. It reads and edits nothing else of a flow. |
 | `flows:write` | Applying the default flow and the default outbound flow to an organisation. It writes no other flow. |
 | `calls:web` | Asking for a [web-call token](#web-calls) for an organisation, and reading back what became of one. It costs the organisation calls, so no other scope implies it. The organisation's limits on web calls are read with `organisations:read` and set with `organisations:write`. |
+| `prompts:read` | `GET` of an organisation's [prompts](#prompts) and of a prompt's audio. What a prompt holds is what callers are played, so no other scope implies it. |
+| `prompts:write` | Uploading a prompt, replacing a prompt's audio and deleting a prompt that nothing uses. No other scope implies it. |
 | `cdrs:read` | `GET /operator/cdrs`: every organisation's [call detail records](call-detail-records.md#pulling-cdrs) by cursor, or one organisation's. Billing data of every organisation, so no other scope implies it; it does not reach where records are delivered. |
 
 The scopes for organisations and the voice bot (`organisations:read`, `organisations:write`, `voice-bot:write`)
@@ -298,7 +301,9 @@ Scope `organisations:read`. The organisation's transfer settings:
 - `allow_any_number`: whether the organisation lets its bot transfer to a number it names.
 - `any_number_permitted`: whether the operator lets organisations allow that. While it is `false`,
   `allow_any_number` is treated as off and cannot be turned on.
-- `hold_prompt`: the organisation's prompt a caller hears while the bot consults a destination; `null` is silence.
+- `hold_prompt`: the `id` of one of the organisation's [prompts](#prompts), which a caller hears while the bot
+  consults a destination; `null` is silence. Upload the prompt first (`POST .../prompts`, scope `prompts:write`)
+  and set the `id` it answers with here.
 
 ### `PUT /operator/organisations/{organisation}/transfer-destinations`
 
@@ -315,6 +320,77 @@ and a field left out is reset, so send everything the organisation should keep. 
 
 The write is in the organisation's audit log as the operator (`transfer-destinations.replaced`), naming each
 destination and its modes but never a target's number.
+
+## Prompts
+
+A **prompt** is a recording an organisation's flows, its mailboxes and its transfer `hold_prompt` play to a caller,
+named and unique by name in the organisation. A system that provisions organisations uploads them here so
+`hold_prompt` and a flow have audio to point at (a transfer's `hold_prompt` is a prompt's `id`). The same operations are at an organisation's **own hostname** for
+a backend holding an **organisation API token** with `prompts:read` or `prompts:write` (`GET` and `POST
+/api/v1/prompts`, `GET` and `PUT /api/v1/prompts/{id}/audio`, `DELETE /api/v1/prompts/{id}`; no cookie, no
+`Origin`); the console's own session reaches them too. Both are described in the OpenAPI document.
+
+A prompt is read as:
+
+```json
+{
+  "id": "5b0c3f7e-2a4d-4e0f-9a4b-1c2d3e4f5a6b",
+  "name": "please-hold",
+  "duration_ms": 2500,
+  "sample_rate": 8000,
+  "channels": 1,
+  "size_bytes": 40044,
+  "created_at": "2026-12-09T09:00:00Z"
+}
+```
+
+Audio is uploaded as a WAV file and stored as 16-bit PCM whatever it arrived as; it is read back that way. The body
+is the file itself, sent as `Content-Type: audio/wav` (anything else is 415 `media_type`), up to 20 MiB of audio
+(413 above that).
+
+```
+curl -X POST 'https://pbx.example.com/api/v1/operator/organisations/ORGANISATION_ID/prompts?name=please-hold' \
+  -H 'Authorization: Bearer spbx_op_...' -H 'Content-Type: audio/wav' --data-binary @please-hold.wav
+
+curl -X POST 'https://office.example.com/api/v1/prompts?name=please-hold' \
+  -H 'Authorization: Bearer spbx_...' -H 'Content-Type: audio/wav' --data-binary @please-hold.wav
+```
+
+### `GET /operator/organisations/{organisation}/prompts`
+
+Scope `prompts:read`. The organisation's prompts by name, as an array of prompts (without audio). `[]` for none.
+
+- 404 `not_found`: no such organisation.
+
+### `POST /operator/organisations/{organisation}/prompts?name={name}`
+
+Scope `prompts:write`. Add a prompt of this name from the WAV body. 201 and the prompt.
+
+- 409 `conflict`: the organisation has a prompt of that name.
+- 415 `media_type`: the body is not sent as `audio/wav`. 413: the body is over the limit.
+- 422 `invalid`: not a WAV file, an encoding that is not understood, empty or too long, or the name is empty.
+
+### `GET` and `PUT /operator/organisations/{organisation}/prompts/{prompt_id}/audio`
+
+`GET` (scope `prompts:read`): the prompt as `audio/wav`, with an `ETag` that is the SHA-256 of the bytes; send it back
+as `If-None-Match` to get a 304 while it is unchanged. `PUT` (scope `prompts:write`): replace the audio with the
+WAV body, as `POST` reads it. The prompt keeps its id and name, so whatever plays it plays the new audio from the
+next call on. 200 and the prompt. The refusals are `POST`'s, and 404 `not_found` for no such prompt.
+
+### `DELETE /operator/organisations/{organisation}/prompts/{prompt_id}`
+
+Scope `prompts:write`. 204, no body. 409 `conflict` while a flow, the transfer settings' `hold_prompt` or a mailbox
+greeting uses the prompt: change that first. 404 `not_found` for no such prompt, which includes one already
+deleted.
+
+### Prompts with an organisation API token
+
+The routes above, at the organisation's own hostname: `GET /prompts` and `POST /prompts?name=` (scopes
+`prompts:read` and `prompts:write`), `GET` and `PUT /prompts/{id}/audio`, `DELETE /prompts/{id}`. The token is the
+organisation's own, so there is no organisation in the path, and a token of another organisation sent here is not a
+token at all (401). A request carrying an `Origin` is refused (403 `forbidden`), and a token that lacks the scope is
+403 `insufficient_scope`. Every change is in the organisation's audit log as the account that issued the token, with
+the token's name beside it.
 
 ## Extensions and their SIP credentials
 

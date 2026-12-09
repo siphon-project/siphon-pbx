@@ -13,20 +13,138 @@
 
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{FromRequestParts, Path, Query, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
-use siphon_pbx_core::AiVoiceId;
 use siphon_pbx_core::ai::speech;
-use siphon_pbx_core::audit::Actor;
+use siphon_pbx_core::api_tokens::{Scope, TokenGrant};
+use siphon_pbx_core::audit::{Actor, Author};
 use siphon_pbx_core::prompts::{self, Prompt, PromptUpdate};
+use siphon_pbx_core::sessions::SessionUser;
+use siphon_pbx_core::{AiVoiceId, TenantId, tenants};
 use siphon_pbx_flow::ids::PromptId;
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
+use crate::routes::operator::organisation_id;
+use crate::routes::placed_calls::token_with;
 use crate::section;
-use crate::session::{Acting, ApiJson, Destroying};
+use crate::session::{Acting, ApiJson, CurrentOperator, Destroying};
+use crate::site::TenantSite;
+
+/// How a request to the organisation's prompt routes was admitted: its own session, or one of its API
+/// tokens. A request presenting `Authorization` is decided by the token alone, never by a cookie beside it.
+enum Admitted {
+    /// A session, for the routes that read and write (an administrator, or an operator acting as the
+    /// organisation).
+    Session(Acting<section::Prompts>),
+    /// The organisation's own user, for the route that deletes: an operator acting as it is refused.
+    Deleting(SessionUser),
+    Token(TokenGrant),
+}
+
+/// Who is using one of the organisation's prompt routes, and which organisation it is.
+pub struct PromptAccess {
+    tenant: TenantId,
+    admitted: Admitted,
+}
+
+impl PromptAccess {
+    fn organisation(&self) -> &TenantId {
+        &self.tenant
+    }
+
+    /// Who the audit log records the change as: the account, or the token.
+    fn author(&self) -> Author<'_> {
+        match &self.admitted {
+            Admitted::Session(acting) => Author::Account(acting.audit_actor()),
+            Admitted::Deleting(user) => Author::Account(Actor::User(user)),
+            Admitted::Token(grant) => Author::Token(grant),
+        }
+    }
+}
+
+/// The token on the request, when it presents `Authorization`, as the organisation's own with `scope`.
+async fn prompt_token(
+    parts: &mut Parts,
+    state: &AppState,
+    scope: Scope,
+    purpose: &str,
+) -> Result<Option<PromptAccess>, ApiError> {
+    if !parts.headers.contains_key(header::AUTHORIZATION) {
+        return Ok(None);
+    }
+    let TenantSite(tenant) = TenantSite::from_request_parts(parts, state).await?;
+    let grant = token_with(state, &tenant, &parts.headers, scope, purpose).await?;
+    Ok(Some(PromptAccess {
+        tenant,
+        admitted: Admitted::Token(grant),
+    }))
+}
+
+/// Whoever may list prompts and hear them: a session in the prompts section, or a token with `prompts:read`.
+pub struct ReadingPrompts(pub PromptAccess);
+
+impl FromRequestParts<AppState> for ReadingPrompts {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        if let Some(access) = prompt_token(parts, state, Scope::PromptsRead, "read prompts").await?
+        {
+            return Ok(Self(access));
+        }
+        let acting = Acting::<section::Prompts>::from_request_parts(parts, state).await?;
+        Ok(Self(PromptAccess {
+            tenant: acting.organisation().clone(),
+            admitted: Admitted::Session(acting),
+        }))
+    }
+}
+
+/// Whoever may add a prompt or replace one's audio: a session in the prompts section, or a token with
+/// `prompts:write`.
+pub struct WritingPrompts(pub PromptAccess);
+
+impl FromRequestParts<AppState> for WritingPrompts {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        if let Some(access) =
+            prompt_token(parts, state, Scope::PromptsWrite, "change prompts").await?
+        {
+            return Ok(Self(access));
+        }
+        let acting = Acting::<section::Prompts>::from_request_parts(parts, state).await?;
+        Ok(Self(PromptAccess {
+            tenant: acting.organisation().clone(),
+            admitted: Admitted::Session(acting),
+        }))
+    }
+}
+
+/// Whoever may delete a prompt: the organisation's own user in the prompts section, or a token with
+/// `prompts:write`.
+pub struct DeletingPrompts(pub PromptAccess);
+
+impl FromRequestParts<AppState> for DeletingPrompts {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        if let Some(access) =
+            prompt_token(parts, state, Scope::PromptsWrite, "delete prompts").await?
+        {
+            return Ok(Self(access));
+        }
+        let Destroying(user, _) =
+            Destroying::<section::Prompts>::from_request_parts(parts, state).await?;
+        Ok(Self(PromptAccess {
+            tenant: user.tenant_id.clone(),
+            admitted: Admitted::Deleting(user),
+        }))
+    }
+}
 
 /// Content types a WAV upload may arrive with.
 const WAV_TYPES: [&str; 4] = ["audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave"];
@@ -60,11 +178,22 @@ pub(crate) fn require_wav(headers: &HeaderMap) -> ApiResult<()> {
 
 pub async fn list(
     State(state): State<AppState>,
-    acting: Acting<section::Prompts>,
+    ReadingPrompts(access): ReadingPrompts,
 ) -> ApiResult<Json<Vec<Prompt>>> {
     Ok(Json(
-        prompts::list(&state.database, acting.organisation()).await?,
+        prompts::list(&state.database, access.organisation()).await?,
     ))
+}
+
+/// `GET /operator/organisations/{id}/prompts`: an organisation's prompts, for the operator.
+pub async fn operator_list(
+    State(state): State<AppState>,
+    CurrentOperator(_operator): CurrentOperator,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Vec<Prompt>>> {
+    let tenant = organisation_id(&id)?;
+    tenants::get(&state.database, &tenant).await?;
+    Ok(Json(prompts::list(&state.database, &tenant).await?))
 }
 
 #[derive(Deserialize)]
@@ -75,20 +204,55 @@ pub struct Upload {
 
 pub async fn create(
     State(state): State<AppState>,
-    acting: Acting<section::Prompts>,
+    WritingPrompts(access): WritingPrompts,
     Query(upload): Query<Upload>,
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<(StatusCode, Json<Prompt>)> {
-    require_wav(&headers)?;
-    let created = prompts::create(
-        &state.database,
-        acting.audit_actor(),
-        acting.organisation(),
-        &upload.name,
+    add(
+        &state,
+        access.author(),
+        access.organisation(),
+        &upload,
+        &headers,
         &body,
     )
-    .await?;
+    .await
+}
+
+/// `POST /operator/organisations/{id}/prompts?name=`: add a prompt to an organisation, as the operator.
+pub async fn operator_create(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    Path(id): Path<String>,
+    Query(upload): Query<Upload>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<(StatusCode, Json<Prompt>)> {
+    let tenant = organisation_id(&id)?;
+    tenants::get(&state.database, &tenant).await?;
+    add(
+        &state,
+        Author::Account(Actor::Operator(&operator)),
+        &tenant,
+        &upload,
+        &headers,
+        &body,
+    )
+    .await
+}
+
+/// The one upload, whoever makes it.
+async fn add(
+    state: &AppState,
+    by: Author<'_>,
+    tenant: &TenantId,
+    upload: &Upload,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> ApiResult<(StatusCode, Json<Prompt>)> {
+    require_wav(headers)?;
+    let created = prompts::create(&state.database, by, tenant, &upload.name, body).await?;
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -198,18 +362,38 @@ pub(crate) fn caching(entity_tag: &str) -> ApiResult<[(HeaderName, HeaderValue);
 /// 304 reads only the stored hash, not the audio.
 pub async fn audio(
     State(state): State<AppState>,
-    acting: Acting<section::Prompts>,
+    ReadingPrompts(access): ReadingPrompts,
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let id = PromptId::from(id);
-    let entity_tag = prompts::audio_entity_tag(&state.database, acting.organisation(), &id).await?;
-    if client_has(&headers, &entity_tag) {
+    serve_audio(&state, access.organisation(), PromptId::from(id), &headers).await
+}
+
+/// `GET /operator/organisations/{id}/prompts/{prompt_id}/audio`: a prompt's WAV file, for the operator.
+pub async fn operator_audio(
+    State(state): State<AppState>,
+    CurrentOperator(_operator): CurrentOperator,
+    Path((id, prompt_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let tenant = organisation_id(&id)?;
+    tenants::get(&state.database, &tenant).await?;
+    serve_audio(&state, &tenant, PromptId::from(prompt_id), &headers).await
+}
+
+async fn serve_audio(
+    state: &AppState,
+    tenant: &TenantId,
+    id: PromptId,
+    headers: &HeaderMap,
+) -> ApiResult<Response> {
+    let entity_tag = prompts::audio_entity_tag(&state.database, tenant, &id).await?;
+    if client_has(headers, &entity_tag) {
         return Ok((StatusCode::NOT_MODIFIED, caching(&entity_tag)?).into_response());
     }
     // The audio comes with its own tag: audio replaced since the tag above was read is not served under
     // the tag of the audio before it.
-    let stored = prompts::audio(&state.database, acting.organisation(), &id).await?;
+    let stored = prompts::audio(&state.database, tenant, &id).await?;
     Ok((
         caching(&stored.entity_tag())?,
         [(header::CONTENT_TYPE, HeaderValue::from_static("audio/wav"))],
@@ -220,21 +404,54 @@ pub async fn audio(
 
 pub async fn replace_audio(
     State(state): State<AppState>,
-    acting: Acting<section::Prompts>,
+    WritingPrompts(access): WritingPrompts,
     Path(id): Path<String>,
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Json<Prompt>> {
-    require_wav(&headers)?;
+    replace(
+        &state,
+        access.author(),
+        access.organisation(),
+        &PromptId::from(id),
+        &headers,
+        &body,
+    )
+    .await
+}
+
+/// `PUT /operator/organisations/{id}/prompts/{prompt_id}/audio`: replace a prompt's audio, as the operator.
+pub async fn operator_replace_audio(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    Path((id, prompt_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Json<Prompt>> {
+    let tenant = organisation_id(&id)?;
+    tenants::get(&state.database, &tenant).await?;
+    replace(
+        &state,
+        Author::Account(Actor::Operator(&operator)),
+        &tenant,
+        &PromptId::from(prompt_id),
+        &headers,
+        &body,
+    )
+    .await
+}
+
+async fn replace(
+    state: &AppState,
+    by: Author<'_>,
+    tenant: &TenantId,
+    id: &PromptId,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> ApiResult<Json<Prompt>> {
+    require_wav(headers)?;
     Ok(Json(
-        prompts::replace_audio(
-            &state.database,
-            acting.audit_actor(),
-            acting.organisation(),
-            &PromptId::from(id),
-            &body,
-        )
-        .await?,
+        prompts::replace_audio(&state.database, by, tenant, id, body).await?,
     ))
 }
 
@@ -258,14 +475,32 @@ pub async fn update(
 
 pub async fn delete(
     State(state): State<AppState>,
-    Destroying(user, _): Destroying<section::Prompts>,
+    DeletingPrompts(access): DeletingPrompts,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     prompts::delete(
         &state.database,
-        Actor::User(&user),
-        &user.tenant_id,
+        access.author(),
+        access.organisation(),
         &PromptId::from(id),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `DELETE /operator/organisations/{id}/prompts/{prompt_id}`: delete a prompt nothing uses, as the operator.
+pub async fn operator_delete(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    Path((id, prompt_id)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    let tenant = organisation_id(&id)?;
+    tenants::get(&state.database, &tenant).await?;
+    prompts::delete(
+        &state.database,
+        Actor::Operator(&operator),
+        &tenant,
+        &PromptId::from(prompt_id),
     )
     .await?;
     Ok(StatusCode::NO_CONTENT)

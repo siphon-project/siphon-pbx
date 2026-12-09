@@ -15,7 +15,7 @@ use siphon_pbx_flow::ids::PromptId;
 use siphon_pbx_flow::model::Reference;
 use tokio_postgres::GenericClient;
 
-use crate::audit::{self, Actor};
+use crate::audit::{self, Actor, Author};
 use crate::db::Database;
 use crate::error::{Error, Result, conflict_on_duplicate, is_foreign_key_violation};
 use crate::references::ensure_unused;
@@ -169,14 +169,14 @@ fn check_upload(upload: &[u8], origin: Origin) -> Result<StoredAudio> {
 /// Add a prompt from an uploaded WAV file, stored as 16-bit PCM.
 pub async fn create(
     database: &Database,
-    by: Actor<'_>,
+    by: impl Into<Author<'_>>,
     tenant: &TenantId,
     name: &str,
     upload: &[u8],
 ) -> Result<Prompt> {
     insert(
         database,
-        by,
+        by.into(),
         tenant,
         name,
         upload,
@@ -200,7 +200,7 @@ pub async fn create_generated(
 ) -> Result<Prompt> {
     insert(
         database,
-        by,
+        by.into(),
         tenant,
         name,
         audio,
@@ -212,7 +212,7 @@ pub async fn create_generated(
 
 async fn insert(
     database: &Database,
-    by: Actor<'_>,
+    by: Author<'_>,
     tenant: &TenantId,
     name: &str,
     upload: &[u8],
@@ -243,7 +243,8 @@ async fn insert(
             format!("a prompt named \u{201c}{name}\u{201d} already exists")
         }))?;
     let prompt = from_row(&row)?;
-    audit::record(&transaction, Some(tenant), by, action, &prompt.name).await?;
+    by.record(&transaction, tenant, action, &prompt.name)
+        .await?;
     transaction.commit().await?;
     Ok(prompt)
 }
@@ -408,14 +409,14 @@ pub async fn update(
 /// and name, so whatever plays it plays the new audio; an upload that is refused changes nothing.
 pub async fn replace_audio(
     database: &Database,
-    by: Actor<'_>,
+    by: impl Into<Author<'_>>,
     tenant: &TenantId,
     id: &PromptId,
     upload: &[u8],
 ) -> Result<Prompt> {
     replace(
         database,
-        by,
+        by.into(),
         tenant,
         id,
         upload,
@@ -436,7 +437,7 @@ pub async fn replace_audio_generated(
 ) -> Result<Prompt> {
     replace(
         database,
-        by,
+        by.into(),
         tenant,
         id,
         audio,
@@ -448,7 +449,7 @@ pub async fn replace_audio_generated(
 
 async fn replace(
     database: &Database,
-    by: Actor<'_>,
+    by: Author<'_>,
     tenant: &TenantId,
     id: &PromptId,
     upload: &[u8],
@@ -477,7 +478,8 @@ async fn replace(
         .await?
         .ok_or(Error::NotFound("prompt"))?;
     let prompt = from_row(&row)?;
-    audit::record(&transaction, Some(tenant), by, action, &prompt.name).await?;
+    by.record(&transaction, tenant, action, &prompt.name)
+        .await?;
     transaction.commit().await?;
     Ok(prompt)
 }
@@ -485,7 +487,7 @@ async fn replace(
 /// Delete a prompt nothing uses.
 pub async fn delete(
     database: &Database,
-    by: Actor<'_>,
+    by: impl Into<Author<'_>>,
     tenant: &TenantId,
     id: &PromptId,
 ) -> Result<()> {
@@ -510,7 +512,9 @@ pub async fn delete(
         })?
         .ok_or(Error::NotFound("prompt"))?
         .get(0);
-    audit::record(&transaction, Some(tenant), by, "prompt.deleted", &name).await?;
+    by.into()
+        .record(&transaction, tenant, "prompt.deleted", &name)
+        .await?;
     transaction.commit().await?;
     Ok(())
 }
