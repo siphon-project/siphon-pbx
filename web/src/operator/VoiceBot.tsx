@@ -26,7 +26,13 @@ import { Icon } from "../components/Icon";
 import { Confirm } from "../components/Modal";
 import { Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
-import { endpointHost, instanceDomainProblem, prepareUrlProblem } from "../voiceBot";
+import {
+  endpointHost,
+  instanceDomainProblem,
+  instanceNetworkList,
+  instanceNetworkProblem,
+  prepareUrlProblem,
+} from "../voiceBot";
 import { audioProblems, changedCount } from "../voiceBotAudio";
 import { prepareUpload } from "../audio";
 import { duration } from "../format";
@@ -136,6 +142,7 @@ function VoiceBotForm({
   const [audio, setAudio] = useState<VoiceBotAudio>(stored?.audio ?? {});
   const [prepareUrl, setPrepareUrl] = useState(stored?.prepare_url ?? "");
   const [instanceDomain, setInstanceDomain] = useState(stored?.instance_domain ?? "");
+  const [instanceNetwork, setInstanceNetwork] = useState((stored?.instance_network ?? []).join("\n"));
   const [audioCatalogue, setAudioCatalogue] = useState<AudioSettingDescription[] | null>(null);
   const [tab, setTab] = useState<VoiceBotTab>("general");
   useEffect(() => {
@@ -167,7 +174,7 @@ function VoiceBotForm({
   const host = endpointHost(endpoint);
   const problem =
     deploymentVoiceBotProblem(
-      { name, endpoint, secret, prepareUrl, instanceDomain, record },
+      { name, endpoint, secret, prepareUrl, instanceDomain, instanceNetwork, record },
       stored?.has_secret ?? false,
       stored?.recording_notice !== undefined,
     ) ??
@@ -191,6 +198,7 @@ function VoiceBotForm({
         // Sent either way: a blank clears a stored one and the same value is no change.
         prepare_url: prepareUrl.trim(),
         instance_domain: instanceDomain.trim(),
+        instance_network: instanceNetworkList(instanceNetwork),
       };
       const bot = await api.operator.voiceBot.set(settings);
       setSecret("");
@@ -279,8 +287,10 @@ function VoiceBotForm({
       <PrepareFields
         prepareUrl={prepareUrl}
         instanceDomain={instanceDomain}
+        instanceNetwork={instanceNetwork}
         onPrepareUrl={setPrepareUrl}
         onInstanceDomain={setInstanceDomain}
+        onInstanceNetwork={setInstanceNetwork}
       />
       <NewOrganisationsSetting checked={startsNewOrganisations} onChange={setStartsNewOrganisations} />
       <RecordingSetting
@@ -501,6 +511,7 @@ export function deploymentVoiceBotProblem(
     secret: string;
     prepareUrl?: string;
     instanceDomain?: string;
+    instanceNetwork?: string;
     record?: boolean;
   },
   storedHasSecret: boolean,
@@ -510,5 +521,9 @@ export function deploymentVoiceBotProblem(
   if (endpointHost(form.endpoint) === null) return "Give the address it is reached at.";
   if (!storedHasSecret && form.secret.trim() === "") return "Give it a secret.";
   if (form.record && !storedHasNotice) return "Upload the recording notice first.";
-  return prepareUrlProblem(form.prepareUrl ?? "") ?? instanceDomainProblem(form.instanceDomain ?? "");
+  return (
+    prepareUrlProblem(form.prepareUrl ?? "") ??
+    instanceDomainProblem(form.instanceDomain ?? "") ??
+    instanceNetworkProblem(form.instanceNetwork ?? "")
+  );
 }

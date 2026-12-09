@@ -1547,6 +1547,9 @@ export interface VoiceBot {
   /** The DNS suffix under which the bot may name the instance that takes the media connection. Absent when
    *  it may not, and always for a bot this PBX runs. */
   instance_domain?: string;
+  /** The networks (CIDRs) inside which the bot may name that instance by IP address. Absent when it may
+   *  not, and always for a bot this PBX runs. */
+  instance_network?: string[];
   created_at: string;
   updated_at: string;
 }
@@ -1693,6 +1696,9 @@ export interface VoiceBotSettings {
   /** The DNS suffix under which the bot may name the instance that takes the media connection. Left out keeps
    *  the stored one and an empty string clears it. Refused on a bot this PBX runs. */
   instance_domain?: string;
+  /** One to eight CIDRs, each inside a private network the deployment names. Left out keeps the stored list
+   *  and `[]` clears it. Refused on a bot this PBX runs. */
+  instance_network?: string[];
 }
 
 /**
@@ -1845,6 +1851,8 @@ export interface DeploymentVoiceBot {
   prepare_url?: string;
   /** The DNS suffix under which the bot may name the instance that takes the media connection. */
   instance_domain?: string;
+  /** The networks (CIDRs) inside which the bot may name that instance by IP address. */
+  instance_network?: string[];
   created_at: string;
   updated_at: string;
 }
@@ -1964,6 +1972,8 @@ export interface DeploymentVoiceBotSettings {
   prepare_url?: string;
   /** Left out keeps the stored domain; an empty string clears it. */
   instance_domain?: string;
+  /** Left out keeps the stored list; `[]` clears it. */
+  instance_network?: string[];
 }
 
 /** The organisation's transcriber as it is read back: whether it has a secret, never the secret.

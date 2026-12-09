@@ -118,6 +118,10 @@ describe("the operator's prepare settings", () => {
       "https://",
     );
     expect(deploymentVoiceBotProblem({ ...form, instanceDomain: "*.example.com" }, true)).toContain("wildcard");
+    expect(deploymentVoiceBotProblem({ ...form, instanceNetwork: "10.0.0.0/24, fd00::/8" }, true)).toBeNull();
+    expect(deploymentVoiceBotProblem({ ...form, instanceNetwork: "bots.example.com" }, true)).toContain(
+      "is not a network",
+    );
   });
 });
 

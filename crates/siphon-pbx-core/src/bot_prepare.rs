@@ -245,6 +245,7 @@ mod tests {
             hosted: false,
             prepare_url: Some(url.to_owned()),
             instance_domain: None,
+            instance_network: crate::voice_bots::InstanceNetwork::default(),
             secret: secret.map(BotSecret::new),
         }
     }

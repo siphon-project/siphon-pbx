@@ -45,6 +45,8 @@ pub struct OperatorVoiceBotSettings {
     pub prepare_url: Option<String>,
     #[serde(default)]
     pub instance_domain: Option<String>,
+    #[serde(default)]
+    pub instance_network: Option<Vec<String>>,
 }
 
 impl From<OperatorVoiceBotSettings> for VoiceBotSettings {
@@ -64,6 +66,7 @@ impl From<OperatorVoiceBotSettings> for VoiceBotSettings {
             audio: body.audio,
             prepare_url: body.prepare_url,
             instance_domain: body.instance_domain,
+            instance_network: body.instance_network,
         }
     }
 }

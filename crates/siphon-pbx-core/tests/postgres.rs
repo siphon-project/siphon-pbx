@@ -361,6 +361,7 @@ fn endpoint_bot(
         audio: None,
         prepare_url: None,
         instance_domain: None,
+        instance_network: None,
     }
 }
 
@@ -1839,7 +1840,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
             108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
             125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141,
-            142, 143, 144, 145, 146,
+            142, 143, 144, 145, 146, 147,
         ]
     );
     drop(connection);
@@ -3912,7 +3913,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
                 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123,
                 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
-                140, 141, 142, 143, 144, 145, 146,
+                140, 141, 142, 143, 144, 145, 146, 147,
             ]
         );
     }
@@ -21230,6 +21231,7 @@ fn hosted_bot(
         audio: None,
         prepare_url: None,
         instance_domain: None,
+        instance_network: None,
     }
 }
 
@@ -25984,6 +25986,7 @@ fn deployment_bot(
         audio: None,
         prepare_url: None,
         instance_domain: None,
+        instance_network: None,
     }
 }
 
@@ -27590,6 +27593,130 @@ async fn voice_bot_apply_sets_the_prepare_keys_once_keeps_them_when_left_out_and
         ]
     );
     let _ = std::fs::remove_dir_all(&directory);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn voice_bot_apply_sets_the_instance_network_keeps_it_when_left_out_and_clears_it_when_empty()
+{
+    use siphon_pbx_core::deployment_voice_bot;
+    use siphon_pbx_core::voice_bot_apply::{self, Mode};
+    use siphon_pbx_core::voice_bots::PrivateNetworks;
+
+    let (test, _, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    let directory = voice_bot_directory(
+        "instance-network",
+        "ws://127.0.0.1:9001/stream",
+        "the-operators-bot-secret",
+    );
+    let file = directory.join(voice_bot_apply::VOICE_BOT_FILE);
+    let base = "name: Receptionist\nendpoint: ws://127.0.0.1:9001/stream\nsecret_file: secret\n";
+    let private = PrivateNetworks::parse(&["10.0.0.0/8"]).expect("private networks");
+    let mut applied = Vec::new();
+    for text in [
+        format!("{base}instance_network: [10.1.0.0/16, 10.2.3.0/24]\n"),
+        format!("{base}instance_network: [10.1.0.0/16, 10.2.3.0/24]\n"),
+        base.to_owned(),
+        format!("{base}instance_network: []\n"),
+        format!("{base}instance_network: []\n"),
+    ] {
+        std::fs::write(&file, text).expect("voice-bot.yaml");
+        let prepared = voice_bot_apply::prepare(&directory, &private).expect("prepared");
+        let result =
+            voice_bot_apply::apply(database, &operator, Some(&key), &prepared, Mode::Write)
+                .await
+                .expect("applied");
+        let stored = deployment_voice_bot::get(database)
+            .await
+            .expect("read")
+            .expect("set");
+        applied.push((result.changed, stored.instance_network));
+    }
+    let networks = || vec!["10.1.0.0/16".to_owned(), "10.2.3.0/24".to_owned()];
+    assert_eq!(
+        applied,
+        [
+            (
+                vec!["name", "endpoint", "secret", "instance_network"],
+                networks()
+            ),
+            (vec![], networks()),
+            (vec![], networks()),
+            (vec!["instance_network"], vec![]),
+            (vec![], vec![]),
+        ]
+    );
+    // The control for the refusal: the same key outside the private networks is refused, naming the key.
+    std::fs::write(&file, format!("{base}instance_network: [192.0.2.0/24]\n")).expect("yaml");
+    let refused = voice_bot_apply::prepare(&directory, &private).expect_err("refused");
+    assert!(
+        refused.to_string().contains("instance_network"),
+        "{refused}"
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_voice_bots_instance_network_is_stored_as_cidrs_and_read_back_for_the_prepare_settings() {
+    use siphon_pbx_core::voice_bots::{self, PrivateNetworks};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let private = PrivateNetworks::parse(&["10.0.0.0/8", "fd00::/8"]).expect("private networks");
+    let key = MasterKey::new([0x5a; 32]);
+    let administrator = the_administrator(&test, &tenant).await;
+    let bot = voice_bots::create(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        Some(&key),
+        false,
+        &private,
+        &siphon_pbx_core::voice_bots::VoiceBotSettings {
+            instance_network: Some(vec!["10.1.2.0/24".to_owned(), "fd00:1::/64".to_owned()]),
+            ..endpoint_bot(
+                "Balanced",
+                "wss://bot.example.com/stream",
+                Some("a-long-enough-secret"),
+            )
+        },
+    )
+    .await
+    .expect("created");
+    assert_eq!(bot.instance_network, ["10.1.2.0/24", "fd00:1::/64"]);
+    let settings = voice_bots::prepare_settings(database, Some(&key), &tenant, &bot.id)
+        .await
+        .expect("read")
+        .expect("settings");
+    assert!(
+        settings
+            .instance_network
+            .contains("10.1.2.9".parse().expect("address"))
+    );
+    assert!(
+        settings
+            .instance_network
+            .contains("fd00:1::9".parse().expect("address"))
+    );
+    assert!(
+        !settings
+            .instance_network
+            .contains("10.1.3.9".parse().expect("address"))
+    );
+    // The column refuses more than eight entries on its own, whatever the code above it checks.
+    let connection = database.get().await.expect("connection");
+    let nine: Vec<String> = (0..9).map(|index| format!("10.{index}.0.0/16")).collect();
+    let refused = connection
+        .execute(
+            "UPDATE voice_bots SET instance_network = $1::text[]::cidr[] WHERE id = $2::text::uuid",
+            &[&nine, &bot.id.as_str()],
+        )
+        .await;
+    assert!(refused.is_err(), "nine networks were stored");
     test.finish().await.expect("cleanup");
 }
 
@@ -42879,7 +43006,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
         vec![
             105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
             122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138,
-            139, 140, 141, 142, 143, 144, 145, 146,
+            139, 140, 141, 142, 143, 144, 145, 146, 147,
         ]
     );
     drop(connection);
@@ -43282,7 +43409,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
         vec![
             106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
             123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
-            140, 141, 142, 143, 144, 145, 146
+            140, 141, 142, 143, 144, 145, 146, 147
         ]
     );
     assert_eq!(report.schema_version, latest_version());

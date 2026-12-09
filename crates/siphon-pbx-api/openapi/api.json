@@ -11256,6 +11256,13 @@
           "updated_at": {
             "type": "string",
             "format": "date-time"
+          },
+          "instance_network": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "CIDRs inside which the bot may name the instance that takes the media connection by IP address; each lies inside a private network the deployment names. Absent when none."
           }
         },
         "required": [
@@ -11550,6 +11557,16 @@
               "string",
               "null"
             ]
+          },
+          "instance_network": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "One to eight CIDRs, IPv4 or IPv6, each wholly inside a private network the deployment names (else 422). Left out keeps the stored list; an empty list clears it."
           }
         },
         "required": [
@@ -12343,6 +12360,13 @@
           "updated_at": {
             "type": "string",
             "format": "date-time"
+          },
+          "instance_network": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "CIDRs inside which the bot may name the instance that takes the media connection by IP address; each lies inside a private network the deployment names. Absent when none."
           }
         },
         "required": [
@@ -12434,6 +12458,16 @@
               "null"
             ],
             "description": "Empty clears it."
+          },
+          "instance_network": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "One to eight CIDRs, IPv4 or IPv6, each wholly inside a private network the deployment names (else 422). Left out keeps the stored list; an empty list clears it."
           }
         },
         "required": [
