@@ -248,6 +248,9 @@ pub struct AppState {
     /// The deployment as a Microsoft Teams Direct Routing SBC, which is what makes the gateway route serve
     /// Microsoft's proxies as the `teams` group. Off unless an SBC FQDN is configured.
     pub teams: Arc<siphon_pbx_core::config::TeamsConfig>,
+    /// The deployment as an Arnacon app endpoint: the domain the app listener is served under. Off unless a
+    /// domain is configured. Calls are not routed by it yet; it enables the line bindings.
+    pub arnacon: Arc<siphon_pbx_core::arnacon_config::ArnaconConfig>,
     /// The node this process runs as. `/internal/registrants` serves its siphon-sip the trunks this node
     /// owns and nothing else.
     pub node: siphon_pbx_core::instances::NodeId,
@@ -629,6 +632,8 @@ pub fn router(state: AppState) -> Router {
         // An organisation's Microsoft Teams subdomain: it is `<label>.<base>` to Teams. The operator's alone,
         // because the name has to be in DNS and in the SBC certificate. Refused where it could do nothing.
         .route("/operator/teams", get(routes::teams::operator_status))
+        // Whether this deployment is an Arnacon app endpoint, and the domain it is served under.
+        .route("/operator/arnacon", get(routes::arnacon::operator_status))
         .route(
             "/operator/organisations/{id}/teams-label",
             put(routes::teams::set_label).delete(routes::teams::clear_label),
@@ -1217,6 +1222,13 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/teams/lines/{number}",
             put(routes::teams::bind).delete(routes::teams::unbind),
+        )
+        // The organisation's Arnacon connection, and which of its extensions an app identity calls as. Its
+        // administrator's. Calls are not wired to these bindings yet.
+        .route("/arnacon", get(routes::arnacon::connection))
+        .route(
+            "/arnacon/lines/{number}",
+            put(routes::arnacon::bind).delete(routes::arnacon::unbind),
         )
         .route(
             "/trunks",

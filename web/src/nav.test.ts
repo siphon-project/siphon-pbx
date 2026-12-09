@@ -46,7 +46,7 @@ describe("what the app offers", () => {
       ["feature_codes", ["/feature-codes"]],
       ["trunks", ["/trunks"]],
       ["settings", ["/settings"]],
-      ["integrations", ["/teams"]],
+      ["integrations", ["/teams", "/arnacon"]],
       ["data_sharing", ["/ai-providers", "/voice-bots", "/announcement-endpoints", "/transcription", "/translator", "/recording-delivery", "/cdr-delivery"]],
       // These two widen pages a member already has: no page of their own.
       ["mailboxes", []],

@@ -50,6 +50,7 @@ export function Extensions() {
   const [registrations, setRegistrations] = useState<Map<string, ExtensionRegistration>>(new Map());
   const [imsLines, setImsLines] = useState<Map<string, ImsLineRegistrations>>(new Map());
   const [teamsNumbers, setTeamsNumbers] = useState<Map<string, string>>(new Map());
+  const [arnaconIdentities, setArnaconIdentities] = useState<Map<string, string>>(new Map());
   const [filter, setFilter] = useState("");
   const [users, setUsers] = useState<OrganisationUser[]>([]);
 
@@ -192,6 +193,16 @@ export function Extensions() {
     if (!mayReadTeams) return;
     api.teams.get().then(
       (connection) => setTeamsNumbers(new Map(connection.lines.map((line) => [line.extension, line.number]))),
+      () => {},
+    );
+  }, [mayReadTeams]);
+
+  // Which extensions an Arnacon app identity calls as. Bound on the Arnacon page, the integrations section's
+  // like Teams: without it the page does not ask, and a failed read is ignored.
+  useEffect(() => {
+    if (!mayReadTeams) return;
+    api.arnacon.get().then(
+      (connection) => setArnaconIdentities(new Map(connection.lines.map((line) => [line.extension, line.identity]))),
       () => {},
     );
   }, [mayReadTeams]);
@@ -343,6 +354,15 @@ export function Extensions() {
                             Teams
                           </span>
                         ) : null}
+                        {arnaconIdentities.has(extension.number) ? (
+                          <span
+                            className="pill idle"
+                            style={{ marginLeft: 8 }}
+                            title={`Bound to the Arnacon app identity ${arnaconIdentities.get(extension.number)}`}
+                          >
+                            Arnacon
+                          </span>
+                        ) : null}
                       </td>
                       <td className="mono muted">{extension.number}</td>
                       <td>
@@ -437,6 +457,7 @@ export function Extensions() {
           registration={registrations.get(detail.number)}
           ims={imsLines.get(detail.number)}
           teamsNumber={teamsNumbers.get(detail.number)}
+          arnaconIdentity={arnaconIdentities.get(detail.number)}
           onProvision={() => void provision(detail)}
           onAddMailbox={() => void addMailbox(detail)}
           onRemoveMailbox={() => setUnmailing(detail)}
@@ -500,6 +521,7 @@ function ExtensionDetail({
   registration,
   ims,
   teamsNumber,
+  arnaconIdentity,
   onProvision,
   onAddMailbox,
   onRemoveMailbox,
@@ -530,6 +552,8 @@ function ExtensionDetail({
   ims: ImsLineRegistrations | undefined;
   /** The Teams user's number, when the extension rings one. */
   teamsNumber?: string;
+  /** The Arnacon app identity the extension is bound to, when it is. */
+  arnaconIdentity?: string;
   onProvision: () => void;
   onAddMailbox: () => void;
   onRemoveMailbox: () => void;
@@ -701,6 +725,8 @@ function ExtensionDetail({
 
         {teamsNumber ? <TeamsBinding number={teamsNumber} /> : null}
 
+        {arnaconIdentity ? <ArnaconBinding identity={arnaconIdentity} /> : null}
+
         <div className="stack-tight">
           <span className="section-title">Registration</span>
           {contacts.length > 0 ? (
@@ -764,6 +790,23 @@ export function TeamsBinding({ number }: { number: string }) {
       <span className="hint">
         It rings this Teams user in Teams only: a phone registered to it is not rung. Calls the user places from
         Teams leave as this extension's. Change it on the <Link to="/teams">Microsoft Teams</Link> page.
+      </span>
+    </div>
+  );
+}
+
+/** An extension bound to an Arnacon app identity. Calls are not wired to it yet. */
+export function ArnaconBinding({ identity }: { identity: string }) {
+  return (
+    <div className="stack-tight">
+      <span className="section-title">Arnacon</span>
+      <span className="row" style={{ gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+        <span className="pill idle">Arnacon</span>
+        <span className="mono">{identity}</span>
+      </span>
+      <span className="hint">
+        This app identity is bound to the extension; calls from the app are not routed yet. Change it on the{" "}
+        <Link to="/arnacon">Arnacon</Link> page.
       </span>
     </div>
   );

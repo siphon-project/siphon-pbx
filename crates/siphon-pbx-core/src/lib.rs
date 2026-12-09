@@ -15,6 +15,8 @@ pub mod announcement_endpoint_apply;
 pub mod announcement_endpoints;
 pub mod api_tokens;
 pub mod apply_directory;
+pub mod arnacon;
+pub mod arnacon_config;
 pub mod audit;
 pub mod base64_standard;
 pub mod base64url;

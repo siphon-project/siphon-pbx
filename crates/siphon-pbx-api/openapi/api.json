@@ -309,6 +309,44 @@
         }
       }
     },
+    "/operator/arnacon": {
+      "get": {
+        "summary": "Whether this deployment is an Arnacon app endpoint",
+        "tags": [
+          "operator"
+        ],
+        "operationId": "get_operator_arnacon",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:read"
+            ]
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ArnaconDeployment"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "description": "Enabled when SIPHON_PBX_ARNACON_DOMAIN names the SIP domain of the app listener. Calls from the app are not wired yet: enabling it only lets an organisation bind app identities to its extensions."
+      }
+    },
     "/operator/dialling-plans": {
       "get": {
         "summary": "The dialling conventions of each country",
@@ -8913,6 +8951,25 @@
           "id",
           "network",
           "note"
+        ],
+        "additionalProperties": false
+      },
+      "ArnaconDeployment": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "domain": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "domain",
+          "enabled"
         ],
         "additionalProperties": false
       },

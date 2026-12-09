@@ -117,6 +117,7 @@ const NAVIGATION: NavSection[] = [
     entries: [
       { to: "/trunks", label: "Trunks", icon: "server", needs: "trunks" },
       { to: "/teams", label: "Microsoft Teams", icon: "speech", needs: "integrations" },
+      { to: "/arnacon", label: "Arnacon", icon: "mobile", needs: "integrations" },
       { to: "/ai-providers", label: "AI providers", icon: "braces", needs: "data_sharing" },
       { to: "/voice-bots", label: "Voice bots", icon: "bot", needs: "data_sharing" },
       { to: "/announcement-endpoints", label: "Announcement endpoints", icon: "speaker", needs: "data_sharing" },

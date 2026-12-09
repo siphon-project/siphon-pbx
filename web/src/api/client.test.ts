@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError, api, whenUnauthorized } from "./client";
 import templateFixture from "./default-flow-template.fixture.json";
 import iceServersFixture from "./ice-servers.fixture.json";
+import arnaconFixture from "./arnacon.fixture.json";
 import teamsFixture from "./teams.fixture.json";
 import originsFixture from "./websocket-origins.fixture.json";
 import type { Prompt } from "./types";
@@ -121,6 +122,42 @@ describe("the permission groups API", () => {
       "PUT /api/v1/permission-groups/g1",
     ]);
     expect(fetch.mock.calls[1]?.[1].body).toBe(JSON.stringify({ members: ["u1"] }));
+  });
+});
+
+describe("the Arnacon API", () => {
+  it("reads the connection the server emits, binds with the identity as the body and unbinds with a DELETE", async () => {
+    // What the Rust server answered in its own test (crates/siphon-pbx-api/tests/api.rs), byte for byte.
+    const fetch = vi.fn<(url: string, init: RequestInit) => Promise<Response>>(async (url, init) =>
+      init.method === "DELETE"
+        ? new Response(null, { status: 204 })
+        : new Response(
+            JSON.stringify(url.endsWith("/lines/201") ? arnaconFixture.organisation.lines[0] : arnaconFixture.organisation),
+            { status: 200 },
+          ),
+    );
+    vi.stubGlobal("fetch", fetch);
+
+    const connection = await api.arnacon.get();
+    expect(connection.domain).toBe("apps.example.com");
+    expect(connection.lines.map((line) => line.extension)).toEqual(["201", "202"]);
+    await expect(api.arnacon.bind("201", "alice.example.global")).resolves.toEqual({
+      extension: "201",
+      identity: "alice.example.global",
+    });
+    expect(fetch).toHaveBeenLastCalledWith("/api/v1/arnacon/lines/201", {
+      method: "PUT",
+      headers: { "X-Requested-With": "siphon-pbx", "Content-Type": "application/json" },
+      body: JSON.stringify({ identity: "alice.example.global" }),
+      credentials: "same-origin",
+    });
+    await api.arnacon.unbind("201");
+    expect(fetch).toHaveBeenLastCalledWith("/api/v1/arnacon/lines/201", {
+      method: "DELETE",
+      headers: { "X-Requested-With": "siphon-pbx" },
+      body: undefined,
+      credentials: "same-origin",
+    });
   });
 });
 

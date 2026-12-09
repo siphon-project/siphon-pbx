@@ -22,6 +22,8 @@ import type {
   TransferSettingsView,
   AddressRules,
   AddressStatus,
+  ArnaconConnection,
+  ArnaconLine,
   WrittenWildcard,
   AiModel,
   AiModelSettings,
@@ -882,6 +884,16 @@ export const api = {
     /** Say where the extension forwards its calls. A member may for an extension they hold. */
     setForwarding: (number: string, forwarding: CallForwarding) =>
       put<Extension>(`/extensions/${segment(number)}/forwarding`, forwarding),
+  },
+
+  /** The organisation's Arnacon connection and the extensions an app identity calls as. Binding is refused
+   *  (409) on a deployment with no app domain (`arnacon_not_enabled`) and for an identity another extension
+   *  holds, in any organisation (`arnacon_identity_taken`). */
+  arnacon: {
+    get: () => get<ArnaconConnection>("/arnacon"),
+    bind: (extension: string, identity: string) =>
+      put<ArnaconLine>(`/arnacon/lines/${segment(extension)}`, { identity }),
+    unbind: (extension: string) => remove(`/arnacon/lines/${segment(extension)}`),
   },
 
   /** The organisation's Microsoft Teams connection and the extensions that ring a Teams user. Binding is

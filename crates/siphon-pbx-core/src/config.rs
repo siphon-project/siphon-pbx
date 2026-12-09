@@ -300,6 +300,10 @@ pub struct Config {
     /// is named; nothing about a deployment without one changes.
     #[serde(default)]
     pub teams: TeamsConfig,
+    /// The deployment as an Arnacon app endpoint. Off, as it is by default, until a domain is named. Calls
+    /// are not routed by it yet: it only enables the line bindings.
+    #[serde(default)]
+    pub arnacon: crate::arnacon_config::ArnaconConfig,
     /// Where a remote announcement's endpoint may be, beyond the public internet. Both settings are the
     /// operator's alone: an organisation types the endpoint's address, so it cannot be the one to say
     /// which networks that address may reach.
@@ -1189,6 +1193,7 @@ impl Default for Config {
             cluster_address: None,
             cluster_network: Vec::new(),
             teams: TeamsConfig::default(),
+            arnacon: crate::arnacon_config::ArnaconConfig::default(),
             remote_announcements: RemoteAnnouncementsConfig::default(),
             second_factor: SecondFactorConfig::default(),
             security: SecurityConfig::default(),
@@ -1701,6 +1706,7 @@ impl Config {
         {
             config.teams.server_ca = Some(PathBuf::from(bundle.trim()));
         }
+        config.arnacon.apply_environment(&lookup);
         if let Some(proxies) = lookup(environment::TRUSTED_PROXIES)
             .as_deref()
             .and_then(listed)
@@ -1807,6 +1813,7 @@ impl Config {
             }
         }
         self.teams.check()?;
+        self.arnacon.check()?;
         self.xcap.check()?;
         self.check_single_organisation()?;
         self.redis.check()?;
@@ -1899,6 +1906,13 @@ impl Config {
                 "teams.sbc_fqdn",
                 environment::TEAMS_SBC_FQDN,
                 "Microsoft Teams Direct Routing needs a certificate and a subdomain for each organisation's hostname, and this mode gives the organisation none",
+            );
+        }
+        if self.arnacon.is_enabled() {
+            return refuse(
+                "arnacon.domain",
+                crate::arnacon_config::ARNACON_DOMAIN,
+                "the Arnacon app listener is a public endpoint of its own, and this mode serves its one organisation only through the embedding product's proxy",
             );
         }
         if self.proxy_dir.is_some() {
@@ -3571,6 +3585,69 @@ mod tests {
         // The positive control: the same file without the proxy directory is fine.
         let alone: Config = from_yaml("single_organisation: install-0042\n").expect("parses");
         assert!(alone.check().is_ok());
+    }
+
+    #[test]
+    fn arnacon_is_off_unless_a_domain_is_named() {
+        for variables in [
+            &[][..],
+            &[(crate::arnacon_config::ARNACON_DOMAIN, "")][..],
+            &[(crate::arnacon_config::ARNACON_DOMAIN, "   ")][..],
+        ] {
+            let config = Config::load(None, environment(variables)).expect("defaults");
+            assert!(!config.arnacon.is_enabled(), "{variables:?}");
+            assert_eq!(config.arnacon.domain(), None, "{variables:?}");
+        }
+        let config = Config::load(
+            None,
+            environment(&[(crate::arnacon_config::ARNACON_DOMAIN, " Apps.Example.COM ")]),
+        )
+        .expect("enabled");
+        assert!(config.arnacon.is_enabled());
+        assert_eq!(config.arnacon.domain().as_deref(), Some("apps.example.com"));
+    }
+
+    #[test]
+    fn an_arnacon_domain_that_is_not_a_host_is_refused_naming_its_variable() {
+        // The positive control: a host is accepted.
+        assert!(
+            Config::load(
+                None,
+                environment(&[(crate::arnacon_config::ARNACON_DOMAIN, "apps.example.com")])
+            )
+            .is_ok()
+        );
+        for refused in ["apps example.com", "apps.example.com:5060", "*.example.com"] {
+            let message = Config::load(
+                None,
+                environment(&[(crate::arnacon_config::ARNACON_DOMAIN, refused)]),
+            )
+            .expect_err(refused)
+            .to_string();
+            assert!(
+                message.contains(crate::arnacon_config::ARNACON_DOMAIN),
+                "{refused}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn single_organisation_mode_refuses_an_arnacon_domain_naming_the_key() {
+        let domain = (crate::arnacon_config::ARNACON_DOMAIN, "apps.example.com");
+        let mode = (environment::SINGLE_ORGANISATION, "install-0042");
+        assert!(Config::load(None, environment(&[domain])).is_ok());
+        assert!(Config::load(None, environment(&[mode])).is_ok());
+        let message = Config::load(None, environment(&[domain, mode]))
+            .expect_err("refused")
+            .to_string();
+        assert!(
+            message.contains(crate::arnacon_config::ARNACON_DOMAIN),
+            "{message}"
+        );
+        assert!(
+            message.contains(environment::SINGLE_ORGANISATION),
+            "{message}"
+        );
     }
 
     #[test]

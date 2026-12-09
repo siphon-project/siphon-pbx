@@ -1,0 +1,20 @@
+{
+  "operator": {
+    "domain": "apps.example.com",
+    "enabled": true
+  },
+  "organisation": {
+    "domain": "apps.example.com",
+    "enabled": true,
+    "lines": [
+      {
+        "extension": "201",
+        "identity": "alice.example.global"
+      },
+      {
+        "extension": "202",
+        "identity": "carol.example.global"
+      }
+    ]
+  }
+}

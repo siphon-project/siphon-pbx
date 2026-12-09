@@ -148,7 +148,7 @@ route tokens may use, `/api/v1/openapi.json`, `/internal/*`, voice sessions, pro
 organisation's own console and `/api/v1` routes.
 
 Refused at start, naming both the YAML key and the variable: `teams.sbc_fqdn` (`SIPHON_PBX_TEAMS_SBC_FQDN`, a
-certificate per organisation hostname), `proxy_dir` (`SIPHON_PBX_PROXY_DIR`), `caddy_storage`
+certificate per organisation hostname), `arnacon.domain` (`SIPHON_PBX_ARNACON_DOMAIN`, a public listener of its own), `proxy_dir` (`SIPHON_PBX_PROXY_DIR`), `caddy_storage`
 (`SIPHON_PBX_CADDY_STORAGE`) and `certificate_issuer` set to `internal` (`SIPHON_PBX_CERTIFICATE_ISSUER`), which are
 the TLS proxy layer's. A reference an organisation cannot carry (printable ASCII, bounded length) is refused too.
 Blank counts as unset, and unset leaves every host deciding its site as before.
@@ -954,6 +954,17 @@ A PEM bundle of the authorities Microsoft's proxies' certificates chain to, as s
 siphon-sip verifies every proxy it dials or probes; unset, those connections are encrypted but not
 authenticated.
 - Default: unset. Layers: teams. Read by: siphon-pbx and init-telephony. On change: siphon-sip re-render.
+
+## Arnacon
+
+### `SIPHON_PBX_ARNACON_DOMAIN`
+The SIP domain of the Arnacon app listener: the domain siphon-sip will route `sip:<identity>@<domain>` by, once
+calls are wired in. Setting it makes the deployment an Arnacon endpoint, so an organisation's administrator can
+bind its extensions to app identities (`/arnacon`), and the operator API reports it (`GET /operator/arnacon`).
+A host name or an address, written as siphon-sip is told to serve it. **Calls from the app are not routed yet:**
+today this switches the bindings on and nothing more, and siphon-sip's configuration is not rendered for it.
+Refused at start together with `SIPHON_PBX_SINGLE_ORGANISATION`.
+- Default: unset (off). Layers: base. Read by: siphon-pbx. On change: siphon-pbx restarts.
 
 ## IMS (ISC)
 
