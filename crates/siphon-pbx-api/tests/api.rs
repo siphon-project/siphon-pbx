@@ -15005,6 +15005,147 @@ async fn a_ready_callbacks_connect_must_be_inside_the_bots_instance_domain_on_a_
     assert_eq!(unknown_field.status, StatusCode::NOT_FOUND);
 }
 
+/// **A warm transfer's `connect` is checked exactly as a ready callback's is**, and only a warm transfer takes
+/// one. A name outside the bot's instance domain, one on a transport a bot address may not use and one for a
+/// bot with no instance domain are each `422 {reason}` with nothing delivered to the call; so is a `connect` on a
+/// cold transfer or a REFER. Beside each refusal the same request without it, and the allowed shape, are
+/// delivered to the call, which is what shows the refusal came from the `connect`.
+#[tokio::test]
+async fn a_warm_transfers_connect_is_checked_like_a_ready_callbacks_and_only_a_warm_one_takes_it() {
+    use siphon_pbx_core::voice_sessions::{TransferAnswer, VoiceReport};
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let secret = "the-assistants-own-secret";
+    let mut ids = Vec::new();
+    for (name, endpoint, domain) in [
+        (
+            "Balanced",
+            "wss://bots.example.com/stream",
+            Some("bots.example.com"),
+        ),
+        ("Plain", "wss://plain.example.com/stream", None),
+    ] {
+        let mut body = json!({ "name": name, "endpoint": endpoint, "secret": secret });
+        if let Some(domain) = domain {
+            body["instance_domain"] = json!(domain);
+        }
+        let bot = office.json("POST", "/api/v1/voice-bots", body).await;
+        assert_eq!(bot.status, StatusCode::OK, "{}", bot.body);
+        ids.push(bot.body["id"].as_str().expect("id").to_owned());
+    }
+    let (balanced, plain) = (ids[0].clone(), ids[1].clone());
+
+    // (token, bot, request, status, the connect the call is told when delivered, why)
+    let cases = [
+        (
+            "00000000000000d1",
+            &balanced,
+            json!({"destination": "support", "mode": "warm", "connect": "wss://a.bots.example.com/stream"}),
+            200,
+            Some("wss://a.bots.example.com/stream"),
+            "a subdomain, warm",
+        ),
+        (
+            "00000000000000d2",
+            &balanced,
+            json!({"destination": "support", "mode": "warm"}),
+            200,
+            None,
+            "warm with no connect, the control",
+        ),
+        (
+            "00000000000000d3",
+            &balanced,
+            json!({"destination": "support", "mode": "warm", "connect": "wss://evilbots.example.com/stream"}),
+            422,
+            None,
+            "a name that only ends the same",
+        ),
+        (
+            "00000000000000d4",
+            &balanced,
+            json!({"destination": "support", "mode": "warm", "connect": "ws://a.bots.example.com/stream"}),
+            422,
+            None,
+            "plain ws to a public name",
+        ),
+        (
+            "00000000000000d5",
+            &plain,
+            json!({"destination": "support", "mode": "warm", "connect": "wss://a.bots.example.com/stream"}),
+            422,
+            None,
+            "a bot with no instance domain",
+        ),
+        (
+            "00000000000000d6",
+            &balanced,
+            json!({"destination": "support", "mode": "cold", "connect": "wss://a.bots.example.com/stream"}),
+            422,
+            None,
+            "a connect inside the domain, on a cold transfer",
+        ),
+        (
+            "00000000000000d7",
+            &balanced,
+            json!({"destination": "support", "mode": "refer", "connect": "wss://a.bots.example.com/stream"}),
+            422,
+            None,
+            "a connect inside the domain, on a REFER",
+        ),
+        (
+            "00000000000000d8",
+            &balanced,
+            json!({"destination": "support", "mode": "cold"}),
+            200,
+            None,
+            "cold with no connect, the control",
+        ),
+    ];
+    for (token, bot, request, status, delivered, why) in cases {
+        let mut reports = open_a_session(&office, token, &office_id, bot);
+        let call = tokio::spawn(async move {
+            // The call's side: settle the one transfer it is handed, and report what it was told.
+            match tokio::time::timeout(std::time::Duration::from_millis(500), reports.recv()).await
+            {
+                Ok(Some(VoiceReport::Transfer(request))) => {
+                    let connect = request.connect.clone();
+                    request.reply.answer(TransferAnswer::Settled {
+                        verdict: siphon_pbx_flow::executor::TransferVerdict::Declined,
+                        reason: None,
+                    });
+                    Some(connect)
+                }
+                _ => None,
+            }
+        });
+        let reply = office
+            .session_request(
+                &format!("/voice/sessions/{token}/transfer"),
+                secret,
+                Some(request),
+                None,
+            )
+            .await;
+        let told = call.await.expect("the call's side");
+        assert_eq!(reply.status.as_u16(), status, "{why}: {}", reply.body);
+        if status == 200 {
+            assert_eq!(told, Some(delivered.map(str::to_owned)), "{why}");
+        } else {
+            assert!(
+                reply.body["reason"]
+                    .as_str()
+                    .is_some_and(|reason| !reason.is_empty()),
+                "{why}: {}",
+                reply.body
+            );
+            assert_eq!(told, None, "{why}: a refused connect reached the call");
+        }
+    }
+    test.finish().await.expect("cleanup");
+}
+
 /// A transfer the call stops answering for — it ended, or left the bot — is answered `failed` rather than
 /// left open until the route's own deadline.
 #[tokio::test]
@@ -28008,6 +28149,95 @@ async fn a_ready_callback_reaching_the_wrong_node_is_served_by_the_node_holding_
             connect: Some("wss://a.bots.example.com/stream".to_owned()),
             record: false
         }
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_warm_transfer_reaching_the_wrong_node_has_its_refused_connect_relayed_with_the_reason() {
+    // The same two nodes. The bot's transfer lands on node B; the call is on node A, which checks the `connect`
+    // against the bot's instance domain and refuses it `422 {reason}`, which node B hands back as it came.
+    use siphon_pbx_core::voice_sessions::{TransferAnswer, VoiceReport};
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let created = office
+        .json(
+            "POST",
+            "/api/v1/voice-bots",
+            json!({
+                "name": "Balanced", "endpoint": "wss://bots.example.com/stream",
+                "secret": "the-balanced-bots-secret", "instance_domain": "bots.example.com",
+            }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+    let bot = created.body["id"].as_str().expect("id").to_owned();
+
+    let node_a = office.as_a_node("node-a", 0, CLUSTER_NETWORK);
+    let port = listening(siphon_pbx_api::cluster_router(node_a.state.clone())).await;
+    let mut node_b = office.as_a_node("node-b", port, CLUSTER_NETWORK);
+    a_live_member(&test, "node-a", "127.0.0.1").await;
+    a_live_member(&test, "node-b", "127.0.0.1").await;
+
+    let token = node_a.state.voice_sessions.mint().expect("minted");
+    let token = token.as_str().to_owned();
+    let mut reports = open_a_session(&node_a, &token, &office_id, &bot);
+    let path = format!("/voice/sessions/{token}/transfer");
+
+    let refused = node_b
+        .session_request(
+            &path,
+            "the-balanced-bots-secret",
+            Some(json!({
+                "destination": "support", "mode": "warm",
+                "connect": "wss://evilbots.example.com/stream",
+            })),
+            None,
+        )
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    assert!(
+        refused.body["reason"].as_str().is_some(),
+        "{}",
+        refused.body
+    );
+    assert!(reports.try_recv().is_err());
+
+    // The positive control: an address inside the domain is handed to node A's call.
+    let call = tokio::spawn(async move {
+        match reports.recv().await {
+            Some(VoiceReport::Transfer(request)) => {
+                let connect = request.connect.clone();
+                request.reply.answer(TransferAnswer::Settled {
+                    verdict: siphon_pbx_flow::executor::TransferVerdict::Declined,
+                    reason: None,
+                });
+                connect
+            }
+            other => panic!("expected a transfer, got {other:?}"),
+        }
+    });
+    let accepted = node_b
+        .session_request(
+            &path,
+            "the-balanced-bots-secret",
+            Some(json!({
+                "destination": "support", "mode": "warm",
+                "connect": "wss://a.bots.example.com/stream",
+            })),
+            None,
+        )
+        .await;
+    assert_eq!(accepted.status, StatusCode::OK, "{}", accepted.body);
+    assert_eq!(
+        call.await.expect("the call's side"),
+        Some("wss://a.bots.example.com/stream".to_owned())
     );
     test.finish().await.expect("cleanup");
 }

@@ -28,6 +28,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A voice bot's warm transfer consults the bot instance that holds the caller.** Behind a load balancer with
+  several bot instances the consult was placed at the bot's configured address, so it landed on a random instance
+  and failed whenever the per-call state sat on another. The consult now goes to the instance the caller's session
+  was dialled on (the one a Prepare bot's ready callback named), on its own new token. The transfer request also
+  takes an optional `connect` for a warm transfer, checked against the bot's instance domain exactly like a ready
+  callback's: the consult is placed there, and a consult that is declined, unanswered or fails gives the caller
+  back to it. A `connect` outside the domain, or on a cold transfer or REFER, is `422 {reason}` and nothing is
+  placed.
 - **A warm transfer's consult leg is attributed to its organisation.** The consult's own SIP dialog was never
   claimed, unlike every other outgoing leg, so its packet capture read as belonging to no organisation and only
   the operator could open it. It is now claimed as the leg is created.

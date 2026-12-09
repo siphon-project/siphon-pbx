@@ -540,6 +540,10 @@ struct ActiveVoice {
     /// that did not go through reattaches, on the same session, and what the consult is placed with.
     bot: VoiceBotId,
     ws_uri: String,
+    /// The instance the caller's session was dialled on when a Prepare bot's ready callback or a warm
+    /// transfer's request named one, `None` for the bot's configured address. A warm transfer's consult is
+    /// placed on it, since the bot keeps the per-call state in the instance that has the caller.
+    instance: Option<siphon_pbx_core::voice_bots::Endpoint>,
     media: BotMedia,
     audio: siphon_pbx_core::voice_bot_audio::AudioSettings,
     /// The voice block's own subset of the organisation's transfer destinations, `None` for every one of
@@ -6050,6 +6054,7 @@ impl Calling<'_> {
                 forwarding,
                 bot,
                 ws_uri,
+                instance: None,
                 media,
                 audio,
                 destinations,
@@ -6145,7 +6150,7 @@ impl Calling<'_> {
         // one. A prepared bot may have named the instance that took its preparation, and that is dialled in
         // place of the configured address.
         let taken = if reuse { self.prepared.take() } else { None };
-        let endpoint = match taken
+        let (endpoint, instance) = match taken
             .as_ref()
             .and_then(|held| match &held.state {
                 PreparedState::Ready { connect } => connect.as_deref(),
@@ -6153,7 +6158,7 @@ impl Calling<'_> {
             })
             .map(siphon_pbx_core::voice_bots::Endpoint::parse)
         {
-            Some(Ok(named)) => named,
+            Some(Ok(named)) => (named.clone(), Some(named)),
             // Validated by the ready route before it was stored, so this cannot happen; the configured
             // address is the honest fallback for a stored value that no longer reads, and it is said.
             Some(Err(error)) => {
@@ -6164,9 +6169,9 @@ impl Calling<'_> {
                     "the instance a prepared bot named no longer reads as an address; dialling the \
                      bot's configured one"
                 );
-                reached.endpoint
+                (reached.endpoint, None)
             }
-            None => reached.endpoint,
+            None => (reached.endpoint, None),
         };
         // Minted by the registry, which names this node in it when other nodes can reach it, so a bot's
         // request that lands on another node is handed back here (`session_forwarding`).
@@ -6262,6 +6267,7 @@ impl Calling<'_> {
             forwarding,
             bot: bot.clone(),
             ws_uri: ws_uri.clone(),
+            instance,
             media: reached.media,
             audio: reached.audio,
             destinations: destinations.clone(),
@@ -7194,6 +7200,7 @@ impl Calling<'_> {
             ));
         };
         let bot = voice.bot.clone();
+        let instance = voice.instance.clone();
         let to = voice
             .transfer
             .as_ref()
@@ -7377,7 +7384,14 @@ impl Calling<'_> {
             channel: channel.clone(),
             target: placement_target,
             profile,
-            ws_uri: Some(reached.endpoint.for_call(token.as_str())),
+            // The consult's bot reads the per-call state the caller's bot built, so it must reach the instance
+            // that has the caller: its own new token, on the caller's instance when one was named.
+            ws_uri: Some(
+                instance
+                    .as_ref()
+                    .unwrap_or(&reached.endpoint)
+                    .for_call(token.as_str()),
+            ),
             bot: Some(BotLeg {
                 bot: bot.as_str().to_owned(),
                 media: reached.media,
@@ -7703,6 +7717,26 @@ impl Calling<'_> {
                 "a transfer is already under way on this call".to_owned(),
             );
         }
+        // The instance a warm transfer names. The route has checked it against the bot's instance domain, and a
+        // request that names one for a mode that places no consult is refused rather than ignored.
+        let instance = match (request.connect.as_deref(), request.mode) {
+            (None, _) => None,
+            (Some(_), mode) if mode != TransferMode::Warm => {
+                return refused(
+                    "connect_needs_warm",
+                    "connect is only for a warm transfer".to_owned(),
+                );
+            }
+            (Some(address), _) => match siphon_pbx_core::voice_bots::Endpoint::parse(address) {
+                Ok(endpoint) => Some(endpoint),
+                Err(error) => {
+                    return refused(
+                        "bad_connect",
+                        format!("connect is not a bot address: {error}"),
+                    );
+                }
+            },
+        };
         let subset = voice.destinations.clone();
         let siphon_pbx_core::transfer_destinations::ForATransfer {
             destinations: listed,
@@ -7860,6 +7894,12 @@ impl Calling<'_> {
             "a voice bot's transfer is allowed; placing it"
         );
         if let Some(voice) = self.voice.as_mut() {
+            // The caller's session now lives on the named instance, so a consult that does not go through
+            // gives the caller back to it (`reattach_the_bot`).
+            if let Some(endpoint) = instance {
+                voice.ws_uri = endpoint.for_call(voice.token.as_str());
+                voice.instance = Some(endpoint);
+            }
             voice.transfer = Some(PendingTransfer {
                 reply: request.reply,
                 to: to.clone(),
@@ -25977,6 +26017,18 @@ pub(crate) mod tests {
         Vec<CallInput>,
         tokio::sync::oneshot::Receiver<TransferAnswer>,
     ) {
+        bot_transferring_on(to, mode, None)
+    }
+
+    /// [`bot_transferring`], naming the instance of the bot that holds the caller as the route would pass it on.
+    fn bot_transferring_on(
+        to: TransferAsked,
+        mode: TransferMode,
+        connect: Option<&str>,
+    ) -> (
+        Vec<CallInput>,
+        tokio::sync::oneshot::Receiver<TransferAnswer>,
+    ) {
         let (reply, answer) = TransferReply::new();
         (
             vec![CallInput::VoiceReported {
@@ -25984,6 +26036,7 @@ pub(crate) mod tests {
                     to,
                     mode,
                     summary: "wants to change an order".to_owned(),
+                    connect: connect.map(str::to_owned),
                     reply,
                 }),
             }],
@@ -27660,6 +27713,212 @@ pub(crate) mod tests {
                 .any(|verb| matches!(verb, Verb::AttachBot(..)))
         );
         assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    /// A warm transfer from a caller a Prepare bot block readied on `prepared` (when it named an instance),
+    /// the bot asking on `connect`, the consult then declined. Returns what the run did, the token the
+    /// caller's session carries and the answer the bot got.
+    async fn warm_call_on_instances(
+        prepared: Option<&'static str>,
+        connect: Option<&str>,
+    ) -> (Finished, String, TransferAnswer) {
+        use crate::consult::ConsultInput;
+        let (mut after_bot, answer) =
+            bot_transferring_on(named("manager"), TransferMode::Warm, connect);
+        after_bot.push(CallInput::VoiceReported {
+            report: VoiceReport::Finished,
+        });
+        let finished = run_call(
+            Lookup::Live(prepare_then_voice_bot_flow(false, BOT_ID, BOT_ID, 10)),
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                prepare: PrepareScript {
+                    ready: Some((200, prepared)),
+                    ..PrepareScript::default()
+                },
+                after_bot,
+                transfer_settings: destinations(false),
+                after_consult: vec![
+                    consult(ConsultInput::Answered),
+                    consult(ConsultInput::Declined {
+                        reason: "in a meeting".to_owned(),
+                    }),
+                    CallInput::VoiceReported {
+                        report: VoiceReport::Finished,
+                    },
+                ],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let caller_token = finished
+            .prepares
+            .first()
+            .map(|told| told.session.to_string())
+            .expect("the bot was told about the call");
+        (
+            finished,
+            caller_token,
+            answer.await.expect("the bot was answered"),
+        )
+    }
+
+    /// The token an address carries.
+    fn token_of(address: &str) -> &str {
+        address
+            .rsplit_once("session=")
+            .map_or("", |(_, token)| token)
+    }
+
+    /// The address the caller was handed back to after the consult, in the verb that did it.
+    fn given_back_at(finished: &Finished) -> String {
+        warm_verbs(finished)
+            .into_iter()
+            .find_map(|verb| match verb {
+                Verb::AttachBot(_, _, address) => Some(address),
+                _ => None,
+            })
+            .expect("the caller is given back to the bot")
+    }
+
+    /// **Behind a load balancer the consult must reach the instance that has the caller**, with its own new
+    /// token, because the bot keeps the call's state in the process that holds the caller. The caller's session
+    /// was dialled on the instance the Prepare bot's ready callback named, so the consult goes there; with no
+    /// instance named it goes where it always did, to the configured address (the control beside it).
+    #[tokio::test(start_paused = true)]
+    async fn a_consult_is_placed_on_the_instance_the_prepared_caller_was_dialled_on_with_its_own_token()
+     {
+        let (finished, caller_token, _) =
+            warm_call_on_instances(Some("wss://a.bots.example.com/stream"), None).await;
+        let consult_ws = finished.consult_placements[0]
+            .ws_uri
+            .clone()
+            .expect("the consult names the bot");
+        assert_eq!(
+            consult_ws,
+            format!(
+                "wss://a.bots.example.com/stream?call={{call_id}}&session={}",
+                token_of(&consult_ws)
+            )
+        );
+        assert!(!token_of(&consult_ws).is_empty());
+        assert_ne!(token_of(&consult_ws), caller_token, "a session of its own");
+        assert_eq!(
+            finished.bot_addresses.first().map(String::as_str),
+            Some(
+                format!("wss://a.bots.example.com/stream?call={{call_id}}&session={caller_token}")
+                    .as_str()
+            ),
+            "the caller's own dial is on the same instance"
+        );
+        // The caller declined back goes to the instance it was on, on its own token.
+        assert_eq!(
+            given_back_at(&finished),
+            format!("wss://a.bots.example.com/stream?call={{call_id}}&session={caller_token}")
+        );
+    }
+
+    /// The control for the one above: a caller on the bot's configured address has its consult there too.
+    #[tokio::test(start_paused = true)]
+    async fn a_consult_is_placed_at_the_configured_address_when_the_caller_was_not_steered_to_an_instance()
+     {
+        let (finished, caller_token, _) = warm_call_on_instances(None, None).await;
+        let consult_ws = finished.consult_placements[0]
+            .ws_uri
+            .clone()
+            .expect("the consult names the bot");
+        assert!(
+            consult_ws.starts_with(&format!("{BOT}?call={{call_id}}&session=")),
+            "{consult_ws}"
+        );
+        assert_ne!(token_of(&consult_ws), caller_token);
+        assert_eq!(
+            given_back_at(&finished),
+            format!("{BOT}?call={{call_id}}&session={caller_token}")
+        );
+    }
+
+    /// A warm transfer's own `connect` wins over the instance the caller was prepared on: the consult is
+    /// placed on it, the caller's session is now said to live there, and a consult that does not go through
+    /// gives the caller back to it. Beside it, the same request with no `connect` keeps the prepared one.
+    #[tokio::test(start_paused = true)]
+    async fn a_warm_transfers_connect_places_the_consult_there_and_is_where_a_declined_caller_goes_back()
+     {
+        let (finished, caller_token, _) = warm_call_on_instances(
+            Some("wss://a.bots.example.com/stream"),
+            Some("wss://b.bots.example.com/stream"),
+        )
+        .await;
+        let consult_ws = finished.consult_placements[0]
+            .ws_uri
+            .clone()
+            .expect("the consult names the bot");
+        assert_eq!(
+            consult_ws,
+            format!(
+                "wss://b.bots.example.com/stream?call={{call_id}}&session={}",
+                token_of(&consult_ws)
+            )
+        );
+        assert_ne!(token_of(&consult_ws), caller_token);
+        assert_eq!(
+            given_back_at(&finished),
+            format!("wss://b.bots.example.com/stream?call={{call_id}}&session={caller_token}"),
+            "the declined consult returns the caller to the instance the request named"
+        );
+        // The control: nothing named in the request leaves the prepared instance in place.
+        let (control, control_token, _) =
+            warm_call_on_instances(Some("wss://a.bots.example.com/stream"), None).await;
+        assert_eq!(
+            given_back_at(&control),
+            format!("wss://a.bots.example.com/stream?call={{call_id}}&session={control_token}")
+        );
+    }
+
+    /// `connect` means something only where a consult is placed. A cold transfer and a REFER that name one are
+    /// refused with nothing placed, beside the warm transfer that names the same address and is placed.
+    #[tokio::test(start_paused = true)]
+    async fn a_connect_on_a_cold_or_refer_transfer_is_refused_and_nothing_is_placed() {
+        for mode in [TransferMode::Cold, TransferMode::Refer] {
+            let (after_bot, answer) = bot_transferring_on(
+                named("support"),
+                mode,
+                Some("wss://b.bots.example.com/stream"),
+            );
+            let finished = run_call(
+                Lookup::Live(conversation_flow()),
+                handover(Some(NUMBER)),
+                Plan {
+                    voice_bots: vec![(BOT_ID, BOT)],
+                    after_bot,
+                    transfer_settings: destinations(false),
+                    ..Plan::default()
+                },
+                FakeHistory::default(),
+            )
+            .await;
+            assert_eq!(
+                refused_with(answer.await.expect("answered")),
+                "connect_needs_warm",
+                "{mode:?}"
+            );
+            assert!(finished.dials.is_empty(), "{mode:?}: {:?}", finished.dials);
+            assert!(finished.consult_placements.is_empty(), "{mode:?}");
+            assert!(
+                !finished
+                    .verbs
+                    .iter()
+                    .any(|verb| matches!(verb, Verb::Refer(_))),
+                "{mode:?}: {:?}",
+                finished.verbs
+            );
+        }
+        // The positive control: a warm transfer with the very same address is placed.
+        let (finished, _, _) =
+            warm_call_on_instances(None, Some("wss://b.bots.example.com/stream")).await;
+        assert_eq!(finished.consult_placements.len(), 1);
     }
 
     #[tokio::test(start_paused = true)]

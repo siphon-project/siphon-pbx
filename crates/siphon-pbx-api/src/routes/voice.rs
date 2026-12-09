@@ -57,6 +57,7 @@ use siphon_pbx_core::voice_sessions::{
     VoiceReport,
 };
 
+use super::voice_connect::{checked_connect, connect_refused};
 use crate::AppState;
 use crate::error::ApiResult;
 use crate::section;
@@ -683,7 +684,7 @@ pub(super) async fn answered_elsewhere(
         // answer, which says nothing about whether a session exists that the bot has not already proved.
         Ok(answer)
             if matches!(route, SessionRoute::Transfer)
-                && matches!(answer.status, 200 | 400 | 403) =>
+                && matches!(answer.status, 200 | 400 | 403 | 422) =>
         {
             Some(
                 (
@@ -1004,17 +1005,6 @@ struct ReadyBody {
     record: bool,
 }
 
-/// A refused `connect`, with a reason short enough for a log line. Never names the deployment's networks or
-/// the bot's configured domain beyond what the bot itself set.
-fn connect_refused(reason: &'static str) -> Response {
-    (
-        StatusCode::UNPROCESSABLE_ENTITY,
-        no_store(),
-        Json(serde_json::json!({ "reason": reason })),
-    )
-        .into_response()
-}
-
 /// A bot says it is ready for the call a Prepare bot block told it about.
 ///
 /// Authenticated as a report is, and answered as one is: the same bare `404` for an unknown token, another
@@ -1058,50 +1048,10 @@ pub async fn ready(
     };
     let connect = match said.connect.as_deref().map(str::trim) {
         None | Some("") => None,
-        Some(address) => {
-            let Ok(endpoint) = voice_bots::Endpoint::parse(address) else {
-                return connect_refused("connect is not a ws:// or wss:// address");
-            };
-            if voice_bots::check_bot_endpoint(&endpoint, &state.voice_bot_private_networks).is_err()
-            {
-                return connect_refused(
-                    "connect must be wss://, or ws:// to a private address this deployment allows",
-                );
-            }
-            let domain = match voice_bots::prepare_settings(
-                &state.database,
-                state.master_key.as_deref(),
-                &owner.tenant,
-                &owner.bot,
-            )
-            .await
-            {
-                Ok(Some(settings)) => settings.instance_domain,
-                Ok(None) => return nothing(),
-                Err(error) => {
-                    tracing::error!(
-                        organisation = %owner.tenant,
-                        bot = %owner.bot,
-                        %error,
-                        "a voice bot's instance domain could not be read"
-                    );
-                    return nothing();
-                }
-            };
-            match domain {
-                Some(domain) if domain.covers(endpoint.host()) => {
-                    Some(endpoint.as_str().to_owned())
-                }
-                Some(_) => {
-                    return connect_refused("connect is not under this bot's instance domain");
-                }
-                None => {
-                    return connect_refused(
-                        "this bot has no instance domain, so it may not name an instance",
-                    );
-                }
-            }
-        }
+        Some(address) => match checked_connect(&state, &owner, address).await {
+            Ok(address) => Some(address),
+            Err(answer) => return *answer,
+        },
     };
     match state
         .voice_sessions
@@ -1134,6 +1084,11 @@ struct TransferBody {
     /// What the bot says the call is about, for the record.
     #[serde(default)]
     summary: String,
+    /// `warm` only: the instance of the bot that holds this caller's session, for a bot behind a load balancer.
+    /// The consult is placed on it, and the caller is given back to it should the consult not go through.
+    /// Checked exactly as a ready callback's `connect` is; refused `422` for any other mode.
+    #[serde(default)]
+    connect: Option<String>,
 }
 
 /// What a transfer request is answered with when it was placed: its verdict.
@@ -1190,6 +1145,13 @@ fn transfer_settled(outcome: &'static str, reason: Option<String>) -> Response {
 /// "any number" is off, a number the organisation's outbound flow will not place — with nothing placed and
 /// the caller left with the bot.
 ///
+/// `warm` may carry `connect`, the `ws://` or `wss://` address of the bot instance that holds this caller's
+/// session, **checked exactly as a ready callback's is** (a bot address under the bot's `instance_domain`):
+/// the consult is placed on that instance and the caller is given back to it should the consult not go
+/// through. A `connect` outside the domain is `422 {reason}` with nothing placed, and so is one on `cold` or
+/// `refer`, where it has no meaning. Without it the consult goes where the caller's own session does: the
+/// instance a Prepare bot's ready callback named, or else the bot's configured address.
+///
 /// `warm` holds the caller with the organisation's hold prompt while the same bot calls the destination on a
 /// consult session of its own (`kind: consult`) and reports `accept` or `decline` there; the verdict comes
 /// back here once the caller is joined (`completed`) or given back to the bot. A consult's own bot asking for a
@@ -1241,11 +1203,24 @@ pub async fn transfer(
             );
         }
     };
+    let connect = match asked.connect.as_deref().map(str::trim) {
+        None | Some("") => None,
+        // A cold transfer or a REFER places no consult and never gives the caller back to the bot on a
+        // verdict of its own, so there is nothing for an instance to steer: refused, not ignored.
+        Some(_) if asked.mode != TransferMode::Warm => {
+            return connect_refused("connect is only for a warm transfer");
+        }
+        Some(address) => match checked_connect(&state, &owner, address).await {
+            Ok(address) => Some(address),
+            Err(answer) => return *answer,
+        },
+    };
     let (reply, verdict) = TransferReply::new();
     let request = TransferRequest {
         to,
         mode: asked.mode,
         summary: asked.summary.chars().take(MAX_TRANSFER_SUMMARY).collect(),
+        connect,
         reply,
     };
     if let Err(error) = state

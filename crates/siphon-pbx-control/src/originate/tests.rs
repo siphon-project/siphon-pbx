@@ -2278,6 +2278,7 @@ impl Bot<'_> {
                     to,
                     mode,
                     summary: "wants the support desk".to_owned(),
+                    connect: None,
                     reply,
                 }),
             )
@@ -2792,6 +2793,7 @@ async fn another_organisations_bot_cannot_transfer_a_placed_call() {
                     to: named("support"),
                     mode: TransferMode::Cold,
                     summary: String::new(),
+                    connect: None,
                     reply,
                 }),
             );
