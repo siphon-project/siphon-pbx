@@ -47209,7 +47209,7 @@ async fn a_bots_instance_network_is_set_kept_cleared_and_refused_outside_the_pri
             "not inside a private network",
         ),
         (
-            json!({ "instance_network": ["10.20.1.0/24", "11.0.0.0/8"] }),
+            json!({ "instance_network": ["10.20.1.0/24", "203.0.113.0/24"] }),
             "not inside a private network",
         ),
         (

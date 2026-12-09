@@ -175,7 +175,7 @@ mod tests {
     #[test]
     fn an_instance_network_wider_than_or_outside_the_private_networks_is_refused() {
         for entry in [
-            "11.0.0.0/24",
+            "198.51.100.0/24",
             "10.0.0.0/7",
             "0.0.0.0/0",
             "192.0.2.0/24",
