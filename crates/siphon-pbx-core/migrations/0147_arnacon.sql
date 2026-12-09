@@ -17,7 +17,7 @@
 --   - a DID: digits only, 1 to 21 of them.
 --
 -- Expanding: one new table an older release does not read. An older release simply serves no Arnacon call.
--- `compatible_from` stays at 141, which migration 0141 raised it to.
+-- `compatible_from` stays at 145, which migration 0145 raised it to.
 CREATE TABLE arnacon_lines (
     tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE CASCADE,
     extension_number text NOT NULL,
