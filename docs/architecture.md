@@ -1753,7 +1753,7 @@ version, has no entry, or turned out to go the other way.
 
 ### A voice bot transfers the caller
 
-`POST /voice/sessions/{token}/transfer {destination | number, mode, summary}`, authenticated exactly as a
+`POST /voice/sessions/{token}/transfer {destination | number, mode, summary, connect?}`, authenticated exactly as a
 report is (the session token, that session's bot's own secret; any miss is the same bare `404`), and valid
 only while the call is at the voice block the session was opened for.
 
@@ -1772,6 +1772,17 @@ only while the call is at the voice block the session was opened for.
   `not_consultable` (a warm transfer to a ring of several), `transfer_under_way` and `not_on_a_consult` (a
   consult's own bot asking to transfer). `400 {reason: "bad_request"}` for a body naming both or
   neither of `destination` and `number`.
+- **`connect` (warm only)** names the instance of the bot that holds the caller's session, for a bot behind a
+  load balancer: the bot keeps the call's state in the process that has the caller, so the consult must reach
+  that process. A `ws://` or `wss://` address, checked by the one function a ready callback's `connect` is (a bot
+  address, the usual transport rule, a name under the bot's `instance_domain`; a bot with none may name none).
+  A value that fails is `422 {reason}` with nothing placed, the same answer the ready route gives. It has no
+  meaning on `cold` or `refer`, which place no consult, so there it is `422 {reason}` too rather than ignored.
+  When given it is where the consult is placed **and** the caller session's address from then on, so a consult
+  that is declined, unanswered or failed gives the caller back to it. Without it the consult is placed on the
+  instance the caller's session was dialled on (the one a Prepare bot's ready callback named), else at the bot's
+  configured address; either way on the consult's own new token, which is what a load balancer hashing on
+  `session` sees.
 - **The check is the call actor's** (`siphon_pbx_control::bot_transfer::authorise`, pure), against the call's
   own organisation's destinations read when the bot asks, never against what the bot was told. A number goes
   through `transfer_route::route_a_transfer_out`, the organisation's own outbound flow, as a phone's transfer
@@ -3323,7 +3334,8 @@ opens its model session. What happens, in order, on a live call:
 5. **The Voice bot block takes the call.** Naming the same bot, it reuses the session: same token, now complete
    (instructions, options, deadline, destinations), and the media engine dials `connect` when the bot gave one,
    else the configured address, with `?call={call_id}&session=<token>` either way. A load balancer can hash on
-   `session` when the bot names no instance. A different bot closes the prepared session and opens its own.
+   `session` when the bot names no instance. A warm transfer's consult is placed on the same instance (with a
+   token of its own), unless the transfer request names another with `connect`. A different bot closes the prepared session and opens its own.
 6. **Cancelled.** Release, a hang-up while preparing or the wait running out sends one signed
    `{"event":"cancelled","session":"<token>","call_id":"<Call-ID>"}` to the same address (one try, 3 s, logged on
    failure). A bot whose prepare post failed is not sent one. A session the Voice bot block took is the live one

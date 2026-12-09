@@ -51,6 +51,7 @@ pub mod translators;
 pub mod trunks;
 pub mod users;
 pub mod voice;
+pub mod voice_connect;
 pub mod voice_recording;
 pub mod web_calls;
 pub mod webrtc;

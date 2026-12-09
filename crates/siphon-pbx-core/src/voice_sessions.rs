@@ -261,6 +261,10 @@ pub struct TransferRequest {
     /// What the bot says the call is about. Kept for the record of the transfer; a cold transfer and a
     /// REFER tell the destination nothing, so nothing else reads it yet.
     pub summary: String,
+    /// A warm transfer's `connect`: the instance of the bot that holds the caller, already checked against the
+    /// bot's instance domain. The consult is placed on it and it becomes the caller session's address. Only a
+    /// warm transfer carries one.
+    pub connect: Option<String>,
     pub reply: TransferReply,
 }
 
@@ -1123,6 +1127,7 @@ mod tests {
                     to: TransferAsked::Number("+15550142".to_owned()),
                     mode: TransferMode::Cold,
                     summary: String::new(),
+                    connect: None,
                     reply,
                 })
             ),
