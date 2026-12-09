@@ -24513,6 +24513,289 @@ async fn the_arnacon_wake_webhook_pushes_to_bound_identities_and_fails_closed() 
     assert_eq!(unknown.status, StatusCode::BAD_REQUEST);
 }
 
+/// A Polygon JSON-RPC endpoint for the push path: the ENS registry has no resolver for any name and names
+/// `wallet` as its owner, and the notifier answers `plan` (empty when it has none). Each call's `data` is
+/// recorded, so a test reads what was asked: the plan call's arguments above all.
+#[derive(Clone)]
+struct FakeNotifierChain {
+    wallet: &'static str,
+    plan: Arc<std::sync::Mutex<Vec<[String; 8]>>>,
+    asked: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl FakeNotifierChain {
+    async fn serving(wallet: &'static str) -> (Self, String) {
+        use siphon_pbx_core::arnacon_abi::{self, AbiType, AbiValue};
+        use siphon_pbx_core::arnacon_signature::{hex, keccak256};
+        let chain = Self {
+            wallet,
+            plan: Arc::default(),
+            asked: Arc::default(),
+        };
+        let answering = chain.clone();
+        let selector =
+            |signature: &str| format!("0x{}", hex(&keccak256(signature.as_bytes())[..4]));
+        let resolver = selector("resolver(bytes32)");
+        let owner = selector("owner(bytes32)");
+        let plan_call = selector("getApplicationTokenPlan(string,string,string,uint8)");
+        let router = Router::new().route(
+            "/rpc",
+            axum::routing::post(move |axum::Json(call): axum::Json<Value>| {
+                let chain = answering.clone();
+                let (resolver, owner, plan_call) =
+                    (resolver.clone(), owner.clone(), plan_call.clone());
+                async move {
+                    let data = call["params"][0]["data"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    chain.asked.lock().unwrap().push(data.clone());
+                    let word = |address: &str| {
+                        format!(
+                            "0x{}{}",
+                            "00".repeat(12),
+                            address.trim_start_matches("0x").to_lowercase()
+                        )
+                    };
+                    let result = if data.starts_with(&resolver) {
+                        word("0x0000000000000000000000000000000000000000")
+                    } else if data.starts_with(&owner) {
+                        word(chain.wallet)
+                    } else if data.starts_with(&plan_call) {
+                        let steps = chain
+                            .plan
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|fields| {
+                                AbiValue::Tuple(
+                                    fields
+                                        .iter()
+                                        .map(|field| AbiValue::String(field.clone()))
+                                        .collect(),
+                                )
+                            })
+                            .collect();
+                        let kind =
+                            AbiType::Array(Box::new(AbiType::Tuple(vec![AbiType::String; 8])));
+                        let encoded = arnacon_abi::encode(&[kind], &[AbiValue::Array(steps)])
+                            .expect("a plan");
+                        format!("0x{}", hex(&encoded))
+                    } else {
+                        return axum::Json(json!({ "jsonrpc": "2.0", "id": call["id"],
+                            "error": { "code": -32000, "message": "execution reverted" } }));
+                    };
+                    axum::Json(json!({ "jsonrpc": "2.0", "id": call["id"], "result": result }))
+                }
+            }),
+        );
+        let port = listening(router).await;
+        (chain, format!("http://127.0.0.1:{port}/rpc"))
+    }
+
+    /// The plan calls asked, as their four arguments: from, to, message and notification type.
+    fn plan_calls(&self) -> Vec<(String, String, Value, u8)> {
+        use siphon_pbx_core::arnacon_abi::{self, AbiType, AbiValue};
+        let kinds = AbiType::parse_list("string,string,string,uint8").expect("types");
+        self.asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|data| data.len() > 10)
+            .filter_map(|data| {
+                let bytes = siphon_pbx_core::arnacon_signature::unhex(&data[10..])?;
+                let values = arnacon_abi::decode(&kinds, &bytes).ok()?;
+                match values.as_slice() {
+                    [
+                        AbiValue::String(from),
+                        AbiValue::String(to),
+                        AbiValue::String(message),
+                        AbiValue::Uint(kind),
+                    ] => Some((
+                        from.clone(),
+                        to.clone(),
+                        serde_json::from_str(message).ok()?,
+                        kind[31],
+                    )),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+}
+
+/// A push service that answers every request with `status` and records each body.
+async fn push_service(status: u16) -> (Arc<std::sync::Mutex<Vec<String>>>, String) {
+    let received: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let recording = received.clone();
+    let router = Router::new().route(
+        "/push",
+        axum::routing::post(move |body: String| {
+            let received = recording.clone();
+            async move {
+                received.lock().unwrap().push(body);
+                (
+                    StatusCode::from_u16(status).expect("a status"),
+                    "{\"name\":\"messages/1\"}",
+                )
+            }
+        }),
+    );
+    let port = listening(router).await;
+    (received, format!("http://127.0.0.1:{port}/push"))
+}
+
+/// **A wake is pushed by the plan the notifier holds for the identity's wallet, and a cancel stops it the
+/// same way.** End to end through `/internal/arnacon/wake` with the real pusher, against a fake Polygon
+/// endpoint and a fake push service. The notifier is asked with the identity, its owner's wallet in its
+/// EIP-55 form, the Arnacon offer built from siphon-sip's wake and type 0; the plan's push carries that offer
+/// to the push service; the cancel is type 2 and carries the caller and session the wake did. Beside it: no
+/// plan is `no-device`, a push service refusing is `wake-failed`, a chain that cannot be reached is
+/// `wake-failed`, and an identity bound nowhere is not looked up at all.
+#[tokio::test]
+async fn the_arnacon_wake_runs_the_notifiers_plan_for_the_identitys_wallet() {
+    use siphon_pbx_core::arnacon_notifier::{ChainPusher, Contracts};
+    use siphon_pbx_core::arnacon_signature::Address;
+    use siphon_pbx_core::arnacon_wrapper::Wrapper;
+    const WALLET: &str = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_, plain_office) = onboard(&test).await;
+    let mut office = plain_office.as_an_arnacon_endpoint("apps.example.com");
+    let bound = office
+        .json(
+            "PUT",
+            "/api/v1/arnacon/lines/201",
+            json!({ "identity": "alice.example.global" }),
+        )
+        .await;
+    assert_eq!(bound.status, StatusCode::OK, "{}", bound.body);
+    let path = "/internal/arnacon/wake";
+    let wake = |identity: &str| {
+        json!({ "type": "wake", "listener": "arnacon", "identity": identity, "caller": "+15550100",
+                "caller_display": "Front Desk", "call_nonce": "00ff", "session_id": "15550100|alice.example.global",
+                "sdp": "v=0\r\n", "candidates": [{"candidate": "candidate:1 1 udp 1 192.0.2.1 9 typ host", "sdpMid": "0", "sdpMLineIndex": 0}],
+                "sent_at": 1, "expires_at": 30_001 })
+    };
+    let cancel = json!({ "type": "cancel", "listener": "arnacon", "identity": "alice.example.global",
+                         "call_nonce": "00ff", "reason": "caller-cancelled" });
+    let server = office.with_registration_token("t0ken");
+    let pushing_through = |rpc_url: &str| {
+        let pusher = ChainPusher::new(
+            rpc_url.to_owned(),
+            Contracts {
+                notifier: Address([0xaa; 20]),
+                ens_registry: Address([0xbb; 20]),
+                name_wrapper: Address([0xcc; 20]),
+            },
+            // The fake push service is on loopback, which the deployment's policy (public only) refuses.
+            siphon_pbx_core::https::Destinations::configured(true, None).expect("a policy"),
+        )
+        .expect("a pusher");
+        server.with_arnacon_wrapper(Wrapper {
+            verifier: None,
+            pusher: Some(Arc::new(pusher)),
+        })
+    };
+    let push_step = |url: &str| {
+        [
+            url.to_owned(),
+            "POST".to_owned(),
+            "application/json".to_owned(),
+            r#"{"to":"{{TARGET_ADDR}}","data":{{MESSAGE}}}"#.to_owned(),
+            "{}".to_owned(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ]
+    };
+
+    let (chain, rpc_url) = FakeNotifierChain::serving(WALLET).await;
+    let (received, push_url) = push_service(200).await;
+    chain.plan.lock().unwrap().push(push_step(&push_url));
+    let mut app = pushing_through(&rpc_url);
+    let pushed = app
+        .push(path, Some("t0ken"), false, wake("alice.example.global"))
+        .await;
+    assert_eq!(pushed.status, StatusCode::OK, "{}", pushed.body);
+    assert_eq!(pushed.body, json!({ "ok": true, "pushed": 1 }));
+    let offer = json!({
+        "type": "offer", "from": "15550100", "to": "alice.example.global",
+        "sessionId": "15550100|alice.example.global", "sdp": "v=0\r\n",
+        "candidates": [{"candidate": "candidate:1 1 udp 1 192.0.2.1 9 typ host", "sdpMid": "0", "sdpMLineIndex": 0}],
+        "isCall": true, "callNonce": "00ff", "label": "15550100", "callerName": "Front Desk", "multiring": false
+    });
+    assert_eq!(
+        chain.plan_calls(),
+        [(
+            "alice.example.global".to_owned(),
+            WALLET.to_owned(),
+            offer.clone(),
+            0
+        )]
+    );
+    let bodies = received.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 1);
+    let delivered: Value = serde_json::from_str(&bodies[0]).expect("JSON");
+    assert_eq!(delivered, json!({ "to": WALLET, "data": offer }));
+
+    let cancelled = app.push(path, Some("t0ken"), false, cancel.clone()).await;
+    assert_eq!(cancelled.body, json!({ "ok": true }));
+    let calls = chain.plan_calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].3, 2, "a cancel is notification type 2");
+    assert_eq!(
+        calls[1].2,
+        json!({ "type": "cancel", "from": "+15550100", "to": "alice.example.global",
+                "sessionId": "15550100|alice.example.global", "callNonce": "00ff",
+                "isCall": false, "reason": "caller-cancelled" })
+    );
+    assert_eq!(received.lock().unwrap().len(), 2);
+
+    // An identity bound nowhere is not looked up: the control for every lookup above.
+    let asked = chain.asked.lock().unwrap().len();
+    let nobody = app
+        .push(path, Some("t0ken"), false, wake("bob.example.global"))
+        .await;
+    assert_eq!(nobody.body, json!({ "ok": false, "status": "no-device" }));
+    assert_eq!(chain.asked.lock().unwrap().len(), asked);
+
+    // The notifier has no plan for the wallet: no device.
+    chain.plan.lock().unwrap().clear();
+    let no_plan = app
+        .push(path, Some("t0ken"), false, wake("alice.example.global"))
+        .await;
+    assert_eq!(no_plan.body, json!({ "ok": false, "status": "no-device" }));
+
+    // The push service refuses: the wake failed.
+    let (refusing, refusing_url) = push_service(403).await;
+    chain.plan.lock().unwrap().push(push_step(&refusing_url));
+    let refused = app
+        .push(path, Some("t0ken"), false, wake("alice.example.global"))
+        .await;
+    assert_eq!(
+        refused.body,
+        json!({ "ok": false, "status": "wake-failed" })
+    );
+    assert_eq!(refusing.lock().unwrap().len(), 1);
+
+    // The chain cannot be reached: the wake failed, and so does its cancel (502), never a yes.
+    let closed_port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        listener.local_addr().expect("address").port()
+    };
+    let mut down = pushing_through(&format!("http://127.0.0.1:{closed_port}/rpc"));
+    let unreachable = down
+        .push(path, Some("t0ken"), false, wake("alice.example.global"))
+        .await;
+    assert_eq!(
+        unreachable.body,
+        json!({ "ok": false, "status": "wake-failed" })
+    );
+    let cancel_down = down.push(path, Some("t0ken"), false, cancel).await;
+    assert_eq!(cancel_down.status, StatusCode::BAD_GATEWAY);
+    test.finish().await.expect("cleanup");
+}
+
 /// **An organisation's administrator binds its extensions to Arnacon app identities on a deployment that is
 /// an Arnacon endpoint, and a member without the integrations section cannot.**
 ///

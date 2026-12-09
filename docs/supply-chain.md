@@ -174,6 +174,34 @@ the `digest` 0.11 already in the tree for `sha2` and `hmac`.
 - **Not covered.** No independent audit of these releases beyond reading them, and the owner lists were read
   from the registry once and are not monitored.
 
+## HTTP/2 for Apple's push service
+
+hyper's `http2` feature, for the one endpoint the outbound client reaches that speaks nothing but HTTP/2: Apple's
+push service, which an Arnacon push plan sends an iPhone's wake to (`crates/siphon-pbx-core/src/https.rs`,
+`Request::over_http2`). Approved 2026-12-08. The client only: the server side stays HTTP/1.1. It brings `h2`
+0.4.21 and what `h2` needs that was not already here.
+
+- **Publisher.** `h2` is the hyper project's (`hyperium/h2`), MIT, owners carllerche, seanmonstar and olix0r;
+  0.4.21 was published by seanmonstar on 2026-11-24. `fnv` 1.0.7 is Servo's (`servo/rust-fnv`), MIT OR
+  Apache-2.0, published 2020-05-14. `indexmap` 2.14.2 (`indexmap-rs/indexmap`, Apache-2.0 OR MIT, owners bluss
+  and cuviper) and `hashbrown` 0.17.1 (`rust-lang/hashbrown`, the standard library's own hash table, MIT OR
+  Apache-2.0, owned by the Rust project) are the versions siphon-sip and siphon-rtp already ship; siphon-http
+  ships `h2` 0.4.19.
+- **Unsafe and build scripts.** No `build.rs` in any of the four. `fnv` has no `unsafe`. `h2` has one block, a
+  UTF-8 view of bytes its constructors have already validated. `indexmap`'s is slice reborrows and disjoint
+  mutable access to its entries; `hashbrown` is a raw hash table and is mostly `unsafe`, as the standard library's
+  copy of it is.
+- **New to the tree: 4 crates.** `h2`, `fnv`, `indexmap` and `hashbrown`, the last with no features and so no
+  dependencies. Everything else `h2` needs (`atomic-waker`, `bytes`, `futures-core`, `futures-sink`, `http`,
+  `slab`, `tokio`, `tokio-util`, `tracing`) and `indexmap`'s `equivalent` were already here. `cargo deny` passes
+  for bans, licences and sources.
+- **What it is trusted with.** One request per connection to a host a push plan names, screened against the
+  public internet like every other push step, within the step's 10 seconds and the 256 KiB answer ceiling.
+  HTTP/2 is offered by ALPN over TLS only and a server that does not agree to it is refused, never spoken to in
+  HTTP/1.1 instead. Tested against hyper's own HTTP/2 server on loopback.
+- **Not covered.** No independent audit beyond reading the `unsafe`, and the owner lists were read from the
+  registry once and are not monitored.
+
 ## The registrar store
 
 The telephony stack runs **`valkey/valkey`**, which siphon-sip keeps its registrar in so a restarted siphon-sip

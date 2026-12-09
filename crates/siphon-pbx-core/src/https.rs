@@ -14,9 +14,11 @@
 //! endpoint's own error text to surface — so it is built on hyper, which axum already compiled into this
 //! binary, rather than by growing the notifier into something it is not.
 //!
-//! What is deliberately absent: a connection pool, redirects, retries and HTTP/2. A request is one
-//! request on one connection that is then dropped. Redirects are not followed because a redirect would
-//! send a credential to a host nobody configured.
+//! What is deliberately absent: a connection pool, redirects and retries. A request is one request on one
+//! connection that is then dropped. Redirects are not followed because a redirect would send a credential
+//! to a host nobody configured. A request is HTTP/1.1 unless its caller asks for HTTP/2
+//! ([`Request::over_http2`]), which goes over TLS only, offered by ALPN and required of the server: Apple's
+//! push service speaks nothing else.
 //!
 //! Three properties matter more than throughput here, and each is enforced rather than hoped for:
 //!
@@ -45,7 +47,7 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::Uri;
 use hyper::body::Bytes;
 use hyper::header::{HeaderName, HeaderValue};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
@@ -56,6 +58,9 @@ use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 const DEFAULT_TLS_PORT: u16 = 443;
 /// The port an http URL without one is reached on.
 const DEFAULT_PORT: u16 = 80;
+
+/// HTTP/2 over TLS, as ALPN names it (RFC 9113 section 3.2).
+const ALPN_HTTP2: &[u8] = b"h2";
 
 /// What went wrong reaching an endpoint. No variant carries a credential: the only place one appears is
 /// a secret header value, which nothing here formats.
@@ -237,6 +242,8 @@ pub struct Request {
     /// The policy the host's addresses are checked against, for a URL nobody on the operator's side
     /// configured. `None` connects wherever the name resolves.
     screen: Option<Destinations>,
+    /// Whether it goes over HTTP/2 rather than HTTP/1.1.
+    http2: bool,
 }
 
 /// A request's `Debug` names its secret headers without their values, so a request can be logged whole.
@@ -266,6 +273,7 @@ impl fmt::Debug for Request {
             .field("on_the_cluster_network", &self.on_the_cluster_network)
             .field("on_a_private_network", &self.on_a_private_network)
             .field("screen", &self.screen)
+            .field("http2", &self.http2)
             .finish()
     }
 }
@@ -303,6 +311,12 @@ impl Request {
         Self::empty("POST", url)
     }
 
+    /// A request with `method` and no body, for a method a caller is handed rather than chooses (an Arnacon
+    /// push plan names its own).
+    pub fn bodiless(method: &'static str, url: &str) -> Result<Self, HttpError> {
+        Self::empty(method, url)
+    }
+
     /// A request with `method` and no body, once `url` has been checked.
     fn empty(method: &'static str, url: &str) -> Result<Self, HttpError> {
         let uri: Uri = url
@@ -328,6 +342,7 @@ impl Request {
             on_the_cluster_network: false,
             on_a_private_network: false,
             screen: None,
+            http2: false,
         })
     }
 
@@ -335,6 +350,14 @@ impl Request {
     /// admits. For a URL an organisation typed.
     pub fn screened(mut self, destinations: &Destinations) -> Self {
         self.screen = Some(destinations.clone());
+        self
+    }
+
+    /// Send it over HTTP/2 instead of HTTP/1.1. Over TLS only: `h2` is the one protocol offered in the
+    /// handshake, and a server that does not agree to it is refused rather than spoken to in HTTP/1.1. For an
+    /// endpoint that speaks nothing else (Apple's push service).
+    pub fn over_http2(mut self) -> Self {
+        self.http2 = true;
         self
     }
 
@@ -352,6 +375,17 @@ impl Request {
     /// Add a header whose value is a credential: never logged, and refused over an unprotected hop.
     pub fn secret_header(mut self, name: &'static str, value: &str) -> Result<Self, HttpError> {
         self.secret_headers.push(built(name, value)?);
+        Ok(self)
+    }
+
+    /// Add a header whose name the caller was handed rather than wrote, treated as a credential: an Arnacon
+    /// push plan's headers carry the push service's bearer token among the rest, and nothing tells which.
+    pub fn secret_header_named(mut self, name: &str, value: &str) -> Result<Self, HttpError> {
+        let header =
+            HeaderName::try_from(name).map_err(|_| HttpError::Header(format!("{name:?}")))?;
+        let value =
+            HeaderValue::from_str(value).map_err(|_| HttpError::Header(header.to_string()))?;
+        self.secret_headers.push((header, value));
         Ok(self)
     }
 
@@ -501,6 +535,12 @@ async fn exchange(request: Request, max_response_bytes: usize) -> Result<Respons
     } else {
         DEFAULT_PORT
     });
+    if request.http2 && !secure {
+        return Err(HttpError::Exchange {
+            host,
+            reason: "HTTP/2 is sent over TLS only".to_owned(),
+        });
+    }
     // A bracketed IPv6 literal is bracketed in the URL and bare in a socket address.
     let target = host.trim_start_matches('[').trim_end_matches(']');
     let stream = match &request.screen {
@@ -521,10 +561,15 @@ async fn exchange(request: Request, max_response_bytes: usize) -> Result<Respons
             host: host.clone(),
             reason: "the host is not a name a certificate can be checked against".to_owned(),
         })?;
-        let settings = request.screen.as_ref().map_or_else(
+        let mut settings = request.screen.as_ref().map_or_else(
             || Arc::clone(tls_settings()),
             |screen| Arc::clone(&screen.tls),
         );
+        if request.http2 {
+            let mut offering = ClientConfig::clone(&settings);
+            offering.alpn_protocols = vec![ALPN_HTTP2.to_vec()];
+            settings = Arc::new(offering);
+        }
         let stream = TlsConnector::from(settings)
             .connect(name, stream)
             .await
@@ -532,6 +577,15 @@ async fn exchange(request: Request, max_response_bytes: usize) -> Result<Respons
                 host: host.clone(),
                 reason: error.to_string(),
             })?;
+        if request.http2 {
+            if stream.get_ref().1.alpn_protocol() != Some(ALPN_HTTP2) {
+                return Err(HttpError::Exchange {
+                    host,
+                    reason: "the server did not agree to HTTP/2".to_owned(),
+                });
+            }
+            return over_http2(stream, request, max_response_bytes).await;
+        }
         over(stream, request, max_response_bytes).await
     } else {
         over(stream, request, max_response_bytes).await
@@ -645,13 +699,9 @@ where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let host = request.host().to_owned();
-    let failed = |reason: String| HttpError::Exchange {
-        host: host.clone(),
-        reason,
-    };
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
-        .map_err(|error| failed(error.to_string()))?;
+        .map_err(|error| exchange_failed(&host, &error))?;
     // The connection drives the exchange and ends when the response has been read and the sender
     // dropped. Nothing outlives this function: the deadline in `send` bounds it, and a connection that
     // fails makes the send below fail too.
@@ -672,51 +722,16 @@ where
             .uri
             .authority()
             .map_or_else(|| host.clone(), |authority| authority.to_string());
-        let mut built = hyper::Request::builder()
+        let built = hyper::Request::builder()
             .method(request.method)
             .uri(&target)
             .header(hyper::header::HOST, &authority);
-        for (name, value) in request.headers.iter().chain(request.secret_headers.iter()) {
-            built = built.header(name, value);
-        }
-        let outgoing = built
-            .body(Full::new(Bytes::from(request.body)))
-            .map_err(|error| failed(error.to_string()))?;
+        let outgoing = with_headers_and_body(built, request, &host)?;
         let response = sender
             .send_request(outgoing)
             .await
-            .map_err(|error| failed(error.to_string()))?;
-        let status = response.status().as_u16();
-        let headers = response.headers().clone();
-        let content_type = response
-            .headers()
-            .get(hyper::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .map(|value| {
-                value
-                    .split(';')
-                    .next()
-                    .unwrap_or(value)
-                    .trim()
-                    .to_ascii_lowercase()
-            });
-        // Read through a ceiling: a body over it fails rather than arriving cut short, so nothing
-        // downstream ever sees a partial WAV as a whole one.
-        let body = Limited::new(response.into_body(), max_response_bytes)
-            .collect()
-            .await
-            .map_err(|_| HttpError::TooLarge {
-                host: host.clone(),
-                limit: max_response_bytes,
-            })?
-            .to_bytes()
-            .to_vec();
-        Ok(Response {
-            status,
-            content_type,
-            headers,
-            body,
-        })
+            .map_err(|error| exchange_failed(&host, &error))?;
+        received(response, &host, max_response_bytes).await
     }
     .await;
     drop(sender);
@@ -724,8 +739,110 @@ where
     outcome
 }
 
+/// One HTTP/2 exchange over a TLS stream whose server agreed to `h2`.
+///
+/// The request carries the whole URL, from which hyper writes the `:scheme`, `:authority` and `:path`
+/// pseudo-headers (RFC 9113 section 8.3.1); there is no `Host`.
+async fn over_http2<T>(
+    stream: T,
+    request: Request,
+    max_response_bytes: usize,
+) -> Result<Response, HttpError>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let host = request.host().to_owned();
+    let (mut sender, connection) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+            .await
+            .map_err(|error| exchange_failed(&host, &error))?;
+    // As for HTTP/1.1: the connection is driven beside the exchange and dropped with it.
+    let driving = tokio::spawn(async move {
+        if let Err(error) = connection.await {
+            tracing::debug!(%error, "an endpoint HTTP/2 connection ended");
+        }
+    });
+    let outcome = async {
+        let built = hyper::Request::builder()
+            .method(request.method)
+            .version(hyper::Version::HTTP_2)
+            .uri(request.uri.clone());
+        let outgoing = with_headers_and_body(built, request, &host)?;
+        let response = sender
+            .send_request(outgoing)
+            .await
+            .map_err(|error| exchange_failed(&host, &error))?;
+        received(response, &host, max_response_bytes).await
+    }
+    .await;
+    drop(sender);
+    driving.abort();
+    outcome
+}
+
+/// An exchange that failed, naming its host and the reason hyper gave.
+fn exchange_failed(host: &str, error: &impl fmt::Display) -> HttpError {
+    HttpError::Exchange {
+        host: host.to_owned(),
+        reason: error.to_string(),
+    }
+}
+
+/// `built` with the request's headers, secret ones included, and its body.
+fn with_headers_and_body(
+    mut built: hyper::http::request::Builder,
+    request: Request,
+    host: &str,
+) -> Result<hyper::Request<Full<Bytes>>, HttpError> {
+    for (name, value) in request.headers.iter().chain(request.secret_headers.iter()) {
+        built = built.header(name, value);
+    }
+    built
+        .body(Full::new(Bytes::from(request.body)))
+        .map_err(|error| exchange_failed(host, &error))
+}
+
+/// The answer to an exchange, its body read through the ceiling.
+async fn received(
+    response: hyper::Response<hyper::body::Incoming>,
+    host: &str,
+    max_response_bytes: usize,
+) -> Result<Response, HttpError> {
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    let content_type = response
+        .headers()
+        .get(hyper::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value
+                .split(';')
+                .next()
+                .unwrap_or(value)
+                .trim()
+                .to_ascii_lowercase()
+        });
+    // Read through a ceiling: a body over it fails rather than arriving cut short, so nothing
+    // downstream ever sees a partial WAV as a whole one.
+    let body = Limited::new(response.into_body(), max_response_bytes)
+        .collect()
+        .await
+        .map_err(|_| HttpError::TooLarge {
+            host: host.to_owned(),
+            limit: max_response_bytes,
+        })?
+        .to_bytes()
+        .to_vec();
+    Ok(Response {
+        status,
+        content_type,
+        headers,
+        body,
+    })
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const KEY: &str = "sk_secret_do_not_print_me";
@@ -1317,7 +1434,7 @@ mod tests {
         assert_eq!(response.header("location"), None);
     }
 
-    fn fixture(name: &str) -> std::path::PathBuf {
+    pub(crate) fn fixture(name: &str) -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/database-tls")
             .join(name)
@@ -1401,5 +1518,175 @@ mod tests {
         .await
         .expect_err("a CA that did not sign the leaf");
         assert!(matches!(error, HttpError::Tls { .. }), "{error}");
+    }
+
+    /// What an HTTP/2 server on loopback saw of the one request it was sent.
+    #[derive(Debug)]
+    pub(crate) struct SeenOverHttp2 {
+        pub(crate) version: hyper::Version,
+        pub(crate) method: String,
+        pub(crate) uri: String,
+        pub(crate) headers: hyper::HeaderMap,
+        pub(crate) body: Vec<u8>,
+    }
+
+    /// A TLS server on loopback (the fixture leaf, as `serving_tls`) that offers only `h2` and runs hyper's
+    /// own HTTP/2 server, answering the one request with 200, an `apns-id` header and `{"ok":true}`.
+    pub(crate) async fn serving_http2() -> (String, tokio::sync::oneshot::Receiver<SeenOverHttp2>) {
+        use tokio_rustls::rustls::ServerConfig;
+        use tokio_rustls::rustls::pki_types::pem::PemObject;
+        use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        let certificates = CertificateDer::pem_file_iter(fixture("rsa-sha256.crt"))
+            .expect("the leaf")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("the leaf");
+        let key = PrivateKeyDer::from_pem_file(fixture("rsa-sha256.key")).expect("the key");
+        let mut config = ServerConfig::builder_with_provider(Arc::new(
+            tokio_rustls::rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("versions")
+        .with_no_client_auth()
+        .with_single_cert(certificates, key)
+        .expect("a server config");
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the server");
+        let address = listener.local_addr().expect("an address").to_string();
+        let (seen_sender, seen) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(stream) = acceptor.accept(stream).await else {
+                return;
+            };
+            let seen_sender = std::sync::Mutex::new(Some(seen_sender));
+            let service = hyper::service::service_fn(
+                move |incoming: hyper::Request<hyper::body::Incoming>| {
+                    let sender = seen_sender.lock().expect("the lock").take();
+                    async move {
+                        let version = incoming.version();
+                        let method = incoming.method().to_string();
+                        let uri = incoming.uri().to_string();
+                        let headers = incoming.headers().clone();
+                        let body = incoming
+                            .into_body()
+                            .collect()
+                            .await
+                            .expect("the body")
+                            .to_bytes()
+                            .to_vec();
+                        if let Some(sender) = sender {
+                            let _ = sender.send(SeenOverHttp2 {
+                                version,
+                                method,
+                                uri,
+                                headers,
+                                body,
+                            });
+                        }
+                        hyper::Response::builder()
+                            .status(200)
+                            .header("apns-id", "0f1e2d3c-0000-4000-8000-000000000001")
+                            .header("content-type", "application/json")
+                            .body(Full::new(Bytes::from_static(b"{\"ok\":true}")))
+                    }
+                },
+            );
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+        });
+        (address, seen)
+    }
+
+    #[tokio::test]
+    async fn a_request_over_http2_reaches_an_http2_server_with_its_headers_and_body() {
+        let trusting =
+            Destinations::configured(true, Some(&fixture("ca-rsa.crt"))).expect("a policy");
+        let (address, seen) = serving_http2().await;
+        let response = send(
+            Request::post(
+                &format!("https://{address}/3/device/abc?x=1"),
+                "application/json",
+                b"{\"aps\":{}}".to_vec(),
+            )
+            .expect("a request")
+            .header("apns-push-type", "voip")
+            .expect("a header")
+            .secret_header("authorization", "bearer t0ken")
+            .expect("a header")
+            .over_http2()
+            .screened(&trusting),
+            limits(),
+        )
+        .await
+        .expect("an answer over HTTP/2");
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, b"{\"ok\":true}");
+        assert_eq!(response.content_type.as_deref(), Some("application/json"));
+        assert_eq!(
+            response.header("apns-id"),
+            Some("0f1e2d3c-0000-4000-8000-000000000001")
+        );
+        let seen = seen.await.expect("the server saw the request");
+        assert_eq!(seen.version, hyper::Version::HTTP_2);
+        assert_eq!(seen.method, "POST");
+        // The :scheme, :authority and :path the server rebuilt its URI from.
+        assert_eq!(seen.uri, format!("https://{address}/3/device/abc?x=1"));
+        assert_eq!(seen.headers.get("apns-push-type").expect("sent"), "voip");
+        assert_eq!(
+            seen.headers.get("authorization").expect("sent"),
+            "bearer t0ken"
+        );
+        assert_eq!(
+            seen.headers.get("content-type").expect("sent"),
+            "application/json"
+        );
+        assert_eq!(seen.body, b"{\"aps\":{}}");
+    }
+
+    #[tokio::test]
+    async fn http2_is_refused_over_plain_http_and_to_a_server_that_does_not_agree_to_it() {
+        let error = send(
+            Request::get("http://127.0.0.1:9/a")
+                .expect("a request")
+                .over_http2(),
+            limits(),
+        )
+        .await
+        .expect_err("plain HTTP/2");
+        assert!(error.to_string().contains("over TLS only"), "{error}");
+        // A TLS server that offers no ALPN protocol at all is not spoken to in HTTP/1.1 instead.
+        let trusting =
+            Destinations::configured(true, Some(&fixture("ca-rsa.crt"))).expect("a policy");
+        let address = serving_tls(answer("200 OK", "text/plain", b"one")).await;
+        let error = send(
+            Request::get(&format!("https://{address}/a"))
+                .expect("a request")
+                .over_http2()
+                .screened(&trusting),
+            limits(),
+        )
+        .await
+        .expect_err("no h2 in the handshake");
+        assert!(
+            error.to_string().contains("did not agree to HTTP/2"),
+            "{error}"
+        );
+        // The positive control: the same server answers the same request in HTTP/1.1.
+        let address = serving_tls(answer("200 OK", "text/plain", b"one")).await;
+        let response = send(
+            Request::get(&format!("https://{address}/a"))
+                .expect("a request")
+                .screened(&trusting),
+            limits(),
+        )
+        .await
+        .expect("an answer in HTTP/1.1");
+        assert_eq!(response.body, b"one");
     }
 }

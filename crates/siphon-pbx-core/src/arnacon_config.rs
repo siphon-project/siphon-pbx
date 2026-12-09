@@ -18,6 +18,19 @@ pub const ARNACON_RPC_URL: &str = "SIPHON_PBX_ARNACON_RPC_URL";
 /// The Arnacon NameWrapper contract on Polygon. See `ArnaconConfig::name_wrapper`.
 pub const ARNACON_NAME_WRAPPER: &str = "SIPHON_PBX_ARNACON_NAME_WRAPPER";
 
+/// The Arnacon notifier contract a woken app's push plan is read from. See `ArnaconConfig::notifier`.
+pub const ARNACON_NOTIFIER: &str = "SIPHON_PBX_ARNACON_NOTIFIER";
+
+/// The ENS registry the wallet a push is addressed to is resolved through. See `ArnaconConfig::ens_registry`.
+pub const ARNACON_ENS_REGISTRY: &str = "SIPHON_PBX_ARNACON_ENS_REGISTRY";
+
+/// Arnacon's default notifier on Polygon: the contract Arnacon's own server reads every push plan from
+/// (`NOTIFICATION_PROVIDER_APPLY_ALL`, on by default there).
+pub const POLYGON_NOTIFIER: &str = "0xf648a26677aa51e62fFEaE40B2c7C8E26e0f464d";
+
+/// The ENS registry on Polygon, as Arnacon's own server is configured with it.
+pub const POLYGON_ENS_REGISTRY: &str = "0x6e0A65396233B8A29d76cA2DDd87bc5F19A82c36";
+
 /// The Arnacon NameWrapper on Polygon (chain 137), as Arnacon's own server is configured with it: the
 /// contract whose `ownerOf` says which wallet owns an Arnacon name.
 pub const POLYGON_NAME_WRAPPER: &str = "0xCAb1585C37118d066Bc3AD79919B4CAE5cd42BC2";
@@ -41,6 +54,12 @@ pub struct ArnaconConfig {
     /// The NameWrapper contract's address; unset is [`POLYGON_NAME_WRAPPER`].
     #[serde(default)]
     pub name_wrapper: Option<String>,
+    /// The notifier contract's address; unset is [`POLYGON_NOTIFIER`].
+    #[serde(default)]
+    pub notifier: Option<String>,
+    /// The ENS registry's address; unset is [`POLYGON_ENS_REGISTRY`].
+    #[serde(default)]
+    pub ens_registry: Option<String>,
 }
 
 /// The RPC URL is left out: a provider's key is often in its path.
@@ -51,6 +70,8 @@ impl fmt::Debug for ArnaconConfig {
             .field("domain", &self.domain)
             .field("rpc_url", &self.rpc_url().map(|_| "<set>"))
             .field("name_wrapper", &self.name_wrapper)
+            .field("notifier", &self.notifier)
+            .field("ens_registry", &self.ens_registry)
             .finish()
     }
 }
@@ -84,6 +105,18 @@ impl ArnaconConfig {
         Address::parse(configured(self.name_wrapper.as_deref()).unwrap_or(POLYGON_NAME_WRAPPER))
     }
 
+    /// The notifier's address: the configured one, or [`POLYGON_NOTIFIER`]. `None` only for a configured value
+    /// that is not an address, which the configuration check refuses at load.
+    pub fn notifier(&self) -> Option<Address> {
+        Address::parse(configured(self.notifier.as_deref()).unwrap_or(POLYGON_NOTIFIER))
+    }
+
+    /// The ENS registry's address: the configured one, or [`POLYGON_ENS_REGISTRY`]. `None` only for a configured
+    /// value that is not an address, which the configuration check refuses at load.
+    pub fn ens_registry(&self) -> Option<Address> {
+        Address::parse(configured(self.ens_registry.as_deref()).unwrap_or(POLYGON_ENS_REGISTRY))
+    }
+
     /// The domain as configured, trimmed, blank as unset: an unset compose variable arrives as "".
     fn configured_domain(&self) -> Option<&str> {
         configured(self.domain.as_deref())
@@ -101,15 +134,27 @@ impl ArnaconConfig {
         if let Some(address) = set(ARNACON_NAME_WRAPPER) {
             self.name_wrapper = Some(address);
         }
+        if let Some(address) = set(ARNACON_NOTIFIER) {
+            self.notifier = Some(address);
+        }
+        if let Some(address) = set(ARNACON_ENS_REGISTRY) {
+            self.ens_registry = Some(address);
+        }
     }
 
     pub(crate) fn check(&self) -> Result<(), ConfigError> {
-        if let Some(address) = configured(self.name_wrapper.as_deref())
-            && Address::parse(address).is_none_or(|address| address == Address::ZERO)
-        {
-            return Err(ConfigError::Invalid(format!(
-                "{ARNACON_NAME_WRAPPER} {address:?} is not a contract address: give 40 hex digits"
-            )));
+        for (variable, value) in [
+            (ARNACON_NAME_WRAPPER, &self.name_wrapper),
+            (ARNACON_NOTIFIER, &self.notifier),
+            (ARNACON_ENS_REGISTRY, &self.ens_registry),
+        ] {
+            if let Some(address) = configured(value.as_deref())
+                && Address::parse(address).is_none_or(|address| address == Address::ZERO)
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "{variable} {address:?} is not a contract address: give 40 hex digits"
+                )));
+            }
         }
         if let Some(url) = self.rpc_url() {
             check_rpc_url(url)?;
@@ -237,6 +282,29 @@ mod tests {
         ] {
             let text = message(loaded(&[DOMAIN, RPC, (ARNACON_NAME_WRAPPER, refused)]));
             assert!(text.contains(ARNACON_NAME_WRAPPER), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_notifier_and_registry_default_to_polygons_and_a_bad_one_is_refused() {
+        let config = loaded(&[DOMAIN, RPC]).expect("loads");
+        assert_eq!(config.notifier(), Address::parse(POLYGON_NOTIFIER));
+        assert_eq!(config.ens_registry(), Address::parse(POLYGON_ENS_REGISTRY));
+        let other = "0x00000000000000000000000000000000000000bb";
+        let config = loaded(&[
+            DOMAIN,
+            RPC,
+            (ARNACON_NOTIFIER, other),
+            (ARNACON_ENS_REGISTRY, other),
+        ])
+        .expect("loads");
+        assert_eq!(config.notifier(), Address::parse(other));
+        assert_eq!(config.ens_registry(), Address::parse(other));
+        for variable in [ARNACON_NOTIFIER, ARNACON_ENS_REGISTRY] {
+            for refused in ["0x12", "0x0000000000000000000000000000000000000000"] {
+                let text = message(loaded(&[DOMAIN, RPC, (variable, refused)]));
+                assert!(text.contains(variable), "{text}");
+            }
         }
     }
 

@@ -17,10 +17,11 @@
 //!
 //! **Two of the three need the chain.** Recovering the signer of an EIP-191 signature and checking the wallet
 //! owns the identity is a [`Verifier`], `arnacon_chain::ChainVerifier` on a deployment that is an Arnacon
-//! endpoint; executing the identity's on-chain push plan is a [`Pusher`], not built yet. Without one, verify
-//! answers `verifier-unavailable` and wake answers `wake-unavailable`, each with an `error!`: siphon-sip
-//! refuses the request (403) and fails the call (480 Wake Failed). That is failing closed, never a yes: no
-//! app is let in on a signature nobody checked.
+//! endpoint; executing the identity's on-chain push plan is a [`Pusher`], `arnacon_notifier::ChainPusher`
+//! there. Without one (a wrapper built in code, or a pusher whose key could not be made), verify answers
+//! `verifier-unavailable` and wake answers `wake-unavailable`, each with an `error!`: siphon-sip refuses the
+//! request (403) and fails the call (480 Wake Failed). That is failing closed, never a yes: no app is let in
+//! on a signature nobody checked.
 //!
 //! A verify reads the identity's binding **before** its signature, so only an identity bound here costs a
 //! chain lookup: the app listener is public, and any well-formed name would otherwise spend the RPC
@@ -128,8 +129,7 @@ pub enum Pushed {
     NoDevice,
 }
 
-/// Pushes a call to an app's devices, and stops it. Implemented in a later change; see the module
-/// documentation for what happens until then.
+/// Pushes a call to an app's devices, and stops it (`arnacon_notifier::ChainPusher`).
 pub trait Pusher: Send + Sync + Debug {
     fn wake<'a>(&'a self, wake: &'a Wake) -> Pending<'a, Result<Pushed, String>>;
     fn cancel<'a>(&'a self, cancel: &'a Cancel) -> Pending<'a, Result<(), String>>;
@@ -143,13 +143,14 @@ pub struct Wrapper {
 }
 
 impl Wrapper {
-    /// The wrapper a deployment runs: the chain verifier wherever Arnacon is enabled (whose RPC URL the
-    /// configuration already required), and no pusher yet.
+    /// The wrapper a deployment runs: the chain verifier and the chain pusher wherever Arnacon is enabled
+    /// (whose RPC URL the configuration already required).
     pub fn for_config(config: &crate::arnacon_config::ArnaconConfig) -> Self {
         Self {
             verifier: crate::arnacon_chain::ChainVerifier::for_config(config)
                 .map(|verifier| std::sync::Arc::new(verifier) as std::sync::Arc<dyn Verifier>),
-            pusher: None,
+            pusher: crate::arnacon_notifier::ChainPusher::for_config(config)
+                .map(|pusher| std::sync::Arc::new(pusher) as std::sync::Arc<dyn Pusher>),
         }
     }
 }

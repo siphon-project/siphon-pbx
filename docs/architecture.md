@@ -866,9 +866,8 @@ Microsoft's real SDP.
 Arnacon is a sponsor whose phone app calls over HTTPS and a WebRTC data channel instead of SIP. siphon-sip
 terminates that protocol on one app listener (its `app_clients`, upstream P34, in no released siphon-sip yet),
 and the PBX binds each app identity to an extension, the way it binds a Teams user. **Calls from the app and to
-it are not wired yet, and every wake is refused today:** the bindings, the listener's rendering, the webhooks it
-asks, the signature check and the revocation below exist, but siphon-pbx cannot yet push to an app's device, so
-a wake fails closed (later changes add the push, and then the call routing).
+it are not wired yet:** the bindings, the listener's rendering, the webhooks it asks, the signature check, the
+push and the revocation below exist, and a later change adds the call routing.
 
 - **One deployment domain.** `SIPHON_PBX_ARNACON_DOMAIN` names the SIP domain the app listener is served under;
   an identity is addressed `sip:<identity>@<domain>`. Set, the deployment is an Arnacon endpoint; unset, binding
@@ -891,7 +890,8 @@ a wake fails closed (later changes add the push, and then the call routing).
   signed request (the identity it answers must be exactly the request's `from`, in the stored lower-case form)
   and rechecks an identity before each call: not bound, or its organisation disabled, answers `ok: false` with
   `close: true`, and a database it cannot read is a 503. Wake pushes the call to the identity's devices, and
-  `type: cancel` stops it. With no verifier or push configured both refuse, with an `error!` each time.
+  `type: cancel` stops it. With no verifier or pusher (a pusher whose key could not be made) both refuse, with an
+  `error!` each time.
 - **The signature check.** A verify reads the identity's binding first, so only an identity bound here costs a
   chain lookup (the listener is public). Then the signer of `x_sign` over `x_data` is recovered as an EIP-191
   `personal_sign` (secp256k1, `k256`; keccak-256, `sha3`) and compared with the identity's owner on Polygon: one
@@ -902,6 +902,22 @@ a wake fails closed (later changes add the push, and then the call routing).
   `did-unsupported` (a DID's owner is in Arnacon's off-chain mapping service); a chain that cannot be reached is a
   503. The arithmetic is tested against EIP-137, EIP-2098, ERC-721's interface id and eth-account's published
   `personal_sign` vector, never against a round trip of its own.
+- **The push.** A wake runs the push plan the identity's wallet has on the chain, as Arnacon's own server does:
+  the wallet is the identity's ENS resolver `addr`, else its owner (`SIPHON_PBX_ARNACON_ENS_REGISTRY`, the
+  NameWrapper when it holds the name); the plan is one `eth_call` of the notifier's
+  `getApplicationTokenPlan(identity, wallet, message, 0)` (`SIPHON_PBX_ARNACON_NOTIFIER`), whose message is the
+  Arnacon offer built from siphon-sip's wake (`type`, `from`, `to`, `sessionId`, `sdp`, `candidates`, `isCall`,
+  `callNonce`, `label`, `callerName`, `multiring`). The plan's steps (`arnacon_push`, a sans-IO interpreter of the
+  two reference executors Arnacon publishes) are HTTP requests with one fallback each and local operations:
+  `CLIENT_GENERATE`, `CLIENT_ETH_SIGN` (signed by a key made at start and never kept, as Arnacon's server does),
+  `CLIENT_ABI_ENCODE`/`DECODE` (the Solidity ABI, tested against the specification's own examples),
+  `CLIENT_JSON_EXTRACT`, `CLIENT_CONDITION`, `CLIENT_RETURN` and `CHAIN_READ`. Every HTTP step goes over HTTPS to
+  the public internet only, 10 seconds each, the whole wake within 12 (siphon-sip waits 15). A delivered plan is
+  `pushed: 1`; no wallet or an empty plan is `no-device`; anything else is `wake-failed` (480 in siphon-sip).
+  A cancel runs the same plan with type 2 and a `cancel` message, carrying the caller and session its wake did.
+  A step to Apple's push service goes over HTTP/2 (TLS with ALPN `h2`, which the server must agree to), the only
+  protocol it speaks; every other step is HTTP/1.1. A step that fails either way falls to its `fallbackUrl`.
+  A DID has no wallet on the chain, so it has no device here.
 - **Revocation.** Taking a line away, rebinding it, deleting its extension, and disabling or deleting its
   organisation record the identities in `app_identity_changes` (migration 0148, sharing the credential changes'
   generation), and every node asks its own siphon-sip to end their sessions
