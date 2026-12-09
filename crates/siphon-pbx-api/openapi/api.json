@@ -10805,6 +10805,10 @@
           "silent_hold": {
             "type": "boolean",
             "description": "With no `hold_prompt`, the caller hears silence instead of the ringback tone. Ignored while a prompt is set. Left out, it is false."
+          },
+          "bridge_tone": {
+            "type": "boolean",
+            "description": "Beep to the caller, and to nobody else, when a warm transfer's destination takes the call, just before the two are joined. Left out, it is false."
           }
         },
         "required": [
@@ -10836,11 +10840,15 @@
           },
           "silent_hold": {
             "type": "boolean"
+          },
+          "bridge_tone": {
+            "type": "boolean"
           }
         },
         "required": [
           "allow_any_number",
           "any_number_permitted",
+          "bridge_tone",
           "destinations",
           "hold_prompt",
           "silent_hold"

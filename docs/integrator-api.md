@@ -291,7 +291,8 @@ Scope `organisations:read`. The organisation's transfer settings:
   "allow_any_number": true,
   "any_number_permitted": true,
   "hold_prompt": null,
-  "silent_hold": false
+  "silent_hold": false,
+  "bridge_tone": false
 }
 ```
 
@@ -308,12 +309,14 @@ Scope `organisations:read`. The organisation's transfer settings:
   prompt first (`POST .../prompts`, scope `prompts:write`) and set the `id` it answers with here.
 - `silent_hold`: with no `hold_prompt`, `true` leaves the caller in silence instead of the ringback tone. A set
   `hold_prompt` always wins.
+- `bridge_tone`: `true` plays a short beep to the caller, and to nobody else, when a warm transfer's destination
+  takes the call, just before the two are joined. Off by default.
 
 ### `PUT /operator/organisations/{organisation}/transfer-destinations`
 
 Scope `organisations:write`. **Replaces the whole settings** with the body: `destinations` (required, `[]` for
-none), `allow_any_number` (default `false`), `hold_prompt` (default `null`, the ringback tone) and `silent_hold` (default
-`false`). A destination left out is removed
+none), `allow_any_number` (default `false`), `hold_prompt` (default `null`, the ringback tone), `silent_hold` (default
+`false`) and `bridge_tone` (default `false`). A destination left out is removed
 and a field left out is reset, so send everything the organisation should keep. Answers 200 with the settings as
 `GET` reads them.
 

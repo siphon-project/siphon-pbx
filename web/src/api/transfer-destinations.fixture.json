@@ -2,6 +2,7 @@
   "forbidden": {
     "allow_any_number": false,
     "any_number_permitted": false,
+    "bridge_tone": false,
     "destinations": [
       {
         "description": "Buying something new",
@@ -51,6 +52,7 @@
   "settings": {
     "allow_any_number": true,
     "any_number_permitted": true,
+    "bridge_tone": false,
     "destinations": [
       {
         "description": "Buying something new",

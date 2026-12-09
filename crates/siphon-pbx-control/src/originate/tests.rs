@@ -2249,6 +2249,7 @@ fn settings(any_number: bool) -> ForATransfer {
         ],
         any_number,
         hold: siphon_pbx_flow::hold::HoldAudio::Silence,
+        bridge_tone: false,
     }
 }
 

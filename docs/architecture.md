@@ -1804,8 +1804,16 @@ only while the call is at the voice block the session was opened for.
      is for).
   4. **Accepted**: the music stops, the consult's bot is detached from its leg, and the caller's channel is
      bridged to the consult's (`bridge {with}`, the caller the anchor so its recording and tee are re-applied).
-     Both legs are this application's own channels, so siphon-sip's `Replaces` gap does not arise. Only the
-     join settles it `completed`: a bridge refused, or a destination that hangs up between its accept and
+     Both legs are this application's own channels, so siphon-sip's `Replaces` gap does not arise. With the
+     organisation's `bridge_tone` on (migration 0147, default off, `TransferLeg::Consult.bridge_tone`), the
+     caller alone is beeped first: the executor emits `PlayBridgeBeep` after the stop and holds the join until
+     `PlaybackFinished`, a `CommandFailed` for the play, or a two second guard timer (`BRIDGE_BEEP_GUARD_MS`, which
+     stands in for the transfer's own timer meanwhile), then emits `ConnectConsult`. The action
+     (`Action::BridgeBeep`) plays the voicemail's beep file but, unlike `Action::Beep`, never fails the call: a
+     beep that cannot be loaded or played is logged at error and handed back as a failed command, which the
+     executor takes as the beep's end. The destination keeps hearing the consult bot during the beep, and a
+     consult that fails or a caller who hangs up during it is handled by the ordinary arms (the beep is stopped,
+     the guard called off, nothing is joined). Only the join settles it `completed`: a bridge refused, or a destination that hangs up between its accept and
      the join, is a transfer that did not go through.
   5. **Anything else** — declined, busy, nobody answered, the destination hanging up, its bot ending without a
      verdict, the consult not placeable — hangs the consult up, stops the music and gives the caller back to

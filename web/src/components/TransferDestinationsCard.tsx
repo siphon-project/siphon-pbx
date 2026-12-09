@@ -25,6 +25,7 @@ export function TransferDestinationsCard() {
   const [anyNumber, setAnyNumber] = useState(false);
   const [holdPrompt, setHoldPrompt] = useState<string | null>(null);
   const [silentHold, setSilentHold] = useState(false);
+  const [bridgeTone, setBridgeTone] = useState(false);
   const [busy, setBusy] = useState(false);
   const viewing = useViewing();
   const directory = useDirectory();
@@ -37,6 +38,7 @@ export function TransferDestinationsCard() {
       setAnyNumber(read.allow_any_number);
       setHoldPrompt(read.hold_prompt);
       setSilentHold(read.silent_hold);
+      setBridgeTone(read.bridge_tone);
     } catch (error) {
       toastError(error);
     }
@@ -61,12 +63,14 @@ export function TransferDestinationsCard() {
         allow_any_number: anyNumber,
         hold_prompt: holdPrompt,
         silent_hold: silentHold,
+        bridge_tone: bridgeTone,
       });
       setStored(written);
       setDestinations(written.destinations);
       setAnyNumber(written.allow_any_number);
       setHoldPrompt(written.hold_prompt);
       setSilentHold(written.silent_hold);
+      setBridgeTone(written.bridge_tone);
       toast("Transfer destinations saved");
       await refresh("transferDestinations");
     } catch (error) {
@@ -141,6 +145,10 @@ export function TransferDestinationsCard() {
               onChange={(event) => setSilentHold(event.target.checked)}
             />
             Silence instead of ringback when no hold prompt is set
+          </label>
+          <label className="row" style={{ gap: 8 }}>
+            <input type="checkbox" checked={bridgeTone} onChange={(event) => setBridgeTone(event.target.checked)} />
+            Beep to the caller when the transfer connects
           </label>
           {!permitted ? (
             <div className="notice warn">

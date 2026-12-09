@@ -170,6 +170,12 @@ pub const REFER_VERDICT_MS: u64 = 60_000;
 /// left on hold: it hangs the consult up and gives the caller back to the bot.
 pub const CONSULT_MS: u64 = 60_000;
 
+/// How long the beep a warm transfer plays to the caller before the join is waited for. The beep is a
+/// fraction of a second, and its end normally arrives long before this; the timer is for the beep whose end
+/// never does (a media engine that lost the playback), which must delay the join by a moment and never
+/// leave an accepted transfer unconnected with the caller listening to nothing.
+pub const BRIDGE_BEEP_GUARD_MS: u64 = 2_000;
+
 /// Where a warm transfer's consult goes, already authorised and resolved by the backend: one person,
 /// because a consult asks one person whether they take the call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
@@ -225,6 +231,11 @@ pub enum TransferLeg {
         summary: String,
         #[serde(default, alias = "hold_prompt")]
         hold: HoldAudio,
+        /// Beep to the caller, and to nobody else, once the destination has taken the call and before the
+        /// two are joined. Off where the document says nothing, so a transfer written before it existed
+        /// keeps its behaviour.
+        #[serde(default)]
+        bridge_tone: bool,
     },
 }
 
@@ -596,6 +607,11 @@ pub enum Command {
     /// dead while the bot is away consulting. No [`Event::PlaybackFinished`] follows, ever, so nothing waits
     /// for one.
     PlayToneOnHold { tone: String },
+    /// Beep to the caller once a warm transfer's destination has taken the call, before
+    /// [`Command::ConnectConsult`]. [`Event::PlaybackFinished`] follows, and the join waits for it, for a
+    /// [`Event::CommandFailed`] that names this play, or for [`BRIDGE_BEEP_GUARD_MS`]: a beep that cannot be
+    /// played never keeps an accepted transfer from connecting.
+    PlayBridgeBeep,
     /// Place a warm transfer's consult: call `target` on a leg of its own, answered by **the same bot** on a
     /// new consult session that is told `summary`, while the caller waits on hold. Ringing lasts at most
     /// `timeout_ms`. [`Event::ConsultAnswered`], then [`Event::ConsultAccepted`] or
@@ -1228,6 +1244,11 @@ struct ConsultInFlight {
     on_hold_music: bool,
     answered: bool,
     accepted: bool,
+    /// Whether the caller is to be beeped when the destination accepts.
+    bridge_tone: bool,
+    /// The destination has accepted and the caller is hearing the beep: the join waits for it. While it is
+    /// set, the transfer's timer is the beep's guard.
+    beeping: bool,
 }
 
 impl ConsultInFlight {
@@ -4026,6 +4047,7 @@ impl CallExecutor {
                 target,
                 summary,
                 hold,
+                bridge_tone,
             } => {
                 out.push(Command::DetachVoiceBot);
                 self.bot_holds_the_audio = false;
@@ -4056,6 +4078,8 @@ impl CallExecutor {
                     on_hold_music,
                     answered: false,
                     accepted: false,
+                    bridge_tone,
+                    beeping: false,
                 });
                 out.push(Command::PlaceConsult {
                     target,
@@ -4165,29 +4189,27 @@ impl CallExecutor {
             // a bridge refused, or a destination that hangs up in the moment between, is not a transfer that
             // went through, and the caller must then go back to the bot rather than be left with nobody.
             (TransferKind::Warm, Event::ConsultAccepted) => {
-                if let Some(consult) = &mut transfer.consult
-                    && !consult.accepted
-                {
-                    consult.accepted = true;
-                    consult.answered = true;
-                    if consult.on_hold_music {
-                        consult.on_hold_music = false;
-                        out.push(Command::StopPlayback);
-                    }
-                    out.push(Command::ConnectConsult);
-                    self.record(
-                        now,
-                        Some(&state.node),
-                        Step::Note {
-                            text: format!(
-                                "{} takes the call; connecting the caller",
-                                said(&transfer.to)
-                            ),
-                        },
-                    );
-                }
+                self.consult_accepted(&state, &mut transfer, now, out);
                 state.transfer = Some(transfer);
                 self.phase = Phase::Voice(state);
+                return;
+            }
+            // The beep to the caller is over, or could not be had, or never reported: the join goes ahead.
+            (TransferKind::Warm, Event::PlaybackFinished) if Self::is_beeping(&transfer) => {
+                self.connect_after_the_beep(state, transfer, None, now, out);
+                return;
+            }
+            (TransferKind::Warm, Event::TimerFired { timer })
+                if Self::is_beeping(&transfer) && Some(timer) == transfer.timer =>
+            {
+                transfer.timer = None;
+                self.connect_after_the_beep(
+                    state,
+                    transfer,
+                    Some("the beep's end was not reported in time"),
+                    now,
+                    out,
+                );
                 return;
             }
             (TransferKind::Warm, Event::ConsultConnected)
@@ -4368,7 +4390,8 @@ impl CallExecutor {
                 // a caller left listening to music with nothing driving the call.
                 if let Some(warm) = &transfer.consult {
                     out.push(Command::HangUpConsult);
-                    if warm.on_hold_music {
+                    // The caller is still hearing either the hold audio or, after an accept, the beep.
+                    if warm.on_hold_music || warm.beeping {
                         out.push(Command::StopPlayback);
                     }
                     if transfer.bot_gone.is_none() {
@@ -4404,6 +4427,89 @@ impl CallExecutor {
                 }
             }
         }
+    }
+
+    /// The destination took the call: stop the hold audio, then either join the legs or, where the
+    /// organisation asked for it, beep to the caller first and let the beep's end join them.
+    fn consult_accepted(
+        &mut self,
+        state: &VoiceState,
+        transfer: &mut TransferInFlight,
+        now: Timestamp,
+        out: &mut Vec<Command>,
+    ) {
+        let Some(consult) = &mut transfer.consult else {
+            return;
+        };
+        if consult.accepted {
+            return;
+        }
+        consult.accepted = true;
+        consult.answered = true;
+        if consult.on_hold_music {
+            consult.on_hold_music = false;
+            out.push(Command::StopPlayback);
+        }
+        let text = if consult.bridge_tone {
+            // The join waits for the beep. The transfer's own timer is called off for the beep's guard, so
+            // that whichever way the beep ends, one timer is armed and one is cancelled, and a call that
+            // ends meanwhile calls off the guard as it does the transfer's timer.
+            consult.beeping = true;
+            if let Some(timer) = transfer.timer.take() {
+                out.push(Command::CancelTimer { timer });
+            }
+            out.push(Command::PlayBridgeBeep);
+            transfer.timer = Some(self.start_timer(BRIDGE_BEEP_GUARD_MS, out));
+            format!(
+                "{} takes the call; beeping to the caller before connecting",
+                said(&transfer.to)
+            )
+        } else {
+            out.push(Command::ConnectConsult);
+            format!(
+                "{} takes the call; connecting the caller",
+                said(&transfer.to)
+            )
+        };
+        self.record(now, Some(&state.node), Step::Note { text });
+    }
+
+    fn is_beeping(transfer: &TransferInFlight) -> bool {
+        transfer
+            .consult
+            .as_ref()
+            .is_some_and(|consult| consult.beeping)
+    }
+
+    /// The beep to the caller is over (or `trouble` says why it is treated as over): call off its guard,
+    /// join the legs, and bound the join as the accept would have.
+    fn connect_after_the_beep(
+        &mut self,
+        mut state: VoiceState,
+        mut transfer: TransferInFlight,
+        trouble: Option<&str>,
+        now: Timestamp,
+        out: &mut Vec<Command>,
+    ) {
+        if let Some(timer) = transfer.timer.take() {
+            out.push(Command::CancelTimer { timer });
+        }
+        if let Some(consult) = &mut transfer.consult {
+            consult.beeping = false;
+        }
+        if let Some(trouble) = trouble {
+            self.record(
+                now,
+                Some(&state.node),
+                Step::Note {
+                    text: format!("the caller's beep did not play ({trouble}); connecting anyway"),
+                },
+            );
+        }
+        transfer.timer = Some(self.start_timer(CONSULT_MS, out));
+        out.push(Command::ConnectConsult);
+        state.transfer = Some(transfer);
+        self.phase = Phase::Voice(state);
     }
 
     /// What the block a bot is serving wants of it, read off the flow as its report arrives rather
@@ -4854,7 +4960,18 @@ impl CallExecutor {
         out: &mut Vec<Command>,
     ) {
         let message = format!("this step could not be carried out: {reason}");
-        let phase = std::mem::replace(&mut self.phase, Phase::Finished);
+        let phase = match std::mem::replace(&mut self.phase, Phase::Finished) {
+            // The one thing a failed play does not end: the beep a warm transfer plays to the caller as the
+            // destination takes the call. The caller was never going to be left without a join over a
+            // beep, so it is the beep's end, and the join goes ahead.
+            Phase::Voice(mut state) if state.transfer.as_ref().is_some_and(Self::is_beeping) => {
+                if let Some(transfer) = state.transfer.take() {
+                    self.connect_after_the_beep(state, transfer, Some(&reason), now, out);
+                }
+                return;
+            }
+            phase => phase,
+        };
         if let Some(timer) = Self::pending_timer(&phase) {
             out.push(Command::CancelTimer { timer });
         }

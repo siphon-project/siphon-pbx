@@ -15,11 +15,11 @@ use std::sync::Arc;
 use jiff::Timestamp;
 use siphon_pbx_flow::directory::{ForwardTarget, Forwarding, MailboxSettings, StaticDirectory};
 use siphon_pbx_flow::executor::{
-    BotReport, CALL_HANDLING_MS, CONSULT_MS, CallExecutor, CallInfo, Command, ConsultRecord,
-    ConsultTarget, DivertTo, Event, HangupCause, LoadedFlow, MAX_FLOW_HANDOFFS, MAX_FORWARD_HOPS,
-    MEDIA_SETTLE_MS, OVERRIDE_SET_MS, Outcome, PICK_UP_MS, RECORDING_START_MS, REFER_VERDICT_MS,
-    Step, TRANSCRIPTION_START_MS, TRANSFER_RING_MS, TRANSLATION_START_MS, TimerId, TransferLeg,
-    TransferVerdict, VOICEMAIL_BEEP_GAP_MS, VoiceBotVisit, VoiceOption,
+    BRIDGE_BEEP_GUARD_MS, BotReport, CALL_HANDLING_MS, CONSULT_MS, CallExecutor, CallInfo, Command,
+    ConsultRecord, ConsultTarget, DivertTo, Event, HangupCause, LoadedFlow, MAX_FLOW_HANDOFFS,
+    MAX_FORWARD_HOPS, MEDIA_SETTLE_MS, OVERRIDE_SET_MS, Outcome, PICK_UP_MS, RECORDING_START_MS,
+    REFER_VERDICT_MS, Step, TRANSCRIPTION_START_MS, TRANSFER_RING_MS, TRANSLATION_START_MS,
+    TimerId, TransferLeg, TransferVerdict, VOICEMAIL_BEEP_GAP_MS, VoiceBotVisit, VoiceOption,
 };
 use siphon_pbx_flow::hold::HoldAudio;
 use siphon_pbx_flow::ids::TrunkId;
@@ -7544,12 +7544,17 @@ fn ringback_hold() -> HoldAudio {
 }
 
 fn consult_201(hold: HoldAudio) -> TransferLeg {
+    consult_201_beeping(hold, false)
+}
+
+fn consult_201_beeping(hold: HoldAudio, bridge_tone: bool) -> TransferLeg {
     TransferLeg::Consult {
         target: ConsultTarget::Extension {
             extension: ExtensionId::from("201"),
         },
         summary: "wants to change an order".to_owned(),
         hold,
+        bridge_tone,
     }
 }
 
@@ -7567,6 +7572,7 @@ fn warm_commands(simulation: &Simulation) -> Vec<Command> {
                     | Command::PlayToneOnHold { .. }
                     | Command::PlaceConsult { .. }
                     | Command::StopPlayback
+                    | Command::PlayBridgeBeep
                     | Command::ConnectConsult
                     | Command::HangUpConsult
                     | Command::ReattachVoiceBot
@@ -7964,6 +7970,297 @@ fn a_caller_who_hangs_up_mid_consult_has_the_consult_torn_down_and_the_bot_answe
     assert_eq!(verdicts(&simulation), vec![TransferVerdict::Failed]);
     // Nobody to give back to: the caller is gone.
     assert!(!issued(&simulation, |command| *command == Command::ReattachVoiceBot));
+}
+
+fn placed_201() -> Command {
+    Command::PlaceConsult {
+        target: ConsultTarget::Extension {
+            extension: ExtensionId::from("201"),
+        },
+        summary: "wants to change an order".to_owned(),
+        timeout_ms: TRANSFER_RING_MS,
+    }
+}
+
+fn accepted_by_201(bridge_tone: bool) -> Simulation {
+    let mut scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Available, Some(3_000)))],
+    );
+    scenario.bot = transfers(
+        5_000,
+        consult_201_beeping(ringback_hold(), bridge_tone),
+        None,
+    );
+    scenario.consult = Some(ConsultAnswer::Accepts { after_ms: 4_000 });
+    let simulation = run(bot_flow(300), &scenario);
+    assert!(matches!(simulation.outcome, Outcome::Transferred { .. }));
+    simulation
+}
+
+#[test]
+fn a_warm_transfer_with_the_bridge_tone_beeps_to_the_caller_between_the_hold_and_the_join() {
+    let simulation = accepted_by_201(true);
+    assert_eq!(
+        warm_commands(&simulation),
+        vec![
+            Command::DetachVoiceBot,
+            Command::PlayToneOnHold {
+                tone: "ringback_eu".to_owned()
+            },
+            placed_201(),
+            Command::StopPlayback,
+            Command::PlayBridgeBeep,
+            Command::ConnectConsult,
+            Command::AnswerTransfer {
+                verdict: TransferVerdict::Completed,
+                reason: None
+            },
+            Command::StopVoiceBot,
+        ]
+    );
+    // The beep is the only thing between the accept and the join, and the join waits for it: a beep is
+    // half a second, which is what delays the bot's verdict.
+    let mut scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Available, Some(3_000)))],
+    );
+    scenario.bot = transfers(5_000, consult_201_beeping(ringback_hold(), true), None);
+    scenario.consult = Some(ConsultAnswer::Accepts { after_ms: 4_000 });
+    assert_eq!(
+        answered_at_ms(&simulation, &scenario),
+        5_000 + 3_000 + 4_000 + 500
+    );
+    // Once, and with its guard called off: nothing is left armed once the join is over.
+    assert_eq!(
+        simulation
+            .commands
+            .iter()
+            .filter(|timed| timed.command == Command::PlayBridgeBeep)
+            .count(),
+        1
+    );
+    assert_eq!(
+        consult_recorded(&simulation),
+        Some(ConsultRecord {
+            answered: true,
+            accepted: true
+        })
+    );
+}
+
+#[test]
+fn a_warm_transfer_without_the_bridge_tone_connects_at_the_accept_exactly_as_it_always_did() {
+    let simulation = accepted_by_201(false);
+    assert_eq!(
+        warm_commands(&simulation),
+        vec![
+            Command::DetachVoiceBot,
+            Command::PlayToneOnHold {
+                tone: "ringback_eu".to_owned()
+            },
+            placed_201(),
+            Command::StopPlayback,
+            Command::ConnectConsult,
+            Command::AnswerTransfer {
+                verdict: TransferVerdict::Completed,
+                reason: None
+            },
+            Command::StopVoiceBot,
+        ]
+    );
+    assert!(!issued(&simulation, |command| *command == Command::PlayBridgeBeep));
+}
+
+#[test]
+fn a_transfer_leg_written_without_a_bridge_tone_reads_as_off() {
+    let leg: TransferLeg = serde_json::from_str(
+        r#"{"leg":"consult","target":{"to":"extension","extension":"201"},"summary":"s"}"#,
+    )
+    .expect("a consult leg");
+    assert!(matches!(
+        leg,
+        TransferLeg::Consult {
+            bridge_tone: false,
+            ..
+        }
+    ));
+    let on: TransferLeg = serde_json::from_str(
+        r#"{"leg":"consult","target":{"to":"extension","extension":"201"},"summary":"s","bridge_tone":true}"#,
+    )
+    .expect("a consult leg");
+    assert!(matches!(
+        on,
+        TransferLeg::Consult {
+            bridge_tone: true,
+            ..
+        }
+    ));
+}
+
+/// Driven by hand, with the caller beeped at the join, to the moment the destination has accepted.
+fn beeping_by_hand() -> (CallExecutor, StaticDirectory, Timestamp, Vec<Command>) {
+    let flow = bot_flow(300);
+    let start = at(WEDNESDAY_1728);
+    let call = CallInfo {
+        caller_number: "+15550142".to_owned(),
+        caller_name: String::new(),
+        dialled_number: "+15550100".to_owned(),
+        caller_withheld: false,
+    };
+    let directory = directory();
+    let (mut executor, _) = CallExecutor::start(flow, call, start, &directory);
+    executor.handle(
+        start,
+        Event::VoiceTransferRequested {
+            to: "support".to_owned(),
+            leg: consult_201_beeping(ringback_hold(), true),
+            timeout_ms: TRANSFER_RING_MS,
+        },
+        &directory,
+    );
+    executor.handle(start, Event::ConsultAnswered, &directory);
+    let accepted = executor.handle(start, Event::ConsultAccepted, &directory);
+    (executor, directory, start, accepted)
+}
+
+/// The timer a batch of commands armed, if it armed one.
+fn armed(commands: &[Command]) -> Option<(TimerId, u64)> {
+    commands.iter().find_map(|command| match command {
+        Command::StartTimer { timer, after_ms } => Some((*timer, *after_ms)),
+        _ => None,
+    })
+}
+
+#[test]
+fn the_accept_stops_the_hold_beeps_and_waits_for_the_beep_before_connecting() {
+    let (_, _, _, accepted) = beeping_by_hand();
+    assert!(accepted.contains(&Command::StopPlayback), "{accepted:?}");
+    assert!(accepted.contains(&Command::PlayBridgeBeep), "{accepted:?}");
+    assert!(!accepted.contains(&Command::ConnectConsult), "{accepted:?}");
+    let (_, guard) = armed(&accepted).expect("the beep has a guard");
+    assert_eq!(guard, BRIDGE_BEEP_GUARD_MS);
+    // The transfer's own timer is called off for it, so one is armed and one is not left running.
+    assert!(
+        accepted
+            .iter()
+            .any(|command| matches!(command, Command::CancelTimer { .. })),
+        "{accepted:?}"
+    );
+}
+
+#[test]
+fn the_end_of_the_beep_connects_and_calls_the_guard_off() {
+    let (mut executor, directory, start, accepted) = beeping_by_hand();
+    let (guard, _) = armed(&accepted).expect("a guard");
+    let finished = executor.handle(start, Event::PlaybackFinished, &directory);
+    assert!(finished.contains(&Command::ConnectConsult), "{finished:?}");
+    assert!(
+        finished.contains(&Command::CancelTimer { timer: guard }),
+        "{finished:?}"
+    );
+    // The control for the join: it completes the transfer.
+    executor.handle(start, Event::ConsultConnected, &directory);
+    assert!(matches!(
+        executor.outcome(),
+        Some(Outcome::Transferred { mode, .. }) if mode == "warm"
+    ));
+}
+
+#[test]
+fn a_beep_whose_end_never_comes_connects_when_its_guard_fires() {
+    let (mut executor, directory, start, accepted) = beeping_by_hand();
+    let (guard, _) = armed(&accepted).expect("a guard");
+    let fired = executor.handle(start, Event::TimerFired { timer: guard }, &directory);
+    assert!(fired.contains(&Command::ConnectConsult), "{fired:?}");
+    // It fired, so there is nothing to cancel; and the end that arrives late joins nothing twice.
+    assert!(
+        !fired.contains(&Command::CancelTimer { timer: guard }),
+        "{fired:?}"
+    );
+    let late = executor.handle(start, Event::PlaybackFinished, &directory);
+    assert!(!late.contains(&Command::ConnectConsult), "{late:?}");
+}
+
+#[test]
+fn a_beep_that_fails_to_play_connects_instead_of_failing_the_call() {
+    let (mut executor, directory, start, accepted) = beeping_by_hand();
+    let (guard, _) = armed(&accepted).expect("a guard");
+    let failed = executor.handle(
+        start,
+        Event::CommandFailed {
+            reason: "a prompt failed to play (no such file)".to_owned(),
+        },
+        &directory,
+    );
+    assert!(failed.contains(&Command::ConnectConsult), "{failed:?}");
+    assert!(
+        failed.contains(&Command::CancelTimer { timer: guard }),
+        "{failed:?}"
+    );
+    assert!(!executor.is_finished());
+    assert!(!failed.contains(&Command::Hangup {
+        cause: HangupCause::FlowError
+    }));
+    // The control: the same event with no beep under way is still the call's failure.
+    let (mut plain, directory, start) = warm_by_hand();
+    plain.handle(start, Event::ConsultAccepted, &directory);
+    let ended = plain.handle(
+        start,
+        Event::CommandFailed {
+            reason: "a prompt failed to play (no such file)".to_owned(),
+        },
+        &directory,
+    );
+    assert!(!ended.contains(&Command::ConnectConsult), "{ended:?}");
+    assert!(plain.is_finished());
+}
+
+#[test]
+fn a_consult_that_fails_during_the_beep_gives_the_caller_back_and_never_connects() {
+    let (mut executor, directory, start, accepted) = beeping_by_hand();
+    let (guard, _) = armed(&accepted).expect("a guard");
+    let gone = executor.handle(
+        start,
+        Event::ConsultFailed {
+            verdict: TransferVerdict::Failed,
+            reason: "the destination hung up".to_owned(),
+        },
+        &directory,
+    );
+    assert!(gone.contains(&Command::HangUpConsult), "{gone:?}");
+    // The beep may still be sounding, so it is stopped; the caller goes back to the bot.
+    assert!(gone.contains(&Command::StopPlayback), "{gone:?}");
+    assert!(gone.contains(&Command::ReattachVoiceBot), "{gone:?}");
+    assert!(!gone.contains(&Command::ConnectConsult), "{gone:?}");
+    assert!(
+        gone.contains(&Command::CancelTimer { timer: guard }),
+        "{gone:?}"
+    );
+    assert!(!executor.is_finished());
+    // A beep that ends afterwards, or a guard that fires, connects nothing.
+    let late = executor.handle(start, Event::PlaybackFinished, &directory);
+    assert!(!late.contains(&Command::ConnectConsult), "{late:?}");
+    let timer = executor.handle(start, Event::TimerFired { timer: guard }, &directory);
+    assert!(!timer.contains(&Command::ConnectConsult), "{timer:?}");
+}
+
+#[test]
+fn a_caller_who_hangs_up_during_the_beep_ends_the_call_cleanly_and_calls_the_guard_off() {
+    let (mut executor, directory, start, accepted) = beeping_by_hand();
+    let (guard, _) = armed(&accepted).expect("a guard");
+    let hung_up = executor.handle(start, Event::CallerHungUp, &directory);
+    assert!(
+        hung_up.contains(&Command::CancelTimer { timer: guard }),
+        "{hung_up:?}"
+    );
+    assert!(hung_up.contains(&Command::HangUpConsult), "{hung_up:?}");
+    assert!(!hung_up.contains(&Command::ConnectConsult), "{hung_up:?}");
+    assert!(executor.is_finished());
+    assert!(matches!(
+        executor.outcome(),
+        Some(Outcome::CallerHungUp { .. })
+    ));
 }
 
 /// Driven by hand: the two cases the simulator's one consult answer cannot reach.

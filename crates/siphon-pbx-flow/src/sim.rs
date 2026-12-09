@@ -853,7 +853,7 @@ impl<'scenario> World<'scenario> {
                     };
                     self.schedule(now, Pending::FlowSettled { event });
                 }
-                Command::PlayTone { .. } => {
+                Command::PlayTone { .. } | Command::PlayBridgeBeep => {
                     self.playback += 1;
                     let generation = self.playback;
                     self.schedule(

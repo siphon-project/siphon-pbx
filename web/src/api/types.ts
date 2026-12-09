@@ -2975,6 +2975,8 @@ export interface TransferSettings {
   allow_any_number: boolean;
   hold_prompt: string | null;
   silent_hold: boolean;
+  /** Beep to the caller, and nobody else, when a warm transfer's destination takes the call. */
+  bridge_tone: boolean;
 }
 
 /** As read back: also whether the operator lets organisations allow any number at all. */

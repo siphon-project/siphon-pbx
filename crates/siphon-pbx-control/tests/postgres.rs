@@ -4229,6 +4229,7 @@ async fn the_operators_bot_is_reached_with_its_own_setting_and_told_the_calling_
         allow_any_number: true,
         hold_prompt: None,
         silent_hold: false,
+        bridge_tone: false,
     };
     transfer_destinations::replace(
         database,
@@ -7763,6 +7764,7 @@ async fn the_hold_a_warm_transfer_resolves_follows_the_settings_and_the_dialling
         allow_any_number: false,
         hold_prompt: None,
         silent_hold,
+        bridge_tone: false,
     };
     let held = || async {
         transfer_destinations::for_a_transfer(database, &tenant)
@@ -7837,5 +7839,57 @@ async fn the_hold_a_warm_transfer_resolves_follows_the_settings_and_the_dialling
         .await
         .expect("silent hold off");
     assert_eq!(held().await, ringback("ringback_uk"));
+    test.finish().await.expect("cleanup");
+}
+
+/// Whether a warm transfer beeps to the caller is the organisation's own setting, read where the transfer is
+/// placed: off for an organisation nobody configured, on once written, off again when a whole-settings write
+/// leaves it out, and never moved by the hold the organisation chose.
+#[tokio::test]
+async fn the_bridge_tone_a_warm_transfer_reads_follows_the_organisations_setting() {
+    use siphon_pbx_core::transfer_destinations::{self, TransferSettings};
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let write = |silent_hold: bool, bridge_tone: bool| TransferSettings {
+        destinations: Vec::new(),
+        allow_any_number: false,
+        hold_prompt: None,
+        silent_hold,
+        bridge_tone,
+    };
+    let beeps = || async {
+        transfer_destinations::for_a_transfer(database, &tenant)
+            .await
+            .expect("settings for a transfer")
+            .bridge_tone
+    };
+    assert!(!beeps().await, "off for an organisation nobody configured");
+    transfer_destinations::replace(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        &write(false, true),
+    )
+    .await
+    .expect("bridge tone on");
+    assert!(beeps().await);
+    let view = transfer_destinations::get(database, &tenant)
+        .await
+        .expect("view");
+    assert!(view.bridge_tone && !view.silent_hold, "{view:?}");
+    // The control: the hold is chosen apart from it, and writing it back off turns the beep off.
+    transfer_destinations::replace(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        &write(true, false),
+    )
+    .await
+    .expect("bridge tone off");
+    assert!(!beeps().await);
+    let view = transfer_destinations::get(database, &tenant)
+        .await
+        .expect("view");
+    assert!(!view.bridge_tone && view.silent_hold, "{view:?}");
     test.finish().await.expect("cleanup");
 }

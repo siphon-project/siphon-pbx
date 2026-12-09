@@ -19,6 +19,9 @@ use siphon_pbx_flow::model::{CallerId, DivertReason, ToggleSetting};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Beep,
+    /// The beep a warm transfer plays to the caller as the destination takes the call. The same sound as
+    /// [`Action::Beep`], but a failure to play it never ends the call: the join goes ahead.
+    BridgeBeep,
     Record {
         mailbox: MailboxId,
         max_secs: u32,
@@ -333,6 +336,7 @@ pub fn translate(command: &Command) -> Action {
         },
         Command::CancelTimer { timer } => Action::CancelTimer { timer: *timer },
         Command::PlayTone { .. } => Action::Beep,
+        Command::PlayBridgeBeep => Action::BridgeBeep,
         Command::Record { mailbox, max_secs } => Action::Record {
             mailbox: mailbox.clone(),
             max_secs: *max_secs,
@@ -473,6 +477,10 @@ mod tests {
             translate(&Command::PlayTone { tone: Tone::Beep }),
             Action::Beep
         );
+        // The transfer's beep is the same sound but its own action, because a failure to play it must not end
+        // the call as the voicemail beep's does.
+        assert_eq!(translate(&Command::PlayBridgeBeep), Action::BridgeBeep);
+        assert_ne!(translate(&Command::PlayBridgeBeep), Action::Beep);
         assert_eq!(
             translate(&Command::Record {
                 mailbox: MailboxId::from("inbox"),

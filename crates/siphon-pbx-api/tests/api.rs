@@ -30186,7 +30186,7 @@ async fn an_administrator_sets_transfer_destinations_checked_against_its_own_dir
         empty.body,
         json!({
             "destinations": [], "allow_any_number": false, "any_number_permitted": true,
-            "hold_prompt": null, "silent_hold": false
+            "hold_prompt": null, "silent_hold": false, "bridge_tone": false
         })
     );
 
@@ -46416,6 +46416,85 @@ async fn an_operator_token_sets_and_reads_back_an_organisations_silent_hold() {
             .as_a_program("GET", &settings, &token, None)
             .await
             .body["silent_hold"],
+        true
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// The beep to the caller as a warm transfer connects: off until written, then set, read back and audited,
+/// and put back by a whole-settings write that leaves it out. It is its own setting: neither the hold nor
+/// silence changes with it.
+#[tokio::test]
+async fn bridge_tone_is_off_by_default_and_is_set_read_back_audited_and_reset_by_a_write_that_leaves_it_out()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let path = "/api/v1/settings/transfer-destinations";
+    assert_eq!(office.get(path).await.body["bridge_tone"], false);
+
+    let on = office
+        .json(
+            "PUT",
+            path,
+            json!({ "destinations": [], "allow_any_number": false, "bridge_tone": true }),
+        )
+        .await;
+    assert_eq!(on.status, StatusCode::OK, "{}", on.body);
+    assert_eq!(on.body["bridge_tone"], true);
+    assert_eq!(
+        on.body["silent_hold"], false,
+        "its own setting: {}",
+        on.body
+    );
+    assert_eq!(office.get(path).await.body["bridge_tone"], true);
+    let log = office.get("/api/v1/audit?limit=1").await;
+    assert_eq!(log.body[0]["action"], "transfer-destinations.replaced");
+    let subject = log.body[0]["subject"].as_str().expect("subject");
+    assert!(subject.contains("bridge tone on"), "{subject}");
+
+    let off = office
+        .json(
+            "PUT",
+            path,
+            json!({ "destinations": [], "allow_any_number": false }),
+        )
+        .await;
+    assert_eq!(off.body["bridge_tone"], false, "{}", off.body);
+    let log = office.get("/api/v1/audit?limit=1").await;
+    let subject = log.body[0]["subject"].as_str().expect("subject");
+    assert!(subject.contains("bridge tone off"), "{subject}");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_token_sets_and_reads_back_an_organisations_bridge_tone() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (token, _) = operator_token(
+        &mut operator,
+        "Provisioning",
+        &["organisations:read", "organisations:write"],
+    )
+    .await;
+    let settings = format!("/api/v1/operator/organisations/{id}/transfer-destinations");
+    let read = operator.as_a_program("GET", &settings, &token, None).await;
+    assert_eq!(read.body["bridge_tone"], false, "{}", read.body);
+    let set = operator
+        .as_a_program(
+            "PUT",
+            &settings,
+            &token,
+            Some(json!({ "destinations": [], "allow_any_number": false, "bridge_tone": true })),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    assert_eq!(set.body["bridge_tone"], true);
+    assert_eq!(
+        operator
+            .as_a_program("GET", &settings, &token, None)
+            .await
+            .body["bridge_tone"],
         true
     );
     test.finish().await.expect("cleanup");

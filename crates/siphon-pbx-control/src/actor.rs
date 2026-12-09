@@ -4831,6 +4831,49 @@ impl Calling<'_> {
                     Err(error) => self.verb_failed(command, error, executor, services, directory),
                 }
             }
+            // Not `Action::Beep`: this one never ends the call. A beep that could not be had or played is
+            // said so and handed to the flow as a failed command, which it takes as the beep's end, so the
+            // destination that has taken the call is still joined to the caller.
+            Action::BridgeBeep => {
+                // The same file as a voicemail's, so the one sound is one asset.
+                let played = match services.prompts.beep().await {
+                    Ok(path) => self.control.play(path).await.map_err(|error| match error {
+                        VerbError::Gone => None,
+                        error => Some(format!("the transfer beep could not be played: {error}")),
+                    }),
+                    Err(error) => Err(Some(format!(
+                        "the transfer beep could not be loaded to play: {error}"
+                    ))),
+                };
+                match played {
+                    Ok(()) => {
+                        tracing::info!(
+                            sip_call_id = self.sip_call_id,
+                            "the beep to the caller is playing while the transfer connects"
+                        );
+                        Step::Next
+                    }
+                    Err(None) => {
+                        tracing::info!(
+                            sip_call_id = self.sip_call_id,
+                            "the call was already gone when its transfer beep was due; its end will arrive on its own"
+                        );
+                        Step::Stop
+                    }
+                    Err(Some(reason)) => {
+                        tracing::error!(
+                            sip_call_id = self.sip_call_id,
+                            reason = reason.as_str(),
+                            "the beep to the caller could not be played; the transfer connects without it"
+                        );
+                        Step::Restart(executor.handle(
+                            services.clock.now(),
+                            Event::CommandFailed { reason },
+                            directory,
+                        ))
+                    }
+                }
+            }
             Action::Record { mailbox, max_secs } => {
                 let key = match siphon_pbx_core::password::random_hex(16) {
                     Ok(key) => key,
@@ -7708,6 +7751,7 @@ impl Calling<'_> {
             destinations: listed,
             any_number,
             hold,
+            bridge_tone,
         } = match services.resolver.transfer_settings(tenant).await {
             Ok(settings) => settings,
             Err(error) => {
@@ -7756,6 +7800,7 @@ impl Calling<'_> {
                         target: siphon_pbx_flow::executor::ConsultTarget::Extension { extension },
                         summary: request.summary.clone(),
                         hold: hold.clone(),
+                        bridge_tone,
                     },
                     TRANSFER_RING_MS,
                     None,
@@ -7840,6 +7885,7 @@ impl Calling<'_> {
                             },
                             summary: request.summary.clone(),
                             hold: hold.clone(),
+                            bridge_tone,
                         }
                     } else {
                         TransferLeg::DialOut {
@@ -9153,6 +9199,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::PlayRemote { .. } => "play_remote",
         Command::GoToFlow { .. } => "go_to_flow",
         Command::PlayTone { .. } => "play_tone",
+        Command::PlayBridgeBeep => "play_bridge_beep",
         Command::StopPlayback => "stop_playback",
         Command::StartTranscription { .. } => "start_transcription",
         Command::StartTranslation { .. } => "start_translation",
@@ -9307,6 +9354,7 @@ fn command_arguments(command: &Command) -> String {
         | Command::StopVoiceBot
         | Command::DetachVoiceBot
         | Command::ReleasePreparedVoiceBot
+        | Command::PlayBridgeBeep
         | Command::ConnectConsult
         | Command::HangUpConsult
         | Command::ReattachVoiceBot
@@ -25943,6 +25991,15 @@ pub(crate) mod tests {
         any_number: bool,
         hold: siphon_pbx_flow::hold::HoldAudio,
     ) -> Option<siphon_pbx_core::transfer_destinations::ForATransfer> {
+        destinations_with(any_number, hold, false)
+    }
+
+    /// [`destinations_holding`], with whether a connecting warm transfer beeps to the caller chosen.
+    fn destinations_with(
+        any_number: bool,
+        hold: siphon_pbx_flow::hold::HoldAudio,
+        bridge_tone: bool,
+    ) -> Option<siphon_pbx_core::transfer_destinations::ForATransfer> {
         Some(siphon_pbx_core::transfer_destinations::ForATransfer {
             destinations: vec![
                 TransferDestination {
@@ -25966,6 +26023,7 @@ pub(crate) mod tests {
             ],
             any_number,
             hold,
+            bridge_tone,
         })
     }
 
@@ -26825,6 +26883,7 @@ pub(crate) mod tests {
                 }],
                 any_number: false,
                 hold: siphon_pbx_flow::hold::HoldAudio::Silence,
+                bridge_tone: false,
             })
         };
         for modes in [
@@ -27093,6 +27152,16 @@ pub(crate) mod tests {
         plan: Plan,
         hold: siphon_pbx_flow::hold::HoldAudio,
     ) -> (Finished, TransferAnswer) {
+        warm_call_with(after_consult, plan, hold, false).await
+    }
+
+    /// [`warm_call_holding`], for an organisation that has chosen whether the caller is beeped at the join.
+    async fn warm_call_with(
+        after_consult: Vec<CallInput>,
+        plan: Plan,
+        hold: siphon_pbx_flow::hold::HoldAudio,
+        bridge_tone: bool,
+    ) -> (Finished, TransferAnswer) {
         let (after_bot, answer) = bot_transferring(named("manager"), TransferMode::Warm);
         let finished = run_call(
             Lookup::Live(conversation_flow()),
@@ -27100,7 +27169,7 @@ pub(crate) mod tests {
             Plan {
                 voice_bots: vec![(BOT_ID, BOT)],
                 after_bot,
-                transfer_settings: destinations_holding(false, hold),
+                transfer_settings: destinations_with(false, hold, bridge_tone),
                 after_consult,
                 ..plan
             },
@@ -27124,6 +27193,7 @@ pub(crate) mod tests {
                         | Verb::PlayLooping(_)
                         | Verb::PlayToneLooping(_)
                         | Verb::Stop
+                        | Verb::Play(_)
                         | Verb::Bridge(_)
                         | Verb::AttachBot(..)
                         | Verb::Hangup
@@ -27201,6 +27271,110 @@ pub(crate) mod tests {
             !verbs
                 .iter()
                 .any(|verb| matches!(verb, Verb::PlayToneLooping(_))),
+            "{verbs:?}"
+        );
+    }
+
+    /// An accepted warm transfer for an organisation that holds with the ringback, and has chosen whether the
+    /// caller is beeped as the legs are joined. `plan` shapes the media engine, as for any call.
+    async fn accepted_warm_transfer_beeping(
+        bridge_tone: bool,
+        plan: Plan,
+    ) -> (Vec<Verb>, TransferVerdict) {
+        use crate::consult::ConsultInput;
+        let ended = CallInput::Ended {
+            reason: "bye".to_owned(),
+            code: None,
+            initiator: None,
+        };
+        // The call ends once the legs are joined. With a beep that is after the beep, so the end rides on the
+        // media engine's report of it (`after_play`) rather than arriving while the caller is still hearing it.
+        let mut plan = plan;
+        let mut after_consult = vec![
+            consult(ConsultInput::Answered),
+            consult(ConsultInput::Accepted),
+        ];
+        if bridge_tone && plan.play.is_none() {
+            plan.after_play = vec![vec![CallInput::PlaybackFinished, ended]];
+        } else {
+            after_consult.push(ended);
+        }
+        let (finished, answer) = warm_call_with(
+            after_consult,
+            plan,
+            siphon_pbx_flow::hold::HoldAudio::Ringback {
+                tone: "ringback_eu".to_owned(),
+            },
+            bridge_tone,
+        )
+        .await;
+        let mut verbs = warm_verbs(&finished);
+        verbs.retain(|verb| !matches!(verb, Verb::Hangup));
+        (verbs, settled(answer))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_warm_transfer_with_the_bridge_tone_beeps_to_the_caller_after_the_hold_stops_and_before_the_bridge()
+     {
+        let (verbs, verdict) = accepted_warm_transfer_beeping(true, Plan::default()).await;
+        assert_eq!(verdict, TransferVerdict::Completed);
+        let beep = verbs
+            .iter()
+            .position(|verb| matches!(verb, Verb::Play(_)))
+            .unwrap_or(usize::MAX);
+        let bridge = verbs
+            .iter()
+            .position(|verb| matches!(verb, Verb::Bridge(_)))
+            .unwrap_or(usize::MAX);
+        let stop = verbs.iter().position(|verb| *verb == Verb::Stop);
+        assert!(
+            stop.is_some_and(|stop| stop < beep) && beep < bridge && bridge != usize::MAX,
+            "stop, then the beep, then the bridge: {verbs:?}"
+        );
+        assert_eq!(
+            verbs
+                .iter()
+                .filter(|verb| matches!(verb, Verb::Play(_)))
+                .count(),
+            1,
+            "{verbs:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_warm_transfer_without_the_bridge_tone_plays_no_beep() {
+        let (verbs, verdict) = accepted_warm_transfer_beeping(false, Plan::default()).await;
+        assert_eq!(verdict, TransferVerdict::Completed);
+        assert!(
+            !verbs.iter().any(|verb| matches!(verb, Verb::Play(_))),
+            "{verbs:?}"
+        );
+        assert!(
+            verbs.iter().any(|verb| matches!(verb, Verb::Bridge(_))),
+            "the control: it still bridges {verbs:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_beep_the_media_engine_refuses_does_not_keep_the_transfer_from_bridging() {
+        let (verbs, verdict) = accepted_warm_transfer_beeping(
+            true,
+            Plan {
+                play: Some(VerbError::Refused {
+                    code: "media".to_owned(),
+                    message: "the engine would not play".to_owned(),
+                }),
+                ..Plan::default()
+            },
+        )
+        .await;
+        assert_eq!(verdict, TransferVerdict::Completed, "{verbs:?}");
+        assert!(
+            verbs.iter().any(|verb| matches!(verb, Verb::Play(_))),
+            "the beep was tried: {verbs:?}"
+        );
+        assert!(
+            verbs.iter().any(|verb| matches!(verb, Verb::Bridge(_))),
             "{verbs:?}"
         );
     }

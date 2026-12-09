@@ -131,6 +131,10 @@ pub struct TransferSettings {
     /// prompt is set, which always wins. Left out of a write, it is off.
     #[serde(default)]
     pub silent_hold: bool,
+    /// Beep to the caller, and to nobody else, when a warm transfer's destination takes the call and just
+    /// before the two are joined. Off by default, and left out of a write it is off.
+    #[serde(default)]
+    pub bridge_tone: bool,
 }
 
 /// An organisation's transfer settings, as read back.
@@ -148,6 +152,8 @@ pub struct TransferSettingsView {
     pub hold_prompt: Option<PromptId>,
     /// Whether an organisation with no `hold_prompt` has the caller wait in silence.
     pub silent_hold: bool,
+    /// Whether the caller is beeped when a warm transfer connects.
+    pub bridge_tone: bool,
 }
 
 /// What a call reads when its bot asks for a transfer: the organisation's destinations, targets and all,
@@ -158,6 +164,8 @@ pub struct ForATransfer {
     pub destinations: Vec<TransferDestination>,
     pub any_number: bool,
     pub hold: HoldAudio,
+    /// Whether a warm transfer beeps to the caller as the destination takes the call.
+    pub bridge_tone: bool,
 }
 
 /// One destination as a bot is told it: no target.
@@ -481,15 +489,16 @@ pub async fn set_policy(
     Ok(policy)
 }
 
-/// The organisation's own choices on `tenants`: whether any number is allowed, its hold prompt, and whether
-/// it chose silence over the ringback tone.
+/// The organisation's own choices on `tenants`: whether any number is allowed, its hold prompt, whether it
+/// chose silence over the ringback tone, and whether a connecting warm transfer beeps to the caller.
 async fn chosen(
     client: &impl GenericClient,
     tenant: &TenantId,
-) -> Result<(bool, Option<PromptId>, bool)> {
+) -> Result<(bool, Option<PromptId>, bool, bool)> {
     let row = client
         .query_opt(
-            "SELECT allow_any_number, transfer_hold_prompt::text, transfer_silent_hold
+            "SELECT allow_any_number, transfer_hold_prompt::text, transfer_silent_hold,
+                    transfer_bridge_tone
              FROM tenants WHERE id = $1::text::uuid",
             &[&tenant.as_str()],
         )
@@ -499,11 +508,12 @@ async fn chosen(
         row.get(0),
         row.get::<_, Option<String>>(1).map(PromptId::from),
         row.get(2),
+        row.get(3),
     ))
 }
 
 async fn view(client: &impl GenericClient, tenant: &TenantId) -> Result<TransferSettingsView> {
-    let (allow_any_number, hold_prompt, silent_hold) = chosen(client, tenant).await?;
+    let (allow_any_number, hold_prompt, silent_hold, bridge_tone) = chosen(client, tenant).await?;
     Ok(TransferSettingsView {
         destinations: destinations(client, tenant).await?,
         allow_any_number,
@@ -512,6 +522,7 @@ async fn view(client: &impl GenericClient, tenant: &TenantId) -> Result<Transfer
             .organisations_may_allow_any_number,
         hold_prompt,
         silent_hold,
+        bridge_tone,
     })
 }
 
@@ -554,6 +565,7 @@ fn summary(
     allow_any_number: bool,
     hold_prompt: Option<&PromptId>,
     silent_hold: bool,
+    bridge_tone: bool,
 ) -> String {
     let listed = if destinations.is_empty() {
         "no destinations".to_owned()
@@ -576,10 +588,11 @@ fn summary(
             .join(", ")
     };
     format!(
-        "{listed}; any number {}; hold prompt {}; silent hold {}",
+        "{listed}; any number {}; hold prompt {}; silent hold {}; bridge tone {}",
         if allow_any_number { "on" } else { "off" },
         hold_prompt.map_or("none", PromptId::as_str),
-        if silent_hold { "on" } else { "off" }
+        if silent_hold { "on" } else { "off" },
+        if bridge_tone { "on" } else { "off" }
     )
 }
 
@@ -690,13 +703,14 @@ pub async fn replace(
     transaction
         .execute(
             "UPDATE tenants SET allow_any_number = $2, transfer_hold_prompt = $3::text::uuid,
-                    transfer_silent_hold = $4
+                    transfer_silent_hold = $4, transfer_bridge_tone = $5
              WHERE id = $1::text::uuid",
             &[
                 &tenant.as_str(),
                 &settings.allow_any_number,
                 &settings.hold_prompt.as_ref().map(PromptId::as_str),
                 &settings.silent_hold,
+                &settings.bridge_tone,
             ],
         )
         .await?;
@@ -710,6 +724,7 @@ pub async fn replace(
             settings.allow_any_number,
             settings.hold_prompt.as_ref(),
             settings.silent_hold,
+            settings.bridge_tone,
         ),
     )
     .await?;
@@ -762,7 +777,8 @@ pub async fn for_a_transfer(database: &Database, tenant: &TenantId) -> Result<Fo
     }
     let connection = database.get().await?;
     let listed = destinations(&*connection, tenant).await?;
-    let (allow_any_number, hold_prompt, silent_hold) = chosen(&*connection, tenant).await?;
+    let (allow_any_number, hold_prompt, silent_hold, bridge_tone) =
+        chosen(&*connection, tenant).await?;
     let permitted = policy_of(&*connection, false)
         .await?
         .organisations_may_allow_any_number;
@@ -790,6 +806,7 @@ pub async fn for_a_transfer(database: &Database, tenant: &TenantId) -> Result<Fo
         destinations: listed,
         any_number: allow_any_number && permitted,
         hold: HoldAudio::resolve(hold_prompt, silent_hold, country_code.as_deref()),
+        bridge_tone,
     })
 }
 
@@ -831,6 +848,7 @@ mod tests {
             allow_any_number: false,
             hold_prompt: None,
             silent_hold: false,
+            bridge_tone: false,
         }
     }
 
@@ -1095,21 +1113,21 @@ mod tests {
             modes: vec![TransferMode::Cold, TransferMode::Warm],
             ..destination("sales", TransferTarget::Number("+15550100".to_owned()))
         }];
-        let line = summary(&listed, true, None, false);
+        let line = summary(&listed, true, None, false, false);
         assert_eq!(
             line,
-            "sales (cold/warm); any number on; hold prompt none; silent hold off"
+            "sales (cold/warm); any number on; hold prompt none; silent hold off; bridge tone off"
         );
         assert!(!line.contains("5550100"));
         let hold = PromptId::from("33333333-3333-4333-8333-333333333333");
         assert_eq!(
-            summary(&[], false, Some(&hold), false),
+            summary(&[], false, Some(&hold), false, false),
             "no destinations; any number off; hold prompt 33333333-3333-4333-8333-333333333333; \
-             silent hold off"
+             silent hold off; bridge tone off"
         );
         assert_eq!(
-            summary(&[], false, None, true),
-            "no destinations; any number off; hold prompt none; silent hold on"
+            summary(&[], false, None, true, true),
+            "no destinations; any number off; hold prompt none; silent hold on; bridge tone on"
         );
     }
 }

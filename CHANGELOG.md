@@ -17,6 +17,12 @@ All notable changes to siphon-pbx are documented here. The format follows
   account with the token beside it. The token pages offer the scopes and the OpenAPI document and
   `docs/integrator-api.md` describe the routes.
 
+- **A warm transfer can beep to the caller when it connects.** With `bridge_tone: true` in the transfer settings
+  (migration 0147, off by default, a checkbox on the transfer destinations card), the caller hears the short beep
+  once the destination has taken the call and before the two are joined, so a caller who was on hold knows the line is
+  changing hands. Only the caller hears it, a beep that cannot be played never stops the transfer connecting, and
+  nothing changes for an organisation that leaves it off.
+
 ### Changed
 
 - **A caller held for a warm transfer hears the regional ringback tone instead of silence.** An organisation with no

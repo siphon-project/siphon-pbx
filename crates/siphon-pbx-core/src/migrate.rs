@@ -1295,6 +1295,13 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 145,
         sql: include_str!("../migrations/0146_transfer_silent_hold.sql"),
     },
+    Migration {
+        version: 147,
+        name: "transfer bridge tone",
+        // **Expanding.** A defaulted column the release before it neither reads nor writes.
+        compatible_from: 145,
+        sql: include_str!("../migrations/0147_transfer_bridge_tone.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

@@ -10550,12 +10550,16 @@ if step 3 "a voice bot's warm transfer: the caller on hold music while the bot c
 cp "$here/phone_takes_consult_uas.xml" "$work/scenarios/phone_takes_consult_uas.xml"
 cp "$here/phone_declines_consult_uas.xml" "$work/scenarios/phone_declines_consult_uas.xml"
 cp "$here/phone_ignores_consult_uas.xml" "$work/scenarios/phone_ignores_consult_uas.xml"
+# `warm_bridge_tone=true` (set around one call below) turns the beep to the caller on; it is false otherwise.
+warm_bridge_tone=false
 warm_settings() { # <hold prompt id, or empty for none>
-  api_call PUT /settings/transfer-destinations "$(jq -cn --arg desk "$bot_desk" --arg hold "$1" '{
+  api_call PUT /settings/transfer-destinations "$(jq -cn --arg desk "$bot_desk" --arg hold "$1" \
+    --argjson tone "$warm_bridge_tone" '{
     destinations: [{name: "support", description: "Problems with something already bought",
       target: {extension: $desk}, modes: ["cold", "warm", "refer"]}],
     allow_any_number: false,
-    hold_prompt: (if $hold == "" then null else $hold end)}')"
+    hold_prompt: (if $hold == "" then null else $hold end),
+    bridge_tone: $tone}')"
 }
 warm_settings "$prompt_id" | jq -e --arg hold "$prompt_id" '.hold_prompt == $hold' >/dev/null ||
   fail "the organisation's hold prompt was not set"
@@ -10653,6 +10657,42 @@ done
 printf '   (warm to %s: consulted and accepted, the caller sent %s and the destination was sent %s)\n' \
   "$bot_desk" "$(engine_leg_field "$bot_warm_legs" 6244 packets_in)" \
   "$(engine_leg_field "$bot_warm_legs" 6240 packets_out)"
+
+# ── 1b. Accepted, with the beep to the caller turned on. The same call again with `bridge_tone: true`: the
+# transfer still completes (the beep delays the join by a fraction of a second and never prevents it), the beep
+# was started on the caller's leg and siphon-sip accepted it, and the setting is turned off again afterwards.
+warm_bridge_tone=true
+warm_settings "$prompt_id" | jq -e '.bridge_tone == true' >/dev/null || fail "bridge_tone was not set"
+beep_lines_before="$(logged siphon-pbx "the beep to the caller is playing while the transfer connects")"
+beep_failures_before="$(logged siphon-pbx "the beep to the caller could not be played")"
+phone_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_takes_consult_uas.xml \
+  -i "$stack_address" -p 5140 -mi "$stack_address" -mp 6240 \
+  -m 1 -timeout 150s)"
+start_warm_bot accept 2
+call_id="e2e-bot-warm-beep-$run@example.invalid"
+transfer_bot_call invite_transferred_uac.xml 5141 6244 "$call_id" || {
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$phone_container" 2>&1 | tail -n 40 >&2
+  docker logs "$bot_container" 2>&1 | tail -n 20 >&2
+  docker rm --force "$phone_container" >/dev/null 2>&1 || true
+  fail "a voice bot's warm transfer with the bridge tone on did not join the caller to the destination"
+}
+phone_passed "$phone_container" "the destination a voice bot consulted, with the caller beeped as it connected"
+docker rm --force "$phone_container" >/dev/null 2>&1 || true
+seen="$(warm_bot_saw "$call_id")"
+jq -e '[.[] | select(.consult != true and .reattached != true)] | length == 1 and (.[0]
+  | .transfers[0].body == {outcome: "completed"})' <<<"$seen" >/dev/null ||
+  fail "the caller's bot was not told its warm transfer completed with the bridge tone on: $seen"
+[ "$(logged siphon-pbx "the beep to the caller is playing while the transfer connects")" -gt \
+  "$beep_lines_before" ] || fail "the caller was not beeped as the warm transfer connected"
+[ "$(logged siphon-pbx "the beep to the caller could not be played")" = "$beep_failures_before" ] ||
+  fail "siphon-sip refused the beep the caller was to be played"
+jq -e '.outcome == {outcome: "transferred", to: "support", mode: "warm"}' <<<"$(call_record "$call_id")" >/dev/null ||
+  fail "the call whose warm transfer beeped the caller was not kept as transferred"
+warm_bridge_tone=false
+warm_settings "$prompt_id" | jq -e '.bridge_tone == false' >/dev/null || fail "bridge_tone could not be turned off"
 
 # ── 2. Declined. The consult's bot reports `decline`: the consult is hung up, the music stopped, the caller
 # given back to the bot on the same session within about a second, which is told `declined` and carries on.
