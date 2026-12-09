@@ -37,8 +37,8 @@ use crate::seal::{self, Context, MasterKey, SealError};
 use crate::voice_bot_audio::{self, AudioSettings};
 use crate::voice_bot_media::BotMedia;
 use crate::voice_bots::{
-    BotSecret, Endpoint, InstanceDomain, PrivateNetworks, Reach, Reached, check_bot_endpoint,
-    check_prepare_url, checked_secret,
+    BotSecret, Endpoint, InstanceDomain, InstanceNetwork, PrivateNetworks, Reach, Reached,
+    check_bot_endpoint, check_prepare_url, checked_secret,
 };
 use crate::{VoiceBotId, clean_name};
 
@@ -107,6 +107,9 @@ pub struct DeploymentVoiceBot {
     /// when it may not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instance_domain: Option<String>,
+    /// The networks within which the bot may name that instance by IP address. Absent when it may not.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub instance_network: Vec<String>,
     pub created_at: jiff::Timestamp,
     pub updated_at: jiff::Timestamp,
 }
@@ -170,6 +173,11 @@ pub struct DeploymentVoiceBotSettings {
     /// ([`InstanceDomain`]). Absent keeps the stored one and an empty string clears it.
     #[serde(default)]
     pub instance_domain: Option<String>,
+    /// The networks within which the bot may name that instance by IP address
+    /// ([`crate::voice_bots::InstanceNetwork`]): one to eight CIDRs, each wholly inside a private network
+    /// the deployment names. Absent keeps the stored list and an empty list clears it.
+    #[serde(default)]
+    pub instance_network: Option<Vec<String>>,
 }
 
 /// Settings that passed every check. Its `Debug` is safe: [`BotSecret`]'s shows nothing of the secret.
@@ -195,6 +203,30 @@ pub(crate) struct Checked {
     pub(crate) prepare_url: Change,
     /// What the write says about the instance domain: keep, clear or set.
     pub(crate) instance_domain: Change,
+    /// What the write says about the instance network: keep, clear or set (a checked list).
+    pub(crate) instance_network: NetworkChange,
+}
+
+/// What a write says about the instance network, the list counterpart of [`Change`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NetworkChange {
+    /// Absent: the stored list stays.
+    Keep,
+    /// An empty list: the stored list goes.
+    Clear,
+    /// A checked list.
+    Set(Vec<String>),
+}
+
+impl NetworkChange {
+    /// The list a column holds afterwards, given the one it holds now.
+    pub(crate) fn applied(&self, stored: &[String]) -> Vec<String> {
+        match self {
+            Self::Keep => stored.to_vec(),
+            Self::Clear => Vec::new(),
+            Self::Set(networks) => networks.clone(),
+        }
+    }
 }
 
 /// What a write says about an optional text setting.
@@ -237,6 +269,7 @@ pub(crate) enum Field {
     Audio,
     PrepareUrl,
     InstanceDomain,
+    InstanceNetwork,
 }
 
 /// Check each setting, with the rules an organisation's endpoint bot is held to: a name, an address a
@@ -283,7 +316,23 @@ pub(crate) fn check_each(
     })
     .map_err(|error| refused.push((Field::InstanceDomain, error)))
     .ok();
-    match (name, endpoint, secret, audio, prepare_url, instance_domain) {
+    let instance_network = match settings.instance_network.as_deref() {
+        None => Ok(NetworkChange::Keep),
+        Some([]) => Ok(NetworkChange::Clear),
+        Some(given) => InstanceNetwork::parse(given, private_networks)
+            .map(|network| NetworkChange::Set(network.to_strings())),
+    }
+    .map_err(|error| refused.push((Field::InstanceNetwork, error)))
+    .ok();
+    match (
+        name,
+        endpoint,
+        secret,
+        audio,
+        prepare_url,
+        instance_domain,
+        instance_network,
+    ) {
         (
             Some(name),
             Some(endpoint),
@@ -291,6 +340,7 @@ pub(crate) fn check_each(
             Some(audio),
             Some(prepare_url),
             Some(instance_domain),
+            Some(instance_network),
         ) if refused.is_empty() => Ok(Checked {
             name,
             endpoint,
@@ -303,6 +353,7 @@ pub(crate) fn check_each(
             audio,
             prepare_url,
             instance_domain,
+            instance_network,
         }),
         _ => Err(refused),
     }
@@ -324,7 +375,7 @@ pub(crate) fn check(
 const COLUMNS: &str = "id::text, name, endpoint, created_at, updated_at, \
      default_flow_for_new_organisations, context, organisations_may_add_bots, media, audio::text, \
      prepare_url, instance_domain, record_new_organisations, notice_duration_ms, notice_sample_rate, \
-     notice_channels, octet_length(notice_audio), notice_updated_at";
+     notice_channels, octet_length(notice_audio), notice_updated_at, instance_network::text[]";
 
 fn from_row(row: &Row) -> Result<DeploymentVoiceBot> {
     let context = BotContext::from_stored(row.get(6))?;
@@ -351,6 +402,7 @@ fn from_row(row: &Row) -> Result<DeploymentVoiceBot> {
         audio,
         prepare_url: row.get(10),
         instance_domain: row.get(11),
+        instance_network: row.get(18),
         created_at: crate::time::timestamp(row.get::<_, SystemTime>(3))?,
         updated_at: crate::time::timestamp(row.get::<_, SystemTime>(4))?,
     })
@@ -568,6 +620,11 @@ pub(crate) async fn store(
             .as_ref()
             .and_then(|bot| bot.instance_domain.as_deref()),
     );
+    let instance_network = checked.instance_network.applied(
+        current
+            .as_ref()
+            .map_or(&[][..], |bot| bot.instance_network.as_slice()),
+    );
     let stored: Option<(String, bool, bool)> = client
         .query_opt(
             "SELECT id::text, default_flow_for_new_organisations, organisations_may_add_bots
@@ -615,6 +672,7 @@ pub(crate) async fn store(
                          notice_duration_ms = COALESCE($13::bigint, notice_duration_ms),
                          notice_sample_rate = COALESCE($14::integer, notice_sample_rate),
                          notice_channels = COALESCE($15::smallint, notice_channels),
+                         instance_network = $16::text[]::cidr[],
                          notice_updated_at = CASE WHEN $12::bytea IS NULL THEN notice_updated_at
                                                   ELSE now() END,
                          updated_at = now()",
@@ -634,6 +692,7 @@ pub(crate) async fn store(
                         &notice_columns.as_ref().map(|columns| columns.duration_ms),
                         &notice_columns.as_ref().map(|columns| columns.sample_rate),
                         &notice_columns.as_ref().map(|columns| columns.channels),
+                        &instance_network,
                     ],
                 )
                 .await?;
@@ -656,10 +715,11 @@ pub(crate) async fn store(
                          (id, name, endpoint, secret, default_flow_for_new_organisations, context,
                           organisations_may_add_bots, media, audio, prepare_url, instance_domain,
                           record_new_organisations, notice_audio, notice_duration_ms,
-                          notice_sample_rate, notice_channels, notice_updated_at)
+                          notice_sample_rate, notice_channels, notice_updated_at, instance_network)
                      VALUES ($1::text::uuid, $2, $3, $4, $5, $6, $7, $8, $9::text::jsonb, $10, $11,
                              $12, $13::bytea, $14::bigint, $15::integer, $16::smallint,
-                             CASE WHEN $13::bytea IS NULL THEN NULL ELSE now() END)",
+                             CASE WHEN $13::bytea IS NULL THEN NULL ELSE now() END,
+                             $17::text[]::cidr[])",
                     &[
                         &id,
                         &checked.name,
@@ -677,6 +737,7 @@ pub(crate) async fn store(
                         &notice_columns.as_ref().map(|columns| columns.duration_ms),
                         &notice_columns.as_ref().map(|columns| columns.sample_rate),
                         &notice_columns.as_ref().map(|columns| columns.channels),
+                        &instance_network,
                     ],
                 )
                 .await?;
@@ -1147,7 +1208,8 @@ pub(crate) async fn prepare_settings(
 ) -> Result<Option<crate::voice_bots::PrepareSettings>> {
     let Some(row) = client
         .query_opt(
-            "SELECT secret, prepare_url, instance_domain FROM deployment_voice_bot
+            "SELECT secret, prepare_url, instance_domain, instance_network::text[]
+             FROM deployment_voice_bot
              WHERE id = $1::text::uuid",
             &[&id.as_str()],
         )
@@ -1161,6 +1223,7 @@ pub(crate) async fn prepare_settings(
         false,
         row.get(1),
         row.get(2),
+        row.get(3),
         Some(secret),
     )?))
 }
@@ -1182,6 +1245,7 @@ mod tests {
             audio: None,
             prepare_url: None,
             instance_domain: None,
+            instance_network: None,
         }
     }
 

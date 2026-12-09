@@ -1775,7 +1775,8 @@ only while the call is at the voice block the session was opened for.
 - **`connect` (warm only)** names the instance of the bot that holds the caller's session, for a bot behind a
   load balancer: the bot keeps the call's state in the process that has the caller, so the consult must reach
   that process. A `ws://` or `wss://` address, checked by the one function a ready callback's `connect` is (a bot
-  address, the usual transport rule, a name under the bot's `instance_domain`; a bot with none may name none).
+  address, the usual transport rule, a name under the bot's `instance_domain` or an IP address inside its
+  `instance_network`; a bot with neither may name none).
   A value that fails is `422 {reason}` with nothing placed, the same answer the ready route gives. It has no
   meaning on `cold` or `refer`, which place no consult, so there it is `422 {reason}` too rather than ignored.
   When given it is where the consult is placed **and** the caller session's address from then on, so a consult
@@ -3279,9 +3280,9 @@ needs (echo, timing, the wire rate); the bot owns conversation behaviour when it
 - **The bot is told**: the brief carries `media` on every call, so a bot can check the line is what it was
   built for.
 
-### A bot's prepare URL and instance domain
+### A bot's prepare URL, instance domain and instance network
 
-Two optional settings of a bot somebody else runs; a hosted bot takes neither and refuses them.
+Three optional settings of a bot somebody else runs; a hosted bot takes none and refuses them.
 
 - **`prepare_url`** is where a call's brief is to be posted while the caller is still ringing. It is checked
   by the rule a recording receiver's address is (`https://` anywhere, plain `http://` only to loopback or an
@@ -3292,8 +3293,21 @@ Two optional settings of a bot somebody else runs; a hosted bot takes neither an
 - **`instance_domain`** is a bare lowercase DNS suffix of at least two labels, with no scheme, port or
   wildcard, and not an IP address. `InstanceDomain::covers` says whether a host is the domain or a name under
   it, on a label boundary (`evilbots.example.com` is not under `bots.example.com`).
-- **Absent keeps, empty clears.** Set on `/api/v1/voice-bots`, `/api/v1/operator/voice-bot` and in
-  `voice-bot.yaml`; each stored bot returns them when set.
+- **`instance_network`** is a list of one to eight CIDRs (IPv4 or IPv6), for a bot behind an internal load
+  balancer that has an address and no name: a `connect` that is an IP address written out inside one of them is
+  accepted, where a name is accepted under `instance_domain`. **Each CIDR must lie wholly inside one of the
+  private networks the deployment names** in `SIPHON_PBX_VOICE_BOT_PRIVATE_NETWORKS`, else the save is `422`
+  (as it is while none is named). The refusal text says only "this deployment allows", naming neither the networks nor the variable, since an organisation administrator reads it. Deliberately not "any address in those networks": they are shared by every bot
+  and the deployment's other hosts, and a bot holding only its secret must not steer a call's media to them.
+  The transport rule is unchanged and comes first (`wss://`, or `ws://` to a named private network). The refusals
+  are `422 {"reason"}` with these exact words: `this bot has no instance domain or instance network, so it may
+  not name an instance`; `connect is not inside this bot's instance network` (an address outside it);
+  `connect is an IP address, and this bot has no instance network`; `connect is not under this bot's instance
+  domain` (a name outside the domain); `connect is a name, and this bot has no instance domain`. A host such as
+  `10.0.0.5.example.com` is a name.
+- **Absent keeps, empty clears** (`""` for the text settings, `[]` for the network). Set on `/api/v1/voice-bots`,
+  `/api/v1/operator/voice-bot`, the operator's by-name route for an organisation's bot and in `voice-bot.yaml`;
+  each stored bot returns them when set.
 
 ### Preparing a bot before the call is answered
 
@@ -3328,8 +3342,8 @@ opens its model session. What happens, in order, on a live call:
    connected that port and by `ready` when it did not, and `record` false or absent is `ready` whatever is
    connected, so a bot and a flow written without it are unchanged. Any other type for `record` is the same bare
    `404` an unreadable body is. A `connect` must
-   read as a bot address, pass the usual transport rule, and be a name under the bot's `instance_domain` (a bot
-   with none may name none), else `422` with a short reason and the bot may retry within the wait. `204` tells
+   read as a bot address, pass the usual transport rule, and be a name under the bot's `instance_domain` or an IP
+   address inside its `instance_network` (a bot with neither may name none), else `422` with a short reason and the bot may retry within the wait. `204` tells
    the call once; a repeat is `204` and tells it nothing.
 5. **The Voice bot block takes the call.** Naming the same bot, it reuses the session: same token, now complete
    (instructions, options, deadline, destinations), and the media engine dials `connect` when the bot gave one,
@@ -3414,6 +3428,8 @@ audio:                   # optional: the media engine's settings this bot change
   echo_cancellation: false
 prepare_url: https://bot.example.com/prepare   # optional: where a call's brief is posted while it rings
 instance_domain: bots.example.com   # optional: where the bot may ask the media connection to go
+instance_network:        # optional: or, by IP address, inside these networks (each inside a private network)
+  - 10.0.0.0/24
 ```
 
 - **The secret is a file, never a value and never an argument.** A YAML file is templated, diffed and printed

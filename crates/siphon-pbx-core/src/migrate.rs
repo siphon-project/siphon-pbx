@@ -1295,6 +1295,13 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 145,
         sql: include_str!("../migrations/0146_transfer_silent_hold.sql"),
     },
+    Migration {
+        version: 147,
+        name: "voice bot instance network",
+        // **Expanding.** A defaulted column the release before it neither reads nor writes.
+        compatible_from: 145,
+        sql: include_str!("../migrations/0147_voice_bot_instance_network.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

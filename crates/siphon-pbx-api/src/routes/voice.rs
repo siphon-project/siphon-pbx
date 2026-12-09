@@ -1014,8 +1014,9 @@ struct ReadyBody {
 ///
 /// `connect` is the address of the instance that is to take the media connection. It must read as a bot
 /// address, pass the same transport rule every bot address does (`wss://`, or `ws://` to loopback or a
-/// private network the operator named), and be a name **under the bot's own instance domain**: the bot may
-/// steer a call among its own instances and nowhere else. A bot with no instance domain may name none.
+/// private network the operator named), and be a name **under the bot's own instance domain** or an IP
+/// address **inside the bot's own instance network**: the bot may steer a call among its own instances and
+/// nowhere else. A bot with neither may name none.
 /// Said twice, the second is accepted and tells the call nothing more.
 pub async fn ready(
     State(state): State<AppState>,
@@ -1146,9 +1147,9 @@ fn transfer_settled(outcome: &'static str, reason: Option<String>) -> Response {
 /// the caller left with the bot.
 ///
 /// `warm` may carry `connect`, the `ws://` or `wss://` address of the bot instance that holds this caller's
-/// session, **checked exactly as a ready callback's is** (a bot address under the bot's `instance_domain`):
+/// session, **checked exactly as a ready callback's is** (a bot address under the bot's `instance_domain` or inside its `instance_network`):
 /// the consult is placed on that instance and the caller is given back to it should the consult not go
-/// through. A `connect` outside the domain is `422 {reason}` with nothing placed, and so is one on `cold` or
+/// through. A `connect` outside both is `422 {reason}` with nothing placed, and so is one on `cold` or
 /// `refer`, where it has no meaning. Without it the consult goes where the caller's own session does: the
 /// instance a Prepare bot's ready callback named, or else the bot's configured address.
 ///

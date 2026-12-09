@@ -145,6 +145,7 @@ pub mod users;
 pub mod views;
 pub mod voice_bot_apply;
 pub mod voice_bot_audio;
+pub mod voice_bot_instance;
 pub mod voice_bot_media;
 pub mod voice_bots;
 pub mod voice_sessions;

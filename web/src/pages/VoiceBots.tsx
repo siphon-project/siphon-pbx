@@ -653,8 +653,10 @@ function EndpointFields({
       <PrepareFields
         prepareUrl={form.prepareUrl}
         instanceDomain={form.instanceDomain}
+        instanceNetwork={form.instanceNetwork}
         onPrepareUrl={(prepareUrl) => update({ prepareUrl })}
         onInstanceDomain={(instanceDomain) => update({ instanceDomain })}
+        onInstanceNetwork={(instanceNetwork) => update({ instanceNetwork })}
         prepareClosed={prepareClosed}
       />
     </>

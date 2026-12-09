@@ -47135,3 +47135,471 @@ async fn an_organisation_token_upload_is_held_to_the_consoles_limits_and_a_hold_
     assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
     test.finish().await.expect("cleanup");
 }
+
+// ---- A bot's instance network ----
+
+/// **A bot's `instance_network` is set, kept, cleared and refused through every write path**: the organisation's
+/// own route, the operator's own bot and an operator token setting an organisation's bot by name. A network
+/// outside the deployment's private networks (or wider than one of them) is `422` on each, beside the same
+/// write passing with a network inside one; and none is accepted while the deployment names no private network.
+#[tokio::test]
+async fn a_bots_instance_network_is_set_kept_cleared_and_refused_outside_the_private_networks_on_every_write_path()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, office) = onboard(&test).await;
+    let mut operator = operator.allowing_voice_bots_on(&["10.20.0.0/16", "fd00::/8"]);
+    let mut office = office.allowing_voice_bots_on(&["10.20.0.0/16", "fd00::/8"]);
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let secret = "the-assistants-own-secret";
+    let bot_json = |extra: Value| {
+        let mut body = json!({
+            "name": "Assistant", "endpoint": "wss://bot.example.com/stream", "secret": secret,
+        });
+        for (key, value) in extra.as_object().expect("an object") {
+            body[key] = value.clone();
+        }
+        body
+    };
+
+    // Not set by default; then set (IPv4 and IPv6), read back, listed, and kept when left out.
+    let created = office
+        .json("POST", "/api/v1/voice-bots", bot_json(json!({})))
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+    assert!(
+        created.body.get("instance_network").is_none(),
+        "{}",
+        created.body
+    );
+    let path = format!(
+        "/api/v1/voice-bots/{}",
+        created.body["id"].as_str().expect("id")
+    );
+    let set = office
+        .json(
+            "PUT",
+            &path,
+            bot_json(json!({ "instance_network": ["10.20.1.0/24", "fd00:1::/64"] })),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    assert_eq!(
+        set.body["instance_network"],
+        json!(["10.20.1.0/24", "fd00:1::/64"])
+    );
+    assert_eq!(
+        office.get(&path).await.body["instance_network"],
+        json!(["10.20.1.0/24", "fd00:1::/64"])
+    );
+    assert_eq!(
+        office.get("/api/v1/voice-bots").await.body[0]["instance_network"],
+        json!(["10.20.1.0/24", "fd00:1::/64"])
+    );
+    let kept = office.json("PUT", &path, bot_json(json!({}))).await;
+    assert_eq!(
+        kept.body["instance_network"],
+        json!(["10.20.1.0/24", "fd00:1::/64"])
+    );
+
+    // Refused, and the stored list stays.
+    let nine: Vec<String> = (0..9).map(|index| format!("10.20.{index}.0/24")).collect();
+    for (extra, mentions) in [
+        (
+            json!({ "instance_network": ["192.0.2.0/24"] }),
+            "not inside a private network",
+        ),
+        (
+            json!({ "instance_network": ["10.20.1.0/24", "11.0.0.0/8"] }),
+            "not inside a private network",
+        ),
+        (
+            json!({ "instance_network": ["10.0.0.0/8"] }),
+            "not inside a private network",
+        ),
+        (json!({ "instance_network": ["0.0.0.0/0"] }), "too wide"),
+        (json!({ "instance_network": ["10.20.1.5/24"] }), "bits set"),
+        (
+            json!({ "instance_network": ["bots.example.com"] }),
+            "not a network",
+        ),
+        (json!({ "instance_network": nine }), "1 to 8"),
+    ] {
+        let refused = office.json("PUT", &path, bot_json(extra.clone())).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{extra}: {}",
+            refused.body
+        );
+        assert!(
+            refused.body.to_string().contains(mentions),
+            "{extra}: {}",
+            refused.body
+        );
+    }
+    assert_eq!(
+        office.get(&path).await.body["instance_network"],
+        json!(["10.20.1.0/24", "fd00:1::/64"])
+    );
+    // The same refusal on create, which is a second write path of the same route.
+    let mut other = bot_json(json!({ "instance_network": ["192.0.2.0/24"] }));
+    other["name"] = json!("Other");
+    let refused = office.json("POST", "/api/v1/voice-bots", other).await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+
+    // The organisation is told the rule and not the deployment's networks or the variable that holds them.
+    let outside = office
+        .json(
+            "PUT",
+            &path,
+            bot_json(json!({ "instance_network": ["192.0.2.0/24"] })),
+        )
+        .await;
+    assert_eq!(
+        outside.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        outside.body
+    );
+    let text = outside.body.to_string();
+    assert!(
+        !text.contains("SIPHON_PBX") && !text.contains("10.20.0.0") && !text.contains("fd00"),
+        "{text}"
+    );
+    // A deployment that names no private network accepts none.
+    let mut closed = office.allowing_voice_bots_on(&[]);
+    let refused = closed
+        .json(
+            "PUT",
+            &path,
+            bot_json(json!({ "instance_network": ["10.20.1.0/24"] })),
+        )
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    assert!(
+        refused
+            .body
+            .to_string()
+            .contains("allows no private network"),
+        "{}",
+        refused.body
+    );
+
+    // Cleared by an empty list.
+    let cleared = office
+        .json("PUT", &path, bot_json(json!({ "instance_network": [] })))
+        .await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
+    assert!(
+        cleared.body.get("instance_network").is_none(),
+        "{}",
+        cleared.body
+    );
+
+    // The operator's own bot.
+    let provided = |extra: Value| {
+        let mut body = json!({
+            "name": "Receptionist", "endpoint": "wss://bot.example.com/stream",
+            "secret": "the-operators-own-secret",
+        });
+        for (key, value) in extra.as_object().expect("an object") {
+            body[key] = value.clone();
+        }
+        body
+    };
+    let set = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/voice-bot",
+            provided(json!({ "instance_network": ["10.20.5.0/24"] })),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    assert_eq!(set.body["instance_network"], json!(["10.20.5.0/24"]));
+    let kept = operator
+        .json("PUT", "/api/v1/operator/voice-bot", provided(json!({})))
+        .await;
+    assert_eq!(kept.body["instance_network"], json!(["10.20.5.0/24"]));
+    assert_eq!(
+        operator.get("/api/v1/operator/voice-bot").await.body["instance_network"],
+        json!(["10.20.5.0/24"])
+    );
+    let refused = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/voice-bot",
+            provided(json!({ "instance_network": ["192.0.2.0/24"] })),
+        )
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    let cleared = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/voice-bot",
+            provided(json!({ "instance_network": [] })),
+        )
+        .await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
+    assert!(cleared.body.get("instance_network").is_none());
+
+    // An operator token setting an organisation's bot by name.
+    let (token, _) =
+        operator_token(&mut operator, "Bot provisioning", &["organisations:bots"]).await;
+    let by_name = bot_by_name(&office_id, "Assistant");
+    let provisioned = |extra: Value| {
+        let mut body = json!({
+            "name": "Assistant", "endpoint": "wss://bot.example.com/stream", "secret": secret,
+        });
+        for (key, value) in extra.as_object().expect("an object") {
+            body[key] = value.clone();
+        }
+        body
+    };
+    let created = operator
+        .as_a_program(
+            "PUT",
+            &by_name,
+            &token,
+            Some(provisioned(json!({ "instance_network": ["10.20.7.0/24"] }))),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+    assert_eq!(created.body["instance_network"], json!(["10.20.7.0/24"]));
+    let refused = operator
+        .as_a_program(
+            "PUT",
+            &by_name,
+            &token,
+            Some(provisioned(json!({ "instance_network": ["192.0.2.0/24"] }))),
+        )
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    let kept = operator
+        .as_a_program("PUT", &by_name, &token, Some(provisioned(json!({}))))
+        .await;
+    assert_eq!(kept.body["instance_network"], json!(["10.20.7.0/24"]));
+    test.finish().await.expect("cleanup");
+}
+
+/// **A `connect` that is an IP address inside the bot's instance network is accepted, on a ready callback and on
+/// a warm transfer alike**, over `ws://` to a private network and over `wss://`. An address outside the
+/// network (even inside the deployment's private networks), a name that merely starts with one, an address for a
+/// bot that has only a domain and a name for a bot that has only a network are each `422` with their own reason
+/// and nothing delivered to the call. Each refusal sits beside the accepted shape on the same bot.
+#[tokio::test]
+async fn a_connect_by_address_inside_the_bots_instance_network_is_accepted_by_ready_and_warm_transfer()
+ {
+    use siphon_pbx_core::voice_sessions::{TransferAnswer, VoiceReport};
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, office) = onboard(&test).await;
+    let mut operator = operator;
+    let mut office = office.allowing_voice_bots_on(&["10.20.0.0/16", "fd00::/8"]);
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let secret = "the-assistants-own-secret";
+    let mut ids = Vec::new();
+    for (name, extra) in [
+        (
+            "Both",
+            json!({ "instance_domain": "bots.example.com", "instance_network": ["10.20.1.0/24", "fd00:1::/64"] }),
+        ),
+        (
+            "Domain only",
+            json!({ "instance_domain": "bots.example.com" }),
+        ),
+        (
+            "Network only",
+            json!({ "instance_network": ["10.20.1.0/24"] }),
+        ),
+        ("Neither", json!({})),
+    ] {
+        let mut body = json!({
+            "name": name, "endpoint": "wss://bots.example.com/stream", "secret": secret,
+        });
+        for (key, value) in extra.as_object().expect("an object") {
+            body[key] = value.clone();
+        }
+        let bot = office.json("POST", "/api/v1/voice-bots", body).await;
+        assert_eq!(bot.status, StatusCode::OK, "{}", bot.body);
+        ids.push(bot.body["id"].as_str().expect("id").to_owned());
+    }
+    let (both, domain_only, network_only, neither) = (&ids[0], &ids[1], &ids[2], &ids[3]);
+
+    // (bot, connect, the reason when refused, why)
+    let cases: [(&String, &str, Option<&str>, &str); 13] = [
+        (
+            both,
+            "ws://10.20.1.7:9001/voice",
+            None,
+            "plain ws inside the network",
+        ),
+        (
+            both,
+            "wss://10.20.1.7/voice",
+            None,
+            "wss inside the network",
+        ),
+        (
+            both,
+            "ws://[fd00:1::7]:9001/voice",
+            None,
+            "an IPv6 literal inside the network",
+        ),
+        (
+            both,
+            "wss://a.bots.example.com/voice",
+            None,
+            "a name under the domain, as before",
+        ),
+        (
+            both,
+            "ws://10.20.2.7:9001/voice",
+            Some("connect is not inside this bot's instance network"),
+            "a private address outside the network",
+        ),
+        (
+            both,
+            "wss://203.0.113.9/voice",
+            Some("connect is not inside this bot's instance network"),
+            "a public address",
+        ),
+        (
+            both,
+            "ws://[fd00:2::7]:9001/voice",
+            Some("connect is not inside this bot's instance network"),
+            "an IPv6 literal outside the network",
+        ),
+        (
+            both,
+            "wss://10.20.1.7.evil.example.invalid/voice",
+            Some("connect is not under this bot's instance domain"),
+            "a name that begins like an address",
+        ),
+        (
+            domain_only,
+            "ws://10.20.1.7:9001/voice",
+            Some("connect is an IP address, and this bot has no instance network"),
+            "an address for a bot with only a domain",
+        ),
+        (
+            network_only,
+            "wss://a.bots.example.com/voice",
+            Some("connect is a name, and this bot has no instance domain"),
+            "a name for a bot with only a network",
+        ),
+        (
+            network_only,
+            "ws://10.20.1.200:9001/voice",
+            None,
+            "the network-only bot, inside",
+        ),
+        (
+            neither,
+            "ws://10.20.1.7:9001/voice",
+            Some(
+                "this bot has no instance domain or instance network, so it may not name an instance",
+            ),
+            "a bot with neither",
+        ),
+        (
+            both,
+            "ws://10.99.0.7:9001/voice",
+            Some("connect must be wss://, or ws:// to a private address this deployment allows"),
+            "the transport rule still comes first",
+        ),
+    ];
+    for (index, (bot, connect, refusal, why)) in cases.into_iter().enumerate() {
+        // A ready callback.
+        let token = format!("00000000000a{index:04x}");
+        let mut reports = open_a_preparing_session(&office, &token, &office_id, bot);
+        let reply = office
+            .session_request(
+                &format!("/voice/sessions/{token}/ready"),
+                secret,
+                Some(json!({ "connect": connect })),
+                None,
+            )
+            .await;
+        match refusal {
+            None => {
+                assert_eq!(reply.status.as_u16(), 204, "ready, {why}: {}", reply.body);
+                assert_eq!(
+                    reports.recv().await,
+                    Some(VoiceReport::Ready {
+                        connect: Some(connect.to_owned()),
+                        record: false
+                    }),
+                    "ready, {why}"
+                );
+            }
+            Some(reason) => {
+                assert_eq!(reply.status.as_u16(), 422, "ready, {why}: {}", reply.body);
+                assert_eq!(reply.body["reason"], reason, "ready, {why}");
+                assert!(
+                    reports.try_recv().is_err(),
+                    "ready, {why}: a refused connect reached the call"
+                );
+            }
+        }
+        // A warm transfer.
+        let token = format!("00000000000b{index:04x}");
+        let mut reports = open_a_session(&office, &token, &office_id, bot);
+        let call = tokio::spawn(async move {
+            match tokio::time::timeout(std::time::Duration::from_millis(500), reports.recv()).await
+            {
+                Ok(Some(VoiceReport::Transfer(request))) => {
+                    let connect = request.connect.clone();
+                    request.reply.answer(TransferAnswer::Settled {
+                        verdict: siphon_pbx_flow::executor::TransferVerdict::Declined,
+                        reason: None,
+                    });
+                    Some(connect)
+                }
+                _ => None,
+            }
+        });
+        let reply = office
+            .session_request(
+                &format!("/voice/sessions/{token}/transfer"),
+                secret,
+                Some(json!({"destination": "support", "mode": "warm", "connect": connect})),
+                None,
+            )
+            .await;
+        let told = call.await.expect("the call's side");
+        match refusal {
+            None => {
+                assert_eq!(reply.status.as_u16(), 200, "warm, {why}: {}", reply.body);
+                assert_eq!(told, Some(Some(connect.to_owned())), "warm, {why}");
+            }
+            Some(reason) => {
+                assert_eq!(reply.status.as_u16(), 422, "warm, {why}: {}", reply.body);
+                assert_eq!(reply.body["reason"], reason, "warm, {why}");
+                assert_eq!(
+                    told, None,
+                    "warm, {why}: a refused connect reached the call"
+                );
+            }
+        }
+    }
+    test.finish().await.expect("cleanup");
+}

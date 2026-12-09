@@ -8,6 +8,16 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A voice bot behind an internal load balancer can name its instance by IP address.** A bot has a new optional
+  `instance_network`, a list of one to eight CIDRs (migration 0147, expanding), set wherever `instance_domain` is: the
+  organisation's and the operator's bot routes, the operator's by-name route, `voice-bot.yaml` and the console. A
+  `connect` that is an IP address inside it is accepted on a ready callback and on a warm transfer, over `wss://` or
+  `ws://` to a named private network; a name is still accepted under `instance_domain`. Each CIDR must lie wholly
+  inside a private network `SIPHON_PBX_VOICE_BOT_PRIVATE_NETWORKS` names (else the save is 422), not merely
+  anywhere in them, since those networks are shared and a bot must not steer media to other hosts there. A refused
+  `connect` now says which of the two it missed, and a bot with neither setting is told it has no instance domain or
+  instance network.
+
 - **Prompts can be uploaded with an operator token or an organisation API token.** Two new scopes, `prompts:read` and
   `prompts:write`, on both kinds of token (migration 0145, contracting, as 0140 was): an operator token lists,
   uploads, replaces the audio of and deletes an organisation's prompts at

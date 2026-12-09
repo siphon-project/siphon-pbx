@@ -55,6 +55,9 @@ use crate::references::ensure_unused;
 use crate::seal::{self, Context, MasterKey, SealError};
 use crate::trunks::SourceNetwork;
 use crate::voice_bot_audio::{self, AudioSettings};
+pub use crate::voice_bot_instance::{
+    InstanceNetwork, InstanceRefusal, MAX_INSTANCE_NETWORK, check_instance,
+};
 use crate::voice_bot_media::BotMedia;
 use crate::{AiModelId, AiProviderId, AiVoiceId, TenantId, VoiceBotId, clean_name, is_uuid};
 
@@ -349,6 +352,11 @@ impl PrivateNetworks {
     pub(crate) fn contains(&self, address: IpAddr) -> bool {
         self.0.iter().any(|network| network.contains(address))
     }
+
+    /// Whether `network` lies wholly inside one of the listed networks.
+    pub(crate) fn covers(&self, network: &SourceNetwork) -> bool {
+        self.0.iter().any(|listed| network.lies_within(listed))
+    }
 }
 
 impl fmt::Display for PrivateNetworks {
@@ -605,8 +613,8 @@ pub fn check_prepare_url(
     Ok(url)
 }
 
-/// What a write says about the two prepare settings, settled against what is stored: the value the bot
-/// ends up with, `None` for none.
+/// What a write says about the prepare settings and the instance settings, settled against what is stored:
+/// the value the bot ends up with, `None` (or an empty list) for none.
 ///
 /// **Absent keeps the stored value, an empty string clears it, and anything else replaces it** — the
 /// convention `secret` and `audio` use, spelt the way a string spells "nothing". A new bot has no stored
@@ -618,10 +626,10 @@ pub fn check_prepare_url(
 fn settled_prepare(
     kind: BotKind,
     settings: &VoiceBotSettings,
-    stored: (Option<&str>, Option<&str>),
+    stored: (Option<&str>, Option<&str>, &[String]),
     signed: bool,
     private_networks: &PrivateNetworks,
-) -> Result<(Option<String>, Option<String>)> {
+) -> Result<(Option<String>, Option<String>, Vec<String>)> {
     fn requested(value: &Option<String>) -> Option<&str> {
         value.as_deref().map(str::trim)
     }
@@ -638,7 +646,18 @@ fn settled_prepare(
                 ));
             }
         }
-        return Ok((None, None));
+        if settings
+            .instance_network
+            .as_ref()
+            .is_some_and(|given| !given.is_empty())
+        {
+            return Err(not_for_this_kind(
+                BotKind::Hosted,
+                "instance network",
+                "this deployment runs it, so there is no other party to tell about a call or to steer a connection to",
+            ));
+        }
+        return Ok((None, None, Vec::new()));
     }
     let prepare_url = match requested(&settings.prepare_url) {
         None => stored.0.map(str::to_owned),
@@ -650,7 +669,12 @@ fn settled_prepare(
         Some("") => None,
         Some(given) => Some(InstanceDomain::parse(given)?.0),
     };
-    Ok((prepare_url, instance_domain))
+    let instance_network = match settings.instance_network.as_deref() {
+        None => stored.2.to_vec(),
+        Some([]) => Vec::new(),
+        Some(given) => InstanceNetwork::parse(given, private_networks)?.to_strings(),
+    };
+    Ok((prepare_url, instance_domain, instance_network))
 }
 
 /// How a bot is reached, which is the one thing 0041 deliberately left unsaid.
@@ -1042,6 +1066,10 @@ pub struct VoiceBot {
     /// when it may not, and always for a hosted bot.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instance_domain: Option<String>,
+    /// The networks within which the bot may name that instance by IP address (see [`InstanceNetwork`]).
+    /// Absent when it may not, and always for a hosted bot.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub instance_network: Vec<String>,
     pub created_at: jiff::Timestamp,
     pub updated_at: jiff::Timestamp,
 }
@@ -1103,6 +1131,11 @@ pub struct VoiceBotSettings {
     /// bot.
     #[serde(default)]
     pub instance_domain: Option<String>,
+    /// The networks within which the bot may name that instance by IP address (see [`InstanceNetwork`]):
+    /// one to eight CIDRs, each wholly inside a private network the deployment names. Absent keeps the
+    /// stored list and an empty list clears it. Refused on a hosted bot.
+    #[serde(default)]
+    pub instance_network: Option<Vec<String>>,
 }
 
 /// The columns [`from_row`] reads, in its order.
@@ -1117,7 +1150,7 @@ const COLUMNS: &str = "voice_bots.id::text, voice_bots.name, voice_bots.endpoint
      voice_bots.local_speech_to_text,
      voice.name, voice_provider.name, voice_provider.base_url, voice_bots.local_voice,
      voice_bots.context, voice_bots.media, voice_bots.audio::text,
-     voice_bots.prepare_url, voice_bots.instance_domain";
+     voice_bots.prepare_url, voice_bots.instance_domain, voice_bots.instance_network::text[]";
 
 /// The joins [`COLUMNS`] reads. Each role reaches its provider through the composite key, so a join can
 /// never wander into another organisation's row even if an id were somehow wrong.
@@ -1218,6 +1251,7 @@ fn from_row(row: &Row) -> Result<VoiceBot> {
         audio,
         prepare_url: row.get(21),
         instance_domain: row.get(22),
+        instance_network: row.get(23),
         created_at: crate::time::timestamp(row.get::<_, SystemTime>(4))?,
         updated_at: crate::time::timestamp(row.get::<_, SystemTime>(5))?,
     })
@@ -1699,10 +1733,10 @@ pub(crate) async fn create_with(
             ..
         }
     );
-    let (prepare_url, instance_domain) = settled_prepare(
+    let (prepare_url, instance_domain, instance_network) = settled_prepare(
         checked.kind(),
         settings,
-        (None, None),
+        (None, None, &[]),
         has_secret,
         private_networks,
     )?;
@@ -1776,10 +1810,10 @@ pub(crate) async fn create_with(
         .execute(
             "INSERT INTO voice_bots (id, tenant_id, name, kind, endpoint, secret,
                  language_model_id, speech_to_text_id, local_speech_to_text, voice_id, local_voice,
-                 context, media, audio, prepare_url, instance_domain)
+                 context, media, audio, prepare_url, instance_domain, instance_network)
              VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5, $6::bytea,
                  $7::text::uuid, $8::text::uuid, $9, $10::text::uuid, $11, $12, $13,
-                 $14::text::jsonb, $15, $16)",
+                 $14::text::jsonb, $15, $16, $17::text[]::cidr[])",
             &[
                 &id.as_str(),
                 &tenant.as_str(),
@@ -1797,6 +1831,7 @@ pub(crate) async fn create_with(
                 &audio.to_json().to_string(),
                 &prepare_url,
                 &instance_domain,
+                &instance_network,
             ],
         )
         .await
@@ -1913,7 +1948,8 @@ pub(crate) async fn update_with(
     let transaction = connection.transaction().await?;
     let stored = transaction
         .query_opt(
-            "SELECT secret IS NOT NULL, context, media, audio::text, prepare_url, instance_domain
+            "SELECT secret IS NOT NULL, context, media, audio::text, prepare_url, instance_domain,
+                    instance_network::text[]
              FROM voice_bots
              WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid FOR UPDATE",
             &[&tenant.as_str(), &id.as_str()],
@@ -1926,6 +1962,7 @@ pub(crate) async fn update_with(
     let stored_audio = voice_bot_audio::from_stored(stored.get(3))?;
     let stored_prepare_url: Option<String> = stored.get(4);
     let stored_instance_domain: Option<String> = stored.get(5);
+    let stored_instance_network: Vec<String> = stored.get(6);
     // Checked under the preset the bot ends up on, with the settings it ends up with: one rule (the
     // canceller's posture) turns on both, so changing the preset alone can make stored settings unrunnable.
     voice_bot_audio::check(
@@ -1958,12 +1995,13 @@ pub(crate) async fn update_with(
                 ..
             }
         );
-    let (prepare_url, instance_domain) = settled_prepare(
+    let (prepare_url, instance_domain, instance_network) = settled_prepare(
         checked.kind(),
         settings,
         (
             stored_prepare_url.as_deref(),
             stored_instance_domain.as_deref(),
+            &stored_instance_network,
         ),
         signed,
         private_networks,
@@ -2011,7 +2049,7 @@ pub(crate) async fn update_with(
                  local_speech_to_text = $10, voice_id = $11::text::uuid, local_voice = $12,
                  context = $13, media = COALESCE($14, media),
                  audio = COALESCE($15::text::jsonb, audio), prepare_url = $16,
-                 instance_domain = $17, updated_at = now()
+                 instance_domain = $17, instance_network = $18::text[]::cidr[], updated_at = now()
              WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
             &[
                 &tenant.as_str(),
@@ -2031,6 +2069,7 @@ pub(crate) async fn update_with(
                 &requested_audio.map(|audio| audio.to_json().to_string()),
                 &prepare_url,
                 &instance_domain,
+                &instance_network,
             ],
         )
         .await
@@ -2339,6 +2378,8 @@ pub struct PrepareSettings {
     pub prepare_url: Option<String>,
     /// How far a `connect` address the bot names is trusted.
     pub instance_domain: Option<InstanceDomain>,
+    /// The networks within which a `connect` address written as an IP is trusted.
+    pub instance_network: InstanceNetwork,
     /// The bot's secret, which signs the post and is never sent.
     pub secret: Option<BotSecret>,
 }
@@ -2350,6 +2391,7 @@ impl PrepareSettings {
         hosted: bool,
         prepare_url: Option<String>,
         instance_domain: Option<String>,
+        instance_network: Vec<String>,
         secret: Option<BotSecret>,
     ) -> Result<Self> {
         Ok(Self {
@@ -2362,6 +2404,7 @@ impl PrepareSettings {
                     what: "voice bot",
                     reason: format!("its instance domain does not read back: {error}"),
                 })?,
+            instance_network: InstanceNetwork::from_stored(&instance_network)?,
             secret,
         })
     }
@@ -2381,7 +2424,7 @@ pub async fn prepare_settings(
     let connection = database.get().await?;
     let Some(row) = connection
         .query_opt(
-            "SELECT kind, secret, prepare_url, instance_domain FROM voice_bots
+            "SELECT kind, secret, prepare_url, instance_domain, instance_network::text[] FROM voice_bots
              WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
             &[&tenant.as_str(), &id.as_str()],
         )
@@ -2414,6 +2457,7 @@ pub async fn prepare_settings(
         hosted,
         row.get(2),
         row.get(3),
+        row.get(4),
         secret,
     )?))
 }
@@ -2580,6 +2624,7 @@ mod tests {
             audio: None,
             prepare_url: None,
             instance_domain: None,
+            instance_network: None,
         }
     }
 
@@ -2800,10 +2845,11 @@ mod tests {
         settled_prepare(
             BotKind::Endpoint,
             settings,
-            stored,
+            (stored.0, stored.1, &[]),
             signed,
             &PrivateNetworks::none(),
         )
+        .map(|(prepare_url, instance_domain, _)| (prepare_url, instance_domain))
     }
 
     #[test]
@@ -2856,10 +2902,18 @@ mod tests {
             settled_prepare(
                 BotKind::Hosted,
                 settings,
-                (Some("https://bot.example.com/p"), Some("bots.example.com")),
+                (
+                    Some("https://bot.example.com/p"),
+                    Some("bots.example.com"),
+                    &["10.0.0.0/24".to_owned()],
+                ),
                 false,
                 &PrivateNetworks::none(),
             )
+            .map(|(prepare_url, instance_domain, instance_network)| {
+                assert!(instance_network.is_empty());
+                (prepare_url, instance_domain)
+            })
         };
         let message = invalid_message(settle_hosted(&hosted_with(
             Some("https://bot.example.com/p".to_owned()),
@@ -3537,5 +3591,47 @@ mod tests {
         // The positive control: naming one is not the thing refused.
         assert!(!voice_block_naming_no_bot(&prepare(Some("assistant"))));
         assert!(!voice_block_naming_no_bot(&Block::HangUp));
+    }
+
+    fn private() -> PrivateNetworks {
+        PrivateNetworks::parse(&["10.0.0.0/8", "fd00::/8"]).expect("private networks")
+    }
+
+    #[test]
+    fn a_write_settles_the_instance_network_absent_keeps_empty_clears_a_list_replaces() {
+        let stored = ["10.1.0.0/16".to_owned()];
+        let settle_network = |given: Option<Vec<&str>>| {
+            settled_prepare(
+                BotKind::Endpoint,
+                &VoiceBotSettings {
+                    instance_network: given
+                        .map(|list| list.into_iter().map(str::to_owned).collect()),
+                    ..settings("wss://bot.example.com/s", Some("a-long-enough-secret"))
+                },
+                (None, None, &stored),
+                true,
+                &private(),
+            )
+            .map(|(_, _, network)| network)
+        };
+        assert_eq!(settle_network(None).expect("kept"), stored);
+        assert!(settle_network(Some(vec![])).expect("cleared").is_empty());
+        assert_eq!(
+            settle_network(Some(vec!["10.2.0.0/16"])).expect("replaced"),
+            ["10.2.0.0/16"]
+        );
+        assert!(settle_network(Some(vec!["192.0.2.0/24"])).is_err());
+        // A hosted bot may not have one.
+        let hosted_network = settled_prepare(
+            BotKind::Hosted,
+            &VoiceBotSettings {
+                instance_network: Some(vec!["10.2.0.0/16".to_owned()]),
+                ..hosted()
+            },
+            (None, None, &[]),
+            false,
+            &private(),
+        );
+        assert!(invalid_message(hosted_network).contains("instance network"));
     }
 }

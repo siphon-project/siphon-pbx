@@ -104,6 +104,7 @@ describe("a voice bot this PBX runs", () => {
       audio: {},
       prepare_url: "",
       instance_domain: "",
+      instance_network: [],
     });
   });
 

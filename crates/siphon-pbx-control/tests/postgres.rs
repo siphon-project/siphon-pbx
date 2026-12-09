@@ -1126,6 +1126,7 @@ fn endpoint_bot(
         audio: None,
         prepare_url: None,
         instance_domain: None,
+        instance_network: None,
     }
 }
 
@@ -1151,6 +1152,7 @@ fn hosted_bot(
         audio: None,
         prepare_url: None,
         instance_domain: None,
+        instance_network: None,
     }
 }
 
@@ -4168,6 +4170,7 @@ async fn the_operators_bot_is_reached_with_its_own_setting_and_told_the_calling_
             audio: None,
             prepare_url: None,
             instance_domain: None,
+            instance_network: None,
         },
     )
     .await
@@ -4349,6 +4352,7 @@ async fn with_organisation_bots_locked_a_live_call_to_a_flow_naming_its_own_bot_
             audio: None,
             prepare_url: None,
             instance_domain: None,
+            instance_network: None,
         },
     )
     .await
@@ -4440,6 +4444,7 @@ async fn with_organisation_bots_locked_a_live_call_to_a_flow_naming_its_own_bot_
                     audio: None,
                     prepare_url: None,
                     instance_domain: None,
+                    instance_network: None,
                 },
             )
             .await

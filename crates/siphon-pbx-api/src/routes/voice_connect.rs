@@ -23,8 +23,9 @@ pub(super) fn connect_refused(reason: &'static str) -> Response {
 }
 
 /// `address`, if the bot may name it: it reads as a bot address, passes the same transport rule every bot
-/// address does (`wss://`, or `ws://` to loopback or a private network the operator named), and is a name
-/// **under the bot's own instance domain**. A bot with no instance domain may name none.
+/// address does (`wss://`, or `ws://` to loopback or a private network the operator named), and is either a
+/// name **under the bot's own instance domain** or an IP address written out **inside the bot's own instance
+/// network**. A bot with neither may name none.
 ///
 /// `Err` is the answer to give: `422 {"reason"}` for an address that is refused, and the bare `404` for a bot
 /// that is gone or whose settings could not be read, as a session route answers for anything it cannot place.
@@ -43,7 +44,7 @@ pub(super) async fn checked_connect(
             "connect must be wss://, or ws:// to a private address this deployment allows",
         )));
     }
-    let domain = match voice_bots::prepare_settings(
+    let settings = match voice_bots::prepare_settings(
         &state.database,
         state.master_key.as_deref(),
         &owner.tenant,
@@ -51,25 +52,24 @@ pub(super) async fn checked_connect(
     )
     .await
     {
-        Ok(Some(settings)) => settings.instance_domain,
+        Ok(Some(settings)) => settings,
         Ok(None) => return Err(Box::new(nothing())),
         Err(error) => {
             tracing::error!(
                 organisation = %owner.tenant,
                 bot = %owner.bot,
                 %error,
-                "a voice bot's instance domain could not be read"
+                "a voice bot's instance domain and network could not be read"
             );
             return Err(Box::new(nothing()));
         }
     };
-    match domain {
-        Some(domain) if domain.covers(endpoint.host()) => Ok(endpoint.as_str().to_owned()),
-        Some(_) => Err(Box::new(connect_refused(
-            "connect is not under this bot's instance domain",
-        ))),
-        None => Err(Box::new(connect_refused(
-            "this bot has no instance domain, so it may not name an instance",
-        ))),
+    match voice_bots::check_instance(
+        settings.instance_domain.as_ref(),
+        &settings.instance_network,
+        endpoint.host(),
+    ) {
+        Ok(()) => Ok(endpoint.as_str().to_owned()),
+        Err(refusal) => Err(Box::new(connect_refused(refusal.reason()))),
     }
 }

@@ -7,6 +7,8 @@ import {
   MIN_SECRET_LENGTH,
   blankVoiceBotForm,
   instanceDomainProblem,
+  instanceNetworkList,
+  instanceNetworkProblem,
   prepareUrlProblem,
   voiceBotForm,
   voiceBotProblems,
@@ -144,6 +146,7 @@ describe("a voice-bot endpoint", () => {
       // And is told nothing before the call is answered, and may steer the connection nowhere.
       prepareUrl: "",
       instanceDomain: "",
+      instanceNetwork: "",
     });
   });
 
@@ -261,9 +264,11 @@ describe("a voice bot's prepare URL", () => {
       kind: "hosted",
       prepareUrl: "https://bot.example.com/prepare",
       instanceDomain: "bots.example.com",
+      instanceNetwork: "10.0.0.0/24",
     });
     expect(hosted.prepare_url).toBeUndefined();
     expect(hosted.instance_domain).toBeUndefined();
+    expect(hosted.instance_network).toBeUndefined();
   });
 
   it("comes back into the form from the stored bot", () => {
@@ -283,11 +288,43 @@ describe("a voice bot's prepare URL", () => {
       audio: {},
       prepare_url: "https://bot.example.com/prepare",
       instance_domain: "bots.example.com",
+      instance_network: ["10.0.0.0/24", "fd00:1::/64"],
       created_at: "2026-11-17T00:00:00Z",
       updated_at: "2026-11-17T00:00:00Z",
     });
     expect(form.prepareUrl).toBe("https://bot.example.com/prepare");
     expect(form.instanceDomain).toBe("bots.example.com");
+    expect(form.instanceNetwork).toBe("10.0.0.0/24\nfd00:1::/64");
+  });
+});
+
+describe("a voice bot's instance network", () => {
+  it("takes one to eight networks of either family, split on commas and whitespace", () => {
+    for (const accepted of ["", "10.0.0.0/24", "10.0.0.5", "fd00:1::/64", "10.0.0.0/24, 10.1.0.0/16\n fd00::/8"]) {
+      expect(instanceNetworkProblem(accepted), accepted).toBeNull();
+    }
+    expect(instanceNetworkList(" 10.0.0.0/24,fd00::/8\n10.1.0.0/16 ")).toEqual([
+      "10.0.0.0/24",
+      "fd00::/8",
+      "10.1.0.0/16",
+    ]);
+    for (const refused of ["bots.example.com", "10.0.0.0/24/8", "10.0.0/24", "10.0.0.0/x", "https://10.0.0.1"]) {
+      expect(instanceNetworkProblem(refused), refused).not.toBeNull();
+    }
+    const nine = Array.from({ length: 9 }, (_, index) => `10.${index}.0.0/16`).join(",");
+    expect(instanceNetworkProblem(nine)).toContain("at most 8");
+    expect(instanceNetworkProblem(nine.split(",").slice(0, 8).join(","))).toBeNull();
+  });
+
+  it("raises a problem on the form and is sent as a list, empty to clear", () => {
+    expect(voiceBotProblems({ ...good, instanceNetwork: "bots.example.com" }, false).join(" ")).toContain(
+      "is not a network",
+    );
+    expect(voiceBotSettings({ ...good, instanceNetwork: " 10.0.0.0/24 ,fd00::/8 " }).instance_network).toEqual([
+      "10.0.0.0/24",
+      "fd00::/8",
+    ]);
+    expect(voiceBotSettings(good).instance_network).toEqual([]);
   });
 });
 

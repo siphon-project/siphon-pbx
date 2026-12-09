@@ -53,6 +53,9 @@ export interface VoiceBotForm {
   /** The DNS suffix under which the bot may name the instance that takes the media connection. Blank is
    *  none. For a bot somebody else runs. */
   instanceDomain: string;
+  /** The networks (CIDRs) inside which the bot may name that instance by IP address, one per line or
+   *  separated by commas. Blank is none. For a bot somebody else runs. */
+  instanceNetwork: string;
 }
 
 /** Whether each of the two swappable roles uses one of the organisation's providers or a local model. */
@@ -91,6 +94,7 @@ export function blankVoiceBotForm(kind: VoiceBotKind = "endpoint"): VoiceBotForm
     audio: {},
     prepareUrl: "",
     instanceDomain: "",
+    instanceNetwork: "",
   };
 }
 
@@ -115,6 +119,7 @@ export function voiceBotForm(bot: VoiceBot | null, roles: Partial<VoiceBotForm> 
     audio: bot?.audio ?? {},
     prepareUrl: bot?.prepare_url ?? "",
     instanceDomain: bot?.instance_domain ?? "",
+    instanceNetwork: (bot?.instance_network ?? []).join("\n"),
     ...roles,
   };
 }
@@ -249,6 +254,38 @@ export function instanceDomainProblem(text: string): string | null {
   return null;
 }
 
+/** The most networks an instance network lists. Matches the server and the column. */
+export const MAX_INSTANCE_NETWORK = 8;
+
+/** The networks written in an instance network field: split on commas and whitespace, blanks dropped. */
+export function instanceNetworkList(text: string): string[] {
+  return text.split(/[\s,]+/).filter((entry) => entry !== "");
+}
+
+/**
+ * What is wrong with an instance network as typed, or null. Blank is none and is fine.
+ *
+ * Only the shape is checked here: one to eight networks, each an IPv4 or IPv6 address with an optional
+ * prefix. That each lies inside a private network the deployment names is the server's to say, since the
+ * console is not told which they are.
+ */
+export function instanceNetworkProblem(text: string): string | null {
+  const networks = instanceNetworkList(text);
+  if (networks.length > MAX_INSTANCE_NETWORK) {
+    return `An instance network lists at most ${MAX_INSTANCE_NETWORK} networks.`;
+  }
+  for (const network of networks) {
+    const [address, prefix, ...rest] = network.split("/");
+    const ipv4 = /^(\d{1,3})(\.\d{1,3}){3}$/.test(address ?? "");
+    const ipv6 = /^[0-9a-fA-F:.]+$/.test(address ?? "") && (address ?? "").includes(":");
+    const prefixShaped = prefix === undefined || /^\d{1,3}$/.test(prefix);
+    if (rest.length > 0 || !(ipv4 || ipv6) || !prefixShaped) {
+      return `${network} is not a network: give one such as 10.0.0.0/24 or fd00::/64.`;
+    }
+  }
+  return null;
+}
+
 /** The longest identifier of a model the runtime loads itself. Matches the server and the column. */
 export const MAX_LOCAL_MODEL_LENGTH = 128;
 
@@ -316,6 +353,8 @@ export function voiceBotProblems(
   if (prepare) problems.push(prepare);
   const domain = instanceDomainProblem(form.instanceDomain);
   if (domain) problems.push(domain);
+  const network = instanceNetworkProblem(form.instanceNetwork);
+  if (network) problems.push(network);
   if (!secret && !hasStoredSecret) {
     problems.push("Give the secret the bot will present when it reports, so a stranger's report is refused.");
   }
@@ -410,5 +449,7 @@ export function voiceBotSettings(form: VoiceBotForm): VoiceBotSettings {
     // Sent either way: a blank clears a stored one and the same value is no change.
     prepare_url: form.prepareUrl.trim(),
     instance_domain: form.instanceDomain.trim(),
+    // Sent either way: an empty list clears a stored one and the same list is no change.
+    instance_network: instanceNetworkList(form.instanceNetwork),
   };
 }

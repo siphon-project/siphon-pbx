@@ -17,6 +17,8 @@
 //!   echo_cancellation: false
 //! prepare_url: https://bot.example.com/prepare   # optional: where a call's brief is posted while it rings
 //! instance_domain: bots.example.com   # optional: where the bot may ask the media connection to go
+//! instance_network:        # optional: or, by IP address, inside these networks (each inside a private network)
+//!   - 10.0.0.0/24
 //! ```
 //!
 //! **The secret is never a value in the YAML and never an argument.** A YAML file is templated, diffed and
@@ -122,6 +124,10 @@ pub struct VoiceBotFile {
     /// keeps the stored one; an empty string clears it.
     #[serde(default)]
     pub instance_domain: Option<String>,
+    /// The networks within which the bot may name that instance by IP address, each wholly inside a private
+    /// network the deployment names. Left out keeps the stored list; `[]` clears it.
+    #[serde(default)]
+    pub instance_network: Option<Vec<String>>,
 }
 
 /// Why the bot was not applied. Whatever the reason, nothing was written.
@@ -196,6 +202,7 @@ fn key_of(field: &Field) -> &'static str {
         Field::Audio => "audio",
         Field::PrepareUrl => "prepare_url",
         Field::InstanceDomain => "instance_domain",
+        Field::InstanceNetwork => "instance_network",
     }
 }
 
@@ -296,6 +303,7 @@ pub fn prepare(
         audio: file.audio,
         prepare_url: file.prepare_url,
         instance_domain: file.instance_domain,
+        instance_network: file.instance_network,
     };
     match deployment_voice_bot::check_each(&settings, private_networks) {
         Ok(checked) if refusals.is_empty() => Ok(Prepared { checked, notice }),
@@ -317,7 +325,7 @@ pub fn prepare(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Applied {
     /// Each key that differed — `name`, `endpoint`, `secret`, `default_flow_for_new_organisations`,
-    /// `context`, `organisations_may_add_bots`, `media`, `audio`, `prepare_url`, `instance_domain` — in that order; the first three always when no bot was
+    /// `context`, `organisations_may_add_bots`, `media`, `audio`, `prepare_url`, `instance_domain`, `instance_network` — in that order; the first three always when no bot was
     /// set, none when the bot already was what the directory describes. The others only when the file names
     /// them and they move the stored value (off, `none`, on and `engine_turns` for a bot not yet set).
     pub changed: Vec<&'static str>,
@@ -429,6 +437,15 @@ pub async fn apply(
                 .as_ref()
                 .and_then(|bot| bot.instance_domain.as_deref()),
         ) != current.as_ref().and_then(|bot| bot.instance_domain.clone());
+    let instance_network_differs = wanted.instance_network
+        != deployment_voice_bot::NetworkChange::Keep
+        && wanted.instance_network.applied(
+            current
+                .as_ref()
+                .map_or(&[][..], |bot| bot.instance_network.as_slice()),
+        ) != current
+            .as_ref()
+            .map_or_else(Vec::new, |bot| bot.instance_network.clone());
     let changed: Vec<&'static str> = match &current {
         None => [
             ("name", true),
@@ -443,6 +460,7 @@ pub async fn apply(
             ("audio", audio_differs),
             ("prepare_url", prepare_url_differs),
             ("instance_domain", instance_domain_differs),
+            ("instance_network", instance_network_differs),
         ]
         .into_iter()
         .filter(|(_, differs)| *differs)
@@ -461,6 +479,7 @@ pub async fn apply(
             ("audio", audio_differs),
             ("prepare_url", prepare_url_differs),
             ("instance_domain", instance_domain_differs),
+            ("instance_network", instance_network_differs),
         ]
         .into_iter()
         .filter(|(_, differs)| *differs)
@@ -636,6 +655,53 @@ mod tests {
             Some("https://bot.example.com/prepare")
         );
         assert_eq!(file.instance_domain.as_deref(), Some("bots.example.com"));
+    }
+
+    #[test]
+    fn the_documented_file_names_an_instance_network() {
+        let file = parse(documented_voice_bot_file()).expect("the documented voice-bot file");
+        assert_eq!(file.instance_network, Some(vec!["10.0.0.0/24".to_owned()]));
+    }
+
+    #[test]
+    fn the_instance_network_key_reaches_what_is_written_and_is_refused_outside_the_private_networks()
+     {
+        use crate::deployment_voice_bot::NetworkChange;
+        let directory = scratch("instance-network");
+        write(&directory, "secret", b"a-long-enough-secret-for-the-bot\n");
+        let base =
+            "name: Receptionist\nendpoint: wss://bot.example.com/stream\nsecret_file: secret\n";
+        let private = PrivateNetworks::parse(&["10.0.0.0/8"]).expect("private networks");
+        let prepare_with = |extra: &str| {
+            write(
+                &directory,
+                VOICE_BOT_FILE,
+                format!("{base}{extra}").as_bytes(),
+            );
+            prepare(&directory, &private)
+        };
+        let set = prepare_with("instance_network: [10.1.0.0/16, '10.2.3.0/24']\n").expect("set");
+        assert_eq!(
+            set.checked.instance_network,
+            NetworkChange::Set(vec!["10.1.0.0/16".to_owned(), "10.2.3.0/24".to_owned()])
+        );
+        let cleared = prepare_with("instance_network: []\n").expect("cleared");
+        assert_eq!(cleared.checked.instance_network, NetworkChange::Clear);
+        let kept = prepare_with("").expect("kept");
+        assert_eq!(kept.checked.instance_network, NetworkChange::Keep);
+        // Refused, by key: outside the private networks, with the same file passing inside them.
+        match prepare_with("instance_network: [192.0.2.0/24]\n") {
+            Err(ApplyError::Refused(refusals)) => {
+                assert_eq!(refusals.len(), 1, "{refusals:?}");
+                assert_eq!(refusals[0].what, "instance_network");
+                assert!(
+                    refusals[0].reason.contains("not inside a private network"),
+                    "{refusals:?}"
+                );
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[test]
@@ -862,6 +928,7 @@ mod tests {
                     audio: None,
                     prepare_url: None,
                     instance_domain: None,
+                    instance_network: None,
                 },
                 private_networks,
             );

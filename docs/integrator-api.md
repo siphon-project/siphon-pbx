@@ -248,12 +248,14 @@ while it has exactly one, and the deployment's bot while it has none; so an orga
 
 - `GET /operator/organisations/{organisation}/voice-bots`: the organisation's bots, `[]` for none. Each is read as
   the organisation's own route reads it (`id`, `name`, `endpoint`, `has_secret`, `context`, `media`, `audio`,
-  `prepare_url`, `instance_domain`, `created_at`, `updated_at`, ...). The secret is never returned.
+  `prepare_url`, `instance_domain`, `instance_network`, `created_at`, `updated_at`, ...). The secret is never returned.
 - `PUT /operator/organisations/{organisation}/voice-bots/by-name/{name}`: **set the bot of this name to exactly the
   body**, 201 when created and 200 when set. The body: `name` (must equal the path, else 422 `invalid`),
   `endpoint` (`wss://`, or `ws://` where the operator allows it, same screening as the organisation's route),
   `secret` (write-only, needed the first time; absent or empty on a change keeps the stored one), and optionally
-  `context`, `media`, `audio`, `prepare_url` and `instance_domain`, which default as the organisation's route does.
+  `context`, `media`, `audio`, `prepare_url`, `instance_domain` and `instance_network` (a list of one to eight CIDRs
+  the bot may name an instance by IP address inside, each wholly inside a private network the deployment names, else
+  422; `[]` clears it), which default as the organisation's route does.
 - `DELETE /operator/organisations/{organisation}/voice-bots/{bot_id}`: 204; 404 for none or one already gone.
 
 409 `organisation_bots_not_allowed` while the operator lets organisations use only its own bot; 409 `conflict` when
