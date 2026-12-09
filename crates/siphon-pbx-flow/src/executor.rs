@@ -17,6 +17,7 @@ use jiff::Timestamp;
 use serde::Serialize;
 
 use crate::directory::{Directory, ForwardTarget, Forwarding, VoiceBotChoice, choose_voice_bot};
+use crate::hold::HoldAudio;
 use crate::ids::{
     AnnouncementEndpointId, ExtensionId, FlowId, LanguageTag, MailboxId, NodeId, PortId, PromptId,
     QueueId, ToggleId, TransferDestinationName, TrunkId, VoiceBotId,
@@ -216,13 +217,14 @@ pub enum TransferLeg {
     },
     /// Ask the caller's own side to place the call itself, with a SIP REFER naming `to`.
     Refer { to: String },
-    /// Hold the caller with `hold_prompt` looping (silence for `None`), and have the bot call `target` on a
-    /// consult of its own to ask whether it takes the call, telling it `summary` (a warm transfer).
+    /// Hold the caller with `hold` looping (a prompt, a ringback tone or silence), and have the bot call
+    /// `target` on a consult of its own to ask whether it takes the call, telling it `summary` (a warm
+    /// transfer).
     Consult {
         target: ConsultTarget,
         summary: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        hold_prompt: Option<PromptId>,
+        #[serde(default, alias = "hold_prompt")]
+        hold: HoldAudio,
     },
 }
 
@@ -589,6 +591,11 @@ pub enum Command {
     /// transfer, while the bot is away consulting. No [`Event::PlaybackFinished`] follows, ever, so nothing
     /// waits for one.
     PlayOnHold { prompt: PromptId },
+    /// Play the ringback preset `tone` to the caller over and over until [`Command::StopPlayback`]: the
+    /// hold audio of a warm transfer for an organisation with no hold prompt, so the line does not sound
+    /// dead while the bot is away consulting. No [`Event::PlaybackFinished`] follows, ever, so nothing waits
+    /// for one.
+    PlayToneOnHold { tone: String },
     /// Place a warm transfer's consult: call `target` on a leg of its own, answered by **the same bot** on a
     /// new consult session that is told `summary`, while the caller waits on hold. Ringing lasts at most
     /// `timeout_ms`. [`Event::ConsultAnswered`], then [`Event::ConsultAccepted`] or
@@ -1216,7 +1223,8 @@ struct TransferInFlight {
 struct ConsultInFlight {
     /// The extension it rings, for the record once it connects.
     extension: Option<ExtensionId>,
-    /// Whether the caller is hearing hold music, which has to be stopped whichever way this ends.
+    /// Whether the caller is hearing hold audio (a prompt or a ringback tone), which has to be stopped
+    /// whichever way this ends.
     on_hold_music: bool,
     answered: bool,
     accepted: bool,
@@ -4017,21 +4025,25 @@ impl CallExecutor {
             TransferLeg::Consult {
                 target,
                 summary,
-                hold_prompt,
+                hold,
             } => {
                 out.push(Command::DetachVoiceBot);
                 self.bot_holds_the_audio = false;
-                let on_hold_music = match hold_prompt {
-                    Some(prompt) => {
+                let on_hold_music = match hold {
+                    HoldAudio::Prompt { prompt } => {
                         out.push(Command::PlayOnHold { prompt });
                         true
                     }
-                    None => {
+                    HoldAudio::Ringback { tone } => {
+                        out.push(Command::PlayToneOnHold { tone });
+                        true
+                    }
+                    HoldAudio::Silence => {
                         self.record(
                             now,
                             Some(&state.node),
                             Step::Note {
-                                text: "the organisation has no hold prompt, so the caller waits in silence \
+                                text: "the organisation chose silence, so the caller waits in silence \
                                        while the bot consults"
                                     .to_owned(),
                             },

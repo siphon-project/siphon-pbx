@@ -78,6 +78,10 @@ impl CallControl for Reattachable {
         let handle = self.handle();
         Box::pin(async move { handle.play_looping(path).await })
     }
+    fn play_tone_looping(&self, tone: String) -> VerbFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move { handle.play_tone_looping(tone).await })
+    }
     fn stop(&self) -> VerbFuture<'_> {
         let handle = self.handle();
         Box::pin(async move { handle.stop().await })
@@ -267,6 +271,7 @@ mod tests {
             call_is_being_forwarded() -> VerbFuture<'_>;
             play(path: String) -> VerbFuture<'_>;
             play_looping(path: String) -> VerbFuture<'_>;
+            play_tone_looping(tone: String) -> VerbFuture<'_>;
             stop() -> VerbFuture<'_>;
             hangup_with_reason(reason: &'static str) -> VerbFuture<'_>;
             reject(code: u16, phrase: &'static str) -> VerbFuture<'_>;

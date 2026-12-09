@@ -156,6 +156,8 @@
 #                                      summary and no destinations; accepted, the two are joined with audio
 #                                      both ways and both bot streams closed; declined, the caller is back with
 #                                      the bot within a second and it is told `declined`; unanswered, `no_answer`
+#                                      with no hold prompt the caller is played the regional ringback tone
+#                                      (silence only when the organisation asks for it)
 #   a brief read without the         404 with nothing in it, the same answer an unknown session gets:
 #     organisation's bot secret        the token in the address names a call and grants nothing, and
 #                                      telling the two apart would let a bot enumerate live calls
@@ -10286,6 +10288,30 @@ engine_legs_since() {
   printf '%s' "$legs"
 }
 
+# engine_call_report <call id> <line>: every engine log line about that call written after <line>, once the engine
+# has said the call finished and written its leg counters. For a call with ONE leg, which is what a
+# caller held with no consult answered is: engine_legs_since waits for a `far` leg that never comes, and
+# engine_leg_field matches the remote address against the stack's, which a caller whose SDP names another
+# address (this one's does) never has. Matched on the call id alone, polled for up to 40 s, and an empty answer
+# is a failure with what the engine did say, never an empty string for the caller to trip over.
+engine_call_report() {
+  local report=""
+  for _ in $(seq 40); do
+    report="$(engine_log | tail -n +"$(($2 + 1))" | grep -F "$1" || true)"
+    if printf '%s\n' "$report" | grep -q 'call finished' && printf '%s\n' "$report" | grep -q 'leg="near"'; then
+      printf '%s\n' "$report"
+      return 0
+    fi
+    sleep 1
+  done
+  printf 'the engine never said call %s finished; what it did say: %s\n' "$1" "$report" >&2
+  return 1
+}
+# engine_count <report> <text>: how many lines of the report contain the text; 0 when none.
+engine_count() {
+  printf '%s\n' "$1" | grep -c -F "$2" || true
+}
+
 # ── 1. Cold, to the extension, which answers. The bot keeps the caller while the phone rings, the phone is
 # bridged onto the caller when it answers, and the bot's stream is closed by the engine.
 phone_container="$(docker run --detach $(sipp_network) \
@@ -10701,7 +10727,97 @@ jq -e '.outcome.node == "done"
   fail "the call whose warm transfer nobody answered was kept as $record"
 bot_transfers_audited "$call_id" '[["transfer.no_answer", "support (warm)"]]'
 # The hold prompt is unset again, so nothing after this step holds the prompt and cannot delete it.
-warm_settings "" | jq -e '.hold_prompt == null' >/dev/null || fail "the hold prompt could not be unset"
+warm_settings "" | jq -e '.hold_prompt == null and .silent_hold == false' >/dev/null ||
+  fail "the hold prompt could not be unset"
+
+# ── 4. No hold prompt. The organisation has none and has not asked for silence, so the caller is played the
+# regional ringback tone instead of the line going quiet: the
+# looping `play {tone, repeat: "inf"}` goes out on the caller's own leg and siphon-sip accepts it, and the
+# tone is stopped where a prompt is, which this unanswered consult proves by the caller going back to the bot.
+# The control beside it: `silent_hold: true` puts the same call back to silence, and nothing is played.
+ringback_lines_before="$(logged siphon-pbx "the ringback tone is playing to the caller while the bot consults")"
+ringback_failures_before="$(logged siphon-pbx "the ringback tone could not be started")"
+engine_lines_before="$(engine_log | wc -l)"
+phone_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_ignores_consult_uas.xml \
+  -i "$stack_address" -p 5140 -mi "$stack_address" -mp 6240 \
+  -m 1 -timeout 150s)"
+start_warm_bot silent 2
+call_id="e2e-bot-warm-ringback-$run@example.invalid"
+transfer_bot_call invite_voice_bot_long_uac.xml 5141 6244 "$call_id" || {
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$bot_container" 2>&1 | tail -n 20 >&2
+  docker rm --force "$phone_container" >/dev/null 2>&1 || true
+  fail "a voice bot's warm transfer for an organisation with no hold prompt did not give the caller back to the bot"
+}
+phone_passed "$phone_container" "the destination a voice bot's consult rang while the caller heard the ringback"
+docker rm --force "$phone_container" >/dev/null 2>&1 || true
+seen="$(warm_bot_saw "$call_id")"
+jq -e '[.[] | select(.reattached == true)][0] | .report_status == 204' <<<"$seen" >/dev/null ||
+  fail "the caller was not given back to the bot after the ringback: $seen"
+# The media, from the media engine's own log for this call and not from siphon-pbx's: the bot is detached from the
+# caller, who is then on the engine's own pipeline, and the engine is told to play and later to stop. The leg's
+# `packets_out` is read too, but it is NOT a discriminator: the engine sends the caller packets for the whole call
+# (about 50 a second, 1729 over 35 s in a measured run, with the bot, the tone and the silent gaps of the cadence
+# all counted), so a held caller who hears nothing is sent as many, and the count cannot tell a tone from silence.
+ringback_report="$(engine_call_report "$call_id" "$engine_lines_before")" ||
+  fail "the engine's log has nothing for the ringback call: $ringback_report"
+[ "$(engine_count "$ringback_report" 'verb="detach_ws_bridge"')" -ge 1 ] ||
+  fail "the engine did not take the bot off the held caller: $ringback_report"
+[ "$(engine_count "$ringback_report" 'verb="play_media"')" -ge 1 ] ||
+  fail "the engine was never told to play the ringback to the held caller: $ringback_report"
+[ "$(engine_count "$ringback_report" 'verb="stop_media"')" -ge 1 ] ||
+  fail "the engine was never told to stop the ringback: $ringback_report"
+ringback_out="$(printf '%s\n' "$ringback_report" | grep -F 'leg="near"' | grep -o 'packets_out=[0-9]*' | cut -d= -f2 | tail -n 1 || true)"
+# Not asserted against a floor: this caller's SDP names a fixed documentation address, so on the host
+# namespace the engine has nowhere to send the held audio and counts about 150 packets (the bot's, before the
+# detach), for a hold prompt exactly as for the tone. It is printed beside the silent run below.
+[ -n "$ringback_out" ] ||
+  fail "the engine reported no packets_out for the caller of the ringback call: $ringback_report"
+[ "$(logged siphon-pbx "the ringback tone is playing to the caller while the bot consults")" -gt \
+  "$ringback_lines_before" ] || fail "the caller was not played the ringback tone while the bot consulted"
+[ "$(logged siphon-pbx "the ringback tone could not be started")" = "$ringback_failures_before" ] ||
+  fail "siphon-sip refused the ringback tone the caller was to be played"
+silent_lines_before="$(logged siphon-pbx "the ringback tone is playing to the caller while the bot consults")"
+engine_lines_before="$(engine_log | wc -l)"
+warm_settings "" | jq -e '.silent_hold == false' >/dev/null || fail "the settings were not read back"
+api_call PUT /settings/transfer-destinations "$(jq -cn --arg desk "$bot_desk" '{
+  destinations: [{name: "support", description: "Problems with something already bought",
+    target: {extension: $desk}, modes: ["cold", "warm", "refer"]}],
+  allow_any_number: false, silent_hold: true}')" | jq -e '.silent_hold == true and .hold_prompt == null' >/dev/null ||
+  fail "silent_hold was not set"
+phone_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_ignores_consult_uas.xml \
+  -i "$stack_address" -p 5140 -mi "$stack_address" -mp 6240 \
+  -m 1 -timeout 150s)"
+start_warm_bot silent 2
+call_id="e2e-bot-warm-silent-$run@example.invalid"
+transfer_bot_call invite_voice_bot_long_uac.xml 5141 6244 "$call_id" || {
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$bot_container" 2>&1 | tail -n 20 >&2
+  docker rm --force "$phone_container" >/dev/null 2>&1 || true
+  fail "a voice bot's warm transfer for an organisation that chose silence did not give the caller back to the bot"
+}
+phone_passed "$phone_container" "the destination a voice bot's consult rang while the caller waited in silence"
+docker rm --force "$phone_container" >/dev/null 2>&1 || true
+warm_bot_saw "$call_id" >/dev/null
+# The control: the same call, the same bot and the same ring, with silence chosen. The engine took the bot off
+# the caller just the same (so the detach is not what the ringback run's play_media was), and was never told to
+# play anything. Its packet count is printed beside the ringback's, to show it is no different (see above).
+silent_report="$(engine_call_report "$call_id" "$engine_lines_before")" ||
+  fail "the engine's log has nothing for the silent call: $silent_report"
+[ "$(engine_count "$silent_report" 'verb="detach_ws_bridge"')" -ge 1 ] ||
+  fail "the engine did not take the bot off the caller whose organisation chose silence: $silent_report"
+[ "$(engine_count "$silent_report" 'verb="play_media"')" = 0 ] ||
+  fail "the engine was told to play something to a caller whose organisation chose silence: $silent_report"
+silent_out="$(printf '%s\n' "$silent_report" | grep -F 'leg="near"' | grep -o 'packets_out=[0-9]*' | cut -d= -f2 | tail -n 1 || true)"
+printf '   (ringback: the engine was told to play and to stop; the caller was sent %s packets, %s under silent_hold)\n' \
+  "$ringback_out" "${silent_out:-no count}"
+[ "$(logged siphon-pbx "the ringback tone is playing to the caller while the bot consults")" = \
+  "$silent_lines_before" ] || fail "an organisation that chose silence was played the ringback tone"
+warm_settings "" | jq -e '.silent_hold == false' >/dev/null || fail "silent_hold could not be turned off"
 
 fi
 if step 3 "a recorded call a voice bot takes over: one stereo Ogg Opus part holding both sides, and a transfer to a phone adds a second"; then

@@ -671,6 +671,9 @@ impl CallControl for FakeControl {
     fn play_looping(&self, _path: String) -> VerbFuture<'_> {
         self.other("play_looping")
     }
+    fn play_tone_looping(&self, _tone: String) -> VerbFuture<'_> {
+        self.other("play_tone_looping")
+    }
     fn stop(&self) -> VerbFuture<'_> {
         self.other("stop")
     }
@@ -2245,7 +2248,7 @@ fn settings(any_number: bool) -> ForATransfer {
             ),
         ],
         any_number,
-        hold_prompt: None,
+        hold: siphon_pbx_flow::hold::HoldAudio::Silence,
     }
 }
 

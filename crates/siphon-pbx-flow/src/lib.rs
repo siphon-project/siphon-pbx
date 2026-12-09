@@ -14,6 +14,7 @@ pub mod catalogue;
 pub mod countries;
 pub mod directory;
 pub mod executor;
+pub mod hold;
 pub mod ids;
 pub mod model;
 pub mod numbers;

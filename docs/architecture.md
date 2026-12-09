@@ -1629,7 +1629,11 @@ caller" below).
   row ever says otherwise): a brief is a promise, and nothing is offered that the call then refuses.
 - **The hold prompt** (`hold_prompt`, migration 0082, a column on `tenants` keyed with the organisation as a
   mailbox greeting is) is one of the organisation's own prompts, played to the caller while its bot consults.
-  Unset is silence. A prompt it names cannot be deleted under it.
+  A prompt it names cannot be deleted under it. **Unset plays the regional ringback tone** (migration 0146 adds
+  `transfer_silent_hold`, default false, which opts into silence instead): `HoldAudio::resolve` in the flow crate
+  picks the prompt, else silence, else the ringback preset of the dialling plan's calling code (`1` North
+  American, `44` British, any other or no plan European). The executor plays a tone with
+  `Command::PlayToneOnHold`, mapped to `play {tone, repeat: "inf"}`, and stops it wherever it stops a prompt.
 
 ### Announcement endpoints
 

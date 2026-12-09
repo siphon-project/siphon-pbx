@@ -5706,6 +5706,10 @@ impl Calling<'_> {
                 self.play_on_hold(prompt, services, tenant).await;
                 Step::Next
             }
+            Action::PlayToneOnHold { tone } => {
+                self.play_tone_on_hold(tone).await;
+                Step::Next
+            }
             Action::PlaceConsult {
                 target,
                 summary,
@@ -7147,6 +7151,26 @@ impl Calling<'_> {
         }
     }
 
+    /// Loop the ringback preset `tone` to the caller while the bot consults, when the organisation has no
+    /// hold prompt: the same endless play as [`Self::play_on_hold`], stopped by the flow's own
+    /// `StopPlayback`, and failing the same way (at error level, the caller left in silence, the transfer
+    /// carried on).
+    async fn play_tone_on_hold(&mut self, tone: String) {
+        match self.control.play_tone_looping(tone.clone()).await {
+            Ok(()) => tracing::info!(
+                sip_call_id = self.sip_call_id,
+                tone = tone.as_str(),
+                "the ringback tone is playing to the caller while the bot consults the destination"
+            ),
+            Err(error) => tracing::error!(
+                sip_call_id = self.sip_call_id,
+                tone = tone.as_str(),
+                %error,
+                "the ringback tone could not be started; the caller waits in silence while the bot consults"
+            ),
+        }
+    }
+
     /// Place a warm transfer's consult: call the destination on a leg of its own, answered by the caller's
     /// bot on a new consult session, which is told the summary and the caller facts its context setting
     /// allows, and no destinations.
@@ -7683,7 +7707,7 @@ impl Calling<'_> {
         let siphon_pbx_core::transfer_destinations::ForATransfer {
             destinations: listed,
             any_number,
-            hold_prompt,
+            hold,
         } = match services.resolver.transfer_settings(tenant).await {
             Ok(settings) => settings,
             Err(error) => {
@@ -7731,7 +7755,7 @@ impl Calling<'_> {
                     TransferLeg::Consult {
                         target: siphon_pbx_flow::executor::ConsultTarget::Extension { extension },
                         summary: request.summary.clone(),
-                        hold_prompt: hold_prompt.clone(),
+                        hold: hold.clone(),
                     },
                     TRANSFER_RING_MS,
                     None,
@@ -7815,7 +7839,7 @@ impl Calling<'_> {
                                 caller_id,
                             },
                             summary: request.summary.clone(),
-                            hold_prompt: hold_prompt.clone(),
+                            hold: hold.clone(),
                         }
                     } else {
                         TransferLeg::DialOut {
@@ -9156,6 +9180,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::DialOutBesideTheBot { .. } => "dial_out_beside_the_bot",
         Command::Refer { .. } => "refer",
         Command::PlayOnHold { .. } => "play_on_hold",
+        Command::PlayToneOnHold { .. } => "play_tone_on_hold",
         Command::PlaceConsult { .. } => "place_consult",
         Command::ConnectConsult => "connect_consult",
         Command::HangUpConsult => "hang_up_consult",
@@ -9206,6 +9231,7 @@ fn command_arguments(command: &Command) -> String {
         ),
         Command::Refer { to } => format!("to={to}"),
         Command::PlayOnHold { prompt } => format!("prompt={prompt}"),
+        Command::PlayToneOnHold { tone } => format!("tone={tone}"),
         Command::PlaceConsult {
             target, timeout_ms, ..
         } => format!("target={target:?} timeout_ms={timeout_ms}"),
@@ -9844,6 +9870,7 @@ pub(crate) mod tests {
         /// difference between music a caller hears for three minutes and one pass of it followed by
         /// silence — the fault siphon-sip 1.13.0 fixed, and one nothing but the caller can see.
         PlayLooping(String),
+        PlayToneLooping(String),
         /// The dial still ringing was given up on, with the cause siphon-sip reports it as. The cause is
         /// carried because it is what tells a queue's own withdrawal apart from a caller who left the
         /// line, in siphon-sip's log and in its CDR.
@@ -10598,6 +10625,12 @@ pub(crate) mod tests {
         /// restarting the music over and over.
         fn play_looping(&self, path: String) -> VerbFuture<'_> {
             self.record(Verb::PlayLooping(path));
+            self.settle(self.play.clone())
+        }
+
+        /// As [`Self::play_looping`]: nothing follows it, and it settles on the same configured result.
+        fn play_tone_looping(&self, tone: String) -> VerbFuture<'_> {
+            self.record(Verb::PlayToneLooping(tone));
             self.settle(self.play.clone())
         }
 
@@ -16379,6 +16412,9 @@ pub(crate) mod tests {
         }
         fn play_looping(&self, _path: String) -> VerbFuture<'_> {
             self.did("play_looping")
+        }
+        fn play_tone_looping(&self, _tone: String) -> VerbFuture<'_> {
+            self.did("play_tone_looping")
         }
         fn stop(&self) -> VerbFuture<'_> {
             self.did("stop")
@@ -25894,6 +25930,19 @@ pub(crate) mod tests {
     fn destinations(
         any_number: bool,
     ) -> Option<siphon_pbx_core::transfer_destinations::ForATransfer> {
+        destinations_holding(
+            any_number,
+            siphon_pbx_flow::hold::HoldAudio::Prompt {
+                prompt: PromptId::from("hold"),
+            },
+        )
+    }
+
+    /// [`destinations`], with what a warm transfer holds the caller with chosen.
+    fn destinations_holding(
+        any_number: bool,
+        hold: siphon_pbx_flow::hold::HoldAudio,
+    ) -> Option<siphon_pbx_core::transfer_destinations::ForATransfer> {
         Some(siphon_pbx_core::transfer_destinations::ForATransfer {
             destinations: vec![
                 TransferDestination {
@@ -25916,7 +25965,7 @@ pub(crate) mod tests {
                 },
             ],
             any_number,
-            hold_prompt: Some(PromptId::from("hold")),
+            hold,
         })
     }
 
@@ -26775,7 +26824,7 @@ pub(crate) mod tests {
                     modes,
                 }],
                 any_number: false,
-                hold_prompt: None,
+                hold: siphon_pbx_flow::hold::HoldAudio::Silence,
             })
         };
         for modes in [
@@ -27028,6 +27077,22 @@ pub(crate) mod tests {
 
     /// A warm transfer to `manager` (extension 204), with the consult then doing `after_consult`.
     async fn warm_call(after_consult: Vec<CallInput>, plan: Plan) -> (Finished, TransferAnswer) {
+        warm_call_holding(
+            after_consult,
+            plan,
+            siphon_pbx_flow::hold::HoldAudio::Prompt {
+                prompt: PromptId::from("hold"),
+            },
+        )
+        .await
+    }
+
+    /// [`warm_call`] for an organisation whose hold is `hold`.
+    async fn warm_call_holding(
+        after_consult: Vec<CallInput>,
+        plan: Plan,
+        hold: siphon_pbx_flow::hold::HoldAudio,
+    ) -> (Finished, TransferAnswer) {
         let (after_bot, answer) = bot_transferring(named("manager"), TransferMode::Warm);
         let finished = run_call(
             Lookup::Live(conversation_flow()),
@@ -27035,7 +27100,7 @@ pub(crate) mod tests {
             Plan {
                 voice_bots: vec![(BOT_ID, BOT)],
                 after_bot,
-                transfer_settings: destinations(false),
+                transfer_settings: destinations_holding(false, hold),
                 after_consult,
                 ..plan
             },
@@ -27057,6 +27122,7 @@ pub(crate) mod tests {
                     verb,
                     Verb::DetachBot
                         | Verb::PlayLooping(_)
+                        | Verb::PlayToneLooping(_)
                         | Verb::Stop
                         | Verb::Bridge(_)
                         | Verb::AttachBot(..)
@@ -27065,6 +27131,90 @@ pub(crate) mod tests {
             })
             .cloned()
             .collect()
+    }
+
+    /// A warm transfer the destination accepts, for an organisation whose hold is `hold`.
+    async fn accepted_warm_transfer_holding(hold: siphon_pbx_flow::hold::HoldAudio) -> Vec<Verb> {
+        use crate::consult::ConsultInput;
+        let (finished, answer) = warm_call_holding(
+            vec![
+                consult(ConsultInput::Answered),
+                consult(ConsultInput::Accepted),
+                CallInput::Ended {
+                    reason: "bye".to_owned(),
+                    code: None,
+                    initiator: None,
+                },
+            ],
+            Plan::default(),
+            hold,
+        )
+        .await;
+        assert_eq!(settled(answer), TransferVerdict::Completed);
+        let channel = finished.consult_placements[0].channel.clone();
+        let mut verbs = warm_verbs(&finished);
+        verbs.retain(|verb| !matches!(verb, Verb::Hangup));
+        assert_eq!(verbs.last(), Some(&Verb::Bridge(channel)), "{verbs:?}");
+        verbs
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_warm_transfer_with_no_hold_prompt_loops_the_ringback_tone_then_stops_it_and_bridges()
+    {
+        let verbs = accepted_warm_transfer_holding(siphon_pbx_flow::hold::HoldAudio::Ringback {
+            tone: "ringback_eu".to_owned(),
+        })
+        .await;
+        assert_eq!(
+            &verbs[..3],
+            &[
+                Verb::DetachBot,
+                Verb::PlayToneLooping("ringback_eu".to_owned()),
+                Verb::Stop,
+            ],
+            "{verbs:?}"
+        );
+        assert!(
+            !verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::PlayLooping(_))),
+            "a tone is not a prompt: {verbs:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_warm_transfer_with_a_hold_prompt_still_loops_the_prompt_and_no_tone() {
+        let verbs = accepted_warm_transfer_holding(siphon_pbx_flow::hold::HoldAudio::Prompt {
+            prompt: PromptId::from("hold"),
+        })
+        .await;
+        assert_eq!(
+            &verbs[..3],
+            &[
+                Verb::DetachBot,
+                Verb::PlayLooping("/prompts/hold.wav".to_owned()),
+                Verb::Stop,
+            ],
+            "{verbs:?}"
+        );
+        assert!(
+            !verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::PlayToneLooping(_))),
+            "{verbs:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_warm_transfer_with_silent_hold_plays_nothing_and_stops_nothing() {
+        let verbs = accepted_warm_transfer_holding(siphon_pbx_flow::hold::HoldAudio::Silence).await;
+        assert!(
+            !verbs.iter().any(|verb| matches!(
+                verb,
+                Verb::PlayLooping(_) | Verb::PlayToneLooping(_) | Verb::Stop
+            )),
+            "{verbs:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]

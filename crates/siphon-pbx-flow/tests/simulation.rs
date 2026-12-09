@@ -21,6 +21,7 @@ use siphon_pbx_flow::executor::{
     Step, TRANSCRIPTION_START_MS, TRANSFER_RING_MS, TRANSLATION_START_MS, TimerId, TransferLeg,
     TransferVerdict, VOICEMAIL_BEEP_GAP_MS, VoiceBotVisit, VoiceOption,
 };
+use siphon_pbx_flow::hold::HoldAudio;
 use siphon_pbx_flow::ids::TrunkId;
 use siphon_pbx_flow::ids::{
     AnnouncementEndpointId, ExtensionId, FlowId, LanguageTag, MailboxId, NodeId, PortId, PromptId,
@@ -7530,13 +7531,25 @@ fn a_bot_that_goes_away_while_its_transfer_rings_takes_unavailable_if_the_transf
 
 // ── a voice bot's warm transfer: it consults the destination before connecting the caller ──────────────
 
-fn consult_201(hold: bool) -> TransferLeg {
+fn prompt_hold() -> HoldAudio {
+    HoldAudio::Prompt {
+        prompt: PromptId::from("hold"),
+    }
+}
+
+fn ringback_hold() -> HoldAudio {
+    HoldAudio::Ringback {
+        tone: "ringback_eu".to_owned(),
+    }
+}
+
+fn consult_201(hold: HoldAudio) -> TransferLeg {
     TransferLeg::Consult {
         target: ConsultTarget::Extension {
             extension: ExtensionId::from("201"),
         },
         summary: "wants to change an order".to_owned(),
-        hold_prompt: hold.then(|| PromptId::from("hold")),
+        hold,
     }
 }
 
@@ -7551,6 +7564,7 @@ fn warm_commands(simulation: &Simulation) -> Vec<Command> {
                 command,
                 Command::DetachVoiceBot
                     | Command::PlayOnHold { .. }
+                    | Command::PlayToneOnHold { .. }
                     | Command::PlaceConsult { .. }
                     | Command::StopPlayback
                     | Command::ConnectConsult
@@ -7586,7 +7600,7 @@ fn a_warm_transfer_holds_the_caller_consults_the_destination_and_connects_it_whe
         scenario(WEDNESDAY_1728),
         &[("201", phone(PhoneState::Available, Some(3_000)))],
     );
-    scenario.bot = transfers(5_000, consult_201(true), None);
+    scenario.bot = transfers(5_000, consult_201(prompt_hold()), None);
     scenario.consult = Some(ConsultAnswer::Accepts { after_ms: 4_000 });
     let simulation = run(bot_flow(300), &scenario);
     assert_eq!(
@@ -7655,7 +7669,7 @@ fn a_warm_transfer_the_destination_declines_gives_the_caller_back_to_the_bot_at_
     );
     scenario.bot = transfers(
         5_000,
-        consult_201(true),
+        consult_201(prompt_hold()),
         Some(BotAnswer::Finishes { after_ms: 2_000 }),
     );
     scenario.consult = Some(ConsultAnswer::Declines { after_ms: 4_000 });
@@ -7727,7 +7741,7 @@ fn a_warm_transfer_nobody_answers_or_that_is_busy_gives_the_caller_back_with_the
         );
         scenario.bot = transfers(
             5_000,
-            consult_201(true),
+            consult_201(prompt_hold()),
             Some(BotAnswer::Finishes { after_ms: 1_000 }),
         );
         let simulation = run(bot_flow(300), &scenario);
@@ -7762,7 +7776,7 @@ fn a_consult_whose_destination_never_decides_is_given_up_on_its_deadline_and_the
     );
     scenario.bot = transfers(
         5_000,
-        consult_201(true),
+        consult_201(prompt_hold()),
         Some(BotAnswer::Finishes { after_ms: 1_000 }),
     );
     scenario.consult = Some(ConsultAnswer::Never);
@@ -7785,7 +7799,7 @@ fn a_destination_that_hangs_up_mid_consult_is_a_failed_transfer_and_the_caller_g
     );
     scenario.bot = transfers(
         5_000,
-        consult_201(false),
+        consult_201(ringback_hold()),
         Some(BotAnswer::Finishes { after_ms: 1_000 }),
     );
     scenario.consult = Some(ConsultAnswer::HangsUp { after_ms: 2_000 });
@@ -7793,21 +7807,136 @@ fn a_destination_that_hangs_up_mid_consult_is_a_failed_transfer_and_the_caller_g
     assert_eq!(verdicts(&simulation), vec![TransferVerdict::Failed]);
     assert!(issued(&simulation, |command| *command == Command::ReattachVoiceBot));
     assert_eq!(ended_at_node(&simulation), "end:bot:completed");
+    // The ringback started at the detach is stopped when the destination hangs up.
+    assert!(issued(&simulation, |command| *command == Command::StopPlayback));
 }
 
 #[test]
-fn a_warm_transfer_with_no_hold_prompt_plays_and_stops_nothing() {
+fn a_warm_transfer_with_no_hold_prompt_plays_the_ringback_from_the_detach_and_stops_it_on_accept() {
     let mut scenario = with_phones(
         scenario(WEDNESDAY_1728),
         &[("201", phone(PhoneState::Available, Some(3_000)))],
     );
-    scenario.bot = transfers(5_000, consult_201(false), None);
+    scenario.bot = transfers(5_000, consult_201(ringback_hold()), None);
+    scenario.consult = Some(ConsultAnswer::Accepts { after_ms: 4_000 });
+    let simulation = run(bot_flow(300), &scenario);
+    assert!(matches!(simulation.outcome, Outcome::Transferred { .. }));
+    assert_eq!(
+        warm_commands(&simulation),
+        vec![
+            Command::DetachVoiceBot,
+            Command::PlayToneOnHold {
+                tone: "ringback_eu".to_owned()
+            },
+            Command::PlaceConsult {
+                target: ConsultTarget::Extension {
+                    extension: ExtensionId::from("201")
+                },
+                summary: "wants to change an order".to_owned(),
+                timeout_ms: TRANSFER_RING_MS,
+            },
+            Command::StopPlayback,
+            Command::ConnectConsult,
+            Command::AnswerTransfer {
+                verdict: TransferVerdict::Completed,
+                reason: None
+            },
+            Command::StopVoiceBot,
+        ]
+    );
+    // A tone is not a prompt.
+    assert!(!issued(&simulation, |command| matches!(
+        command,
+        Command::PlayOnHold { .. }
+    )));
+}
+
+#[test]
+fn the_ringback_is_stopped_when_the_destination_declines() {
+    let mut scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Available, Some(3_000)))],
+    );
+    scenario.bot = transfers(
+        5_000,
+        consult_201(ringback_hold()),
+        Some(BotAnswer::Finishes { after_ms: 2_000 }),
+    );
+    scenario.consult = Some(ConsultAnswer::Declines { after_ms: 4_000 });
+    let simulation = run(bot_flow(300), &scenario);
+    let commands = warm_commands(&simulation);
+    let play = commands
+        .iter()
+        .position(|command| matches!(command, Command::PlayToneOnHold { .. }));
+    let stop = commands
+        .iter()
+        .position(|command| *command == Command::StopPlayback);
+    let reattach = commands
+        .iter()
+        .position(|command| *command == Command::ReattachVoiceBot);
+    assert!(
+        play.is_some() && stop > play && stop < reattach,
+        "{commands:#?}"
+    );
+}
+
+#[test]
+fn the_ringback_is_stopped_when_nobody_answers_or_the_destination_is_busy() {
+    for (state, verdict) in [
+        (PhoneState::Available, TransferVerdict::NoAnswer),
+        (PhoneState::Busy, TransferVerdict::Busy),
+    ] {
+        let mut scenario = with_phones(scenario(WEDNESDAY_1728), &[("201", phone(state, None))]);
+        scenario.bot = transfers(
+            5_000,
+            consult_201(ringback_hold()),
+            Some(BotAnswer::Finishes { after_ms: 1_000 }),
+        );
+        let simulation = run(bot_flow(300), &scenario);
+        assert_eq!(verdicts(&simulation), vec![verdict], "{state:?}");
+        let commands = warm_commands(&simulation);
+        let play = commands
+            .iter()
+            .position(|command| matches!(command, Command::PlayToneOnHold { .. }));
+        let stop = commands
+            .iter()
+            .position(|command| *command == Command::StopPlayback);
+        assert!(play.is_some() && stop > play, "{state:?} {commands:#?}");
+    }
+}
+
+#[test]
+fn a_hold_prompt_still_wins_over_the_ringback() {
+    let mut scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Available, Some(3_000)))],
+    );
+    scenario.bot = transfers(5_000, consult_201(prompt_hold()), None);
+    scenario.consult = Some(ConsultAnswer::Accepts { after_ms: 1_000 });
+    let simulation = run(bot_flow(300), &scenario);
+    assert!(issued(&simulation, |command| matches!(
+        command,
+        Command::PlayOnHold { .. }
+    )));
+    assert!(!issued(&simulation, |command| matches!(
+        command,
+        Command::PlayToneOnHold { .. }
+    )));
+}
+
+#[test]
+fn a_warm_transfer_with_silent_hold_plays_and_stops_nothing() {
+    let mut scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Available, Some(3_000)))],
+    );
+    scenario.bot = transfers(5_000, consult_201(HoldAudio::Silence), None);
     scenario.consult = Some(ConsultAnswer::Accepts { after_ms: 1_000 });
     let simulation = run(bot_flow(300), &scenario);
     assert!(matches!(simulation.outcome, Outcome::Transferred { .. }));
     assert!(!issued(&simulation, |command| matches!(
         command,
-        Command::PlayOnHold { .. } | Command::StopPlayback
+        Command::PlayOnHold { .. } | Command::PlayToneOnHold { .. } | Command::StopPlayback
     )));
     assert!(simulation.trace.iter().any(|entry| matches!(
         &entry.step,
@@ -7821,7 +7950,7 @@ fn a_caller_who_hangs_up_mid_consult_has_the_consult_torn_down_and_the_bot_answe
         scenario(WEDNESDAY_1728),
         &[("201", phone(PhoneState::Available, Some(3_000)))],
     );
-    scenario.bot = transfers(5_000, consult_201(true), None);
+    scenario.bot = transfers(5_000, consult_201(prompt_hold()), None);
     scenario.consult = Some(ConsultAnswer::Never);
     scenario.caller_hangs_up_at_ms = Some(10_000);
     let simulation = run(bot_flow(300), &scenario);
@@ -7853,7 +7982,7 @@ fn warm_by_hand() -> (CallExecutor, StaticDirectory, Timestamp) {
         start,
         Event::VoiceTransferRequested {
             to: "support".to_owned(),
-            leg: consult_201(true),
+            leg: consult_201(prompt_hold()),
             timeout_ms: TRANSFER_RING_MS,
         },
         &directory,

@@ -38,7 +38,8 @@
         }
       }
     ],
-    "hold_prompt": null
+    "hold_prompt": null,
+    "silent_hold": false
   },
   "refused": {
     "error": {
@@ -86,6 +87,7 @@
         }
       }
     ],
-    "hold_prompt": null
+    "hold_prompt": null,
+    "silent_hold": false
   }
 }

@@ -1002,7 +1002,7 @@ impl<'scenario> World<'scenario> {
                 Command::StopVoiceBot => self.bot += 1,
                 // Music loops until it is stopped, so it schedules nothing; it is in the command log, which
                 // is where a test reads that the caller was held with it.
-                Command::PlayOnHold { .. } => {}
+                Command::PlayOnHold { .. } | Command::PlayToneOnHold { .. } => {}
                 Command::PlaceConsult {
                     target, timeout_ms, ..
                 } => self.consult_settles(now, target, *timeout_ms)?,

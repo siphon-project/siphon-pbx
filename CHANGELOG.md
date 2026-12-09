@@ -17,6 +17,15 @@ All notable changes to siphon-pbx are documented here. The format follows
   account with the token beside it. The token pages offer the scopes and the OpenAPI document and
   `docs/integrator-api.md` describe the routes.
 
+### Changed
+
+- **A caller held for a warm transfer hears the regional ringback tone instead of silence.** An organisation with no
+  hold prompt used to leave the caller in silence while the voice bot consulted the destination, which sounded like a
+  dropped line. It now plays the ringback tone of its dialling plan's country (North American, British or European,
+  the last for an organisation with no plan), on a loop, stopped where the prompt stops. This changes what callers
+  of existing organisations hear: set `silent_hold: true` in the transfer settings (migration 0146, off by default)
+  to keep silence. A set hold prompt still wins.
+
 ### Fixed
 
 - **A warm transfer's consult leg is attributed to its organisation.** The consult's own SIP dialog was never

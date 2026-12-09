@@ -290,7 +290,8 @@ Scope `organisations:read`. The organisation's transfer settings:
   ],
   "allow_any_number": true,
   "any_number_permitted": true,
-  "hold_prompt": null
+  "hold_prompt": null,
+  "silent_hold": false
 }
 ```
 
@@ -302,13 +303,17 @@ Scope `organisations:read`. The organisation's transfer settings:
 - `any_number_permitted`: whether the operator lets organisations allow that. While it is `false`,
   `allow_any_number` is treated as off and cannot be turned on.
 - `hold_prompt`: the `id` of one of the organisation's [prompts](#prompts), which a caller hears while the bot
-  consults a destination; `null` is silence. Upload the prompt first (`POST .../prompts`, scope `prompts:write`)
-  and set the `id` it answers with here.
+  consults a destination. `null` plays the regional ringback tone on a loop, chosen from the organisation's
+  dialling plan (calling code `1` North American, `44` British, anything else or no plan European). Upload the
+  prompt first (`POST .../prompts`, scope `prompts:write`) and set the `id` it answers with here.
+- `silent_hold`: with no `hold_prompt`, `true` leaves the caller in silence instead of the ringback tone. A set
+  `hold_prompt` always wins.
 
 ### `PUT /operator/organisations/{organisation}/transfer-destinations`
 
 Scope `organisations:write`. **Replaces the whole settings** with the body: `destinations` (required, `[]` for
-none), `allow_any_number` (default `false`) and `hold_prompt` (default `null`). A destination left out is removed
+none), `allow_any_number` (default `false`), `hold_prompt` (default `null`, the ringback tone) and `silent_hold` (default
+`false`). A destination left out is removed
 and a field left out is reset, so send everything the organisation should keep. Answers 200 with the settings as
 `GET` reads them.
 

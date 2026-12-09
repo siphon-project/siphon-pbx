@@ -10799,7 +10799,12 @@
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "The prompt looped to the caller while the voice bot consults a destination (a warm transfer). Null plays the regional ringback tone, chosen from the organisation's dialling plan, unless `silent_hold` is true."
+          },
+          "silent_hold": {
+            "type": "boolean",
+            "description": "With no `hold_prompt`, the caller hears silence instead of the ringback tone. Ignored while a prompt is set. Left out, it is false."
           }
         },
         "required": [
@@ -10826,14 +10831,19 @@
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "The prompt looped to the caller while the voice bot consults a destination. Null plays the regional ringback tone unless `silent_hold` is true."
+          },
+          "silent_hold": {
+            "type": "boolean"
           }
         },
         "required": [
           "allow_any_number",
           "any_number_permitted",
           "destinations",
-          "hold_prompt"
+          "hold_prompt",
+          "silent_hold"
         ],
         "additionalProperties": false
       },
