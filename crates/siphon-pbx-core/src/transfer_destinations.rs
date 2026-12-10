@@ -31,7 +31,7 @@ use siphon_pbx_flow::ids::{ExtensionId, PromptId, QueueId, TransferDestinationNa
 use siphon_pbx_flow::model::Reference;
 use tokio_postgres::GenericClient;
 
-use crate::audit::{self, Actor};
+use crate::audit::{self, Actor, Author};
 use crate::db::Database;
 use crate::error::{Error, Result, parse_stored, to_stored};
 use crate::operators::SessionOperator;
@@ -678,10 +678,11 @@ fn summary(
 /// names in a voice block.
 pub async fn replace(
     database: &Database,
-    by: Actor<'_>,
+    by: impl Into<Author<'_>>,
     tenant: &TenantId,
     settings: &TransferSettings,
 ) -> Result<TransferSettingsView> {
+    let by: Author<'_> = by.into();
     if !is_uuid(tenant.as_str()) {
         return Err(Error::NotFound("organisation"));
     }
@@ -794,10 +795,9 @@ pub async fn replace(
             ],
         )
         .await?;
-    audit::record(
+    by.record(
         &transaction,
-        Some(tenant),
-        by,
+        tenant,
         "transfer-destinations.replaced",
         &summary(
             &checked,

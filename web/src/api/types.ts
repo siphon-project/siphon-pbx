@@ -1265,7 +1265,9 @@ export type ApiTokenScope =
   | "calls:translate"
   | "cdrs:read"
   | "prompts:read"
-  | "prompts:write";
+  | "prompts:write"
+  | "transfers:read"
+  | "transfers:write";
 
 /** An API token as the list shows it: never the token itself. */
 export interface ApiToken {

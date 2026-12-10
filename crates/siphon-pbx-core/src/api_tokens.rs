@@ -61,6 +61,14 @@ pub enum Scope {
     /// plays to a caller. No other scope implies it.
     #[serde(rename = "prompts:write")]
     PromptsWrite,
+    /// Read the organisation's transfer settings: where its voice bots may hand a caller on, by name,
+    /// description and target. No other scope implies it.
+    #[serde(rename = "transfers:read")]
+    TransfersRead,
+    /// Replace the organisation's transfer settings: the numbers and extensions a voice bot may send a
+    /// caller to, and what each presents. It decides where calls can be sent, so no other scope implies it.
+    #[serde(rename = "transfers:write")]
+    TransfersWrite,
 }
 
 impl Scope {
@@ -74,6 +82,8 @@ impl Scope {
             Self::CdrsRead => "cdrs:read",
             Self::PromptsRead => "prompts:read",
             Self::PromptsWrite => "prompts:write",
+            Self::TransfersRead => "transfers:read",
+            Self::TransfersWrite => "transfers:write",
         }
     }
 
@@ -87,6 +97,8 @@ impl Scope {
             "cdrs:read" => Some(Self::CdrsRead),
             "prompts:read" => Some(Self::PromptsRead),
             "prompts:write" => Some(Self::PromptsWrite),
+            "transfers:read" => Some(Self::TransfersRead),
+            "transfers:write" => Some(Self::TransfersWrite),
             _ => None,
         }
     }
@@ -446,6 +458,8 @@ mod tests {
             Scope::CdrsRead,
             Scope::PromptsRead,
             Scope::PromptsWrite,
+            Scope::TransfersRead,
+            Scope::TransfersWrite,
         ] {
             assert_eq!(
                 serde_json::to_string(&scope).expect("json"),
@@ -460,7 +474,7 @@ mod tests {
     fn every_scope_this_release_issues_is_one_the_database_allows() {
         // The column's CHECK lists them; a scope added here and not there is a token that fails to be
         // issued, with a constraint violation in place of the reason.
-        let allowed = include_str!("../migrations/0145_prompts_scopes.sql");
+        let allowed = include_str!("../migrations/0152_transfers_scopes.sql");
         for scope in [
             Scope::FlowsRead,
             Scope::CallsOriginate,
@@ -470,6 +484,8 @@ mod tests {
             Scope::CdrsRead,
             Scope::PromptsRead,
             Scope::PromptsWrite,
+            Scope::TransfersRead,
+            Scope::TransfersWrite,
         ] {
             assert!(
                 allowed.contains(&format!("'{}'", scope.as_str())),

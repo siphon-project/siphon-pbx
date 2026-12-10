@@ -1332,6 +1332,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 150,
         sql: include_str!("../migrations/0151_call_leg_presented_caller.sql"),
     },
+    Migration {
+        version: 152,
+        name: "transfers scopes",
+        // **Contracting.** The release before this reads an API token's scopes into a closed enum that refuses
+        // one it does not know, so a token carrying either new scope fails its whole token list there.
+        compatible_from: 152,
+        sql: include_str!("../migrations/0152_transfers_scopes.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their
