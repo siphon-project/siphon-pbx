@@ -6,6 +6,13 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **The integrator API says what a voice bot's socket sees across a warm transfer's consult.** The caller's socket
+  ends when the consult starts with no stop message, the outcome comes only as the answer to the open transfer
+  request, and a consult that does not go through opens a new socket (same session, or the `connect` instance)
+  before that answer.
+
 ## [1.0.10] - 2026-12-10
 
 ### Added

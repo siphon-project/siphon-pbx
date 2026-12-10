@@ -330,6 +330,56 @@ and a field left out is reset, so send everything the organisation should keep. 
 The write is in the organisation's audit log as the operator (`transfer-destinations.replaced`), naming each
 destination and its modes but never a target's number.
 
+### What the bot's socket sees across a warm transfer
+
+A `warm` transfer takes the bot off the caller while it consults the destination. The bot asks on
+`POST /voice/sessions/{token}/transfer` (body `destination` or `number`, `mode`, `summary`, and for a bot behind a
+load balancer an optional `connect`, the `ws://` or `wss://` address of the instance that holds this caller; it is
+screened as a ready callback's `connect` is, and a value that fails, or one sent with `cold` or `refer`, is
+`422` with nothing placed). The audio socket carries none of what follows except the audio: no control message
+tells the bot that the consult started, ended or failed.
+
+**When the consult starts**, the bot is detached from the caller and the caller hears the hold audio. The
+caller's socket then **ends**. Do not wait for, or depend on, a stop message from the PBX: none is sent. Treat any
+end of that socket (a close with or without a status code, or a dropped connection) as the same event, and do
+not read a close code as meaning anything. The caller's own bot session is **not** over.
+
+**The outcome is only ever the answer to the transfer request.** That request stays open, held for at most 210
+seconds, which is longer than a warm transfer can last (it rings for at most 120 seconds and then consults for
+at most 60). The answer is `200 {outcome, reason?}` with `outcome` one of `completed`, `declined`, `no_answer`,
+`busy`, `refused` or `failed`. Keep the request open across the hold, and do not end your side of the session
+because the socket closed.
+
+**When the consult does not go through** (declined, busy, no answer, the destination hanging up, the consult
+timer running out, or the consult not being placeable), the PBX hangs the consult up, stops the hold audio and
+opens a **new socket** to the bot, and only then answers the request. So:
+
+- The new socket is dialled to the session's own address, the one the first socket used, with the same
+  `?call=` (the call's SIP Call-ID) and the same `&session=` token. When the transfer request carried `connect`,
+  the new socket goes to that instance instead, with the same token. A bot behind a load balancer should
+  therefore name the instance in `connect`, so that the consult and the hand-back reach the process that holds
+  the caller.
+- It opens as the first one did: a `start` text frame (a new stream, the same call), then binary L16 audio
+  frames at the rate the `start` frame announces. The caller is back on the bot's pipeline, with the same media
+  settings as before the consult. Accept it for the same session and carry on with the same caller.
+- The new socket can arrive **before** the answer to the transfer request. Do not treat the arrival of the socket
+  as the verdict, and do not wait for the request's answer before accepting the socket.
+- A caller who hangs up during the consult ends the call: the request is answered `failed` and there is no new
+  socket.
+
+**When the destination takes the call** (`completed`), the bot is not given the caller back. The caller's call
+is bridged to the destination's, and the request is answered `200 {"outcome": "completed"}`. No new socket opens.
+The consult's own session (a separate session, with `kind: consult` in its brief, which the same bot serves on
+the destination's side) is detached at the same moment and its socket ends in the same way. After `completed`
+the caller's session token stays valid only until the call hangs up, and only for stopping the call's
+recording; every other route on it answers `404`.
+
+**If the bot's own connection fails during the consult** (the bot closes it, or it breaks, before the PBX has
+detached it), the PBX notes that the bot went away and lets the transfer finish. A destination that takes the
+call is still put through. One that does not has nobody to give the caller back to, so no new socket is
+opened, the request is still answered with the verdict, and the call leaves the voice block by its
+`unavailable` exit. So do not close the caller's socket yourself during a warm transfer.
+
 ## Prompts
 
 A **prompt** is a recording an organisation's flows, its mailboxes and its transfer `hold_prompt` play to a caller,
