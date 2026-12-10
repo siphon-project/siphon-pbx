@@ -6,6 +6,8 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.11] - 2026-12-10
+
 ### Changed
 
 - **The integrator API says what a voice bot's socket sees across a warm transfer's consult.** The caller's socket

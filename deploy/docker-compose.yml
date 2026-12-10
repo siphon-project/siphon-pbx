@@ -52,7 +52,7 @@ services:
   # key is the exception: it is readable by siphon-pbx's user alone (uid 10001, the image's user).
   init:
     logging: *logging
-    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.10}
+    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.11}
     user: "0:0"
     command: ["init-secrets", "/secrets"]
     volumes:
@@ -81,7 +81,7 @@ services:
 
   siphon-pbx:
     logging: *logging
-    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.10}
+    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.11}
     environment:
       SIPHON_PBX_LISTEN: 0.0.0.0:8080
       <<: *database
@@ -193,7 +193,7 @@ services:
   # of it itself, as it always has. docs/architecture.md (The database) lists each grant and why.
   init-database:
     logging: *logging
-    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.10}
+    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.11}
     profiles: ["init-database"]
     command: ["init-database"]
     environment:
@@ -230,7 +230,7 @@ services:
   # docs/architecture.md (Branding) has the brand.yaml format.
   brand-apply:
     logging: *logging
-    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.10}
+    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.11}
     user: "0:0"
     profiles: ["brand"]
     command: ["brand", "apply", "/brand", "--as", "${SIPHON_PBX_BRAND_OPERATOR:-}"]
@@ -262,7 +262,7 @@ services:
   # docs/architecture.md (The voice bot the operator provides) has the voice-bot.yaml format.
   voice-bot-apply:
     logging: *logging
-    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.10}
+    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.11}
     user: "0:0"
     profiles: ["voice-bot"]
     command: ["voice-bot", "apply", "/voice-bot", "--as", "${SIPHON_PBX_VOICE_BOT_OPERATOR:-}"]
@@ -300,7 +300,7 @@ services:
   # docs/architecture.md (The announcement endpoint the operator provides) has the announcement-endpoint.yaml format.
   announcement-endpoint-apply:
     logging: *logging
-    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.10}
+    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.11}
     user: "0:0"
     profiles: ["announcement-endpoint"]
     command: ["announcement-endpoint", "apply", "/announcement-endpoint", "--as", "${SIPHON_PBX_ANNOUNCEMENT_ENDPOINT_OPERATOR:-}"]
@@ -335,7 +335,7 @@ services:
   # docs/architecture.md (Delivering recorded calls) has the recording-delivery.yaml format.
   recording-delivery-apply:
     logging: *logging
-    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.10}
+    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.11}
     user: "0:0"
     profiles: ["recording-delivery"]
     command: ["recording-delivery", "apply", "/recording-delivery", "--as", "${SIPHON_PBX_RECORDING_DELIVERY_OPERATOR:-}"]
@@ -367,7 +367,7 @@ services:
   # docs/architecture.md (Retention) has the retention.yaml format.
   retention-apply:
     logging: *logging
-    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.10}
+    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.11}
     profiles: ["retention"]
     command: ["retention", "apply", "/retention", "--as", "${SIPHON_PBX_RETENTION_OPERATOR:-}"]
     environment:
@@ -392,7 +392,7 @@ services:
   # audit log against the account itself, as the console records the first operator's.
   operator-create:
     logging: *logging
-    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.10}
+    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.11}
     user: "0:0"
     profiles: ["operator-create"]
     command:
@@ -429,7 +429,7 @@ services:
   # it like one issued there.
   operator-token:
     logging: *logging
-    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.10}
+    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.11}
     user: "0:0"
     profiles: ["operator-token"]
     command:
