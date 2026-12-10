@@ -72,6 +72,11 @@ All notable changes to siphon-pbx are documented here. The format follows
   claimed, unlike every other outgoing leg, so its packet capture read as belonging to no organisation and only
   the operator could open it. It is now claimed as the leg is created.
 
+### Security
+
+- **Outbound email moves to lettre 0.11.26**, which fixes header and SMTP command injection through line breaks
+  (RUSTSEC-2026-0668, RUSTSEC-2026-0669) and three lesser advisories. serde moves off the yanked 1.0.229 to 1.0.230.
+
 ## [1.0.9] - 2026-12-08
 
 ### Added
