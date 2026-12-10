@@ -2229,9 +2229,14 @@ impl LiveFacts {
         });
         // Connected to a phone only when a ring was answered: a call the flow answered itself, or one
         // placed out through a carrier, is connected to no extension.
+        // A transfer that handed the caller on names who they are talking to now.
         let connected_to = (calling.bridged && calling.dialling != Some(Dialling::OutThroughTrunk))
-            .then(|| calling.phone_that_answered())
-            .map(|extension| extension.as_str().to_owned())
+            .then(|| {
+                calling
+                    .transferred_to
+                    .clone()
+                    .unwrap_or_else(|| calling.phone_that_answered().as_str().to_owned())
+            })
             .filter(|number| !number.is_empty());
         let ringing = if calling.bridged {
             Vec::new()
@@ -2275,6 +2280,8 @@ struct ActiveConsult {
     pump: tokio::task::JoinHandle<()>,
     /// What the leg was placed to, for the log.
     target: String,
+    /// The extension the leg was placed to, when it was one: who the caller is talking to once joined.
+    extension: Option<String>,
     started_at: jiff::Timestamp,
     answered: bool,
     /// Joined to the caller: from here it is half of the caller's own call, and ends with it.
@@ -7494,6 +7501,7 @@ impl Calling<'_> {
             token,
             pump,
             target: target_text,
+            extension: extension.as_ref().map(|e| e.as_str().to_owned()),
             started_at,
             answered: false,
             joined: false,
@@ -7582,6 +7590,12 @@ impl Calling<'_> {
         consult.joined = true;
         services.voice_sessions.close(&consult.token);
         self.anchored = false;
+        // Two people talking now, the caller and the destination: a connected call like one a ring left, which
+        // is what lets it be listed as connected to the destination and switched to a translator.
+        self.bridged = true;
+        if consult.extension.is_some() {
+            self.transferred_to = consult.extension.clone();
+        }
         tracing::info!(
             sip_call_id = self.sip_call_id,
             consult_sip_call_id = consult.sip_call_id,
@@ -10949,11 +10963,12 @@ pub(crate) mod tests {
 
         fn attach_split(&self, ws_uri: String, sample_rate: u32) -> VerbFuture<'_> {
             // **As strict as the wire**: the engine refuses a split on a call with no second party
-            // (`ws-split-not-answered`), so a dial has to have been placed first.
+            // (`ws-split-not-answered`), so a dial has to have been placed first, or the caller bridged to
+            // another call's channel (a warm transfer's join), which siphon-sip pairs the same way.
             let two_parties = self
                 .verbs()
                 .iter()
-                .any(|verb| matches!(verb, Verb::Dial(..) | Verb::DialOut(..)));
+                .any(|verb| matches!(verb, Verb::Dial(..) | Verb::DialOut(..) | Verb::Bridge(_)));
             self.record(Verb::AttachSplit(ws_uri, sample_rate));
             let result = if !two_parties {
                 Err(VerbError::Refused {
@@ -14443,6 +14458,46 @@ pub(crate) mod tests {
         assert!(splits(&finished).is_empty());
     }
 
+    /// **A warm transfer that went through leaves two people talking**, the caller and the extension the bot
+    /// consulted, so the call can be translated like any other connected call, and is listed as connected to
+    /// that extension. The bot is off the caller and the consult is over once they are joined.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_a_warm_transfer_joined_to_its_destination_can_be_switched_to_the_translator() {
+        use crate::consult::ConsultInput;
+        let (finished, answer) = warm_call(
+            vec![
+                consult(ConsultInput::Answered),
+                consult(ConsultInput::Accepted),
+            ],
+            Plan {
+                translator: Some(TRANSLATOR),
+                console_translation: vec![
+                    ConsoleStep::SwitchOnNamed(Some("en"), Some("nl")),
+                    ConsoleStep::Engine(the_conversation_is_split()),
+                ],
+                ..Plan::default()
+            },
+        )
+        .await;
+        assert_eq!(settled(answer), TransferVerdict::Completed);
+        let [on] = finished.switched.as_slice() else {
+            panic!("one answer expected");
+        };
+        assert_eq!(on.answer, Ok(()));
+        assert_eq!(on.state, TranslationState::On);
+        assert_eq!(
+            on.connected_to.as_deref(),
+            Some("204"),
+            "listed as connected to the extension the bot consulted"
+        );
+        assert!(
+            matches!(splits(&finished).as_slice(), [Verb::AttachSplit(..)]),
+            "{:?}",
+            finished.verbs
+        );
+        assert_eq!(finished.live_calls_left, 0);
+    }
+
     /// The engine's refusal comes back in its own words and leaves the call direct, with nothing for a later
     /// bridge to act on. The control: the same call with the engine accepting is the first test.
     #[tokio::test(start_paused = true)]
@@ -16740,6 +16795,8 @@ pub(crate) mod tests {
     struct Switched {
         answer: Result<(), siphon_pbx_core::live_call_registry::TranslationError>,
         state: siphon_pbx_core::live_call_registry::TranslationState,
+        /// Who the call was listed as connected to at that moment.
+        connected_to: Option<String>,
     }
 
     struct ConsoleEnd {
@@ -16897,11 +16954,17 @@ pub(crate) mod tests {
                             for _ in 0..8 {
                                 tokio::task::yield_now().await;
                             }
-                            let state = registry
-                                .list(&tenant)
+                            let listed = registry.list(&tenant);
+                            let state = listed
                                 .first()
                                 .map_or(Default::default(), |call| call.translation);
-                            switched.push(Switched { answer, state });
+                            let connected_to =
+                                listed.first().and_then(|call| call.connected_to.clone());
+                            switched.push(Switched {
+                                answer,
+                                state,
+                                connected_to,
+                            });
                         }
                         ConsoleStep::Engine(input) => {
                             let _ = inputs.send(input).await;

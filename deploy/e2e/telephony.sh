@@ -10953,6 +10953,125 @@ api_call PUT /organisation/outbound-flow \
   "$(jq -cn --arg flow "$outbound_flow" '{flow_id: $flow}')" >/dev/null
 warm_settings "" >/dev/null
 
+# ── 6. Joined, then translated. A warm transfer the destination accepts leaves two people talking, so the call is
+# listed as connected to the destination's extension and can be switched to the translator like any connected call
+# (it was listed as connected to nobody, and a switch-on was refused 409 not_connected). The caller holds on for
+# fourteen seconds after the join (the shared scenario's four are too short to ask in), the control for the
+# listing is the call's own first sight, while the bot still has it, and the 204 is the control for every
+# 409 the translation step refuses.
+cp "$here/stub_translator.py" "$work/scenarios/stub_translator.py"
+cp "$here/stub_transcriber.py" "$work/scenarios/stub_transcriber.py"
+sed -e 's#<pause milliseconds="4000" />#<pause milliseconds="14000" />#' "$here/invite_transferred_uac.xml" \
+  >"$work/scenarios/invite_transferred_held_uac.xml"
+grep -q 'milliseconds="14000"' "$work/scenarios/invite_transferred_held_uac.xml" ||
+  fail "the held copy of the transferred caller's scenario was not made"
+translator_secret="a-translator-secret-for-this-run"
+translator_port=9201
+api_call PUT /translator "$(jq -cn --arg host "$stack_address" --arg port "$translator_port" \
+  --arg secret "$translator_secret" \
+  '{endpoint: ("ws://" + $host + ":" + $port + "/calls"), secret: $secret}')" |
+  jq -e '.translator.has_secret == true' >/dev/null || fail "the translator was not configured"
+languages='{"caller_language": "en", "callee_language": "nl"}'
+translator_container="$(start_translator_stub --connections 1 --max-secs 40 --accept-secs 60)"
+phone_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_takes_consult_uas.xml \
+  -i "$stack_address" -p 5140 -mi "$stack_address" -mp 6240 \
+  -m 1 -timeout 150s)"
+start_warm_bot accept 2
+call_id="e2e-bot-warm-translated-$run@example.invalid"
+switched_on_before="$(logged siphon-pbx "translation was switched on mid-call and the engine split the call")"
+caller_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_transferred_held_uac.xml \
+  -i "$stack_address" -p 5141 -mi "$stack_address" -mp 6244 \
+  -s +15550140 -cid_str "$call_id" \
+  -m 1 -timeout 120s -timeout_error "$stack_address:5060")"
+warm_translated_cleanup() {
+  docker rm --force "$caller_container" "$phone_container" "$translator_container" >/dev/null 2>&1 || true
+}
+# The control: the call is listed while the bot has it, connected to nobody.
+warm_listing=""
+for _ in $(seq 240); do
+  warm_listing="$(api_call GET /calls/live | jq -c --arg id "$call_id" 'first(.calls[] | select(.id == $id)) // empty')"
+  [ -n "$warm_listing" ] && break
+  sleep 0.25
+done
+[ -n "$warm_listing" ] || {
+  docker logs "$caller_container" 2>&1 | tail -n 30 >&2 || true
+  warm_translated_cleanup
+  fail "the call a bot was to transfer warm never reached the organisation's live calls"
+}
+jq -e '.connected_to == null' <<<"$warm_listing" >/dev/null ||
+  fail "the call was listed as connected before the destination was joined: $warm_listing"
+# After the join: connected to the destination's extension, and no longer the bot's.
+warm_joined=""
+for _ in $(seq 240); do
+  warm_joined="$(api_call GET /calls/live | jq -c --arg id "$call_id" --arg desk "$bot_desk" \
+    'first(.calls[] | select(.id == $id and .connected_to == $desk)) // empty')"
+  [ -n "$warm_joined" ] && break
+  sleep 0.25
+done
+[ -n "$warm_joined" ] || {
+  api_call GET /calls/live >&2 || true
+  docker logs "$caller_container" 2>&1 | tail -n 30 >&2 || true
+  docker logs "$bot_container" 2>&1 | tail -n 20 >&2 || true
+  warm_translated_cleanup
+  fail "the live calls never listed the warm-transferred call as connected to $bot_desk"
+}
+jq -e '.ringing == [] and .answered_at != null and .translation == "off"' <<<"$warm_joined" >/dev/null ||
+  fail "the warm-transferred call is listed as $warm_joined"
+# Switched on: accepted (the 409 not_connected it used to answer, and the 409 not_two_party before it, are gone).
+on_answer="$(switch_translation_on_when_connected "$call_id" "$languages")"
+[ "$(head -n 1 <<<"$on_answer")" = 204 ] || {
+  printf '%s\n' "$on_answer" >&2
+  docker logs "$caller_container" 2>&1 | tail -n 30 >&2 || true
+  docker logs "$translator_container" 2>&1 | tail -n 20 >&2 || true
+  warm_translated_cleanup
+  fail "the warm-transferred call was not switched to the translator: $on_answer"
+}
+wait_for_translation_listed "$call_id" on
+# Long enough for the stub to hear both parties.
+sleep 3
+off_answer="$(switch_translation DELETE "$call_id")"
+[ "$(head -n 1 <<<"$off_answer")" = 204 ] || {
+  printf '%s\n' "$off_answer" >&2
+  warm_translated_cleanup
+  fail "the warm-transferred translated call was not switched off: $off_answer"
+}
+wait_for_translation_listed "$call_id" off
+if ! timeout 120 docker wait "$caller_container" | grep -q '^0$'; then
+  docker logs "$caller_container" 2>&1 | tail -n 40 >&2 || true
+  warm_translated_cleanup
+  fail "the warm-transferred call that was switched to the translator and back did not run to its end"
+fi
+phone_passed "$phone_container" "the destination a voice bot consulted, whose call was then translated"
+docker rm --force "$caller_container" "$phone_container" >/dev/null 2>&1 || true
+warm_bot_saw "$call_id" >/dev/null
+wait_for_stub "$translator_container"
+docker logs "$translator_container" >"$work/translator-warm-$run.log" 2>&1 || true
+docker rm --force "$translator_container" >/dev/null 2>&1 || true
+warm_translated_saw="$(grep -F 'summary: ' "$work/translator-warm-$run.log" | tail -n 1 | cut -d' ' -f2- || true)"
+[ -n "$warm_translated_saw" ] || {
+  tail -n 40 "$work/translator-warm-$run.log" >&2
+  fail "the stub translator printed no summary, so the warm-transferred call was never split to it"
+}
+jq -e '.streams | length == 1 and (.[0] | .channels == 2 and .frames > 0 and .spoke == [true, true]
+  and .brief_status == 200 and .brief.call_id == "'"$call_id"'" and .brief.caller.language == "en"
+  and .brief.callee.language == "nl")' <<<"$warm_translated_saw" >/dev/null || {
+  printf '%s\n' "$warm_translated_saw" >&2
+  fail "the translator did not hear both parties of the warm-transferred call: $(jq -c '.streams[0] | {channels, frames, peaks}' <<<"$warm_translated_saw")"
+}
+[ "$(logged siphon-pbx "translation was switched on mid-call and the engine split the call")" -gt "$switched_on_before" ] ||
+  fail "siphon-pbx did not report switching the warm-transferred call's translation on"
+record="$(call_record "$call_id")"
+jq -e '.translated_secs > 0 and .translation_end_reason == "switched_off"
+  and .outcome == {outcome: "transferred", to: "support", mode: "warm"}' <<<"$record" >/dev/null ||
+  fail "the warm-transferred translated call was kept as $record"
+api_call DELETE /translator >/dev/null || fail "the translator was not removed"
+printf '   (warm to %s: listed as connected to it, switched to the translator, which heard peaks %s over %s frames)\n' \
+  "$bot_desk" "$(jq -c '.streams[0].peaks' <<<"$warm_translated_saw")" "$(jq -r '.streams[0].frames' <<<"$warm_translated_saw")"
+
 fi
 if step 3 "a recorded call a voice bot takes over: one stereo Ogg Opus part holding both sides, and a transfer to a phone adds a second"; then
 # **A Record step may now come before a voice block.** siphon-rtp 0.15.4 records a call a bot has taken over

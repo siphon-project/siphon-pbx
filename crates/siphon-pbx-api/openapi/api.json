@@ -6614,7 +6614,7 @@
             }
           },
           "409": {
-            "description": "The call is not connected to a second party yet (`not_connected`), has a bot or announcement on one side (`not_two_party`), is already being translated (`already_translating`), the operator's cap on translated calls is reached (`translation_limit_reached`; the message says whether it is the organisation's or the deployment's, and how many calls it allows, and the call stays direct), or the media engine refused the split (`engine_refused`, with the engine's own reason in the message).",
+            "description": "The call is not connected to a second party yet (`not_connected`), is already being translated (`already_translating`), the operator's cap on translated calls is reached (`translation_limit_reached`; the message says whether it is the organisation's or the deployment's, and how many calls it allows, and the call stays direct), or the media engine refused the split (`engine_refused`, with the engine's own reason in the message).",
             "content": {
               "application/json": {
                 "schema": {
@@ -6636,7 +6636,6 @@
                           "type": "string",
                           "enum": [
                             "not_connected",
-                            "not_two_party",
                             "already_translating",
                             "translation_limit_reached",
                             "engine_refused"

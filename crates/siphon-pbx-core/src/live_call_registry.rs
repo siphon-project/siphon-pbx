@@ -203,9 +203,6 @@ pub enum TranslationRefusal {
     /// The call has not been answered and joined to a second party.
     #[error("the call is not connected to a second party yet")]
     NotConnected,
-    /// A bot or an announcement holds one side, so there are not two parties to translate between.
-    #[error("the call does not have two parties on it")]
-    NotTwoParty,
     #[error("the call is already being translated")]
     AlreadyOn,
     #[error("the call is not being translated")]

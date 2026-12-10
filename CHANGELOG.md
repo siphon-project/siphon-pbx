@@ -15,6 +15,12 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A call a voice bot warm-transferred can be switched to the translator, and is listed as connected to the
+  extension it was handed to.** Once the bot's consult joined the caller to the destination, the call still
+  counted as not connected: the live calls list showed it connected to nobody, and
+  `POST /calls/live/{id}/translation` answered `409 not_connected`. It is now a connected call like one a ring
+  left. The `409 not_two_party` refusal is gone: no call could reach it, and this one would have been refused
+  by it.
 - **A capture no longer shows a made-up round trip and a MOS of 1.00.** A round trip is measured only against a
   sender report captured in the same call, sent by the stream the report block describes and travelling the other
   way (RFC 3550 section 6.4.1), as the time between the two captures less the stated delay. Before, every report
