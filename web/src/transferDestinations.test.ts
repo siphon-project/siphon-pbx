@@ -1,14 +1,20 @@
 import { describe, expect, it } from "vitest";
 import { ApiError } from "./api/client";
+import callerIdFixture from "./api/transfer-caller-id.fixture.json";
 import fixture from "./api/transfer-destinations.fixture.json";
 import type { Extension, QueueRecord, TransferDestination, TransferSettingsView } from "./api/types";
 import {
   anyNumberRefused,
+  callerIdApplies,
+  callerIdKind,
+  describeCallerId,
   describeModes,
   describeSubset,
   describeTarget,
   emptyTarget,
   kindOf,
+  settled,
+  withCallerIdKind,
   withMode,
   withSubset,
 } from "./transferDestinations";
@@ -76,5 +82,52 @@ describe("an organisation's transfer destinations", () => {
     expect(withSubset(narrowed, "sales", true, all)).toEqual(all);
     expect(describeSubset([], all)).toBe("The bot is told none of the organisation's transfer destinations.");
     expect(describeSubset(undefined, [])).toBe("This organisation has no transfer destinations, so the bot is told none.");
+  });
+});
+
+describe("the caller ID a transfer destination presents", () => {
+  // Read from what the API answered for a destination of each kind (and one with none).
+  const written = (callerIdFixture.settings as TransferSettingsView).destinations;
+  const named = (name: string) => written.find((destination) => destination.name === name) as TransferDestination;
+
+  it("reads each kind the server answered, and none where it was left out", () => {
+    expect(named("sales").caller_id).toEqual({ kind: "number", number: "+15550100" });
+    expect(named("partner").caller_id).toEqual({ kind: "caller" });
+    expect(named("accounts").caller_id).toEqual({ kind: "withheld" });
+    expect("caller_id" in named("support")).toBe(false);
+    expect(written.map((destination) => callerIdKind(destination))).toEqual(["number", "caller", "withheld", "flow"]);
+    expect(describeCallerId(named("sales").caller_id)).toBe("The number +15550100");
+    expect(describeCallerId(named("partner").caller_id)).toBe("The original caller's number");
+    expect(describeCallerId(named("accounts").caller_id)).toBe("Anonymous");
+    expect(describeCallerId(undefined)).toBe("As the outbound flow decides");
+  });
+
+  it("offers a caller ID to a number reached cold or warm and to nothing else", () => {
+    expect(callerIdApplies(named("sales"))).toBe(true);
+    expect(callerIdApplies(named("accounts"))).toBe(true);
+    // An extension is internal, and a number reached only by refer is placed by the caller's own side.
+    expect(callerIdApplies(named("support"))).toBe(false);
+    expect(callerIdApplies({ ...named("sales"), modes: ["refer"] })).toBe(false);
+    // The control: refer beside cold still applies, as the server takes it.
+    expect(callerIdApplies({ ...named("sales"), modes: ["cold", "refer"] })).toBe(true);
+  });
+
+  it("drops a caller ID the destination can no longer present, so the server is never sent one it refuses", () => {
+    const sales = named("sales");
+    expect(settled(sales)).toBe(sales);
+    expect("caller_id" in settled({ ...sales, target: { extension: "201" } })).toBe(false);
+    expect("caller_id" in settled({ ...sales, modes: ["refer"] })).toBe(false);
+    // The control: a destination with none is returned untouched.
+    const plain = named("support");
+    expect(settled(plain)).toBe(plain);
+  });
+
+  it("changes kind, keeping the number typed and removing the setting for the outbound flow", () => {
+    const sales = named("sales");
+    expect(withCallerIdKind(sales, "withheld").caller_id).toEqual({ kind: "withheld" });
+    expect(withCallerIdKind(sales, "caller").caller_id).toEqual({ kind: "caller" });
+    expect(withCallerIdKind(sales, "number").caller_id).toEqual({ kind: "number", number: "+15550100" });
+    expect(withCallerIdKind(named("partner"), "number").caller_id).toEqual({ kind: "number", number: "" });
+    expect("caller_id" in withCallerIdKind(sales, "flow")).toBe(false);
   });
 });

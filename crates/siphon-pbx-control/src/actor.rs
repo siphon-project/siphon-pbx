@@ -1506,7 +1506,7 @@ pub(crate) async fn run_flow(
                     // organisation's own settings, before the flow hears of it: what the flow is given is
                     // only a transfer that was allowed, already resolved to where it goes.
                     Some(CallInput::VoiceReported { report: VoiceReport::Transfer(request) }) => {
-                        match calling.bot_asks_to_transfer(request, services, &tenant, directory.as_ref()).await {
+                        match calling.bot_asks_to_transfer(request, services, &tenant, directory.as_ref(), caller_extension.as_ref()).await {
                             Some(event) => event,
                             None => continue,
                         }
@@ -7674,6 +7674,7 @@ impl Calling<'_> {
         services: &Services,
         tenant: &TenantId,
         directory: &StaticDirectory,
+        caller_extension: Option<&ExtensionId>,
     ) -> Option<Event> {
         use siphon_pbx_core::transfer_destinations::TransferMode;
         use siphon_pbx_flow::executor::{TRANSFER_RING_MS, TransferLeg};
@@ -7824,7 +7825,7 @@ impl Calling<'_> {
                     None,
                 )
             }
-            (crate::bot_transfer::Authorised::Number(number), mode) => {
+            (crate::bot_transfer::Authorised::Number(number, presented), mode) => {
                 // Through the organisation's own outbound flow, as a phone dialling it would be: which
                 // trunk, what is shown and whether the number is called at all are the flow's to decide,
                 // and a flow that refuses it refuses the transfer.
@@ -7865,6 +7866,16 @@ impl Calling<'_> {
                         Ok(permit) => permit,
                         Err(refusal) => return refused("call_limit", refusal.to_string()),
                     };
+                    // What the destination says the party rung is shown as the caller, in place of what the
+                    // outbound flow presented; with none, the flow's own, as it always was. Resolved here
+                    // for the cold transfer and the consult alike, so both are built by the same leg.
+                    let caller_id = crate::bot_transfer::presented_caller_id(
+                        presented.as_ref(),
+                        caller_id,
+                        self.call_facts.caller_withheld,
+                        caller_extension,
+                        directory,
+                    );
                     // A consult to a number goes out through the same trunks a cold transfer would, and
                     // counts against the same cap: it is a call this PBX places either way.
                     self.left_the_organisation = true;
@@ -7998,7 +8009,7 @@ impl Calling<'_> {
             subset.as_deref(),
             any_number,
         ) {
-            Ok(crate::bot_transfer::Authorised::Number(number)) => number,
+            Ok(crate::bot_transfer::Authorised::Number(number, _)) => number,
             Ok(_) => {
                 return refuse(
                     self,
@@ -26000,18 +26011,21 @@ pub(crate) mod tests {
                     description: "Problems with an order".to_owned(),
                     target: TransferTarget::Extension(ExtensionId::from("201")),
                     modes: vec![TransferMode::Cold, TransferMode::Refer],
+                    caller_id: None,
                 },
                 TransferDestination {
                     name: "sales".into(),
                     description: "Buying something".to_owned(),
                     target: TransferTarget::Number("+15550199".to_owned()),
                     modes: vec![TransferMode::Cold],
+                    caller_id: None,
                 },
                 TransferDestination {
                     name: "manager".into(),
                     description: "Somebody who can decide".to_owned(),
                     target: TransferTarget::Extension(ExtensionId::from("204")),
                     modes: vec![TransferMode::Warm],
+                    caller_id: None,
                 },
             ],
             any_number,
@@ -26885,6 +26899,7 @@ pub(crate) mod tests {
                     description: "The manager's mobile".to_owned(),
                     target: TransferTarget::Number("+15550177".to_owned()),
                     modes,
+                    caller_id: None,
                 }],
                 any_number: false,
                 hold: siphon_pbx_flow::hold::HoldAudio::Silence,
@@ -27029,6 +27044,218 @@ pub(crate) mod tests {
             assert!(finished.originated.is_empty());
             assert_eq!(finished.audited_originates.len(), 1);
         }
+    }
+
+    /// The organisation's one destination, `sales`: a number reached cold, warm or by REFER, presenting
+    /// `caller_id` to the party rung. Its outbound flow presents `+15550123` whatever is chosen here.
+    fn sales_presenting(
+        caller_id: Option<siphon_pbx_core::transfer_destinations::TransferCallerId>,
+    ) -> Option<siphon_pbx_core::transfer_destinations::ForATransfer> {
+        Some(siphon_pbx_core::transfer_destinations::ForATransfer {
+            destinations: vec![TransferDestination {
+                name: "sales".into(),
+                description: "Buying something".to_owned(),
+                target: TransferTarget::Number("+15550199".to_owned()),
+                modes: vec![TransferMode::Cold, TransferMode::Warm, TransferMode::Refer],
+                caller_id,
+            }],
+            any_number: false,
+            hold: siphon_pbx_flow::hold::HoldAudio::Silence,
+        })
+    }
+
+    fn flow_presenting_the_main_number() -> FakeResolver {
+        let mut resolver = FakeResolver::new(Lookup::Live(conversation_flow()));
+        resolver.outbound_flow = Some(dial_out_flow(CallerId::Fixed {
+            number: "+15550123".to_owned(),
+        }));
+        resolver
+    }
+
+    /// What the party a cold transfer to `sales` rings is given as the caller: the leg's asserted identity
+    /// and headers, for a call whose caller did or did not withhold their number.
+    async fn cold_transfer_presenting(
+        caller_id: Option<siphon_pbx_core::transfer_destinations::TransferCallerId>,
+        caller_withheld: bool,
+    ) -> (Option<String>, Vec<(String, String)>) {
+        let (after_bot, answer) = bot_transferring(named("sales"), TransferMode::Cold);
+        let mut call = handover(Some(NUMBER));
+        call.call.caller_withheld = caller_withheld;
+        let finished = run_call_with(
+            flow_presenting_the_main_number(),
+            call,
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                after_bot,
+                transfer_settings: sales_presenting(caller_id),
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            settled(answer.await.expect("answered")),
+            TransferVerdict::NoAnswer
+        );
+        let [legs] = finished.dials_out.as_slice() else {
+            panic!("one call out: {:?}", finished.dials_out);
+        };
+        (legs[0].p_asserted_identity.clone(), legs[0].headers.clone())
+    }
+
+    /// The same for the consult call of a warm transfer to `sales`.
+    async fn warm_transfer_presenting(
+        caller_id: Option<siphon_pbx_core::transfer_destinations::TransferCallerId>,
+        caller_withheld: bool,
+    ) -> (Option<String>, Vec<(String, String)>) {
+        use crate::consult::ConsultInput;
+        let (after_bot, _answer) = bot_transferring(named("sales"), TransferMode::Warm);
+        let mut call = handover(Some(NUMBER));
+        call.call.caller_withheld = caller_withheld;
+        let finished = run_call_with(
+            flow_presenting_the_main_number(),
+            call,
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                after_bot,
+                transfer_settings: sales_presenting(caller_id),
+                after_consult: vec![
+                    consult(ConsultInput::Answered),
+                    consult(ConsultInput::Declined {
+                        reason: "in a meeting".to_owned(),
+                    }),
+                    CallInput::VoiceReported {
+                        report: VoiceReport::Finished,
+                    },
+                ],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let [placement] = finished.consult_placements.as_slice() else {
+            panic!("one consult: {:?}", finished.consult_placements);
+        };
+        (
+            placement.p_asserted_identity.clone(),
+            placement.headers.clone(),
+        )
+    }
+
+    fn privacy_id() -> Vec<(String, String)> {
+        vec![("Privacy".to_owned(), "id".to_owned())]
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cold_transfer_presents_the_caller_id_its_destination_chose() {
+        use siphon_pbx_core::transfer_destinations::TransferCallerId;
+        let main = Some("sip:+15550123@office.test".to_owned());
+        // Absent is today's: whatever the outbound flow presents.
+        assert_eq!(
+            cold_transfer_presenting(None, false).await,
+            (main.clone(), Vec::new())
+        );
+        // The caller's own number, as the call's caller has it.
+        assert_eq!(
+            cold_transfer_presenting(Some(TransferCallerId::Caller {}), false).await,
+            (Some("sip:+15550142@office.test".to_owned()), Vec::new())
+        );
+        // One of the organisation's own numbers, not the flow's.
+        assert_eq!(
+            cold_transfer_presenting(
+                Some(TransferCallerId::Number {
+                    number: "+15550100".to_owned()
+                }),
+                false
+            )
+            .await,
+            (Some("sip:+15550100@office.test".to_owned()), Vec::new())
+        );
+        // Anonymous, asked for with Privacy: id.
+        assert_eq!(
+            cold_transfer_presenting(Some(TransferCallerId::Withheld {}), false).await,
+            (None, privacy_id())
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_caller_who_withheld_stays_withheld_when_the_destination_shows_the_caller() {
+        use siphon_pbx_core::transfer_destinations::TransferCallerId;
+        assert_eq!(
+            cold_transfer_presenting(Some(TransferCallerId::Caller {}), true).await,
+            (None, privacy_id())
+        );
+        // The control: the same destination for a caller who did not withhold shows them.
+        assert_eq!(
+            cold_transfer_presenting(Some(TransferCallerId::Caller {}), false)
+                .await
+                .0,
+            Some("sip:+15550142@office.test".to_owned())
+        );
+        // An organisation number is the organisation's to show whoever the caller is.
+        assert_eq!(
+            cold_transfer_presenting(
+                Some(TransferCallerId::Number {
+                    number: "+15550100".to_owned()
+                }),
+                true
+            )
+            .await,
+            (Some("sip:+15550100@office.test".to_owned()), Vec::new())
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_warm_transfers_consult_presents_the_caller_id_its_destination_chose() {
+        use siphon_pbx_core::transfer_destinations::TransferCallerId;
+        let main = Some("sip:+15550123@office.test".to_owned());
+        assert_eq!(
+            warm_transfer_presenting(None, false).await,
+            (main, Vec::new())
+        );
+        assert_eq!(
+            warm_transfer_presenting(Some(TransferCallerId::Caller {}), false).await,
+            (Some("sip:+15550142@office.test".to_owned()), Vec::new())
+        );
+        assert_eq!(
+            warm_transfer_presenting(Some(TransferCallerId::Caller {}), true).await,
+            (None, privacy_id())
+        );
+        assert_eq!(
+            warm_transfer_presenting(
+                Some(TransferCallerId::Number {
+                    number: "+15550100".to_owned()
+                }),
+                false
+            )
+            .await,
+            (Some("sip:+15550100@office.test".to_owned()), Vec::new())
+        );
+        assert_eq!(
+            warm_transfer_presenting(Some(TransferCallerId::Withheld {}), false).await,
+            (None, privacy_id())
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refer_ignores_the_destinations_caller_id_and_names_the_number_alone() {
+        use siphon_pbx_core::transfer_destinations::TransferCallerId;
+        let (after_bot, _answer) = bot_transferring(named("sales"), TransferMode::Refer);
+        let finished = run_call_with(
+            flow_presenting_the_main_number(),
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                after_bot,
+                transfer_settings: sales_presenting(Some(TransferCallerId::Withheld {})),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        // Placed by the caller's side: nothing of ours is dialled out, whatever the destination chose.
+        assert!(finished.dials_out.is_empty(), "{:?}", finished.dials_out);
     }
 
     #[tokio::test(start_paused = true)]

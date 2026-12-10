@@ -14,7 +14,9 @@
 //! Pure: no storage and no clock. The caller reads the organisation's settings for the call's own
 //! organisation and hands them in, so every arm here is tested against settings built in the test.
 
-use siphon_pbx_core::transfer_destinations::{TransferDestination, TransferMode, TransferTarget};
+use siphon_pbx_core::transfer_destinations::{
+    TransferCallerId, TransferDestination, TransferMode, TransferTarget,
+};
 use siphon_pbx_core::voice_sessions::TransferAsked;
 use siphon_pbx_flow::ids::{ExtensionId, TransferDestinationName};
 
@@ -24,8 +26,9 @@ pub enum Authorised {
     /// Ring these of the organisation's extensions (one for an extension, several for a ring).
     Extensions(Vec<ExtensionId>),
     /// A number outside: the destination's own, or the one the bot named under "any number". Still to be
-    /// routed through the organisation's outbound flow, which may refuse it.
-    Number(String),
+    /// routed through the organisation's outbound flow, which may refuse it. The second is the caller ID the
+    /// destination presents to it ([`TransferDestination::caller_id`]); none for a number the bot named.
+    Number(String, Option<TransferCallerId>),
 }
 
 /// Why a transfer was not allowed: a code a bot can act on, and the words.
@@ -99,7 +102,10 @@ pub fn authorise(
                     ),
                 )),
                 TransferTarget::RingGroup(members) => Ok(Authorised::Extensions(members.clone())),
-                TransferTarget::Number(number) => Ok(Authorised::Number(number.clone())),
+                TransferTarget::Number(number) => Ok(Authorised::Number(
+                    number.clone(),
+                    destination.caller_id.clone(),
+                )),
                 // A queue is a block in a flow: its failover and breakout are ports the flow draws, and a
                 // destination is not drawn anywhere, so a caller sent to one from a bot would have no
                 // failover route at all. Refused until a destination can say where its queue fails over to.
@@ -124,7 +130,7 @@ pub fn authorise(
                     "a number is digits, with an optional leading +",
                 ));
             }
-            Ok(Authorised::Number(number.clone()))
+            Ok(Authorised::Number(number.clone(), None))
         }
     }
 }
@@ -148,7 +154,7 @@ pub fn prefer_own_extension(
     asked: &TransferAsked,
     directory: &dyn siphon_pbx_flow::directory::Directory,
 ) -> Result<Authorised, Refused> {
-    let (Authorised::Number(number), TransferAsked::Number(_)) = (&authorised, asked) else {
+    let (Authorised::Number(number, _), TransferAsked::Number(_)) = (&authorised, asked) else {
         return Ok(authorised);
     };
     let extension = ExtensionId::from(number.clone());
@@ -264,6 +270,38 @@ pub async fn route_a_number_out(
     }
 }
 
+/// The caller ID a transfer's leg to a number is placed with: the destination's own choice when it has one,
+/// else what the organisation's outbound flow decided (`flow`), unchanged.
+///
+/// The choice is mapped onto the caller-ID policies a call out already has, so the leg is built by the one
+/// function every call out uses and carries the same `From`, `P-Asserted-Identity` and `Privacy: id`:
+///
+///   * `caller` is the original caller's number, as the policy "show the caller" is for any call out: the
+///     extension's own outbound caller ID when an extension of the organisation is the caller, and none of
+///     ours when it has none. A caller who asked to be withheld stays withheld (RFC 3323, TS 24.607).
+///   * `number` is that number, which the organisation was checked to own.
+///   * `withheld` asks for anonymity (`Privacy: id`).
+pub fn presented_caller_id(
+    chosen: Option<&TransferCallerId>,
+    flow: siphon_pbx_flow::model::CallerId,
+    caller_withheld: bool,
+    caller_extension: Option<&ExtensionId>,
+    directory: &dyn siphon_pbx_flow::directory::Directory,
+) -> siphon_pbx_flow::model::CallerId {
+    use siphon_pbx_flow::model::CallerId;
+    match chosen {
+        None => flow,
+        Some(TransferCallerId::Withheld {}) => CallerId::Withheld,
+        Some(TransferCallerId::Number { number }) => CallerId::Fixed {
+            number: number.clone(),
+        },
+        Some(TransferCallerId::Caller {}) if caller_withheld => CallerId::Withheld,
+        Some(TransferCallerId::Caller {}) => {
+            crate::actor::caller_id_for_the_caller(CallerId::Caller, caller_extension, directory)
+        }
+    }
+}
+
 /// The address a REFER names for a number: a `tel:` URI (RFC 3966), since the caller's side places the
 /// call itself and the number is all it needs.
 pub fn tel_uri(number: &str) -> String {
@@ -291,6 +329,7 @@ mod tests {
             description: "for the test".to_owned(),
             target,
             modes: modes.to_vec(),
+            caller_id: None,
         }
     }
 
@@ -339,7 +378,7 @@ mod tests {
     fn a_number_that_is_one_of_the_organisations_extensions_rings_that_extension() {
         assert_eq!(
             prefer_own_extension(
-                Authorised::Number("202".to_owned()),
+                Authorised::Number("202".to_owned(), None),
                 &asked_number("202"),
                 &directory()
             ),
@@ -353,11 +392,11 @@ mod tests {
         for number in ["+15550142", "299", "20"] {
             assert_eq!(
                 prefer_own_extension(
-                    Authorised::Number(number.to_owned()),
+                    Authorised::Number(number.to_owned(), None),
                     &asked_number(number),
                     &directory()
                 ),
-                Ok(Authorised::Number(number.to_owned())),
+                Ok(Authorised::Number(number.to_owned(), None)),
                 "{number}"
             );
         }
@@ -367,11 +406,11 @@ mod tests {
     fn an_extension_with_a_plus_is_no_extension() {
         assert_eq!(
             prefer_own_extension(
-                Authorised::Number("+202".to_owned()),
+                Authorised::Number("+202".to_owned(), None),
                 &asked_number("+202"),
                 &directory()
             ),
-            Ok(Authorised::Number("+202".to_owned()))
+            Ok(Authorised::Number("+202".to_owned(), None))
         );
     }
 
@@ -381,18 +420,18 @@ mod tests {
         // happen to equal an extension: only a number the bot named is read against the extensions.
         assert_eq!(
             prefer_own_extension(
-                Authorised::Number("202".to_owned()),
+                Authorised::Number("202".to_owned(), None),
                 &named("sales"),
                 &directory()
             ),
-            Ok(Authorised::Number("202".to_owned()))
+            Ok(Authorised::Number("202".to_owned(), None))
         );
     }
 
     #[test]
     fn an_extension_on_do_not_disturb_refuses_the_transfer() {
         let refused = prefer_own_extension(
-            Authorised::Number("203".to_owned()),
+            Authorised::Number("203".to_owned(), None),
             &asked_number("203"),
             &directory(),
         )
@@ -415,11 +454,11 @@ mod tests {
             .with_number_plan(plan);
         assert_eq!(
             prefer_own_extension(
-                Authorised::Number("112".to_owned()),
+                Authorised::Number("112".to_owned(), None),
                 &asked_number("112"),
                 &directory
             ),
-            Ok(Authorised::Number("112".to_owned()))
+            Ok(Authorised::Number("112".to_owned(), None))
         );
     }
 
@@ -448,7 +487,7 @@ mod tests {
         );
         assert_eq!(
             authorise(&named("sales"), TransferMode::Cold, &listed(), None, false),
-            Ok(Authorised::Number("+15550199".to_owned()))
+            Ok(Authorised::Number("+15550199".to_owned(), None))
         );
         assert_eq!(
             authorise(
@@ -574,7 +613,7 @@ mod tests {
                 None,
                 true
             ),
-            Ok(Authorised::Number("+15550142".to_owned()))
+            Ok(Authorised::Number("+15550142".to_owned(), None))
         );
     }
 
@@ -598,7 +637,7 @@ mod tests {
         // The positive control: the same number with any number allowed passes.
         assert_eq!(
             authorise(&number, TransferMode::Cold, &listed(), None, true),
-            Ok(Authorised::Number("+15550142".to_owned()))
+            Ok(Authorised::Number("+15550142".to_owned(), None))
         );
         for not in ["", "sip:+15550142@example.com", "+1 555 0142", "call me"] {
             let refused = authorise(
@@ -632,5 +671,77 @@ mod tests {
             "sip:201@office.test"
         );
         assert_eq!(tel_uri("+15550199"), "tel:+15550199");
+    }
+
+    #[test]
+    fn a_destinations_caller_id_travels_with_its_number_and_a_named_number_has_none() {
+        let mut sales = destination(
+            "sales",
+            TransferTarget::Number("+15550199".to_owned()),
+            &[TransferMode::Cold],
+        );
+        sales.caller_id = Some(TransferCallerId::Withheld {});
+        let listed = vec![sales];
+        assert_eq!(
+            authorise(
+                &TransferAsked::Destination(TransferDestinationName::new("sales")),
+                TransferMode::Cold,
+                &listed,
+                None,
+                false
+            ),
+            Ok(Authorised::Number(
+                "+15550199".to_owned(),
+                Some(TransferCallerId::Withheld {})
+            ))
+        );
+        // The control: a number the bot named itself is a destination of nobody's, so it has none.
+        assert_eq!(
+            authorise(
+                &TransferAsked::Number("+15550199".to_owned()),
+                TransferMode::Cold,
+                &listed,
+                None,
+                true
+            ),
+            Ok(Authorised::Number("+15550199".to_owned(), None))
+        );
+    }
+
+    #[test]
+    fn a_chosen_caller_id_replaces_the_flows_and_a_withheld_caller_stays_withheld() {
+        use siphon_pbx_flow::model::CallerId;
+        let flow = || CallerId::Fixed {
+            number: "+15550123".to_owned(),
+        };
+        let directory = directory();
+        let chosen = |choice: Option<TransferCallerId>, withheld: bool| {
+            presented_caller_id(choice.as_ref(), flow(), withheld, None, &directory)
+        };
+        assert_eq!(chosen(None, false), flow());
+        assert_eq!(chosen(None, true), flow());
+        assert_eq!(
+            chosen(Some(TransferCallerId::Caller {}), false),
+            CallerId::Caller
+        );
+        assert_eq!(
+            chosen(Some(TransferCallerId::Caller {}), true),
+            CallerId::Withheld
+        );
+        assert_eq!(
+            chosen(
+                Some(TransferCallerId::Number {
+                    number: "+15550100".to_owned()
+                }),
+                true
+            ),
+            CallerId::Fixed {
+                number: "+15550100".to_owned()
+            }
+        );
+        assert_eq!(
+            chosen(Some(TransferCallerId::Withheld {}), false),
+            CallerId::Withheld
+        );
     }
 }

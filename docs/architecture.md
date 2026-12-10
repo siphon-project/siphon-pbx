@@ -1614,6 +1614,15 @@ caller" below).
   "+15550100"}` (digits, an optional `+`), `{"ring_group": ["201", "202"]}` (rung together) or `{"queue":
   "<id>"}`, each checked against the organisation's own extensions and queues on every write. `modes` is a
   non-empty set of `cold`, `warm` and `refer`, kept in that order. At most 50 destinations.
+- **A destination's `caller_id`** (`{"kind":"caller"}`, `{"kind":"number","number":...}` or `{"kind":"withheld"}`;
+  absent is the outbound flow's own) is what the far side of a cold transfer to a number, or of a warm transfer's
+  consult call, sees as the caller. It is mapped onto the `CallerId` the outbound flow's `Dial out` already
+  produces (`bot_transfer::presented_caller_id`), so the leg is built by `outbound_leg` and carries the same
+  `From`, `P-Asserted-Identity` and `Privacy: id` as any call out; a withheld caller stays withheld under `caller`.
+  A `number` must be one of the organisation's own numbers (422 at the write, again in `for_a_transfer` when a call
+  uses it: a number given up since is dropped with an `error!()` and the transfer is placed as it was without the
+  setting). Refused at the write for a target that is not a number and for a destination reached only by refer;
+  ignored for a refer beside other modes, which the caller's own side places.
 - **What holds a target in place:** deleting an extension or a queue a destination leads to is refused while it
   does, and a write that leaves out a destination a flow's voice block names (draft or live) is refused.
 - **`allow_any_number`** is the organisation's, off by default. The operator can forbid it for every

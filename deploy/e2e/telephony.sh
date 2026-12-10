@@ -10511,6 +10511,114 @@ jq -e --arg desk "$bot_desk" '.outcome == {outcome: "transferred", to: $desk, mo
   <<<"$record" >/dev/null || fail "the call a bot transferred to an extension's number was kept as $record"
 bot_transfers_audited "$call_id" "$(jq -cn --arg desk "$bot_desk" '[["transfer.completed", "\($desk) (cold)"]]')"
 
+# ── 4c. The caller ID a destination chooses, on the wire. The destination is a number reached through the
+# outbound flow of step 4 (which presents +15550119), and a carrier that answers 486 captures the INVITE the
+# transfer sends: the transfer fails, the caller stays with the bot, and what the far side was shown is read
+# from what it received, never from what siphon-pbx logged it meant to send. The destination with no setting
+# is the control: it shows the outbound flow's number, so every other kind is a change and not a default.
+# `caller_id_own_number` is one of the organisation's own numbers (a number is held by being added to its list).
+caller_id_own_number="+15550144"
+api_call POST /trunks/numbers "$(jq -cn --arg number "$caller_id_own_number" '{from: $number}')" >/dev/null 2>&1 || true
+api_call PUT /organisation/outbound-flow \
+  "$(jq -cn --arg flow "$transfer_out_flow" '{flow_id: $flow}')" >/dev/null
+cp "$here/carrier_busy_uas.xml" "$work/carrier/carrier_busy_uas.xml"
+cp "$here/invite_voice_bot_withheld_uac.xml" "$work/scenarios/invite_voice_bot_withheld_uac.xml"
+# caller_id_settings <caller_id json, or null for none>: one destination, a number reached cold or warm.
+caller_id_settings() {
+  api_call PUT /settings/transfer-destinations "$(jq -cn --argjson caller_id "$1" '{
+    destinations: [({name: "carrier-line", description: "A line outside the office",
+      target: {number: "+15550118"}, modes: ["cold", "warm"]}
+      + (if $caller_id == null then {} else {caller_id: $caller_id} end))],
+    allow_any_number: false}')"
+}
+# caller_id_invite <label> <cold|warm> <caller's scenario> <caller_id json, or null>: sets the destination,
+# asks for the transfer and leaves the INVITE the carrier received in `caller_id_received`.
+caller_id_invite() {
+  local label="$1" mode="$2" caller="$3" call_id="e2e-bot-caller-id-$1-$run@example.invalid" calls=1
+  local stub=(--transfer "[{\"destination\": \"carrier-line\", \"mode\": \"$mode\", \"summary\": \"wants to change an order\"}]")
+  if [ "$mode" = warm ]; then
+    # The caller's bot, and the caller given back to it when the consult is not answered.
+    calls=2
+    stub+=(--consult silent)
+  fi
+  caller_id_settings "$4" | jq -e --argjson caller_id "$4" '.destinations[0].caller_id == (if $caller_id == null then null else $caller_id end)' >/dev/null ||
+    fail "the $label destination was not set with its caller ID"
+  rm -f "$work"/carrier/carrier_busy_uas_*_messages.log
+  carrier_container="$(docker run --detach $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" --volume "$work/carrier:/carrier" --workdir /carrier \
+    "$sipp_image" -sf /carrier/carrier_busy_uas.xml \
+    -i "$stack_address" -p 5090 -m 1 -timeout 150s -trace_msg)"
+  bot_container="$(docker run --detach $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+    python /scenarios/stub_bot.py --host "$stack_address" --port "$BOT_PORT" \
+    --pbx "http://$stack_address:8080" --secret "$bot_secret" \
+    --finish --listen-secs 2 --linger-secs 1 --calls "$calls" "${stub[@]}")"
+  local listening=""
+  for _ in $(seq 40); do
+    if [ "$(said "$bot_container" "is listening on")" -ge 1 ]; then
+      listening=1
+      break
+    fi
+    sleep 0.25
+  done
+  [ -n "$listening" ] || fail "the stub bot did not start listening"
+  transfer_bot_call "$caller" 5141 6244 "$call_id" || {
+    tail -n 40 "$work/sipp-$call_id.log" >&2
+    docker logs "$carrier_container" 2>&1 | tail -n 40 >&2
+    docker logs "$bot_container" 2>&1 | tail -n 20 >&2
+    fail "a $mode transfer presenting the $label caller ID did not leave the caller with the bot"
+  }
+  timeout 120 docker wait "$bot_container" >/dev/null 2>&1 || true
+  docker rm --force "$bot_container" >/dev/null 2>&1 || true
+  bot_container=""
+  caller_id_received=""
+  for _ in $(seq 30); do
+    caller_id_received="$(cat "$work"/carrier/carrier_busy_uas_*_messages.log 2>/dev/null | tr -d '\r' |
+      awk '/^INVITE sip:/ { keep = 1 } keep { print } keep && /^$/ { exit }')"
+    [ -n "$caller_id_received" ] && break
+    sleep 0.5
+  done
+  docker rm --force "$carrier_container" >/dev/null 2>&1 || true
+  carrier_container=""
+  grep -qE "^INVITE sip:\+15550118@" <<<"$caller_id_received" ||
+    fail "the $mode transfer presenting the $label caller ID never reached the carrier as a call to the number: $caller_id_received"
+}
+# caller_id_shows <label> <mode> <caller's scenario> <caller_id json> <kind>: what the carrier received, by kind.
+caller_id_shows() {
+  caller_id_invite "$1" "$2" "$3" "$4"
+  local received="$caller_id_received"
+  case "$5" in
+    flow) # No setting: the outbound flow's own number, asserted beside the From.
+      grep -qE '^From: .*<sip:\+15550119@' <<<"$received" && grep -qE '^P-Asserted-Identity: .*\+15550119@' <<<"$received" ||
+        fail "$2 transfer with no caller ID did not present the outbound flow's number: $received" ;;
+    number)
+      grep -qE "^From: .*<sip:\\$caller_id_own_number@" <<<"$received" &&
+        grep -qE "^P-Asserted-Identity: .*\\$caller_id_own_number@" <<<"$received" &&
+        ! grep -qiE '^Privacy:' <<<"$received" && ! grep -q '+15550119' <<<"$received" ||
+        fail "$2 transfer did not present the organisation's own number it chose: $received" ;;
+    caller)
+      grep -qE '^From: .*<sip:\+15550142@' <<<"$received" && grep -qE '^P-Asserted-Identity: .*\+15550142@' <<<"$received" &&
+        ! grep -qiE '^Privacy:' <<<"$received" && ! grep -q '+15550119' <<<"$received" ||
+        fail "$2 transfer did not present the original caller: $received" ;;
+    withheld)
+      grep -qE '^Privacy: id' <<<"$received" && ! grep -q '^P-Asserted-Identity' <<<"$received" &&
+        ! grep -qE '\+15550119|\+15550142|\+15550144' <<<"$received" ||
+        fail "$2 transfer did not present anonymously: $received" ;;
+  esac
+}
+caller_id_shows no-setting cold invite_voice_bot_long_uac.xml null flow
+caller_id_shows own-number cold invite_voice_bot_long_uac.xml \
+  "$(jq -cn --arg number "$caller_id_own_number" '{kind: "number", number: $number}')" number
+caller_id_shows the-caller cold invite_voice_bot_long_uac.xml '{"kind": "caller"}' caller
+caller_id_shows withheld cold invite_voice_bot_long_uac.xml '{"kind": "withheld"}' withheld
+# A caller who withheld their number stays withheld under `caller`: their real number is on nothing the carrier
+# received. The control is the line above, where the same destination shows that number to the carrier.
+caller_id_invite caller-withheld cold invite_voice_bot_withheld_uac.xml '{"kind": "caller"}'
+grep -qE '^Privacy: id' <<<"$caller_id_received" && ! grep -q '^P-Asserted-Identity' <<<"$caller_id_received" &&
+  ! grep -q '+15550142' <<<"$caller_id_received" ||
+  fail "a withheld caller was presented to the carrier under the original-caller setting: $caller_id_received"
+printf '   (cold to a number: no setting, an own number, the caller, withheld and a withheld caller, each as the carrier received it)\n'
+
 api_call PUT /organisation/outbound-flow \
   "$(jq -cn --arg flow "$outbound_flow" '{flow_id: $flow}')" >/dev/null
 transfer_settings false >/dev/null
@@ -10818,6 +10926,21 @@ printf '   (ringback: the engine was told to play and to stop; the caller was se
 [ "$(logged siphon-pbx "the ringback tone is playing to the caller while the bot consults")" = \
   "$silent_lines_before" ] || fail "an organisation that chose silence was played the ringback tone"
 warm_settings "" | jq -e '.silent_hold == false' >/dev/null || fail "silent_hold could not be turned off"
+
+# ── 5. The consult of a warm transfer to a number presents the destination's caller ID as a cold transfer does:
+# the same destination, the same carrier answering 486 (so the consult INVITE is what is captured), through the
+# outbound flow that presents +15550119 where the destination chooses nothing.
+api_call PUT /organisation/outbound-flow \
+  "$(jq -cn --arg flow "$transfer_out_flow" '{flow_id: $flow}')" >/dev/null
+caller_id_shows consult-no-setting warm invite_voice_bot_long_uac.xml null flow
+caller_id_shows consult-own-number warm invite_voice_bot_long_uac.xml \
+  "$(jq -cn --arg number "$caller_id_own_number" '{kind: "number", number: $number}')" number
+caller_id_shows consult-the-caller warm invite_voice_bot_long_uac.xml '{"kind": "caller"}' caller
+caller_id_shows consult-withheld warm invite_voice_bot_long_uac.xml '{"kind": "withheld"}' withheld
+printf '   (the consult of a warm transfer to a number: no setting, an own number, the caller and withheld, each as the carrier received it)\n'
+api_call PUT /organisation/outbound-flow \
+  "$(jq -cn --arg flow "$outbound_flow" '{flow_id: $flow}')" >/dev/null
+warm_settings "" >/dev/null
 
 fi
 if step 3 "a recorded call a voice bot takes over: one stereo Ogg Opus part holding both sides, and a transfer to a phone adds a second"; then

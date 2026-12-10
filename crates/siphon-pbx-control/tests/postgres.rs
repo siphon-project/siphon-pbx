@@ -4228,6 +4228,7 @@ async fn the_operators_bot_is_reached_with_its_own_setting_and_told_the_calling_
             description: format!("the {name} desk"),
             target: TransferTarget::Number(number.to_owned()),
             modes: vec![TransferMode::Cold, TransferMode::Warm],
+            caller_id: None,
         }],
         allow_any_number: true,
         hold_prompt: None,

@@ -23,6 +23,19 @@ All notable changes to siphon-pbx are documented here. The format follows
   is unknown (null in the API, "unknown" on the capture page) and the score carries no delay impairment. Jitter is
   converted on the clock rate of the audio the call's SDP negotiated (48 kHz for Opus, 8 kHz for G.722 per RFC 3551)
   instead of a fixed 8 kHz, falling back to 8 kHz only when no SDP was captured.
+### Added
+
+- **A transfer destination can choose the caller ID its far side sees.** An optional `caller_id` on a destination
+  of `PUT /api/v1/settings/transfer-destinations` and its operator route (migration 0150, expanding):
+  `{"kind":"caller"}` (the original caller's number; a caller who withheld theirs stays withheld),
+  `{"kind":"number","number":"+15550100"}` (one of the organisation's own numbers, else 422; checked again when a
+  call uses it, and a number given up since falls back to what the outbound flow presents, with an error logged) or
+  `{"kind":"withheld"}` (`Privacy: id`, RFC 3323). It applies to a cold transfer to a number and to the consult call of
+  a warm one, through the identity a call out already carries (`From`, `P-Asserted-Identity`), so there is no second
+  way to present a caller. Refused with 422 on an extension, ring group or queue, and on a destination reached only
+  by refer; ignored for a refer listed beside other modes, because the caller's own side places that call. Absent is
+  what it always was. The console's transfer settings card has the choice, and a SIPp scenario asserts what the
+  carrier receives for each kind and for a warm consult.
 
 ## [1.0.10] - 2026-12-10
 

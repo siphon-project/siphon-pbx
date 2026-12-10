@@ -1840,7 +1840,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
             108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
             125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141,
-            142, 143, 144, 145, 146, 147, 148, 149,
+            142, 143, 144, 145, 146, 147, 148, 149, 150,
         ]
     );
     drop(connection);
@@ -3913,7 +3913,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
                 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123,
                 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
-                140, 141, 142, 143, 144, 145, 146, 147, 148, 149,
+                140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150,
             ]
         );
     }
@@ -4407,6 +4407,17 @@ async fn publish_claiming(
             .await
             .expect("the trunk column the directory reads");
     }
+    // And a transfer destination's caller ID (migration 0150), which every read of a destination selects.
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "ALTER TABLE transfer_destinations ADD COLUMN IF NOT EXISTS caller_id jsonb",
+            &[],
+        )
+        .await
+        .expect("the destination column the directory reads");
     let seen = directory::load(database, tenant, now())
         .await
         .expect("directory");
@@ -34956,6 +34967,17 @@ async fn try_claiming(
     numbers: &[&str],
 ) -> (FlowId, PublishOutcome) {
     let database = &test.database;
+    // And a transfer destination's caller ID (migration 0150), which every read of a destination selects.
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "ALTER TABLE transfer_destinations ADD COLUMN IF NOT EXISTS caller_id jsonb",
+            &[],
+        )
+        .await
+        .expect("the destination column the directory reads");
     let seen = directory::load(database, tenant, now())
         .await
         .expect("directory");
@@ -41003,6 +41025,86 @@ async fn with_two_trunks_the_backfilled_numbers_belong_to_neither() {
 }
 
 #[tokio::test]
+async fn a_transfer_destinations_caller_id_is_kept_and_a_number_given_up_is_no_longer_presented() {
+    use siphon_pbx_core::transfer_destinations::{
+        self, TransferCallerId, TransferDestination, TransferMode, TransferSettings, TransferTarget,
+    };
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let by = Actor::Operator(&operator);
+    let added = numbers::add(
+        database,
+        by,
+        &tenant,
+        &NumberEntry {
+            from: "+442079460101".to_owned(),
+            to: None,
+            label: None,
+            trunk: None,
+        },
+    )
+    .await
+    .expect("a number of the organisation");
+    let settings = |caller_id: Option<TransferCallerId>| TransferSettings {
+        destinations: vec![TransferDestination {
+            name: "sales".into(),
+            description: "Buying something".to_owned(),
+            target: TransferTarget::Number("+15550199".to_owned()),
+            modes: vec![TransferMode::Cold, TransferMode::Warm],
+            caller_id,
+        }],
+        allow_any_number: false,
+        hold_prompt: None,
+        silent_hold: false,
+    };
+    let own = TransferCallerId::Number {
+        number: "+442079460101".to_owned(),
+    };
+    // A number the organisation does not own is refused and nothing is written; its own is kept.
+    let refused = transfer_destinations::replace(
+        database,
+        by,
+        &tenant,
+        &settings(Some(TransferCallerId::Number {
+            number: "+442079460199".to_owned(),
+        })),
+    )
+    .await;
+    assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
+    assert!(
+        transfer_destinations::get(database, &tenant)
+            .await
+            .expect("settings")
+            .destinations
+            .is_empty()
+    );
+    transfer_destinations::replace(database, by, &tenant, &settings(Some(own.clone())))
+        .await
+        .expect("written");
+    let used = transfer_destinations::for_a_transfer(database, &tenant)
+        .await
+        .expect("read for a transfer");
+    assert_eq!(used.destinations[0].caller_id, Some(own.clone()));
+
+    // The organisation gives the number up: the destination is still listed, as written, but a call that uses it
+    // presents nothing of it, which is what a destination with no caller ID does.
+    numbers::remove(database, by, &tenant, &added.id)
+        .await
+        .expect("number removed");
+    let stored = transfer_destinations::get(database, &tenant)
+        .await
+        .expect("settings");
+    assert_eq!(stored.destinations[0].caller_id, Some(own));
+    let used = transfer_destinations::for_a_transfer(database, &tenant)
+        .await
+        .expect("read for a transfer");
+    assert_eq!(used.destinations.len(), 1);
+    assert_eq!(used.destinations[0].caller_id, None);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn a_number_is_held_once_on_the_whole_system_and_never_outside_what_a_number_is() {
     let (test, tenant, _) = set_up().await;
     let database = &test.database;
@@ -43090,7 +43192,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
         vec![
             105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
             122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138,
-            139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149,
+            139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150,
         ]
     );
     drop(connection);
@@ -43493,7 +43595,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
         vec![
             106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
             123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
-            140, 141, 142, 143, 144, 145, 146, 147, 148, 149
+            140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150
         ]
     );
     assert_eq!(report.schema_version, latest_version());

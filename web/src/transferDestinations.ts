@@ -5,7 +5,14 @@
 // each mode does, and which destinations a voice block narrows its bot to.
 
 import { ApiError } from "./api/client";
-import type { Extension, QueueRecord, TransferDestination, TransferMode, TransferTarget } from "./api/types";
+import type {
+  Extension,
+  QueueRecord,
+  TransferCallerId,
+  TransferDestination,
+  TransferMode,
+  TransferTarget,
+} from "./api/types";
 
 /** Every mode, in the order the server keeps them, with what each does in a sentence. */
 export const MODES: { mode: TransferMode; label: string; means: string }[] = [
@@ -52,6 +59,58 @@ export function emptyTarget(kind: TargetKind): TransferTarget {
 /** A destination with nothing filled in yet. */
 export function blankDestination(): TransferDestination {
   return { name: "", description: "", target: { extension: "" }, modes: ["cold"] };
+}
+
+/** The caller ID choices a destination offers, in the order the card shows them. `flow` is no setting at all: the
+ *  organisation's outbound flow decides, as it always did. */
+export type CallerIdKind = "flow" | TransferCallerId["kind"];
+
+export const CALLER_ID_KINDS: { kind: CallerIdKind; label: string; means: string }[] = [
+  { kind: "flow", label: "As the outbound flow decides", means: "What the organisation's outbound flow presents for any call out." },
+  { kind: "caller", label: "The original caller", means: "Their own number. A caller who withheld theirs stays withheld." },
+  { kind: "number", label: "One of our numbers", means: "A number this organisation owns, such as the main line." },
+  { kind: "withheld", label: "Anonymous", means: "Withheld (Privacy: id, RFC 3323)." },
+];
+
+/** Whether a destination can present a caller ID at all: only a number, and only where the PBX places the call
+ *  itself (cold or warm). A refer is placed by the caller's own side, which the PBX cannot speak for. */
+export function callerIdApplies(destination: Pick<TransferDestination, "target" | "modes">): boolean {
+  return "number" in destination.target && destination.modes.some((mode) => mode === "cold" || mode === "warm");
+}
+
+/** The destination as the card keeps it after a change: a caller ID it can no longer present (the target became
+ *  an extension, or the cold and warm modes were turned off) is dropped, because the server refuses one. */
+export function settled(destination: TransferDestination): TransferDestination {
+  if (destination.caller_id === undefined || callerIdApplies(destination)) return destination;
+  const { caller_id: _dropped, ...rest } = destination;
+  return rest;
+}
+
+/** `destination` presenting `kind`: `flow` removes the setting, `number` starts empty for the organisation's own
+ *  number to be filled in. */
+export function withCallerIdKind(destination: TransferDestination, kind: CallerIdKind): TransferDestination {
+  if (kind === "flow") {
+    const { caller_id: _dropped, ...rest } = destination;
+    return rest;
+  }
+  if (kind === "number") {
+    const kept = destination.caller_id?.kind === "number" ? destination.caller_id.number : "";
+    return { ...destination, caller_id: { kind, number: kept } };
+  }
+  return { ...destination, caller_id: { kind } };
+}
+
+/** Which choice a destination is on. */
+export function callerIdKind(destination: Pick<TransferDestination, "caller_id">): CallerIdKind {
+  return destination.caller_id?.kind ?? "flow";
+}
+
+/** A destination's caller ID, in words. */
+export function describeCallerId(callerId: TransferCallerId | undefined): string {
+  if (callerId === undefined) return "As the outbound flow decides";
+  if (callerId.kind === "caller") return "The original caller's number";
+  if (callerId.kind === "number") return `The number ${callerId.number}`;
+  return "Anonymous";
 }
 
 /** Where a destination leads, in words, by the names the organisation gave its extensions and queues. */
