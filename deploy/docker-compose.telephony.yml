@@ -52,7 +52,7 @@ x-logging: &logging
 services:
   init-recordings:
     logging: *logging
-    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.9}
+    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.10}
     user: "0:0"
     entrypoint: ["/bin/sh", "-ec"]
     command: ["chown 10001:10001 /recordings && chmod 0700 /recordings"]
@@ -69,7 +69,7 @@ services:
   # Both containers mount it at the same path on purpose: siphon-pbx writes the path into the play verb.
   init-prompts:
     logging: *logging
-    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.9}
+    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.10}
     user: "0:0"
     entrypoint: ["/bin/sh", "-ec"]
     command: ["chown 10001:10001 /prompts && chmod 0700 /prompts"]
@@ -83,7 +83,7 @@ services:
   # cannot take the change.
   init-telephony:
     logging: *logging
-    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.9}
+    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.10}
     user: "0:0"
     command: ["init-telephony", "/secrets", "/siphon-sip"]
     environment:
@@ -211,7 +211,7 @@ services:
   # equivalent internal hop, so a long-lived self-signed pair is enough and Caddy skips verifying it.
   init-sip-tls:
     logging: *logging
-    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.9}
+    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.10}
     user: "0:0"
     entrypoint: ["sh", "/usr/local/lib/siphon-pbx/internal-certificate.sh", "/certs"]
     environment:
@@ -475,7 +475,7 @@ services:
   # runtime's socket.
   apply-telephony:
     logging: *logging
-    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.9}
+    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.10}
     user: "0:0"
     command: ["apply-telephony", "/siphon-sip"]
     pid: "service:telephony-net"
@@ -496,7 +496,7 @@ services:
   # The engine's image has no shell to run a health check with, so siphon-pbx's image does the asking.
   telephony-ready:
     logging: *logging
-    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.9}
+    image: ${SIPHON_PBX_IMAGE:-ghcr.io/siphon-project/siphon-pbx:1.0.10}
     network_mode: "service:telephony-net"
     command:
       - probe

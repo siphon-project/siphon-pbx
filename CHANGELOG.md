@@ -6,6 +6,8 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.10] - 2026-12-10
+
 ### Added
 
 - **A placed call can carry a label of the caller's own.** An optional `destination.external_ref` (1 to 128 printable
