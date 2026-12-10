@@ -103,6 +103,43 @@ pub fn reports(payload: &[u8]) -> Vec<Report> {
     reports
 }
 
+/// A sender report, reduced to what a receiver report can be matched against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SenderReport {
+    /// The SSRC that sent it.
+    pub sender: u32,
+    /// The middle 32 bits of its NTP timestamp: what a receiver echoes back as the report's
+    /// "last sender report" field.
+    pub ntp_middle32: u32,
+}
+
+/// Every sender report in a compound RTCP packet (RFC 3550 section 6.4.1: header, sender SSRC, then
+/// the 64-bit NTP timestamp, of which a receiver echoes the middle 32 bits).
+pub fn sender_reports(payload: &[u8]) -> Vec<SenderReport> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at + 4 <= payload.len() {
+        if payload[at] >> 6 != 2 {
+            break;
+        }
+        let words = usize::from(u16::from_be_bytes([payload[at + 2], payload[at + 3]]));
+        let length = (words + 1) * 4;
+        if payload[at + 1] == SENDER_REPORT
+            && let Some(head) = payload.get(at + 4..at + 16)
+        {
+            found.push(SenderReport {
+                sender: u32::from_be_bytes([head[0], head[1], head[2], head[3]]),
+                // Past the SSRC come the NTP seconds (head[4..8]) and its fraction (head[8..12]):
+                // the low 16 bits of the one and the high 16 bits of the other are the four bytes
+                // where they meet.
+                ntp_middle32: u32::from_be_bytes([head[6], head[7], head[8], head[9]]),
+            });
+        }
+        at += length;
+    }
+    found
+}
+
 /// The cumulative-lost field is a signed 24-bit number.
 fn signed24(bytes: [u8; 3]) -> i32 {
     let value = i32::from_be_bytes([0, bytes[0], bytes[1], bytes[2]]);
@@ -122,18 +159,29 @@ pub fn ntp_middle32(at: Timestamp) -> u32 {
     (seconds << 16) | (fraction >> 16)
 }
 
-/// The round trip to whoever sent this report, from when it arrived: the time since the sender
-/// report it answers, less the time the far end held it (RFC 3550 section 6.4.1). `None` when the
-/// report answers no sender report, or when the arithmetic gives something a call cannot have.
-pub fn round_trip_ms(received_at: Timestamp, report: &Report) -> Option<f64> {
+/// The round trip to whoever sent this report (RFC 3550 section 6.4.1): the time between the sender
+/// report it answers and the report itself, less the time the far end held it.
+///
+/// Both instants are when the packets were *captured*, so no endpoint's clock enters into it; the
+/// caller has to have matched the report to a sender report it actually captured going the other way
+/// (see `capture::quality`). `None` when the report answers no sender report (`LSR` of zero), or when
+/// the arithmetic gives something a call cannot have.
+pub fn round_trip_ms(
+    report_captured_at: Timestamp,
+    sender_report_captured_at: Timestamp,
+    report: &Report,
+) -> Option<f64> {
     if report.last_sender_report == 0 {
         return None;
     }
-    let elapsed = ntp_middle32(received_at)
-        .wrapping_sub(report.last_sender_report)
-        .wrapping_sub(report.delay_since_last_sender_report);
-    let milliseconds = f64::from(elapsed) * 1000.0 / 65_536.0;
-    // Beyond ten seconds the clocks disagree rather than the network being slow.
+    let since_sender_report = report_captured_at
+        .duration_since(sender_report_captured_at)
+        .as_secs_f64()
+        * 1000.0;
+    let held = f64::from(report.delay_since_last_sender_report) * 1000.0 / 65_536.0;
+    let milliseconds = since_sender_report - held;
+    // Beyond ten seconds, or before the report could have been answered, the captures disagree
+    // rather than the network being slow.
     (0.0..10_000.0)
         .contains(&milliseconds)
         .then_some(milliseconds)
@@ -241,6 +289,17 @@ mod tests {
         packet
     }
 
+    /// A sender report with no report blocks (RFC 3550 section 6.4.1).
+    fn sender_report_packet(sender: u32, ntp_seconds: u32, ntp_fraction: u32) -> Vec<u8> {
+        let mut packet = vec![0x80, SENDER_REPORT];
+        packet.extend(6u16.to_be_bytes()); // 7 words after the first
+        packet.extend(sender.to_be_bytes());
+        packet.extend(ntp_seconds.to_be_bytes());
+        packet.extend(ntp_fraction.to_be_bytes());
+        packet.extend([0; 12]); // RTP timestamp, packet count, octet count
+        packet
+    }
+
     #[test]
     fn a_receiver_report_reads_back_field_for_field() {
         let reports = reports(&receiver_report(26, 42, 160, 0x0001_0000));
@@ -339,38 +398,63 @@ mod tests {
     }
 
     #[test]
-    fn the_round_trip_comes_from_the_report_and_when_it_arrived() {
-        let sent_at: Timestamp = "2026-09-16T15:28:00Z".parse().expect("timestamp");
-        let arrived_at = sent_at
-            .checked_add(jiff::SignedDuration::from_millis(100))
+    fn the_round_trip_is_the_time_between_two_captures_less_the_time_the_report_was_held() {
+        let sender_report_at: Timestamp = "2026-09-16T15:28:00Z".parse().expect("timestamp");
+        let report_at = sender_report_at
+            .checked_add(jiff::SignedDuration::from_millis(250))
             .expect("in range");
         let report = Report {
             source: 1,
             fraction_lost: 0,
             packets_lost: 0,
             jitter: 0,
-            last_sender_report: ntp_middle32(sent_at),
-            // The far end held the report for 20 ms before answering.
-            delay_since_last_sender_report: 20 * 65_536 / 1000,
+            last_sender_report: 0x1234_8000,
+            // 0x1000 / 65536 s = 62.5 ms held by the far end.
+            delay_since_last_sender_report: 0x1000,
         };
-        let round_trip = round_trip_ms(arrived_at, &report).expect("a round trip");
-        assert!((round_trip - 80.0).abs() < 1.0, "{round_trip}");
+        // 250 ms between the captures, less 62.5 ms held: exactly 187.5 ms.
+        let round_trip = round_trip_ms(report_at, sender_report_at, &report).expect("a round trip");
+        assert!((round_trip - 187.5).abs() < 1e-6, "{round_trip}");
 
+        // LSR of zero: the far end had heard no sender report.
         let no_sender_report = Report {
             last_sender_report: 0,
             ..report
         };
-        assert_eq!(round_trip_ms(arrived_at, &no_sender_report), None);
-        // A report that claims to answer something from the future is not a round trip.
-        let from_the_future = Report {
-            last_sender_report: ntp_middle32(
-                arrived_at
-                    .checked_add(jiff::SignedDuration::from_secs(60))
-                    .expect("in range"),
-            ),
+        assert_eq!(
+            round_trip_ms(report_at, sender_report_at, &no_sender_report),
+            None
+        );
+        // Held for longer than the captures are apart: negative, so not a round trip.
+        let held_too_long = Report {
+            delay_since_last_sender_report: 0x8000, // 500 ms
             ..report
         };
-        assert_eq!(round_trip_ms(arrived_at, &from_the_future), None);
+        assert_eq!(
+            round_trip_ms(report_at, sender_report_at, &held_too_long),
+            None
+        );
+        // Answering a sender report from a minute earlier is a clock problem, not a slow network.
+        let long_ago = sender_report_at
+            .checked_sub(jiff::SignedDuration::from_secs(60))
+            .expect("in range");
+        assert_eq!(round_trip_ms(report_at, long_ago, &report), None);
+    }
+
+    #[test]
+    fn the_middle_32_bits_of_a_captured_sender_report_are_read_where_rfc_3550_puts_them() {
+        // NTP seconds 0xe9a4_1234 and fraction 0x8000_0000: the middle 32 bits are the low half of
+        // the seconds (0x1234) then the high half of the fraction (0x8000).
+        let packet = sender_report_packet(0x1111_1111, 0xe9a4_1234, 0x8000_0000);
+        assert_eq!(
+            sender_reports(&packet),
+            vec![SenderReport {
+                sender: 0x1111_1111,
+                ntp_middle32: 0x1234_8000
+            }]
+        );
+        assert!(sender_reports(&receiver_report(0, 0, 0, 0)).is_empty());
+        assert!(sender_reports(&packet[..10]).is_empty(), "cut short");
     }
 
     #[test]

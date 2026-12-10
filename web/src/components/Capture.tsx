@@ -83,6 +83,15 @@ export function SipTrace({
   );
 }
 
+/**
+ * The round trip, or why there is none. Null is the common case on a relayed leg: a round trip needs a
+ * sender report captured in this call that the far end then echoed, and a leg that sends none has no
+ * round trip to show, which is not the same as a fast one.
+ */
+export function roundTripText(roundTripMs: number | null): string {
+  return roundTripMs === null ? "unknown (no sender report captured to measure it against)" : `${roundTripMs.toFixed(0)} ms`;
+}
+
 export function CallQuality({ quality }: { quality: Quality | null }) {
   if (!quality) {
     // Deliberately not "no RTCP was captured": the phones and carriers do send it, and the media engine
@@ -111,7 +120,7 @@ export function CallQuality({ quality }: { quality: Quality | null }) {
           {quality.worst_jitter_ms.toFixed(0)} ms worst · {quality.mean_jitter_ms.toFixed(0)} ms average
         </dd>
         <dt>Round trip</dt>
-        <dd className="mono">{quality.round_trip_ms === null ? "not reported" : `${quality.round_trip_ms.toFixed(0)} ms`}</dd>
+        <dd className="mono">{roundTripText(quality.round_trip_ms)}</dd>
         <dt>Reports</dt>
         <dd className="mono">{quality.reports}</dd>
       </dl>

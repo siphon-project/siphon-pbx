@@ -15,6 +15,7 @@
 //! Keepalives are not stored at all: see [`Packet::from_hep`].
 
 pub mod attribution;
+pub mod clock;
 pub mod hep;
 pub mod hop;
 pub mod pcap;
@@ -42,8 +43,6 @@ pub const DEFAULT_RETENTION_DAYS: u16 = 7;
 pub const MAX_RETENTION_DAYS: u16 = 366;
 /// The method whose traffic is never stored: see [`Packet::from_hep`].
 const KEEPALIVE_METHOD: &str = "OPTIONS";
-/// The media clock captured RTCP is read against. Narrowband telephony, which is what a PBX carries.
-const CLOCK_RATE: u32 = 8000;
 /// The most packets one exchange's page or pcap reads.
 pub const MAX_EXCHANGE_PACKETS: i64 = 5000;
 /// How long before its claim a claimed call's packets still count as the call's: the INVITE is
@@ -937,21 +936,62 @@ pub async fn exchange_packets(
 }
 
 /// What the call's RTCP says about how it sounded.
+///
+/// A round trip is only ever measured the way RFC 3550 section 6.4.1 defines it: a report block whose
+/// "last sender report" is the middle 32 bits of the NTP timestamp of a sender report that was
+/// captured in this call, sent by the stream the block reports on, and travelling the opposite way.
+/// The time is then between the two *captures*, less the delay the far end stated, so no endpoint's
+/// clock enters into it. A report that answers nothing captured (a leg whose sender reports never
+/// reached the capture, such as one bridged to a bot) has no round trip, and the score then carries no
+/// delay impairment rather than an invented one.
+///
+/// Jitter is converted on the clock rate of the audio the call's SDP negotiated: RTCP does not say
+/// which payload type a stream carries, so one rate is read per call, from the last SDP captured in it.
+/// The mean opinion score pools the worst loss and the worst jitter over every report of the call, in
+/// both directions: the score is "the call at its worst", which is what someone reading a capture
+/// page is looking for.
 pub fn quality(packets: &[StoredPacket]) -> Option<rtcp::Quality> {
     let mut reports = Vec::new();
     let mut round_trip = None;
+    // Every sender report captured so far, with where and when it went.
+    let mut sender_reports: Vec<(&StoredPacket, rtcp::SenderReport)> = Vec::new();
     for packet in packets {
         if packet.protocol != i16::from(hep::PROTOCOL_RTCP) {
             continue;
         }
         for report in rtcp::reports(&packet.payload) {
-            if let Some(measured) = rtcp::round_trip_ms(packet.captured_at, &report) {
+            let answered = sender_reports.iter().rev().find(|(sent, sender_report)| {
+                sender_report.sender == report.source
+                    && sender_report.ntp_middle32 == report.last_sender_report
+                    && sent.source_address == packet.destination_address
+                    && sent.destination_address == packet.source_address
+            });
+            if let Some((sent, _)) = answered
+                && let Some(measured) =
+                    rtcp::round_trip_ms(packet.captured_at, sent.captured_at, &report)
+            {
                 round_trip = Some(measured);
             }
             reports.push(report);
         }
+        // Filed after the reports of the same packet, so a report never answers its own compound.
+        for sender_report in rtcp::sender_reports(&packet.payload) {
+            sender_reports.push((packet, sender_report));
+        }
     }
-    rtcp::quality(&reports, CLOCK_RATE, round_trip)
+    rtcp::quality(&reports, stream_clock_rate(packets), round_trip)
+}
+
+/// The clock the call's audio runs on: that of the last SDP captured in it which names one, or
+/// [`clock::FALLBACK_CLOCK_RATE`] when none did (no SIP captured with the call, or no audio in it), in
+/// which case jitter is read as narrowband telephony and may be off by the ratio of the real clock.
+fn stream_clock_rate(packets: &[StoredPacket]) -> u32 {
+    packets
+        .iter()
+        .filter_map(StoredPacket::text)
+        .filter_map(|message| clock::audio_clock_rate(&message))
+        .next_back()
+        .unwrap_or(clock::FALLBACK_CLOCK_RATE)
 }
 
 /// The call as a pcap file: the frames rebuilt around each captured payload.
@@ -1152,5 +1192,276 @@ mod tests {
         };
         assert!(ends(19) <= cutoff_day(7, now), "the day before the window");
         assert!(ends(20) > cutoff_day(7, now), "the first day in the window");
+    }
+
+    // ---- Quality: round trip and jitter, read the way RFC 3550 section 6.4.1 defines them ----
+
+    const SENDER_SSRC: u32 = 0x1111_1111;
+    const REPORTER_SSRC: u32 = 0x2222_2222;
+
+    fn at(milliseconds_after_start: i64) -> Timestamp {
+        let start: Timestamp = "2026-12-01T10:00:00Z".parse().expect("timestamp");
+        start
+            .checked_add(SignedDuration::from_millis(milliseconds_after_start))
+            .expect("in range")
+    }
+
+    fn rtcp_packet(captured_at: Timestamp, from: &str, to: &str, payload: Vec<u8>) -> StoredPacket {
+        StoredPacket {
+            captured_at,
+            protocol: i16::from(hep::PROTOCOL_RTCP),
+            transport: i16::from(hep::TRANSPORT_UDP),
+            source_address: from.to_owned(),
+            source_port: 5005,
+            destination_address: to.to_owned(),
+            destination_port: 5005,
+            node: Some("siphon-rtp".to_owned()),
+            summary: None,
+            payload,
+        }
+    }
+
+    /// A sender report with no blocks (RFC 3550 section 6.4.1).
+    fn sender_report(sender: u32, ntp_seconds: u32, ntp_fraction: u32) -> Vec<u8> {
+        let mut packet = vec![0x80, 200];
+        packet.extend(6u16.to_be_bytes());
+        packet.extend(sender.to_be_bytes());
+        packet.extend(ntp_seconds.to_be_bytes());
+        packet.extend(ntp_fraction.to_be_bytes());
+        packet.extend([0; 12]);
+        packet
+    }
+
+    /// A receiver report with one block (RFC 3550 section 6.4.2), no loss.
+    fn receiver_report(source: u32, jitter: u32, lsr: u32, dlsr: u32) -> Vec<u8> {
+        let mut packet = vec![0x81, 201];
+        packet.extend(7u16.to_be_bytes());
+        packet.extend(REPORTER_SSRC.to_be_bytes());
+        packet.extend(source.to_be_bytes());
+        packet.extend([0; 4]); // fraction lost 0, cumulative lost 0
+        packet.extend(2000u32.to_be_bytes());
+        packet.extend(jitter.to_be_bytes());
+        packet.extend(lsr.to_be_bytes());
+        packet.extend(dlsr.to_be_bytes());
+        packet
+    }
+
+    /// The sender report every round-trip vector answers. Its NTP time is deliberately unrelated to
+    /// the capture clock (a different year): nothing may depend on the endpoint's clock. The middle
+    /// 32 bits are the low half of 0xe9a4_1234 and the high half of 0x8000_0000: 0x1234_8000.
+    const ECHOED: u32 = 0x1234_8000;
+    fn captured_sender_report() -> StoredPacket {
+        rtcp_packet(
+            at(0),
+            "192.0.2.10",
+            "192.0.2.20",
+            sender_report(SENDER_SSRC, 0xe9a4_1234, 0x8000_0000),
+        )
+    }
+
+    fn sip_with_sdp(captured_at: Timestamp, sdp: &str) -> StoredPacket {
+        let message = format!(
+            "SIP/2.0 200 OK\r\nCall-ID: abc@192.0.2.10\r\nCSeq: 1 INVITE\r\nContent-Type: application/sdp\r\n\r\n{sdp}"
+        );
+        StoredPacket {
+            captured_at,
+            protocol: i16::from(hep::PROTOCOL_SIP),
+            transport: i16::from(hep::TRANSPORT_UDP),
+            source_address: "192.0.2.20".to_owned(),
+            source_port: 5060,
+            destination_address: "192.0.2.10".to_owned(),
+            destination_port: 5060,
+            node: Some("siphon-sip".to_owned()),
+            summary: Some("200 OK".to_owned()),
+            payload: message.into_bytes(),
+        }
+    }
+
+    /// The far end answers the sender report, travelling the other way.
+    fn answer(source: u32, jitter: u32, lsr: u32, dlsr: u32, after_ms: i64) -> StoredPacket {
+        rtcp_packet(
+            at(after_ms),
+            "192.0.2.20",
+            "192.0.2.10",
+            receiver_report(source, jitter, lsr, dlsr),
+        )
+    }
+
+    #[test]
+    fn a_report_that_echoes_a_captured_sender_report_gives_the_exact_round_trip() {
+        // Captured 250 ms apart, and the far end held the report 0x1000 / 65536 s = 62.5 ms:
+        // 250 - 62.5 = 187.5 ms, whatever the NTP clocks said.
+        let packets = [
+            captured_sender_report(),
+            answer(SENDER_SSRC, 0, ECHOED, 0x1000, 250),
+        ];
+        let quality = quality(&packets).expect("a report");
+        let round_trip = quality.round_trip_ms.expect("a round trip");
+        assert!((round_trip - 187.5).abs() < 1e-6, "{round_trip}");
+    }
+
+    #[test]
+    fn a_report_that_answers_no_sender_report_has_no_round_trip() {
+        let packets = [captured_sender_report(), answer(SENDER_SSRC, 0, 0, 0, 250)];
+        assert_eq!(quality(&packets).expect("a report").round_trip_ms, None);
+    }
+
+    #[test]
+    fn a_report_whose_sender_report_was_never_captured_has_no_round_trip() {
+        // The block echoes 0x1234_8001, which no captured sender report carries.
+        let packets = [
+            captured_sender_report(),
+            answer(SENDER_SSRC, 0, ECHOED + 1, 0x1000, 250),
+        ];
+        assert_eq!(quality(&packets).expect("a report").round_trip_ms, None);
+        // And with no sender report captured at all.
+        let packets = [answer(SENDER_SSRC, 0, ECHOED, 0x1000, 250)];
+        assert_eq!(quality(&packets).expect("a report").round_trip_ms, None);
+    }
+
+    #[test]
+    fn a_report_echoing_another_streams_sender_report_has_no_round_trip() {
+        // Same LSR, but the block reports on 0x3333_3333, not on the stream that sent the report.
+        let packets = [
+            captured_sender_report(),
+            answer(0x3333_3333, 0, ECHOED, 0x1000, 250),
+        ];
+        assert_eq!(quality(&packets).expect("a report").round_trip_ms, None);
+    }
+
+    #[test]
+    fn a_report_travelling_the_same_way_as_the_sender_report_is_not_its_answer() {
+        let packets = [
+            captured_sender_report(),
+            rtcp_packet(
+                at(250),
+                "192.0.2.10",
+                "192.0.2.20",
+                receiver_report(SENDER_SSRC, 0, ECHOED, 0x1000),
+            ),
+        ];
+        assert_eq!(quality(&packets).expect("a report").round_trip_ms, None);
+    }
+
+    #[test]
+    fn the_most_recent_matching_sender_report_is_the_one_answered() {
+        // The same NTP middle bits seen twice (a retransmission 100 ms later): the answer at 350 ms
+        // belongs to the later one, so 350 - 100 - 62.5 = 187.5 ms again.
+        let again = rtcp_packet(
+            at(100),
+            "192.0.2.10",
+            "192.0.2.20",
+            sender_report(SENDER_SSRC, 0xe9a4_1234, 0x8000_0000),
+        );
+        let packets = [
+            captured_sender_report(),
+            again,
+            answer(SENDER_SSRC, 0, ECHOED, 0x1000, 350),
+        ];
+        let round_trip = quality(&packets)
+            .expect("a report")
+            .round_trip_ms
+            .expect("a round trip");
+        assert!((round_trip - 187.5).abs() < 1e-6, "{round_trip}");
+    }
+
+    #[test]
+    fn a_consult_leg_with_reports_that_echo_nothing_captured_is_not_scored_one() {
+        // The production shape: siphon-rtp sent no sender reports on a bot-bridged leg, yet the far
+        // end's reports carry a non-zero LSR (echoing a sender report that never reached the
+        // capture), and the old arithmetic took capture time - LSR - DLSR for a round trip. Here the
+        // LSR is ntp_middle32(capture time - 1777 ms), so it read 1777 ms, a delay that drove the
+        // E-model to R < 0 and a MOS of 1.00, on a call with no loss and 20 ms of jitter.
+        let arrived = at(30_000);
+        let echoed = rtcp::ntp_middle32(
+            arrived
+                .checked_sub(SignedDuration::from_millis(1777))
+                .expect("in range"),
+        );
+        let packets = [
+            sip_with_sdp(
+                at(0),
+                "v=0\r\nm=audio 4000 RTP/AVP 0 101\r\na=rtpmap:101 telephone-event/8000\r\n",
+            ),
+            rtcp_packet(
+                arrived,
+                "192.0.2.20",
+                "192.0.2.10",
+                receiver_report(SENDER_SSRC, 160, echoed, 0),
+            ),
+        ];
+        let quality = quality(&packets).expect("reports");
+        assert_eq!(
+            quality.round_trip_ms, None,
+            "no sender report, no round trip"
+        );
+        // 160 ticks at 8 kHz is 20 ms; no loss and no measured delay: one way is 2 x 20 + 10 = 50 ms,
+        // R = 93.2 - 0.024 x 50 = 92.0, which G.107 maps to 4.40.
+        assert!((quality.worst_jitter_ms - 20.0).abs() < 1e-9);
+        assert!((quality.mos - 4.40).abs() < 0.02, "{}", quality.mos);
+    }
+
+    #[test]
+    fn the_same_jitter_is_a_fifth_as_long_on_a_48_khz_opus_stream_as_on_an_8_khz_one() {
+        let report = |sdp: &str| {
+            [
+                sip_with_sdp(at(0), sdp),
+                answer(SENDER_SSRC, 960, 0, 0, 1000),
+            ]
+        };
+        // 960 ticks at 48000 Hz: 960 / 48000 = 20 ms.
+        let opus = quality(&report(
+            "v=0\r\nm=audio 4000 RTP/SAVPF 111 101\r\na=rtpmap:111 opus/48000/2\r\na=rtpmap:101 telephone-event/48000\r\n",
+        ))
+        .expect("a report");
+        assert!(
+            (opus.worst_jitter_ms - 20.0).abs() < 1e-9,
+            "{}",
+            opus.worst_jitter_ms
+        );
+        // 960 ticks at 8000 Hz: 960 / 8000 = 120 ms.
+        let pcmu = quality(&report("v=0\r\nm=audio 4000 RTP/AVP 0\r\n")).expect("a report");
+        assert!(
+            (pcmu.worst_jitter_ms - 120.0).abs() < 1e-9,
+            "{}",
+            pcmu.worst_jitter_ms
+        );
+        assert!(opus.mos > pcmu.mos);
+    }
+
+    #[test]
+    fn g722_jitter_is_read_on_its_8_khz_rtp_clock() {
+        // RFC 3551: 160 ticks of G.722's 8000 Hz RTP clock is 20 ms, not the 10 ms a 16 kHz clock gives.
+        let packets = [
+            sip_with_sdp(
+                at(0),
+                "v=0\r\nm=audio 4000 RTP/AVP 9 101\r\na=rtpmap:9 G722/8000\r\na=rtpmap:101 telephone-event/8000\r\n",
+            ),
+            answer(SENDER_SSRC, 160, 0, 0, 1000),
+        ];
+        let quality = quality(&packets).expect("a report");
+        assert!((quality.worst_jitter_ms - 20.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn with_no_sdp_captured_jitter_falls_back_to_the_narrowband_clock() {
+        let packets = [answer(SENDER_SSRC, 160, 0, 0, 1000)];
+        let quality = quality(&packets).expect("a report");
+        assert!((quality.worst_jitter_ms - 20.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_clock_is_read_from_the_last_sdp_of_the_call() {
+        // Offered Opus, answered G.711: the answer is what the stream carries.
+        let packets = [
+            sip_with_sdp(
+                at(0),
+                "v=0\r\nm=audio 4000 RTP/AVP 111 0\r\na=rtpmap:111 opus/48000/2\r\n",
+            ),
+            sip_with_sdp(at(100), "v=0\r\nm=audio 4000 RTP/AVP 0\r\n"),
+            answer(SENDER_SSRC, 160, 0, 0, 1000),
+        ];
+        let quality = quality(&packets).expect("a report");
+        assert!((quality.worst_jitter_ms - 20.0).abs() < 1e-9);
     }
 }

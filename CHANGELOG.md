@@ -13,6 +13,17 @@ All notable changes to siphon-pbx are documented here. The format follows
   request, and a consult that does not go through opens a new socket (same session, or the `connect` instance)
   before that answer.
 
+### Fixed
+
+- **A capture no longer shows a made-up round trip and a MOS of 1.00.** A round trip is measured only against a
+  sender report captured in the same call, sent by the stream the report block describes and travelling the other
+  way (RFC 3550 section 6.4.1), as the time between the two captures less the stated delay. Before, every report
+  block was read as if it echoed a local clock, so a relayed leg that sends no sender reports (a consult leg bridged
+  to a bot) showed a round trip such as 1777 ms and a MOS of 1.00. With nothing to measure against, the round trip
+  is unknown (null in the API, "unknown" on the capture page) and the score carries no delay impairment. Jitter is
+  converted on the clock rate of the audio the call's SDP negotiated (48 kHz for Opus, 8 kHz for G.722 per RFC 3551)
+  instead of a fixed 8 kHz, falling back to 8 kHz only when no SDP was captured.
+
 ## [1.0.10] - 2026-12-10
 
 ### Added
