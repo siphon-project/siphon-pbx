@@ -234,6 +234,9 @@ pub struct Origination {
     /// Whether an operator asked for it, through the operator route: no API token did, and the record is
     /// marked so that route reads back its own calls ([`placed_by_operator`]).
     pub placed_by_operator: bool,
+    /// The caller's own label for the call (`destination.external_ref`), kept so it is read back and carried
+    /// in the call detail record. `None` for a call nobody labelled.
+    pub external_ref: Option<String>,
 }
 
 /// One leg a call placed, as the control plane's per-branch dial events name it.
@@ -435,6 +438,10 @@ pub struct Call {
     /// **Not a reference**: the root may have been deleted by retention, and the row is written before the
     /// root's own, so it can name a call that is not in the history (yet).
     pub linked_call_id: Option<String>,
+    /// The caller's own label for a call it placed through the API (`destination.external_ref`), which it
+    /// recognises the call by. Left out of a call nobody labelled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_ref: Option<String>,
     /// Whether the caller withheld their identity. Null for a call recorded before this was kept, which is
     /// not the same as false.
     pub caller_withheld: Option<bool>,
@@ -502,7 +509,8 @@ fn select_calls(member: usize) -> String {
                 calls.caller_withheld, calls.voice_bots::text, calls.siprec::text, calls.legal_hold_by,
                 calls.web_call_id::text, calls.web_call_marker, calls.translated_secs,
                 calls.translation_end_reason, host(calls.siprec_source), calls.siprec_selected_by,
-                calls.hangup_sip_code, calls.hangup_reason, calls.linked_call_id::text
+                calls.hangup_sip_code, calls.hangup_reason, calls.linked_call_id::text,
+                calls.external_ref
          FROM calls
          LEFT JOIN flows ON flows.tenant_id = calls.tenant_id AND flows.id = calls.flow_id
          LEFT JOIN trunks ON trunks.tenant_id = calls.tenant_id AND trunks.id = calls.trunk_id",
@@ -711,6 +719,7 @@ async fn insert_row(
         .map(ApiTokenId::as_str);
     let token_name = origination.map(|origination| origination.token_name.as_str());
     let placed_by_operator = origination.is_some_and(|origination| origination.placed_by_operator);
+    let external_ref = origination.and_then(|origination| origination.external_ref.as_deref());
     // A flow names a trunk by whatever id it was drawn with, and one that is not a trunk's id names no trunk
     // rather than failing the whole record.
     let trunk = origination
@@ -766,7 +775,7 @@ async fn insert_row(
                                 answered_at, ended_by, direction, caller_withheld, voice_bots, siprec,
                                 web_call_id, web_call_marker, translated_secs, translation_end_reason,
                                 siprec_source, siprec_selected_by, hangup_sip_code, hangup_reason,
-                                linked_call_id, placed_by_operator)
+                                linked_call_id, placed_by_operator, external_ref)
              VALUES (coalesce($14::text::uuid, gen_random_uuid()), $1::text::uuid, $2, $3, $4, $5,
                      $6::text::uuid, $7, $8, $9, $10, $11::text::jsonb, $12::text::jsonb, $13,
                      (SELECT id FROM api_tokens WHERE tenant_id = $1::text::uuid AND id = $15::text::uuid),
@@ -774,7 +783,7 @@ async fn insert_row(
                      (SELECT id FROM trunks WHERE tenant_id = $1::text::uuid AND id = $17::text::uuid),
                      $18, $19, $20, $21, $22, $23::text::jsonb, $24::text::jsonb,
                      $25::text::uuid, $26, $27, $28, $29::text::inet, $30, $31, $32,
-                     $33::text::uuid, $34)
+                     $33::text::uuid, $34, $35)
              RETURNING id::text",
             &[
                 &row.tenant.as_str(),
@@ -811,6 +820,7 @@ async fn insert_row(
                 &hangup_reason,
                 &linked_call_id,
                 &placed_by_operator,
+                &external_ref,
             ],
         )
         .await?
@@ -1328,6 +1338,7 @@ fn from_row(row: &tokio_postgres::Row) -> Result<Call> {
             })
             .transpose()?,
         linked_call_id: row.get(34),
+        external_ref: row.get(35),
         caller_withheld: row.get(22),
         voice_bots: row
             .get::<_, Option<String>>(23)

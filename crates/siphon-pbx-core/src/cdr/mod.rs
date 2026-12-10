@@ -145,6 +145,11 @@ pub struct Cdr {
     pub call_id: String,
     /// The root call this one was placed on behalf of, when it was (a voice bot's callback).
     pub linked_call_id: Option<String>,
+    /// The caller's own label for a call it placed through the API (`destination.external_ref`). Left out of
+    /// the record of every other call, which is how a record frozen before this existed reads too: a field
+    /// added within version 1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_ref: Option<String>,
     pub sip_call_id: String,
     pub organisation: Organisation,
     /// Null for a recording session, whose direction is not known.
@@ -279,6 +284,7 @@ pub fn build(
         cdr_id: cdr_id.to_owned(),
         call_id: call.id.clone(),
         linked_call_id: call.linked_call_id.clone(),
+        external_ref: call.external_ref.clone(),
         sip_call_id: call.sip_call_id.clone(),
         organisation: organisation.clone(),
         direction: call.direction,

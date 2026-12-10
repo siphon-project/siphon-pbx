@@ -1047,6 +1047,12 @@ the number form and the number shown, so there is no `from` (a body naming one i
 - `destination`: exactly one of `voice_bot` (one of the organisation's bots, or the one the operator provides to
   every organisation) and `extension` (a number of the organisation; its phones ring first and `to` is called once
   one answers). `instructions` (at most 4000 characters) is only beside `voice_bot`.
+- `destination.external_ref` (optional, either kind of destination): your own label for the call, 1 to 128
+  printable ASCII characters with no space at either end (else 422 naming the rule). It is for finding again what
+  you set up before placing the call, and it is **not** part of `instructions`, so it never reaches the model
+  unless the bot puts it there. It comes back in the [bot's session brief](#what-the-bot-session-sees-for-a-placed-call),
+  in the call's record (the `GET` below, and the call history) and in the call detail record
+  ([`external_ref`](call-detail-records.md#the-record)). A call without one has no such key anywhere.
 
 **202** `{ "id": "<uuid>", "state": "in_progress" }` as soon as the call is accepted; the call is placed afterwards.
 The call counts against the **organisation's** limits on calls placed through the API (5 up at once and 20 a minute
@@ -1066,4 +1072,28 @@ beside it, and the call's record names the token as who asked.
 What became of the call: `{ "id": "<uuid>", "state": "in_progress" }` until it is over, then the call's record as
 the organisation's call history shows it, with `state` `ended`. Only a call an operator placed for **this**
 organisation is found: a call of another organisation, and one placed any other way (an organisation's own token, a
-phone, a carrier), is 404 `not_found`. The scope is `calls:originate`.
+phone, a carrier), is 404 `not_found`. The scope is `calls:originate`. Both `GET`s (this one and the organisation's
+`GET /api/v1/calls/{id}`) answer only `id` and `state` while the call is in progress; `external_ref` is in the record
+once the call is over.
+
+### What the bot session sees for a placed call
+
+For `destination.voice_bot` the PBX places the call to `to` itself, through the organisation's outbound flow, and
+hands it to the bot **once the far end answers**: there is no Prepare event and no set-up window while the far end
+rings, because Prepare belongs to the Prepare bot block of a flow that an inbound call enters. Whatever you need
+ready, set up before you place the call, and find it again by `external_ref`.
+
+The bot's session brief is the one every call gets, at the session URL the bot is connected to, with these values:
+
+- `call_id`: the SIP Call-ID of the call the PBX placed, the one its logs and captures name. It is **not** the id
+  the `202` answered with.
+- `external_ref`: your label, at the top level of the brief and whatever the bot's `context` setting; left out of
+  the brief when the call had none.
+- `instructions`: your `instructions`, or empty.
+- `context`, for a bot whose `context` setting asks for it: `direction` is `outbound`; `called.number` is the number
+  dialled as the outbound flow sent it to the carrier; `caller.number` is the number the outbound flow presents
+  (empty name; `withheld` as the flow decides). No `trunk` and no `web_call`.
+
+The id the `202` answered with is the id of the call's record: the `id` of `GET .../calls/{call_id}`, and the
+**`call_id`** of the call detail record, so it is what matches your record to the CDR. The CDR's `sip_call_id` is the
+SIP Call-ID above.

@@ -2659,6 +2659,8 @@ export interface CallRecord {
   /** The id of the root call this one was placed on behalf of (a voice bot's callback names the call the bot
    *  asked from). Null for a call nobody placed on behalf of. Not a reference: the root may be gone. */
   linked_call_id: string | null;
+  /** The label the caller of the API gave a call it placed (`destination.external_ref`). Absent for every other call. */
+  external_ref?: string;
   /** Whether the caller withheld their identity. Null (not false) for a call recorded before this was kept. */
   caller_withheld: boolean | null;
   /** Every voice bot the call was handed to, in order. Null for a call recorded before this was kept; an
@@ -3286,6 +3288,8 @@ export interface Cdr {
   /** The call's own id, which the call log opens it by while the call still exists. */
   call_id: string;
   linked_call_id: string | null;
+  /** The label the caller of the API gave a call it placed. Absent for every other call. */
+  external_ref?: string;
   sip_call_id: string;
   organisation: { id: string; external_ref: string | null; name: string };
   direction: CdrDirection;

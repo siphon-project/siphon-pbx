@@ -61,8 +61,34 @@ pub struct Request {
     /// to the carrier, exactly as it does for a number a phone dials.
     pub to: String,
     pub destination: Destination,
+    /// The caller's own label for the call, which it recognises the call by: stored with the call, read back,
+    /// told to the voice bot in its brief and carried in the call detail record. Checked by
+    /// [`check_external_ref`] before it gets here; `None` for a call nobody labelled.
+    pub external_ref: Option<String>,
     /// Who asked, which the call is recorded and audited against.
     pub requested_by: Requester,
+}
+
+/// The most characters an `external_ref` may have.
+pub const MAX_EXTERNAL_REF: usize = 128;
+
+/// Why `external_ref` is not one, or `Ok`: 1 to [`MAX_EXTERNAL_REF`] characters, each printable ASCII (a space
+/// to `~`), and no space at either end, so what the caller sends is what it is told back.
+pub fn check_external_ref(external_ref: &str) -> std::result::Result<(), &'static str> {
+    let characters = external_ref.chars().count();
+    if characters == 0 || characters > MAX_EXTERNAL_REF {
+        return Err("external_ref is 1 to 128 characters");
+    }
+    if !external_ref
+        .chars()
+        .all(|character| matches!(character, ' '..='~'))
+    {
+        return Err("external_ref is printable ASCII: no control characters and no other scripts");
+    }
+    if external_ref.starts_with(' ') || external_ref.ends_with(' ') {
+        return Err("external_ref has no space at either end");
+    }
+    Ok(())
 }
 
 /// Who asked for a call to be placed.
@@ -301,6 +327,45 @@ mod tests {
 
     fn tenant(id: &str) -> TenantId {
         TenantId::new(id)
+    }
+
+    #[test]
+    fn an_external_ref_is_one_to_128_printable_characters_with_no_space_at_either_end() {
+        // The accepted: the bounds, a space inside, and the punctuation an id carries.
+        for accepted in [
+            "a",
+            "order-1234",
+            "CRM 7 / lead:9f3c_2.1#x",
+            &"x".repeat(MAX_EXTERNAL_REF),
+        ] {
+            assert_eq!(check_external_ref(accepted), Ok(()), "{accepted}");
+        }
+        // Each refusal names its rule, and the same text one step inside the rule is accepted above.
+        assert!(check_external_ref("").unwrap_err().contains("1 to 128"));
+        assert!(
+            check_external_ref(&"x".repeat(MAX_EXTERNAL_REF + 1))
+                .unwrap_err()
+                .contains("1 to 128")
+        );
+        for control in ["a\nb", "a\tb", "a\u{7f}b", "a\u{0}b"] {
+            assert!(
+                check_external_ref(control)
+                    .unwrap_err()
+                    .contains("printable ASCII"),
+                "{control:?}"
+            );
+        }
+        assert!(
+            check_external_ref("réf")
+                .unwrap_err()
+                .contains("printable ASCII")
+        );
+        for spaced in [" a", "a ", " "] {
+            assert!(
+                check_external_ref(spaced).unwrap_err().contains("no space"),
+                "{spaced:?}"
+            );
+        }
     }
 
     #[test]

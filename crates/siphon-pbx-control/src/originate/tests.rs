@@ -49,6 +49,7 @@ fn request(destination: Destination) -> Request {
         tenant: tenant(),
         to: "+15550100".to_owned(),
         destination,
+        external_ref: None,
         requested_by: siphon_pbx_core::originate::Requester::Token(grant()),
     }
 }
@@ -1328,6 +1329,69 @@ async fn a_bot_set_to_be_told_whose_call_it_is_reads_an_outbound_call_to_the_num
         vec![tenant()],
         "the context is the calling organisation's own"
     );
+}
+
+/// The brief the bot reads while a call to it is up, and the origination the call is recorded with, for `request`.
+async fn brief_and_origination_of(request: Request) -> (serde_json::Value, Origination) {
+    let harness = harness(
+        FakeResolver::new(Some(outbound(&[FIRST_TRUNK]))),
+        vec![Script::Placed {
+            first: vec![answered()],
+            on_hangup: vec![ended("bye", None)],
+            on_dial_out: Vec::new(),
+            report: None,
+        }],
+    );
+    let context = &harness.context;
+    let read = async {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let placement = harness.placer.placements().pop().expect("placed");
+        let token = session_of(&placement).expect("a session");
+        let owner = SessionOwner {
+            tenant: tenant(),
+            bot: siphon_pbx_core::VoiceBotId::new(BOT),
+        };
+        let brief = harness
+            .voice_sessions
+            .brief(&token, &owner)
+            .expect("live while the call is");
+        harness
+            .voice_sessions
+            .report(&token, &owner, VoiceReport::Finished)
+            .expect("delivered");
+        brief
+    };
+    let limits = Limits::new(5, 100, Duration::from_secs(60));
+    let permit = limits.admit(&tenant(), Instant::now()).expect("admitted");
+    let ((), brief) = tokio::join!(drive(request, context, permit), read);
+    let origination = harness
+        .history
+        .records
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .first()
+        .expect("the call is recorded")
+        .1
+        .clone();
+    (serde_json::to_value(&brief).expect("json"), origination)
+}
+
+#[tokio::test]
+async fn a_labelled_call_tells_its_bot_and_its_record_the_label_and_an_unlabelled_one_neither() {
+    // The control first: nothing labelled, nothing said, in the brief or the record.
+    let (brief, origination) = brief_and_origination_of(to_the_bot()).await;
+    assert!(brief.get("external_ref").is_none(), "{brief}");
+    assert_eq!(origination.external_ref, None);
+
+    let (brief, origination) = brief_and_origination_of(Request {
+        external_ref: Some("order-1234".to_owned()),
+        ..to_the_bot()
+    })
+    .await;
+    assert_eq!(brief["external_ref"], "order-1234");
+    // Beside the instructions, never inside them: the label is not part of what the model is told.
+    assert_eq!(brief["instructions"], "Remind them of the appointment.");
+    assert_eq!(origination.external_ref.as_deref(), Some("order-1234"));
 }
 
 #[tokio::test]

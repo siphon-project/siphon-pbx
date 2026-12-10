@@ -1840,7 +1840,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
             108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
             125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141,
-            142, 143, 144, 145, 146, 147, 148,
+            142, 143, 144, 145, 146, 147, 148, 149,
         ]
     );
     drop(connection);
@@ -3913,7 +3913,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
                 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123,
                 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
-                140, 141, 142, 143, 144, 145, 146, 147, 148,
+                140, 141, 142, 143, 144, 145, 146, 147, 148, 149,
             ]
         );
     }
@@ -30448,6 +30448,7 @@ async fn a_call_placed_through_the_api_is_kept_with_its_token_and_trunk_and_read
             token_name: grant.name.clone(),
             trunk: Some(trunk.id.as_str().to_owned()),
             placed_by_operator: false,
+            external_ref: None,
         },
     )
     .await
@@ -30508,6 +30509,7 @@ async fn a_call_placed_through_the_api_is_kept_with_its_token_and_trunk_and_read
             token_name: "Theirs".to_owned(),
             trunk: Some(their_trunk.id.as_str().to_owned()),
             placed_by_operator: false,
+            external_ref: None,
         },
     )
     .await
@@ -30542,6 +30544,7 @@ async fn a_call_placed_through_the_api_is_kept_with_its_token_and_trunk_and_read
             token_name: "Provisioning".to_owned(),
             trunk: None,
             placed_by_operator: true,
+            external_ref: Some("order-1234".to_owned()),
         },
     )
     .await
@@ -30555,6 +30558,30 @@ async fn a_call_placed_through_the_api_is_kept_with_its_token_and_trunk_and_read
             .as_ref()
             .map(|token| (token.id.clone(), token.name.clone())),
         Some((None, "Provisioning".to_owned()))
+    );
+    // The caller's label is kept with the call and read back; a call nobody labelled keeps none (the control).
+    assert_eq!(read.external_ref.as_deref(), Some("order-1234"));
+    let unlabelled = calls::placed_by(database, &tenant, &grant.id, &id)
+        .await
+        .expect("the token reads its own call");
+    assert_eq!(unlabelled.external_ref, None);
+    // And the column holds only a label the API accepts: one past 128 characters cannot be written.
+    assert!(
+        calls::record_originated(
+            database,
+            &siphon_pbx_core::instances::NodeId::default(),
+            &placed_call(&tenant, "placed-too-long@siphon"),
+            &Origination {
+                id: originate::new_call_id().expect("id"),
+                token: None,
+                token_name: "Provisioning".to_owned(),
+                trunk: None,
+                placed_by_operator: true,
+                external_ref: Some("x".repeat(129)),
+            },
+        )
+        .await
+        .is_err()
     );
     assert!(
         matches!(
@@ -30609,6 +30636,7 @@ async fn a_call_placed_through_the_api_is_kept_with_its_token_and_trunk_and_read
                 token_name: "Another".to_owned(),
                 trunk: None,
                 placed_by_operator: false,
+                external_ref: None,
             },
         )
         .await,
@@ -35649,6 +35677,7 @@ async fn a_call_a_voice_bot_asked_for_is_audited_under_the_bot_and_recorded_as_p
             token_name: requester.name(),
             trunk: None,
             placed_by_operator: false,
+            external_ref: None,
         },
     )
     .await
@@ -35790,6 +35819,7 @@ async fn a_placed_call_its_bot_transferred_keeps_the_transfer_in_its_record_and_
             token_name: "Backend".to_owned(),
             trunk: None,
             placed_by_operator: false,
+            external_ref: None,
         },
     )
     .await
@@ -43060,7 +43090,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
         vec![
             105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
             122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138,
-            139, 140, 141, 142, 143, 144, 145, 146, 147, 148,
+            139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149,
         ]
     );
     drop(connection);
@@ -43463,7 +43493,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
         vec![
             106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
             123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
-            140, 141, 142, 143, 144, 145, 146, 147, 148
+            140, 141, 142, 143, 144, 145, 146, 147, 148, 149
         ]
     );
     assert_eq!(report.schema_version, latest_version());

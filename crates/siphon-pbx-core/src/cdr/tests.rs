@@ -81,6 +81,7 @@ fn call() -> Call {
         hangup_reason: Some("bye".to_owned()),
         direction: Some(CallDirection::Inbound),
         linked_call_id: None,
+        external_ref: None,
         caller_withheld: Some(false),
         voice_bots: None,
         siprec: None,
@@ -384,6 +385,28 @@ fn a_callback_a_voice_bot_placed_names_the_call_it_was_placed_for() {
             "legs": []
         }))
     );
+}
+
+#[test]
+fn a_call_the_caller_labelled_carries_its_external_ref_and_every_other_has_no_such_key() {
+    // The control: an unlabelled call's record has no `external_ref` at all, not a null.
+    let unlabelled = frozen(&call());
+    assert!(unlabelled.get("external_ref").is_none(), "{unlabelled}");
+    assert_eq!(
+        checked_against_the_schema(&unlabelled),
+        Vec::<String>::new()
+    );
+
+    let mut labelled = call();
+    labelled.external_ref = Some("order-1234".to_owned());
+    let record = frozen(&labelled);
+    assert_eq!(record["external_ref"], "order-1234");
+    // The published schema describes the key, so a record carrying it is still one it accepts.
+    assert_eq!(checked_against_the_schema(&record), Vec::<String>::new());
+    // Nothing else of the record moved.
+    let mut without = record.clone();
+    without.as_object_mut().unwrap().remove("external_ref");
+    assert_eq!(without, unlabelled);
 }
 
 #[test]

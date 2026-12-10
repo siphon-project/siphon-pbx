@@ -52,6 +52,16 @@
                     }
                   }
                 },
+                "voice_bot_labelled": {
+                  "summary": "To a voice bot, with your own label for the call",
+                  "value": {
+                    "to": "+15550100",
+                    "destination": {
+                      "voice_bot": "5b0c3f7e-2a4d-4e0f-9a4b-1c2d3e4f5a6b",
+                      "external_ref": "order-1234"
+                    }
+                  }
+                },
                 "voice_bot_plain": {
                   "summary": "To a voice bot, no instructions",
                   "value": {
@@ -5961,6 +5971,16 @@
                     }
                   }
                 },
+                "labelled": {
+                  "summary": "To a voice bot, with your own label for the call",
+                  "value": {
+                    "to": "+15550100",
+                    "destination": {
+                      "voice_bot": "5b0c3f7e-2a4d-4e0f-9a4b-1c2d3e4f5a6b",
+                      "external_ref": "order-1234"
+                    }
+                  }
+                },
                 "extension": {
                   "summary": "To an extension",
                   "value": {
@@ -11770,6 +11790,10 @@
           "extension": {
             "type": "string",
             "description": "The number of one of the organisation's extensions."
+          },
+          "external_ref": {
+            "type": "string",
+            "description": "Your own label for the call, 1 to 128 printable ASCII characters with no space at either end (else `422` naming the rule). It is stored with the call and comes back as `external_ref` in the call's record (`GET` of the call, once it is over; the call history) and in its call detail record, and the voice bot is told it at the top level of its session brief. Not part of `instructions`, so it never reaches the model unless the bot puts it there. Allowed beside either kind of destination."
           }
         }
       },
