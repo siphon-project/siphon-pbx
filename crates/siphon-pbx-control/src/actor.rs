@@ -16588,6 +16588,10 @@ pub(crate) mod tests {
             false
         }
 
+        fn in_progress_for_operator(&self, _tenant: &TenantId, _call_id: &str) -> bool {
+            false
+        }
+
         fn calls_in_progress(&self, _tenant: &TenantId) -> usize {
             self.permits
                 .lock()

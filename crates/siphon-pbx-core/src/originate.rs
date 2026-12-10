@@ -51,7 +51,7 @@ pub enum Destination {
     Extension { number: String },
 }
 
-/// One call an API token asked for, checked and ready to place.
+/// One call an API token or an operator asked for, checked and ready to place.
 #[derive(Debug, Clone)]
 pub struct Request {
     /// The id the call's record will be written under, and what the request is answered with.
@@ -70,6 +70,14 @@ pub struct Request {
 pub enum Requester {
     /// An organisation's API token, through `POST /api/v1/calls`.
     Token(TokenGrant),
+    /// An operator, through `POST /operator/organisations/{id}/calls`: from the console or with an operator
+    /// token holding `calls:originate`. The call's record keeps no API token; it is marked as placed by an
+    /// operator and names who asked.
+    Operator {
+        /// Who asked, as the record names it: the operator token's name when one was used, else the
+        /// operator's own.
+        name: String,
+    },
     /// A voice bot on a call of the organisation's, which asked for a callback while it was talking.
     VoiceBot {
         bot: VoiceBotId,
@@ -88,7 +96,7 @@ impl Requester {
     /// callback names the call the bot asked from. An API token asks on behalf of no call.
     pub fn linked_call_id(&self) -> Option<&str> {
         match self {
-            Self::Token(_) => None,
+            Self::Token(_) | Self::Operator { .. } => None,
             Self::VoiceBot { linked_call_id, .. } => linked_call_id.as_deref(),
         }
     }
@@ -97,14 +105,21 @@ impl Requester {
     pub fn token(&self) -> Option<&TokenGrant> {
         match self {
             Self::Token(grant) => Some(grant),
-            Self::VoiceBot { .. } => None,
+            Self::Operator { .. } | Self::VoiceBot { .. } => None,
         }
+    }
+
+    /// Whether an operator asked: what the record is marked with, so the operator route reads back the
+    /// calls operators placed and no others.
+    pub fn is_operator(&self) -> bool {
+        matches!(self, Self::Operator { .. })
     }
 
     /// Who asked, as the call's record names it: the token's own name, or the bot's call.
     pub fn name(&self) -> String {
         match self {
             Self::Token(grant) => grant.name.clone(),
+            Self::Operator { name } => name.clone(),
             Self::VoiceBot { sip_call_id, .. } => format!("voice bot on call {sip_call_id}"),
         }
     }
@@ -133,6 +148,9 @@ pub trait Originate: Send + Sync + 'static {
     /// Whether the call `call_id` of `tenant` was accepted and is not over yet: what a program polling for
     /// its call is told before the call has a record.
     fn in_progress(&self, tenant: &TenantId, call_id: &str) -> bool;
+    /// Whether the call `call_id` of `tenant` is in progress **and an operator asked for it**: what the
+    /// operator's read-back is told while the call has no record, so it never answers for a call a token placed.
+    fn in_progress_for_operator(&self, tenant: &TenantId, call_id: &str) -> bool;
     /// How many calls of `tenant` this process is placing or holding now. **This process's only**: a call
     /// another instance placed is not counted, which is what deleting an organisation has to say about it.
     fn calls_in_progress(&self, tenant: &TenantId) -> usize;

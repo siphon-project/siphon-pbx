@@ -11,13 +11,14 @@ nobody there.
 Each section says which scope a route needs. The scopes are listed in [Scopes](#scopes). The routes are for
 [trunks](#trunks), for [extensions and their SIP credentials](#extensions-and-their-sip-credentials) and for
 [numbers and the default flow](#numbers-and-the-default-flow), for [prompts](#prompts) (the audio a flow or a
-transfer's hold prompt plays), and for [web calls](#web-calls) (a token that lets a
-browser call into a flow). Nothing else of an organisation has a route here: a
+transfer's hold prompt plays), for [web calls](#web-calls) (a token that lets a
+browser call into a flow) and for [placed calls](#placed-calls) (a call the PBX places for an organisation). Nothing else of an organisation has a route here: a
 request for any other path under an organisation is refused to a token.
 
 The machine-readable description of this API is the OpenAPI 3.1 document at `GET /api/v1/openapi.json` on the
 operator address. It needs no token. It also describes the organisation and voice bot routes that are not in
-this document, and `POST /api/v1/calls` (placing a call with an organisation API token).
+this document, and `POST /api/v1/calls` (placing a call with an organisation API token; the operator's
+equivalent is [below](#placed-calls)).
 
 ## Authentication
 
@@ -82,6 +83,7 @@ A response to every route in this document carries `Cache-Control: no-store`.
 | `numbers:write` | Making an organisation the **owner** of a number or a block of numbers, and taking one away; and attaching a number or a block of numbers to one of the organisation's flows, and detaching it. Each attach or detach is a new published version of that flow. It reads and edits nothing else of a flow. |
 | `flows:write` | Applying the default flow and the default outbound flow to an organisation. It writes no other flow. |
 | `calls:web` | Asking for a [web-call token](#web-calls) for an organisation, and reading back what became of one. It costs the organisation calls, so no other scope implies it. The organisation's limits on web calls are read with `organisations:read` and set with `organisations:write`. |
+| `calls:originate` | [Placing a call](#placed-calls) for an organisation, and reading back what became of one. It costs the organisation calls, so no other scope implies it, and it is not an organisation API token's `calls:originate`: it opens only the two operator routes. |
 | `prompts:read` | `GET` of an organisation's [prompts](#prompts) and of a prompt's audio. What a prompt holds is what callers are played, so no other scope implies it. |
 | `prompts:write` | Uploading a prompt, replacing a prompt's audio and deleting a prompt that nothing uses. No other scope implies it. |
 | `cdrs:read` | `GET /operator/cdrs`: every organisation's [call detail records](call-detail-records.md#pulling-cdrs) by cursor, or one organisation's. Billing data of every organisation, so no other scope implies it; it does not reach where records are delivered. |
@@ -1027,3 +1029,41 @@ how many web calls the organisation may have up at once (1 to 1000) and how many
 minute (1 to 6000). An organisation with no limits of its own has the values above. The concurrent limit is
 counted across every node of the deployment. A web call that ends, and one whose node stopped, free their slot.
 
+## Placed calls
+
+An operator token holding `calls:originate` asks the PBX to call a number for an organisation and hand the call
+to one of the organisation's voice bots or extensions. It is the operator's counterpart of an organisation's own
+`POST /api/v1/calls` (an organisation API token with `calls:originate`, at its own hostname), with the same body,
+the same checks, the same originator and the same limits: the organisation's own outbound flow decides the trunk,
+the number form and the number shown, so there is no `from` (a body naming one is 422).
+
+### `POST /operator/organisations/{organisation}/calls`
+
+```json
+{ "to": "+15550100", "destination": { "voice_bot": "5b0c3f7e-2a4d-4e0f-9a4b-1c2d3e4f5a6b", "instructions": "Confirm the delivery window." } }
+```
+
+- `to`: an optional `+` and up to 32 digits.
+- `destination`: exactly one of `voice_bot` (one of the organisation's bots, or the one the operator provides to
+  every organisation) and `extension` (a number of the organisation; its phones ring first and `to` is called once
+  one answers). `instructions` (at most 4000 characters) is only beside `voice_bot`.
+
+**202** `{ "id": "<uuid>", "state": "in_progress" }` as soon as the call is accepted; the call is placed afterwards.
+The call counts against the **organisation's** limits on calls placed through the API (5 up at once and 20 a minute
+unless the deployment says otherwise), the same count its own tokens spend.
+
+- 403 `missing_scope`: the token lacks `calls:originate`.
+- 404 `not_found`: no such organisation, or a bot or extension that is not the organisation's.
+- 422 `invalid`: a malformed body, a `to` that is not a number, a `from`, both or neither destination.
+- 429 `at_capacity` or `rate_limited` with `Retry-After`: the organisation is at its limit. Nothing was placed.
+- 503 `not_connected`: this PBX is not connected to its SIP core, so it cannot place a call now.
+
+The call is in the organisation's audit log as `call.originated`, by the operator the token acts as with the token
+beside it, and the call's record names the token as who asked.
+
+### `GET /operator/organisations/{organisation}/calls/{call_id}`
+
+What became of the call: `{ "id": "<uuid>", "state": "in_progress" }` until it is over, then the call's record as
+the organisation's call history shows it, with `state` `ended`. Only a call an operator placed for **this**
+organisation is found: a call of another organisation, and one placed any other way (an organisation's own token, a
+phone, a carrier), is 404 `not_found`. The scope is `calls:originate`.

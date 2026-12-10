@@ -71,11 +71,11 @@ fn every_operation_answers_the_refusals_every_token_route_can_give() {
         );
         counted += 1;
     }
-    // 95 an operator token reaches (three of them the caps on translated calls, one the call detail records,
-    // five the prompts), and the eleven organisation operations a program places a call, asks for a web-call
+    // 97 an operator token reaches (three of them the caps on translated calls, one the call detail records,
+    // five the prompts, two placing a call and reading it back), and the eleven organisation operations a program places a call, asks for a web-call
     // token, reads one back, switches a live call's translation on and off, pulls its call detail records and
     // manages its prompts with.
-    assert_eq!(counted, 106);
+    assert_eq!(counted, 108);
 }
 
 #[test]

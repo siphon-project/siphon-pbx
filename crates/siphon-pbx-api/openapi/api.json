@@ -3,7 +3,7 @@
   "info": {
     "title": "siphon-pbx API",
     "version": "1",
-    "description": "Two parts. The operator API: how a system you run provisions organisations on a siphon-pbx deployment with no browser session, with an operator token. Every `/operator/...` route is on the deployment's operator address, never on an organisation's own hostname. An operator issues a token at the console's API tokens page; it acts as that operator within its scopes. Routes not listed here (the console's own, and anything an operator token may not use) answer 403 `session_only` to a token. And the organisation routes `POST /calls` (an organisation's own backend asks its PBX to place a call) and `POST /web-calls` (it asks for a single-use token that lets a browser call into one flow), and `POST` and `DELETE /calls/live/{id}/translation` (it switches a live call's translation on and off), and `GET /cdrs` (it pulls its call detail records by cursor). They are on the organisation's own hostname and take an organisation API token with the `calls:originate`, `calls:web`, `calls:translate` or `cdrs:read` scope, never an operator token. Every error is `{\"error\": {\"code\", \"message\"}}`; branch on `code`."
+    "description": "Two parts. The operator API: how a system you run provisions organisations on a siphon-pbx deployment with no browser session, with an operator token. Every `/operator/...` route is on the deployment's operator address, never on an organisation's own hostname. An operator issues a token at the console's API tokens page; it acts as that operator within its scopes. Routes not listed here (the console's own, and anything an operator token may not use) answer 403 `session_only` to a token. And the organisation routes `POST /calls` (an organisation's own backend asks its PBX to place a call; an operator token with `calls:originate` does the same at `POST /operator/organisations/{id}/calls`) and `POST /web-calls` (it asks for a single-use token that lets a browser call into one flow), and `POST` and `DELETE /calls/live/{id}/translation` (it switches a live call's translation on and off), and `GET /cdrs` (it pulls its call detail records by cursor). They are on the organisation's own hostname and take an organisation API token with the `calls:originate`, `calls:web`, `calls:translate` or `cdrs:read` scope, never an operator token. Every error is `{\"error\": {\"code\", \"message\"}}`; branch on `code`."
   },
   "servers": [
     {
@@ -5897,6 +5897,185 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/WebCall"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/calls": {
+      "post": {
+        "summary": "Place a call for an organisation",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "post_operator_organisations_id_calls",
+        "description": "As `POST /calls` on the organisation's own hostname, for an organisation the operator names: the same body, the same originator (the organisation's own outbound flow decides the number shown), the same limits (the organisation's, shared with calls its own tokens place) and the same answers. Answered `202` as soon as the call is accepted; `GET /operator/organisations/{id}/calls/{call_id}` reads what became of it. Audited with the operator token, under the operator it acts as. Needs the `calls:originate` scope, which no other scope implies. A voice bot or extension of another organisation is `404` `not_found`; `503` `not_connected` when this PBX takes no calls.",
+        "security": [
+          {
+            "operatorToken": [
+              "calls:originate"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PlaceCall"
+              },
+              "examples": {
+                "voice_bot": {
+                  "summary": "To a voice bot, with instructions",
+                  "value": {
+                    "to": "+15550100",
+                    "destination": {
+                      "voice_bot": "5b0c3f7e-2a4d-4e0f-9a4b-1c2d3e4f5a6b",
+                      "instructions": "Confirm the delivery window."
+                    }
+                  }
+                },
+                "extension": {
+                  "summary": "To an extension",
+                  "value": {
+                    "to": "+15550100",
+                    "destination": {
+                      "extension": "201"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted: the call is being placed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlacedCall"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "429": {
+            "description": "The organisation has as many calls placed through the API up as it may (`at_capacity`), or has asked for as many in the last minute as it may (`rate_limited`). `Retry-After` says when to ask again.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["error"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": ["code", "message"],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": { "type": "string", "enum": ["at_capacity", "rate_limited"] },
+                        "message": { "type": "string" }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/calls/{call_id}": {
+      "get": {
+        "summary": "Read what became of a call an operator placed",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "get_operator_organisations_id_calls_call",
+        "description": "As `GET /calls/{id}` on the organisation's own hostname: `{id, state: \"in_progress\"}` until the call is over, then the call's record as the call history shows it, with `state` `ended`. Only a call an operator placed for this organisation is found; a call of another organisation, or one that was placed any other way, is `404`. Needs the `calls:originate` scope.",
+        "security": [
+          {
+            "operatorToken": [
+              "calls:originate"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "call_id",
+            "in": "path",
+            "required": true,
+            "description": "The id `POST /operator/organisations/{id}/calls` answered with.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "In progress, or the call's record.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["id", "state"],
+                  "description": "While in progress only `id` and `state`; once ended, every field of the call history's record besides.",
+                  "properties": {
+                    "id": { "type": "string", "format": "uuid" },
+                    "state": { "type": "string", "enum": ["in_progress", "ended"] }
+                  }
                 }
               }
             }

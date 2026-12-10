@@ -92,6 +92,11 @@ pub enum Scope {
     /// call into one of the organisation's flows or numbers without registering.
     #[serde(rename = "calls:web")]
     CallsWeb,
+    /// Place a call for an organisation and read back what became of it: the operator's
+    /// `POST /operator/organisations/{id}/calls`, as an organisation's `calls:originate` is for its own
+    /// backend. Each call is paid for by the organisation, so no other scope implies it.
+    #[serde(rename = "calls:originate")]
+    CallsOriginate,
     /// Pull every organisation's call detail records by cursor, or one organisation's. They are billing data of
     /// every organisation at once, so no other scope implies it.
     #[serde(rename = "cdrs:read")]
@@ -108,7 +113,7 @@ pub enum Scope {
 
 impl Scope {
     /// Every scope, in the order a list shows them.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::OrganisationsRead,
         Self::OrganisationsWrite,
         Self::VoiceBotWrite,
@@ -123,6 +128,7 @@ impl Scope {
         Self::NumbersWrite,
         Self::FlowsWrite,
         Self::CallsWeb,
+        Self::CallsOriginate,
         Self::CdrsRead,
         Self::PromptsRead,
         Self::PromptsWrite,
@@ -145,6 +151,7 @@ impl Scope {
             Self::NumbersWrite => "numbers:write",
             Self::FlowsWrite => "flows:write",
             Self::CallsWeb => "calls:web",
+            Self::CallsOriginate => "calls:originate",
             Self::CdrsRead => "cdrs:read",
             Self::PromptsRead => "prompts:read",
             Self::PromptsWrite => "prompts:write",
@@ -520,7 +527,7 @@ mod tests {
     fn every_scope_this_release_issues_is_one_the_database_allows() {
         // The column's CHECK lists them; a scope added here and not there is a token that fails to be issued,
         // with a constraint violation in place of the reason.
-        let allowed = include_str!("../migrations/0145_prompts_scopes.sql");
+        let allowed = include_str!("../migrations/0148_operator_placed_calls.sql");
         for scope in Scope::ALL {
             assert!(
                 allowed.contains(&format!("'{}'", scope.as_str())),

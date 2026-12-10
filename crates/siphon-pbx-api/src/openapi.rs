@@ -361,6 +361,7 @@ mod tests {
                 reads_as::<siphon_pbx_core::default_outbound_flow::DefaultOutboundFlow>
             }
             ("POST", "/calls") => reads_as::<placed_calls::NewCall>,
+            ("POST", "/operator/organisations/{id}/calls") => reads_as::<placed_calls::NewCall>,
             ("POST", "/calls/live/{id}/translation") => {
                 reads_as::<siphon_pbx_core::live_call_registry::TranslationLanguages>
             }
