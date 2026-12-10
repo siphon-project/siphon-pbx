@@ -773,6 +773,16 @@ pub fn router(state: AppState) -> Router {
             "/operator/organisations/{id}/web-call-limits",
             get(routes::web_calls::operator_limits).put(routes::web_calls::operator_set_limits),
         )
+        // A call placed for an organisation the operator names, and what became of it: the organisation's own
+        // `POST /calls` and `GET /calls/{id}` for a program holding an operator token.
+        .route(
+            "/operator/organisations/{id}/calls",
+            post(routes::placed_calls::operator_originate),
+        )
+        .route(
+            "/operator/organisations/{id}/calls/{call_id}",
+            get(routes::placed_calls::operator_placed),
+        )
         .route(
             "/operator/retention",
             get(routes::retention::operator_get).put(routes::retention::operator_put),

@@ -84,6 +84,12 @@ export const OPERATOR_SCOPES: { scope: OperatorTokenScope; label: string; opens:
       "Ask for single-use tokens that let a browser call into one of an organisation's flows or numbers without registering, and read back what became of one. Each call costs the organisation, so no other scope implies it. The organisation's limits are set with the organisations scopes.",
   },
   {
+    scope: "calls:originate",
+    label: "Place calls",
+    opens:
+      "Place a call for an organisation, to a number and a voice bot or an extension of that organisation, and read back what became of it. Each call costs the organisation, within its limits on calls placed through the API, so no other scope implies it.",
+  },
+  {
     scope: "cdrs:read",
     label: "Call detail records",
     opens:

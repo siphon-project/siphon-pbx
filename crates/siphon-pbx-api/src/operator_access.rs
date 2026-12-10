@@ -74,6 +74,7 @@ const NUMBERS_READ: Access = Access::Token(Scope::NumbersRead);
 const NUMBERS_WRITE: Access = Access::Token(Scope::NumbersWrite);
 const FLOWS_WRITE: Access = Access::Token(Scope::FlowsWrite);
 const CALLS_WEB: Access = Access::Token(Scope::CallsWeb);
+const CALLS_ORIGINATE: Access = Access::Token(Scope::CallsOriginate);
 const CDRS_READ: Access = Access::Token(Scope::CdrsRead);
 const PROMPTS_READ: Access = Access::Token(Scope::PromptsRead);
 const PROMPTS_WRITE: Access = Access::Token(Scope::PromptsWrite);
@@ -227,6 +228,18 @@ pub const ROUTES: &[Route] = &[
     ),
     route("GET", "/operator/organisations/{id}/web-call-limits", READ),
     route("PUT", "/operator/organisations/{id}/web-call-limits", WRITE),
+    // A call placed for it, and what became of one: the other scope that costs the organisation calls. A scope
+    // of its own, as `calls:web` is, and implied by no other.
+    route(
+        "POST",
+        "/operator/organisations/{id}/calls",
+        CALLS_ORIGINATE,
+    ),
+    route(
+        "GET",
+        "/operator/organisations/{id}/calls/{call_id}",
+        CALLS_ORIGINATE,
+    ),
     // How long data is kept. The policy is the operator's at the console, since it decides what every
     // organisation loses and when; reading it and setting one organisation's value are a provisioning
     // system's. A legal hold stops deletion and lifting one resumes it, so those are the console's alone.

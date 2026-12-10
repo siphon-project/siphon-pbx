@@ -231,6 +231,9 @@ pub struct Origination {
     pub token_name: String,
     /// The trunk the call left through, when it reached one.
     pub trunk: Option<String>,
+    /// Whether an operator asked for it, through the operator route: no API token did, and the record is
+    /// marked so that route reads back its own calls ([`placed_by_operator`]).
+    pub placed_by_operator: bool,
 }
 
 /// One leg a call placed, as the control plane's per-branch dial events name it.
@@ -707,6 +710,7 @@ async fn insert_row(
         .and_then(|origination| origination.token.as_ref())
         .map(ApiTokenId::as_str);
     let token_name = origination.map(|origination| origination.token_name.as_str());
+    let placed_by_operator = origination.is_some_and(|origination| origination.placed_by_operator);
     // A flow names a trunk by whatever id it was drawn with, and one that is not a trunk's id names no trunk
     // rather than failing the whole record.
     let trunk = origination
@@ -762,7 +766,7 @@ async fn insert_row(
                                 answered_at, ended_by, direction, caller_withheld, voice_bots, siprec,
                                 web_call_id, web_call_marker, translated_secs, translation_end_reason,
                                 siprec_source, siprec_selected_by, hangup_sip_code, hangup_reason,
-                                linked_call_id)
+                                linked_call_id, placed_by_operator)
              VALUES (coalesce($14::text::uuid, gen_random_uuid()), $1::text::uuid, $2, $3, $4, $5,
                      $6::text::uuid, $7, $8, $9, $10, $11::text::jsonb, $12::text::jsonb, $13,
                      (SELECT id FROM api_tokens WHERE tenant_id = $1::text::uuid AND id = $15::text::uuid),
@@ -770,7 +774,7 @@ async fn insert_row(
                      (SELECT id FROM trunks WHERE tenant_id = $1::text::uuid AND id = $17::text::uuid),
                      $18, $19, $20, $21, $22, $23::text::jsonb, $24::text::jsonb,
                      $25::text::uuid, $26, $27, $28, $29::text::inet, $30, $31, $32,
-                     $33::text::uuid)
+                     $33::text::uuid, $34)
              RETURNING id::text",
             &[
                 &row.tenant.as_str(),
@@ -806,6 +810,7 @@ async fn insert_row(
                 &hangup_sip_code,
                 &hangup_reason,
                 &linked_call_id,
+                &placed_by_operator,
             ],
         )
         .await?
@@ -1092,6 +1097,35 @@ pub async fn placed_by(
             sql.as_str(),
             &[&tenant.as_str(), &member, &id, &token.as_str()],
         )
+        .await?;
+    let calls = rows.iter().map(from_row).collect::<Result<Vec<Call>>>()?;
+    with_legs(&*connection, &Viewer::Everything(tenant.clone()), calls)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or(Error::NotFound("call"))
+}
+
+/// The call `id` of `tenant` that an operator placed, once it is over.
+///
+/// **Only a call an operator placed through the operator route**: the operator token that may place calls
+/// reads back what operators placed and nothing else, so it is no way into an organisation's call history.
+/// Not found is the answer for a call placed any other way, one of another organisation, and one still in
+/// progress alike.
+pub async fn placed_by_operator(database: &Database, tenant: &TenantId, id: &str) -> Result<Call> {
+    if !is_uuid(id) {
+        return Err(Error::NotFound("call"));
+    }
+    let sql = format!(
+        "{}
+         WHERE calls.tenant_id = $1::text::uuid AND calls.id = $3::text::uuid
+           AND calls.placed_by_operator",
+        select_calls(2)
+    );
+    let connection = database.get().await?;
+    let member: Option<&str> = None;
+    let rows = connection
+        .query(sql.as_str(), &[&tenant.as_str(), &member, &id])
         .await?;
     let calls = rows.iter().map(from_row).collect::<Result<Vec<Call>>>()?;
     with_legs(&*connection, &Viewer::Everything(tenant.clone()), calls)

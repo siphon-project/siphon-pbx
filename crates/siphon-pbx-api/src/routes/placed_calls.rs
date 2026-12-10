@@ -15,6 +15,11 @@
 //! The call is placed in a task of its own and the request answered `202` with the id its record will be
 //! written under. `GET /calls/{id}` answers `in_progress` until the call is over, and the call's record
 //! once it is — the same shape the call history shows, limited to calls this token placed.
+//!
+//! **An operator places and reads back the same way.** `POST /operator/organisations/{id}/calls` takes the
+//! same body, checks it with the same code, and is held to the same organisation limits and answered the same
+//! way; it differs in who asks (an operator, from the console or with a `calls:originate` operator token) and
+//! in what the record and the audit log name as the asker. There is one placing path, [`accept`].
 
 use std::time::Instant;
 
@@ -26,11 +31,14 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::json;
 use siphon_pbx_core::api_tokens::{self, Scope, TokenGrant};
-use siphon_pbx_core::originate::{self, Destination, Refusal, Request};
+use siphon_pbx_core::audit::Actor;
+use siphon_pbx_core::originate::{self, Destination, Refusal, Request, Requester};
 use siphon_pbx_core::{TenantId, VoiceBotId, audit, calls, extensions, is_uuid, voice_bots};
 
+use super::extensions::organisation;
 use crate::AppState;
 use crate::error::ApiError;
+use crate::session::CurrentOperator;
 use crate::site::TenantSite;
 
 /// One route an organisation's API token reaches, and the scope it needs: the whole access rule of those
@@ -224,6 +232,37 @@ async fn place(
     body: &[u8],
 ) -> Result<String, ApiError> {
     let grant = originating_token(state, tenant, headers).await?;
+    let accepted = accept(state, tenant, Requester::Token(grant.clone()), body).await?;
+    // After the call is accepted, so a refused one is not audited as placed. A call that is placed and then
+    // cannot be audited is still placed and still recorded, so the failure is logged rather than answered.
+    if let Err(error) = audit::record_token_action(
+        &state.database,
+        tenant,
+        &grant,
+        "call.originated",
+        &accepted.subject,
+    )
+    .await
+    {
+        tracing::error!(organisation = %tenant, token = %grant.id, call_id = accepted.call_id, %error, "a call placed through the API could not be audited");
+    }
+    Ok(accepted.call_id)
+}
+
+/// A call handed to the placer: the id it will be recorded under, and what the audit log says it was.
+struct Accepted {
+    call_id: String,
+    subject: String,
+}
+
+/// Check the body asked for a call of `tenant` and hand it to the placer on `requester`'s behalf: the one
+/// placing path both the organisation's route and the operator's take, so they cannot answer differently.
+async fn accept(
+    state: &AppState,
+    tenant: &TenantId,
+    requester: Requester,
+    body: &[u8],
+) -> Result<Accepted, ApiError> {
     let asked: NewCall = serde_json::from_slice(body).map_err(|error| {
         ApiError::invalid(format!(
             "the call is {{\"to\": \"<number>\", \"destination\": {{\"voice_bot\": \"<id>\"}} or {{\"extension\": \"<number>\"}}}}; the outbound flow decides the number shown, so there is no \"from\": {error}"
@@ -254,18 +293,10 @@ async fn place(
             tenant: tenant.clone(),
             to,
             destination,
-            requested_by: originate::Requester::Token(grant.clone()),
+            requested_by: requester,
         })
         .map_err(refused)?;
-    // After the call is accepted, so a refused one is not audited as placed. A call that is placed and then
-    // cannot be audited is still placed and still recorded, so the failure is logged rather than answered.
-    if let Err(error) =
-        audit::record_token_action(&state.database, tenant, &grant, "call.originated", &subject)
-            .await
-    {
-        tracing::error!(organisation = %tenant, token = %grant.id, call_id, %error, "a call placed through the API could not be audited");
-    }
-    Ok(call_id)
+    Ok(Accepted { call_id, subject })
 }
 
 /// The destination asked for, checked against the organisation's own bots and extensions.
@@ -351,14 +382,38 @@ pub async fn placed(
         Ok(grant) => grant,
         Err(error) => return error.into_response(),
     };
-    if state
-        .originate
-        .as_ref()
-        .is_some_and(|placer| placer.in_progress(&tenant, &id))
-    {
+    read_back(
+        &state,
+        &tenant,
+        &id,
+        false,
+        calls::placed_by(&state.database, &tenant, &grant.id, &id),
+    )
+    .await
+}
+
+/// The call `id` as a program polling for it is told: `in_progress` until it is over, then its record.
+/// `found` is the lookup of the finished call, which decides whose calls the reader may see.
+async fn read_back(
+    state: &AppState,
+    tenant: &TenantId,
+    id: &str,
+    by_operator: bool,
+    found: impl std::future::Future<Output = siphon_pbx_core::Result<calls::Call>>,
+) -> Response {
+    // The in-progress answer is held to the same rule as the record: the operator's reader is told of a call
+    // an operator placed and of no other.
+    let in_progress = state.originate.as_ref().is_some_and(|placer| {
+        if by_operator {
+            placer.in_progress_for_operator(tenant, id)
+        } else {
+            placer.in_progress(tenant, id)
+        }
+    });
+    if in_progress {
         return Json(json!({ "id": id, "state": "in_progress" })).into_response();
     }
-    match calls::placed_by(&state.database, &tenant, &grant.id, &id).await {
+    match found.await {
         Ok(call) => {
             let mut body = serde_json::to_value(&call).unwrap_or_default();
             if let Some(fields) = body.as_object_mut() {
@@ -368,4 +423,67 @@ pub async fn placed(
         }
         Err(error) => ApiError::from(error).into_response(),
     }
+}
+
+/// `POST /operator/organisations/{id}/calls`: place a call for an organisation the operator names, from the
+/// console or with an operator token holding `calls:originate`. The body, the originator, the limits and the
+/// answers are the organisation route's; the audit log and the call's record name the operator token (else the
+/// operator) as the asker.
+pub async fn operator_originate(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let tenant = match organisation(&state, &id).await {
+        Ok(tenant) => tenant,
+        Err(error) => return error.into_response(),
+    };
+    let asker = operator
+        .via_token
+        .as_ref()
+        .map_or_else(|| operator.name.clone(), |token| token.name.clone());
+    match accept(&state, &tenant, Requester::Operator { name: asker }, &body).await {
+        Ok(accepted) => {
+            if let Err(error) = audit::record_action(
+                &state.database,
+                &tenant,
+                Actor::Operator(&operator),
+                "call.originated",
+                &accepted.subject,
+            )
+            .await
+            {
+                tracing::error!(organisation = %tenant, call_id = accepted.call_id, %error, "a call an operator placed could not be audited");
+            }
+            (
+                StatusCode::ACCEPTED,
+                Json(json!({ "id": accepted.call_id, "state": "in_progress" })),
+            )
+                .into_response()
+        }
+        Err(error) => error.into_response(),
+    }
+}
+
+/// `GET /operator/organisations/{id}/calls/{call_id}`: what became of a call an operator placed for the
+/// organisation, in the shape the organisation's own `GET /calls/{id}` answers. A call of another
+/// organisation, or one that was not placed by an operator, is not found.
+pub async fn operator_placed(
+    State(state): State<AppState>,
+    CurrentOperator(_operator): CurrentOperator,
+    Path((id, call_id)): Path<(String, String)>,
+) -> Response {
+    let tenant = match organisation(&state, &id).await {
+        Ok(tenant) => tenant,
+        Err(error) => return error.into_response(),
+    };
+    read_back(
+        &state,
+        &tenant,
+        &call_id,
+        true,
+        calls::placed_by_operator(&state.database, &tenant, &call_id),
+    )
+    .await
 }

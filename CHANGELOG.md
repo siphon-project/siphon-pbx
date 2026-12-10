@@ -8,6 +8,17 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **An operator token can place a call for an organisation.** A new operator scope, `calls:originate` (migration 0148,
+  contracting, as 0140 and 0145 were; it also marks a call an operator placed), implied by no other scope as
+  `calls:web` is: `POST /operator/organisations/{id}/calls` takes the body of an organisation's own `POST /api/v1/calls`,
+  checks it with the same code, is held to the organisation's limits (the count its own tokens spend) and answers
+  `202`, `403`, `404`, `429` and `503` the same way, and
+  `GET /operator/organisations/{id}/calls/{call_id}` reads back what became of a call an operator placed there, in the
+  same shape; a call of another organisation or one placed any other way is 404. The audit log names the operator
+  with the token beside it and the call's record names the token as who asked. Without it, a provisioning system
+  needed a token issued by hand in the console for every organisation before it could place one call. The token
+  page offers the scope and `docs/integrator-api.md` and the OpenAPI document describe the routes.
+
 - **A voice bot behind an internal load balancer can name its instance by IP address.** A bot has a new optional
   `instance_network`, a list of one to eight CIDRs (migration 0147, expanding), set wherever `instance_domain` is: the
   organisation's and the operator's bot routes, the operator's by-name route, `voice-bot.yaml` and the console. A

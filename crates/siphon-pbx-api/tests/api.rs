@@ -25193,7 +25193,7 @@ async fn operator_token(operator: &mut App, name: &str, scopes: &[&str]) -> (Str
 }
 
 /// Every scope an operator token can carry.
-const EVERY_OPERATOR_SCOPE: [&str; 17] = [
+const EVERY_OPERATOR_SCOPE: [&str; 18] = [
     "organisations:read",
     "organisations:write",
     "voice-bot:write",
@@ -25208,6 +25208,7 @@ const EVERY_OPERATOR_SCOPE: [&str; 17] = [
     "numbers:write",
     "flows:write",
     "calls:web",
+    "calls:originate",
     "cdrs:read",
     "prompts:read",
     "prompts:write",
@@ -26221,6 +26222,14 @@ impl siphon_pbx_core::originate::Originate for RecordingPlacer {
             .any(|request| &request.tenant == tenant && request.call_id == call_id)
     }
 
+    fn in_progress_for_operator(&self, tenant: &siphon_pbx_core::TenantId, call_id: &str) -> bool {
+        self.asked.lock().unwrap().iter().any(|request| {
+            &request.tenant == tenant
+                && request.call_id == call_id
+                && request.requested_by.is_operator()
+        })
+    }
+
     fn calls_in_progress(&self, tenant: &siphon_pbx_core::TenantId) -> usize {
         self.asked
             .lock()
@@ -26712,6 +26721,7 @@ async fn a_token_reads_back_only_the_calls_it_placed_and_the_history_says_which_
             token: request.requested_by.token().map(|grant| grant.id.clone()),
             token_name: request.requested_by.name(),
             trunk: Some(trunk_id.clone()),
+            placed_by_operator: false,
         },
     )
     .await
@@ -26756,6 +26766,493 @@ async fn a_token_reads_back_only_the_calls_it_placed_and_the_history_says_which_
     assert_eq!(listed["api_token"]["name"], "Backend");
     assert_eq!(listed["trunk_name"], "Carrier");
     test.finish().await.expect("cleanup");
+}
+
+// ── calls an operator places ─────────────────────────────────────────────────────────────────────────────
+
+mod operator_placed_calls {
+    use super::*;
+    use siphon_pbx_core::originate::Refusal;
+
+    const NOBODY: &str = "00000000-0000-4000-8000-000000000001";
+
+    struct World {
+        test: TestDatabase,
+        operator: App,
+        office: App,
+        other: App,
+        office_id: String,
+        other_id: String,
+        placer: Arc<RecordingPlacer>,
+        bot: String,
+        /// An operator token holding only `calls:originate`.
+        token: String,
+    }
+
+    async fn world() -> World {
+        let test = TestDatabase::migrated().await.expect("test database");
+        let (operator, office) = onboard(&test).await;
+        let mut operator = operator;
+        let (other, other_id) =
+            onboard_other(&mut operator, "other.test", "other@example.com").await;
+        let office_id = organisation_id(&mut operator, "office.test").await;
+        let placer = Arc::new(RecordingPlacer::default());
+        let mut office = office.placing_calls(Arc::clone(&placer));
+        let operator = operator.placing_calls(Arc::clone(&placer));
+        let bot = a_voice_bot(&mut office, "Assistant").await;
+        let mut operator = operator;
+        let (token, _) = operator_token(&mut operator, "Placer", &["calls:originate"]).await;
+        World {
+            test,
+            operator,
+            office,
+            other,
+            office_id,
+            other_id,
+            placer,
+            bot,
+            token,
+        }
+    }
+
+    fn calls_path(organisation: &str) -> String {
+        format!("/api/v1/operator/organisations/{organisation}/calls")
+    }
+
+    fn body(bot: &str) -> Value {
+        json!({ "to": "+15550100", "destination": { "voice_bot": bot, "instructions": "Confirm the delivery." } })
+    }
+
+    /// The call ends: the live adapter writes its record, marked as an operator's, the way it does.
+    async fn record_as_the_adapter_does(world: &World, call_id: &str, marked_as_operator: bool) {
+        let request = world.placer.asked().remove(0);
+        let now = jiff::Timestamp::now();
+        siphon_pbx_core::calls::record_originated(
+            &world.test.database,
+            &siphon_pbx_core::instances::NodeId::default(),
+            &siphon_pbx_core::calls::CallRecord {
+                details: Default::default(),
+                tenant: request.tenant.clone(),
+                sip_call_id: format!("placed-{call_id}@siphon"),
+                dialled_number: "+15550100".to_owned(),
+                caller_number: String::new(),
+                caller_name: String::new(),
+                caller_extension: None,
+                flow_id: None,
+                flow_version: 0,
+                started_at: now,
+                ended_at: now,
+                final_code: Some(486),
+                outcome: siphon_pbx_flow::executor::Outcome::Relayed {
+                    number: "+15550100".to_owned(),
+                    code: 486,
+                },
+                trace: Vec::new(),
+                legs: Vec::new(),
+            },
+            &siphon_pbx_core::calls::Origination {
+                id: call_id.to_owned(),
+                token: request.requested_by.token().map(|grant| grant.id.clone()),
+                token_name: request.requested_by.name(),
+                trunk: None,
+                placed_by_operator: marked_as_operator && request.requested_by.is_operator(),
+            },
+        )
+        .await
+        .expect("recorded");
+        world.placer.asked.lock().unwrap().clear();
+    }
+
+    #[tokio::test]
+    async fn an_operator_token_with_calls_originate_places_a_call_for_an_organisation_and_one_without_it_cannot()
+     {
+        let mut world = world().await;
+        let path = calls_path(&world.office_id);
+        let without: Vec<&str> = EVERY_OPERATOR_SCOPE
+            .into_iter()
+            .filter(|scope| *scope != "calls:originate")
+            .collect();
+        let (others, _) = operator_token(&mut world.operator, "Everything else", &without).await;
+
+        // The refusal: every other scope together does not place a call, and nothing was placed.
+        let refused = world
+            .operator
+            .as_a_program("POST", &path, &others, Some(body(&world.bot)))
+            .await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+        assert_eq!(refused.body["error"]["code"], "missing_scope");
+        assert!(world.placer.asked().is_empty());
+
+        // The positive control: the same request with the scope is accepted and handed to the placer.
+        let placed = world
+            .operator
+            .as_a_program("POST", &path, &world.token, Some(body(&world.bot)))
+            .await;
+        assert_eq!(placed.status, StatusCode::ACCEPTED, "{}", placed.body);
+        assert_eq!(placed.body["state"], "in_progress");
+        let call_id = placed.body["id"].as_str().expect("id").to_owned();
+        assert!(siphon_pbx_core::is_uuid(&call_id), "{call_id}");
+        let asked = world.placer.asked();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].call_id, call_id);
+        assert_eq!(asked[0].tenant.as_str(), world.office_id);
+        assert_eq!(asked[0].to, "+15550100");
+        assert!(asked[0].requested_by.is_operator());
+        assert_eq!(asked[0].requested_by.name(), "Placer");
+        assert_eq!(
+            asked[0].destination,
+            siphon_pbx_core::originate::Destination::VoiceBot {
+                bot: siphon_pbx_core::VoiceBotId::new(&world.bot),
+                instructions: "Confirm the delivery.".to_owned(),
+            }
+        );
+
+        // Audited in the organisation's own log as the operator, with the token that asked.
+        let log = world.office.get("/api/v1/audit?limit=1").await;
+        assert_eq!(log.body[0]["action"], "call.originated", "{}", log.body);
+        assert_eq!(log.body[0]["actor_kind"], "operator");
+        assert_eq!(log.body[0]["actor"], "Robin Hale");
+        assert_eq!(log.body[0]["token"], "Placer");
+        world.test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn the_console_places_a_call_for_an_organisation_as_the_operator() {
+        let mut world = world().await;
+        let placed = world
+            .operator
+            .json("POST", &calls_path(&world.office_id), body(&world.bot))
+            .await;
+        assert_eq!(placed.status, StatusCode::ACCEPTED, "{}", placed.body);
+        assert_eq!(world.placer.asked()[0].requested_by.name(), "Robin Hale");
+        world.test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn the_operator_route_takes_the_organisation_routes_body_and_gives_its_answers() {
+        let mut world = world().await;
+        let path = calls_path(&world.office_id);
+        let org_token = token_with(&mut world.office, "Backend", json!(["calls:originate"])).await;
+        let their_bot = a_voice_bot(&mut world.other, "Theirs").await;
+        let extension = json!({ "to": "+15550100", "destination": { "extension": "201" } });
+        let cases = [
+            // The control: both accept a bot and an extension of the organisation.
+            (body(&world.bot), StatusCode::ACCEPTED, None),
+            (extension, StatusCode::ACCEPTED, None),
+            // The refusals, answered alike.
+            (
+                json!({ "to": "+15550100", "destination": { "voice_bot": their_bot } }),
+                StatusCode::NOT_FOUND,
+                Some("not_found"),
+            ),
+            (
+                json!({ "to": "+15550100", "from": "+15550101", "destination": { "voice_bot": world.bot } }),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Some("invalid"),
+            ),
+            (
+                json!({ "to": "not a number", "destination": { "voice_bot": world.bot } }),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Some("invalid"),
+            ),
+            (
+                json!({ "to": "+15550100", "destination": { "extension": "201", "instructions": "x" } }),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Some("invalid"),
+            ),
+        ];
+        for (request, status, code) in cases {
+            let by_organisation = world
+                .office
+                .as_a_backend(
+                    "POST",
+                    "/api/v1/calls",
+                    Some(&org_token),
+                    Some(request.clone()),
+                )
+                .await;
+            let by_operator = world
+                .operator
+                .as_a_program("POST", &path, &world.token, Some(request.clone()))
+                .await;
+            assert_eq!(
+                by_organisation.status, status,
+                "{request}: {}",
+                by_organisation.body
+            );
+            assert_eq!(
+                by_operator.status, status,
+                "{request}: {}",
+                by_operator.body
+            );
+            if let Some(code) = code {
+                assert_eq!(by_operator.body["error"]["code"], code, "{request}");
+                assert_eq!(
+                    by_operator.body["error"]["message"], by_organisation.body["error"]["message"],
+                    "{request}: one validation, one message"
+                );
+            }
+        }
+        assert_eq!(world.placer.asked().len(), 4, "two each, and nothing else");
+        world.test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn the_operator_route_is_held_to_the_organisations_limits_and_answers_as_the_organisation_route_does()
+     {
+        let mut world = world().await;
+        let path = calls_path(&world.office_id);
+        let org_token = token_with(&mut world.office, "Backend", json!(["calls:originate"])).await;
+        for (refusal, status, code, retry_after) in [
+            (
+                Refusal::AtCapacity { limit: 5 },
+                StatusCode::TOO_MANY_REQUESTS,
+                "at_capacity",
+                Some("1"),
+            ),
+            (
+                Refusal::TooManyRequests {
+                    limit: 20,
+                    retry_after: std::time::Duration::from_millis(41_500),
+                },
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                Some("42"),
+            ),
+            (
+                Refusal::NotConnected,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "not_connected",
+                None,
+            ),
+        ] {
+            // The one placer holds the organisation's count, whichever route asked: it refuses both alike.
+            *world.placer.refusal.lock().unwrap() = Some(refusal);
+            let by_operator = world
+                .operator
+                .as_a_program("POST", &path, &world.token, Some(body(&world.bot)))
+                .await;
+            let by_organisation = world
+                .office
+                .as_a_backend(
+                    "POST",
+                    "/api/v1/calls",
+                    Some(&org_token),
+                    Some(body(&world.bot)),
+                )
+                .await;
+            for reply in [&by_operator, &by_organisation] {
+                assert_eq!(reply.status, status, "{refusal:?}: {}", reply.body);
+                assert_eq!(reply.body["error"]["code"], code);
+                assert_eq!(
+                    reply
+                        .headers
+                        .get(header::RETRY_AFTER)
+                        .map(|value| value.to_str().unwrap()),
+                    retry_after
+                );
+            }
+        }
+        // A refused call is not audited as placed; with the placer taking calls again, one is.
+        let log = world.office.get("/api/v1/audit?limit=1").await;
+        assert_ne!(log.body[0]["action"], "call.originated", "{}", log.body);
+        *world.placer.refusal.lock().unwrap() = None;
+        let placed = world
+            .operator
+            .as_a_program("POST", &path, &world.token, Some(body(&world.bot)))
+            .await;
+        assert_eq!(placed.status, StatusCode::ACCEPTED, "{}", placed.body);
+
+        // A server that takes no calls says so.
+        let mut without = world.operator.not_placing_calls();
+        let unavailable = without
+            .as_a_program("POST", &path, &world.token, Some(body(&world.bot)))
+            .await;
+        assert_eq!(
+            unavailable.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{}",
+            unavailable.body
+        );
+        world.test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn an_organisation_that_does_not_exist_is_not_found_on_both_routes_and_an_existing_one_is_not()
+     {
+        let mut world = world().await;
+        let missing = world
+            .operator
+            .as_a_program(
+                "POST",
+                &calls_path(NOBODY),
+                &world.token,
+                Some(body(&world.bot)),
+            )
+            .await;
+        assert_eq!(missing.status, StatusCode::NOT_FOUND, "{}", missing.body);
+        assert!(world.placer.asked().is_empty());
+        let missing_read = world
+            .operator
+            .as_a_program(
+                "GET",
+                &format!("{}/{NOBODY}", calls_path(NOBODY)),
+                &world.token,
+                None,
+            )
+            .await;
+        assert_eq!(
+            missing_read.status,
+            StatusCode::NOT_FOUND,
+            "{}",
+            missing_read.body
+        );
+        // The positive control: the organisation that exists is placed for, with the same token and body.
+        let placed = world
+            .operator
+            .as_a_program(
+                "POST",
+                &calls_path(&world.office_id),
+                &world.token,
+                Some(body(&world.bot)),
+            )
+            .await;
+        assert_eq!(placed.status, StatusCode::ACCEPTED, "{}", placed.body);
+        world.test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn an_operator_reads_back_a_call_it_placed_and_not_another_organisations_or_one_a_token_placed()
+     {
+        let mut world = world().await;
+        let (reader, _) =
+            operator_token(&mut world.operator, "Reader", &["organisations:read"]).await;
+        let path = calls_path(&world.office_id);
+        let placed = world
+            .operator
+            .as_a_program("POST", &path, &world.token, Some(body(&world.bot)))
+            .await;
+        assert_eq!(placed.status, StatusCode::ACCEPTED, "{}", placed.body);
+        let call_id = placed.body["id"].as_str().expect("id").to_owned();
+        let read_path = format!("{path}/{call_id}");
+
+        // While the placer says it is in progress, that is the answer.
+        let polled = world
+            .operator
+            .as_a_program("GET", &read_path, &world.token, None)
+            .await;
+        assert_eq!(polled.status, StatusCode::OK, "{}", polled.body);
+        assert_eq!(polled.body["state"], "in_progress");
+        assert_eq!(polled.body["id"], call_id);
+
+        record_as_the_adapter_does(&world, &call_id, true).await;
+        let ended = world
+            .operator
+            .as_a_program("GET", &read_path, &world.token, None)
+            .await;
+        assert_eq!(ended.status, StatusCode::OK, "{}", ended.body);
+        assert_eq!(ended.body["state"], "ended");
+        assert_eq!(ended.body["id"], call_id);
+        assert_eq!(ended.body["final_code"], 486);
+        assert_eq!(ended.body["origin"], "api");
+        assert_eq!(ended.body["api_token"]["name"], "Placer");
+        // The console reads it back too.
+        let from_console = world.operator.get(&read_path).await;
+        assert_eq!(from_console.status, StatusCode::OK, "{}", from_console.body);
+
+        // Another scope does not read it, and the control above is the same path with the scope.
+        let refused = world
+            .operator
+            .as_a_program("GET", &read_path, &reader, None)
+            .await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+        assert_eq!(refused.body["error"]["code"], "missing_scope");
+
+        // Under another organisation the same id is no call of its own.
+        let elsewhere = world
+            .operator
+            .as_a_program(
+                "GET",
+                &format!("{}/{call_id}", calls_path(&world.other_id)),
+                &world.token,
+                None,
+            )
+            .await;
+        assert_eq!(
+            elsewhere.status,
+            StatusCode::NOT_FOUND,
+            "{}",
+            elsewhere.body
+        );
+
+        // A call one of the organisation's own tokens placed is not one an operator placed.
+        let org_token = token_with(&mut world.office, "Backend", json!(["calls:originate"])).await;
+        let by_token = world
+            .office
+            .as_a_backend(
+                "POST",
+                "/api/v1/calls",
+                Some(&org_token),
+                Some(body(&world.bot)),
+            )
+            .await;
+        assert_eq!(by_token.status, StatusCode::ACCEPTED, "{}", by_token.body);
+        let token_call = by_token.body["id"].as_str().expect("id").to_owned();
+        // While it is in progress too: the operator's reader is not told of it (the control, an operator-placed
+        // call in progress, was answered `in_progress` above), and the organisation's own token is.
+        let in_flight = world
+            .operator
+            .as_a_program("GET", &format!("{path}/{token_call}"), &world.token, None)
+            .await;
+        assert_eq!(
+            in_flight.status,
+            StatusCode::NOT_FOUND,
+            "{}",
+            in_flight.body
+        );
+        let own_in_flight = world
+            .office
+            .as_a_backend(
+                "GET",
+                &format!("/api/v1/calls/{token_call}"),
+                Some(&org_token),
+                None,
+            )
+            .await;
+        assert_eq!(
+            own_in_flight.body["state"], "in_progress",
+            "{}",
+            own_in_flight.body
+        );
+        record_as_the_adapter_does(&world, &token_call, true).await;
+        let theirs = world
+            .operator
+            .as_a_program("GET", &format!("{path}/{token_call}"), &world.token, None)
+            .await;
+        assert_eq!(theirs.status, StatusCode::NOT_FOUND, "{}", theirs.body);
+        // And the organisation's token does not read the operator's.
+        let crossed = world
+            .office
+            .as_a_backend(
+                "GET",
+                &format!("/api/v1/calls/{call_id}"),
+                Some(&org_token),
+                None,
+            )
+            .await;
+        assert_eq!(crossed.status, StatusCode::NOT_FOUND, "{}", crossed.body);
+        let own = world
+            .office
+            .as_a_backend(
+                "GET",
+                &format!("/api/v1/calls/{token_call}"),
+                Some(&org_token),
+                None,
+            )
+            .await;
+        assert_eq!(own.status, StatusCode::OK, "{}", own.body);
+        world.test.finish().await.expect("cleanup");
+    }
 }
 
 // ── disabling and deleting an organisation ───────────────────────────────────────────────────────────
@@ -41374,6 +41871,28 @@ async fn every_answer_of_an_operator_route_fits_the_schema_the_document_gives_it
         "GET",
         &format!("{by_id}/web-calls/{{call_id}}"),
         &[("id", &id), ("call_id", &web_call)],
+        None,
+        200,
+    )
+    .await;
+    // A placed call, on a server whose placer takes it: the 202, and what is read back while it is up.
+    let mut placing = operator.placing_calls(Arc::new(RecordingPlacer::default()));
+    let placed = api
+        .call(
+            &mut placing,
+            "POST",
+            &format!("{by_id}/calls"),
+            &me,
+            Some(json!({ "to": "+15550100", "destination": { "extension": "201" } })),
+            202,
+        )
+        .await;
+    let placed_call = placed.body["id"].as_str().expect("id").to_owned();
+    api.call(
+        &mut placing,
+        "GET",
+        &format!("{by_id}/calls/{{call_id}}"),
+        &[("id", &id), ("call_id", &placed_call)],
         None,
         200,
     )

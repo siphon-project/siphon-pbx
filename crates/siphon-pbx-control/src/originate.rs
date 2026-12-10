@@ -434,7 +434,8 @@ impl OriginateSlot {
 pub struct Originator {
     context: Arc<Context>,
     limits: Arc<Limits>,
-    in_progress: Arc<Mutex<HashMap<String, TenantId>>>,
+    /// Each call being driven: its organisation, and whether an operator asked for it.
+    in_progress: Arc<Mutex<HashMap<String, (TenantId, bool)>>>,
 }
 
 /// What a placed call's driver needs.
@@ -517,7 +518,10 @@ impl Originate for Originator {
         self.in_progress
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(request.call_id.clone(), request.tenant.clone());
+            .insert(
+                request.call_id.clone(),
+                (request.tenant.clone(), request.requested_by.is_operator()),
+            );
         let context = Arc::clone(&self.context);
         let in_progress = Arc::clone(&self.in_progress);
         tokio::spawn(async move {
@@ -536,7 +540,15 @@ impl Originate for Originator {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(call_id)
-            .is_some_and(|owner| owner == tenant)
+            .is_some_and(|(owner, _)| owner == tenant)
+    }
+
+    fn in_progress_for_operator(&self, tenant: &TenantId, call_id: &str) -> bool {
+        self.in_progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(call_id)
+            .is_some_and(|(owner, by_operator)| owner == tenant && *by_operator)
     }
 
     fn calls_in_progress(&self, tenant: &TenantId) -> usize {
@@ -544,7 +556,7 @@ impl Originate for Originator {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .values()
-            .filter(|owner| *owner == tenant)
+            .filter(|(owner, _)| owner == tenant)
             .count()
     }
 }
@@ -656,6 +668,10 @@ async fn drive(request: Request, context: &Context, permit: Permit) {
         Requester::Token(grant) => format!(
             "placed because the API token \u{201c}{}\u{201d} asked for a call to {}",
             grant.name, request.to
+        ),
+        Requester::Operator { name } => format!(
+            "placed because the operator {name} asked for a call to {}",
+            request.to
         ),
         // The record names the call that asked, so the two are read together.
         Requester::VoiceBot { sip_call_id, .. } => format!(
@@ -1655,6 +1671,7 @@ impl Run<'_> {
                 .map(|grant| grant.id.clone()),
             token_name: self.request.requested_by.name(),
             trunk: self.trunk.as_ref().map(|trunk| trunk.as_str().to_owned()),
+            placed_by_operator: self.request.requested_by.is_operator(),
         };
         if let Err(error) = services
             .history

@@ -1310,6 +1310,7 @@ export type OperatorTokenScope =
   | "numbers:write"
   | "flows:write"
   | "calls:web"
+  | "calls:originate"
   | "cdrs:read"
   | "prompts:read"
   | "prompts:write";
