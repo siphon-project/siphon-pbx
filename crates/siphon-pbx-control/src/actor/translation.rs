@@ -717,9 +717,6 @@ impl Calling<'_> {
         if !self.bridged || self.awaiting_the_bridge {
             return refused(TranslationRefusal::NotConnected);
         }
-        if self.bot_attached || self.consult.is_some() {
-            return refused(TranslationRefusal::NotTwoParty);
-        }
         if self
             .media
             .translation

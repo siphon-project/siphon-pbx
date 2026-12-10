@@ -35613,12 +35613,6 @@ async fn every_refusal_of_a_translation_switch_has_its_status_and_code_and_leave
             "not_connected",
         ),
         (
-            "not-two-party",
-            Refused(Refusal::NotTwoParty),
-            StatusCode::CONFLICT,
-            "not_two_party",
-        ),
-        (
             "already-on",
             Refused(Refusal::AlreadyOn),
             StatusCode::CONFLICT,

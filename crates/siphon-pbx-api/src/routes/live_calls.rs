@@ -316,7 +316,6 @@ impl Translating {
 pub(crate) fn refusal_status(refusal: &TranslationRefusal) -> StatusCode {
     match refusal {
         TranslationRefusal::NotConnected
-        | TranslationRefusal::NotTwoParty
         | TranslationRefusal::AlreadyOn
         | TranslationRefusal::AlreadyOff
         | TranslationRefusal::LimitReached(_)
@@ -331,7 +330,6 @@ pub(crate) fn refusal_status(refusal: &TranslationRefusal) -> StatusCode {
 fn refusal_code(refusal: &TranslationRefusal) -> &'static str {
     match refusal {
         TranslationRefusal::NotConnected => "not_connected",
-        TranslationRefusal::NotTwoParty => "not_two_party",
         TranslationRefusal::AlreadyOn => "already_translating",
         TranslationRefusal::AlreadyOff => "not_translating",
         TranslationRefusal::LimitReached(_) => "translation_limit_reached",
