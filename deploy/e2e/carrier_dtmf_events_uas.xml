@@ -1,0 +1,160 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  A carrier taking a call out for a caller the flow had already answered, whose telephone-event number is 101,
+  and which sends a keypress once it is bridged onto that caller.
+
+    recv INVITE (offerless) -> 180 -> 200 (PCMU, telephone-event 101) -> recv ACK (the engine's answer)
+         -> recv re-INVITE (the bridge) -> 200 -> recv ACK
+         -> menu_digit_one.pcap: audio, then digit 1 as telephone-event on 101
+         -> recv BYE -> 200
+
+  Same ladder as carrier_answers_bridged_uas.xml, which has no telephone-event, and the one the payload-type
+  step needs this carrier for: it answers on 101 while the caller on the other side of the bridge chose 96
+  (invite_dtmf_events_uac.xml), so each leg of the bridge has a number of its own (RFC 3264 section 8.3.2).
+  The engine's answer to this leg and the bridge's re-offer must name 101, and not the caller's 96: the
+  checks below fail this run when either does not, which is the other half of the caller's own.
+
+  The carrier's keypress (digit 1) is what the caller is sent on 96; the caller's (digit 5) is what this
+  carrier is sent on 101. The two digits differ so a capture can tell which party sent which.
+-->
+<scenario name="Carrier answers on telephone-event 101, is bridged onto a caller on 96, and talks">
+
+  <recv request="INVITE" timeout="60000">
+    <action>
+      <!-- Offerless, which is what says the leg was placed as a call of its own and answered on the
+           engine. An INVITE with an `m=` line here would mean the dial was placed the connecting way,
+           which cannot serve a caller the flow has already answered — so the check is inverted. -->
+      <ereg regexp="m=audio" search_in="msg" check_it_inverse="true" assign_to="offerless" />
+      <log message="a call out arrived as a call of its own, offerless: [$offerless]" />
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 100 Trying
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 180 Ringing
+[last_Via:]
+[last_From:]
+[last_To:];tag=carrier[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:carrier@[local_ip]:[local_port];transport=[transport]>
+Content-Length: 0
+
+]]>
+  </send>
+
+  <!-- Short: a carrier that rings for a while is covered elsewhere, and the caller here is streaming its
+       own audio into a copy that only becomes a conversation once this leg answers. -->
+  <pause milliseconds="300" />
+
+  <send retrans="500">
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:];tag=carrier[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:carrier@[local_ip]:[local_port];transport=[transport]>
+User-Agent: siphon-pbx-e2e-carrier
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=carrier 7261 7261 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0 101
+a=rtpmap:0 PCMU/8000
+a=rtpmap:101 telephone-event/8000
+a=fmtp:101 0-16
+]]>
+  </send>
+
+  <!-- The answer rides the ACK, which is what says this leg was anchored on the engine rather than
+       answered by whoever placed it. -->
+  <recv request="ACK" rtd="true">
+    <action>
+      <ereg regexp="m=audio" search_in="body" check_it="true" assign_to="answer_on_ack" />
+      <ereg regexp="a=rtpmap:101 telephone-event/8000" search_in="body" check_it="true" assign_to="ack_on_101" />
+      <log message="the answer rode the ACK, anchored on the engine: [$answer_on_ack]" />
+    </action>
+  </recv>
+
+  <!-- The bridge, re-pointing this leg at the caller. The one message `carrier_uas.xml` has no recv for. -->
+  <recv request="INVITE" timeout="30000">
+    <action>
+      <ereg regexp="m=audio" search_in="body" check_it="true" assign_to="bridged" />
+      <ereg regexp="a=rtpmap:101 telephone-event/8000" search_in="body" check_it="true" assign_to="bridged_on_101" />
+      <ereg regexp="a=rtpmap:96 " search_in="body" check_it_inverse="true" assign_to="bridged_on_96" />
+      <log message="the bridge re-offered this leg onto the caller: [$bridged]" />
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:carrier@[local_ip]:[local_port];transport=[transport]>
+User-Agent: siphon-pbx-e2e-carrier
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=carrier 7261 7262 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0 101
+a=rtpmap:0 PCMU/8000
+a=rtpmap:101 telephone-event/8000
+a=fmtp:101 0-16
+]]>
+  </send>
+
+  <recv request="ACK" rtd="true" />
+
+  <!-- The carrier talks, now that there is a conversation for it to be half of. -->
+  <nop><action><exec play_pcap_audio="/scenarios/menu_digit_one.pcap" /></action></nop>
+
+  <recv request="BYE" timeout="30000" />
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+
+</scenario>

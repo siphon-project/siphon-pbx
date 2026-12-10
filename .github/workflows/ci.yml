@@ -146,6 +146,16 @@ jobs:
             sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ffmpeg
           fi
           ffmpeg -version | sed -n 1p
+      # The payload-type step reads a capture of the call's media with Wireshark, an independent decoder, and
+      # the helper's unit tests decode their own fixtures with it. Installed only when not already runnable.
+      - name: tshark
+        run: |
+          if ! tshark --version >/dev/null 2>&1; then
+            echo 'wireshark-common wireshark-common/install-setuid boolean false' | sudo -n debconf-set-selections
+            sudo -n apt-get update
+            sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends tshark
+          fi
+          tshark --version | sed -n 1p
       - run: python3 -m unittest discover -s deploy/e2e -p 'test_*.py' --verbose
 
   clippy:
@@ -481,6 +491,16 @@ jobs:
             sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ffmpeg
           fi
           ffmpeg -version | sed -n 1p
+      # The payload-type step reads a capture of the call's media with Wireshark, an independent decoder, and
+      # the helper's unit tests decode their own fixtures with it. Installed only when not already runnable.
+      - name: tshark
+        run: |
+          if ! tshark --version >/dev/null 2>&1; then
+            echo 'wireshark-common wireshark-common/install-setuid boolean false' | sudo -n debconf-set-selections
+            sudo -n apt-get update
+            sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends tshark
+          fi
+          tshark --version | sed -n 1p
       # Each part is its own project: the parts share a runner's Docker and run side by side.
       - run: deploy/e2e/telephony.sh
         env:
@@ -723,6 +743,16 @@ jobs:
             sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ffmpeg
           fi
           ffmpeg -version | sed -n 1p
+      # The payload-type step reads a capture of the call's media with Wireshark, an independent decoder, and
+      # the helper's unit tests decode their own fixtures with it. Installed only when not already runnable.
+      - name: tshark
+        run: |
+          if ! tshark --version >/dev/null 2>&1; then
+            echo 'wireshark-common wireshark-common/install-setuid boolean false' | sudo -n debconf-set-selections
+            sudo -n apt-get update
+            sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends tshark
+          fi
+          tshark --version | sed -n 1p
       - run: deploy/e2e/telephony.sh
         env:
           SIPHON_PBX_E2E_PREBUILT_IMAGE: siphon-pbx:ci-${{ github.run_id }}-${{ github.run_attempt }}
