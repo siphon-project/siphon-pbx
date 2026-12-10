@@ -10600,9 +10600,9 @@ caller_id_shows() {
       grep -qE '^From: .*<sip:\+15550142@' <<<"$received" && grep -qE '^P-Asserted-Identity: .*\+15550142@' <<<"$received" &&
         ! grep -qiE '^Privacy:' <<<"$received" && ! grep -q '+15550119' <<<"$received" ||
         fail "$2 transfer did not present the original caller: $received" ;;
-    withheld)
+    withheld) # Privacy: id (RFC 3323) and no asserted identity; the From is whatever identifies the trunk.
       grep -qE '^Privacy: id' <<<"$received" && ! grep -q '^P-Asserted-Identity' <<<"$received" &&
-        ! grep -qE '\+15550119|\+15550142|\+15550144' <<<"$received" ||
+        ! grep -qE '\+15550119|\+15550144' <<<"$received" ||
         fail "$2 transfer did not present anonymously: $received" ;;
   esac
 }

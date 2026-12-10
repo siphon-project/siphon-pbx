@@ -306,7 +306,7 @@ Scope `organisations:read`. The organisation's transfer settings:
 - `caller_id` (optional): the caller ID the party rung sees, for a destination that is a number reached `cold` or
   `warm` (a warm transfer's consult call). `{"kind": "caller"}` is the original caller's number (a caller who
   withheld theirs stays withheld), `{"kind": "number", "number": "+15550100"}` is one of the organisation's own
-  numbers, and `{"kind": "withheld"}` presents as anonymous (`Privacy: id`, RFC 3323). Left out, the organisation's
+  numbers, and `{"kind": "withheld"}` presents as anonymous (`Privacy: id`, RFC 3323, with no asserted identity; the `From` is the trunk's own identity, as for any withheld call out). Left out, the organisation's
   outbound flow decides, as it always did. It rides on the same identity a call out has (`From`,
   `P-Asserted-Identity`), and a trunk whose carrier will not present a number it did not assign may still
   override it. **A `refer` is placed by the caller's own side, so the PBX cannot choose what it presents:** the
