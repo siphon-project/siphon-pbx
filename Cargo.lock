@@ -1651,7 +1651,7 @@ dependencies = [
 
 [[package]]
 name = "siphon-pbx"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "axum",
  "jiff",
@@ -1666,7 +1666,7 @@ dependencies = [
 
 [[package]]
 name = "siphon-pbx-api"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "axum",
  "jiff",
@@ -1684,7 +1684,7 @@ dependencies = [
 
 [[package]]
 name = "siphon-pbx-control"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "jiff",
  "serde_json",
@@ -1698,7 +1698,7 @@ dependencies = [
 
 [[package]]
 name = "siphon-pbx-core"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "hickory-resolver",
  "http-body-util",
@@ -1727,7 +1727,7 @@ dependencies = [
 
 [[package]]
 name = "siphon-pbx-flow"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "jiff",
  "serde",

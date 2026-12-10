@@ -106,7 +106,7 @@ What else is in it:
 
 ## Status
 
-Released (1.0.10). siphon-pbx runs a production office PBX, and the stack these docs describe is the one
+Released (1.0.11). siphon-pbx runs a production office PBX, and the stack these docs describe is the one
 that runs it. Flows, the simulator, extensions, trunks, queues, voicemail, recordings, multi-tenancy,
 sign-in, the API and the upgrade path are what the project is held to: each has tests, and the
 telephony features are checked with SIPp against the real compose stack.
