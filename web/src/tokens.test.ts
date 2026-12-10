@@ -12,6 +12,8 @@ describe("TOKEN_SCOPES", () => {
       "cdrs:read",
       "prompts:read",
       "prompts:write",
+      "transfers:read",
+      "transfers:write",
     ]);
     expect(TOKEN_SCOPES.map((each) => scopeSummary(each.scope))).toEqual([
       "reads flows",
@@ -22,6 +24,8 @@ describe("TOKEN_SCOPES", () => {
       "pulls call detail records",
       "reads prompts",
       "uploads and deletes prompts",
+      "reads transfer destinations",
+      "sets transfer destinations",
     ]);
   });
 });

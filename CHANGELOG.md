@@ -26,6 +26,13 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **An organisation API token can read and set the transfer settings.** Two new scopes, `transfers:read` and
+  `transfers:write` (migration 0152, contracting, as 0145 was), open `GET` and `PUT /api/v1/settings/transfer-destinations`
+  at the organisation's own hostname, so an integrator can set destinations, including each one's `caller_id`, without
+  an operator token. It is the console's write and its checks, one code path: the organisation's own numbers only,
+  the refer and internal refusals, the same 409 and 422. The change is in the audit log as the issuing account with the
+  token beside it. The console session works as before; the token pages offer the scopes, and the OpenAPI document and
+  `docs/integrator-api.md` describe them.
 - **A call record names the caller ID each leg presented.** A leg that dialled a number (a carrier dial, a cold
   transfer, a warm transfer's consult) carries `presented_caller` in the CDR (the number it asserted, or
   `withheld`), added within version 1 and absent when none was presented (migration 0151, expanding).

@@ -16583,6 +16583,10 @@ fn token_route(method: &str, path: &str) -> bool {
     if path.starts_with("/api/v1/prompts") {
         return false;
     }
+    // And the transfer settings, the integrations section's own, which a token with a transfer scope reaches.
+    if path == "/api/v1/settings/transfer-destinations" {
+        return false;
+    }
     siphon_pbx_api::ORGANISATION_TOKEN_ROUTES
         .iter()
         .any(|route| {
@@ -42494,7 +42498,7 @@ async fn every_operation_of_the_document_is_a_route_the_router_serves_with_that_
         );
         organisation_walked += 1;
     }
-    assert_eq!(organisation_walked, 11);
+    assert_eq!(organisation_walked, 13);
     // The positive control: a method the router does not serve on a documented path is not a route.
     let absent = operator
         .as_a_program("PATCH", "/api/v1/operator/organisations", &token, None)
@@ -42873,6 +42877,8 @@ async fn an_organisation_token_route_needs_exactly_the_scope_its_table_row_names
         "cdrs:read",
         "prompts:read",
         "prompts:write",
+        "transfers:read",
+        "transfers:write",
     ];
     let body = json!({ "to": "+15550100", "destination": { "voice_bot": bot } });
 
@@ -48429,5 +48435,253 @@ async fn a_connect_by_address_inside_the_bots_instance_network_is_accepted_by_re
             }
         }
     }
+    test.finish().await.expect("cleanup");
+}
+
+// ── transfer settings with an organisation API token ─────────────────────────────────────────────────
+
+/// A transfer destination to a number, presenting `caller_id` when it is not null.
+fn number_destination(caller_id: Value) -> Value {
+    let mut destination = json!({ "name": "sales", "description": "Buying something new",
+        "target": { "number": "+15550188" }, "modes": ["cold", "warm"] });
+    if !caller_id.is_null() {
+        destination["caller_id"] = caller_id;
+    }
+    transfer_settings(json!([destination]), false)
+}
+
+#[tokio::test]
+async fn a_token_with_the_transfer_scopes_writes_and_reads_back_a_destination_with_its_caller_id() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let path = "/api/v1/settings/transfer-destinations";
+    let token = token_with(
+        &mut office,
+        "Provisioning",
+        json!(["transfers:read", "transfers:write"]),
+    )
+    .await;
+    let caller_id = json!({ "kind": "number", "number": "+15550100" });
+
+    let empty = office.as_a_backend("GET", path, Some(&token), None).await;
+    assert_eq!(empty.status, StatusCode::OK, "{}", empty.body);
+    assert_eq!(empty.body["destinations"], json!([]));
+    let written = office
+        .as_a_backend(
+            "PUT",
+            path,
+            Some(&token),
+            Some(number_destination(caller_id.clone())),
+        )
+        .await;
+    assert_eq!(written.status, StatusCode::OK, "{}", written.body);
+    assert_eq!(written.body["destinations"][0]["caller_id"], caller_id);
+    let read = office.as_a_backend("GET", path, Some(&token), None).await;
+    assert_eq!(read.body, written.body);
+    // The console's own session sees what the token wrote, and still writes as before.
+    assert_eq!(office.get(path).await.body, written.body);
+    let by_session = office
+        .json(
+            "PUT",
+            path,
+            number_destination(json!({ "kind": "withheld" })),
+        )
+        .await;
+    assert_eq!(by_session.status, StatusCode::OK, "{}", by_session.body);
+    assert_eq!(
+        office
+            .as_a_backend("GET", path, Some(&token), None)
+            .await
+            .body["destinations"][0]["caller_id"],
+        json!({ "kind": "withheld" })
+    );
+    // The token's write is in the audit log as the token.
+    office
+        .as_a_backend(
+            "PUT",
+            path,
+            Some(&token),
+            Some(number_destination(Value::Null)),
+        )
+        .await;
+    let log = office.get("/api/v1/audit?limit=1").await;
+    assert_eq!(
+        (
+            log.body[0]["action"].as_str(),
+            log.body[0]["token"].as_str()
+        ),
+        (Some("transfer-destinations.replaced"), Some("Provisioning"))
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_token_needs_the_transfer_scope_of_each_method_and_never_a_browser() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let path = "/api/v1/settings/transfer-destinations";
+    let reader = token_with(&mut office, "Reader", json!(["transfers:read"])).await;
+    let writer = token_with(&mut office, "Writer", json!(["transfers:write"])).await;
+    let elsewhere = token_with(
+        &mut office,
+        "Elsewhere",
+        json!(["prompts:read", "prompts:write"]),
+    )
+    .await;
+
+    // Positive controls first: each scope does its own method.
+    let read = office.as_a_backend("GET", path, Some(&reader), None).await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    let write = office
+        .as_a_backend(
+            "PUT",
+            path,
+            Some(&writer),
+            Some(number_destination(Value::Null)),
+        )
+        .await;
+    assert_eq!(write.status, StatusCode::OK, "{}", write.body);
+
+    for (method, token, body) in [
+        ("GET", &writer, None),
+        ("GET", &elsewhere, None),
+        ("PUT", &reader, Some(number_destination(Value::Null))),
+        ("PUT", &elsewhere, Some(number_destination(Value::Null))),
+    ] {
+        let refused = office.as_a_backend(method, path, Some(token), body).await;
+        assert_eq!(
+            (refused.status, error_code(&refused)),
+            (StatusCode::FORBIDDEN, "insufficient_scope"),
+            "{method}: {}",
+            refused.body
+        );
+    }
+    // The refused write changed nothing.
+    let after = office.as_a_backend("GET", path, Some(&reader), None).await;
+    assert_eq!(after.body, write.body);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_token_of_another_organisation_does_not_reach_this_ones_transfer_settings() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let path = "/api/v1/settings/transfer-destinations";
+    let ours = token_with(
+        &mut office,
+        "Ours",
+        json!(["transfers:read", "transfers:write"]),
+    )
+    .await;
+    let theirs = token_with(
+        &mut other,
+        "Theirs",
+        json!(["transfers:read", "transfers:write"]),
+    )
+    .await;
+    let written = office
+        .as_a_backend(
+            "PUT",
+            path,
+            Some(&ours),
+            Some(number_destination(Value::Null)),
+        )
+        .await;
+    assert_eq!(written.status, StatusCode::OK, "{}", written.body);
+
+    // Sent to this organisation's hostname, theirs is not a token at all, for a read and for a write.
+    for (method, body) in [
+        ("GET", None),
+        ("PUT", Some(number_destination(Value::Null))),
+    ] {
+        let refused = office.as_a_backend(method, path, Some(&theirs), body).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNAUTHORIZED,
+            "{method}: {}",
+            refused.body
+        );
+    }
+    // At their own hostname it reads their settings, which hold none of ours.
+    let own = other.as_a_backend("GET", path, Some(&theirs), None).await;
+    assert_eq!(own.status, StatusCode::OK, "{}", own.body);
+    assert_eq!(own.body["destinations"], json!([]));
+    assert_eq!(
+        office
+            .as_a_backend("GET", path, Some(&ours), None)
+            .await
+            .body["destinations"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_token_write_is_held_to_the_same_checks_as_the_console_and_changes_nothing_when_refused()
+{
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let path = "/api/v1/settings/transfer-destinations";
+    let token = token_with(
+        &mut office,
+        "Provisioning",
+        json!(["transfers:read", "transfers:write"]),
+    )
+    .await;
+    // The positive control: a number the organisation owns is accepted, so the refusals below are the rule.
+    let owned = office
+        .as_a_backend(
+            "PUT",
+            path,
+            Some(&token),
+            Some(number_destination(
+                json!({ "kind": "number", "number": "+15550100" }),
+            )),
+        )
+        .await;
+    assert_eq!(owned.status, StatusCode::OK, "{}", owned.body);
+
+    for (settings, why) in [
+        (
+            number_destination(json!({ "kind": "number", "number": "+15570100" })),
+            "a number the organisation does not own",
+        ),
+        (
+            transfer_settings(
+                json!([{ "name": "support", "description": "Support",
+                         "target": { "extension": "201" }, "modes": ["cold"],
+                         "caller_id": { "kind": "withheld" } }]),
+                false,
+            ),
+            "an internal target",
+        ),
+        (
+            transfer_settings(
+                json!([{ "name": "sales", "description": "Buying something new",
+                         "target": { "number": "+15550188" }, "modes": ["refer"],
+                         "caller_id": { "kind": "caller" } }]),
+                false,
+            ),
+            "a destination reached only by refer",
+        ),
+    ] {
+        let refused = office
+            .as_a_backend("PUT", path, Some(&token), Some(settings.clone()))
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{why}: {}",
+            refused.body
+        );
+        // Word for word the console's own answer.
+        let by_session = office.json("PUT", path, settings).await;
+        assert_eq!(refused.body, by_session.body, "{why}");
+    }
+    let kept = office.as_a_backend("GET", path, Some(&token), None).await;
+    assert_eq!(kept.body, owned.body);
     test.finish().await.expect("cleanup");
 }

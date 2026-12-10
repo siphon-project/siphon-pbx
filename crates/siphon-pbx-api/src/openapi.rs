@@ -312,9 +312,8 @@ mod tests {
             ("PUT", "/operator/organisations/{id}/teams-label") => {
                 reads_as::<teams::TeamsLabelBody>
             }
-            ("PUT", "/operator/organisations/{id}/transfer-destinations") => {
-                reads_as::<TransferSettings>
-            }
+            ("PUT", "/operator/organisations/{id}/transfer-destinations")
+            | ("PUT", "/settings/transfer-destinations") => reads_as::<TransferSettings>,
             ("PUT", "/operator/organisations/{id}/websocket-origins") => {
                 reads_as::<siphon_pbx_core::websocket_origins::Origins>
             }

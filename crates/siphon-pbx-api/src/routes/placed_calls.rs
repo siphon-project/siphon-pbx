@@ -60,7 +60,7 @@ pub struct TokenRoute {
 const REQUIRED_SCOPE: Scope = Scope::CallsOriginate;
 
 /// Every route at an organisation's hostname that takes an API token: all of them and no session, except the two
-/// translation routes, the call detail records and the prompts, which the console reaches with a session as well.
+/// translation routes, the call detail records, the prompts and the transfer settings, which the console reaches with a session as well.
 pub const ROUTES: &[TokenRoute] = &[
     TokenRoute {
         method: "POST",
@@ -125,6 +125,18 @@ pub const ROUTES: &[TokenRoute] = &[
         method: "DELETE",
         path: "/prompts/{id}",
         scope: Scope::PromptsWrite,
+    },
+    // These two also take a session in the integrations section, as the console's own: see
+    // `transfer::ReadingTransfers`.
+    TokenRoute {
+        method: "GET",
+        path: "/settings/transfer-destinations",
+        scope: Scope::TransfersRead,
+    },
+    TokenRoute {
+        method: "PUT",
+        path: "/settings/transfer-destinations",
+        scope: Scope::TransfersWrite,
     },
 ];
 

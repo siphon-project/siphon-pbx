@@ -12,6 +12,8 @@ export const TOKEN_SCOPES: { scope: ApiTokenScope; label: string }[] = [
   { scope: "cdrs:read", label: "Pull call detail records by cursor (GET /api/v1/cdrs)" },
   { scope: "prompts:read", label: "List prompts and download their audio (GET /api/v1/prompts)" },
   { scope: "prompts:write", label: "Upload, replace and delete prompts (POST /api/v1/prompts)" },
+  { scope: "transfers:read", label: "Read the voice bot's transfer destinations (GET /api/v1/settings/transfer-destinations)" },
+  { scope: "transfers:write", label: "Replace the voice bot's transfer destinations (PUT /api/v1/settings/transfer-destinations)" },
 ];
 
 /** What one of a token's scopes lets it do, in a few words for its row in the list. */
@@ -33,6 +35,10 @@ export function scopeSummary(scope: ApiTokenScope): string {
       return "reads prompts";
     case "prompts:write":
       return "uploads and deletes prompts";
+    case "transfers:read":
+      return "reads transfer destinations";
+    case "transfers:write":
+      return "sets transfer destinations";
   }
 }
 

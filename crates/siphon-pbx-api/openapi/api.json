@@ -7976,6 +7976,151 @@
         }
       }
     },
+    "/settings/transfer-destinations": {
+      "get": {
+        "summary": "Read the voice bot's transfer destinations",
+        "tags": [
+          "transfers"
+        ],
+        "operationId": "get_settings_transfer_destinations",
+        "description": "The organisation's named transfer destinations, whether it lets a bot name any number, and whether the operator allows that. The same settings the console's Integrations page shows.",
+        "security": [
+          {
+            "apiToken": [
+              "transfers:read"
+            ]
+          }
+        ],
+        "servers": [
+          {
+            "url": "/api/v1",
+            "description": "The organisation's own hostname, for example https://office.example.com/api/v1, never the operator address."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TransferSettingsView"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "put": {
+        "summary": "Replace the voice bot's transfer destinations",
+        "tags": [
+          "transfers"
+        ],
+        "operationId": "put_settings_transfer_destinations",
+        "description": "Replaces the whole list, so it removes any destination it leaves out. Held to the same checks as the console: a `caller_id` number must be one the organisation owns (422), a destination a flow still names cannot be dropped (409), and any number cannot be turned on while the operator forbids it (409).",
+        "security": [
+          {
+            "apiToken": [
+              "transfers:write"
+            ]
+          }
+        ],
+        "servers": [
+          {
+            "url": "/api/v1",
+            "description": "The organisation's own hostname, for example https://office.example.com/api/v1, never the operator address."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TransferSettings"
+              },
+              "example": {
+                "destinations": [
+                  {
+                    "name": "front-desk",
+                    "description": "The front desk",
+                    "target": {
+                      "extension": "201"
+                    },
+                    "modes": [
+                      "cold",
+                      "warm"
+                    ]
+                  },
+                  {
+                    "name": "sales-line",
+                    "description": "The sales line",
+                    "target": {
+                      "number": "+15550199"
+                    },
+                    "modes": [
+                      "cold",
+                      "warm"
+                    ],
+                    "caller_id": {
+                      "kind": "number",
+                      "number": "+15550100"
+                    }
+                  }
+                ],
+                "allow_any_number": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TransferSettingsView"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
     "/prompts": {
       "get": {
         "summary": "List the organisation's prompts",

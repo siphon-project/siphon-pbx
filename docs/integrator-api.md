@@ -347,6 +347,23 @@ and a field left out is reset, so send everything the organisation should keep. 
 The write is in the organisation's audit log as the operator (`transfer-destinations.replaced`), naming each
 destination and its modes but never a target's number.
 
+### Transfer settings with an organisation API token
+
+An organisation's own API token reads and replaces the same settings at its own hostname, so an integrator that
+holds one needs no operator token:
+
+| Scope | Opens |
+| --- | --- |
+| `transfers:read` | `GET /api/v1/settings/transfer-destinations`: the destinations, `allow_any_number`, the hold settings and whether the operator permits any number. |
+| `transfers:write` | `PUT /api/v1/settings/transfer-destinations`: replaces the whole list. No other scope implies it, and it does not read (`transfers:read` is issued beside it). |
+
+The body and the answers are those of the operator route above, including `caller_id`, and the checks are the same
+code: the same 409 and 422 answers, a `caller_id` number the organisation does not own refused, nothing written on
+a refusal. There is no organisation in the path, and a token of another organisation sent here is not a token at
+all (401). A token without the scope is 403 `insufficient_scope`, and a request carrying an `Origin` is refused. The
+console's session reaches the same two routes unchanged. A change is in the organisation's audit log
+(`transfer-destinations.replaced`) as the account that issued the token, with the token's name beside it.
+
 ### What the bot's socket sees across a warm transfer
 
 A `warm` transfer takes the bot off the caller while it consults the destination. The bot asks on
