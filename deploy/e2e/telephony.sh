@@ -10548,6 +10548,12 @@ caller_id_invite() {
     --volume "$work/scenarios:/scenarios:ro" --volume "$work/carrier:/carrier" --workdir /carrier \
     "$sipp_image" -sf /carrier/carrier_busy_uas.xml \
     -i "$stack_address" -p 5090 -m 1 -timeout 150s -trace_msg)"
+  # The carrier is up once it has opened its message log: the INVITE must not be sent to a port it has yet to bind,
+  # which siphon-sip would count against the destination.
+  for _ in $(seq 40); do
+    compgen -G "$work/carrier/carrier_busy_uas_*_messages.log" >/dev/null && break
+    sleep 0.25
+  done
   bot_container="$(docker run --detach $(sipp_network) \
     --volume "$work/scenarios:/scenarios:ro" "$python_image" \
     python /scenarios/stub_bot.py --host "$stack_address" --port "$BOT_PORT" \
@@ -10572,6 +10578,9 @@ caller_id_invite() {
   docker rm --force "$bot_container" >/dev/null 2>&1 || true
   bot_container=""
   caller_id_received=""
+  # The carrier writes its message log as it exits, once the one call it takes is over: wait for that, bounded,
+  # rather than reading a log that is still being written.
+  timeout 60 docker wait "$carrier_container" >/dev/null 2>&1 || true
   for _ in $(seq 30); do
     caller_id_received="$(cat "$work"/carrier/carrier_busy_uas_*_messages.log 2>/dev/null | tr -d '\r' |
       awk '/^INVITE sip:/ { keep = 1 } keep { print } keep && /^$/ { exit }')"
