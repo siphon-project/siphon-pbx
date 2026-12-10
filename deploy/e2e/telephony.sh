@@ -10547,11 +10547,13 @@ caller_id_invite() {
   carrier_container="$(docker run --detach $(sipp_network) \
     --volume "$work/scenarios:/scenarios:ro" --volume "$work/carrier:/carrier" --workdir /carrier \
     "$sipp_image" -sf /carrier/carrier_busy_uas.xml \
-    -i "$stack_address" -p 5090 -m 1 -timeout 150s -trace_msg)"
-  # The carrier is up once it has opened its message log: the INVITE must not be sent to a port it has yet to bind,
-  # which siphon-sip would count against the destination.
-  for _ in $(seq 40); do
-    compgen -G "$work/carrier/carrier_busy_uas_*_messages.log" >/dev/null && break
+    -i "$stack_address" -p 5090 -m 1 -timeout 150s -trace_msg -aa)"
+  # siphon-sip probes a gateway with OPTIONS and marks it down once three in a row go unanswered, then sends it
+  # nothing until one is answered: with no carrier listening between the cases the destination is down by the
+  # fourth. `-aa` answers the probe, and the INVITE is held back until one was seen, so it goes to a destination
+  # that is up. Bounded by the probe interval, so a stack that never probes only costs the wait.
+  for _ in $(seq 140); do
+    grep -qs '^OPTIONS sip:' "$work"/carrier/carrier_busy_uas_*_messages.log 2>/dev/null && break
     sleep 0.25
   done
   bot_container="$(docker run --detach $(sipp_network) \
