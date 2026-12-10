@@ -259,6 +259,9 @@ pub struct LegRecord {
     pub ended: Option<LegEnd>,
     /// What kind of leg it is.
     pub kind: LegKind,
+    /// The caller ID the leg presented to the number it dialled: the number it asserted, or `withheld`.
+    /// `None` for a leg that presented none and for one recorded before this was kept.
+    pub presented_caller: Option<String>,
 }
 
 /// What kind of leg a [`LegRecord`] is.
@@ -376,6 +379,10 @@ pub struct Leg {
     pub ended_at: Option<jiff::Timestamp>,
     /// `branch`, `consult` or `transfer`: see [`LegKind`].
     pub kind: LegKind,
+    /// The caller ID the leg presented to the number it dialled: the number it asserted, or `withheld`.
+    /// `None` for a leg that presented none and for one recorded before this was kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presented_caller: Option<String>,
 }
 
 /// A call read back from the history.
@@ -919,8 +926,8 @@ async fn insert_leg(
         .execute(
             "INSERT INTO call_legs (call_id, position, leg_id, sip_call_id, target, aor,
                                     extension_number, outcome, code, reason, started_at, ended_at,
-                                    node_id, kind)
-             VALUES ($1::text::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+                                    node_id, kind, presented_caller)
+             VALUES ($1::text::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
             &[
                 &call_id,
                 &position,
@@ -936,6 +943,7 @@ async fn insert_leg(
                 &ended_at,
                 &node.as_str(),
                 &leg.kind.as_str(),
+                &leg.presented_caller,
             ],
         )
         .await?;
@@ -1199,7 +1207,7 @@ async fn with_legs(
         .query(
             &format!(
                 "SELECT call_id::text, leg_id, sip_call_id, target, aor, extension_number, outcome,
-                        code, reason, started_at, ended_at, kind
+                        code, reason, started_at, ended_at, kind, presented_caller
                  FROM call_legs
                  WHERE call_id = ANY ($1::text[]::uuid[]) AND {}
                  ORDER BY call_id, position",
@@ -1250,6 +1258,7 @@ async fn with_legs(
             started_at: time::timestamp(row.get::<_, SystemTime>(9))?,
             ended_at,
             kind,
+            presented_caller: row.get(12),
         });
     }
     for call in &mut calls {

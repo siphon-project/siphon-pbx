@@ -1347,6 +1347,7 @@ pub(crate) async fn run_flow(
         dialled_at: Vec::new(),
         legs: crate::legs::Legs::default(),
         trunk_by_uri: std::collections::HashMap::new(),
+        presented_by_uri: std::collections::HashMap::new(),
         last_trunk: None,
         dialling: None,
         recording: None,
@@ -2043,6 +2044,9 @@ struct Calling<'a> {
     /// The trunk each carrier leg this call placed was sent through, by the URI the leg rings: what turns
     /// the answered leg's target back into a trunk when the record is written.
     trunk_by_uri: std::collections::HashMap<String, String>,
+    /// The caller ID each carrier leg presented, by the URI it rang, noted beside [`Self::trunk_by_uri`] and
+    /// bounded with it: what the call record keeps of who the far side was told this call was.
+    presented_by_uri: std::collections::HashMap<String, String>,
     /// The trunk the call's most recent carrier leg was placed through: the call's trunk when no carrier leg
     /// answered, the last one it tried.
     last_trunk: Option<String>,
@@ -2772,10 +2776,13 @@ impl Calling<'_> {
     ///
     /// Bounded like the legs themselves: a flow that loops through a dial places legs for as long as the
     /// caller holds, and past the cap the call is attributed by the last trunk alone.
-    fn note_trunk(&mut self, uri: &str, trunk: &TrunkId) {
+    fn note_trunk(&mut self, leg: &OutboundLeg, trunk: &TrunkId) {
         if self.trunk_by_uri.len() < 64 {
             self.trunk_by_uri
-                .insert(uri.to_owned(), trunk.as_str().to_owned());
+                .insert(leg.uri.clone(), trunk.as_str().to_owned());
+            if let Some(presented) = presented_caller_of(leg) {
+                self.presented_by_uri.insert(leg.uri.clone(), presented);
+            }
         }
         self.last_trunk = Some(trunk.as_str().to_owned());
     }
@@ -3339,6 +3346,7 @@ impl Calling<'_> {
             started_at: pending.started_at,
             ended,
             kind: LegKind::Transfer,
+            presented_caller: None,
         }
     }
 
@@ -3552,7 +3560,7 @@ impl Calling<'_> {
                              transfer cannot be sent there; skipping it"
                         ),
                         Ok(leg) => {
-                            self.note_trunk(&leg.uri, trunk);
+                            self.note_trunk(&leg, trunk);
                             placed = Some(leg);
                             break;
                         }
@@ -3662,6 +3670,7 @@ impl Calling<'_> {
                     .and_then(|aor| self.extension_dialled_at(aor))
                     .or_else(|| self.extension_dialled_at(&branch.target))
                     .map(|extension| extension.as_str().to_owned());
+                let presented_caller = self.presented_by_uri.get(&branch.target).cloned();
                 self.legs.created(siphon_pbx_core::calls::LegRecord {
                     leg_id,
                     sip_call_id: sip_call_id.clone(),
@@ -3671,6 +3680,7 @@ impl Calling<'_> {
                     started_at: services.clock.now(),
                     ended: None,
                     kind: siphon_pbx_core::calls::LegKind::Branch,
+                    presented_caller,
                 });
                 // A branch the store would not take is one past its cap; claiming a leg it did not keep
                 // would grant traffic nothing on the call detail can reach.
@@ -5292,7 +5302,7 @@ impl Calling<'_> {
                             local_domain.as_deref(),
                         ) {
                             Ok(leg) => {
-                                self.note_trunk(&leg.uri, trunk);
+                                self.note_trunk(&leg, trunk);
                                 legs.push(leg);
                             }
                             // Sent from here, the carrier would refuse it: the next trunk is worth more.
@@ -5623,7 +5633,7 @@ impl Calling<'_> {
                                     },
                                     which,
                                 ));
-                                self.note_trunk(&leg.uri, trunk);
+                                self.note_trunk(&leg, trunk);
                                 legs.push(leg);
                             }
                             Ok(None) => tracing::warn!(
@@ -7318,7 +7328,7 @@ impl Calling<'_> {
                                 &self.caller_number,
                                 domain.as_deref(),
                             ) {
-                                self.note_trunk(&built.uri, trunk);
+                                self.note_trunk(&built, trunk);
                                 leg = Some(built);
                                 break;
                             }
@@ -7413,6 +7423,7 @@ impl Calling<'_> {
             Ok(placed) => placed,
             Err(error) => {
                 services.voice_sessions.close(&token);
+                let presented_caller = self.presented_by_uri.get(&target_text).cloned();
                 self.legs.created(LegRecord {
                     leg_id: channel.clone(),
                     sip_call_id: channel.clone(),
@@ -7427,6 +7438,7 @@ impl Calling<'_> {
                         at: started_at,
                     }),
                     kind: siphon_pbx_core::calls::LegKind::Consult,
+                    presented_caller,
                 });
                 tracing::warn!(
                     sip_call_id = self.sip_call_id,
@@ -7460,6 +7472,7 @@ impl Calling<'_> {
             started_at,
             ended: None,
             kind: siphon_pbx_core::calls::LegKind::Consult,
+            presented_caller: self.presented_by_uri.get(&target_text).cloned(),
         });
         // Claimed as it is created, like every other outgoing leg: a claim only reaches a minute back, and
         // an unclaimed leg's capture shows as no organisation's.
@@ -9165,6 +9178,27 @@ fn presented_number<'a>(
         CallerId::Caller => None,
     }
 }
+
+/// The caller ID a built leg presents, as the call record keeps it: the number it asserts, or `withheld`
+/// when it asks for the identity to be hidden. `None` for a leg that names no number.
+///
+/// Read off the leg itself, so what is recorded is what the INVITE carries and no second decision is made.
+fn presented_caller_of(leg: &OutboundLeg) -> Option<String> {
+    if leg
+        .headers
+        .iter()
+        .any(|(name, value)| name.eq_ignore_ascii_case("privacy") && value == "id")
+    {
+        return Some(WITHHELD_CALLER.to_owned());
+    }
+    leg.p_asserted_identity.as_deref().map(|identity| {
+        let rest = identity.strip_prefix("sip:").unwrap_or(identity);
+        rest.split('@').next().unwrap_or(rest).to_owned()
+    })
+}
+
+/// How a call record names a caller ID the leg asked to be hidden.
+const WITHHELD_CALLER: &str = "withheld";
 
 /// The headers a branch carries for its caller-ID policy, beside the identity fields.
 fn caller_id_headers(caller_id: &CallerId) -> Vec<(String, String)> {
@@ -27078,6 +27112,17 @@ pub(crate) mod tests {
         caller_id: Option<siphon_pbx_core::transfer_destinations::TransferCallerId>,
         caller_withheld: bool,
     ) -> (Option<String>, Vec<(String, String)>) {
+        let finished = cold_transfer_finished(caller_id, caller_withheld).await;
+        let [legs] = finished.dials_out.as_slice() else {
+            panic!("one call out: {:?}", finished.dials_out);
+        };
+        (legs[0].p_asserted_identity.clone(), legs[0].headers.clone())
+    }
+
+    async fn cold_transfer_finished(
+        caller_id: Option<siphon_pbx_core::transfer_destinations::TransferCallerId>,
+        caller_withheld: bool,
+    ) -> Finished {
         let (after_bot, answer) = bot_transferring(named("sales"), TransferMode::Cold);
         let mut call = handover(Some(NUMBER));
         call.call.caller_withheld = caller_withheld;
@@ -27088,6 +27133,14 @@ pub(crate) mod tests {
                 voice_bots: vec![(BOT_ID, BOT)],
                 after_bot,
                 transfer_settings: sales_presenting(caller_id),
+                // The carrier leg the transfer placed, reported as siphon-sip reports a dial's branch.
+                branches: vec![CallInput::Branch(crate::legs::Branch {
+                    leg_id: "transfer-leg".to_owned(),
+                    sip_call_id: "b2b-transfer-leg@example.invalid".to_owned(),
+                    target: "sip:+15550199@carrier.test:5060".to_owned(),
+                    aor: None,
+                    ended: None,
+                })],
                 ring: Some(RingResult::NoAnswer),
                 ..Plan::default()
             },
@@ -27098,10 +27151,7 @@ pub(crate) mod tests {
             settled(answer.await.expect("answered")),
             TransferVerdict::NoAnswer
         );
-        let [legs] = finished.dials_out.as_slice() else {
-            panic!("one call out: {:?}", finished.dials_out);
-        };
-        (legs[0].p_asserted_identity.clone(), legs[0].headers.clone())
+        finished
     }
 
     /// The same for the consult call of a warm transfer to `sales`.
@@ -27109,11 +27159,25 @@ pub(crate) mod tests {
         caller_id: Option<siphon_pbx_core::transfer_destinations::TransferCallerId>,
         caller_withheld: bool,
     ) -> (Option<String>, Vec<(String, String)>) {
+        let finished = warm_transfer_finished(caller_id, caller_withheld).await;
+        let [placement] = finished.consult_placements.as_slice() else {
+            panic!("one consult: {:?}", finished.consult_placements);
+        };
+        (
+            placement.p_asserted_identity.clone(),
+            placement.headers.clone(),
+        )
+    }
+
+    async fn warm_transfer_finished(
+        caller_id: Option<siphon_pbx_core::transfer_destinations::TransferCallerId>,
+        caller_withheld: bool,
+    ) -> Finished {
         use crate::consult::ConsultInput;
         let (after_bot, _answer) = bot_transferring(named("sales"), TransferMode::Warm);
         let mut call = handover(Some(NUMBER));
         call.call.caller_withheld = caller_withheld;
-        let finished = run_call_with(
+        run_call_with(
             flow_presenting_the_main_number(),
             call,
             Plan {
@@ -27133,14 +27197,121 @@ pub(crate) mod tests {
             },
             FakeHistory::default(),
         )
-        .await;
-        let [placement] = finished.consult_placements.as_slice() else {
-            panic!("one consult: {:?}", finished.consult_placements);
-        };
-        (
-            placement.p_asserted_identity.clone(),
-            placement.headers.clone(),
+        .await
+    }
+
+    /// What the call's record keeps of the caller ID its consult leg presented.
+    fn consult_presented(finished: &Finished) -> Vec<Option<String>> {
+        finished
+            .records
+            .first()
+            .map(|record| {
+                record
+                    .legs
+                    .iter()
+                    .filter(|leg| leg.kind == siphon_pbx_core::calls::LegKind::Consult)
+                    .map(|leg| leg.presented_caller.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// A carrier that refuses the call because of who it says it is (`403`) is not retried under another
+    /// identity: one call goes out, and the bot is told the carrier's own code.
+    #[tokio::test(start_paused = true)]
+    async fn a_carrier_refusing_the_presented_caller_id_fails_the_transfer_with_its_code() {
+        use siphon_pbx_core::transfer_destinations::TransferCallerId;
+        let (after_bot, answer) = bot_transferring(named("sales"), TransferMode::Cold);
+        let finished = run_call_with(
+            flow_presenting_the_main_number(),
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                after_bot,
+                transfer_settings: sales_presenting(Some(TransferCallerId::Caller {})),
+                ring: Some(RingResult::RefusedWith(403)),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
         )
+        .await;
+        assert_eq!(
+            finished.dials_out.len(),
+            1,
+            "no retry under another identity: {:?}",
+            finished.dials_out
+        );
+        match answer.await.expect("answered") {
+            TransferAnswer::Settled { verdict, reason } => {
+                assert_eq!(verdict, TransferVerdict::Failed);
+                assert!(
+                    reason
+                        .as_deref()
+                        .is_some_and(|reason| reason.contains("403")),
+                    "{reason:?}"
+                );
+            }
+            other => panic!("expected a verdict, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cold_transfers_leg_records_the_caller_id_it_presented() {
+        use siphon_pbx_core::transfer_destinations::TransferCallerId;
+        let shown = |caller_id, withheld| async move {
+            let finished = cold_transfer_finished(caller_id, withheld).await;
+            finished
+                .records
+                .first()
+                .map(|record| {
+                    record
+                        .legs
+                        .iter()
+                        .map(|leg| leg.presented_caller.clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(shown(None, false).await, vec![Some("+15550123".to_owned())]);
+        assert_eq!(
+            shown(Some(TransferCallerId::Caller {}), false).await,
+            vec![Some("+15550142".to_owned())]
+        );
+        assert_eq!(
+            shown(Some(TransferCallerId::Withheld {}), false).await,
+            vec![Some("withheld".to_owned())]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_warm_transfers_consult_leg_records_the_caller_id_it_presented() {
+        use siphon_pbx_core::transfer_destinations::TransferCallerId;
+        let shown = |caller_id, withheld| async move {
+            consult_presented(&warm_transfer_finished(caller_id, withheld).await)
+        };
+        assert_eq!(shown(None, false).await, vec![Some("+15550123".to_owned())]);
+        assert_eq!(
+            shown(Some(TransferCallerId::Caller {}), false).await,
+            vec![Some("+15550142".to_owned())]
+        );
+        assert_eq!(
+            shown(
+                Some(TransferCallerId::Number {
+                    number: "+15550100".to_owned()
+                }),
+                false
+            )
+            .await,
+            vec![Some("+15550100".to_owned())]
+        );
+        assert_eq!(
+            shown(Some(TransferCallerId::Withheld {}), false).await,
+            vec![Some("withheld".to_owned())]
+        );
+        assert_eq!(
+            shown(Some(TransferCallerId::Caller {}), true).await,
+            vec![Some("withheld".to_owned())]
+        );
     }
 
     fn privacy_id() -> Vec<(String, String)> {

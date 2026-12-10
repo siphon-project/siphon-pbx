@@ -92,6 +92,11 @@ durations are milliseconds.
 }
 ```
 
+A leg that dialled a number outside the organisation (a carrier dial, a cold transfer to a number, a warm
+transfer's consult) carries `presented_caller`: the caller ID it presented, which is the number it asserted, or
+`withheld` when it asked for the caller to be hidden. The key is **absent** from a leg that presented none and from a
+record frozen before it existed.
+
 `disposition` is one of `answered`, `no_answer`, `busy`, `failed` and `cancelled`. `organisation.external_ref` is the
 reference the operator gave the organisation, for the system that bills it.
 

@@ -13189,6 +13189,10 @@
                     "integer",
                     "null"
                   ]
+                },
+                "presented_caller": {
+                  "type": "string",
+                  "description": "The caller ID the leg presented to the number it dialled: the number it asserted, or withheld. Absent for a leg that presented none, and for a record frozen before it existed."
                 }
               }
             }

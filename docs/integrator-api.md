@@ -314,7 +314,11 @@ Scope `organisations:read`. The organisation's transfer settings:
   `refer`. It is also refused for an extension, a ring group and a queue, which are internal. A call back placed
   to a destination (not a transfer) does not use it. A number the organisation has given up since is checked
   again when a call uses the destination: the transfer is then placed as if no `caller_id` were set, and the
-  PBX logs an error.
+  PBX logs an error. The far side is shown the number in `From` and `P-Asserted-Identity` only: no `Diversion`
+  or `History-Info` names the organisation's own number. **A carrier that refuses the call because of the
+  identity (`403`) is not retried with another one:** the transfer fails with the carrier's own final code, and
+  the bot's transfer answer says so (`the destination could not be reached (403)`). The call record's leg names
+  the caller ID it presented, see [call detail records](call-detail-records.md).
 - `allow_any_number`: whether the organisation lets its bot transfer to a number it names.
 - `any_number_permitted`: whether the operator lets organisations allow that. While it is `false`,
   `allow_any_number` is treated as off and cannot be turned on.

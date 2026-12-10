@@ -108,7 +108,8 @@
           "ended_at": { "type": ["string", "null"], "format": "date-time" },
           "billable_ms": { "type": "integer", "minimum": 0 },
           "disposition": { "$ref": "#/$defs/disposition" },
-          "sip_code": { "type": ["integer", "null"], "minimum": 100, "maximum": 699 }
+          "sip_code": { "type": ["integer", "null"], "minimum": 100, "maximum": 699 },
+          "presented_caller": { "type": "string", "description": "The caller ID the leg presented to the number it dialled: the number it asserted, or withheld. Absent for a leg that presented none, and for a record frozen before it existed." }
         }
       }
     },

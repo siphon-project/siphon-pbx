@@ -274,6 +274,7 @@ async fn follow(
                         started_at: at,
                         ended: None,
                         kind: siphon_pbx_core::calls::LegKind::Branch,
+                        presented_caller: None,
                     }),
                     Some(ended) => {
                         legs.ended(

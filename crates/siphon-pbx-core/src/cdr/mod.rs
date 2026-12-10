@@ -128,6 +128,11 @@ pub struct CdrLeg {
     pub billable_ms: u64,
     pub disposition: Disposition,
     pub sip_code: Option<u16>,
+    /// The caller ID the leg presented to the number it dialled: the number it asserted, or `withheld`.
+    /// Left out of a leg that presented none, which is how a record frozen before this existed reads too:
+    /// a field added within version 1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presented_caller: Option<String>,
 }
 
 /// A recording of the call.
@@ -222,6 +227,7 @@ fn cdr_leg(call: &Call, position: usize, leg: &Leg) -> CdrLeg {
         billable_ms,
         disposition: leg_disposition(&leg.outcome, leg.code),
         sip_code: leg.code,
+        presented_caller: leg.presented_caller.clone(),
     }
 }
 

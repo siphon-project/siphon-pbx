@@ -1840,7 +1840,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
             108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
             125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141,
-            142, 143, 144, 145, 146, 147, 148, 149, 150,
+            142, 143, 144, 145, 146, 147, 148, 149, 150, 151,
         ]
     );
     drop(connection);
@@ -3913,7 +3913,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
                 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123,
                 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
-                140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150,
+                140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151,
             ]
         );
     }
@@ -6019,6 +6019,7 @@ async fn every_leg_a_call_placed_is_stored_with_it_and_read_back_in_ring_order()
             at: ended,
         }),
         kind: siphon_pbx_core::calls::LegKind::Branch,
+        presented_caller: None,
     };
     let record = CallRecord {
         details: Default::default(),
@@ -6039,7 +6040,10 @@ async fn every_leg_a_call_placed_is_stored_with_it_and_read_back_in_ring_order()
         trace: Vec::new(),
         legs: vec![
             leg("201", Some(calls::LegOutcome::Cancelled), 487),
-            leg("202", Some(calls::LegOutcome::Answered), 200),
+            calls::LegRecord {
+                presented_caller: Some("+15550100".to_owned()),
+                ..leg("202", Some(calls::LegOutcome::Answered), 200)
+            },
             // A branch the control plane never reported an outcome for: it must read as still ringing
             // rather than borrow an outcome from the call.
             leg("203", None, 0),
@@ -6101,6 +6105,14 @@ async fn every_leg_a_call_placed_is_stored_with_it_and_read_back_in_ring_order()
     );
     assert_eq!(call.legs[0].aor.as_deref(), Some("sip:201@office.test"));
     assert_eq!(call.legs[0].target, "sip:201@192.0.2.10:5060");
+    // The caller ID a leg presented is kept with it; a leg that presented none keeps none.
+    assert_eq!(
+        call.legs
+            .iter()
+            .map(|leg| leg.presented_caller.as_deref())
+            .collect::<Vec<_>>(),
+        vec![None, Some("+15550100"), None]
+    );
 
     // The call log lists them too, so the console does not need a second request per call.
     let listed = calls::list(
@@ -6174,6 +6186,7 @@ async fn a_leg_that_cannot_be_stored_takes_its_whole_call_with_it() {
                 at,
             }),
             kind: siphon_pbx_core::calls::LegKind::Branch,
+            presented_caller: None,
         }],
     };
     assert!(
@@ -17785,6 +17798,7 @@ async fn a_recorded_call(
                     at: ended,
                 }),
                 kind: siphon_pbx_core::calls::LegKind::Branch,
+                presented_caller: None,
             })
             .collect(),
     };
@@ -22885,6 +22899,7 @@ async fn transcribed_call(
                     at: ended,
                 }),
                 kind: siphon_pbx_core::calls::LegKind::Branch,
+                presented_caller: None,
             })
             .collect(),
     };
@@ -30123,6 +30138,7 @@ async fn a_call_keeps_its_id_its_link_its_internal_direction_and_the_kind_of_eac
             at: record.started_at,
         }),
         kind,
+        presented_caller: None,
     };
     record.legs = vec![
         leg(LegKind::Branch, "201"),
@@ -31395,6 +31411,7 @@ async fn an_organisation_with_a_call_in_progress_is_not_deleted_until_the_call_h
                     at: started,
                 }),
                 kind: siphon_pbx_core::calls::LegKind::Branch,
+                presented_caller: None,
             }],
         ),
     )
@@ -31666,6 +31683,7 @@ mod registrations_per_node {
             started_at: call.started_at,
             ended: None,
             kind: siphon_pbx_core::calls::LegKind::Branch,
+            presented_caller: None,
         }];
         let id = calls::record(database, &node, &call).await.expect("record");
         let rows = database
@@ -31802,6 +31820,7 @@ mod registrations_per_node {
             started_at: call.started_at,
             ended: None,
             kind: siphon_pbx_core::calls::LegKind::Branch,
+            presented_caller: None,
         };
         let phone_leg = calls::LegRecord {
             leg_id: "leg-phone".to_owned(),
@@ -31812,6 +31831,7 @@ mod registrations_per_node {
             started_at: call.started_at,
             ended: None,
             kind: siphon_pbx_core::calls::LegKind::Branch,
+            presented_caller: None,
         };
         assert!(
             !calls::append_hop_legs(
@@ -35806,6 +35826,7 @@ async fn a_placed_call_its_bot_transferred_keeps_the_transfer_in_its_record_and_
             at,
         }),
         kind: siphon_pbx_core::calls::LegKind::Branch,
+        presented_caller: None,
     }];
     call.details = CallDetails {
         direction: Some(siphon_pbx_core::calls::CallDirection::Outbound),
@@ -43192,7 +43213,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
         vec![
             105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
             122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138,
-            139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150,
+            139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151,
         ]
     );
     drop(connection);
@@ -43595,7 +43616,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
         vec![
             106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
             123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
-            140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150
+            140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151
         ]
     );
     assert_eq!(report.schema_version, latest_version());

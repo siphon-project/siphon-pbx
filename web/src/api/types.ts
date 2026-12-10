@@ -2789,6 +2789,8 @@ export interface CallLeg {
   reason: string | null;
   started_at: string;
   ended_at: string | null;
+  /** The caller ID the leg presented to the number it dialled: the number, or "withheld". Absent when none. */
+  presented_caller?: string;
 }
 
 export interface TimedCommand {
@@ -3286,6 +3288,8 @@ export interface CdrLeg {
   billable_ms: number;
   disposition: CdrDisposition;
   sip_code: number | null;
+  /** The caller ID the leg presented to the number it dialled: the number, or "withheld". Absent when none. */
+  presented_caller?: string;
 }
 
 /** One frozen call detail record (`version` 1; the published schema is docs/schemas/cdr-v1.schema.json). */

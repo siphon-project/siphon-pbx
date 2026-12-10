@@ -1622,7 +1622,10 @@ caller" below).
   A `number` must be one of the organisation's own numbers (422 at the write, again in `for_a_transfer` when a call
   uses it: a number given up since is dropped with an `error!()` and the transfer is placed as it was without the
   setting). Refused at the write for a target that is not a number and for a destination reached only by refer;
-  ignored for a refer beside other modes, which the caller's own side places.
+  ignored for a refer beside other modes, which the caller's own side places. The caller ID a leg presented is
+  read off the built leg (`presented_caller_of`: the asserted number, or `withheld` for `Privacy: id`), noted
+  beside the trunk by the URI the leg rang, and kept on the leg's record (`call_legs.presented_caller`, migration
+  0151) and in the CDR leg as `presented_caller`. A carrier's `403` is not retried under another identity.
 - **What holds a target in place:** deleting an extension or a queue a destination leads to is refused while it
   does, and a write that leaves out a destination a flow's voice block names (draft or live) is refused.
 - **`allow_any_number`** is the organisation's, off by default. The operator can forbid it for every

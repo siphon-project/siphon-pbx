@@ -25,6 +25,9 @@ All notable changes to siphon-pbx are documented here. The format follows
   instead of a fixed 8 kHz, falling back to 8 kHz only when no SDP was captured.
 ### Added
 
+- **A call record names the caller ID each leg presented.** A leg that dialled a number (a carrier dial, a cold
+  transfer, a warm transfer's consult) carries `presented_caller` in the CDR (the number it asserted, or
+  `withheld`), added within version 1 and absent when none was presented (migration 0151, expanding).
 - **A transfer destination can choose the caller ID its far side sees.** An optional `caller_id` on a destination
   of `PUT /api/v1/settings/transfer-destinations` and its operator route (migration 0150, expanding):
   `{"kind":"caller"}` (the original caller's number; a caller who withheld theirs stays withheld),

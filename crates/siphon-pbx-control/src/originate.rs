@@ -1410,6 +1410,7 @@ impl Run<'_> {
                                 started_at: started,
                                 ended: None,
                                 kind: siphon_pbx_core::calls::LegKind::Branch,
+                                presented_caller: None,
                             });
                             branches.len() - 1
                         }
@@ -1595,6 +1596,7 @@ impl Run<'_> {
                 at: at.max(started_at),
             }),
             kind: siphon_pbx_core::calls::LegKind::Branch,
+            presented_caller: None,
         });
     }
 

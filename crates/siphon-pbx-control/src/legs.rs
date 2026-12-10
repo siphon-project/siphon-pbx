@@ -250,6 +250,7 @@ mod tests {
             started_at: at(0),
             ended: None,
             kind: siphon_pbx_core::calls::LegKind::Branch,
+            presented_caller: None,
         }
     }
 
