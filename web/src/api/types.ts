@@ -2789,6 +2789,8 @@ export interface CallLeg {
   reason: string | null;
   started_at: string;
   ended_at: string | null;
+  /** The caller ID the leg presented to the number it dialled: the number, or "withheld". Absent when none. */
+  presented_caller?: string;
 }
 
 export interface TimedCommand {
@@ -2978,7 +2980,14 @@ export interface TransferDestination {
   description: string;
   target: TransferTarget;
   modes: TransferMode[];
+  /** What the party rung sees as the caller, for a number reached cold or warm. Absent: whatever the
+   *  organisation's outbound flow presents. */
+  caller_id?: TransferCallerId;
 }
+
+/** The caller ID a transfer to a number presents: the original caller's number (a caller who withheld theirs stays
+ *  withheld), one of the organisation's own numbers, or anonymous. */
+export type TransferCallerId = { kind: "caller" } | { kind: "number"; number: string } | { kind: "withheld" };
 
 /** The organisation's transfer settings as written: the whole list, whether any number is allowed, and the
  *  prompt a caller hears on hold while the bot consults a destination (null: the regional ringback tone, or
@@ -3279,6 +3288,8 @@ export interface CdrLeg {
   billable_ms: number;
   disposition: CdrDisposition;
   sip_code: number | null;
+  /** The caller ID the leg presented to the number it dialled: the number, or "withheld". Absent when none. */
+  presented_caller?: string;
 }
 
 /** One frozen call detail record (`version` 1; the published schema is docs/schemas/cdr-v1.schema.json). */

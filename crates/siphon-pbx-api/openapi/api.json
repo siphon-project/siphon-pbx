@@ -4130,6 +4130,21 @@
                       "cold",
                       "warm"
                     ]
+                  },
+                  {
+                    "name": "sales-line",
+                    "description": "The sales line",
+                    "target": {
+                      "number": "+15550199"
+                    },
+                    "modes": [
+                      "cold",
+                      "warm"
+                    ],
+                    "caller_id": {
+                      "kind": "number",
+                      "number": "+15550100"
+                    }
                   }
                 ],
                 "allow_any_number": false
@@ -10972,6 +10987,60 @@
                 "refer"
               ]
             }
+          },
+          "caller_id": {
+            "description": "The caller ID the party rung sees, for a destination that is a number reached cold, or warm (the consult call). `caller` is the original caller's number (a caller who withheld theirs stays withheld), `number` is one of the organisation's own numbers (422 for any other, and checked again when a call uses it), `withheld` presents as anonymous (RFC 3323). Left out, the organisation's outbound flow decides, as it always did. Refused with 422 on a destination that is not a number, or one reached only by `refer`; ignored for a `refer` when other modes are listed, because the caller's own side places that call.",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "caller"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "number"
+                    ]
+                  },
+                  "number": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "number"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "withheld"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "additionalProperties": false
+              }
+            ]
           }
         },
         "required": [
@@ -13120,6 +13189,10 @@
                     "integer",
                     "null"
                   ]
+                },
+                "presented_caller": {
+                  "type": "string",
+                  "description": "The caller ID the leg presented to the number it dialled: the number it asserted, or withheld. Absent for a leg that presented none, and for a record frozen before it existed."
                 }
               }
             }

@@ -1,0 +1,61 @@
+{
+  "settings": {
+    "allow_any_number": false,
+    "any_number_permitted": true,
+    "destinations": [
+      {
+        "caller_id": {
+          "kind": "number",
+          "number": "+15550100"
+        },
+        "description": "Buying something new",
+        "modes": [
+          "cold",
+          "warm"
+        ],
+        "name": "sales",
+        "target": {
+          "number": "+15550188"
+        }
+      },
+      {
+        "caller_id": {
+          "kind": "caller"
+        },
+        "description": "A partner's own line",
+        "modes": [
+          "cold"
+        ],
+        "name": "partner",
+        "target": {
+          "number": "+15550177"
+        }
+      },
+      {
+        "caller_id": {
+          "kind": "withheld"
+        },
+        "description": "Accounts, who never need a number back",
+        "modes": [
+          "warm"
+        ],
+        "name": "accounts",
+        "target": {
+          "number": "+15550166"
+        }
+      },
+      {
+        "description": "Problems with something already bought",
+        "modes": [
+          "cold"
+        ],
+        "name": "support",
+        "target": {
+          "extension": "201"
+        }
+      }
+    ],
+    "hold_prompt": null,
+    "silent_hold": false
+  }
+}

@@ -132,6 +132,7 @@ async fn a_call(world: &World, tenant: &TenantId, name: &str, age: Duration) -> 
                     at: started + jiff::SignedDuration::from_secs(2),
                 }),
                 kind: LegKind::Branch,
+                presented_caller: None,
             }],
         },
     )
@@ -258,6 +259,7 @@ async fn a_due_call_is_frozen_once_and_a_call_not_yet_due_waits() {
             started_at: jiff::Timestamp::now() - jiff::SignedDuration::from_secs(80),
             ended: None,
             kind: LegKind::Branch,
+            presented_caller: None,
         }],
     )
     .await

@@ -38,6 +38,7 @@ fn leg(
         started_at: at(from),
         ended_at: to.map(at),
         kind: LegKind::Branch,
+        presented_caller: None,
     }
 }
 
@@ -407,6 +408,33 @@ fn a_call_the_caller_labelled_carries_its_external_ref_and_every_other_has_no_su
     let mut without = record.clone();
     without.as_object_mut().unwrap().remove("external_ref");
     assert_eq!(without, unlabelled);
+}
+
+#[test]
+fn a_leg_that_presented_a_caller_id_records_it_and_every_other_has_no_such_key() {
+    let mut consulted = call();
+    let mut consult = leg(
+        None,
+        "sip:+15550199@198.51.100.9",
+        "answered",
+        Some(200),
+        30,
+        Some(32),
+    );
+    consult.kind = LegKind::Consult;
+    consult.presented_caller = Some("+15550100".to_owned());
+    let mut withheld = consult.clone();
+    withheld.presented_caller = Some("withheld".to_owned());
+    consulted.legs.push(consult);
+    consulted.legs.push(withheld);
+    let record = frozen(&consulted);
+    let legs = record["legs"].as_array().unwrap();
+    // The two legs added last present; the ring leg every call has does not, and has no such key.
+    assert_eq!(legs[1]["presented_caller"], "+15550100");
+    assert_eq!(legs[2]["presented_caller"], "withheld");
+    assert!(legs[0].get("presented_caller").is_none(), "{}", legs[0]);
+    // The published schema describes the key, so a record carrying it is still one it accepts.
+    assert_eq!(checked_against_the_schema(&record), Vec::<String>::new());
 }
 
 #[test]

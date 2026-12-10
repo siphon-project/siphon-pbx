@@ -1840,7 +1840,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
             108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
             125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141,
-            142, 143, 144, 145, 146, 147, 148, 149,
+            142, 143, 144, 145, 146, 147, 148, 149, 150, 151,
         ]
     );
     drop(connection);
@@ -3913,7 +3913,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
                 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123,
                 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
-                140, 141, 142, 143, 144, 145, 146, 147, 148, 149,
+                140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151,
             ]
         );
     }
@@ -4407,6 +4407,17 @@ async fn publish_claiming(
             .await
             .expect("the trunk column the directory reads");
     }
+    // And a transfer destination's caller ID (migration 0150), which every read of a destination selects.
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "ALTER TABLE transfer_destinations ADD COLUMN IF NOT EXISTS caller_id jsonb",
+            &[],
+        )
+        .await
+        .expect("the destination column the directory reads");
     let seen = directory::load(database, tenant, now())
         .await
         .expect("directory");
@@ -6008,6 +6019,7 @@ async fn every_leg_a_call_placed_is_stored_with_it_and_read_back_in_ring_order()
             at: ended,
         }),
         kind: siphon_pbx_core::calls::LegKind::Branch,
+        presented_caller: None,
     };
     let record = CallRecord {
         details: Default::default(),
@@ -6028,7 +6040,10 @@ async fn every_leg_a_call_placed_is_stored_with_it_and_read_back_in_ring_order()
         trace: Vec::new(),
         legs: vec![
             leg("201", Some(calls::LegOutcome::Cancelled), 487),
-            leg("202", Some(calls::LegOutcome::Answered), 200),
+            calls::LegRecord {
+                presented_caller: Some("+15550100".to_owned()),
+                ..leg("202", Some(calls::LegOutcome::Answered), 200)
+            },
             // A branch the control plane never reported an outcome for: it must read as still ringing
             // rather than borrow an outcome from the call.
             leg("203", None, 0),
@@ -6090,6 +6105,14 @@ async fn every_leg_a_call_placed_is_stored_with_it_and_read_back_in_ring_order()
     );
     assert_eq!(call.legs[0].aor.as_deref(), Some("sip:201@office.test"));
     assert_eq!(call.legs[0].target, "sip:201@192.0.2.10:5060");
+    // The caller ID a leg presented is kept with it; a leg that presented none keeps none.
+    assert_eq!(
+        call.legs
+            .iter()
+            .map(|leg| leg.presented_caller.as_deref())
+            .collect::<Vec<_>>(),
+        vec![None, Some("+15550100"), None]
+    );
 
     // The call log lists them too, so the console does not need a second request per call.
     let listed = calls::list(
@@ -6163,6 +6186,7 @@ async fn a_leg_that_cannot_be_stored_takes_its_whole_call_with_it() {
                 at,
             }),
             kind: siphon_pbx_core::calls::LegKind::Branch,
+            presented_caller: None,
         }],
     };
     assert!(
@@ -17774,6 +17798,7 @@ async fn a_recorded_call(
                     at: ended,
                 }),
                 kind: siphon_pbx_core::calls::LegKind::Branch,
+                presented_caller: None,
             })
             .collect(),
     };
@@ -22874,6 +22899,7 @@ async fn transcribed_call(
                     at: ended,
                 }),
                 kind: siphon_pbx_core::calls::LegKind::Branch,
+                presented_caller: None,
             })
             .collect(),
     };
@@ -30112,6 +30138,7 @@ async fn a_call_keeps_its_id_its_link_its_internal_direction_and_the_kind_of_eac
             at: record.started_at,
         }),
         kind,
+        presented_caller: None,
     };
     record.legs = vec![
         leg(LegKind::Branch, "201"),
@@ -31384,6 +31411,7 @@ async fn an_organisation_with_a_call_in_progress_is_not_deleted_until_the_call_h
                     at: started,
                 }),
                 kind: siphon_pbx_core::calls::LegKind::Branch,
+                presented_caller: None,
             }],
         ),
     )
@@ -31655,6 +31683,7 @@ mod registrations_per_node {
             started_at: call.started_at,
             ended: None,
             kind: siphon_pbx_core::calls::LegKind::Branch,
+            presented_caller: None,
         }];
         let id = calls::record(database, &node, &call).await.expect("record");
         let rows = database
@@ -31791,6 +31820,7 @@ mod registrations_per_node {
             started_at: call.started_at,
             ended: None,
             kind: siphon_pbx_core::calls::LegKind::Branch,
+            presented_caller: None,
         };
         let phone_leg = calls::LegRecord {
             leg_id: "leg-phone".to_owned(),
@@ -31801,6 +31831,7 @@ mod registrations_per_node {
             started_at: call.started_at,
             ended: None,
             kind: siphon_pbx_core::calls::LegKind::Branch,
+            presented_caller: None,
         };
         assert!(
             !calls::append_hop_legs(
@@ -34956,6 +34987,17 @@ async fn try_claiming(
     numbers: &[&str],
 ) -> (FlowId, PublishOutcome) {
     let database = &test.database;
+    // And a transfer destination's caller ID (migration 0150), which every read of a destination selects.
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "ALTER TABLE transfer_destinations ADD COLUMN IF NOT EXISTS caller_id jsonb",
+            &[],
+        )
+        .await
+        .expect("the destination column the directory reads");
     let seen = directory::load(database, tenant, now())
         .await
         .expect("directory");
@@ -35784,6 +35826,7 @@ async fn a_placed_call_its_bot_transferred_keeps_the_transfer_in_its_record_and_
             at,
         }),
         kind: siphon_pbx_core::calls::LegKind::Branch,
+        presented_caller: None,
     }];
     call.details = CallDetails {
         direction: Some(siphon_pbx_core::calls::CallDirection::Outbound),
@@ -41003,6 +41046,86 @@ async fn with_two_trunks_the_backfilled_numbers_belong_to_neither() {
 }
 
 #[tokio::test]
+async fn a_transfer_destinations_caller_id_is_kept_and_a_number_given_up_is_no_longer_presented() {
+    use siphon_pbx_core::transfer_destinations::{
+        self, TransferCallerId, TransferDestination, TransferMode, TransferSettings, TransferTarget,
+    };
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let by = Actor::Operator(&operator);
+    let added = numbers::add(
+        database,
+        by,
+        &tenant,
+        &NumberEntry {
+            from: "+442079460101".to_owned(),
+            to: None,
+            label: None,
+            trunk: None,
+        },
+    )
+    .await
+    .expect("a number of the organisation");
+    let settings = |caller_id: Option<TransferCallerId>| TransferSettings {
+        destinations: vec![TransferDestination {
+            name: "sales".into(),
+            description: "Buying something".to_owned(),
+            target: TransferTarget::Number("+15550199".to_owned()),
+            modes: vec![TransferMode::Cold, TransferMode::Warm],
+            caller_id,
+        }],
+        allow_any_number: false,
+        hold_prompt: None,
+        silent_hold: false,
+    };
+    let own = TransferCallerId::Number {
+        number: "+442079460101".to_owned(),
+    };
+    // A number the organisation does not own is refused and nothing is written; its own is kept.
+    let refused = transfer_destinations::replace(
+        database,
+        by,
+        &tenant,
+        &settings(Some(TransferCallerId::Number {
+            number: "+442079460199".to_owned(),
+        })),
+    )
+    .await;
+    assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
+    assert!(
+        transfer_destinations::get(database, &tenant)
+            .await
+            .expect("settings")
+            .destinations
+            .is_empty()
+    );
+    transfer_destinations::replace(database, by, &tenant, &settings(Some(own.clone())))
+        .await
+        .expect("written");
+    let used = transfer_destinations::for_a_transfer(database, &tenant)
+        .await
+        .expect("read for a transfer");
+    assert_eq!(used.destinations[0].caller_id, Some(own.clone()));
+
+    // The organisation gives the number up: the destination is still listed, as written, but a call that uses it
+    // presents nothing of it, which is what a destination with no caller ID does.
+    numbers::remove(database, by, &tenant, &added.id)
+        .await
+        .expect("number removed");
+    let stored = transfer_destinations::get(database, &tenant)
+        .await
+        .expect("settings");
+    assert_eq!(stored.destinations[0].caller_id, Some(own));
+    let used = transfer_destinations::for_a_transfer(database, &tenant)
+        .await
+        .expect("read for a transfer");
+    assert_eq!(used.destinations.len(), 1);
+    assert_eq!(used.destinations[0].caller_id, None);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn a_number_is_held_once_on_the_whole_system_and_never_outside_what_a_number_is() {
     let (test, tenant, _) = set_up().await;
     let database = &test.database;
@@ -43090,7 +43213,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
         vec![
             105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
             122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138,
-            139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149,
+            139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151,
         ]
     );
     drop(connection);
@@ -43493,7 +43616,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
         vec![
             106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
             123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
-            140, 141, 142, 143, 144, 145, 146, 147, 148, 149
+            140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151
         ]
     );
     assert_eq!(report.schema_version, latest_version());

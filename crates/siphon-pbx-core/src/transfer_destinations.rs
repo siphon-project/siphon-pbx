@@ -25,6 +25,7 @@
 use std::collections::{BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
+use siphon_pbx_flow::directory::OwnedNumbers;
 use siphon_pbx_flow::hold::HoldAudio;
 use siphon_pbx_flow::ids::{ExtensionId, PromptId, QueueId, TransferDestinationName};
 use siphon_pbx_flow::model::Reference;
@@ -32,7 +33,7 @@ use tokio_postgres::GenericClient;
 
 use crate::audit::{self, Actor};
 use crate::db::Database;
-use crate::error::{Error, Result, parse_stored};
+use crate::error::{Error, Result, parse_stored, to_stored};
 use crate::operators::SessionOperator;
 use crate::{TenantId, is_uuid, references};
 
@@ -100,6 +101,21 @@ pub enum TransferTarget {
     Queue(QueueId),
 }
 
+/// The caller ID a transfer to a number presents to the party it rings, in place of whatever the organisation's
+/// outbound flow would present. It rides on the one mechanism a call out already has
+/// (`siphon_pbx_flow::model::CallerId`): the `From` and `P-Asserted-Identity` the leg carries, and `Privacy: id`
+/// (RFC 3323, RFC 3325) where it is withheld.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TransferCallerId {
+    /// The original caller's own number. A caller who withheld theirs stays withheld.
+    Caller {},
+    /// One of the organisation's own numbers, which is checked when it is written and again when a call uses it.
+    Number { number: String },
+    /// Presented as anonymous (RFC 3323).
+    Withheld {},
+}
+
 /// One destination as an administrator writes it and reads it back.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -112,6 +128,11 @@ pub struct TransferDestination {
     pub target: TransferTarget,
     /// The ways it may be reached, at least one.
     pub modes: Vec<TransferMode>,
+    /// What the party rung sees as the caller, for a destination that is a number reached cold or warm (a warm
+    /// transfer's consult call). Absent is what it always was: whatever the outbound flow presents. A refer
+    /// is placed by the caller's own side, which the PBX cannot speak for, so it is ignored there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_id: Option<TransferCallerId>,
 }
 
 /// An organisation's transfer settings, as written: the whole list, whether any number is allowed, and what a
@@ -210,6 +231,8 @@ pub struct TransferPolicy {
 pub struct Targets {
     pub extensions: HashSet<String>,
     pub queues: HashSet<String>,
+    /// The organisation's own numbers, which a destination's caller ID may name.
+    pub numbers: OwnedNumbers,
 }
 
 fn check_name(name: &TransferDestinationName) -> Result<()> {
@@ -324,8 +347,55 @@ fn check_target(
     }
 }
 
+/// The destination's caller ID as it is kept, or why it is refused: only a number can present one (an
+/// extension, a ring and a queue are internal), not one reached only by a refer (the caller's own side places
+/// that call), and a number it names must be one of the organisation's own.
+fn check_caller_id(
+    destination: &TransferDestination,
+    targets: &Targets,
+) -> Result<Option<TransferCallerId>> {
+    let name = &destination.name;
+    let Some(caller_id) = &destination.caller_id else {
+        return Ok(None);
+    };
+    if !matches!(destination.target, TransferTarget::Number(_)) {
+        return Err(Error::Invalid(format!(
+            "transfer destination {name} is not a number, and a caller ID is presented only to a number: an \
+             extension, ring group or queue is internal and shows the caller as it always has"
+        )));
+    }
+    if destination.modes == [TransferMode::Refer] {
+        return Err(Error::Invalid(format!(
+            "transfer destination {name} is reached only by refer, which the caller's own side places, so the \
+             PBX cannot choose what it presents: list cold or warm too, or leave the caller ID out"
+        )));
+    }
+    match caller_id {
+        TransferCallerId::Caller {} | TransferCallerId::Withheld {} => Ok(Some(caller_id.clone())),
+        TransferCallerId::Number { number } => {
+            let number = number.trim();
+            if !siphon_pbx_flow::validate::is_dialable(number) {
+                return Err(Error::Invalid(format!(
+                    "transfer destination {name}'s caller ID {number:?} is not a number: digits, with an \
+                     optional leading +"
+                )));
+            }
+            if targets.numbers.owns(number) != Some(true) {
+                return Err(Error::Invalid(format!(
+                    "transfer destination {name}'s caller ID {number:?} is not one of this organisation's own \
+                     numbers: a transfer presents only a number the organisation owns"
+                )));
+            }
+            Ok(Some(TransferCallerId::Number {
+                number: number.to_owned(),
+            }))
+        }
+    }
+}
+
 /// `settings`' destinations as they are kept, or why they are refused: each name well formed and unique, each
-/// description one line, each mode list a set, and every target one of `targets`' or a dialable number.
+/// description one line, each mode list a set, every target one of `targets`' or a dialable number, and every
+/// caller ID one a number destination may present.
 pub fn check(settings: &TransferSettings, targets: &Targets) -> Result<Vec<TransferDestination>> {
     if settings.destinations.len() > MAX_DESTINATIONS {
         return Err(Error::Invalid(format!(
@@ -357,11 +427,13 @@ pub fn check(settings: &TransferSettings, targets: &Targets) -> Result<Vec<Trans
                 destination.name
             )));
         }
+        let caller_id = check_caller_id(destination, targets)?;
         checked.push(TransferDestination {
             name: destination.name.clone(),
             description,
             target: destination.target.clone(),
             modes,
+            caller_id,
         });
     }
     Ok(checked)
@@ -380,7 +452,7 @@ pub fn target_names(target: &TransferTarget, reference: &Reference<'_>) -> bool 
     }
 }
 
-const COLUMNS: &str = "name, description, target::text, modes";
+const COLUMNS: &str = "name, description, target::text, modes, caller_id::text";
 
 fn from_row(row: &tokio_postgres::Row) -> Result<TransferDestination> {
     let modes: Vec<String> = row.get(3);
@@ -392,6 +464,10 @@ fn from_row(row: &tokio_postgres::Row) -> Result<TransferDestination> {
             .iter()
             .map(|mode| TransferMode::from_stored(mode))
             .collect::<Result<_>>()?,
+        caller_id: row
+            .get::<_, Option<String>>(4)
+            .map(|stored| parse_stored("transfer destination caller id", &stored))
+            .transpose()?,
     })
 }
 
@@ -544,7 +620,12 @@ async fn targets_of(client: &impl GenericClient, tenant: &TenantId) -> Result<Ta
         .iter()
         .map(|row| row.get::<_, String>(0))
         .collect();
-    Ok(Targets { extensions, queues })
+    let numbers = crate::numbers::owned(client, tenant).await?;
+    Ok(Targets {
+        extensions,
+        queues,
+        numbers,
+    })
 }
 
 /// A one-line account of the settings for the audit log: every name with its modes, and any number. Never a
@@ -562,14 +643,20 @@ fn summary(
             .iter()
             .map(|destination| {
                 format!(
-                    "{} ({})",
+                    "{} ({}{})",
                     destination.name,
                     destination
                         .modes
                         .iter()
                         .map(|mode| mode.as_str())
                         .collect::<Vec<_>>()
-                        .join("/")
+                        .join("/"),
+                    match destination.caller_id {
+                        None => "",
+                        Some(TransferCallerId::Caller {}) => "; caller id caller",
+                        Some(TransferCallerId::Number { .. }) => "; caller id number",
+                        Some(TransferCallerId::Withheld {}) => "; caller id withheld",
+                    }
                 )
             })
             .collect::<Vec<_>>()
@@ -671,11 +758,17 @@ pub async fn replace(
                 what: "transfer destination",
                 reason: error.to_string(),
             })?;
+        let caller_id = destination
+            .caller_id
+            .as_ref()
+            .map(|caller_id| to_stored("transfer destination caller id", caller_id))
+            .transpose()?;
         let modes: Vec<&str> = destination.modes.iter().map(|mode| mode.as_str()).collect();
         transaction
             .execute(
-                "INSERT INTO transfer_destinations (tenant_id, name, description, target, modes, position)
-                 VALUES ($1::text::uuid, $2, $3, $4::text::jsonb, $5, $6)",
+                "INSERT INTO transfer_destinations
+                     (tenant_id, name, description, target, modes, position, caller_id)
+                 VALUES ($1::text::uuid, $2, $3, $4::text::jsonb, $5, $6, $7::text::jsonb)",
                 &[
                     &tenant.as_str(),
                     &destination.name.as_str(),
@@ -683,6 +776,7 @@ pub async fn replace(
                     &target,
                     &modes,
                     &position,
+                    &caller_id,
                 ],
             )
             .await?;
@@ -761,7 +855,18 @@ pub async fn for_a_transfer(database: &Database, tenant: &TenantId) -> Result<Fo
         return Err(Error::NotFound("organisation"));
     }
     let connection = database.get().await?;
-    let listed = destinations(&*connection, tenant).await?;
+    let mut listed = destinations(&*connection, tenant).await?;
+    // A number a destination presents is checked again here, where the call uses it: the organisation may have
+    // given the number up since the destination was written.
+    if listed
+        .iter()
+        .any(|destination| matches!(destination.caller_id, Some(TransferCallerId::Number { .. })))
+    {
+        let owned = crate::numbers::owned(&*connection, tenant).await?;
+        for destination in &mut listed {
+            presenting_only_what_is_owned(destination, tenant, &owned);
+        }
+    }
     let (allow_any_number, hold_prompt, silent_hold) = chosen(&*connection, tenant).await?;
     let permitted = policy_of(&*connection, false)
         .await?
@@ -793,6 +898,30 @@ pub async fn for_a_transfer(database: &Database, tenant: &TenantId) -> Result<Fo
     })
 }
 
+/// Drop a destination's caller ID when it names a number the organisation no longer owns, saying so: the transfer
+/// is then placed as a destination without one always was (whatever the outbound flow presents), never with a
+/// number that is not the organisation's to show.
+fn presenting_only_what_is_owned(
+    destination: &mut TransferDestination,
+    tenant: &TenantId,
+    owned: &OwnedNumbers,
+) {
+    let Some(TransferCallerId::Number { number }) = &destination.caller_id else {
+        return;
+    };
+    if owned.owns(number) == Some(true) {
+        return;
+    }
+    tracing::error!(
+        organisation = tenant.as_str(),
+        destination = destination.name.as_str(),
+        number,
+        "a transfer destination's caller ID is a number the organisation no longer owns; the transfer presents \
+         what the outbound flow presents instead"
+    );
+    destination.caller_id = None;
+}
+
 /// The names of the organisation's destinations, for the directory a flow is validated against.
 pub async fn names(
     client: &impl GenericClient,
@@ -813,6 +942,8 @@ mod tests {
         Targets {
             extensions: ["201", "202", "203"].map(str::to_owned).into(),
             queues: ["11111111-1111-4111-8111-111111111111".to_owned()].into(),
+            // The organisation owns +15550100 to +15550109.
+            numbers: OwnedNumbers::new([(15550100, 15550109)]),
         }
     }
 
@@ -822,6 +953,7 @@ mod tests {
             description: "Questions about an order".to_owned(),
             target,
             modes: vec![TransferMode::Cold],
+            caller_id: None,
         }
     }
 
@@ -1087,6 +1219,223 @@ mod tests {
             &TransferTarget::Number("201".to_owned()),
             &Reference::Extension(&alex)
         ));
+    }
+
+    fn presenting(
+        target: TransferTarget,
+        modes: &[TransferMode],
+        caller_id: TransferCallerId,
+    ) -> TransferSettings {
+        settings(vec![TransferDestination {
+            modes: modes.to_vec(),
+            caller_id: Some(caller_id),
+            ..destination("sales", target)
+        }])
+    }
+
+    fn sales_number() -> TransferTarget {
+        TransferTarget::Number("+15550199".to_owned())
+    }
+
+    fn own_number(number: &str) -> TransferCallerId {
+        TransferCallerId::Number {
+            number: number.to_owned(),
+        }
+    }
+
+    #[test]
+    fn every_kind_of_caller_id_is_kept_for_a_number_reached_cold_or_warm() {
+        for caller_id in [
+            TransferCallerId::Caller {},
+            own_number("+15550100"),
+            own_number("15550105"),
+            TransferCallerId::Withheld {},
+        ] {
+            for modes in [
+                vec![TransferMode::Cold],
+                vec![TransferMode::Warm],
+                vec![TransferMode::Cold, TransferMode::Warm],
+                // Ignored for the refer, and said so in the docs, but not refused beside a mode it applies to.
+                vec![TransferMode::Cold, TransferMode::Refer],
+            ] {
+                let kept = check(
+                    &presenting(sales_number(), &modes, caller_id.clone()),
+                    &targets(),
+                )
+                .expect("kept");
+                assert_eq!(kept[0].caller_id, Some(caller_id.clone()), "{modes:?}");
+            }
+        }
+        // The control: left out, none is kept, which is what a destination always was.
+        let kept = check(
+            &settings(vec![destination("sales", sales_number())]),
+            &targets(),
+        )
+        .expect("kept");
+        assert_eq!(kept[0].caller_id, None);
+    }
+
+    #[test]
+    fn a_number_that_is_not_the_organisations_own_is_refused_as_a_caller_id() {
+        for refused in [
+            "+15550110",
+            "+15550099",
+            "+31201234567",
+            "not a number",
+            "",
+            "0123",
+        ] {
+            let result = check(
+                &presenting(sales_number(), &[TransferMode::Cold], own_number(refused)),
+                &targets(),
+            );
+            let Err(Error::Invalid(message)) = result else {
+                panic!("{refused:?} must be refused: {result:?}");
+            };
+            assert!(
+                message.contains("caller ID") && message.contains("sales"),
+                "{message}"
+            );
+        }
+        // The control: the organisation's own numbers, under either spelling, are taken.
+        for owned in ["+15550100", "+15550109", "15550104"] {
+            assert!(
+                check(
+                    &presenting(sales_number(), &[TransferMode::Cold], own_number(owned)),
+                    &targets()
+                )
+                .is_ok(),
+                "{owned}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_caller_id_is_refused_for_a_destination_that_is_not_a_number() {
+        for target in [
+            TransferTarget::Extension("201".into()),
+            TransferTarget::RingGroup(vec!["202".into(), "203".into()]),
+            TransferTarget::Queue("11111111-1111-4111-8111-111111111111".into()),
+        ] {
+            for caller_id in [TransferCallerId::Caller {}, TransferCallerId::Withheld {}] {
+                let result = check(
+                    &presenting(target.clone(), &[TransferMode::Cold], caller_id),
+                    &targets(),
+                );
+                let Err(Error::Invalid(message)) = result else {
+                    panic!("{target:?} must refuse a caller ID: {result:?}");
+                };
+                assert!(message.contains("only to a number"), "{message}");
+            }
+            // The control: the same destination without one is taken.
+            assert!(check(&settings(vec![destination("sales", target)]), &targets()).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_caller_id_is_refused_for_a_destination_reached_only_by_refer() {
+        let result = check(
+            &presenting(
+                sales_number(),
+                &[TransferMode::Refer],
+                TransferCallerId::Withheld {},
+            ),
+            &targets(),
+        );
+        let Err(Error::Invalid(message)) = result else {
+            panic!("a refer-only destination must refuse a caller ID: {result:?}");
+        };
+        assert!(message.contains("only by refer"), "{message}");
+        // The control: the same with cold beside it is taken, and so is a refer-only one without a caller ID.
+        assert!(
+            check(
+                &presenting(
+                    sales_number(),
+                    &[TransferMode::Cold, TransferMode::Refer],
+                    TransferCallerId::Withheld {}
+                ),
+                &targets()
+            )
+            .is_ok()
+        );
+        let mut plain = destination("sales", sales_number());
+        plain.modes = vec![TransferMode::Refer];
+        assert!(check(&settings(vec![plain]), &targets()).is_ok());
+    }
+
+    #[test]
+    fn a_caller_id_is_written_with_its_kind_as_the_tag_and_nothing_else_is_read() {
+        for (caller_id, json) in [
+            (
+                TransferCallerId::Caller {},
+                serde_json::json!({ "kind": "caller" }),
+            ),
+            (
+                own_number("+15550100"),
+                serde_json::json!({ "kind": "number", "number": "+15550100" }),
+            ),
+            (
+                TransferCallerId::Withheld {},
+                serde_json::json!({ "kind": "withheld" }),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&caller_id).expect("json"), json);
+            assert_eq!(
+                serde_json::from_value::<TransferCallerId>(json).expect("read"),
+                caller_id
+            );
+        }
+        for refused in [
+            serde_json::json!({ "kind": "trunk" }),
+            serde_json::json!({ "kind": "number" }),
+            serde_json::json!({ "kind": "caller", "number": "+15550100" }),
+            serde_json::json!({}),
+        ] {
+            assert!(
+                serde_json::from_value::<TransferCallerId>(refused.clone()).is_err(),
+                "{refused}"
+            );
+        }
+        // A destination without one reads and writes as it did before the field existed.
+        let plain = destination("sales", sales_number());
+        let json = serde_json::to_value(&plain).expect("json");
+        assert!(json.get("caller_id").is_none(), "{json}");
+        let read: TransferDestination = serde_json::from_value(json).expect("read");
+        assert_eq!(read, plain);
+    }
+
+    #[test]
+    fn a_number_given_up_since_the_write_is_no_longer_presented() {
+        let tenant = TenantId::new("0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b");
+        let owned = OwnedNumbers::new([(15550100, 15550109)]);
+        let with = |caller_id| TransferDestination {
+            caller_id: Some(caller_id),
+            ..destination("sales", sales_number())
+        };
+        let mut given_up = with(own_number("+15550150"));
+        presenting_only_what_is_owned(&mut given_up, &tenant, &owned);
+        assert_eq!(given_up.caller_id, None);
+        // The controls: a number still owned, and the two kinds that name none, are left as written.
+        for caller_id in [
+            own_number("+15550100"),
+            TransferCallerId::Caller {},
+            TransferCallerId::Withheld {},
+        ] {
+            let mut kept = with(caller_id.clone());
+            presenting_only_what_is_owned(&mut kept, &tenant, &owned);
+            assert_eq!(kept.caller_id, Some(caller_id));
+        }
+    }
+
+    #[test]
+    fn the_audit_summary_says_which_kind_of_caller_id_and_never_the_number() {
+        let listed = vec![TransferDestination {
+            caller_id: Some(own_number("+15550100")),
+            ..destination("sales", sales_number())
+        }];
+        let line = summary(&listed, false, None, false);
+        assert!(line.starts_with("sales (cold; caller id number)"), "{line}");
+        assert!(!line.contains("5550100") && !line.contains("5550199"));
     }
 
     #[test]

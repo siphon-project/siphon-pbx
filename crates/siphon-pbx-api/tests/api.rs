@@ -4409,6 +4409,7 @@ async fn a_call_carries_the_facts_it_kept_and_null_for_the_ones_it_did_not() {
             at: answered,
         }),
         kind: siphon_pbx_core::calls::LegKind::Transfer,
+        presented_caller: None,
     }];
     siphon_pbx_core::calls::record(&test.database, &node, &internal)
         .await
@@ -4574,6 +4575,7 @@ async fn a_calls_legs_reach_the_console_with_the_call_each_under_its_own_call_id
                 at,
             }),
             kind: siphon_pbx_core::calls::LegKind::Branch,
+            presented_caller: None,
         }
     };
     siphon_pbx_core::calls::record(
@@ -20597,6 +20599,7 @@ async fn transcribed_call(
                         at: ended,
                     }),
                     kind: siphon_pbx_core::calls::LegKind::Branch,
+                    presented_caller: None,
                 })
                 .collect(),
         },
@@ -31276,6 +31279,156 @@ async fn the_operator_forbids_any_number_for_every_organisation_and_its_named_de
 }
 
 #[tokio::test]
+async fn a_transfer_destinations_caller_id_is_written_read_back_and_held_to_the_organisations_numbers()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let path = "/api/v1/settings/transfer-destinations";
+    let sales = |caller_id: Value| {
+        let mut destination = json!({ "name": "sales", "description": "Buying something new",
+            "target": { "number": "+15550188" }, "modes": ["cold", "warm"] });
+        if !caller_id.is_null() {
+            destination["caller_id"] = caller_id;
+        }
+        transfer_settings(json!([destination]), false)
+    };
+    // Refused with 422, each against a positive control just below: a number the organisation does not own, an
+    // internal target, and a destination reached only by refer.
+    for (settings, why) in [
+        (
+            sales(json!({ "kind": "number", "number": "+15570100" })),
+            "a number the organisation does not own",
+        ),
+        (
+            transfer_settings(
+                json!([{ "name": "support", "description": "Support",
+                         "target": { "extension": "201" }, "modes": ["cold"],
+                         "caller_id": { "kind": "withheld" } }]),
+                false,
+            ),
+            "an internal target",
+        ),
+        (
+            transfer_settings(
+                json!([{ "name": "sales", "description": "Buying something new",
+                         "target": { "number": "+15550188" }, "modes": ["refer"],
+                         "caller_id": { "kind": "caller" } }]),
+                false,
+            ),
+            "a destination reached only by refer",
+        ),
+    ] {
+        let refused = office.json("PUT", path, settings).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{why}: {}",
+            refused.body
+        );
+        assert!(
+            refused.body.to_string().contains("caller ID"),
+            "{why} names the rule: {}",
+            refused.body
+        );
+    }
+    // An unknown kind is not one of the three.
+    let unknown = office
+        .json("PUT", path, sales(json!({ "kind": "trunk" })))
+        .await;
+    assert!(unknown.status.is_client_error(), "{}", unknown.body);
+
+    // The positive controls: every kind is kept, and read back as written.
+    for caller_id in [
+        json!({ "kind": "caller" }),
+        json!({ "kind": "number", "number": "+15550100" }),
+        json!({ "kind": "withheld" }),
+    ] {
+        let written = office.json("PUT", path, sales(caller_id.clone())).await;
+        assert_eq!(written.status, StatusCode::OK, "{}", written.body);
+        assert_eq!(written.body["destinations"][0]["caller_id"], caller_id);
+        assert_eq!(office.get(path).await.body, written.body);
+    }
+    // Absent is none, and is not written back as null.
+    let plain = office.json("PUT", path, sales(Value::Null)).await;
+    assert_eq!(plain.status, StatusCode::OK, "{}", plain.body);
+    assert!(
+        plain.body["destinations"][0].get("caller_id").is_none(),
+        "{}",
+        plain.body
+    );
+
+    // The same rules over the operator's own route.
+    let operator_path = format!("/api/v1/operator/organisations/{office_id}/transfer-destinations");
+    let refused = operator
+        .json(
+            "PUT",
+            &operator_path,
+            sales(json!({ "kind": "number", "number": "+15570100" })),
+        )
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    let by_operator = operator
+        .json(
+            "PUT",
+            &operator_path,
+            sales(json!({ "kind": "number", "number": "+15550100" })),
+        )
+        .await;
+    assert_eq!(by_operator.status, StatusCode::OK, "{}", by_operator.body);
+    assert_eq!(
+        operator.get(&operator_path).await.body["destinations"][0]["caller_id"],
+        json!({ "kind": "number", "number": "+15550100" })
+    );
+
+    // The fixture the app's tests read: a destination of each kind, as answered here.
+    let all = office
+        .json(
+            "PUT",
+            path,
+            transfer_settings(
+                json!([
+                    { "name": "sales", "description": "Buying something new",
+                      "target": { "number": "+15550188" }, "modes": ["cold", "warm"],
+                      "caller_id": { "kind": "number", "number": "+15550100" } },
+                    { "name": "partner", "description": "A partner's own line",
+                      "target": { "number": "+15550177" }, "modes": ["cold"],
+                      "caller_id": { "kind": "caller" } },
+                    { "name": "accounts", "description": "Accounts, who never need a number back",
+                      "target": { "number": "+15550166" }, "modes": ["warm"],
+                      "caller_id": { "kind": "withheld" } },
+                    { "name": "support", "description": "Problems with something already bought",
+                      "target": { "extension": "201" }, "modes": ["cold"] }
+                ]),
+                false,
+            ),
+        )
+        .await;
+    assert_eq!(all.status, StatusCode::OK, "{}", all.body);
+    let fixture = json!({ "settings": all.body });
+    let expected = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&fixture).expect("json")
+    );
+    let fixture_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api/transfer-caller-id.fixture.json");
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&fixture_path, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&fixture_path).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "web/src/api/transfer-caller-id.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn a_provisioning_token_sets_an_organisations_destinations_recorded_in_the_organisations_log()
 {
     let test = TestDatabase::migrated().await.expect("test database");
@@ -32422,6 +32575,7 @@ async fn call_detail_records_and_their_deliveries_are_the_shape_the_web_app_read
             at: ended,
         }),
         kind: LegKind::Branch,
+        presented_caller: None,
     };
     siphon_pbx_core::calls::record(
         &test.database,

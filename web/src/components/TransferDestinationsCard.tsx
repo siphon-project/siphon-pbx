@@ -3,14 +3,20 @@ import { api } from "../api/client";
 import type { TransferDestination, TransferSettingsView, TransferTarget } from "../api/types";
 import { refresh, useDirectory } from "../directory";
 import {
+  CALLER_ID_KINDS,
   MODES,
   TARGET_KINDS,
   type TargetKind,
   anyNumberRefused,
   blankDestination,
+  callerIdApplies,
+  callerIdKind,
   emptyTarget,
   kindOf,
+  settled,
+  withCallerIdKind,
   withMode,
+  type CallerIdKind,
 } from "../transferDestinations";
 import { unavailable, useViewing } from "../view";
 import { Field } from "./Fields";
@@ -47,7 +53,7 @@ export function TransferDestinationsCard() {
   }, [load]);
 
   const update = (index: number, destination: TransferDestination) =>
-    setDestinations(destinations.map((candidate, other) => (other === index ? destination : candidate)));
+    setDestinations(destinations.map((candidate, other) => (other === index ? settled(destination) : candidate)));
 
   const save = async () => {
     setBusy(true);
@@ -100,6 +106,7 @@ export function TransferDestinationsCard() {
               onRemove={() => setDestinations(destinations.filter((_, other) => other !== index))}
               extensions={directory.extensions.map((extension) => ({ value: extension.number, label: `${extension.number} ${extension.name}` }))}
               queues={directory.queues.map((queue) => ({ value: queue.id, label: queue.name }))}
+              ownNumbers={directory.numbers.map((entry) => entry.from)}
             />
           ))}
           <div>
@@ -176,12 +183,14 @@ function DestinationRow({
   onRemove,
   extensions,
   queues,
+  ownNumbers,
 }: {
   destination: TransferDestination;
   onChange: (destination: TransferDestination) => void;
   onRemove: () => void;
   extensions: Choice[];
   queues: Choice[];
+  ownNumbers: string[];
 }) {
   const kind = kindOf(destination.target);
   const setTarget = (target: TransferTarget) => onChange({ ...destination, target });
@@ -235,7 +244,66 @@ function DestinationRow({
           ))}
         </span>
       </Field>
+      {callerIdApplies(destination) ? (
+        <CallerIdField destination={destination} onChange={onChange} ownNumbers={ownNumbers} />
+      ) : null}
     </div>
+  );
+}
+
+/** What the party rung sees as the caller. Offered only where the PBX places the call itself: a number reached
+ *  cold or warm (a warm transfer's consult call). A refer is placed by the caller's own side. */
+function CallerIdField({
+  destination,
+  onChange,
+  ownNumbers,
+}: {
+  destination: TransferDestination;
+  onChange: (destination: TransferDestination) => void;
+  ownNumbers: string[];
+}) {
+  const kind = callerIdKind(destination);
+  const listId = `own-numbers-${destination.name || "new"}`;
+  return (
+    <Field
+      label="Caller ID shown to the destination"
+      hint={
+        destination.modes.includes("refer")
+          ? "Not used for a refer: the caller's own side places that call."
+          : "What the person called sees. Left as the outbound flow decides, nothing changes."
+      }
+    >
+      <span className="row" style={{ flexWrap: "wrap" }}>
+        <select
+          className="select"
+          value={kind}
+          onChange={(event) => onChange(withCallerIdKind(destination, event.target.value as CallerIdKind))}
+        >
+          {CALLER_ID_KINDS.map((entry) => (
+            <option key={entry.kind} value={entry.kind} title={entry.means}>
+              {entry.label}
+            </option>
+          ))}
+        </select>
+        {destination.caller_id?.kind === "number" ? (
+          <>
+            <input
+              className="input mono"
+              aria-label="One of the organisation's own numbers"
+              list={listId}
+              value={destination.caller_id.number}
+              placeholder="+15550100"
+              onChange={(event) => onChange({ ...destination, caller_id: { kind: "number", number: event.target.value } })}
+            />
+            <datalist id={listId}>
+              {ownNumbers.map((number) => (
+                <option key={number} value={number} />
+              ))}
+            </datalist>
+          </>
+        ) : null}
+      </span>
+    </Field>
   );
 }
 

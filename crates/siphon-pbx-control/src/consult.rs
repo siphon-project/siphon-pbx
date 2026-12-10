@@ -155,6 +155,22 @@ pub async fn pump(
 
 #[cfg(test)]
 mod tests {
+    /// A carrier that refuses the consult because of the caller ID it was given (`403`) is not tried again
+    /// under another: the transfer fails with the carrier's own code, which the bot is told.
+    #[test]
+    fn a_consult_the_carrier_refuses_with_403_fails_with_that_code() {
+        let (verdict, reason) = super::verdict_of(
+            &super::ConsultInput::Ended {
+                code: Some(403),
+                reason: "Forbidden".to_owned(),
+            },
+            false,
+        )
+        .expect("a verdict");
+        assert_eq!(verdict, super::TransferVerdict::Failed);
+        assert!(reason.contains("(403)"), "{reason}");
+    }
+
     use super::*;
 
     #[test]

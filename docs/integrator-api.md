@@ -303,6 +303,22 @@ Scope `organisations:read`. The organisation's transfer settings:
   and `_`, unique), `description` what it is told the destination is for, `target` where the call goes and never
   sent to a bot (`{"extension": "201"}`, `{"number": "+15550100"}`, `{"ring_group": ["201", "202"]}` or
   `{"queue": "<queue id>"}`), and `modes` how it may be reached (`cold`, `warm`, `refer`).
+- `caller_id` (optional): the caller ID the party rung sees, for a destination that is a number reached `cold` or
+  `warm` (a warm transfer's consult call). `{"kind": "caller"}` is the original caller's number (a caller who
+  withheld theirs stays withheld), `{"kind": "number", "number": "+15550100"}` is one of the organisation's own
+  numbers, and `{"kind": "withheld"}` presents as anonymous (`Privacy: id`, RFC 3323, with no asserted identity; the `From` is the trunk's own identity, as for any withheld call out). Left out, the organisation's
+  outbound flow decides, as it always did. It rides on the same identity a call out has (`From`,
+  `P-Asserted-Identity`), and a trunk whose carrier will not present a number it did not assign may still
+  override it. **A `refer` is placed by the caller's own side, so the PBX cannot choose what it presents:** the
+  setting is ignored for a refer listed beside `cold` or `warm`, and refused for a destination whose only mode is
+  `refer`. It is also refused for an extension, a ring group and a queue, which are internal. A call back placed
+  to a destination (not a transfer) does not use it. A number the organisation has given up since is checked
+  again when a call uses the destination: the transfer is then placed as if no `caller_id` were set, and the
+  PBX logs an error. The far side is shown the number in `From` and `P-Asserted-Identity` only: no `Diversion`
+  or `History-Info` names the organisation's own number. **A carrier that refuses the call because of the
+  identity (`403`) is not retried with another one:** the transfer fails with the carrier's own final code, and
+  the bot's transfer answer says so (`the destination could not be reached (403)`). The call record's leg names
+  the caller ID it presented, see [call detail records](call-detail-records.md).
 - `allow_any_number`: whether the organisation lets its bot transfer to a number it names.
 - `any_number_permitted`: whether the operator lets organisations allow that. While it is `false`,
   `allow_any_number` is treated as off and cannot be turned on.
@@ -325,7 +341,8 @@ and a field left out is reset, so send everything the organisation should keep. 
   written.
 - 409 `conflict`: the body leaves out a destination one of the organisation's flows still names.
 - 422 `invalid`: a destination does not hold up, for instance an extension or queue the organisation does not
-  have, or a ring of several extensions in `warm` mode.
+  have, a ring of several extensions in `warm` mode, or a `caller_id` that is a number the organisation does not
+  own, on a destination that is not a number, or on one reached only by `refer`.
 
 The write is in the organisation's audit log as the operator (`transfer-destinations.replaced`), naming each
 destination and its modes but never a target's number.
