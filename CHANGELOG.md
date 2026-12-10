@@ -23,6 +23,7 @@ All notable changes to siphon-pbx are documented here. The format follows
   is unknown (null in the API, "unknown" on the capture page) and the score carries no delay impairment. Jitter is
   converted on the clock rate of the audio the call's SDP negotiated (48 kHz for Opus, 8 kHz for G.722 per RFC 3551)
   instead of a fixed 8 kHz, falling back to 8 kHz only when no SDP was captured.
+
 ### Added
 
 - **A call record names the caller ID each leg presented.** A leg that dialled a number (a carrier dial, a cold
