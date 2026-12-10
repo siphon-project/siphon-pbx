@@ -8,6 +8,15 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A placed call can carry a label of the caller's own.** An optional `destination.external_ref` (1 to 128 printable
+  ASCII characters, else 422 naming the rule; migration 0149, expanding) on `POST /api/v1/calls` and
+  `POST /operator/organisations/{id}/calls`, for either kind of destination. It is stored with the call, comes back
+  as `external_ref` in the call's record (both `GET`s once the call is over, and the call history), is told to the
+  voice bot at the top level of its session brief, and is carried in the call detail record (a field added within
+  version 1; absent, not null, where there is none). It is not part of `instructions`, so it does not reach the
+  model. `docs/integrator-api.md` also says what the bot session of a placed call sees: no Prepare event, the brief's
+  `call_id` is the SIP Call-ID, and the `202` id is the record's and the CDR's `call_id`.
+
 - **An operator token can place a call for an organisation.** A new operator scope, `calls:originate` (migration 0148,
   contracting, as 0140 and 0145 were; it also marks a call an operator placed), implied by no other scope as
   `calls:web` is: `POST /operator/organisations/{id}/calls` takes the body of an organisation's own `POST /api/v1/calls`,

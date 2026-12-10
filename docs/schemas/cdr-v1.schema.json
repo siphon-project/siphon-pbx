@@ -14,6 +14,7 @@
     "cdr_id": { "type": "string", "description": "This record's own id. Receivers dedupe on it." },
     "call_id": { "type": "string" },
     "linked_call_id": { "type": ["string", "null"], "description": "The root call this one was placed on behalf of, when it was." },
+    "external_ref": { "type": "string", "description": "The caller's own label for a call it placed through the API (destination.external_ref). Absent for every other call, and for a record frozen before it existed." },
     "sip_call_id": { "type": "string" },
     "organisation": {
       "type": "object",

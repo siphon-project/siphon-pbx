@@ -1311,6 +1311,13 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 148,
         sql: include_str!("../migrations/0148_operator_placed_calls.sql"),
     },
+    Migration {
+        version: 149,
+        name: "placed call external ref",
+        // **Expanding.** A nullable column the release before it neither reads nor writes.
+        compatible_from: 148,
+        sql: include_str!("../migrations/0149_placed_call_external_ref.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

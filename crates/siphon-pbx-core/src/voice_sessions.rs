@@ -164,6 +164,12 @@ pub struct SessionBrief {
     /// `CONTEXT_VERSION` 1 as an optional field.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub web_call: Option<crate::calls::WebCallRef>,
+    /// The caller's own label for a call it placed through the API (`destination.external_ref`), so the bot
+    /// that is dialled can find what was set up for the call before it was placed. Left out, never sent as
+    /// `null`, of every other call, and at the top level rather than in `context` for the reason `web_call`
+    /// is. Added within `CONTEXT_VERSION` 1 as an optional field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_ref: Option<String>,
     /// On a consult, what the bot that asked for the transfer said the call is about, for this bot to tell
     /// the destination. Left out of every other brief.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -790,6 +796,7 @@ mod tests {
 
     fn brief() -> SessionBrief {
         SessionBrief {
+            external_ref: None,
             call_id: "b2b-1@example.invalid".to_owned(),
             instructions: "Ask what they want.".to_owned(),
             options: vec![BriefOption {
@@ -812,6 +819,7 @@ mod tests {
     /// A brief for the same call carrying `organisation`'s context, as a bot set to `organisation` is told.
     fn brief_for(organisation: &TenantId, name: &str) -> SessionBrief {
         SessionBrief {
+            external_ref: None,
             context: Some(CallContext {
                 version: crate::call_context::CONTEXT_VERSION,
                 organisation: crate::call_context::OrganisationContext {
@@ -867,6 +875,7 @@ mod tests {
             placed.clone(),
             &owner(&office, &assistant),
             SessionBrief {
+                external_ref: None,
                 call_id: String::new(),
                 ..brief()
             },
@@ -1089,6 +1098,7 @@ mod tests {
             consult.clone(),
             &owner,
             SessionBrief {
+                external_ref: None,
                 kind: SessionKind::Consult,
                 summary: Some("wants to change an order".to_owned()),
                 ..brief()
@@ -1161,6 +1171,7 @@ mod tests {
     #[test]
     fn a_consult_brief_says_so_and_carries_the_summary_and_a_callers_carries_neither() {
         let consult = serde_json::to_value(SessionBrief {
+            external_ref: None,
             kind: SessionKind::Consult,
             summary: Some("wants to change an order".to_owned()),
             ..brief()
@@ -1259,6 +1270,7 @@ mod tests {
         // weigh it as if it meant something. Leaving the field out says "this option's name is all there
         // is", which is what an author who typed no description meant.
         let brief = SessionBrief {
+            external_ref: None,
             call_id: "b2b-1@example.invalid".to_owned(),
             instructions: "Ask.".to_owned(),
             options: vec![
@@ -1298,6 +1310,7 @@ mod tests {
         // Positive control first: the call that came in on a token says which one, and what the backend
         // called it, beside `context` rather than inside it.
         let web = SessionBrief {
+            external_ref: None,
             web_call: Some(crate::calls::WebCallRef {
                 id: "5a7c1d3e-0000-4000-8000-000000000001".to_owned(),
                 marker: Some("order-77".to_owned()),
@@ -1313,6 +1326,7 @@ mod tests {
         assert!(json.get("context").is_none(), "context is a bot setting");
         // A token with no marker names no marker, rather than a null.
         let unmarked = SessionBrief {
+            external_ref: None,
             web_call: Some(crate::calls::WebCallRef {
                 id: "5a7c1d3e-0000-4000-8000-000000000001".to_owned(),
                 marker: None,
@@ -1328,6 +1342,24 @@ mod tests {
         // The brief of any other call has no such field at all, so a bot written before it is unaffected.
         let json = serde_json::to_value(brief()).expect("serialize");
         assert!(json.get("web_call").is_none(), "{json}");
+        assert_eq!(crate::call_context::CONTEXT_VERSION, 1);
+    }
+
+    #[test]
+    fn an_external_ref_is_named_at_the_top_of_the_brief_and_left_out_of_every_other() {
+        // Positive control first: a call the backend labelled says so, beside `context` and not inside it, and
+        // whatever the bot's own context setting.
+        let labelled = SessionBrief {
+            external_ref: Some("order-1234".to_owned()),
+            ..brief()
+        };
+        let json = serde_json::to_value(&labelled).expect("serialize");
+        assert_eq!(json["external_ref"], "order-1234");
+        assert!(json.get("context").is_none(), "context is a bot setting");
+        // The brief of any other call has no such field at all, rather than a null, so a bot written before
+        // it is unaffected.
+        let json = serde_json::to_value(brief()).expect("serialize");
+        assert!(json.get("external_ref").is_none(), "{json}");
         assert_eq!(crate::call_context::CONTEXT_VERSION, 1);
     }
 
@@ -1384,6 +1416,7 @@ mod tests {
         };
         let audio = voice_bot_audio::effective(BotMedia::BotTurns, &changed);
         let json = serde_json::to_value(SessionBrief {
+            external_ref: None,
             media: BotMedia::BotTurns,
             audio,
             ..brief()
@@ -1409,6 +1442,7 @@ mod tests {
             let json = serde_json::to_value(SessionBrief { media, ..brief() }).expect("serialize");
             assert_eq!(json["media"], media.as_str(), "with no context");
             let json = serde_json::to_value(SessionBrief {
+                external_ref: None,
                 media,
                 ..brief_for(&tenants().0, "Example Office")
             })
@@ -1690,6 +1724,7 @@ mod tests {
             Err(ReportError::NotWaiting)
         );
         let filled = SessionBrief {
+            external_ref: None,
             instructions: "Now say hello.".to_owned(),
             ..brief()
         };

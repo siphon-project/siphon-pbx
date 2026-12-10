@@ -54,7 +54,9 @@ with the same `cdr_id`: **dedupe on `cdr_id`**. Records are not guaranteed to ar
 
 ## The record
 
-The body is the frozen record, exactly as stored. `version` moves only when a field is renamed, retyped or
+The body is the frozen record, exactly as stored. A call placed through the API with a `destination.external_ref`
+carries it as a top-level `external_ref` string (beside `linked_call_id`); the key is **absent**, not null, from the
+record of every other call and from a record frozen before it existed. `version` moves only when a field is renamed, retyped or
 changes meaning; a field may be added within a version, so ignore what you do not know. Times are RFC 3339 in UTC,
 durations are milliseconds.
 

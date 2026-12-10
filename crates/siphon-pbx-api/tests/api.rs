@@ -13656,6 +13656,7 @@ fn open_a_session(
             bot: siphon_pbx_core::VoiceBotId::new(bot),
         },
         siphon_pbx_core::voice_sessions::SessionBrief {
+            external_ref: None,
             call_id: format!("b2b-{token}@example.invalid"),
             instructions: "Ask what the caller wants.".to_owned(),
             options: Vec::new(),
@@ -13687,6 +13688,7 @@ fn open_a_consult(
             bot: siphon_pbx_core::VoiceBotId::new(bot),
         },
         siphon_pbx_core::voice_sessions::SessionBrief {
+            external_ref: None,
             call_id: format!("consult-{token}@example.invalid"),
             instructions: "Ask whether they take the call.".to_owned(),
             options: Vec::new(),
@@ -13729,6 +13731,7 @@ async fn open_a_session_with_context(
             bot: siphon_pbx_core::VoiceBotId::new(bot),
         },
         siphon_pbx_core::voice_sessions::SessionBrief {
+            external_ref: None,
             call_id: format!("b2b-{token}@example.invalid"),
             instructions: "Ask what the caller wants.".to_owned(),
             options: Vec::new(),
@@ -14658,6 +14661,7 @@ fn open_a_preparing_session(
             bot: siphon_pbx_core::VoiceBotId::new(bot),
         },
         siphon_pbx_core::voice_sessions::SessionBrief {
+            external_ref: None,
             call_id: format!("b2b-{token}@example.invalid"),
             instructions: String::new(),
             options: Vec::new(),
@@ -15281,6 +15285,7 @@ async fn a_consult_brief_is_the_shape_published_for_bot_authors() {
             bot: siphon_pbx_core::VoiceBotId::new(&bot_id),
         },
         siphon_pbx_core::voice_sessions::SessionBrief {
+            external_ref: None,
             call_id: "consult-00000000000000d1@example.invalid".to_owned(),
             instructions: siphon_pbx_core::voice_sessions::consult_instructions("support"),
             options: Vec::new(),
@@ -26722,6 +26727,7 @@ async fn a_token_reads_back_only_the_calls_it_placed_and_the_history_says_which_
             token_name: request.requested_by.name(),
             trunk: Some(trunk_id.clone()),
             placed_by_operator: false,
+            external_ref: request.external_ref.clone(),
         },
     )
     .await
@@ -26825,7 +26831,12 @@ mod operator_placed_calls {
 
     /// The call ends: the live adapter writes its record, marked as an operator's, the way it does.
     async fn record_as_the_adapter_does(world: &World, call_id: &str, marked_as_operator: bool) {
-        let request = world.placer.asked().remove(0);
+        let request = world
+            .placer
+            .asked()
+            .into_iter()
+            .find(|request| request.call_id == call_id)
+            .expect("the placer was asked for this call");
         let now = jiff::Timestamp::now();
         siphon_pbx_core::calls::record_originated(
             &world.test.database,
@@ -26856,11 +26867,18 @@ mod operator_placed_calls {
                 token_name: request.requested_by.name(),
                 trunk: None,
                 placed_by_operator: marked_as_operator && request.requested_by.is_operator(),
+                external_ref: request.external_ref.clone(),
             },
         )
         .await
         .expect("recorded");
-        world.placer.asked.lock().unwrap().clear();
+        // No longer in progress for the placer: what is read back now is the record.
+        world
+            .placer
+            .asked
+            .lock()
+            .unwrap()
+            .retain(|request| request.call_id != call_id);
     }
 
     #[tokio::test]
@@ -27074,6 +27092,143 @@ mod operator_placed_calls {
             "{}",
             unavailable.body
         );
+        world.test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn an_external_ref_is_checked_kept_and_read_back_on_both_routes_and_a_call_without_one_has_none()
+     {
+        let mut world = world().await;
+        let path = calls_path(&world.office_id);
+        let org_token = token_with(&mut world.office, "Backend", json!(["calls:originate"])).await;
+        let labelled = |bot: &str, external_ref: Value| json!({ "to": "+15550100", "destination": { "voice_bot": bot, "external_ref": external_ref } });
+
+        // The refusals name the rule, on both routes alike; the accepted one beside them is the control.
+        let too_long = "x".repeat(129);
+        for (external_ref, rule) in [
+            (json!(""), "1 to 128 characters"),
+            (json!(too_long), "1 to 128 characters"),
+            (json!("order\n1234"), "printable ASCII"),
+            (json!(" order-1234"), "no space at either end"),
+            (json!(1234), ""),
+        ] {
+            let request = labelled(&world.bot, external_ref.clone());
+            let by_organisation = world
+                .office
+                .as_a_backend(
+                    "POST",
+                    "/api/v1/calls",
+                    Some(&org_token),
+                    Some(request.clone()),
+                )
+                .await;
+            let by_operator = world
+                .operator
+                .as_a_program("POST", &path, &world.token, Some(request))
+                .await;
+            for reply in [&by_organisation, &by_operator] {
+                assert_eq!(
+                    reply.status,
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "{external_ref}: {}",
+                    reply.body
+                );
+                let message = reply.body["error"]["message"].as_str().unwrap_or_default();
+                assert!(message.contains(rule), "{external_ref}: {message}");
+            }
+        }
+        assert!(
+            world.placer.asked().is_empty(),
+            "nothing refused was placed"
+        );
+
+        // Accepted on both routes, handed to the placer with the label; and an extension takes one too.
+        let order = labelled(&world.bot, json!("order-1234"));
+        let by_organisation = world
+            .office
+            .as_a_backend(
+                "POST",
+                "/api/v1/calls",
+                Some(&org_token),
+                Some(order.clone()),
+            )
+            .await;
+        let by_operator = world
+            .operator
+            .as_a_program("POST", &path, &world.token, Some(order))
+            .await;
+        let to_a_desk = world
+            .operator
+            .as_a_program(
+                "POST",
+                &path,
+                &world.token,
+                Some(json!({ "to": "+15550100", "destination": { "extension": "201", "external_ref": "desk-7" } })),
+            )
+            .await;
+        let unlabelled = world
+            .operator
+            .as_a_program("POST", &path, &world.token, Some(body(&world.bot)))
+            .await;
+        for reply in [&by_organisation, &by_operator, &to_a_desk, &unlabelled] {
+            assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.body);
+        }
+        let refs: Vec<Option<String>> = world
+            .placer
+            .asked()
+            .into_iter()
+            .map(|request| request.external_ref)
+            .collect();
+        assert_eq!(
+            refs,
+            vec![
+                Some("order-1234".to_owned()),
+                Some("order-1234".to_owned()),
+                Some("desk-7".to_owned()),
+                None
+            ]
+        );
+
+        // Read back once the call is over: the record carries the label, on both GETs, and the call with
+        // none carries no such key.
+        let ids: Vec<String> = [&by_organisation, &by_operator, &to_a_desk, &unlabelled]
+            .iter()
+            .map(|reply| reply.body["id"].as_str().expect("id").to_owned())
+            .collect();
+        for id in &ids {
+            record_as_the_adapter_does(&world, id, true).await;
+        }
+        let organisation_read = world
+            .office
+            .as_a_backend(
+                "GET",
+                &format!("/api/v1/calls/{}", ids[0]),
+                Some(&org_token),
+                None,
+            )
+            .await;
+        assert_eq!(
+            organisation_read.status,
+            StatusCode::OK,
+            "{}",
+            organisation_read.body
+        );
+        assert_eq!(organisation_read.body["external_ref"], "order-1234");
+        for (id, expected) in [
+            (&ids[1], Some("order-1234")),
+            (&ids[2], Some("desk-7")),
+            (&ids[3], None),
+        ] {
+            let read = world
+                .operator
+                .as_a_program("GET", &format!("{path}/{id}"), &world.token, None)
+                .await;
+            assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+            match expected {
+                Some(expected) => assert_eq!(read.body["external_ref"], expected),
+                None => assert!(read.body.get("external_ref").is_none(), "{}", read.body),
+            }
+        }
         world.test.finish().await.expect("cleanup");
     }
 
@@ -42366,7 +42521,7 @@ async fn every_answer_of_placing_a_call_fits_the_schema_the_document_gives_its_s
             .await;
         api.hold("POST", template, 202, &reply);
     }
-    assert_eq!(placer.asked().len(), 3, "each example was placed");
+    assert_eq!(placer.asked().len(), 4, "each example was placed");
 
     // 202, with the id the record will be written under.
     let placed = office

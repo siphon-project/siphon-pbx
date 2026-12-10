@@ -16,6 +16,11 @@
 //! written under. `GET /calls/{id}` answers `in_progress` until the call is over, and the call's record
 //! once it is — the same shape the call history shows, limited to calls this token placed.
 //!
+//! **A label of the caller's own.** `destination.external_ref` is how a backend that set the call up before
+//! placing it recognises it afterwards: it is stored with the call and comes back in the record, in the voice
+//! bot's brief and in the call detail record. While the call is still in progress the answer is the id and
+//! the state only; the label is in the record once the call is over.
+//!
 //! **An operator places and reads back the same way.** `POST /operator/organisations/{id}/calls` takes the
 //! same body, checks it with the same code, and is held to the same organisation limits and answered the same
 //! way; it differs in who asks (an operator, from the console or with a `calls:originate` operator token) and
@@ -143,6 +148,11 @@ pub(crate) struct NewDestination {
     instructions: Option<String>,
     #[serde(default)]
     extension: Option<String>,
+    /// The caller's own label for the call, 1 to 128 printable characters ([`originate::check_external_ref`]):
+    /// stored with the call, told to a voice bot in its brief, carried in the call detail record and read
+    /// back. For either kind of destination.
+    #[serde(default)]
+    external_ref: Option<String>,
 }
 
 /// The organisation's token on this request, if it may place calls.
@@ -274,6 +284,10 @@ async fn accept(
             "to is a number: an optional + and up to 32 digits",
         ));
     }
+    let external_ref = asked.destination.external_ref.clone();
+    if let Some(external_ref) = &external_ref {
+        originate::check_external_ref(external_ref).map_err(ApiError::invalid)?;
+    }
     let destination = destination(state, tenant, asked.destination).await?;
     let Some(placer) = &state.originate else {
         return Err(ApiError::new(
@@ -293,6 +307,7 @@ async fn accept(
             tenant: tenant.clone(),
             to,
             destination,
+            external_ref,
             requested_by: requester,
         })
         .map_err(refused)?;

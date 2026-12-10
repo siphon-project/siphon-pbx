@@ -925,6 +925,7 @@ impl Run<'_> {
                 }
             };
             let brief = SessionBrief {
+                external_ref: self.request.external_ref.clone(),
                 // Named once siphon-sip has placed the call and said what its Call-ID is.
                 call_id: String::new(),
                 instructions: instructions.to_owned(),
@@ -1672,6 +1673,7 @@ impl Run<'_> {
             token_name: self.request.requested_by.name(),
             trunk: self.trunk.as_ref().map(|trunk| trunk.as_str().to_owned()),
             placed_by_operator: self.request.requested_by.is_operator(),
+            external_ref: self.request.external_ref.clone(),
         };
         if let Err(error) = services
             .history

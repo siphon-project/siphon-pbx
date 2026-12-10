@@ -6195,6 +6195,7 @@ impl Calling<'_> {
             },
         };
         let brief = SessionBrief {
+            external_ref: None,
             call_id: self.sip_call_id.to_owned(),
             instructions,
             // Both halves: the word to report, and what it covers. Sending the word alone was a bug —
@@ -6502,6 +6503,7 @@ impl Calling<'_> {
         // What the bot can be told now. The instructions, the options and the deadline are the Voice bot
         // block's, which has not run: it fills them in when it takes the call.
         let brief = SessionBrief {
+            external_ref: None,
             call_id: self.sip_call_id.to_owned(),
             instructions: String::new(),
             options: Vec::new(),
@@ -7360,6 +7362,7 @@ impl Calling<'_> {
             crate::originate::Target::Uri(uri) | crate::originate::Target::Aor(uri) => uri.clone(),
         };
         let brief = SessionBrief {
+            external_ref: None,
             // Named once siphon-sip has placed the leg.
             call_id: String::new(),
             instructions: crate::consult::instructions(&said_to(&to)),
@@ -8067,6 +8070,8 @@ impl Calling<'_> {
                 bot: bot.clone(),
                 instructions: request.instructions.clone(),
             },
+            // A bot's callback carries no label of the caller's.
+            external_ref: None,
             requested_by: siphon_pbx_core::originate::Requester::VoiceBot {
                 bot,
                 sip_call_id: self.sip_call_id.to_owned(),
@@ -22833,6 +22838,7 @@ pub(crate) mod tests {
                 token.clone(),
                 &owner,
                 SessionBrief {
+                    external_ref: None,
                     call_id: "e2e-1@example.invalid".to_owned(),
                     instructions: "Ask what the caller is calling about.".to_owned(),
                     options: vec![BriefOption {
