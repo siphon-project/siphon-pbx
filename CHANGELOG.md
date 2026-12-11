@@ -22,10 +22,6 @@ All notable changes to siphon-pbx are documented here. The format follows
   register the trunk. The leg now goes to the owning node over the signed hop, as a flow's call out through such a
   trunk already did once `outbound_via_owner` was set, which is now the default (#538).
 
-- **The payload-type numbers each party agreed are kept across a bridge, a warm transfer join and a cold transfer.**
-  A telephone-event number one side agreed (for example 96) is no longer replaced by the other side's (101) on
-  the far leg (RFC 3264 section 8.3.2).
-
 ### Added
 
 - **The web interface can be framed by named origins.** `SIPHON_PBX_FRAME_ANCESTORS` (YAML `frame_ancestors`) takes a
@@ -39,9 +35,6 @@ All notable changes to siphon-pbx are documented here. The format follows
   organisation that adds a bot for the calls it places (`destination.voice_bot`) keeps its inbound flows on the
   operator's. Publishing a flow naming it is refused while the deployment has no bot, and a call that meets that
   later takes the block's unavailable output. The flow editor's bot picker offers it, and the flow schema lists it.
-- **siphon-sip 1.23.0, siphon-rtp 1.3.0 and the control SDK 0.18.0.** The telephony stack and the e2e pins move up
-  together.
-
 - **A trusted reverse proxy can sign people in.** With single-organisation mode, `SIPHON_PBX_TRUSTED_PROXY_SOURCES`
   and `SIPHON_PBX_TRUSTED_PROXY_SECRET_FILE` make every request the user named by the proxy's identity headers, when
   it comes from the proxy's networks with its secret, and 401 otherwise. The user is created on first sight and kept

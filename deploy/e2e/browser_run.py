@@ -298,13 +298,10 @@ class Capture:
             self.process.kill()
 
 
-def tshark_rows(pcap, display_filter, fields, decode_as=None, options=()):
+def tshark_rows(pcap, display_filter, fields, decode_as=None):
     """One list of strings per packet that matches, in the order of `fields`. A field the packet lacks is an
-    empty string. `decode_as` lists port rules (`udp.port==...,rtp`) in place of the heuristics; `options`
-    lists preferences (`protocol.name:value`) set for this read."""
+    empty string. `decode_as` lists port rules (`udp.port==...,rtp`) in place of the heuristics."""
     command = ["tshark", "-r", str(pcap)]
-    for option in options:
-        command += ["-o", option]
     if decode_as:
         # No SDP either: a SIP message in the capture would set up RTP conversations of its own, which take
         # precedence over a port rule, and what an RTP leg is must not depend on what the signalling said.
