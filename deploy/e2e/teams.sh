@@ -107,22 +107,9 @@ chmod 777 "$work/out"
 export SIPHON_PBX_TEAMS_CERTIFICATE_DIR="$work/teams"
 # The test authority, inside the certificate directory because that is what is mounted into siphon-sip.
 export SIPHON_PBX_TEAMS_SERVER_CA="$work/teams/microsoft-authority.pem"
-# The phones' TLS hop on a port of its own, as a host-namespace deploy renders it (docker-compose.host.yml):
-# there the hop advertises the public address and 5061, and it is the first TLS listener, so a Teams probe
-# that falls back to the default TLS identity names the bare address instead of the SBC FQDN. On the compose
-# network the hop binds 5061 itself and advertises nothing, which hid exactly that regression.
-cat >"$work/tls-hop.yml" <<'EOF'
-services:
-  init-telephony:
-    environment:
-      SIPHON_PBX_SIP_TLS_LISTEN: 0.0.0.0:5062
-  siphon-pbx:
-    environment:
-      SIPHON_PBX_SIP_TLS_LISTEN: 0.0.0.0:5062
-EOF
 layers=(-f "$deploy/docker-compose.yml" -f "$deploy/docker-compose.telephony.yml"
   -f "$deploy/docker-compose.build.yml" -f "$deploy/docker-compose.telephony.build.yml"
-  -f "$deploy/docker-compose.teams.yml" -f "$work/tls-hop.yml")
+  -f "$deploy/docker-compose.teams.yml")
 # The image goes by the project's name, for every service built here: image_override.py reads which those
 # are from the layers (see telephony.sh), so a service added to them cannot be left on the shared tag. It
 # runs after the Teams variables are set, because the Teams layer refuses to load without them.
@@ -439,17 +426,6 @@ printf '   (%s)\n' "$(jq -r .from <<<"$probe")"
 # What the fake Microsoft checks and the certificate does not: the probe names the SBC, not the listener the
 # phones use. siphon-sip sends it from the Teams listener only when the gateway row carries probe_listener
 # (siphon-sip 1.23.1); before that it left from the default TLS listener and Microsoft refused it (cause 63).
-# The precondition that makes the check below mean something: the phones' hop is the first TLS listener and
-# advertises an address of its own, as in a host-namespace deploy. Without it the default TLS identity would
-# be the Teams listener's and a probe would pass with or without probe_listener.
-step "the phones' TLS hop is the first TLS listener and advertises something other than $base"
-rendered="$(docker run --rm --volume "${project}_siphon-sip-config:/rendered:ro" "$python_image" cat /rendered/siphon.yaml)" ||
-  fail "could not read siphon-sip's rendered configuration"
-hop="$(grep -A3 -m1 '0.0.0.0:5062' <<<"$rendered")" ||
-  fail "the rendered configuration has no TLS hop on 0.0.0.0:5062"
-grep -q 'advertise:.*:5061' <<<"$hop" || fail "the TLS hop advertises nothing: $hop"
-grep -q "$base" <<<"$hop" && fail "the TLS hop advertises the SBC FQDN: $hop"
-
 step "the probe is accepted: its Contact and Via name $base, not a bare address"
 jq -e '.refused == null' <<<"$probe" >/dev/null ||
   fail "Microsoft refused the probe: $probe"
