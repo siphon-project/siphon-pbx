@@ -6887,11 +6887,19 @@ dtmf_capture="$work/dtmf-events.pcap"
 dtmf_capture_log="$work/dtmf-events-capture.log"
 dtmf_capture_start "$dtmf_capture" "$dtmf_capture_log" "$dtmf_caller_port" "$dtmf_carrier_port"
 
+mkdir -p "$work/carrier"
+rm -f "$work"/carrier/carrier_dtmf_events_uas_*_messages.log
 dtmf_carrier="$(docker run --detach $(sipp_network) \
-  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  --volume "$work/scenarios:/scenarios:ro" --volume "$work/carrier:/carrier" --workdir /carrier "$sipp_image" \
   -sf /scenarios/carrier_dtmf_events_uas.xml \
   -i "$stack_address" -p 5090 -mi "$stack_address" -mp "$dtmf_carrier_port" \
-  -m 10 -timeout 120s)"
+  -m 1 -timeout 120s -trace_msg -aa)"
+# The carrier answers the gateway's OPTIONS probes (-aa) and exits after its one call (-m 1), so phone_passed sees
+# its status; the INVITE waits for a probe, so it goes to a destination the gateway holds to be up.
+for _ in $(seq 140); do
+  grep -qs '^OPTIONS sip:' "$work"/carrier/carrier_dtmf_events_uas_*_messages.log 2>/dev/null && break
+  sleep 0.25
+done
 call_id="e2e-dtmf-events-$run@example.invalid"
 dtmf_call_passed=1
 docker run --rm $(sipp_network) \
@@ -6914,11 +6922,19 @@ dtmf_events_assert "$dtmf_capture" "$dtmf_caller_port" "$dtmf_carrier_port" carr
 
 # The hold and the resume, as a call of their own: every SDP the caller is sent names 96 (the scenario's own
 # checks, which fail the run by its exit status) and every one the carrier is sent names 101.
+mkdir -p "$work/carrier"
+rm -f "$work"/carrier/carrier_dtmf_hold_uas_*_messages.log
 dtmf_carrier="$(docker run --detach $(sipp_network) \
-  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  --volume "$work/scenarios:/scenarios:ro" --volume "$work/carrier:/carrier" --workdir /carrier "$sipp_image" \
   -sf /scenarios/carrier_dtmf_hold_uas.xml \
   -i "$stack_address" -p 5090 -mi "$stack_address" -mp 6189 \
-  -m 10 -timeout 120s)"
+  -m 1 -timeout 120s -trace_msg -aa)"
+# The carrier answers the gateway's OPTIONS probes (-aa) and exits after its one call (-m 1), so phone_passed sees
+# its status; the INVITE waits for a probe, so it goes to a destination the gateway holds to be up.
+for _ in $(seq 140); do
+  grep -qs '^OPTIONS sip:' "$work"/carrier/carrier_dtmf_hold_uas_*_messages.log 2>/dev/null && break
+  sleep 0.25
+done
 call_id="e2e-dtmf-hold-$run@example.invalid"
 if ! docker run --rm $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
