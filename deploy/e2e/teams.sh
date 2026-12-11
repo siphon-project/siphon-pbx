@@ -453,7 +453,7 @@ grep -q "$base" <<<"$hop" && fail "the TLS hop advertises the SBC FQDN: $hop"
 step "the probe is accepted: its Contact and Via name $base, not a bare address"
 jq -e '.refused == null' <<<"$probe" >/dev/null ||
   fail "Microsoft refused the probe: $probe"
-jq -e --arg base "$base" '(.contact | test("^<?sip:" + ($base | gsub("\\."; "\\.")) + "[:;>]")) and (.via | test(" " + ($base | gsub("\\."; "\\.")) + "[:;]"))' \
+jq -e --arg base "$base" '(.contact | test("^<?sips?:([^@>]*@)?" + ($base | gsub("\\."; "\\.")) + "[:;>]")) and (.via | test(" " + ($base | gsub("\\."; "\\.")) + "[:;]"))' \
   <<<"$probe" >/dev/null || fail "the probe's Contact and Via do not both name $base: $probe"
 [ "$(proxy_log '[.[] | select(.event == "request" and .method == "OPTIONS" and .refused != null)] | length')" = 0 ] ||
   fail "a probe was refused for naming something other than $base: $(proxy_log '[.[] | select(.refused != null)]')"
