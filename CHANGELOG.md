@@ -23,7 +23,9 @@ All notable changes to siphon-pbx are documented here. The format follows
   advertises the FQDN whatever the other listeners advertise. Needs a siphon-sip that reads `probe_listener` on
   gateway source rows (1.23.1). The Teams end-to-end now runs with the hop on a port of its own, as a
   host-namespace deploy does, and its fake Microsoft checks the probe's Contact and Via host, which the
-  certificate check alone did not.
+  certificate check alone did not. **Teams on a host-namespace deploy is not fully fixed by this release:** a call
+  toward Teams that finds no probe connection up, and the ACK and BYE of every call, still leave with the phones'
+  TLS identity until siphon-sip 1.23.2, which 1.0.14 pins.
 
 ## [1.0.12] - 2026-12-11
 
