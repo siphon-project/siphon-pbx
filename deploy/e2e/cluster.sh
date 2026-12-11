@@ -1187,7 +1187,7 @@ set_via_owner false
 # handed to a voice bot, which a carrier that refuses the call never reaches.
 step "A4 a call placed through the operator API on the second node reaches the carrier from the first"
 placed_bot="$(api_call POST /voice-bots "$(jq -cn --arg endpoint "ws://$first_prefix.4:9002/stream" \
-  --arg secret "a secret for the bot of placed calls" '{name: "Placed", endpoint: $endpoint, secret: $secret}')" |
+  --arg secret "$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')" '{name: "Placed", endpoint: $endpoint, secret: $secret}')" |
   jq -r .id)"
 [ -n "$placed_bot" ] && [ "$placed_bot" != null ] || fail "the voice bot for placed calls was not configured"
 # place_through_the_operator_api <name>: asks the second node to call a number out, and prints the carrier's
