@@ -300,6 +300,10 @@
 #                                      keypress each sends arrives on the other's own number, as Wireshark
 #                                      reads a capture of both legs. The packet counts are printed beside the
 #                                      verdict, and audio toward both parties is asserted first
+#   a transfer and telephone-event   the same for a caller on 96 whom a voice bot transfers, cold and (after the
+#     numbers                          consult is accepted) warm, to a number reached through a carrier on 101:
+#                                      every SDP after the join names the receiver's own number and the
+#                                      keypresses cross on them, read by Wireshark
 #   a transcribe step run first      the step at the top of a flow, before anything has answered: it takes
 #                                      its next port, the copy starts at the answer, and the bridge puts it
 #                                      back. Its failed port hangs up, so the port is on the wire
@@ -628,6 +632,71 @@ phone_passed() { # <container> <what the phone was there to check>
     docker rm --force "$1" >/dev/null 2>&1 || true
     fail "a rung phone failed its own checks (exit: $status): $2"
   fi
+}
+
+# dtmf_capture_start <pcap> <log> <port> <port>: tshark inside the stack's namespace on those two UDP media ports,
+# started in the background (`dtmf_capture_job`) and not returned from until it says it is capturing: the file
+# is created before the socket is open, so waiting for the file would lose the first packets. The payload-type
+# steps read the result with rtp_events.py, which shares no code with the engine that relayed the packets.
+dtmf_capture_start() {
+  command -v tshark >/dev/null || fail "tshark is not installed, and it is the decoder the payload-type steps read the media with"
+  command -v nsenter >/dev/null || fail "nsenter is not installed, and the capture is taken inside the stack's namespace"
+  local in_stack=(sudo -n) stack_pid capturing=""
+  if [ "$host_network" != 1 ]; then
+    stack_pid="$(docker inspect --format '{{.State.Pid}}' "$(compose ps --quiet telephony-net)")"
+    [ -n "$stack_pid" ] && [ "$stack_pid" != 0 ] || fail "the stack's namespace has no process to enter"
+    in_stack=(sudo -n nsenter --target "$stack_pid" --net)
+  fi
+  "${in_stack[@]}" tshark -i any -f "udp port $3 or udp port $4" -w "$1" -q 2>"$2" &
+  dtmf_capture_job=$!
+  for _ in $(seq 40); do
+    if [ "$(grep -c -F "Capturing on" "$2" || true)" -ge 1 ]; then
+      capturing=1
+      break
+    fi
+    sleep 0.25
+  done
+  if [ -z "$capturing" ]; then
+    tail -n 20 "$2" >&2
+    fail "tshark did not start capturing inside the stack's namespace"
+  fi
+}
+# dtmf_capture_stop <pcap>: lets the engine's last packets be captured, then stops and flushes the capture
+# whatever the call did.
+dtmf_capture_stop() {
+  sleep 1
+  sudo -n pkill -INT -f -- "-w $1" || true
+  wait "$dtmf_capture_job" || true
+  sudo -n chmod a+r "$1"
+}
+# dtmf_events_assert <pcap> <caller port> <far port> <the far party's name>: what Wireshark read at each end.
+# The positive controls come first, and are printed beside the verdict: a capture with no audio at all, or no
+# keypress, would also have no keypress on the wrong number. The caller sent digit 5 on its own 96 and is owed
+# the far party's digit 1 on 96; the far party sent digit 1 on its own 101 and is owed the caller's 5 on 101.
+dtmf_events_assert() {
+  local seen to_caller to_far
+  seen="$(python3 "$here/rtp_events.py" "$1" --caller-port "$2" --carrier-port "$3")" ||
+    fail "tshark could not read the capture of the call's media"
+  jq -e '.to_caller.audio > 0 and .to_carrier.audio > 0' <<<"$seen" >/dev/null || {
+    printf '%s\n' "$seen" >&2
+    fail "the capture holds no audio toward both parties, so no media crossed the bridge and the numbers say nothing"
+  }
+  to_caller="$(jq -r '.to_caller.events | length' <<<"$seen")"
+  to_far="$(jq -r '.to_carrier.events | length' <<<"$seen")"
+  printf '   telephone-event packets read by Wireshark: %s to the caller, %s to the %s (%s)\n' \
+    "$to_caller" "$to_far" "$4" "$(jq -c '[.to_caller.events[0], .to_carrier.events[0]]' <<<"$seen")"
+  [ "$to_caller" -gt 0 ] && [ "$to_far" -gt 0 ] || {
+    printf '%s\n' "$seen" >&2
+    fail "no keypress reached one of the parties (to the caller: $to_caller, to the $4: $to_far)"
+  }
+  jq -e '.to_caller.events | all(.payload_type == 96 and .event == 1)' <<<"$seen" >/dev/null || {
+    printf '%s\n' "$seen" >&2
+    fail "the $4's keypress did not reach the caller as telephone-event 96, the number it agreed"
+  }
+  jq -e '.to_carrier.events | all(.payload_type == 101 and .event == 5)' <<<"$seen" >/dev/null || {
+    printf '%s\n' "$seen" >&2
+    fail "the caller's keypress did not reach the $4 as telephone-event 101, the number it agreed"
+  }
 }
 
 finish() {
@@ -6788,8 +6857,6 @@ if step 2 "a bridge keeps each party's telephone-event number: a caller on 96 an
 # tshark (rtp_events.py), which shares no code with the engine that relayed the packets: the payload type is
 # its reading of the RTP header, the keypress its reading of the RFC 4733 payload. The caller sends digit 5 on
 # 96 and the carrier digit 1 on 101, so each packet is attributed to the party that sent it.
-command -v tshark >/dev/null || fail "tshark is not installed, and it is the decoder this step reads the media with"
-command -v nsenter >/dev/null || fail "nsenter is not installed, and the capture is taken inside the stack's namespace"
 cp "$here/invite_dtmf_events_uac.xml" "$work/scenarios/invite_dtmf_events_uac.xml"
 cp "$here/invite_dtmf_hold_uac.xml" "$work/scenarios/invite_dtmf_hold_uac.xml"
 cp "$here/carrier_dtmf_events_uas.xml" "$work/scenarios/carrier_dtmf_events_uas.xml"
@@ -6818,28 +6885,7 @@ dtmf_caller_port=6184
 dtmf_carrier_port=6185
 dtmf_capture="$work/dtmf-events.pcap"
 dtmf_capture_log="$work/dtmf-events-capture.log"
-dtmf_capture_in_stack=(sudo -n)
-if [ "$host_network" != 1 ]; then
-  dtmf_stack_pid="$(docker inspect --format '{{.State.Pid}}' "$(compose ps --quiet telephony-net)")"
-  [ -n "$dtmf_stack_pid" ] && [ "$dtmf_stack_pid" != 0 ] || fail "the stack's namespace has no process to enter"
-  dtmf_capture_in_stack=(sudo -n nsenter --target "$dtmf_stack_pid" --net)
-fi
-"${dtmf_capture_in_stack[@]}" tshark -i any -f "udp port $dtmf_caller_port or udp port $dtmf_carrier_port" \
-  -w "$dtmf_capture" -q 2>"$dtmf_capture_log" &
-dtmf_capture_job=$!
-# Capturing once tshark says so, not once its file appears: the file is created before the socket is open.
-dtmf_capturing=""
-for _ in $(seq 40); do
-  if [ "$(grep -c -F "Capturing on" "$dtmf_capture_log" || true)" -ge 1 ]; then
-    dtmf_capturing=1
-    break
-  fi
-  sleep 0.25
-done
-if [ -z "$dtmf_capturing" ]; then
-  tail -n 20 "$dtmf_capture_log" >&2
-  fail "tshark did not start capturing inside the stack's namespace"
-fi
+dtmf_capture_start "$dtmf_capture" "$dtmf_capture_log" "$dtmf_caller_port" "$dtmf_carrier_port"
 
 dtmf_carrier="$(docker run --detach $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
@@ -6854,11 +6900,7 @@ docker run --rm $(sipp_network) \
   -i "$stack_address" -p 5178 -mi "$stack_address" -mp "$dtmf_caller_port" \
   -s +15550186 -cid_str "$call_id" \
   -m 1 -timeout 90s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1 || dtmf_call_passed=""
-# Let the engine's last packets be captured, then stop and flush the capture whatever the call did.
-sleep 1
-sudo -n pkill -INT -f -- "-w $dtmf_capture" || true
-wait "$dtmf_capture_job" || true
-sudo -n chmod a+r "$dtmf_capture"
+dtmf_capture_stop "$dtmf_capture"
 if [ -z "$dtmf_call_passed" ]; then
   tail -n 40 "$work/sipp-$call_id.log" >&2
   docker logs "$dtmf_carrier" 2>&1 | tail -n 40 >&2
@@ -6868,33 +6910,7 @@ fi
 phone_passed "$dtmf_carrier" "the carrier is offered and answered on its own telephone-event 101 through the bridge"
 docker rm --force "$dtmf_carrier" >/dev/null 2>&1 || true
 
-# What Wireshark read at each end. The positive controls come first, and are printed beside the verdict: a
-# capture with no audio at all, or no keypress, would also have no keypress on the wrong number.
-dtmf_seen="$(python3 "$here/rtp_events.py" "$dtmf_capture" \
-  --caller-port "$dtmf_caller_port" --carrier-port "$dtmf_carrier_port")" ||
-  fail "tshark could not read the capture of the call's media"
-jq -e '.to_caller.audio > 0 and .to_carrier.audio > 0' <<<"$dtmf_seen" >/dev/null || {
-  printf '%s\n' "$dtmf_seen" >&2
-  fail "the capture holds no audio toward both parties, so no media crossed the bridge and the numbers say nothing"
-}
-dtmf_to_caller="$(jq -r '.to_caller.events | length' <<<"$dtmf_seen")"
-dtmf_to_carrier="$(jq -r '.to_carrier.events | length' <<<"$dtmf_seen")"
-printf '   telephone-event packets read by Wireshark: %s to the caller, %s to the carrier (%s)\n' \
-  "$dtmf_to_caller" "$dtmf_to_carrier" "$(jq -c '[.to_caller.events[0], .to_carrier.events[0]]' <<<"$dtmf_seen")"
-[ "$dtmf_to_caller" -gt 0 ] && [ "$dtmf_to_carrier" -gt 0 ] || {
-  printf '%s\n' "$dtmf_seen" >&2
-  fail "no keypress reached one of the parties (to the caller: $dtmf_to_caller, to the carrier: $dtmf_to_carrier)"
-}
-# The carrier's keypress (digit 1, sent on 101) reaches the caller on the caller's own 96.
-jq -e '.to_caller.events | all(.payload_type == 96 and .event == 1)' <<<"$dtmf_seen" >/dev/null || {
-  printf '%s\n' "$dtmf_seen" >&2
-  fail "the carrier's keypress did not reach the caller as telephone-event 96, the number it agreed"
-}
-# And the caller's (digit 5, sent on 96) reaches the carrier on the carrier's own 101.
-jq -e '.to_carrier.events | all(.payload_type == 101 and .event == 5)' <<<"$dtmf_seen" >/dev/null || {
-  printf '%s\n' "$dtmf_seen" >&2
-  fail "the caller's keypress did not reach the carrier as telephone-event 101, the number it agreed"
-}
+dtmf_events_assert "$dtmf_capture" "$dtmf_caller_port" "$dtmf_carrier_port" carrier
 
 # The hold and the resume, as a call of their own: every SDP the caller is sent names 96 (the scenario's own
 # checks, which fail the run by its exit status) and every one the carrier is sent names 101.
@@ -10790,6 +10806,79 @@ grep -qE '^Privacy: id' <<<"$caller_id_received" && ! grep -q '^P-Asserted-Ident
   fail "a withheld caller was presented to the carrier under the original-caller setting: $caller_id_received"
 printf '   (cold to a number: no setting, an own number, the caller, withheld and a withheld caller, each as the carrier received it)\n'
 
+# ── 4d. Payload-type numbers across a transfer (RFC 3264 section 8.3.2: each party keeps the numbers it agreed).
+# A caller who agreed telephone-event 96 is transferred by its bot to a number reached through a carrier that
+# agreed 101, cold here and warm in the warm transfer step (both call this). After the join, Wireshark (the
+# capture is read by rtp_events.py, which shares no code with the engine) has to read the carrier's keypress
+# arriving at the caller on 96 and the caller's at the carrier on 101, and the scenarios check that every SDP
+# each side is sent names its own number. The carrier is plain RTP so SIPp can send and read the media; a phone
+# is offered SRTP, which SIPp cannot do (see the payload-type step's comment). The positive controls are the
+# transfer itself completing, audio toward both parties and a keypress seen at each, all printed beside the verdict.
+dtmf_transfer_settings() {
+  api_call PUT /settings/transfer-destinations '{
+    "destinations": [{"name": "support", "description": "A line outside the office",
+      "target": {"number": "+15550118"}, "modes": ["cold", "warm"]}],
+    "allow_any_number": false}'
+}
+dtmf_transfer_media() { # <label> <cold|warm> <carrier scenario>
+  local label="$1" mode="$2" carrier="$3" call_id="e2e-dtmf-transfer-$1-$run@example.invalid" passed=1
+  local capture="$work/dtmf-transfer-$1.pcap" capture_log="$work/dtmf-transfer-$1-capture.log" saw record
+  cp "$here/invite_dtmf_transferred_uac.xml" "$work/scenarios/invite_dtmf_transferred_uac.xml"
+  cp "$here/$carrier" "$work/scenarios/$carrier"
+  cp "$here/menu_digit_one.pcap" "$work/scenarios/menu_digit_one.pcap"
+  cp "$here/caller_events_96.pcap" "$work/scenarios/caller_events_96.pcap"
+  cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
+  dtmf_transfer_settings | jq -e '.destinations[0].target.number == "+15550118"' >/dev/null ||
+    fail "the $label transfer's destination was not set"
+  api_call PUT /organisation/outbound-flow \
+    "$(jq -cn --arg flow "$transfer_out_flow" '{flow_id: $flow}')" >/dev/null
+  rm -f "$work"/carrier/"${carrier%.xml}"_*_messages.log
+  dtmf_capture_start "$capture" "$capture_log" 6244 6248
+  carrier_container="$(docker run --detach $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" --volume "$work/carrier:/carrier" --workdir /carrier \
+    "$sipp_image" -sf "/scenarios/$carrier" \
+    -i "$stack_address" -p 5090 -mi "$stack_address" -mp 6248 -m 1 -timeout 150s -trace_msg -aa)"
+  # The gateway is probed with OPTIONS and marked down when three in a row go unanswered (see caller_id_invite):
+  # the INVITE is held back until one was seen, so it goes to a destination that is up.
+  for _ in $(seq 140); do
+    grep -qs '^OPTIONS sip:' "$work/carrier/${carrier%.xml}"_*_messages.log 2>/dev/null && break
+    sleep 0.25
+  done
+  if [ "$mode" = warm ]; then
+    start_warm_bot accept 2
+  else
+    start_transfer_bot '[{"destination": "support", "mode": "cold"}]'
+  fi
+  transfer_bot_call invite_dtmf_transferred_uac.xml 5141 6244 "$call_id" || passed=""
+  dtmf_capture_stop "$capture"
+  if [ -z "$passed" ]; then
+    tail -n 40 "$work/sipp-$call_id.log" >&2
+    docker logs "$carrier_container" 2>&1 | tail -n 40 >&2
+    docker logs "$bot_container" 2>&1 | tail -n 20 >&2
+    fail "a caller on telephone-event 96 was not transferred $mode to a carrier on 101 and kept on 96 in every SDP"
+  fi
+  phone_passed "$carrier_container" "the carrier is offered and answered on its own telephone-event 101 by the $mode transfer"
+  docker rm --force "$carrier_container" >/dev/null 2>&1 || true
+  carrier_container=""
+  if [ "$mode" = warm ]; then
+    saw="$(warm_bot_saw "$call_id")"
+    jq -e '[.[] | select(.consult != true and .reattached != true)] | length == 1
+      and (.[0].transfers[0].body == {outcome: "completed"})
+      and ([.[] | select(.consult == true)][0].report == {outcome: "accept"})' <<<"$saw" >/dev/null ||
+      fail "the $label transfer did not complete as a consult the destination accepted: $saw"
+  else
+    saw="$(transfer_bot_saw "$call_id")"
+    jq -e '.transfers[0].status == 200 and .transfers[0].body.outcome == "completed"' <<<"$saw" >/dev/null ||
+      fail "the $label transfer did not complete: $saw"
+  fi
+  record="$(call_record "$call_id")"
+  jq -e --arg mode "$mode" '.outcome == {outcome: "transferred", to: "support", mode: $mode}' <<<"$record" >/dev/null ||
+    fail "the call of the $label transfer was kept as $record"
+  dtmf_events_assert "$capture" 6244 6248 carrier
+  printf '   (%s transfer to a number: the caller on 96 and the carrier on 101 each kept their own)\n' "$mode"
+}
+dtmf_transfer_media cold cold carrier_dtmf_events_uas.xml
+
 api_call PUT /organisation/outbound-flow \
   "$(jq -cn --arg flow "$outbound_flow" '{flow_id: $flow}')" >/dev/null
 transfer_settings false >/dev/null
@@ -11109,6 +11198,9 @@ caller_id_shows consult-own-number warm invite_voice_bot_long_uac.xml \
 caller_id_shows consult-the-caller warm invite_voice_bot_long_uac.xml '{"kind": "caller"}' caller
 caller_id_shows consult-withheld warm invite_voice_bot_long_uac.xml '{"kind": "withheld"}' withheld
 printf '   (the consult of a warm transfer to a number: no setting, an own number, the caller and withheld, each as the carrier received it)\n'
+
+# ── 5b. The payload-type numbers of a warm transfer's join: the caller on 96 and the destination's carrier on 101.
+dtmf_transfer_media warm warm carrier_dtmf_warm_uas.xml
 api_call PUT /organisation/outbound-flow \
   "$(jq -cn --arg flow "$outbound_flow" '{flow_id: $flow}')" >/dev/null
 warm_settings "" >/dev/null
