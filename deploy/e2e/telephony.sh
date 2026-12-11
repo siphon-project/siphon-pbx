@@ -11073,6 +11073,107 @@ printf '   (warm to %s: listed as connected to it, switched to the translator, w
   "$bot_desk" "$(jq -c '.streams[0].peaks' <<<"$warm_translated_saw")" "$(jq -r '.streams[0].frames' <<<"$warm_translated_saw")"
 
 fi
+if step 3 "a warm transfer of a recorded call: the consult is mixed into the caller's recording, which stays one part up to the bridge"; then
+# **The consult in the recording (needs siphon-sip 1.24.0 on siphon-rtp 1.4.0, `record_add_source`).** A recorded
+# call a voice bot warm-transfers: when the destination answers the consult, the PBX sums the consult's leg into the
+# caller's open recording (the caller on the left, the destination and the consult's bot on the right, the hold
+# audio muted out), and takes it off before the bridge, which starts the next part. The organisation chooses
+# silence for the hold, which is what makes the file say whether the consult is in it: the caller is silent on
+# hold and nothing is played, so without the verbs the right channel is the bot's tone, then silence to the end of
+# the part; with them it is the bot's tone, a gap while the destination rings, then the consult's sound.
+#
+# What is asserted is read from the stored bytes by ffmpeg, which shares no code with the engine that wrote them,
+# and from the PBX's own log: one add, no refusal. It is opt-in, because a stack on a siphon-sip without the verbs
+# answers `unsupported_verb` and the PBX (correctly) logs an error and records the call without the consult, which
+# is the one outcome this scenario must not pass on.
+if [ -z "${SIPHON_PBX_E2E_RECORD_LIVE_SOURCES:-}" ]; then
+  printf '   SKIPPED: set SIPHON_PBX_E2E_RECORD_LIVE_SOURCES=1 on a stack whose siphon-sip has record_add_source (1.24.0); this scenario has not run\n'
+else
+cp "$here/phone_takes_consult_uas.xml" "$work/scenarios/phone_takes_consult_uas.xml"
+cp "$here/invite_transferred_uac.xml" "$work/scenarios/invite_transferred_uac.xml"
+cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
+cp "$here/stub_bot.py" "$work/scenarios/stub_bot.py"
+api_call PUT /settings/transfer-destinations "$(jq -cn --arg desk "$bot_desk" '{
+  destinations: [{name: "support", description: "Problems with something already bought",
+    target: {extension: $desk}, modes: ["cold", "warm", "refer"]}],
+  allow_any_number: false, silent_hold: true}')" | jq -e '.silent_hold == true' >/dev/null ||
+  fail "silent_hold was not set for the consult-in-the-recording scenario"
+consult_recorded_flow="$(publish_flow "$(jq -cn --arg bot "$bot_id" '{
+  name: "Recorded assistant that warm-transfers",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550168"]}},
+    {id: "tape", position: {x: 200, y: 0}, block: {type: "record_call", announcement: null, max_secs: 600}},
+    {id: "talk", position: {x: 400, y: 0}, block: {type: "voice_bot", bot: $bot,
+      instructions: "Help the caller, and hand them on to support if they ask.", max_secs: 60}},
+    {id: "done", position: {x: 600, y: 0}, block: {type: "hang_up"}},
+    {id: "no-bot", position: {x: 600, y: 100}, block: {type: "hang_up"}},
+    {id: "no-tape", position: {x: 400, y: 200}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "tape"},
+    {from: "tape", port: "next", to: "talk"},
+    {from: "tape", port: "failed", to: "no-tape"},
+    {from: "talk", port: "completed", to: "done"},
+    {from: "talk", port: "unavailable", to: "no-bot"}
+  ]
+}')")"
+summed_before="$(logged siphon-pbx "the consult is summed into the caller's recording")"
+refused_before="$(logged siphon-pbx "the consult could not be added to the caller's recording")"
+phone_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_takes_consult_uas.xml \
+  -i "$stack_address" -p 5140 -mi "$stack_address" -mp 6240 \
+  -m 1 -timeout 150s)"
+start_warm_bot accept 2
+call_id="e2e-recorded-warm-$run@example.invalid"
+docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_transferred_uac.xml -i "$stack_address" -p 5141 -mi "$stack_address" -mp 6244 \
+  -s +15550168 -cid_str "$call_id" \
+  -m 1 -timeout 120s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1 || {
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$phone_container" 2>&1 | tail -n 40 >&2
+  docker logs "$bot_container" 2>&1 | tail -n 20 >&2
+  docker rm --force "$phone_container" >/dev/null 2>&1 || true
+  fail "a recorded call's warm transfer that the destination accepted did not join the caller to it"
+}
+phone_passed "$phone_container" "the destination a voice bot consulted on a recorded call, and that took it"
+docker rm --force "$phone_container" >/dev/null 2>&1 || true
+warm_bot_saw "$call_id" >/dev/null
+[ "$(logged siphon-pbx "the consult is summed into the caller's recording")" -gt "$summed_before" ] ||
+  fail "the consult was never summed into the caller's recording"
+[ "$(logged siphon-pbx "the consult could not be added to the caller's recording")" = "$refused_before" ] ||
+  fail "siphon-sip or its engine refused to add the consult to the caller's recording"
+record="$(call_record "$call_id")"
+jq -e '.final_code == 200 and (.trace | any(.step == "transfer" and .mode == "warm" and .verdict == "completed"))' \
+  <<<"$record" >/dev/null || fail "the recorded call a bot transferred warm was kept as $record"
+recorded_call="$(jq -r .id <<<"$record")"
+parts="$(api_call GET "/calls/$recorded_call/recording")"
+# Two parts, as for any bridged call: everything up to the bridge (the bot, the consult), then the conversation.
+# A consult kept as a part of its own would make three.
+[ "$(jq length <<<"$parts")" = 2 ] ||
+  fail "a recorded, warm-transferred call must be two parts (up to the bridge, and after), not $(jq length <<<"$parts"): $parts"
+api_call GET "/calls/$recorded_call/recording/1" >"$work/recorded-warm-part-1.opus"
+assert_recorded_part "$work/recorded-warm-part-1.opus" "$(jq -r '.[0].duration_ms' <<<"$parts")" 2 some
+# The right channel, as ffmpeg hears it: silence that is followed by sound again is the destination ringing and
+# then the consult. Silence that runs to the end (no `silence_end`) is the recording without the consult.
+silences="$(ffmpeg -nostdin -v info -i "$work/recorded-warm-part-1.opus" \
+  -af 'pan=mono|c0=c1,silencedetect=noise=-40dB:d=0.3' -f null - 2>&1 | grep -E 'silence_(start|end)' || true)"
+python3 -I - "$silences" <<'PY' || fail "the right channel of the recorded part holds no consult after the bot's own audio: $silences"
+import re, sys
+text = sys.argv[1]
+starts = [float(value) for value in re.findall(r"silence_start: ([0-9.]+)", text)]
+ends = [float(value) for value in re.findall(r"silence_end: ([0-9.]+)", text)]
+# A gap that opens after the bot's audio began (not the lead-in) and that sound ends again.
+assert any(end > start > 0.5 for start in starts for end in ends if end > start), (starts, ends)
+PY
+printf '   (a recorded warm transfer: %s parts, and the right channel of the first goes quiet while the destination rings and carries the consult afterwards)\n' \
+  "$(jq length <<<"$parts")"
+api_call DELETE "/calls/$recorded_call/recording" >/dev/null
+warm_settings "" | jq -e '.silent_hold == false' >/dev/null || fail "silent_hold could not be turned off again"
+fi
+
+fi
 if step 3 "a recorded call a voice bot takes over: one stereo Ogg Opus part holding both sides, and a transfer to a phone adds a second"; then
 # **A Record step may now come before a voice block.** siphon-rtp 0.15.4 records a call a bot has taken over
 # (the caller decoded on the left, the bot as rendered on the right) and carries ONE recording across the

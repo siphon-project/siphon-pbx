@@ -21,6 +21,41 @@ pub struct BotLeg {
     pub audio: AudioSettings,
 }
 
+/// Which channel of a running stereo recording one direction of an added source is summed into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordedSide {
+    /// Not recorded.
+    None,
+    /// The left channel, where a recorded call keeps its caller.
+    Left,
+    /// The right channel, where a recorded call keeps the other side.
+    Right,
+}
+
+/// Where another call's audio is summed into a recording that is already running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourcePlacement {
+    /// Where what the source's party says goes.
+    pub ingress: RecordedSide,
+    /// Where what the source's party is sent goes.
+    pub egress: RecordedSide,
+    /// Whether the recording keeps silence in place of what the recorded call is sent while the source is
+    /// on, so that the hold audio the caller hears is not in the file beside the consult.
+    pub mute_owner_egress: bool,
+}
+
+impl SourcePlacement {
+    /// A warm transfer's consult in the caller's recording: the destination and the bot that is speaking
+    /// to it both go on the right, beside the caller on the left, and the hold audio the caller is sent
+    /// meanwhile is muted out of the file. The mute needs a recording that keeps what the call is sent on
+    /// a channel of its own, which is what [`RecordingKind::Call`] asks for (`direction: both`, stereo).
+    pub const CONSULT: Self = Self {
+        ingress: RecordedSide::Right,
+        egress: RecordedSide::Right,
+        mute_owner_egress: true,
+    };
+}
+
 /// What a recording is of, which decides how the media engine is asked to write it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordingKind {
@@ -191,6 +226,20 @@ pub trait CallControl: Send + Sync + 'static {
     fn record_start(&self, path: String, max_secs: u32, kind: RecordingKind)
     -> RecordingFuture<'_>;
     fn record_stop(&self, recording_id: &str) -> VerbFuture<'_>;
+    /// Sum another call this connection owns into `recording_id`, a recording running on this call: a warm
+    /// transfer's consult, on the caller's timeline, so the recording is one part that is true to the clock.
+    ///
+    /// siphon-sip's `record_add_source` (1.24.0), which needs a siphon-rtp that lists `record_live_sources`
+    /// (1.4.0) and answers `unsupported_verb` otherwise. The recording never ends because of the source, and
+    /// `RecordingSourceRemoved` says when it comes off. A refusal leaves the recording as it was.
+    fn record_add_source(
+        &self,
+        recording_id: &str,
+        source_channel: &str,
+        placement: SourcePlacement,
+    ) -> VerbFuture<'_>;
+    /// Take `source_channel` off `recording_id`; the recording goes on.
+    fn record_remove_source(&self, recording_id: &str, source_channel: &str) -> VerbFuture<'_>;
     /// Answer the caller with its media anchored at the engine, so prompts play to it and its
     /// keypresses are heard. The first thing a flow that plays or collects does.
     ///

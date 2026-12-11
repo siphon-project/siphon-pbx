@@ -4,7 +4,7 @@ use siphon_control_client::proto::sip::{
     BridgeRole, SipEvent, TransferOutcomePayload, TransferStage,
 };
 use siphon_control_client::sip::{
-    PlayRepeat, StreamMode, StreamOptions, TransferDial, TransferTarget,
+    PlayRepeat, SourceInput, SourceOptions, StreamMode, StreamOptions, TransferDial, TransferTarget,
 };
 use siphon_control_client::{
     Call, CallEvent, ControlError, ControlErrorCode, PlayOptions, PlaySource,
@@ -18,9 +18,9 @@ use tokio::sync::mpsc;
 
 use crate::actor::CallInput;
 use crate::control::{
-    BotLeg, CallControl, CallerOrigin, ImsLeg, OutboundLeg, PresentedCaller, RecordingFuture,
-    RecordingKind, RingTarget, TeamsCaller, TeamsHop, TeamsLeg, VerbError, VerbFuture,
-    WhenAnswered,
+    BotLeg, CallControl, CallerOrigin, ImsLeg, OutboundLeg, PresentedCaller, RecordedSide,
+    RecordingFuture, RecordingKind, RingTarget, SourcePlacement, TeamsCaller, TeamsHop, TeamsLeg,
+    VerbError, VerbFuture, WhenAnswered,
 };
 use crate::legs::{Branch, BranchEnd};
 use siphon_pbx_core::calls::LegOutcome;
@@ -46,6 +46,23 @@ fn record_start_arguments(path: &str, max_secs: u32, kind: RecordingKind) -> ser
             "format": "ogg_opus", "direction": "both", "channels": "stereo", "path": path,
             "max_duration_ms": max_duration_ms,
         }),
+    }
+}
+
+/// The SDK's way of saying where an added source goes, from this crate's.
+fn source_options(placement: SourcePlacement) -> SourceOptions {
+    let input = |side: RecordedSide| match side {
+        RecordedSide::None => SourceInput::None,
+        RecordedSide::Left => SourceInput::Left,
+        RecordedSide::Right => SourceInput::Right,
+    };
+    let options = SourceOptions::default()
+        .ingress(input(placement.ingress))
+        .egress(input(placement.egress));
+    if placement.mute_owner_egress {
+        options.mute_owner_egress()
+    } else {
+        options
     }
 }
 
@@ -162,6 +179,31 @@ impl CallControl for LiveCall {
                 .map_err(verb_error)
         })
     }
+    fn record_add_source(
+        &self,
+        recording_id: &str,
+        source_channel: &str,
+        placement: SourcePlacement,
+    ) -> VerbFuture<'_> {
+        let (recording_id, source_channel) = (recording_id.to_owned(), source_channel.to_owned());
+        Box::pin(async move {
+            self.call
+                .record_add_source(&recording_id, &source_channel, source_options(placement))
+                .await
+                .map_err(verb_error)
+        })
+    }
+
+    fn record_remove_source(&self, recording_id: &str, source_channel: &str) -> VerbFuture<'_> {
+        let (recording_id, source_channel) = (recording_id.to_owned(), source_channel.to_owned());
+        Box::pin(async move {
+            self.call
+                .record_remove_source(&recording_id, &source_channel)
+                .await
+                .map_err(verb_error)
+        })
+    }
+
     fn call_is_being_forwarded(&self) -> VerbFuture<'_> {
         Box::pin(async move {
             self.call
@@ -1203,6 +1245,28 @@ pub(crate) fn input_for(event: &CallEvent, channel: &str) -> Option<CallInput> {
                 reason: split.reason,
                 isolated: split.isolated,
             }),
+        // A source `record_add_source` added has come off a recording that goes on: the consult of a warm
+        // transfer, taken off on request, because its call ended or because its media moved with a bridge.
+        SipEvent::RecordingSourceRemoved => {
+            match serde_json::from_value::<
+                siphon_control_client::proto::sip::RecordingSourceRemovedPayload,
+            >(event.payload.clone())
+            {
+                Ok(removed) => Some(CallInput::RecordingSourceRemoved {
+                    recording_id: removed.recording_id,
+                    source_channel: removed.source_channel,
+                    reason: removed.reason,
+                }),
+                Err(error) => {
+                    tracing::warn!(
+                        channel,
+                        %error,
+                        "a RecordingSourceRemoved event could not be read"
+                    );
+                    None
+                }
+            }
+        }
         SipEvent::Other(name) if name == "RecordingFinished" => {
             Some(CallInput::RecordingFinished {
                 recording_id: event
@@ -3502,6 +3566,73 @@ mod tests {
                 "channel-1"
             ),
             None
+        );
+    }
+
+    /// siphon-sip 1.24.0's `RecordingSourceRemoved` is a typed event with a payload this crate reads, in each
+    /// of the three reasons it names and for a source it names no channel for.
+    #[test]
+    fn a_source_coming_off_a_recording_reaches_the_actor_with_its_reason() {
+        assert!(
+            !matches!(SipEvent::from("RecordingSourceRemoved"), SipEvent::Other(_)),
+            "it is a typed variant, so an `Other` arm would match nothing"
+        );
+        for reason in ["requested", "source_ended", "source_released"] {
+            let arrived = event(
+                "RecordingSourceRemoved",
+                serde_json::json!({
+                    "recording_id": "rec-1", "source_channel": "consult-1", "reason": reason
+                }),
+            );
+            assert_eq!(
+                input_for(&arrived, "channel-1"),
+                Some(CallInput::RecordingSourceRemoved {
+                    recording_id: "rec-1".to_owned(),
+                    source_channel: Some("consult-1".to_owned()),
+                    reason: reason.to_owned(),
+                })
+            );
+        }
+        let bare = event(
+            "RecordingSourceRemoved",
+            serde_json::json!({"recording_id": "rec-1", "reason": "unknown"}),
+        );
+        assert!(matches!(
+            input_for(&bare, "channel-1"),
+            Some(CallInput::RecordingSourceRemoved {
+                source_channel: None,
+                ..
+            })
+        ));
+        // The control: a payload that is not an object is not read as a removal.
+        assert_eq!(
+            input_for(
+                &event("RecordingSourceRemoved", serde_json::json!("nonsense")),
+                "channel-1"
+            ),
+            None
+        );
+    }
+
+    /// The consult's place in the file, as the control client is asked for it: the caller's own direction is
+    /// untouched, both of the consult's go on the right, and the hold audio is muted. A placement that is
+    /// not muted must not ask for the mute, which is the control for the one that is.
+    #[test]
+    fn the_consults_placement_is_asked_of_the_client_as_both_directions_on_the_right_and_muted() {
+        assert_eq!(
+            source_options(SourcePlacement::CONSULT),
+            SourceOptions::default()
+                .ingress(SourceInput::Right)
+                .egress(SourceInput::Right)
+                .mute_owner_egress()
+        );
+        assert_eq!(
+            source_options(SourcePlacement {
+                ingress: RecordedSide::Left,
+                egress: RecordedSide::None,
+                mute_owner_egress: false,
+            }),
+            SourceOptions::default().ingress(SourceInput::Left)
         );
     }
 

@@ -66,4 +66,4 @@ unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # One git dependency: siphon-rtp's codec crate, linked for its Opus decoder alone (a remote announcement
 # may answer Ogg Opus). siphon-pbx still talks to siphon-sip over its control plane and links none of it.
-allow-git = ["https://github.com/siphon-project/siphon-rtp"]
+allow-git = ["https://github.com/siphon-project/siphon-rtp", "https://github.com/siphon-project/siphon-sip"]

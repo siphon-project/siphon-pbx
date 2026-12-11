@@ -33,7 +33,7 @@ use siphon_pbx_flow::model::{CallerId, Flow};
 use crate::announcements::AnnouncementSource;
 use crate::control::{
     BotLeg, CallControl, CallerOrigin, OutboundLeg, PresentedCaller, RecordingKind, RingTarget,
-    TeamsLeg, VerbError, WhenAnswered,
+    SourcePlacement, TeamsLeg, VerbError, WhenAnswered,
 };
 use crate::diversion;
 use crate::history::CallHistory;
@@ -48,6 +48,8 @@ use crate::recordings::{self, Recordings};
 use crate::resolve::{FlowResolver, Peer, Resolution, TeamsReach};
 use crate::unroutable::{self, UnroutableCalls};
 
+mod consult_recording;
+use consult_recording::take_a_source_off;
 mod recording_stop;
 mod translation;
 use translation::TranslationCall;
@@ -190,6 +192,15 @@ pub enum CallInput {
         /// Whether the bridge was onto a caller the flow had answered and anchored, which is the case
         /// in which the old session is thrown away. Carried so the log line says which shape it was.
         anchored: bool,
+    },
+    /// A source `record_add_source` summed into a recording of this call has come off it, and the recording goes
+    /// on: a warm transfer's consult, taken off on request, because its call ended, or because its media moved
+    /// where the recording cannot follow (a bridge).
+    RecordingSourceRemoved {
+        recording_id: String,
+        source_channel: Option<String>,
+        /// `requested`, `source_ended`, `source_released`, or `unknown`: the engine's word, kept as it was said.
+        reason: String,
     },
     /// The call's own recording is running, as part `position`.
     CallRecordingStarted { position: i32 },
@@ -1527,10 +1538,29 @@ pub(crate) async fn run_flow(
                     }
                     // The consult of a warm transfer: its leg and its bot's verdict, read here into what the
                     // flow is told, or nothing for one that is no longer the flow's to decide.
-                    Some(CallInput::Consult(input)) => match calling.consult_heard(input, services) {
-                        Some(event) => event,
-                        None => continue,
-                    },
+                    Some(CallInput::Consult(input)) => {
+                        let answered = matches!(input, crate::consult::ConsultInput::Answered);
+                        let heard = calling.consult_heard(input, services);
+                        // Summed into the caller's recording before the flow hears of the answer, which is
+                        // what lets the bot speak to the destination: the recording has it from its first word.
+                        if answered && heard.is_some() {
+                            calling.put_the_consult_in_the_recording().await;
+                        }
+                        match heard {
+                            Some(event) => event,
+                            None => continue,
+                        }
+                    }
+                    // A source came off the recording, which goes on. Bookkeeping, and the one line that says
+                    // why the consult is or is not in the file.
+                    Some(CallInput::RecordingSourceRemoved {
+                        recording_id,
+                        source_channel,
+                        reason,
+                    }) => {
+                        calling.recording_source_removed(&recording_id, source_channel.as_deref(), &reason);
+                        continue;
+                    }
                     // What came of telling a bot about the call, and the bot's own word that it is ready. Read
                     // here against what this call holds: only the one that finds the block still waiting is
                     // a flow event, which is what keeps a late answer from reaching a block that has left.
@@ -2288,6 +2318,9 @@ struct ActiveConsult {
     joined: bool,
     /// The leg has ended.
     over: bool,
+    /// The recording of the caller's call this leg is summed into, while it is. Cleared when this side takes it
+    /// off, and when the engine says it came off or the part it was in finished.
+    in_the_recording: Option<String>,
 }
 
 /// What this call is doing in a queue.
@@ -4614,6 +4647,20 @@ impl Calling<'_> {
             .recording_part_finished(recording_id, engine_duration_ms)
         {
             return;
+        }
+        // A recording that ends on its own drops the sources added to it without a word, so the consult is
+        // no longer in one and there is nothing for this side to take it off.
+        if let Some(consult) = self.consult.as_mut()
+            && consult.in_the_recording.as_deref() == Some(recording_id)
+        {
+            consult.in_the_recording = None;
+            tracing::info!(
+                sip_call_id = self.sip_call_id,
+                consult_sip_call_id = consult.sip_call_id,
+                recording_id,
+                "the part of the call's recording the consult was in has finished, and with it the consult's place \
+                 in it"
+            );
         }
         if failed {
             tracing::error!(
@@ -7506,6 +7553,7 @@ impl Calling<'_> {
             answered: false,
             joined: false,
             over: false,
+            in_the_recording: None,
         });
         Ok(())
     }
@@ -7568,6 +7616,18 @@ impl Calling<'_> {
         if consult.over {
             return Err("the destination hung up before the caller could be connected".to_owned());
         }
+        // Off the recording first: the bridge gives the caller a fresh engine session, the part ends there and
+        // the next one starts on `ChannelBridged`, and the consult's own session is retired by it.
+        if let Some(recording_id) = consult.in_the_recording.take() {
+            take_a_source_off(
+                self.control,
+                self.sip_call_id,
+                &consult.sip_call_id,
+                &recording_id,
+                &consult.channel,
+            )
+            .await;
+        }
         match consult.control.detach_bot().await {
             Ok(()) => {}
             Err(VerbError::Gone) => {
@@ -7611,6 +7671,20 @@ impl Calling<'_> {
             return;
         };
         services.voice_sessions.close(&consult.token);
+        // A consult that ended by itself was taken off by the engine (`source_ended`); one this side is hanging
+        // up is taken off first, so the recording stops carrying the consult before its leg goes.
+        if !consult.over
+            && let Some(recording_id) = &consult.in_the_recording
+        {
+            take_a_source_off(
+                self.control,
+                self.sip_call_id,
+                &consult.sip_call_id,
+                recording_id,
+                &consult.channel,
+            )
+            .await;
+        }
         if !consult.over {
             match consult.control.hangup().await {
                 Ok(()) | Err(VerbError::Gone) => {}
@@ -8619,6 +8693,10 @@ impl Calling<'_> {
             Some(CallInput::RingNoAnswer) => Event::RingNoAnswer,
             Some(CallInput::RecordingFinished { .. }) => Event::CommandFailed {
                 reason: "unexpected recording completion".to_owned(),
+            },
+            // Handled before this, on the call's own path: a recording's bookkeeping, not a flow event.
+            Some(CallInput::RecordingSourceRemoved { .. }) => Event::CommandFailed {
+                reason: "unexpected recording source removal".to_owned(),
             },
             Some(CallInput::CallRecordingStarted { .. }) => Event::CallRecordingStarted,
             Some(CallInput::CallRecordingUnavailable { reason }) => {
@@ -9892,6 +9970,12 @@ pub(crate) mod tests {
         /// A 181 Call Is Being Forwarded to the unanswered caller.
         CallIsBeingForwarded,
         Record,
+        /// A call joined a recording as a source: which recording, which channel, and where each direction goes.
+        /// All three are carried because they are the feature: a source on the wrong side, or one that does not
+        /// mute the hold audio, is a recording that sounds wrong and still has the right length.
+        AddRecordingSource(String, String, SourcePlacement),
+        /// A source taken off a recording: which recording and which channel.
+        RemoveRecordingSource(String, String),
         /// Which recording was stopped. The id is carried because a call's recording has several parts
         /// and stopping the wrong one is the fault that would leave two running at once.
         StopRecordingOf(String),
@@ -10180,6 +10264,11 @@ pub(crate) mod tests {
         /// How `record_stop` answers. `None` stops the recording; a refusal is an engine that would not,
         /// which leaves the recording running.
         record_stop: Option<VerbError>,
+        /// How `record_add_source` answers. `None` sums the consult in; a refusal is an engine that would not
+        /// (siphon-rtp without `record_live_sources`, which answers `unsupported_verb`).
+        record_add_source: Option<VerbError>,
+        /// How `record_remove_source` answers.
+        record_remove_source: Option<VerbError>,
         /// How many of the first `bridge` attempts are refused `invalid_state` before one is accepted.
         ///
         /// The live shape: a pickup answers the caller and bridges it microseconds later, so the
@@ -10330,6 +10419,8 @@ pub(crate) mod tests {
         sessions_open_at_stop: Mutex<Vec<usize>>,
         bridge: Result<(), VerbError>,
         record_stop: Result<(), VerbError>,
+        record_add_source: Result<(), VerbError>,
+        record_remove_source: Result<(), VerbError>,
         /// Counted down by each refused `bridge`, so the attempt after the last one is accepted.
         bridge_collisions: Mutex<u32>,
         /// The organisation's ringing calls, when the plan asks for the pickup probe at reject.
@@ -10413,6 +10504,8 @@ pub(crate) mod tests {
                 sessions_open_at_stop: Mutex::new(Vec::new()),
                 bridge: plan.bridge.clone().map_or(Ok(()), Err),
                 record_stop: plan.record_stop.clone().map_or(Ok(()), Err),
+                record_add_source: plan.record_add_source.clone().map_or(Ok(()), Err),
+                record_remove_source: plan.record_remove_source.clone().map_or(Ok(()), Err),
                 bridge_collisions: Mutex::new(plan.bridge_collides_first),
                 ringing: None,
                 pickups_found: Mutex::new(Vec::new()),
@@ -10657,6 +10750,28 @@ pub(crate) mod tests {
                     .await;
                 Ok(())
             })
+        }
+        fn record_add_source(
+            &self,
+            recording_id: &str,
+            source_channel: &str,
+            placement: SourcePlacement,
+        ) -> VerbFuture<'_> {
+            self.record(Verb::AddRecordingSource(
+                recording_id.to_owned(),
+                source_channel.to_owned(),
+                placement,
+            ));
+            let result = self.record_add_source.clone();
+            Box::pin(async move { result })
+        }
+        fn record_remove_source(&self, recording_id: &str, source_channel: &str) -> VerbFuture<'_> {
+            self.record(Verb::RemoveRecordingSource(
+                recording_id.to_owned(),
+                source_channel.to_owned(),
+            ));
+            let result = self.record_remove_source.clone();
+            Box::pin(async move { result })
         }
         fn answer_anchored(&self, caller: CallerOrigin) -> VerbFuture<'_> {
             self.record(Verb::Answer(caller));
@@ -16542,6 +16657,21 @@ pub(crate) mod tests {
         }
         fn record_stop(&self, _recording_id: &str) -> VerbFuture<'_> {
             self.did("record_stop")
+        }
+        fn record_add_source(
+            &self,
+            _recording_id: &str,
+            _source_channel: &str,
+            _placement: SourcePlacement,
+        ) -> VerbFuture<'_> {
+            self.did("record_add_source")
+        }
+        fn record_remove_source(
+            &self,
+            _recording_id: &str,
+            _source_channel: &str,
+        ) -> VerbFuture<'_> {
+            self.did("record_remove_source")
         }
         fn answer_anchored(&self, _caller: CallerOrigin) -> VerbFuture<'_> {
             self.did("answer")
@@ -28828,6 +28958,470 @@ pub(crate) mod tests {
             finished.path()
         );
         assert_eq!(records_started(&finished), 1);
+    }
+
+    // ── a warm transfer's consult in the call's recording ───────────────────────────────────────────────
+
+    /// What the log said at `error` level, with each event's fields, for the tests that say a degradation is
+    /// reported and not silent.
+    #[derive(Clone, Default)]
+    struct ErrorLog(Arc<Mutex<Vec<String>>>);
+
+    impl ErrorLog {
+        fn lines(&self) -> Vec<String> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    struct Fields(String);
+
+    impl tracing::field::Visit for Fields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.push_str(&format!("{}={value:?} ", field.name()));
+        }
+    }
+
+    impl tracing::Subscriber for ErrorLog {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() == tracing::Level::ERROR {
+                let mut fields = Fields(String::new());
+                event.record(&mut fields);
+                self.0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(fields.0);
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// Where the consult goes in the recording, spelt out here rather than read from the constant the code
+    /// uses: the caller stays on the left, the destination and the bot speaking to it are both on the right,
+    /// and the hold audio the caller hears is muted out of the file.
+    const CONSULT_IN_THE_FILE: SourcePlacement = SourcePlacement {
+        ingress: crate::control::RecordedSide::Right,
+        egress: crate::control::RecordedSide::Right,
+        mute_owner_egress: true,
+    };
+
+    /// A warm transfer to `manager` on `flow`, with the bot first stopping the recording when `stop_first`.
+    async fn warm_call_on(
+        flow: Flow,
+        after_consult: Vec<CallInput>,
+        plan: Plan,
+        stop_first: bool,
+    ) -> (Finished, TransferAnswer) {
+        let (mut after_bot, answer) = bot_transferring(named("manager"), TransferMode::Warm);
+        let stopped = stop_first.then(|| {
+            let (stop, stopped) = stop_request();
+            after_bot.insert(0, stop);
+            stopped
+        });
+        let finished = run_call(
+            Lookup::Live(flow),
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                after_bot,
+                transfer_settings: destinations(false),
+                after_consult,
+                // Nothing ends the part by itself: only a stop or the call's end does.
+                after_record: Some(Vec::new()),
+                ..plan
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        if let Some(stopped) = stopped {
+            assert_eq!(stopped.await, Ok(StopRecordingAnswer::Stopped));
+        }
+        (finished, answer.await.expect("the bot was answered"))
+    }
+
+    fn the_consult_ends_the_call() -> CallInput {
+        CallInput::Ended {
+            reason: "bye".to_owned(),
+            code: None,
+            initiator: None,
+        }
+    }
+
+    /// Every verb that put a call into a recording or took it out, in order.
+    fn source_verbs(finished: &Finished) -> Vec<Verb> {
+        finished
+            .verbs
+            .iter()
+            .filter(|verb| {
+                matches!(
+                    verb,
+                    Verb::AddRecordingSource(..) | Verb::RemoveRecordingSource(..)
+                )
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn position_of(finished: &Finished, wanted: impl Fn(&Verb) -> bool) -> usize {
+        finished
+            .verbs
+            .iter()
+            .position(wanted)
+            .unwrap_or_else(|| panic!("the verb was never sent: {:?}", finished.verbs))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_consult_the_destination_answers_is_summed_into_the_callers_recording_and_taken_off_before_the_bridge()
+     {
+        use crate::consult::ConsultInput;
+        let (finished, answer) = warm_call_on(
+            record_bot_then_ring_flow(),
+            vec![
+                consult(ConsultInput::Answered),
+                consult(ConsultInput::Accepted),
+                the_consult_ends_the_call(),
+            ],
+            Plan::default(),
+            false,
+        )
+        .await;
+        assert_eq!(settled(answer), TransferVerdict::Completed);
+        let channel = finished.consult_placements[0].channel.clone();
+        assert_eq!(
+            source_verbs(&finished),
+            vec![
+                Verb::AddRecordingSource(
+                    "test-recording".to_owned(),
+                    channel.clone(),
+                    CONSULT_IN_THE_FILE
+                ),
+                Verb::RemoveRecordingSource("test-recording".to_owned(), channel.clone()),
+            ],
+            "{:?}",
+            finished.verbs
+        );
+        // In order: the caller is put on hold, the consult is summed in, taken off, and only then bridged.
+        let hold = position_of(&finished, |verb| matches!(verb, Verb::PlayLooping(_)));
+        let add = position_of(&finished, |verb| {
+            matches!(verb, Verb::AddRecordingSource(..))
+        });
+        let remove = position_of(&finished, |verb| {
+            matches!(verb, Verb::RemoveRecordingSource(..))
+        });
+        let bridge = position_of(&finished, |verb| matches!(verb, Verb::Bridge(_)));
+        assert!(
+            hold < add && add < remove && remove < bridge,
+            "hold {hold}, add {add}, remove {remove}, bridge {bridge}: {:?}",
+            finished.verbs
+        );
+        // It is the caller's own recording the consult went into, and the part is not restarted for it: one
+        // recording started, none stopped before the bridge.
+        assert_eq!(records_started(&finished), 1, "{:?}", finished.verbs);
+        assert_eq!(stops_of(&finished), 0, "{:?}", finished.verbs);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_declined_consult_is_taken_off_the_recording_when_it_ends_and_the_recording_carries_on()
+     {
+        use crate::consult::ConsultInput;
+        let (finished, answer) = warm_call_on(
+            record_bot_then_ring_flow(),
+            vec![
+                consult(ConsultInput::Answered),
+                consult(ConsultInput::Declined {
+                    reason: "in a meeting".to_owned(),
+                }),
+                the_consult_ends_the_call(),
+            ],
+            Plan::default(),
+            false,
+        )
+        .await;
+        assert_eq!(settled(answer), TransferVerdict::Declined);
+        let channel = finished.consult_placements[0].channel.clone();
+        assert_eq!(
+            source_verbs(&finished),
+            vec![
+                Verb::AddRecordingSource(
+                    "test-recording".to_owned(),
+                    channel.clone(),
+                    CONSULT_IN_THE_FILE
+                ),
+                Verb::RemoveRecordingSource("test-recording".to_owned(), channel),
+            ],
+            "{:?}",
+            finished.verbs
+        );
+        // Taken off before its leg is hung up, and nothing about the caller's recording ended.
+        assert_eq!(finished.consult_verbs, vec!["hangup"]);
+        assert_eq!(stops_of(&finished), 0, "{:?}", finished.verbs);
+        assert_eq!(records_started(&finished), 1, "{:?}", finished.verbs);
+        assert!(
+            !finished
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::Bridge(_))),
+            "{:?}",
+            finished.verbs
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_consult_whose_bot_ends_without_a_verdict_is_taken_off_the_recording_too() {
+        use crate::consult::ConsultInput;
+        let (finished, answer) = warm_call_on(
+            record_bot_then_ring_flow(),
+            vec![
+                consult(ConsultInput::Answered),
+                consult(ConsultInput::BotEnded {
+                    reason: "the bot closed its connection".to_owned(),
+                }),
+                the_consult_ends_the_call(),
+            ],
+            Plan::default(),
+            false,
+        )
+        .await;
+        assert_eq!(settled(answer), TransferVerdict::Failed);
+        assert!(
+            matches!(
+                source_verbs(&finished).as_slice(),
+                [
+                    Verb::AddRecordingSource(..),
+                    Verb::RemoveRecordingSource(..)
+                ]
+            ),
+            "{:?}",
+            finished.verbs
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_consult_nobody_answers_is_never_added_to_the_recording() {
+        use crate::consult::ConsultInput;
+        // The positive control is the answered consults above: the same call adds one when it is answered.
+        for ended in [
+            ConsultInput::Ended {
+                reason: "ring timeout".to_owned(),
+                code: None,
+            },
+            ConsultInput::Ended {
+                reason: "rejected".to_owned(),
+                code: Some(486),
+            },
+        ] {
+            let (finished, _answer) = warm_call_on(
+                record_bot_then_ring_flow(),
+                vec![consult(ended), the_consult_ends_the_call()],
+                Plan::default(),
+                false,
+            )
+            .await;
+            assert_eq!(source_verbs(&finished), vec![], "{:?}", finished.verbs);
+            assert_eq!(records_started(&finished), 1, "the call is still recorded");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_destination_that_hangs_up_first_is_not_taken_off_a_second_time() {
+        use crate::consult::ConsultInput;
+        // The engine takes it off itself (`source_ended`), so a remove would name a call that is gone.
+        let (finished, answer) = warm_call_on(
+            record_bot_then_ring_flow(),
+            vec![
+                consult(ConsultInput::Answered),
+                consult(ConsultInput::Ended {
+                    reason: "bye".to_owned(),
+                    code: None,
+                }),
+                CallInput::RecordingSourceRemoved {
+                    recording_id: "test-recording".to_owned(),
+                    source_channel: None,
+                    reason: "source_ended".to_owned(),
+                },
+                the_consult_ends_the_call(),
+            ],
+            Plan::default(),
+            false,
+        )
+        .await;
+        assert_eq!(settled(answer), TransferVerdict::Failed);
+        assert!(
+            matches!(
+                source_verbs(&finished).as_slice(),
+                [Verb::AddRecordingSource(..)]
+            ),
+            "{:?}",
+            finished.verbs
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_caller_who_hangs_up_mid_consult_has_the_consult_taken_off_the_recording_before_its_leg_is_hung_up()
+     {
+        use crate::consult::ConsultInput;
+        let (finished, answer) = warm_call_on(
+            record_bot_then_ring_flow(),
+            vec![consult(ConsultInput::Answered), the_consult_ends_the_call()],
+            Plan::default(),
+            false,
+        )
+        .await;
+        assert_eq!(settled(answer), TransferVerdict::Failed);
+        assert!(
+            matches!(
+                source_verbs(&finished).as_slice(),
+                [
+                    Verb::AddRecordingSource(..),
+                    Verb::RemoveRecordingSource(..)
+                ]
+            ),
+            "{:?}",
+            finished.verbs
+        );
+        assert_eq!(finished.consult_verbs, vec!["hangup"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_nobody_is_recording_has_no_consult_added_to_a_recording() {
+        use crate::consult::ConsultInput;
+        let after = || {
+            vec![
+                consult(ConsultInput::Answered),
+                consult(ConsultInput::Accepted),
+                the_consult_ends_the_call(),
+            ]
+        };
+        // The positive control: the same warm transfer on a recorded call does add the consult.
+        let (recorded, _) =
+            warm_call_on(record_bot_then_ring_flow(), after(), Plan::default(), false).await;
+        assert_eq!(source_verbs(&recorded).len(), 2, "{:?}", recorded.verbs);
+        let (unrecorded, answer) =
+            warm_call_on(conversation_flow(), after(), Plan::default(), false).await;
+        assert_eq!(settled(answer), TransferVerdict::Completed);
+        assert_eq!(source_verbs(&unrecorded), vec![], "{:?}", unrecorded.verbs);
+        assert_eq!(records_started(&unrecorded), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_recording_the_bot_stopped_has_no_consult_added_to_it() {
+        use crate::consult::ConsultInput;
+        let after = || {
+            vec![
+                consult(ConsultInput::Answered),
+                consult(ConsultInput::Accepted),
+                the_consult_ends_the_call(),
+            ]
+        };
+        // The positive control: the same call whose recording the bot left running adds the consult.
+        let (running, _) =
+            warm_call_on(record_bot_then_ring_flow(), after(), Plan::default(), false).await;
+        assert_eq!(source_verbs(&running).len(), 2, "{:?}", running.verbs);
+        let (stopped, answer) =
+            warm_call_on(record_bot_then_ring_flow(), after(), Plan::default(), true).await;
+        assert_eq!(settled(answer), TransferVerdict::Completed);
+        assert_eq!(stops_of(&stopped), 1, "{:?}", stopped.verbs);
+        assert_eq!(source_verbs(&stopped), vec![], "{:?}", stopped.verbs);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_engine_that_refuses_the_source_is_reported_at_error_level_and_the_transfer_goes_on()
+    {
+        use crate::consult::ConsultInput;
+        let log = ErrorLog::default();
+        let _installed = tracing::subscriber::set_default(log.clone());
+        let (finished, answer) = warm_call_on(
+            record_bot_then_ring_flow(),
+            vec![
+                consult(ConsultInput::Answered),
+                consult(ConsultInput::Accepted),
+                the_consult_ends_the_call(),
+            ],
+            Plan {
+                record_add_source: Some(VerbError::Refused {
+                    code: "UnsupportedVerb".to_owned(),
+                    message: "the media engine lacks record_live_sources".to_owned(),
+                }),
+                ..Plan::default()
+            },
+            false,
+        )
+        .await;
+        // The call is as it was: the destination took it and the caller was bridged.
+        assert_eq!(settled(answer), TransferVerdict::Completed);
+        let channel = finished.consult_placements[0].channel.clone();
+        assert_eq!(
+            finished.summary.ending,
+            Ending::Flow(FlowEnding::Transferred)
+        );
+        assert!(
+            finished.verbs.contains(&Verb::Bridge(channel.clone())),
+            "{:?}",
+            finished.verbs
+        );
+        // The add was tried and refused; nothing is taken off what was never on.
+        assert_eq!(
+            source_verbs(&finished),
+            vec![Verb::AddRecordingSource(
+                "test-recording".to_owned(),
+                channel,
+                CONSULT_IN_THE_FILE
+            )],
+            "{:?}",
+            finished.verbs
+        );
+        let errors = log.lines();
+        assert!(
+            errors.iter().any(|line| line
+                .contains("the consult could not be added to the caller's recording")
+                && line.contains("record_live_sources")),
+            "the refusal is an error, with the engine's reason: {errors:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_recording_that_ends_by_itself_leaves_nothing_to_take_the_consult_off() {
+        use crate::consult::ConsultInput;
+        // The engine drops an added source silently when the recording ends on its own, with no event for it.
+        // The control is the call above, which does send the remove.
+        let (finished, answer) = warm_call_on(
+            record_bot_then_ring_flow(),
+            vec![
+                consult(ConsultInput::Answered),
+                CallInput::RecordingFinished {
+                    recording_id: "test-recording".to_owned(),
+                    failed: false,
+                    engine_duration_ms: 1_500,
+                },
+                consult(ConsultInput::Declined {
+                    reason: "in a meeting".to_owned(),
+                }),
+                the_consult_ends_the_call(),
+            ],
+            Plan::default(),
+            false,
+        )
+        .await;
+        assert_eq!(settled(answer), TransferVerdict::Declined);
+        assert!(
+            matches!(
+                source_verbs(&finished).as_slice(),
+                [Verb::AddRecordingSource(..)]
+            ),
+            "{:?}",
+            finished.verbs
+        );
     }
 
     // ── the facts a call keeps for a recording's receiver ───────────────────────────────────────────────
