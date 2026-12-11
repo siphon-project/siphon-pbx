@@ -339,6 +339,17 @@ pub struct Config {
     /// an organisation to have hostnames of its own: Teams and the TLS proxy's settings.
     #[serde(default)]
     pub single_organisation: Option<String>,
+    /// The networks a trusted reverse proxy connects from (`SIPHON_PBX_TRUSTED_PROXY_SOURCES`), for sign-in
+    /// by that proxy: a request whose connecting address is in one of them and that carries the proxy's
+    /// secret is the user its identity headers name, and nobody signs in any other way. Needs
+    /// [`Config::trusted_proxy_secret_file`] beside it and single-organisation mode; empty, as it is by
+    /// default, leaves sign-in as it always was.
+    #[serde(default)]
+    pub trusted_proxy_sources: Vec<String>,
+    /// A file holding the secret the trusted reverse proxy sends in `X-Siphon-Pbx-Proxy-Secret`
+    /// (`SIPHON_PBX_TRUSTED_PROXY_SECRET_FILE`). Needs [`Config::trusted_proxy_sources`] beside it.
+    #[serde(default)]
+    pub trusted_proxy_secret_file: Option<PathBuf>,
     /// The XCAP server for an IMS line's supplementary services (TS 24.623); see [`XcapConfig`]. Unset, as it
     /// is by default, nothing is served.
     #[serde(default)]
@@ -355,6 +366,9 @@ pub const DEFAULT_TRUSTED_PROXIES: [&str; 6] = [
     "192.168.0.0/16",
     "fc00::/7",
 ];
+
+/// The shortest secret a trusted reverse proxy may have, in characters.
+pub const MIN_TRUSTED_PROXY_SECRET: usize = 32;
 
 fn default_trusted_proxies() -> Vec<String> {
     DEFAULT_TRUSTED_PROXIES.map(str::to_owned).to_vec()
@@ -1195,6 +1209,8 @@ impl Default for Config {
             identity_providers: IdentityProvidersConfig::default(),
             trusted_proxies: default_trusted_proxies(),
             single_organisation: None,
+            trusted_proxy_sources: Vec::new(),
+            trusted_proxy_secret_file: None,
             xcap: XcapConfig::default(),
         }
     }
@@ -1366,6 +1382,12 @@ pub mod environment {
     /// The external reference of the one organisation this deployment serves. Blank is unset. See
     /// `Config::single_organisation`.
     pub const SINGLE_ORGANISATION: &str = "SIPHON_PBX_SINGLE_ORGANISATION";
+    /// Comma-separated networks the trusted reverse proxy connects from. Blank is unset. See
+    /// `Config::trusted_proxy_sources`.
+    pub const TRUSTED_PROXY_SOURCES: &str = "SIPHON_PBX_TRUSTED_PROXY_SOURCES";
+    /// A file holding the trusted reverse proxy's secret. Blank is unset. See
+    /// `Config::trusted_proxy_secret_file`.
+    pub const TRUSTED_PROXY_SECRET_FILE: &str = "SIPHON_PBX_TRUSTED_PROXY_SECRET_FILE";
 }
 
 /// The non-blank entries of a comma-separated list, or `None` when there are none, so an unset compose
@@ -1713,6 +1735,18 @@ impl Config {
         {
             config.single_organisation = Some(reference);
         }
+        if let Some(sources) = lookup(environment::TRUSTED_PROXY_SOURCES)
+            .as_deref()
+            .and_then(listed)
+        {
+            config.trusted_proxy_sources = sources;
+        }
+        if let Some(path) = lookup(environment::TRUSTED_PROXY_SECRET_FILE)
+            .map(|path| path.trim().to_owned())
+            .filter(|path| !path.is_empty())
+        {
+            config.trusted_proxy_secret_file = Some(PathBuf::from(path));
+        }
         config.control = control_from(
             config.control.take(),
             lookup(environment::CONTROL_URL),
@@ -1809,6 +1843,7 @@ impl Config {
         self.teams.check()?;
         self.xcap.check()?;
         self.check_single_organisation()?;
+        self.check_trusted_proxy()?;
         self.redis.check()?;
         self.turn.check()?;
         // Refused rather than dropped, like a trusted source: a public range named by mistake must stop
@@ -1881,6 +1916,80 @@ impl Config {
     /// Single-organisation mode: the reference is one an organisation can carry, and nothing is set that
     /// needs an organisation to have hostnames of its own. Each refusal names the key that is set and the
     /// mode, so the one to remove is plain.
+    /// Sign-in by a trusted proxy is all or nothing: its networks and its secret together, and only where the
+    /// deployment serves one organisation, since the proxy names a user and never an organisation.
+    fn check_trusted_proxy(&self) -> Result<(), ConfigError> {
+        let sources = ("trusted_proxy_sources", environment::TRUSTED_PROXY_SOURCES);
+        let secret = (
+            "trusted_proxy_secret_file",
+            environment::TRUSTED_PROXY_SECRET_FILE,
+        );
+        let (missing, given) = match (
+            self.trusted_proxy_sources.is_empty(),
+            self.trusted_proxy_secret_file.is_none(),
+        ) {
+            (true, true) => return Ok(()),
+            (false, false) => {
+                if self.single_organisation.is_none() {
+                    return Err(ConfigError::Invalid(format!(
+                        "{} ({}) and {} ({}) need single_organisation ({}): the trusted proxy names a user, never an organisation",
+                        sources.0,
+                        sources.1,
+                        secret.0,
+                        secret.1,
+                        environment::SINGLE_ORGANISATION
+                    )));
+                }
+                // Refused rather than dropped: a network dropped for a typo would lock everybody out, and one
+                // read wider than meant would trust addresses nobody named.
+                for network in &self.trusted_proxy_sources {
+                    crate::trunks::SourceNetwork::parse_deployment_network(network)
+                        .map_err(|error| ConfigError::Invalid(format!("{}: {error}", sources.1)))?;
+                }
+                return Ok(());
+            }
+            (true, false) => (sources, secret),
+            (false, true) => (secret, sources),
+        };
+        Err(ConfigError::Invalid(format!(
+            "{} ({}) is set, so {} ({}) must be too: sign-in by a trusted proxy needs both the networks it connects from and its secret",
+            given.0, given.1, missing.0, missing.1
+        )))
+    }
+
+    /// The trusted reverse proxy's networks and secret, `None` when sign-in by a trusted proxy is off. The
+    /// secret is read from its file now, without surrounding whitespace, and refused when it is shorter than
+    /// [`MIN_TRUSTED_PROXY_SECRET`] characters: it is the whole of the proxy's authority over who anybody is.
+    pub fn trusted_proxy(
+        &self,
+    ) -> Result<Option<(Vec<crate::trunks::SourceNetwork>, String)>, ConfigError> {
+        let Some(path) = &self.trusted_proxy_secret_file else {
+            return Ok(None);
+        };
+        let mut sources = Vec::new();
+        for network in &self.trusted_proxy_sources {
+            sources.push(
+                crate::trunks::SourceNetwork::parse_deployment_network(network).map_err(
+                    |error| {
+                        ConfigError::Invalid(format!(
+                            "{}: {error}",
+                            environment::TRUSTED_PROXY_SOURCES
+                        ))
+                    },
+                )?,
+            );
+        }
+        let secret = read_secret(Some(path), "trusted proxy secret")?.unwrap_or_default();
+        if secret.chars().count() < MIN_TRUSTED_PROXY_SECRET {
+            return Err(ConfigError::Invalid(format!(
+                "{} ({}) holds a secret shorter than {MIN_TRUSTED_PROXY_SECRET} characters: it decides who every request is, so make it long and random",
+                path.display(),
+                environment::TRUSTED_PROXY_SECRET_FILE
+            )));
+        }
+        Ok(Some((sources, secret)))
+    }
+
     fn check_single_organisation(&self) -> Result<(), ConfigError> {
         let Some(reference) = &self.single_organisation else {
             return Ok(());
@@ -3571,6 +3680,102 @@ mod tests {
         // The positive control: the same file without the proxy directory is fine.
         let alone: Config = from_yaml("single_organisation: install-0042\n").expect("parses");
         assert!(alone.check().is_ok());
+    }
+
+    #[test]
+    fn sign_in_by_a_trusted_proxy_needs_its_networks_its_secret_and_single_organisation_mode() {
+        let mode = (environment::SINGLE_ORGANISATION, "install-0042");
+        let sources = (environment::TRUSTED_PROXY_SOURCES, "198.51.100.0/24");
+        let secret = (
+            environment::TRUSTED_PROXY_SECRET_FILE,
+            "/run/secrets/proxy-secret",
+        );
+        // The positive control: all three start, and off is the default.
+        let on = Config::load(None, environment(&[mode, sources, secret])).expect("all three");
+        assert_eq!(on.trusted_proxy_sources, ["198.51.100.0/24"]);
+        let off = Config::load(None, environment(&[mode])).expect("off");
+        assert!(off.trusted_proxy_sources.is_empty() && off.trusted_proxy_secret_file.is_none());
+        assert!(off.trusted_proxy().expect("off").is_none());
+        // Compose passes unset variables through blank, which is off too.
+        let blank = Config::load(
+            None,
+            environment(&[
+                mode,
+                (environment::TRUSTED_PROXY_SOURCES, " "),
+                (environment::TRUSTED_PROXY_SECRET_FILE, " "),
+            ]),
+        )
+        .expect("blank");
+        assert!(blank.trusted_proxy().expect("blank").is_none());
+
+        for (variables, named) in [
+            (&[mode, sources][..], environment::TRUSTED_PROXY_SECRET_FILE),
+            (&[mode, secret][..], environment::TRUSTED_PROXY_SOURCES),
+            (&[sources, secret][..], environment::SINGLE_ORGANISATION),
+            (
+                &[
+                    mode,
+                    secret,
+                    (
+                        environment::TRUSTED_PROXY_SOURCES,
+                        "198.51.100.0/24, nonsense",
+                    ),
+                ][..],
+                environment::TRUSTED_PROXY_SOURCES,
+            ),
+            (
+                &[
+                    mode,
+                    secret,
+                    (environment::TRUSTED_PROXY_SOURCES, "0.0.0.0/0"),
+                ][..],
+                environment::TRUSTED_PROXY_SOURCES,
+            ),
+        ] {
+            let message = Config::load(None, environment(variables))
+                .expect_err(named)
+                .to_string();
+            assert!(message.contains(named), "{named}: {message}");
+        }
+    }
+
+    #[test]
+    fn a_trusted_proxys_secret_is_read_from_its_file_and_a_short_one_is_refused() {
+        let directory =
+            std::env::temp_dir().join(format!("siphon-pbx-config-proxy-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("directory");
+        let long = directory.join("long");
+        std::fs::write(&long, format!("{}\n", "k".repeat(MIN_TRUSTED_PROXY_SECRET)))
+            .expect("write");
+        let short = directory.join("short");
+        std::fs::write(&short, "k".repeat(MIN_TRUSTED_PROXY_SECRET - 1)).expect("write");
+        let with = |path: &std::path::Path| {
+            Config::load(
+                None,
+                environment(&[
+                    (environment::SINGLE_ORGANISATION, "install-0042"),
+                    (
+                        environment::TRUSTED_PROXY_SOURCES,
+                        "198.51.100.7/32,2001:db8::/48",
+                    ),
+                    (
+                        environment::TRUSTED_PROXY_SECRET_FILE,
+                        path.to_str().expect("utf-8"),
+                    ),
+                ]),
+            )
+            .expect("loads")
+        };
+        let (networks, secret) = with(&long).trusted_proxy().expect("read").expect("on");
+        assert_eq!(networks.len(), 2);
+        assert_eq!(secret, "k".repeat(MIN_TRUSTED_PROXY_SECRET));
+        let message = with(&short).trusted_proxy().expect_err("short").to_string();
+        assert!(
+            message.contains(environment::TRUSTED_PROXY_SECRET_FILE),
+            "{message}"
+        );
+        assert!(with(&directory.join("absent")).trusted_proxy().is_err());
+        std::fs::remove_dir_all(&directory).expect("cleanup");
     }
 
     #[test]

@@ -253,6 +253,13 @@ pub enum Present {
 /// sections are read afresh with every request, so a change to a group takes effect on the next one.
 async fn present(parts: &mut Parts, state: &AppState) -> Result<Present, ApiError> {
     let TenantSite(tenant) = TenantSite::from_request_parts(parts, state).await?;
+    // Signed in by a trusted proxy, the proxy is the only way anybody is present: no cookie is looked at, so
+    // neither a session nor an operator's view can be carried in beside it.
+    if let Some(proxy) = &state.trusted_proxy {
+        let user = crate::trusted_proxy::user(parts, state, proxy, &tenant).await?;
+        let sections = sections_of(state, &tenant, &user).await?;
+        return Ok(Present::User(user, sections));
+    }
     if let Some(token) = token(&parts.headers, session_cookie(state.secure_cookies))
         && let Some((user, standing)) =
             sessions::user_with_standing(&state.database, &tenant, &token).await?
@@ -267,12 +274,7 @@ async fn present(parts: &mut Parts, state: &AppState) -> Result<Present, ApiErro
         {
             return Err(crate::enrolment_access::enrolment_required());
         }
-        let sections = match user.role {
-            Role::Admin => Sections::every(),
-            Role::Member => {
-                permissions::sections_of(&state.database, &tenant, &user.user_id).await?
-            }
-        };
+        let sections = sections_of(state, &tenant, &user).await?;
         return Ok(Present::User(user, sections));
     }
     if let Some(token) = token(&parts.headers, view_cookie(state.secure_cookies))
@@ -284,6 +286,37 @@ async fn present(parts: &mut Parts, state: &AppState) -> Result<Present, ApiErro
         });
     }
     Err(ApiError::unauthorized())
+}
+
+/// The sections `user` holds: every one for an administrator, what their groups grant for a member.
+async fn sections_of(
+    state: &AppState,
+    tenant: &TenantId,
+    user: &SessionUser,
+) -> Result<Sections, ApiError> {
+    Ok(match user.role {
+        Role::Admin => Sections::every(),
+        Role::Member => permissions::sections_of(&state.database, tenant, &user.user_id).await?,
+    })
+}
+
+/// The user a trusted proxy says a request to the organisation's hostname is, when the deployment names one:
+/// `Some` with that user (or the request's refusal), `None` when no trusted proxy signs people in. For the
+/// handler that says who is signed in, which reads the session cookie itself otherwise.
+pub struct ByTrustedProxy(pub Option<SessionUser>);
+
+impl FromRequestParts<AppState> for ByTrustedProxy {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        let Some(proxy) = &state.trusted_proxy else {
+            return Ok(Self(None));
+        };
+        let TenantSite(tenant) = TenantSite::from_request_parts(parts, state).await?;
+        Ok(Self(Some(
+            crate::trusted_proxy::user(parts, state, proxy, &tenant).await?,
+        )))
+    }
 }
 
 /// Whether a handler lets the organisation's members in regardless of their groups.

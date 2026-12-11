@@ -2448,6 +2448,13 @@ and its own hostnames.
   - **API.** `/api/v1/permission-groups` (list, create), `/{id}` (get, change name and sections, delete),
     `/{id}/members` (replace the members) and `/permission-groups/sections`, all an administrator's, each
     change in the audit log. `/session` carries `user.sections`: every section for an administrator.
+    `/api/v1/group-mappings` (read, replace) maps a group named elsewhere to a permission group: the
+    organisation's mappings, read by the identity-provider sign-in and by the trusted proxy alike.
+  - **Sign-in by a trusted proxy.** With single-organisation mode and `SIPHON_PBX_TRUSTED_PROXY_*` set, the
+    organisation's requests are decided in the one place every extractor resolves the user (`present`): a
+    request from the proxy's networks with its secret is the user its identity headers name (created on first
+    sight, kept as the headers say, linked under a reserved non-URL issuer so no identity provider can claim
+    it), anything else is 401, and no cookie is read. The other ways in are refused by a gate on the router.
 - **Numbers.** An inbound number leads to one flow on the whole system, so the number decides which
   organisation a call from a trunk belongs to, whatever hostnames the organisation has. A flow claims
   numbers three ways and a call takes the most specific claim that matches it: a number named outright,

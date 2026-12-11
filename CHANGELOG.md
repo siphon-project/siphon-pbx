@@ -6,6 +6,18 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **A trusted reverse proxy can sign people in.** With single-organisation mode, `SIPHON_PBX_TRUSTED_PROXY_SOURCES`
+  and `SIPHON_PBX_TRUSTED_PROXY_SECRET_FILE` make every request the user named by the proxy's identity headers, when
+  it comes from the proxy's networks with its secret, and 401 otherwise. The user is created on first sight and kept
+  as the headers say, role and groups included, on every request; no session cookie is set or read, and the other
+  ways to sign in, sign out and change an account's own way in are refused. The e-mail address is required and
+  unique, so two people the proxy names can never become one account.
+- **Group mappings are the organisation's.** `GET` and `PUT /api/v1/group-mappings` read and replace which group
+  puts a person in which permission group, with or without an identity provider; the provider's settings still
+  write the same mappings, and removing the provider keeps them.
+
 ## [1.0.11] - 2026-12-10
 
 ### Changed

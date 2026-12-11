@@ -139,6 +139,7 @@ pub mod translators;
 pub mod trunk_hosts;
 pub mod trunk_ownership;
 pub mod trunks;
+pub mod trusted_proxy;
 pub mod turn_config;
 pub mod turn_credentials;
 pub mod users;

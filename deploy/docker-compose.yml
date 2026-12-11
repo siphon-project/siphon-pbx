@@ -156,6 +156,10 @@ services:
       # request from anywhere else is from the address that connected, whatever header it carries.
       SIPHON_PBX_TRUSTED_PROXIES: ${SIPHON_PBX_TRUSTED_PROXIES:-}
       SIPHON_PBX_SINGLE_ORGANISATION: ${SIPHON_PBX_SINGLE_ORGANISATION:-}
+      # Sign-in by a trusted reverse proxy, with single-organisation mode only: the networks it connects from
+      # and a file holding its secret (mount it under /secrets). Both blank: sign-in as always.
+      SIPHON_PBX_TRUSTED_PROXY_SOURCES: ${SIPHON_PBX_TRUSTED_PROXY_SOURCES:-}
+      SIPHON_PBX_TRUSTED_PROXY_SECRET_FILE: ${SIPHON_PBX_TRUSTED_PROXY_SECRET_FILE:-}
       RUST_LOG: ${RUST_LOG:-info}
       # How siphon-pbx writes its log: `pretty` (the default, and what blank means) or `json`, one object
       # per line with no colour codes, for a log shipper. The telephony layer's init-telephony reads the

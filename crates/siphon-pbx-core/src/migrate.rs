@@ -1340,6 +1340,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 152,
         sql: include_str!("../migrations/0152_transfers_scopes.sql"),
     },
+    Migration {
+        version: 153,
+        name: "group mappings of the organisation",
+        // **Expanding.** The same table and columns; only the foreign key moves from the identity provider to
+        // the organisation, which the release before it never relies on.
+        compatible_from: 152,
+        sql: include_str!("../migrations/0153_group_mappings_of_the_organisation.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their
