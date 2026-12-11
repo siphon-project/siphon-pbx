@@ -6,6 +6,8 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.13] - 2026-12-11
+
 ### Fixed
 
 - **Microsoft refused every Teams probe (SIP cause 63) on a host-namespace deploy, broken since 1.0.1 by the TLS
