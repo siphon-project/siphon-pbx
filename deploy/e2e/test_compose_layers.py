@@ -44,6 +44,9 @@ def with_builds(files):
 VOICE = ["docker-compose.voice.yml"]
 HOST = ["docker-compose.host.yml"]
 TLS_HOST = ["docker-compose.tls-host.yml"]
+# The host shape's TLS hop render on the network shape (end-to-end runs only; see the files).
+HOST_RENDER = ["e2e/docker-compose.host-render.yml"]
+HOST_RENDER_PROXY = ["e2e/docker-compose.host-render-proxy.yml"]
 VOICE_HOST = ["docker-compose.voice-host.yml"]
 TEAMS = ["docker-compose.teams.yml"]
 CDR = ["docker-compose.cdr.yml"]
@@ -807,6 +810,28 @@ class Layers(unittest.TestCase):
 
     def test_the_host_namespace_layer_still_loads_with_the_cdr_layer(self):
         self.load("telephony+host+cdr", BASE + HOST + CDR, {"SIPHON_PBX_CDR_DIR": "/srv/cdr"})
+
+    def test_the_host_render_layers_move_the_hop_and_the_proxy_upstream_to_the_port_the_host_shape_uses(self):
+        # deploy/e2e/docker-compose.host-render*.yml give a network-shape stack the render of the host shape's
+        # TLS hop. They are only worth running if they agree with docker-compose.host.yml and
+        # docker-compose.tls-host.yml on the port, so this reads that port from those and compares.
+        host = self.load("telephony+tls+host", BASE + TLS + HOST + TLS_HOST)["services"]
+        hop_port = host["init-telephony"]["environment"]["SIPHON_PBX_SIP_TLS_LISTEN"].rsplit(":", 1)[1]
+        upstream_port = host["caddy"]["environment"]["SIPHON_PBX_SIP_TLS_UPSTREAM_PORT"]
+        self.assertEqual(hop_port, upstream_port)
+        rendered = self.load("host render", BASE + TLS + HOST_RENDER + HOST_RENDER_PROXY)
+        services = rendered["services"]
+        for name in ("init-telephony", "siphon-pbx"):
+            listen = services[name]["environment"]["SIPHON_PBX_SIP_TLS_LISTEN"]
+            self.assertEqual(listen.rsplit(":", 1)[1], hop_port, name)
+        self.assertEqual(services["caddy"]["environment"]["SIPHON_PBX_SIP_TLS_UPSTREAM_PORT"], hop_port)
+        # Still the network shape: nothing on the host's namespace, so the run needs no real port of the runner.
+        for name, service in services.items():
+            self.assertNotEqual(service.get("network_mode"), "host", name)
+        # The control: without the layers the hop is the public port and the upstream is left to the default.
+        plain = self.load("telephony+tls", BASE + TLS)["services"]
+        self.assertNotIn("SIPHON_PBX_SIP_TLS_LISTEN", plain["init-telephony"]["environment"])
+        self.assertNotIn("SIPHON_PBX_SIP_TLS_UPSTREAM_PORT", plain["caddy"]["environment"])
 
 
 class Override(unittest.TestCase):
