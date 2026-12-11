@@ -29,6 +29,7 @@ mod sign_in_throttle;
 mod simulation;
 mod single_organisation;
 mod site;
+mod trusted_proxy;
 mod ui;
 mod websocket_gate;
 mod xcap;
@@ -264,6 +265,10 @@ pub struct AppState {
     /// The origins allowed to frame the web interface, each in the form a browser reports it
     /// (`siphon_pbx_core::frame_ancestors`). Empty, as it is by default, no page may frame it.
     pub frame_ancestors: Arc<[String]>,
+    /// The trusted reverse proxy that signs people in, when the deployment names one: then every organisation
+    /// request is the user its identity headers name, if the proxy sent it, and 401 otherwise, and no session
+    /// cookie is read or set (see `trusted_proxy`). `None`, as it is by default, sign-in is as it always was.
+    pub trusted_proxy: Option<Arc<siphon_pbx_core::trusted_proxy::TrustedProxy>>,
 }
 
 /// The voice session routes a bot fetches its brief from and reports to. See the comment where
@@ -1143,6 +1148,12 @@ pub fn router(state: AppState) -> Router {
             "/permission-groups/{id}/members",
             put(routes::permission_groups::set_members),
         )
+        // Which group, named by the identity provider or the trusted proxy, puts a person in which permission
+        // group: the organisation's, with or without a provider.
+        .route(
+            "/group-mappings",
+            get(routes::permission_groups::mappings).put(routes::permission_groups::set_mappings),
+        )
         .route("/users", get(routes::users::list))
         .route("/users/invites", post(routes::users::invite))
         .route(
@@ -1598,6 +1609,13 @@ pub fn router(state: AppState) -> Router {
     // that does not exist. Not added otherwise, so a deployment that sets nothing is routed as it always was.
     let api = if state.single_organisation.is_some() {
         api.layer(middleware::from_fn(single_organisation::gate))
+    } else {
+        api
+    };
+    // Only when a trusted proxy signs people in: signing in some other way, signing out and an account's own way
+    // in are refused, with a code of their own.
+    let api = if state.trusted_proxy.is_some() {
+        api.layer(middleware::from_fn(trusted_proxy::gate))
     } else {
         api
     }

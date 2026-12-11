@@ -401,19 +401,7 @@ async fn read(client: &impl GenericClient, tenant: &TenantId) -> Result<Option<I
     else {
         return Ok(None);
     };
-    let group_mappings = client
-        .query(
-            "SELECT idp_group, group_id::text FROM identity_provider_group_mappings
-             WHERE tenant_id = $1::text::uuid ORDER BY idp_group, group_id",
-            &[&tenant.as_str()],
-        )
-        .await?
-        .iter()
-        .map(|mapping| GroupMapping {
-            idp_group: mapping.get(0),
-            permission_group_id: PermissionGroupId::new(mapping.get::<_, String>(1)),
-        })
-        .collect();
+    let group_mappings = read_mappings(client, tenant).await?;
     Ok(Some(IdentityProvider {
         issuer: row.get(0),
         client_id: row.get(1),
@@ -524,8 +512,30 @@ fn check(settings: &Settings) -> Result<Checked> {
             "at most {MAX_ADMIN_GROUPS} administrator groups may be named"
         )));
     }
+    let mappings = check_mappings(&settings.group_mappings)?;
+    if !settings.methods.leaves_a_way_in() {
+        return Err(Error::Invalid(
+            "at least one way to sign in must stay on: a password, a passkey or the identity provider"
+                .to_owned(),
+        ));
+    }
+    Ok(Checked {
+        issuer,
+        client_id,
+        secret,
+        methods: settings.methods,
+        auto_create_users: settings.auto_create_users,
+        groups_claim,
+        admin_groups,
+        mappings,
+    })
+}
+
+/// Group mappings as they are stored: each group name cleaned, each permission group an id, sorted, without
+/// duplicates, and no more than [`MAX_MAPPINGS`].
+fn check_mappings(given: &[GroupMapping]) -> Result<Vec<GroupMapping>> {
     let mut mappings = Vec::new();
-    for mapping in &settings.group_mappings {
+    for mapping in given {
         if !is_uuid(mapping.permission_group_id.as_str()) {
             return Err(Error::Invalid(
                 "a mapped permission group does not exist in this organisation".to_owned(),
@@ -546,22 +556,97 @@ fn check(settings: &Settings) -> Result<Checked> {
             "at most {MAX_MAPPINGS} group mappings may be saved"
         )));
     }
-    if !settings.methods.leaves_a_way_in() {
-        return Err(Error::Invalid(
-            "at least one way to sign in must stay on: a password, a passkey or the identity provider"
-                .to_owned(),
-        ));
+    Ok(mappings)
+}
+
+/// Replace the organisation's group mappings with `mappings`, inside `transaction`. A permission group that is
+/// not the organisation's is refused as `Invalid`, by the foreign key that pairs it with the organisation.
+async fn write_mappings(
+    transaction: &tokio_postgres::Transaction<'_>,
+    tenant: &TenantId,
+    mappings: &[GroupMapping],
+) -> Result<()> {
+    transaction
+        .execute(
+            "DELETE FROM identity_provider_group_mappings WHERE tenant_id = $1::text::uuid",
+            &[&tenant.as_str()],
+        )
+        .await?;
+    for mapping in mappings {
+        transaction
+            .execute(
+                "INSERT INTO identity_provider_group_mappings (tenant_id, idp_group, group_id)
+                 VALUES ($1::text::uuid, $2, $3::text::uuid)",
+                &[
+                    &tenant.as_str(),
+                    &mapping.idp_group,
+                    &mapping.permission_group_id.as_str(),
+                ],
+            )
+            .await
+            .map_err(|error| {
+                if is_foreign_key_violation(&error) {
+                    Error::Invalid(
+                        "a mapped permission group does not exist in this organisation".to_owned(),
+                    )
+                } else {
+                    Error::Database(error)
+                }
+            })?;
     }
-    Ok(Checked {
-        issuer,
-        client_id,
-        secret,
-        methods: settings.methods,
-        auto_create_users: settings.auto_create_users,
-        groups_claim,
-        admin_groups,
-        mappings,
-    })
+    Ok(())
+}
+
+async fn read_mappings(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+) -> Result<Vec<GroupMapping>> {
+    Ok(client
+        .query(
+            "SELECT idp_group, group_id::text FROM identity_provider_group_mappings
+             WHERE tenant_id = $1::text::uuid ORDER BY idp_group, group_id",
+            &[&tenant.as_str()],
+        )
+        .await?
+        .iter()
+        .map(|row| GroupMapping {
+            idp_group: row.get(0),
+            permission_group_id: PermissionGroupId::new(row.get::<_, String>(1)),
+        })
+        .collect())
+}
+
+/// The organisation's group mappings: which group, named by its identity provider or by a trusted proxy,
+/// puts a person in which permission group. They are the organisation's, with or without a provider.
+pub async fn group_mappings(database: &Database, tenant: &TenantId) -> Result<Vec<GroupMapping>> {
+    let connection = database.get().await?;
+    read_mappings(&*connection, tenant).await
+}
+
+/// Replace the organisation's group mappings as a whole, with the audit entry, and return them as stored.
+/// The identity provider's settings, when it has one, are left as they are: the mappings are the same rows its
+/// save writes, so whichever saved last is what both read.
+pub async fn set_group_mappings(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    mappings: &[GroupMapping],
+) -> Result<Vec<GroupMapping>> {
+    let checked = check_mappings(mappings)?;
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    write_mappings(&transaction, tenant, &checked).await?;
+    audit::record(
+        &transaction,
+        Some(tenant),
+        by,
+        "group_mappings.changed",
+        &format!("{} mappings", checked.len()),
+    )
+    .await?;
+    let saved = read_mappings(&transaction, tenant).await?;
+    transaction.commit().await?;
+    Ok(saved)
 }
 
 /// Save the organisation's identity provider, replacing what it had, with the audit entry.
@@ -649,34 +734,7 @@ pub async fn set(
             ],
         )
         .await?;
-    transaction
-        .execute(
-            "DELETE FROM identity_provider_group_mappings WHERE tenant_id = $1::text::uuid",
-            &[&tenant.as_str()],
-        )
-        .await?;
-    for mapping in &checked.mappings {
-        transaction
-            .execute(
-                "INSERT INTO identity_provider_group_mappings (tenant_id, idp_group, group_id)
-                 VALUES ($1::text::uuid, $2, $3::text::uuid)",
-                &[
-                    &tenant.as_str(),
-                    &mapping.idp_group,
-                    &mapping.permission_group_id.as_str(),
-                ],
-            )
-            .await
-            .map_err(|error| {
-                if is_foreign_key_violation(&error) {
-                    Error::Invalid(
-                        "a mapped permission group does not exist in this organisation".to_owned(),
-                    )
-                } else {
-                    Error::Database(error)
-                }
-            })?;
-    }
+    write_mappings(&transaction, tenant, &checked.mappings).await?;
     audit::record(
         &transaction,
         Some(tenant),
@@ -747,8 +805,9 @@ async fn keeps_a_way_in_for(
     )))
 }
 
-/// Remove the organisation's identity provider, with its mappings and the sign-ins waiting on it, and with
-/// the audit entry. People linked to it stay linked, so putting the same provider back lets them in again;
+/// Remove the organisation's identity provider, with the sign-ins waiting on it, and with the audit entry.
+/// The group mappings stay: they are the organisation's ([`group_mappings`]), and putting a provider back
+/// finds them as they were. People linked to it stay linked, so putting the same provider back lets them in again;
 /// meanwhile one with no password has no way in.
 pub async fn remove(
     database: &Database,
@@ -1581,7 +1640,8 @@ async fn verified_claims(
     })
 }
 
-fn session_user(row: &Row, tenant: &TenantId) -> Result<SessionUser> {
+/// The user a row of [`USER_COLUMNS`] is.
+pub(crate) fn session_user(row: &Row, tenant: &TenantId) -> Result<SessionUser> {
     Ok(SessionUser {
         user_id: UserId::new(row.get::<_, String>(0)),
         tenant_id: tenant.clone(),
@@ -1591,7 +1651,8 @@ fn session_user(row: &Row, tenant: &TenantId) -> Result<SessionUser> {
     })
 }
 
-const USER_COLUMNS: &str = "id::text, name, email, role";
+/// The columns [`session_user`] reads, in its order.
+pub(crate) const USER_COLUMNS: &str = "id::text, name, email, role";
 
 /// The user an ID token is: found by subject, linked by a verified address, or created. The inner `Err` is
 /// a refusal the person is told; the outer one is a failure.
@@ -1712,43 +1773,14 @@ async fn apply_groups(
     claims: &IdClaims,
 ) -> Result<()> {
     let groups = claims.groups(&provider.groups_claim);
-    let wanted: Vec<String> = transaction
-        .query(
-            "SELECT DISTINCT group_id::text FROM identity_provider_group_mappings
-             WHERE tenant_id = $1::text::uuid AND idp_group = ANY ($2)",
-            &[&tenant.as_str(), &groups],
-        )
-        .await?
-        .iter()
-        .map(|row| row.get(0))
-        .collect();
-    let removed = transaction
-        .execute(
-            "DELETE FROM permission_group_members
-             WHERE tenant_id = $1::text::uuid AND user_id = $2::text::uuid
-               AND from_identity_provider AND NOT (group_id::text = ANY ($3))",
-            &[&tenant.as_str(), &user.user_id.as_str(), &wanted],
-        )
-        .await?;
-    // A membership an administrator set by hand is left exactly as it is: the conflict keeps its flag.
-    let added = transaction
-        .execute(
-            "INSERT INTO permission_group_members (tenant_id, group_id, user_id, from_identity_provider)
-             SELECT $1::text::uuid, wanted, $2::text::uuid, true FROM unnest($3::text[]::uuid[]) AS wanted
-             ON CONFLICT (group_id, user_id) DO NOTHING",
-            &[&tenant.as_str(), &user.user_id.as_str(), &wanted],
-        )
-        .await?;
-    if added + removed > 0 {
-        audit::record(
-            transaction,
-            Some(tenant),
-            Actor::User(user),
-            "user.groups_from_identity_provider",
-            &format!("{}: {added} added, {removed} removed", user.email),
-        )
-        .await?;
-    }
+    apply_mapped_groups(
+        transaction,
+        tenant,
+        user,
+        &groups,
+        "user.groups_from_identity_provider",
+    )
+    .await?;
 
     let administrator = groups
         .iter()
@@ -1793,6 +1825,57 @@ async fn apply_groups(
             Actor::User(user),
             "user.role_changed",
             &format!("{} to {} (identity provider)", user.email, role.as_str()),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Put `user` in the permission groups the organisation's mappings give `groups`, and take them out of the ones
+/// a mapping gave before and no longer does. Only memberships marked as coming from a mapping are ever taken
+/// back: one an administrator set by hand is left as it is. Shared by the identity-provider sign-in and the
+/// trusted proxy, so both map groups the one way; recorded as `action` when anything changed.
+pub(crate) async fn apply_mapped_groups(
+    transaction: &tokio_postgres::Transaction<'_>,
+    tenant: &TenantId,
+    user: &SessionUser,
+    groups: &[String],
+    action: &str,
+) -> Result<()> {
+    let wanted: Vec<String> = transaction
+        .query(
+            "SELECT DISTINCT group_id::text FROM identity_provider_group_mappings
+             WHERE tenant_id = $1::text::uuid AND idp_group = ANY ($2)",
+            &[&tenant.as_str(), &groups],
+        )
+        .await?
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    let removed = transaction
+        .execute(
+            "DELETE FROM permission_group_members
+             WHERE tenant_id = $1::text::uuid AND user_id = $2::text::uuid
+               AND from_identity_provider AND NOT (group_id::text = ANY ($3))",
+            &[&tenant.as_str(), &user.user_id.as_str(), &wanted],
+        )
+        .await?;
+    // A membership an administrator set by hand is left exactly as it is: the conflict keeps its flag.
+    let added = transaction
+        .execute(
+            "INSERT INTO permission_group_members (tenant_id, group_id, user_id, from_identity_provider)
+             SELECT $1::text::uuid, wanted, $2::text::uuid, true FROM unnest($3::text[]::uuid[]) AS wanted
+             ON CONFLICT (group_id, user_id) DO NOTHING",
+            &[&tenant.as_str(), &user.user_id.as_str(), &wanted],
+        )
+        .await?;
+    if added + removed > 0 {
+        audit::record(
+            transaction,
+            Some(tenant),
+            Actor::User(user),
+            action,
+            &format!("{}: {added} added, {removed} removed", user.email),
         )
         .await?;
     }

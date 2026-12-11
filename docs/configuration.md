@@ -165,6 +165,38 @@ out, since it cannot name an origin. Unset, every response keeps `X-Frame-Option
 Refused at start, naming the variable: an entry with a wildcard, a path, query or fragment, a user, a port outside 1
 to 65535, a scheme other than `https` or `http`, or a host that is not a DNS name (international names in their
 `xn--` form) or a bracketed IPv6 address. Blank counts as unset.
+### `SIPHON_PBX_TRUSTED_PROXY_SOURCES` and `SIPHON_PBX_TRUSTED_PROXY_SECRET_FILE`
+Sign-in by a trusted reverse proxy, for a deployment embedded in another product's interface whose proxy owns the
+session (YAML: `trusted_proxy_sources`, a list, and `trusted_proxy_secret_file`). `SIPHON_PBX_TRUSTED_PROXY_SOURCES`
+is the comma-separated networks the proxy connects from; `SIPHON_PBX_TRUSTED_PROXY_SECRET_FILE` a file holding the
+secret it sends, at least 32 characters, read at start. Both or neither, and only with
+`SIPHON_PBX_SINGLE_ORGANISATION`: the proxy names a user, never an organisation.
+
+Set, every request to the organisation is decided by the proxy alone. A request whose **connecting** address (never
+one a header names) is in one of the networks and that carries `X-Siphon-Pbx-Proxy-Secret` equal to the secret
+(compared in constant time) is the user its identity headers name:
+- `X-Siphon-Pbx-User`: the proxy's stable id for the person, printable ASCII, up to 255 characters. It is the key:
+  a changed address or name updates the same user.
+- `X-Siphon-Pbx-User-Email`: required, and unique in the organisation. Missing is answered 403
+  `proxy_email_missing`, one another user has 403 `proxy_email_taken`.
+- `X-Siphon-Pbx-User-Name`: percent-encoded UTF-8 (RFC 3986). Absent, the address's local part.
+- `X-Siphon-Pbx-Role`: `administrator` or `member`, applied on every request, both ways.
+- `X-Siphon-Pbx-Groups`: comma-separated, each entry percent-encoded UTF-8 (a comma inside a group is `%2C`), up to
+  100. Mapped to permission groups on every request through the organisation's group mappings
+  (`GET`/`PUT /api/v1/group-mappings`, the same mappings an identity provider's sign-in uses), matched exactly.
+  A membership an administrator set by hand is never taken back.
+
+A malformed header is answered 403 `proxy_identity_invalid`, naming it; each of these 403s is logged as an error.
+The user is created on first sight, with no password and no other way in, and the audit log records it. Any other
+request is 401, whatever cookies or identity headers it carries: no session cookie is read or set. Signing in by
+password, passkey or identity provider, signing out, and an account's own password, name, second factor, passkeys
+and identity-provider link are answered 403 `signed_in_by_proxy`. Changing requests still need
+`X-Requested-With`, which the proxy passes on from the page.
+
+The proxy has to strip every `X-Siphon-Pbx-*` header a browser sends before adding its own, and should forward
+only the organisation's own routes. Refused at start, naming the variable: one without the other, either without
+single-organisation mode, a network that does not parse or holds every address, and a secret file that cannot be
+read or holds a shorter secret.
 - Default: unset. Layers: base. Read by: siphon-pbx. On change: siphon-pbx restarts.
 
 ### `SIPHON_PBX_ORIGINATE_CONCURRENT_CALLS`

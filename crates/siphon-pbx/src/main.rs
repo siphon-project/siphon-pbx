@@ -1468,6 +1468,22 @@ async fn serve(
             "the web interface may be framed by pages at these origins"
         );
     }
+    // Sign-in by a trusted proxy: the secret is read now, so a missing or short one stops the start here.
+    let trusted_proxy = match config
+        .trusted_proxy()
+        .map_err(|error| format!("cannot use the trusted proxy: {error}"))?
+    {
+        Some((sources, secret)) => {
+            tracing::info!(
+                networks = ?config.trusted_proxy_sources,
+                "sign-in by a trusted proxy: a request from these networks with the proxy's secret is the user its identity headers name, and nobody signs in any other way"
+            );
+            Some(Arc::new(siphon_pbx_core::trusted_proxy::TrustedProxy::new(
+                sources, &secret,
+            )))
+        }
+        None => None,
+    };
     let state = AppState {
         database: database.clone(),
         setup: Arc::new(setup_gate),
@@ -1522,6 +1538,7 @@ async fn serve(
         },
         single_organisation,
         frame_ancestors: frame_ancestors.into(),
+        trusted_proxy,
     };
     let metrics = match config.metrics_listen {
         Some(address) => Some(serve_metrics(address, state.clone()).await?),
