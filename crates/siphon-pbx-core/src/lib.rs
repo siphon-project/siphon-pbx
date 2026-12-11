@@ -54,6 +54,7 @@ pub mod feature_codes;
 #[cfg(any(test, feature = "postgres-tests"))]
 pub mod file_server;
 pub mod flows;
+pub mod frame_ancestors;
 pub mod geo;
 pub mod hostnames;
 pub mod https;

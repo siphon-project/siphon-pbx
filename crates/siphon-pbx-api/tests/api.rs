@@ -170,6 +170,8 @@ impl App {
             },
             // Hosts decide the site, as they do unless a test serves one organisation (`serving_one`).
             single_organisation: None,
+            // No page may frame the interface unless a test names one (`framed_by`).
+            frame_ancestors: Arc::from(Vec::new()),
         };
         Self {
             router: router(state.clone()),
@@ -463,6 +465,24 @@ impl App {
     fn serving_one(&self, reference: &str) -> Self {
         let state = AppState {
             single_organisation: Some(Arc::from(reference)),
+            ..self.state.clone()
+        };
+        Self {
+            router: router(state.clone()),
+            state,
+            host: self.host.clone(),
+            cookie: self.cookie.clone(),
+        }
+    }
+
+    /// This browser, at a server whose interface the pages at `origins` may frame.
+    fn framed_by(&self, origins: &[&str]) -> Self {
+        let state = AppState {
+            frame_ancestors: origins
+                .iter()
+                .map(|origin| (*origin).to_owned())
+                .collect::<Vec<_>>()
+                .into(),
             ..self.state.clone()
         };
         Self {
@@ -43427,6 +43447,48 @@ async fn the_default_flow_template_routes_need_the_voice_bot_scope_and_replacing
 /// Whether a reply is the API's answer for a route that does not exist.
 fn is_no_such_endpoint(reply: &Reply) -> bool {
     reply.status == StatusCode::NOT_FOUND && error_code(reply) == "not_found"
+}
+
+#[tokio::test]
+async fn the_interface_is_framed_only_by_the_named_origins_and_by_none_unless_named() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let unframed = App::new(&test);
+    let framed = unframed.framed_by(&[
+        "https://console.example.com",
+        "https://cloud.example.com:8443",
+    ]);
+    // The page, an API answer and a refusal alike: every response carries the same rule.
+    for path in ["/", "/api/v1/status", "/api/v1/no-such-route"] {
+        let today = unframed.at("office.test").get(path).await;
+        assert_eq!(today.headers[header::X_FRAME_OPTIONS], "DENY", "{path}");
+        let policy = today.headers[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .expect("ascii");
+        assert!(
+            policy.contains("frame-ancestors 'none';"),
+            "{path}: {policy}"
+        );
+
+        let embedded = framed.at("office.test").get(path).await;
+        assert!(
+            !embedded.headers.contains_key(header::X_FRAME_OPTIONS),
+            "{path}"
+        );
+        let policy = embedded.headers[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .expect("ascii");
+        assert!(
+            policy.contains(
+                "frame-ancestors https://console.example.com https://cloud.example.com:8443;"
+            ),
+            "{path}: {policy}"
+        );
+        assert!(
+            !policy.contains("frame-ancestors 'none'"),
+            "{path}: {policy}"
+        );
+        assert_eq!(embedded.headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    }
 }
 
 #[tokio::test]

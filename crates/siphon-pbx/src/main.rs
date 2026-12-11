@@ -1457,6 +1457,17 @@ async fn serve(
         }
         None => None,
     };
+    // Checked when the configuration was loaded, so an entry that is not an origin has already stopped the
+    // process; said here so an operator reading the log knows which pages may frame the interface.
+    let frame_ancestors = config
+        .frame_ancestors()
+        .map_err(|error| format!("cannot use the frame ancestors: {error}"))?;
+    if !frame_ancestors.is_empty() {
+        tracing::info!(
+            origins = ?frame_ancestors,
+            "the web interface may be framed by pages at these origins"
+        );
+    }
     let state = AppState {
         database: database.clone(),
         setup: Arc::new(setup_gate),
@@ -1510,6 +1521,7 @@ async fn serve(
             capture_days: config.capture_retention_days,
         },
         single_organisation,
+        frame_ancestors: frame_ancestors.into(),
     };
     let metrics = match config.metrics_listen {
         Some(address) => Some(serve_metrics(address, state.clone()).await?),
