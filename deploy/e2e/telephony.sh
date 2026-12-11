@@ -142,6 +142,9 @@
 #     operator's bot                   `organisations_may_add_bots` off, a second bot is refused 409, and
 #                                      the call the organisation's own bot would have taken reaches the
 #                                      operator's stub instead
+#   a block naming the operator's     200 through the operator's stub: the organisation adds a bot of its own,
+#     bot, beside its own bot          a block naming the reserved value `operator` is served by the operator's
+#                                      stub, and the unnamed block beside it by the organisation's own
 #   a voice bot transfers the        cold to an extension: the phone is rung beside the bot, bridged on
 #     caller                           answer, the bot's socket closed, the call `transferred`; nobody
 #                                      answering is `no_answer` with the caller still at the bot; an
@@ -4691,6 +4694,90 @@ unset SIPHON_PBX_VOICE_BOT_DIR SIPHON_PBX_VOICE_BOT_OPERATOR
   fail "voice-bot apply did not say it turned recording off, and nothing else: $applied"
 operator_call GET /operator/voice-bot | jq -e '.record_new_organisations == false and (.recording_notice | type == "object")' >/dev/null ||
   fail "recording is not off with the notice kept: $(operator_call GET /operator/voice-bot)"
+
+fi
+if step 2 "a voice block naming the operator's bot reaches it although the organisation has a bot of its own"; then
+# The organisation adds a bot of its own, which takes every unnamed block now (the control below). A block
+# that names the reserved value `operator` still reaches the operator's bot: the two stubs tell them apart by
+# the secret they serve a call with, and each refuses the other's on the same live session.
+named_operator_flow="$(publish_flow '{
+  "name": "Named operator line",
+  "nodes": [
+    {"id": "inbound", "position": {"x": 0, "y": 0}, "block": {"type": "inbound", "numbers": ["+15550137"]}},
+    {"id": "ask", "position": {"x": 200, "y": 0}, "block": {"type": "voice_bot", "bot": "operator",
+      "instructions": "Answer questions about opening hours.", "max_secs": 30}},
+    {"id": "done", "position": {"x": 400, "y": 0}, "block": {"type": "hang_up"}},
+    {"id": "no-bot", "position": {"x": 400, "y": 100}, "block": {"type": "hang_up"}}
+  ],
+  "edges": [
+    {"from": "inbound", "port": "next", "to": "ask"},
+    {"from": "ask", "port": "completed", "to": "done"},
+    {"from": "ask", "port": "unavailable", "to": "no-bot"}
+  ]
+}')"
+own_bot="$(upsert_stub_bot "Office own bot" "$BOT_PORT" "$bot_secret")"
+[ -n "$own_bot" ] && [ "$own_bot" != null ] || fail "the organisation could not add a bot beside the operator's"
+# serve_call_as <name> <secret> <other secret> <number> <call id>: one call to <number>, served by a stub that
+# presents <secret> and refuses <other secret>, summarised in $work/bot-<name>.json.
+serve_call_as() {
+  local name="$1" secret="$2" other="$3" number="$4" cid="$5" container listening=""
+  container="$(docker run --detach $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" --volume "$work:/out" "$python_image" \
+    python /scenarios/stub_bot.py --host "$stack_address" --port "$BOT_PORT" \
+    --pbx "http://$stack_address:8080" --secret "$secret" --other-secret "$other" \
+    --finish --listen-secs 4 --linger-secs 1 --calls 1 --result "/out/bot-$name.json")"
+  operator_bot_container="$container"
+  for _ in $(seq 40); do
+    if docker logs "$container" 2>&1 | grep "is listening on" >/dev/null; then
+      listening=1
+      break
+    fi
+    sleep 0.25
+  done
+  [ -n "$listening" ] || {
+    docker logs "$container" 2>&1 | tail -n 20 >&2
+    fail "the stub for the $name call did not start listening"
+  }
+  docker run --rm $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf /scenarios/invite_voice_bot_uac.xml -i "$stack_address" -p 5083 -mi "$stack_address" -mp 6083 \
+    -s "$number" -cid_str "$cid" \
+    -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$cid.log" 2>&1 || {
+    tail -n 40 "$work/sipp-$cid.log" >&2
+    docker logs "$container" 2>&1 | tail -n 20 >&2
+    fail "the $name call did not complete"
+  }
+  timeout 30 docker wait "$container" >/dev/null 2>&1 || true
+  docker logs "$container" >"$work/bot-$name.log" 2>&1 || true
+  docker rm --force "$container" >/dev/null 2>&1 || true
+  operator_bot_container=""
+}
+# The block naming the operator's bot: served by the operator's stub, on the operator's bot's secret.
+call_id="e2e-voice-named-operator-$run@example.invalid"
+serve_call_as named-operator "$operator_bot_secret" "$bot_secret" +15550137 "$call_id"
+record="$(call_record "$call_id")"
+jq -e --arg flow "$named_operator_flow" '.final_code == 200 and .flow_id == $flow
+  and (.trace | any(.node == "ask" and .step == "left" and .port == "completed"))
+  and (.voice_bots | map(.name) == ["Operator receptionist"])' \
+  <<<"$record" >/dev/null || fail "the block naming the operator's bot did not reach it: $record"
+jq -e 'length == 1 and .[0].brief_status == 200 and .[0].report_status == 204
+  and .[0].other_secret_status == 404 and .[0].audio_frames_in > 25' \
+  <"$work/bot-named-operator.json" >/dev/null ||
+  fail "the operator's bot did not serve the block naming it: $(cat "$work/bot-named-operator.json")"
+# THE POSITIVE CONTROL: the unnamed block, in the same organisation, a moment later, reaches the
+# organisation's own bot, so the call above went to the operator's because of the name.
+call_id="e2e-voice-named-operator-control-$run@example.invalid"
+serve_call_as named-operator-control "$bot_secret" "$operator_bot_secret" +15550110 "$call_id"
+record="$(call_record "$call_id")"
+jq -e --arg flow "$unnamed_voice_flow" '.final_code == 200 and .flow_id == $flow
+  and (.voice_bots | map(.name) == ["Office own bot"])' \
+  <<<"$record" >/dev/null || fail "the unnamed block did not reach the organisation's own bot: $record"
+jq -e 'length == 1 and .[0].brief_status == 200 and .[0].other_secret_status == 404' \
+  <"$work/bot-named-operator-control.json" >/dev/null ||
+  fail "the organisation's own bot did not serve the unnamed block: $(cat "$work/bot-named-operator-control.json")"
+api_call DELETE "/flows/$named_operator_flow" >/dev/null
+api_call DELETE "/voice-bots/$own_bot" >/dev/null || fail "the organisation's own bot could not be removed"
+printf '   (a block naming the operator'"'"'s bot reached it beside the organisation'"'"'s own, which took the unnamed block)\n'
 
 fi
 if step 2 "with organisations kept to the operator's bot, a call to a block its own bot would take reaches the operator's"; then

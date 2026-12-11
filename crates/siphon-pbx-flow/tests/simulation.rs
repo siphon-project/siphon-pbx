@@ -6095,6 +6095,121 @@ fn an_organisation_with_a_bot_of_its_own_keeps_reaching_it_whatever_the_operator
     );
 }
 
+#[test]
+fn naming_the_operator_reaches_its_bot_through_every_port_though_the_organisation_has_bots_of_its_own()
+ {
+    // The organisation has two bots of its own, and the block names the reserved value: the operator's bot
+    // answers, and each way out of the block is reached as it is for any bot.
+    let own = directory().with_deployment_voice_bot(OPERATOR_BOT);
+    for (answer, expected) in [
+        (
+            Some(BotAnswer::Finishes { after_ms: 5_000 }),
+            "end:bot:completed",
+        ),
+        (Some(BotAnswer::Silent), "end:bot:unavailable"),
+        (
+            Some(BotAnswer::Unavailable {
+                reason: "the bot's socket would not open".to_owned(),
+            }),
+            "end:bot:unavailable",
+        ),
+    ] {
+        let mut scenario = scenario(WEDNESDAY_1728);
+        scenario.bot = answer.clone();
+        let simulation = run_with(voice_bot_flow_naming(Some("operator")), &own, &scenario);
+        assert_eq!(
+            started_bot(&simulation),
+            VoiceBotId::from(OPERATOR_BOT),
+            "{answer:?}"
+        );
+        assert_eq!(ended_at_node(&simulation), expected, "{answer:?}");
+    }
+    // A spoken menu naming it routes on what the operator's bot reports.
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.bot = bot_says("sales", 2_000);
+    let mut build = Build::new();
+    build.node("ask", spoken_menu_of("operator", &["sales"], 60));
+    build.wire("in", port::NEXT, "ask");
+    let menu = run_with(build.finish_as_stored(), &own, &scenario);
+    assert_eq!(started_bot(&menu), VoiceBotId::from(OPERATOR_BOT));
+    assert_eq!(ended_at_node(&menu), "end:ask:sales");
+    // The controls on the same directory and scenario: a block naming one of the organisation's bots reaches
+    // that one, and one naming none is ambiguous, so the operator's bot came from the name and from nothing else.
+    assert_eq!(
+        started_bot(&run_with(voice_bot_flow_naming(Some(ASSISTANT)), &own, &{
+            let mut scenario = scenario.clone();
+            scenario.bot = Some(BotAnswer::Finishes { after_ms: 5_000 });
+            scenario
+        })),
+        VoiceBotId::from(ASSISTANT)
+    );
+    let ambiguous = run_with(voice_bot_flow_naming(None), &own, &scenario);
+    assert_eq!(ended_at_node(&ambiguous), "end:bot:unavailable");
+}
+
+#[test]
+fn naming_the_operator_where_it_provides_no_bot_takes_unavailable_at_once_and_never_the_organisations()
+ {
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.bot = Some(BotAnswer::Finishes { after_ms: 5_000 });
+    // Two bots of its own and no operator bot: the call must not land on either.
+    let simulation = run_with(
+        voice_bot_flow_naming(Some("operator")),
+        &directory(),
+        &scenario,
+    );
+    assert_eq!(ended_at_node(&simulation), "end:bot:unavailable");
+    assert_eq!(elapsed_ms(&simulation, &scenario), 0);
+    assert!(
+        left_by(&simulation, port::UNAVAILABLE).contains("operator provides none"),
+        "{}",
+        left_by(&simulation, port::UNAVAILABLE)
+    );
+    assert!(
+        !simulation
+            .commands
+            .iter()
+            .any(|timed| matches!(timed.command, Command::StartVoiceBot { .. })),
+        "a bot was reached though the operator provides none"
+    );
+}
+
+#[test]
+fn the_validator_refuses_naming_the_operator_only_while_it_provides_no_bot() {
+    let none = validate(&voice_bot_flow_naming(Some("operator")), &directory());
+    assert!(!none.is_publishable(), "{:#?}", none.issues);
+    assert_eq!(none.with_code(IssueCode::UnknownVoiceBot).count(), 1);
+    // The positive control, the same flow where the operator provides one, whatever the organisation has.
+    for own in [
+        directory_with_bots(&[]),
+        directory_with_bots(&[ASSISTANT]),
+        directory(),
+    ] {
+        let provided = validate(
+            &voice_bot_flow_naming(Some("operator")),
+            &own.with_deployment_voice_bot(OPERATOR_BOT),
+        );
+        assert!(provided.is_publishable(), "{:#?}", provided.issues);
+        assert!(provided.issues.is_empty(), "{:#?}", provided.issues);
+    }
+    // Locked, with the operator's bot: naming it is not the replaced-by-operator warning, it is what the
+    // block says. And the control: naming an organisation bot still gets that warning.
+    let locked = directory()
+        .with_deployment_voice_bot(OPERATOR_BOT)
+        .with_organisations_may_add_bots(false);
+    assert!(
+        validate(&voice_bot_flow_naming(Some("operator")), &locked)
+            .issues
+            .is_empty()
+    );
+    assert_eq!(
+        validate(&voice_bot_flow_naming(Some(ASSISTANT)), &locked)
+            .with_code(IssueCode::VoiceBotReplacedByOperators)
+            .count(),
+        1
+    );
+}
+
 /// A conversation block naming `bot`, every port to its own hang-up.
 fn voice_bot_flow_naming(bot: Option<&str>) -> Arc<Flow> {
     let mut build = Build::new();

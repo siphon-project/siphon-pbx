@@ -6,6 +6,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **A voice block can name the operator's bot.** The reserved value `operator` in a voice, spoken menu or prepare
+  bot block's bot field hands the call to the deployment's bot whatever bots the organisation has of its own, so an
+  organisation that adds a bot for the calls it places (`destination.voice_bot`) keeps its inbound flows on the
+  operator's. Publishing a flow naming it is refused while the deployment has no bot, and a call that meets that
+  later takes the block's unavailable output. The flow editor's bot picker offers it, and the flow schema lists it.
+
 ## [1.0.11] - 2026-12-10
 
 ### Changed

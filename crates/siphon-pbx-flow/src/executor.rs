@@ -1424,7 +1424,7 @@ pub struct CallExecutor {
 
 /// Which bot a block means, or why none can be had.
 ///
-/// The one place the three ways it can fail are spelled out, so a Voice bot, a Spoken menu and a
+/// The one place the ways it can fail are spelled out, so a Voice bot, a Spoken menu and a
 /// Prepare bot block cannot disagree about them. They all mean the same thing to the call (there is no
 /// bot to hand it to), so each takes the block's `unavailable` port with the reason it returns.
 fn resolve_voice_bot(
@@ -1442,6 +1442,9 @@ fn resolve_voice_bot(
         VoiceBotChoice::OperatorBotRequiredButNoneProvided => Err(
             "the operator lets organisations use only the voice bot it provides, and it provides none"
                 .to_owned(),
+        ),
+        VoiceBotChoice::OperatorBotNamedButNoneProvided => Err(
+            "this block names the operator's voice bot and the operator provides none".to_owned(),
         ),
         VoiceBotChoice::Gone(bot) => Err(format!("voice bot {bot} is no longer configured")),
         VoiceBotChoice::Ambiguous(bots) => Err(format!(

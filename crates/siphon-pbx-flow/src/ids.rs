@@ -100,6 +100,20 @@ string_id!(
     VoiceBotId
 );
 
+/// The reserved value a voice block's `bot` field takes to mean the bot the deployment's operator
+/// provides, whatever bots the organisation has of its own.
+///
+/// Bot ids are random UUIDs, so this can never be one; every place that accepts a bot id checks for a UUID
+/// first (see the placed-call route), and nothing mints this as an id.
+pub const OPERATOR_VOICE_BOT: &str = "operator";
+
+impl VoiceBotId {
+    /// Whether this is the reserved [`OPERATOR_VOICE_BOT`] value rather than one of the organisation's bots.
+    pub fn is_operator(&self) -> bool {
+        self.as_str() == OPERATOR_VOICE_BOT
+    }
+}
+
 string_id!(
     /// An announcement endpoint of the organisation: the HTTPS address a remote announcement asks for
     /// its audio. The flow names which endpoint it wants; where it is, and the token it is asked with,

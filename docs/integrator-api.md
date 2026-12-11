@@ -247,6 +247,10 @@ An organisation's **own** voice bots, for a system that switches an organisation
 provides and one of its own. Scope `organisations:bots` for all three routes, which reaches neither the
 deployment's bot (`voice-bot:write`) nor any flow. A voice block that names no bot reaches the organisation's bot
 while it has exactly one, and the deployment's bot while it has none; so an organisation set up this way has one.
+A voice block (in a flow document: the `bot` field of `voice_bot`, `voice_menu` and `prepare_voice_bot`) can also
+name the deployment's bot outright with the reserved value `"operator"`, whatever bots the organisation has of its
+own; a flow naming it is refused at publish while the deployment has no bot. It is not a bot id: a bot's `id` is a
+UUID, and `destination.voice_bot` of a placed call takes only ids.
 
 - `GET /operator/organisations/{organisation}/voice-bots`: the organisation's bots, `[]` for none. Each is read as
   the organisation's own route reads it (`id`, `name`, `endpoint`, `has_secret`, `context`, `media`, `audio`,

@@ -1462,6 +1462,8 @@ pub fn is_dialable(number: &str) -> bool {
 ///     what the canvas owes the author is a note saying why such a call would take `unavailable`.
 ///   * **a bot that is gone** is an error. Something was named and is not there, which no amount of
 ///     configuring later makes right — the block has to name a bot that exists.
+///   * **naming the operator's bot (`"operator"`) when the operator provides none** is an error, for the
+///     same reason as a bot that is gone: something specific was asked for and is not there.
 ///   * **naming none while there are several** is an error, and it is the one this rule exists for. A
 ///     version drawn before a flow could say which bot keeps working while there is one to mean; once
 ///     there are two, guessing would send calls to whichever bot was made first. Publishing forces the
@@ -1481,7 +1483,7 @@ fn check_voice_bot(
         // their calls. The warning says where the call really goes, so nobody is misled by the name on the
         // block.
         VoiceBotChoice::ProvidedByOperator(_)
-            if named.is_some() && !directory.organisations_may_add_bots() =>
+            if named.is_some_and(|bot| !bot.is_operator()) && !directory.organisations_may_add_bots() =>
         {
             validation.warning(
                 IssueCode::VoiceBotReplacedByOperators,
@@ -1506,6 +1508,15 @@ fn check_voice_bot(
             Some(node),
             "this organisation has no voice bot, and the operator provides none, so a call reaching \
              this block takes its unavailable port; add one on the Voice bots page"
+                .to_owned(),
+        ),
+        VoiceBotChoice::OperatorBotNamedButNoneProvided => validation.error(
+            IssueCode::UnknownVoiceBot,
+            Some(node),
+            None,
+            "this block names the operator's voice bot, and the operator provides none, so a call \
+             reaching it takes its unavailable port; choose one of this organisation's bots or leave \
+             the bot unset"
                 .to_owned(),
         ),
         VoiceBotChoice::Gone(bot) => validation.error(

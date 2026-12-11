@@ -1449,7 +1449,7 @@ answer "what happens if" questions exactly.
   bot. A block that names none, which is every version published before it could, resolves to the
   organisation's bot while it has exactly one; the validator and the executor ask one function for that, so
   what the editor accepts is what the executor runs. **An organisation with no bot of its own reaches the
-  bot the operator provides**, when there is one (see The voice bot the operator provides). **The bot is a media peer and nothing else.** It never joins siphon-sip's
+  bot the operator provides**, when there is one, and a block can name it with the reserved value `operator` (see The voice bot the operator provides). **The bot is a media peer and nothing else.** It never joins siphon-sip's
   control plane — control-plane calls are owned per application, one application cannot touch another's
   call, and a media peer holding the authority to hang up or divert anything on the node is not a trade
   worth making. It reports what it made of the conversation to siphon-pbx over siphon-pbx's own API,
@@ -3232,11 +3232,15 @@ A deployment whose operator runs one voice bot for everybody sets it once, for e
 operator address (`/api/v1/operator/voice-bot`, the console's Voice bot page) rather than in each
 organisation.
 
-- **When a call reaches it.** A voice block that names no bot, in an organisation that has no bot of its own.
-  An organisation's own bots always come first: one of them is the answer while there is exactly one, and a
+- **When a call reaches it.** A voice block that names no bot, in an organisation that has no bot of its own,
+  or a block that names it outright with the reserved value `operator`, whatever bots the organisation has (so an
+  organisation can add a bot for the calls it places and keep its inbound flows on the operator's). The value
+  cannot be a bot's id, which is a random UUID, and every place that takes a bot id insists on one. Naming it where
+  the operator provides no bot is refused at publish, and a call that meets that later (the operator's bot removed
+  since) takes the block's unavailable port. An organisation's own bots always come first: one of them is the answer while there is exactly one, and a
   block naming none among several is refused at publish whatever the operator provides, since an
   organisation with two bots has said it chooses. A block that names a bot never reaches the operator's, not
-  even when the bot it names is gone, and a block cannot name the operator's bot. With no bot anywhere the
+  even when the bot it names is gone. With no bot anywhere the
   block takes its unavailable port and publishing warns, as before. The rule is one function
   (`choose_voice_bot`), and the directory the validator, the simulator and the live executor all read carries
   the operator's bot beside the organisation's, so all three give the same answer.
