@@ -27,6 +27,14 @@ All notable changes to siphon-pbx are documented here. The format follows
   organisation that adds a bot for the calls it places (`destination.voice_bot`) keeps its inbound flows on the
   operator's. Publishing a flow naming it is refused while the deployment has no bot, and a call that meets that
   later takes the block's unavailable output. The flow editor's bot picker offers it, and the flow schema lists it.
+- **siphon-sip 1.23.0, siphon-rtp 1.3.0 and the control SDK 0.18.0.** The telephony stack and the e2e pins move up
+  together.
+
+### Fixed
+
+- **The payload-type numbers each party agreed are kept across a bridge, a warm transfer join and a cold transfer.**
+  A telephone-event number one side agreed (for example 96) is no longer replaced by the other side's (101) on
+  the far leg (RFC 3264 section 8.3.2).
 
 ## [1.0.11] - 2026-12-10
 

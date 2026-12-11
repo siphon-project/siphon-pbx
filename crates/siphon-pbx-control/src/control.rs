@@ -251,7 +251,7 @@ pub trait CallControl: Send + Sync + 'static {
     /// Play the ringback preset `tone` (`ringback_eu`, `ringback_na`, `ringback_uk`) on the answered caller's
     /// leg until something stops it: what a warm transfer holds a caller with when the organisation has no
     /// hold prompt. The same endless play as [`Self::play_looping`], with a `tone` source in place of a
-    /// `file` (siphon-sip 1.22.4), and like it never finishes on its own.
+    /// `file` (siphon-sip 1.23.0), and like it never finishes on its own.
     fn play_tone_looping(&self, tone: String) -> VerbFuture<'_>;
     /// Stop whatever is playing on the answered caller's leg.
     fn stop(&self) -> VerbFuture<'_>;
