@@ -8,6 +8,11 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [1.0.13] - 2026-12-11
 
+### Changed
+
+- **siphon-sip 1.23.1, siphon-rtp 1.3.0 and the control SDK 0.18.0.** The telephony stack and the e2e pins move up
+  together.
+
 ### Fixed
 
 - **Microsoft refused every Teams probe (SIP cause 63) on a host-namespace deploy, broken since 1.0.1 by the TLS
