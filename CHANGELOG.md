@@ -6,6 +6,10 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **The "acting as" banner no longer lands in the flow editor's block palette.** It was a bare child of the editor grid and got auto-placed into the 220px palette cell; it now has its own full-width row under the editor head (the grace banner too), so the text, countdown and Leave stay on one line and the palette stays whole.
+
 ## [1.0.12] - 2026-12-11
 
 
