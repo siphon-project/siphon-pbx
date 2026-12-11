@@ -303,6 +303,10 @@ def serve(arguments):
             handle.write(json.dumps(entry) + "\n")
 
     def handle(raw, peer):
+        # Without TCP_NODELAY the 180 and 200 sent right after the 100 wait behind Nagle for the peer's
+        # delayed ACK (~40 ms), while the media thread already sends SRTP: the engine counts those first
+        # packets as dropped because the answer carrying their key has not reached it yet.
+        raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         try:
             sock = context.wrap_socket(raw, server_side=True)
         except (ssl.SSLError, OSError) as error:
