@@ -51263,7 +51263,14 @@ async fn migration_0153_sends_every_registering_trunks_calls_out_from_its_owner_
     assert!(!stored("Not registering").await);
 
     let mut connection = database.get().await.expect("connection");
-    let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
+    // Up to 0153 and no further, so a later migration does not change what this one is shown to do.
+    let through_0153 = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 153)
+        .expect("0153 is listed");
+    let report = migrate(&mut connection, &MIGRATIONS[..=through_0153])
+        .await
+        .expect("migrate");
     drop(connection);
     assert_eq!(report.applied, vec![153]);
     assert!(
