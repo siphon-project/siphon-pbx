@@ -12,7 +12,7 @@
   "id": "00000000-0000-4000-8000-000000000001",
   "media": "auto",
   "name": "Carrier",
-  "outbound_via_owner": false,
+  "outbound_via_owner": true,
   "owner_node": null,
   "port": null,
   "preferred_node": null,

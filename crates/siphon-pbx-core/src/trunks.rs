@@ -528,10 +528,12 @@ pub struct TrunkSettings {
     /// given. A node id ([`crate::instances::NodeId`]).
     #[serde(default)]
     pub preferred_node: Option<String>,
-    /// Whether calls out leave from the node that registers the trunk. Only a trunk that registers has such
-    /// a node. Off if not given: every node places its own calls out, as before this was a setting.
+    /// Whether calls out leave from the node that registers the trunk, for a carrier that accepts a call
+    /// only from the address that registered. Only a trunk that registers has such a node. On if not given
+    /// for a trunk that registers (a registrar-bound carrier is why it registers), off for one that does
+    /// not; an explicit false is honoured. See [`Self::via_owner`].
     #[serde(default)]
-    pub outbound_via_owner: bool,
+    pub outbound_via_owner: Option<bool>,
     /// Whether numbers shaped like extensions that no extension here answers go out over this trunk. Off if
     /// not given: they are refused as wrong extensions, as before this was a setting.
     #[serde(default)]
@@ -551,6 +553,14 @@ pub struct TrunkSettings {
     /// the user part, as before this was a setting. Only for a digest trunk.
     #[serde(default)]
     pub registration_user: Option<String>,
+}
+
+impl TrunkSettings {
+    /// What [`Self::outbound_via_owner`] comes to: as given, else on for a trunk that registers and off for
+    /// one that does not (which has no owner node, so cannot be on).
+    pub fn via_owner(&self) -> bool {
+        self.outbound_via_owner.unwrap_or(self.registers)
+    }
 }
 
 /// A host as typed: a DNS name or an IPv4 address, kept as [`Hostname`] keeps them, or an IPv6
@@ -764,7 +774,7 @@ fn checked(settings: &TrunkSettings) -> Result<Checked<'_>> {
                 .to_owned(),
         ));
     }
-    if settings.outbound_via_owner && !settings.registers {
+    if settings.outbound_via_owner == Some(true) && !settings.registers {
         return Err(Error::Invalid(
             "only a trunk that registers is registered from a node, so only one that registers can send its \
              calls out from that node"
@@ -834,7 +844,7 @@ fn checked(settings: &TrunkSettings) -> Result<Checked<'_>> {
             .map_err(|_| out_of_range())?,
         source_networks: source_networks.iter().map(ToString::to_string).collect(),
         preferred_node,
-        outbound_via_owner: settings.outbound_via_owner,
+        outbound_via_owner: settings.via_owner(),
         carries_extensions: settings.carries_extensions,
         proxy,
         registration_user,
@@ -2123,7 +2133,7 @@ mod tests {
     fn settings(authentication: Authentication) -> TrunkSettings {
         TrunkSettings {
             preferred_node: None,
-            outbound_via_owner: false,
+            outbound_via_owner: Some(false),
             carries_extensions: false,
             proxy: None,
             registration_user: None,
@@ -2143,6 +2153,35 @@ mod tests {
             registration_interval_secs: None,
             source_networks: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_registering_trunk_sends_its_calls_out_from_its_owner_unless_told_not_to() {
+        let digest = |registers, outbound_via_owner| TrunkSettings {
+            username: Some("office-pbx".to_owned()),
+            registers,
+            outbound_via_owner,
+            ..settings(Authentication::Digest)
+        };
+        let resolved =
+            |settings: &TrunkSettings| checked(settings).expect("valid").outbound_via_owner;
+        // Not given: on for a trunk that registers, because a registrar-bound carrier is why it registers.
+        assert!(resolved(&digest(true, None)));
+        // The control: not given on a trunk that does not register, which has no owner node, is off.
+        assert!(!resolved(&digest(false, None)));
+        // An explicit false is honoured on a registering trunk, and an explicit true still is.
+        assert!(!resolved(&digest(true, Some(false))));
+        assert!(resolved(&digest(true, Some(true))));
+        // An explicit true on a trunk that does not register is still refused.
+        assert!(checked(&digest(false, Some(true))).is_err());
+        // Read from a request with the field left out, it is not given.
+        let body = serde_json::json!({
+            "name": "Carrier", "direction": "both", "host": "sip.example.com", "transport": "udp",
+            "authentication": "digest", "username": "office-pbx", "registers": true,
+        });
+        let read: TrunkSettings = serde_json::from_value(body).expect("a trunk");
+        assert_eq!(read.outbound_via_owner, None);
+        assert!(read.via_owner());
     }
 
     #[test]

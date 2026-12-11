@@ -1136,8 +1136,8 @@ export interface TrunkSettings {
   source_networks: string[];
   /** The node a registering trunk is registered from whenever that node runs; any node when null. */
   preferred_node: string | null;
-  /** Whether calls out leave from the node that registers it. Only a registering trunk may; false when
-   *  left out. */
+  /** Whether calls out leave from the node that registers it. Only a registering trunk may; true for a
+   *  registering trunk and false for any other when left out. */
   outbound_via_owner?: boolean;
   /** Whether numbers shaped like extensions that no extension here answers go out over this trunk, for
    *  linking to another phone system. Not on a trunk that only takes calls; false when left out. */

@@ -228,7 +228,7 @@ export function blankTrunkForm(): TrunkForm {
     registrationInterval: String(DEFAULT_REGISTRATION_INTERVAL_SECS),
     sourceNetworks: "",
     preferredNode: "",
-    outboundViaOwner: false,
+    outboundViaOwner: true,
     carriesExtensions: false,
     proxy: "",
     registrationUser: "",

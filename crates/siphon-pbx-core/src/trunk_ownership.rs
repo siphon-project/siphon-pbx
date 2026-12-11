@@ -971,6 +971,29 @@ mod tests {
     }
 
     #[test]
+    fn a_call_out_through_a_trunk_this_node_owns_leaves_from_here_whatever_the_cluster_looks_like()
+    {
+        // A single node: no other member, no cluster address recorded, and still the owner's own call out.
+        for (owner_live, cluster_address) in [(true, None), (false, None), (false, Some(""))] {
+            let facts = OwnerFacts {
+                owner_live,
+                cluster_address,
+                ..owned_by(Some("node-b"))
+            };
+            assert_eq!(decide_call_out(&me(), &facts), CallOutFrom::Here);
+        }
+        // The control: the same facts for a node that is not the owner do not leave from here.
+        let addressless = OwnerFacts {
+            cluster_address: None,
+            ..owned_by(Some("node-a"))
+        };
+        assert!(matches!(
+            decide_call_out(&me(), &addressless),
+            CallOutFrom::Nowhere { .. }
+        ));
+    }
+
+    #[test]
     fn a_call_out_through_a_trunk_no_reachable_node_owns_is_skipped() {
         assert!(matches!(
             decide_call_out(&me(), &owned_by(None)),

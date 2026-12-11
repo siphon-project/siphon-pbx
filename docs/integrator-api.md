@@ -132,7 +132,7 @@ trunk name in a path (`Main carrier` is `Main%20carrier`).
   "owner_node": null,
   "handoff_node": null,
   "preferred_node": null,
-  "outbound_via_owner": false,
+  "outbound_via_owner": true,
   "carries_extensions": false,
   "proxy": null,
   "registration_user": null
@@ -165,7 +165,7 @@ may be left out.
 | `diversion_headers` | `"both"`, `"history_info"`, `"diversion"`, `"none"` | Optional, `"both"` if left out. |
 | `media` | `"auto"`, `"plain"`, `"srtp"` | Optional, `"auto"` if left out (SRTP over TLS, plain RTP otherwise). |
 | `preferred_node` | string | Optional. A registering trunk is registered from that node whenever it is running. |
-| `outbound_via_owner` | boolean | Optional, false. Only for a trunk that registers. |
+| `outbound_via_owner` | boolean | Optional, true for a trunk that registers and false for one that does not. Calls out leave from the node that registers the trunk. Only a trunk that registers may set it; an explicit false is honoured. |
 | `carries_extensions` | boolean | Optional, false. Not for an `inbound` trunk. |
 | `proxy` | string | Optional outbound proxy: a SIP URI such as `sip:sbc.example.com:5060;transport=udp` (`sips:` is TLS), no user part, no parameter but `transport`. Every request of the trunk is sent there while `host` stays the registrar and account domain, for a carrier whose domain has no DNS record. Resolved by A/AAAA, never SRV: with no port it goes to 5060 (5061 over TLS), so give a port when the carrier's is not that. An inbound call is recognised as the trunk's when it comes from the proxy's addresses, and `host` is then not looked up at all. Empty or null: none. Changing it on a trunk that holds a password needs `trunks:secrets`. |
 | `registration_user` | string | Optional registration number: the user part of the address of record the trunk registers under (`sip:<registration number>@<host>`, the To and From of its REGISTER), for a carrier that wants a phone number there while `username` is used only in the Digest `Authorization`. A SIP user part of at most 64 characters: letters, digits, ``-_.!~*'()&=+$,?/`` and `%HH` escapes (a leading `+` is fine); no `@`, `:`, `;` or whitespace. Empty or null: the `username` is the user part. Not for an `ip` trunk. Changing it on a trunk that holds a password needs `trunks:secrets`. |

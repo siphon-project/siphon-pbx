@@ -11383,7 +11383,8 @@
             ]
           },
           "outbound_via_owner": {
-            "type": "boolean"
+            "type": "boolean",
+            "description": "Whether calls out leave from the node that registers the trunk, for a carrier that accepts a call only from the address that registered. Only a trunk that registers may have it."
           },
           "carries_extensions": {
             "type": "boolean"
@@ -11543,7 +11544,9 @@
             ]
           },
           "outbound_via_owner": {
-            "type": "boolean"
+            "type": "boolean",
+            "default": true,
+            "description": "Whether calls out leave from the node that registers the trunk, for a carrier that accepts a call only from the address that registered. When left out it is true for a trunk that registers and false for one that does not; an explicit false is honoured. Only a trunk that registers may set it true."
           },
           "carries_extensions": {
             "type": "boolean"

@@ -332,8 +332,9 @@ leg to B's siphon-sip and B's controller rings the phone (`cluster` in siphon-pb
 
 Some carriers accept a call only from the address that registered the account. With several nodes, only the
 trunk's owner registered it, so a call out placed on any other node reaches such a carrier from an address it
-never saw register and is refused. A trunk set to `outbound_via_owner` (a registering trunk only; off by
-default) has its calls out leave from its owner instead.
+never saw register and is refused. A trunk set to `outbound_via_owner` (a registering trunk only; on by
+default for a trunk that registers, since a registrar-bound carrier is why it registers) has its calls out
+leave from its owner instead, whichever way the call was placed (flow, transfer or an API request).
 
 - **The calling node decides per leg** (`trunk_ownership::decide_call_out`, read in the trunk's route). Flag
   off, or this node the owner: the leg is the ordinary one. Owned by another live member with a cluster

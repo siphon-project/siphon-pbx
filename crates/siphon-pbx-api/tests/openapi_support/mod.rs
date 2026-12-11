@@ -28,7 +28,14 @@ const CHECKED: [&str; 9] = [
 ];
 
 /// Keywords that say something to a reader and nothing to a validator.
-const ANNOTATIONS: [&str; 5] = ["description", "title", "example", "examples", "deprecated"];
+const ANNOTATIONS: [&str; 6] = [
+    "description",
+    "title",
+    "example",
+    "examples",
+    "deprecated",
+    "default",
+];
 
 /// The OpenAPI document `openapi/api.json`, as the server serves it.
 pub fn document() -> Value {

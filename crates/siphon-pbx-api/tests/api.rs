@@ -10359,8 +10359,8 @@ async fn a_registering_trunk_can_prefer_a_node_and_a_pin_that_means_nothing_is_r
     test.finish().await.expect("cleanup");
 }
 
-/// A registering trunk can send its calls out from the node that registers it; the setting is off unless
-/// asked for, read back as set, and refused on a trunk that does not register, which no node owns.
+/// A registering trunk sends its calls out from the node that registers it unless told not to; the setting is
+/// read back as set, and refused on a trunk that does not register, which no node owns.
 #[tokio::test]
 async fn a_registering_trunk_can_send_its_calls_out_from_its_owner_and_no_other_trunk_can() {
     let test = TestDatabase::migrated().await.expect("test database");
@@ -10373,7 +10373,18 @@ async fn a_registering_trunk_can_send_its_calls_out_from_its_owner_and_no_other_
         )
         .await;
     assert_eq!(plain.status, StatusCode::CREATED, "{}", plain.body);
-    assert_eq!(plain.body["outbound_via_owner"], false);
+    assert_eq!(
+        plain.body["outbound_via_owner"], true,
+        "a registering trunk saved without the field sends its calls out from its owner"
+    );
+    let mut declined = registering_account("Declined", "office-pbx-3");
+    declined["outbound_via_owner"] = json!(false);
+    let declined = office.json("POST", "/api/v1/trunks", declined).await;
+    assert_eq!(declined.status, StatusCode::CREATED, "{}", declined.body);
+    assert_eq!(
+        declined.body["outbound_via_owner"], false,
+        "an explicit false is honoured"
+    );
 
     let mut via_owner = registering_account("Carrier", "office-pbx-2");
     via_owner["outbound_via_owner"] = json!(true);
@@ -10399,10 +10410,15 @@ async fn a_registering_trunk_can_send_its_calls_out_from_its_owner_and_no_other_
         "{}",
         refused.body
     );
-    // The control: the same trunk without the setting is fine.
+    // The control: the same trunk without the setting is fine, and is off: it has no owner to leave from.
     not_registering["outbound_via_owner"] = json!(false);
     let created = office.json("POST", "/api/v1/trunks", not_registering).await;
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let mut bare = registering_account("Bare", "office-pbx-4");
+    bare["registers"] = json!(false);
+    let bare = office.json("POST", "/api/v1/trunks", bare).await;
+    assert_eq!(bare.status, StatusCode::CREATED, "{}", bare.body);
+    assert_eq!(bare.body["outbound_via_owner"], false);
     test.finish().await.expect("cleanup");
 }
 

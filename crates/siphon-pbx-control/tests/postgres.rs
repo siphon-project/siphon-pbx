@@ -1785,7 +1785,7 @@ async fn carrier_on(
         Some(&MasterKey::new([7; 32])),
         &TrunkSettings {
             preferred_node: None,
-            outbound_via_owner: false,
+            outbound_via_owner: Some(false),
             carries_extensions: false,
             proxy: None,
             registration_user: None,
@@ -2314,7 +2314,7 @@ async fn a_number_nothing_claims_is_owed_a_response_only_where_the_source_is_kno
         Some(&key),
         &TrunkSettings {
             preferred_node: None,
-            outbound_via_owner: false,
+            outbound_via_owner: Some(false),
             carries_extensions: false,
             proxy: None,
             registration_user: None,
@@ -2354,7 +2354,7 @@ async fn a_number_nothing_claims_is_owed_a_response_only_where_the_source_is_kno
         Some(&key),
         &TrunkSettings {
             preferred_node: None,
-            outbound_via_owner: false,
+            outbound_via_owner: Some(false),
             carries_extensions: false,
             proxy: None,
             registration_user: None,
@@ -2560,7 +2560,7 @@ async fn a_carrier_known_only_by_a_name_is_owed_a_response_until_its_addresses_a
         Some(&key),
         &TrunkSettings {
             preferred_node: None,
-            outbound_via_owner: false,
+            outbound_via_owner: Some(false),
             carries_extensions: false,
             proxy: None,
             registration_user: None,
@@ -2743,7 +2743,7 @@ async fn a_trunks_route_carries_what_its_carrier_recognises_the_call_by() {
     let by = Actor::User(&administrator);
     let settings = |carrier_identifies_us_by| TrunkSettings {
         preferred_node: None,
-        outbound_via_owner: false,
+        outbound_via_owner: Some(false),
         carries_extensions: false,
         proxy: None,
         registration_user: None,
@@ -5235,6 +5235,152 @@ async fn a_phone_on_another_node_is_rung_with_a_hop_that_node_accepts_only_from_
 /// **A call out through a trunk set to leave from its owner goes to the owner, and only the owner places
 /// it.**
 ///
+/// A registering trunk saved without `outbound_via_owner` sends its calls out from its owner: node B, which does
+/// not register it, hands the leg to node A. The same call on A leaves from A, a trunk saved with the setting
+/// explicitly off leaves from B, and a single node with no cluster address and no key places its own calls
+/// whether or not the cluster is configured.
+#[tokio::test]
+async fn a_registering_trunk_saved_without_the_setting_leaves_from_its_owner_and_a_single_node_is_unaffected()
+ {
+    use siphon_pbx_control::resolve::{ClusterPolicy, LeavesFrom};
+    use siphon_pbx_core::cluster_hop::HopKey;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let node_a = instances::NodeId::parse("pbx-node-a").expect("node id");
+    let node_b = instances::NodeId::parse("pbx-node-b").expect("node id");
+    let address_a: std::net::IpAddr = "198.51.100.2".parse().expect("address");
+    let address_b: std::net::IpAddr = "198.51.100.3".parse().expect("address");
+    let master = || MasterKey::new([5; 32]);
+    for (node, address) in [(&node_a, address_a), (&node_b, address_b)] {
+        instances::register(
+            database,
+            node,
+            &instances::Role {
+                registers_trunks: true,
+                cluster_address: Some(address),
+                ..instances::Role::default()
+            },
+            "test",
+            siphon_pbx_core::migrate::latest_version(),
+        )
+        .await
+        .expect("register");
+    }
+    let administrator = SessionUser {
+        user_id: UserId::new("00000000-0000-4000-8000-000000000201"),
+        tenant_id: tenant.clone(),
+        name: "Office Administrator".to_owned(),
+        email: "admin@example.com".to_owned(),
+        role: Role::Admin,
+    };
+    let settings = |name: &str, outbound_via_owner| TrunkSettings {
+        preferred_node: None,
+        outbound_via_owner,
+        carries_extensions: false,
+        proxy: None,
+        registration_user: None,
+        name: name.to_owned(),
+        direction: Direction::Both,
+        host: "carrier.example.com".to_owned(),
+        port: None,
+        transport: Transport::Udp,
+        authentication: Authentication::Digest,
+        carrier_identifies_us_by: Identification::TrunkAccount,
+        diversion_headers: DiversionHeaders::Both,
+        media: TrunkMedia::default(),
+        username: Some(format!("account-{}", name.replace(' ', "-"))),
+        password: Some(Password::new("carrier secret for the office")),
+        realm: None,
+        registers: true,
+        registration_interval_secs: None,
+        source_networks: Vec::new(),
+    };
+    let create = async |name: &str, outbound_via_owner| {
+        trunks::create(
+            database,
+            Actor::User(&administrator),
+            SecretAuthority::Granted,
+            &tenant,
+            Some(&master()),
+            &settings(name, outbound_via_owner),
+        )
+        .await
+        .expect("trunk")
+    };
+    let by_default = create("By default", None).await;
+    let off = create("Off", Some(false)).await;
+    assert!(by_default.outbound_via_owner);
+    assert!(!off.outbound_via_owner);
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE trunks SET owner_node = 'pbx-node-a', owner_expires_at = now() + interval '1 minute'",
+            &[],
+        )
+        .await
+        .expect("ownership");
+    let cluster = |node: &instances::NodeId, address| {
+        ClusterPolicy::new(
+            node.clone(),
+            Some(address),
+            vec![
+                trunks::SourceNetwork::parse_deployment_network("198.51.100.0/24")
+                    .expect("network"),
+            ],
+            Some(HopKey::derive(&master())),
+        )
+    };
+    let resolver_a = resolver_for(database).with_cluster(cluster(&node_a, address_a));
+    let resolver_b = resolver_for(database).with_cluster(cluster(&node_b, address_b));
+    let leaves_from = async |resolver: &siphon_pbx_control::resolve::DatabaseResolver,
+                             id: &siphon_pbx_core::TrunkId| {
+        resolver
+            .trunk_route(&tenant, id.as_str(), now())
+            .await
+            .expect("route")
+            .expect("a trunk that exists")
+            .leaves_from
+    };
+
+    // The node that does not register it hands the leg to the one that does.
+    assert!(matches!(
+        leaves_from(&resolver_b, &by_default.id).await,
+        LeavesFrom::Owner(owner) if owner.node == "pbx-node-a"
+    ));
+    // The owner places it itself.
+    assert_eq!(
+        leaves_from(&resolver_a, &by_default.id).await,
+        LeavesFrom::Here
+    );
+    // The control: the same trunk saved with the setting off leaves from B.
+    assert_eq!(leaves_from(&resolver_b, &off.id).await, LeavesFrom::Here);
+
+    // A single node: it owns the trunk, and has neither a cluster address nor a master key.
+    let alone = resolver_for(database).with_cluster(ClusterPolicy::new(
+        node_a.clone(),
+        None,
+        Vec::new(),
+        None,
+    ));
+    assert_eq!(leaves_from(&alone, &by_default.id).await, LeavesFrom::Here);
+    let unconfigured = resolver_for(database).with_cluster(ClusterPolicy::alone(node_a.clone()));
+    assert_eq!(
+        leaves_from(&unconfigured, &by_default.id).await,
+        LeavesFrom::Here
+    );
+    // The control: a node that does not own the trunk and cannot sign a hop sends nothing, which is why
+    // the owner check above is what makes a single node work.
+    let alone_b = resolver_for(database).with_cluster(ClusterPolicy::alone(node_b.clone()));
+    assert!(matches!(
+        leaves_from(&alone_b, &by_default.id).await,
+        LeavesFrom::Nowhere { .. }
+    ));
+    test.finish().await.expect("cleanup");
+}
+
 /// Node A owns a registering trunk set to `outbound_via_owner`; node B does not. B's route to it is A's
 /// cluster address with a hop signed for it, A accepts that hop and is told to place exactly the call B's
 /// flow decided, and every way the decision or the acceptance could go wrong is checked beside its positive
@@ -5282,7 +5428,7 @@ async fn a_call_out_through_a_trunk_another_node_owns_leaves_from_that_node_alon
     };
     let settings = |outbound_via_owner| TrunkSettings {
         preferred_node: None,
-        outbound_via_owner,
+        outbound_via_owner: Some(outbound_via_owner),
         carries_extensions: false,
         proxy: None,
         registration_user: None,
@@ -6221,7 +6367,7 @@ async fn a_short_number_nobody_owns_reaches_the_outbound_flow_while_a_trunk_carr
     let key = MasterKey::new([7; 32]);
     let settings = |carries_extensions| TrunkSettings {
         preferred_node: None,
-        outbound_via_owner: false,
+        outbound_via_owner: Some(false),
         carries_extensions,
         proxy: None,
         registration_user: None,

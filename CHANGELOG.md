@@ -6,6 +6,21 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **A trunk that registers now sends its calls out from the node that registers it, unless set otherwise.**
+  `outbound_via_owner` defaulted to false; it now defaults to true for a trunk that registers (and stays false for
+  one that does not, which has no owner node), in the API, the OpenAPI document and the console form. Migration
+  0153 switches on every existing registering trunk. Set it to false on a trunk whose carrier accepts calls from
+  any node. A single node is unaffected: the node that owns the trunk places the call itself.
+
+### Fixed
+
+- **A call placed through the API over a registering trunk left from whichever node took the request.** A carrier
+  that accepts calls only from the address that registered the account answered 403 on the node that did not
+  register the trunk. The leg now goes to the owning node over the signed hop, as a flow's call out through such a
+  trunk already did once `outbound_via_owner` was set, which is now the default (#538).
+
 ## [1.0.11] - 2026-12-10
 
 ### Changed

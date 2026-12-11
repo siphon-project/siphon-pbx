@@ -180,6 +180,12 @@ describe("a trunk form as settings", () => {
     expect(trunkForm({ ...storedRegistrar, outbound_via_owner: false }).outboundViaOwner).toBe(false);
   });
 
+  it("starts a new trunk with calls leaving from the node that registers it, which only a registering trunk sends", () => {
+    expect(blankTrunkForm().outboundViaOwner).toBe(true);
+    expect(trunkSettings({ ...blankTrunkForm(), authentication: "digest", username: "office-pbx", registers: true }).outbound_via_owner).toBe(true);
+    expect(trunkSettings({ ...blankTrunkForm(), authentication: "digest", username: "office-pbx", registers: false }).outbound_via_owner).toBe(false);
+  });
+
   it("sends a preferred node only for a trunk that registers", () => {
     expect(trunkSettings({ ...digestForm, preferredNode: " pbx-node-b " }).preferred_node).toBe("pbx-node-b");
     expect(trunkSettings({ ...digestForm, preferredNode: "" }).preferred_node).toBeNull();

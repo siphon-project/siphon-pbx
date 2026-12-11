@@ -1340,6 +1340,13 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 152,
         sql: include_str!("../migrations/0152_transfers_scopes.sql"),
     },
+    Migration {
+        version: 153,
+        name: "outbound via owner default",
+        // **Expanding.** Switches on a flag in a column the release before it already reads and honours.
+        compatible_from: 152,
+        sql: include_str!("../migrations/0153_outbound_via_owner_default.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their
