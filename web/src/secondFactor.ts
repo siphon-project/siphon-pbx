@@ -31,9 +31,12 @@ export function passwordProblem(password: string): string | null {
   return password ? null : PASSWORD_PROBLEM;
 }
 
-/** Whether a sign-in's answer asks for a second step, rather than saying who signed in. */
+/** Whether a sign-in's answer asks for a second step, rather than saying who signed in. Both carry a
+ *  `second_factor`: a signed-in answer says where the session stands against a requirement, so only a pending
+ *  sign-in inside it is a request for a code. */
 export function isSecondFactorAsked<T extends object>(answer: T | SecondFactorAsked): answer is SecondFactorAsked {
-  return "second_factor" in answer;
+  const asked = (answer as { second_factor?: unknown }).second_factor;
+  return typeof asked === "object" && asked !== null && "pending" in asked;
 }
 
 /** Which kind of code completes a sign-in. */

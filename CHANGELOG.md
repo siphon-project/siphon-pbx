@@ -6,6 +6,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **A password sign-in no longer leaves the console on the sign-in page.** Since 1.0.9 a signed-in answer carries
+  `second_factor` (where the session stands), and the console read any `second_factor` as a request for a code: the
+  session was open, but the form stayed up, still showing "Your session ended" from before. Only a pending sign-in
+  inside it asks for a code now, for operators and organisation users alike. The notice is an info notice above the
+  fields instead of bare text under the password.
+
 ## [1.0.12] - 2026-12-11
 
 

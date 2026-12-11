@@ -5,8 +5,13 @@
 // order of the lines, not in anything a rendered component would expose.
 
 import { describe, expect, it } from "vitest";
+import type { OperatorMe } from "./api/types";
+import { operatorBoot } from "./App";
+import { isSecondFactorAsked } from "./secondFactor";
+import { afterSessionRefused } from "./sessionEnded";
 import source from "./App.tsx?raw";
 import enrolmentSource from "./components/EnrolmentRequired.tsx?raw";
+import signInSource from "./pages/SignIn.tsx?raw";
 
 /** A hook the shell itself calls, not one inside a callback it hands to something else. */
 const HOOK =
@@ -118,5 +123,37 @@ describe("a session that may only enrol a second factor", () => {
     expect(enrolmentSource).not.toMatch(/from "\.\.\/api\/client"[^;]*\bapi\b/);
     expect(enrolmentSource).toContain("<Passkeys");
     expect(enrolmentSource).toContain("enrolling");
+  });
+});
+
+describe("signing in with a password", () => {
+  const answer: OperatorMe = {
+    operator: { operator_id: "5d0e7a3c-8b1f-4c2e-9d6a-7f8e9a0b1c2d", name: "Robin Hale", email: "operator@example.com" },
+    locale: null,
+    second_factor: { required: true, standing: "compliant", deadline: null },
+  };
+
+  it("lands in the console, not back on the form with the session-ended notice still up", () => {
+    // The page was left on the sign-in form with the notice of the session that ended before it.
+    expect(afterSessionRefused("operator").notice).not.toBeNull();
+    // The answer to a right password is who signed in; the form moves on only when it is not read as a
+    // request for a second step (which would leave the boot state, and its notice, where they were).
+    expect(isSecondFactorAsked(answer)).toBe(false);
+    expect(operatorBoot(answer).state).toBe("operator");
+  });
+
+  it("is sent to enrolment when the session may only enrol, still without being asked for a code", () => {
+    const owed: OperatorMe = { ...answer, second_factor: { required: true, standing: "enrolment_only", deadline: null } };
+    expect(isSecondFactorAsked(owed)).toBe(false);
+    expect(operatorBoot(owed).state).toBe("enrolment-operator");
+  });
+});
+
+describe("the session-ended notice on the sign-in page", () => {
+  it("is an info notice above the fields, not bare text between the password and the button", () => {
+    const notice = signInSource.indexOf("{notice && !pending && !error");
+    expect(notice).toBeGreaterThan(-1);
+    expect(signInSource.slice(notice, notice + 120)).toContain('className="notice info"');
+    expect(notice).toBeLessThan(signInSource.indexOf('label="Password"'));
   });
 });

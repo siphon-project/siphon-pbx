@@ -8150,6 +8150,51 @@ async fn a_user_signs_in_in_two_steps_once_a_second_factor_is_on() {
     test.finish().await.expect("cleanup");
 }
 
+/// What the console reads a password sign-in's answer by: a session answer names who signed in and carries
+/// `second_factor` as the session's standing, with no `pending` in it; only a right password for an account
+/// with a factor on carries a `pending` there. The console treated any `second_factor` as a request for a
+/// code, so a password sign-in that opened a session left it on the form.
+#[tokio::test]
+async fn a_password_sign_in_answers_with_a_session_the_next_requests_use_and_a_factor_with_a_pending_one()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    let credentials = json!({ "email": "operator@example.com", "password": PASSWORD });
+
+    let mut laptop = operator.at("pbx.test");
+    let signed_in = laptop
+        .json("POST", "/api/v1/operator/session", credentials.clone())
+        .await;
+    assert_eq!(signed_in.status, StatusCode::OK, "{}", signed_in.body);
+    assert!(signed_in.set_cookie.is_some(), "a session starts");
+    assert_eq!(signed_in.body["operator"]["email"], "operator@example.com");
+    assert!(
+        signed_in.body["second_factor"].is_object()
+            && signed_in.body["second_factor"].get("pending").is_none(),
+        "a session answer carries the standing, never a pending sign-in: {}",
+        signed_in.body
+    );
+    // What the console makes next, with the cookie the sign-in set.
+    for path in ["/api/v1/operator/session", "/api/v1/operator/organisations"] {
+        let next = laptop.get(path).await;
+        assert_eq!(next.status, StatusCode::OK, "{path}: {}", next.body);
+    }
+
+    // With an authenticator on, the same password is a pending sign-in and no session.
+    turn_on(&mut operator, "/api/v1/operator/session").await;
+    let mut phone = operator.at("pbx.test");
+    let asked = phone
+        .json("POST", "/api/v1/operator/session", credentials)
+        .await;
+    pending_from(&asked);
+    assert!(asked.body["second_factor"].get("standing").is_none());
+    assert_eq!(
+        phone.get("/api/v1/operator/organisations").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn an_operator_signs_in_in_two_steps_once_a_second_factor_is_on() {
     let test = TestDatabase::migrated().await.expect("test database");
