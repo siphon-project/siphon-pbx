@@ -6,6 +6,7 @@ import { flowLabel } from "../goToFlow";
 import type { Block, FlowNode } from "../flow/model";
 import { DIVERT_REASON_LABELS, isOwnMailbox, MAILBOX_OWNER_LABELS, REJECT_CAUSE_LABELS } from "../flow/model";
 import { duration } from "../format";
+import { OPERATOR_VOICE_BOT, operatorBotLabel } from "../voiceBot";
 
 function promptName(directory: Directory, id: string): string {
   return directory.prompts.find((prompt) => prompt.id === id)?.name ?? "no prompt";
@@ -25,6 +26,10 @@ function extensionLabel(directory: Directory, number: string): string {
  */
 function voiceBotLabel(directory: Directory, bot: string | null): string {
   if (bot === null) return "no bot named";
+  if (bot === OPERATOR_VOICE_BOT) {
+    const provided = directory.providedVoiceBot[0]?.name;
+    return provided ? operatorBotLabel(provided) : "the operator's bot, which is not provided";
+  }
   return directory.voiceBots.find((candidate) => candidate.id === bot)?.name ?? "a bot that is gone";
 }
 

@@ -125,6 +125,18 @@ export function voiceBotForm(bot: VoiceBot | null, roles: Partial<VoiceBotForm> 
 }
 
 /**
+ * The reserved value a voice block's `bot` takes to mean the bot the deployment's operator provides,
+ * whatever bots the organisation has of its own. Mirrors `OPERATOR_VOICE_BOT` in the flow crate; a bot's own
+ * id is a UUID, so it can never collide with this.
+ */
+export const OPERATOR_VOICE_BOT = "operator";
+
+/** What the picker calls the operator's bot: its name, and who provides it. */
+export function operatorBotLabel(provided: string): string {
+  return `${provided} (provided by the operator)`;
+}
+
+/**
  * What the flow editor's empty bot option says, given how many bots the organisation has.
  *
  * It says what a voice block naming no bot actually does, and that turns on the number of bots rather than

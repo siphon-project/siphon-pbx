@@ -1840,7 +1840,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
             108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
             125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141,
-            142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152,
+            142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154,
         ]
     );
     drop(connection);
@@ -3913,7 +3913,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
                 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123,
                 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
-                140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152,
+                140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154,
             ]
         );
     }
@@ -13056,7 +13056,7 @@ async fn an_existing_tls_trunk_keeps_the_plain_media_it_was_already_being_offere
 fn ip_trunk(name: &str, networks: &[&str]) -> TrunkSettings {
     TrunkSettings {
         preferred_node: None,
-        outbound_via_owner: false,
+        outbound_via_owner: Some(false),
         carries_extensions: false,
         proxy: None,
         registration_user: None,
@@ -34254,7 +34254,7 @@ async fn a_pinned_trunk_goes_to_its_node_and_a_pin_to_a_node_not_running_does_no
         Some(&key),
         &TrunkSettings {
             preferred_node: Some("pbx-node-b".to_owned()),
-            outbound_via_owner: false,
+            outbound_via_owner: Some(false),
             carries_extensions: false,
             ..registering_as("Pinned", "account-pinned")
         },
@@ -34292,7 +34292,7 @@ async fn a_pinned_trunk_goes_to_its_node_and_a_pin_to_a_node_not_running_does_no
         Some(&key),
         &TrunkSettings {
             preferred_node: Some("pbx-node-b".to_owned()),
-            outbound_via_owner: false,
+            outbound_via_owner: Some(false),
             carries_extensions: false,
             ..registering_as("Also pinned", "account-also")
         },
@@ -43213,7 +43213,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
         vec![
             105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
             122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138,
-            139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152,
+            139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154,
         ]
     );
     drop(connection);
@@ -43616,7 +43616,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
         vec![
             106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
             123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
-            140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152
+            140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154
         ]
     );
     assert_eq!(report.schema_version, latest_version());
@@ -51216,5 +51216,92 @@ async fn a_view_in_an_organisation_is_the_operators_activity_and_ends_with_their
             .expect("viewer")
             .is_none()
     );
+    test.finish().await.expect("cleanup");
+}
+
+/// 0153 switches every registering trunk on and leaves the others off, and from then on a trunk saved without
+/// the field follows whether it registers, while an explicit false is kept.
+#[tokio::test]
+async fn migration_0153_sends_every_registering_trunks_calls_out_from_its_owner_and_no_others() {
+    let (test, tenant, _) = set_up_at(152).await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let key = MasterKey::new([9; 32]);
+    let create = async |settings: TrunkSettings| {
+        trunks::create(
+            database,
+            Actor::User(&administrator),
+            SecretAuthority::Granted,
+            &tenant,
+            Some(&key),
+            &settings,
+        )
+        .await
+        .expect("trunk")
+    };
+    // As the release before wrote them: the flag off, on a trunk that registers and one that does not.
+    create(registering_as("Registering", "account-1")).await;
+    create(TrunkSettings {
+        registers: false,
+        ..registering_as("Not registering", "account-2")
+    })
+    .await;
+    let stored = async |name: &str| -> bool {
+        database
+            .get()
+            .await
+            .expect("connection")
+            .query_one(
+                "SELECT outbound_via_owner FROM trunks WHERE name = $1",
+                &[&name],
+            )
+            .await
+            .expect("a trunk")
+            .get(0)
+    };
+    assert!(!stored("Registering").await);
+    assert!(!stored("Not registering").await);
+
+    let mut connection = database.get().await.expect("connection");
+    // Up to 0153 and no further, so a later migration does not change what this one is shown to do.
+    let through_0153 = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 153)
+        .expect("0153 is listed");
+    let report = migrate(&mut connection, &MIGRATIONS[..=through_0153])
+        .await
+        .expect("migrate");
+    drop(connection);
+    assert_eq!(report.applied, vec![153]);
+    assert!(
+        stored("Registering").await,
+        "an existing registering trunk is switched on"
+    );
+    assert!(
+        !stored("Not registering").await,
+        "the control: one that does not register has no owner to leave from and is untouched"
+    );
+
+    // From now on, a trunk saved without the field follows whether it registers.
+    let default_for = async |name: &str, registers: bool, given: Option<bool>| {
+        create(TrunkSettings {
+            registers,
+            outbound_via_owner: given,
+            ..registering_as(name, &format!("account-{}", name.replace(' ', "-")))
+        })
+        .await
+        .outbound_via_owner
+    };
+    assert!(default_for("Registering new", true, None).await);
+    assert!(!default_for("Not registering new", false, None).await);
+    assert!(
+        !default_for("Registering off", true, Some(false)).await,
+        "an explicit false is honoured"
+    );
+    let migration = MIGRATIONS
+        .iter()
+        .find(|migration| migration.version == 153)
+        .expect("migration 153");
+    assert_eq!(migration.compatible_from, 152, "0153 is expanding");
     test.finish().await.expect("cleanup");
 }

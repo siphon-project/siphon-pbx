@@ -1023,7 +1023,8 @@ pub struct VoiceBot {
     /// Which of the organisation's bots takes the call.
     ///
     /// `None` is a version published before a flow could say, and it resolves to the organisation's bot
-    /// while it has exactly one. See [`crate::directory::choose_voice_bot`], which is the whole of that
+    /// while it has exactly one. The reserved value `"operator"` is the bot the deployment's operator
+    /// provides, whatever bots the organisation has. See [`crate::directory::choose_voice_bot`], which is the whole of that
     /// rule and is what both the validator and the executor ask.
     #[serde(default)]
     pub bot: Option<VoiceBotId>,

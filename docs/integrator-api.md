@@ -132,7 +132,7 @@ trunk name in a path (`Main carrier` is `Main%20carrier`).
   "owner_node": null,
   "handoff_node": null,
   "preferred_node": null,
-  "outbound_via_owner": false,
+  "outbound_via_owner": true,
   "carries_extensions": false,
   "proxy": null,
   "registration_user": null
@@ -165,7 +165,7 @@ may be left out.
 | `diversion_headers` | `"both"`, `"history_info"`, `"diversion"`, `"none"` | Optional, `"both"` if left out. |
 | `media` | `"auto"`, `"plain"`, `"srtp"` | Optional, `"auto"` if left out (SRTP over TLS, plain RTP otherwise). |
 | `preferred_node` | string | Optional. A registering trunk is registered from that node whenever it is running. |
-| `outbound_via_owner` | boolean | Optional, false. Only for a trunk that registers. |
+| `outbound_via_owner` | boolean | Optional, true for a trunk that registers and false for one that does not. Calls out leave from the node that registers the trunk. Only a trunk that registers may set it; an explicit false is honoured. |
 | `carries_extensions` | boolean | Optional, false. Not for an `inbound` trunk. |
 | `proxy` | string | Optional outbound proxy: a SIP URI such as `sip:sbc.example.com:5060;transport=udp` (`sips:` is TLS), no user part, no parameter but `transport`. Every request of the trunk is sent there while `host` stays the registrar and account domain, for a carrier whose domain has no DNS record. Resolved by A/AAAA, never SRV: with no port it goes to 5060 (5061 over TLS), so give a port when the carrier's is not that. An inbound call is recognised as the trunk's when it comes from the proxy's addresses, and `host` is then not looked up at all. Empty or null: none. Changing it on a trunk that holds a password needs `trunks:secrets`. |
 | `registration_user` | string | Optional registration number: the user part of the address of record the trunk registers under (`sip:<registration number>@<host>`, the To and From of its REGISTER), for a carrier that wants a phone number there while `username` is used only in the Digest `Authorization`. A SIP user part of at most 64 characters: letters, digits, ``-_.!~*'()&=+$,?/`` and `%HH` escapes (a leading `+` is fine); no `@`, `:`, `;` or whitespace. Empty or null: the `username` is the user part. Not for an `ip` trunk. Changing it on a trunk that holds a password needs `trunks:secrets`. |
@@ -247,6 +247,10 @@ An organisation's **own** voice bots, for a system that switches an organisation
 provides and one of its own. Scope `organisations:bots` for all three routes, which reaches neither the
 deployment's bot (`voice-bot:write`) nor any flow. A voice block that names no bot reaches the organisation's bot
 while it has exactly one, and the deployment's bot while it has none; so an organisation set up this way has one.
+A voice block (in a flow document: the `bot` field of `voice_bot`, `voice_menu` and `prepare_voice_bot`) can also
+name the deployment's bot outright with the reserved value `"operator"`, whatever bots the organisation has of its
+own; a flow naming it is refused at publish while the deployment has no bot. It is not a bot id: a bot's `id` is a
+UUID, and `destination.voice_bot` of a placed call takes only ids.
 
 - `GET /operator/organisations/{organisation}/voice-bots`: the organisation's bots, `[]` for none. Each is read as
   the organisation's own route reads it (`id`, `name`, `endpoint`, `has_secret`, `context`, `media`, `audio`,

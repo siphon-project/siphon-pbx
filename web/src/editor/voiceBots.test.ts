@@ -5,7 +5,7 @@ import type { VoiceBot } from "../api/types";
 import type { Directory } from "../directory";
 import { newBlock } from "../flow/catalogue";
 import { type Block, type Flow, type FlowNode, ports } from "../flow/model";
-import { noBotNamedLabel } from "../voiceBot";
+import { OPERATOR_VOICE_BOT, noBotNamedLabel, operatorBotLabel } from "../voiceBot";
 import { BlockForm } from "./BlockForm";
 import { blockParams, blockTitle } from "./summary";
 
@@ -168,8 +168,8 @@ describe("the bot picker in the inspector", () => {
 
   /**
    * With no bot of its own and one the operator provides, a block naming none reaches the operator's bot,
-   * so the picker says so instead of sending the author away. The operator's bot is never an option of its
-   * own: a block cannot name it.
+   * so the picker says so instead of sending the author away. The operator's bot is also an option of its
+   * own, so a block can name it once the organisation has bots.
    */
   it("says a block naming no bot goes to the operator's bot while the organisation has none", () => {
     const form = inspector(conversation(null), [], "Receptionist");
@@ -178,10 +178,42 @@ describe("the bot picker in the inspector", () => {
       "Not set — the call goes to Receptionist, provided by the operator",
     );
     expect(form).not.toContain("No voice bots yet.");
-    expect(form.match(/<option /g)?.length).toBe(1);
+    expect(form.match(/<option /g)?.length).toBe(2);
     // The control: an organisation with a bot of its own is told about its own, whatever the operator provides.
     expect(noBotNamedLabel(1, "Receptionist")).toBe(noBotNamedLabel(1));
     expect(noBotNamedLabel(2, "Receptionist")).toBe(noBotNamedLabel(2));
+  });
+
+  it("offers the operator's bot as an option of its own beside the organisation's, and stores the reserved value", () => {
+    const form = inspector(conversation(null), [ASSISTANT, AFTER_HOURS], "Receptionist");
+    expect(form).toContain(`<option value="${OPERATOR_VOICE_BOT}">${operatorBotLabel("Receptionist")}</option>`);
+    expect(OPERATOR_VOICE_BOT).toBe("operator");
+    // Naming it chooses it, and nothing else is chosen.
+    const named = inspector(conversation(OPERATOR_VOICE_BOT), [ASSISTANT, AFTER_HOURS], "Receptionist");
+    expect(named).toContain(`<option value="${OPERATOR_VOICE_BOT}" selected="">${operatorBotLabel("Receptionist")}</option>`);
+    expect(named).not.toContain("no longer");
+    // On the spoken menu and the prepare block too, which resolve the bot the same way.
+    expect(inspector(spokenMenu(OPERATOR_VOICE_BOT), [ASSISTANT], "Receptionist")).toContain(
+      `<option value="${OPERATOR_VOICE_BOT}" selected="">`,
+    );
+  });
+
+  it("does not offer the operator's bot where the operator provides none, and says a block naming it has lost it", () => {
+    // The control for the option above: without a provided bot there is no such option.
+    const none = inspector(conversation(null), [ASSISTANT, AFTER_HOURS]);
+    expect(none).not.toContain(`value="${OPERATOR_VOICE_BOT}"`);
+    // A block that still names it stays chosen and says so, never repointed at another bot.
+    const gone = inspector(conversation(OPERATOR_VOICE_BOT), [ASSISTANT, AFTER_HOURS]);
+    expect(gone).toContain(`<option value="${OPERATOR_VOICE_BOT}" selected="">`);
+    expect(gone).toContain("which the operator no longer provides");
+  });
+
+  it("labels the operator's bot on the block's card, by name and never by the reserved value", () => {
+    const directory = directoryWith([ASSISTANT], "Receptionist");
+    expect(blockTitle(conversation(OPERATOR_VOICE_BOT), directory)).toContain(operatorBotLabel("Receptionist"));
+    expect(blockTitle(conversation(OPERATOR_VOICE_BOT), directoryWith([ASSISTANT]))).toContain("not provided");
+    // The control: a block naming one of the organisation's bots reads as that bot.
+    expect(blockTitle(conversation(ASSISTANT.id), directory)).toContain("Assistant");
   });
 
   it("is on the spoken menu as well as the conversation, because both hand the caller to a bot", () => {

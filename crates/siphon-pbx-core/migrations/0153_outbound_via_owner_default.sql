@@ -1,0 +1,20 @@
+-- Every trunk that registers now sends its calls out from the node that registers it.
+--
+-- A trunk registers because its carrier is bound to the registering address: it accepts a call only from the
+-- address the account registered from (0073). With several nodes on one database, a call placed on any other
+-- node, by an API request, a flow or a transfer, left from an address the carrier never saw register and was
+-- answered 403. The setting that sends that leg to the owner over the signed hop defaulted off, so only a
+-- trunk someone had already switched on was safe. A registering trunk now has it on unless set otherwise.
+--
+-- The rule: `outbound_via_owner = registers`. A trunk that does not register has no owner node, so it stays
+-- false (the CHECK from 0073 requires it). A registering trunk is switched on here, and one created or
+-- updated from now on without the field is switched on by the release (`TrunkSettings`), which still honours
+-- an explicit false. A single node is unaffected: the node that owns the trunk places the call itself.
+--
+-- The column default stays false, deliberately. A column default cannot depend on `registers`, and a default
+-- of true would make an insert that omits the column on a non-registering trunk fail the CHECK; the release
+-- before this inserts that way.
+--
+-- Expanding: it changes a value in a column the release before this already reads and honours. That release
+-- keeps placing calls from the node it runs on for a trunk it creates itself, as before.
+UPDATE trunks SET outbound_via_owner = true WHERE registers AND NOT outbound_via_owner;

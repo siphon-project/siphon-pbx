@@ -1144,6 +1144,10 @@ carrier_saw() {
       print digest, source }'
 }
 
+step "A4 by default: a registering trunk created with no outbound_via_owner sends its calls out from its owner"
+api_call GET "/trunks/$owned_trunk" | jq -e '.outbound_via_owner == true' >/dev/null ||
+  fail "a registering trunk created without outbound_via_owner is not set to leave from its owner"
+
 step "A4 without outbound_via_owner: the INVITE reaches the carrier from the second node, its digest answered"
 set_via_owner false
 since="$(registrar_lines "$owned_index")"
@@ -1176,6 +1180,42 @@ done
 [ "$(jq '.legs | length' <<<"$record")" -ge 2 ] ||
   fail "the first node's leg to the carrier never joined the record: $(jq -c .legs <<<"$record")"
 set_via_owner false
+
+# A call placed through the operator API leaves the same way. Asked of the SECOND node, which does not register
+# the trunk, with the setting on (as a trunk is created) the carrier sees the FIRST node; with it off, the
+# control, it sees the second, so the call really can leave from the node that took the request. The call is
+# handed to a voice bot, which a carrier that refuses the call never reaches.
+step "A4 a call placed through the operator API on the second node reaches the carrier from the first"
+placed_bot="$(api_call POST /voice-bots "$(jq -cn --arg endpoint "ws://$first_prefix.4:9002/stream" \
+  --arg secret "$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')" '{name: "Placed", endpoint: $endpoint, secret: $secret}')" |
+  jq -r .id)"
+[ -n "$placed_bot" ] && [ "$placed_bot" != null ] || fail "the voice bot for placed calls was not configured"
+# place_through_the_operator_api <name>: asks the second node to call a number out, and prints the carrier's
+# INVITE lines for it once one has its digest answered.
+place_through_the_operator_api() {
+  local since reply
+  since="$(registrar_lines "$owned_index")"
+  reply="$(request "$second_address" pbx.test "$operator_cookies" POST "/operator/organisations/$organisation/calls" \
+    "$(jq -cn --arg bot "$placed_bot" '{to: "+15550188", destination: {voice_bot: $bot, instructions: "Say hello."}}')")" ||
+    fail "the second node did not accept the call placed through the operator API ($1): $reply"
+  for _ in $(seq 45); do
+    carrier_saw "$since" | grep -q '^ok ' && break
+    sleep 1
+  done
+  carrier_saw "$since"
+}
+set_via_owner true
+seen="$(place_through_the_operator_api placed-via-owner)"
+printf '   (the carrier saw: %s)\n' "$(tr '\n' ';' <<<"$seen")"
+grep -qx "ok $first_address" <<<"$seen" ||
+  fail "the placed call did not reach the carrier from the first node with its digest answered: $seen"
+! grep -q " $second_address\$" <<<"$seen" ||
+  fail "the placed call reached the carrier from the second node, which does not register the trunk: $seen"
+set_via_owner false
+seen="$(place_through_the_operator_api placed-direct)"
+printf '   (the carrier saw: %s)\n' "$(tr '\n' ';' <<<"$seen")"
+grep -qx "ok $second_address" <<<"$seen" ||
+  fail "the control: with the setting off, the placed call did not reach the carrier from the second node: $seen"
 
 step "a call out through a trunk another node registers leaves from that node: passed"
 

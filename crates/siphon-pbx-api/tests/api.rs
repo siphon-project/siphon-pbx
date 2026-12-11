@@ -170,6 +170,9 @@ impl App {
             },
             // Hosts decide the site, as they do unless a test serves one organisation (`serving_one`).
             single_organisation: None,
+            // No page may frame the interface unless a test names one (`framed_by`).
+            frame_ancestors: Arc::from(Vec::new()),
+            trusted_proxy: None,
         };
         Self {
             router: router(state.clone()),
@@ -463,6 +466,46 @@ impl App {
     fn serving_one(&self, reference: &str) -> Self {
         let state = AppState {
             single_organisation: Some(Arc::from(reference)),
+            ..self.state.clone()
+        };
+        Self {
+            router: router(state.clone()),
+            state,
+            host: self.host.clone(),
+            cookie: self.cookie.clone(),
+        }
+    }
+
+    /// This browser, at a server whose interface the pages at `origins` may frame.
+    fn framed_by(&self, origins: &[&str]) -> Self {
+        let state = AppState {
+            frame_ancestors: origins
+                .iter()
+                .map(|origin| (*origin).to_owned())
+                .collect::<Vec<_>>()
+                .into(),
+            ..self.state.clone()
+        };
+        Self {
+            router: router(state.clone()),
+            state,
+            host: self.host.clone(),
+            cookie: self.cookie.clone(),
+        }
+    }
+
+    /// This browser, at a server that serves the one organisation with external reference `reference` and is
+    /// signed in to by a trusted proxy connecting from [`PROXY_NETWORK`] with [`PROXY_SECRET`].
+    fn signed_in_by_proxy(&self, reference: &str) -> Self {
+        let network =
+            siphon_pbx_core::trunks::SourceNetwork::parse_deployment_network(PROXY_NETWORK)
+                .expect("network");
+        let state = AppState {
+            single_organisation: Some(Arc::from(reference)),
+            trusted_proxy: Some(Arc::new(siphon_pbx_core::trusted_proxy::TrustedProxy::new(
+                vec![network],
+                PROXY_SECRET,
+            ))),
             ..self.state.clone()
         };
         Self {
@@ -10359,8 +10402,8 @@ async fn a_registering_trunk_can_prefer_a_node_and_a_pin_that_means_nothing_is_r
     test.finish().await.expect("cleanup");
 }
 
-/// A registering trunk can send its calls out from the node that registers it; the setting is off unless
-/// asked for, read back as set, and refused on a trunk that does not register, which no node owns.
+/// A registering trunk sends its calls out from the node that registers it unless told not to; the setting is
+/// read back as set, and refused on a trunk that does not register, which no node owns.
 #[tokio::test]
 async fn a_registering_trunk_can_send_its_calls_out_from_its_owner_and_no_other_trunk_can() {
     let test = TestDatabase::migrated().await.expect("test database");
@@ -10373,7 +10416,18 @@ async fn a_registering_trunk_can_send_its_calls_out_from_its_owner_and_no_other_
         )
         .await;
     assert_eq!(plain.status, StatusCode::CREATED, "{}", plain.body);
-    assert_eq!(plain.body["outbound_via_owner"], false);
+    assert_eq!(
+        plain.body["outbound_via_owner"], true,
+        "a registering trunk saved without the field sends its calls out from its owner"
+    );
+    let mut declined = registering_account("Declined", "office-pbx-3");
+    declined["outbound_via_owner"] = json!(false);
+    let declined = office.json("POST", "/api/v1/trunks", declined).await;
+    assert_eq!(declined.status, StatusCode::CREATED, "{}", declined.body);
+    assert_eq!(
+        declined.body["outbound_via_owner"], false,
+        "an explicit false is honoured"
+    );
 
     let mut via_owner = registering_account("Carrier", "office-pbx-2");
     via_owner["outbound_via_owner"] = json!(true);
@@ -10399,10 +10453,15 @@ async fn a_registering_trunk_can_send_its_calls_out_from_its_owner_and_no_other_
         "{}",
         refused.body
     );
-    // The control: the same trunk without the setting is fine.
+    // The control: the same trunk without the setting is fine, and is off: it has no owner to leave from.
     not_registering["outbound_via_owner"] = json!(false);
     let created = office.json("POST", "/api/v1/trunks", not_registering).await;
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let mut bare = registering_account("Bare", "office-pbx-4");
+    bare["registers"] = json!(false);
+    let bare = office.json("POST", "/api/v1/trunks", bare).await;
+    assert_eq!(bare.status, StatusCode::CREATED, "{}", bare.body);
+    assert_eq!(bare.body["outbound_via_owner"], false);
     test.finish().await.expect("cleanup");
 }
 
@@ -16505,6 +16564,7 @@ fn route_section(path: &str) -> &'static str {
         (
             &[
                 "/permission-groups",
+                "/group-mappings",
                 "/users",
                 "/tokens",
                 "/settings/access",
@@ -43414,6 +43474,48 @@ fn is_no_such_endpoint(reply: &Reply) -> bool {
 }
 
 #[tokio::test]
+async fn the_interface_is_framed_only_by_the_named_origins_and_by_none_unless_named() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let unframed = App::new(&test);
+    let framed = unframed.framed_by(&[
+        "https://console.example.com",
+        "https://cloud.example.com:8443",
+    ]);
+    // The page, an API answer and a refusal alike: every response carries the same rule.
+    for path in ["/", "/api/v1/status", "/api/v1/no-such-route"] {
+        let today = unframed.at("office.test").get(path).await;
+        assert_eq!(today.headers[header::X_FRAME_OPTIONS], "DENY", "{path}");
+        let policy = today.headers[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .expect("ascii");
+        assert!(
+            policy.contains("frame-ancestors 'none';"),
+            "{path}: {policy}"
+        );
+
+        let embedded = framed.at("office.test").get(path).await;
+        assert!(
+            !embedded.headers.contains_key(header::X_FRAME_OPTIONS),
+            "{path}"
+        );
+        let policy = embedded.headers[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .expect("ascii");
+        assert!(
+            policy.contains(
+                "frame-ancestors https://console.example.com https://cloud.example.com:8443;"
+            ),
+            "{path}: {policy}"
+        );
+        assert!(
+            !policy.contains("frame-ancestors 'none'"),
+            "{path}: {policy}"
+        );
+        assert_eq!(embedded.headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    }
+}
+
+#[tokio::test]
 async fn in_single_organisation_mode_every_host_is_the_organisation() {
     let test = TestDatabase::migrated().await.expect("test database");
     let mut operator = App::new(&test);
@@ -43469,6 +43571,572 @@ async fn in_single_organisation_mode_every_host_is_the_organisation() {
         sites,
         [json!("unknown"), json!("unknown"), json!("operator")]
     );
+    test.finish().await.expect("cleanup");
+}
+
+/// The network a trusted proxy connects from in these tests, an address in it, and its secret.
+const PROXY_NETWORK: &str = "198.51.100.0/24";
+const PROXY_ADDRESS: &str = "198.51.100.7";
+const PROXY_SECRET: &str = "a-long-random-secret-of-the-proxy-0001";
+
+/// Who a trusted proxy says a request is, as its identity headers.
+#[derive(Clone)]
+struct Proxied<'a> {
+    user: &'a str,
+    name: Option<&'a str>,
+    email: Option<&'a str>,
+    role: &'a str,
+    groups: Option<&'a str>,
+}
+
+impl<'a> Proxied<'a> {
+    fn administrator(user: &'a str, email: &'a str) -> Self {
+        Self {
+            user,
+            name: Some("Jos%C3%A9%20Admin"),
+            email: Some(email),
+            role: "administrator",
+            groups: None,
+        }
+    }
+}
+
+/// A request to `path` connecting from `peer` with `secret`, carrying `who` as identity headers, and a JSON
+/// body for anything but a GET. Sent with no cookie, as the proxy's own session is not ours.
+async fn through_proxy(
+    app: &mut App,
+    method: &str,
+    path: &str,
+    peer: &str,
+    secret: Option<&str>,
+    who: &Proxied<'_>,
+    body: Option<Value>,
+) -> Reply {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, &app.host)
+        .header("x-siphon-pbx-user", who.user)
+        .header("x-siphon-pbx-role", who.role);
+    if method != "GET" {
+        builder = builder.header(REQUESTED_WITH, REQUESTED_WITH_VALUE);
+    }
+    if let Some(secret) = secret {
+        builder = builder.header("x-siphon-pbx-proxy-secret", secret);
+    }
+    if let Some(name) = who.name {
+        builder = builder.header("x-siphon-pbx-user-name", name);
+    }
+    if let Some(email) = who.email {
+        builder = builder.header("x-siphon-pbx-user-email", email);
+    }
+    if let Some(groups) = who.groups {
+        builder = builder.header("x-siphon-pbx-groups", groups);
+    }
+    let mut request = match body {
+        Some(body) => builder
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string())),
+        None => builder.body(Body::empty()),
+    }
+    .unwrap();
+    let peer: std::net::IpAddr = peer.parse().expect("peer address");
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::new(peer, 40003)));
+    let reply = app.send(request).await;
+    assert_eq!(reply.set_cookie, None, "{method} {path} set a cookie");
+    reply
+}
+
+/// The organisation of a server signed in to by a trusted proxy, made through the operator API as on a
+/// deployment, and a browser at it.
+async fn proxied_organisation(test: &TestDatabase) -> App {
+    let mut operator = App::new(test);
+    let created = operator
+        .json("POST", "/api/v1/operator/setup", operator_setup(CODE))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let (token, _id) = operator_token(&mut operator, "provisioning", &EVERY_OPERATOR_SCOPE).await;
+    let proxied = operator
+        .signed_in_by_proxy("install-0042")
+        .at("pbx.example.invalid");
+    proxied.provision_by_reference(&token, "install-0042").await;
+    proxied
+}
+
+#[tokio::test]
+async fn a_trusted_proxy_signs_in_the_user_its_headers_name_and_nobody_else_gets_in() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let mut app = proxied_organisation(&test).await;
+    let admin = Proxied::administrator("local:admin", "admin@pbx.example.invalid");
+
+    // From the proxy's network with its secret: the named user, created on first sight.
+    let first = through_proxy(
+        &mut app,
+        "GET",
+        "/api/v1/session",
+        PROXY_ADDRESS,
+        Some(PROXY_SECRET),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    assert_eq!(first.body["user"]["email"], "admin@pbx.example.invalid");
+    assert_eq!(first.body["user"]["name"], "José Admin");
+    assert_eq!(first.body["user"]["role"], "admin");
+    let id = first.body["user"]["user_id"].clone();
+    // The audit log names them as the one who arrived.
+    let log = through_proxy(
+        &mut app,
+        "GET",
+        "/api/v1/audit",
+        PROXY_ADDRESS,
+        Some(PROXY_SECRET),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(log.status, StatusCode::OK, "{}", log.body);
+    let created = log
+        .body
+        .as_array()
+        .expect("entries")
+        .iter()
+        .find(|entry| entry["action"] == "user.created_by_trusted_proxy")
+        .expect("the creation is recorded")
+        .clone();
+    assert_eq!(created["actor"], "José Admin", "{created}");
+
+    // The same headers from anywhere else, or without the right secret, are nobody's: 401, and nothing about
+    // the user they name is believed.
+    for (peer, secret) in [
+        ("203.0.113.7", Some(PROXY_SECRET)),
+        ("127.0.0.1", Some(PROXY_SECRET)),
+        (PROXY_ADDRESS, None),
+        (
+            PROXY_ADDRESS,
+            Some("a-long-random-secret-of-the-proxy-0002"),
+        ),
+        (PROXY_ADDRESS, Some("")),
+    ] {
+        let refused = through_proxy(
+            &mut app,
+            "GET",
+            "/api/v1/session",
+            peer,
+            secret,
+            &admin,
+            None,
+        )
+        .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNAUTHORIZED,
+            "{peer} {secret:?}: {}",
+            refused.body
+        );
+    }
+    // A session cookie is not a way in either, nor a way around the proxy.
+    let mut with_cookie = app.at("pbx.example.invalid");
+    with_cookie.cookie = Some("siphon_pbx_session=00ff".to_owned());
+    let cookie = with_cookie.get("/api/v1/session").await;
+    assert_eq!(cookie.status, StatusCode::UNAUTHORIZED, "{}", cookie.body);
+
+    // The id is the key: a changed address and name update the same user rather than making another.
+    let renamed = Proxied {
+        name: Some("Admin%2C%20Renamed"),
+        email: Some("renamed@pbx.example.invalid"),
+        ..admin.clone()
+    };
+    let again = through_proxy(
+        &mut app,
+        "GET",
+        "/api/v1/session",
+        PROXY_ADDRESS,
+        Some(PROXY_SECRET),
+        &renamed,
+        None,
+    )
+    .await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    assert_eq!(again.body["user"]["user_id"], id);
+    assert_eq!(again.body["user"]["name"], "Admin, Renamed");
+    assert_eq!(again.body["user"]["email"], "renamed@pbx.example.invalid");
+    let users = through_proxy(
+        &mut app,
+        "GET",
+        "/api/v1/users",
+        PROXY_ADDRESS,
+        Some(PROXY_SECRET),
+        &renamed,
+        None,
+    )
+    .await;
+    assert_eq!(users.status, StatusCode::OK, "{}", users.body);
+    assert_eq!(
+        users.body["users"].as_array().expect("users").len(),
+        1,
+        "{}",
+        users.body
+    );
+
+    // The role is the proxy's on every request, both ways, and the last administrator included.
+    let demoted = Proxied {
+        role: "member",
+        ..renamed.clone()
+    };
+    let member = through_proxy(
+        &mut app,
+        "GET",
+        "/api/v1/users",
+        PROXY_ADDRESS,
+        Some(PROXY_SECRET),
+        &demoted,
+        None,
+    )
+    .await;
+    assert_eq!(member.status, StatusCode::FORBIDDEN, "{}", member.body);
+    assert_eq!(error_code(&member), "admin_only");
+    let restored = through_proxy(
+        &mut app,
+        "GET",
+        "/api/v1/users",
+        PROXY_ADDRESS,
+        Some(PROXY_SECRET),
+        &renamed,
+        None,
+    )
+    .await;
+    assert_eq!(restored.status, StatusCode::OK, "{}", restored.body);
+
+    // Every user needs an address of their own: none, or another user's, is refused with a code saying which.
+    let other = Proxied::administrator("cloud:42", "someone@example.com");
+    let second = through_proxy(
+        &mut app,
+        "GET",
+        "/api/v1/session",
+        PROXY_ADDRESS,
+        Some(PROXY_SECRET),
+        &other,
+        None,
+    )
+    .await;
+    assert_eq!(second.status, StatusCode::OK, "{}", second.body);
+    let taken = Proxied {
+        email: Some("SOMEONE@example.com"),
+        ..renamed.clone()
+    };
+    let refused = through_proxy(
+        &mut app,
+        "GET",
+        "/api/v1/session",
+        PROXY_ADDRESS,
+        Some(PROXY_SECRET),
+        &taken,
+        None,
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(error_code(&refused), "proxy_email_taken");
+    let missing = Proxied {
+        email: None,
+        ..renamed.clone()
+    };
+    let refused = through_proxy(
+        &mut app,
+        "GET",
+        "/api/v1/session",
+        PROXY_ADDRESS,
+        Some(PROXY_SECRET),
+        &missing,
+        None,
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(error_code(&refused), "proxy_email_missing");
+    let malformed = Proxied {
+        name: Some("%C3%28"),
+        ..renamed.clone()
+    };
+    let refused = through_proxy(
+        &mut app,
+        "GET",
+        "/api/v1/session",
+        PROXY_ADDRESS,
+        Some(PROXY_SECRET),
+        &malformed,
+        None,
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(error_code(&refused), "proxy_identity_invalid");
+    // The refused request changed nothing: the user is still as the last good request left them.
+    let unchanged = through_proxy(
+        &mut app,
+        "GET",
+        "/api/v1/session",
+        PROXY_ADDRESS,
+        Some(PROXY_SECRET),
+        &renamed,
+        None,
+    )
+    .await;
+    assert_eq!(
+        unchanged.body["user"]["email"],
+        "renamed@pbx.example.invalid"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn behind_a_trusted_proxy_signing_in_any_other_way_and_signing_out_are_refused() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let mut app = proxied_organisation(&test).await;
+    let admin = Proxied::administrator("local:admin", "admin@pbx.example.invalid");
+    let routes = [
+        (
+            "POST",
+            "/api/v1/session",
+            Some(json!({ "email": "admin@pbx.example.invalid", "password": PASSWORD })),
+        ),
+        ("DELETE", "/api/v1/session", None),
+        ("POST", "/api/v1/session/passkey/options", Some(json!({}))),
+        ("POST", "/api/v1/session/passkey", Some(json!({}))),
+        ("GET", "/api/v1/session/oidc/start", None),
+        ("GET", "/api/v1/session/oidc/callback?code=x&state=y", None),
+        (
+            "PUT",
+            "/api/v1/session/password",
+            Some(json!({ "current": "x", "new": "y" })),
+        ),
+        (
+            "POST",
+            "/api/v1/session/passkeys/registration",
+            Some(json!({})),
+        ),
+        (
+            "POST",
+            "/api/v1/session/second-factor/enrolment",
+            Some(json!({})),
+        ),
+    ];
+    for (method, path, body) in &routes {
+        // Refused for the proxy's own user and for a request that is nobody's alike: the route is not a way in.
+        for secret in [Some(PROXY_SECRET), None] {
+            let refused = through_proxy(
+                &mut app,
+                method,
+                path,
+                PROXY_ADDRESS,
+                secret,
+                &admin,
+                body.clone(),
+            )
+            .await;
+            assert_eq!(
+                refused.status,
+                StatusCode::FORBIDDEN,
+                "{method} {path}: {}",
+                refused.body
+            );
+            assert_eq!(
+                error_code(&refused),
+                "signed_in_by_proxy",
+                "{method} {path}"
+            );
+        }
+    }
+    // The positive control: the same server without the proxy answers the password sign-in as one, so the
+    // refusal above is the proxy's doing and not a route that was never there.
+    let mut plain = {
+        let state = AppState {
+            trusted_proxy: None,
+            ..app.state.clone()
+        };
+        App {
+            router: router(state.clone()),
+            state,
+            host: app.host.clone(),
+            cookie: None,
+        }
+    };
+    let attempt = plain
+        .json(
+            "POST",
+            "/api/v1/session",
+            json!({ "email": "admin@pbx.example.invalid", "password": "nope" }),
+        )
+        .await;
+    assert_eq!(attempt.status, StatusCode::UNAUTHORIZED, "{}", attempt.body);
+    assert_eq!(error_code(&attempt), "sign_in");
+    // And who is signed in is still answered behind the proxy.
+    let session = through_proxy(
+        &mut app,
+        "GET",
+        "/api/v1/session",
+        PROXY_ADDRESS,
+        Some(PROXY_SECRET),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(session.status, StatusCode::OK, "{}", session.body);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_trusted_proxys_groups_go_through_the_organisations_group_mappings() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let mut app = proxied_organisation(&test).await;
+    let admin = Proxied::administrator("local:admin", "admin@pbx.example.invalid");
+    let created = through_proxy(
+        &mut app,
+        "POST",
+        "/api/v1/permission-groups",
+        PROXY_ADDRESS,
+        Some(PROXY_SECRET),
+        &admin,
+        Some(json!({ "name": "Flow editors", "sections": ["flows"] })),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let group = created.body["id"].as_str().expect("an id").to_owned();
+
+    // No identity provider, and the mappings are still the organisation's to set and read.
+    let empty = through_proxy(
+        &mut app,
+        "GET",
+        "/api/v1/group-mappings",
+        PROXY_ADDRESS,
+        Some(PROXY_SECRET),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(empty.status, StatusCode::OK, "{}", empty.body);
+    assert_eq!(empty.body, json!({ "mappings": [] }));
+    let mappings =
+        json!({ "mappings": [{ "idp_group": "Sales, North", "permission_group_id": group }] });
+    let saved = through_proxy(
+        &mut app,
+        "PUT",
+        "/api/v1/group-mappings",
+        PROXY_ADDRESS,
+        Some(PROXY_SECRET),
+        &admin,
+        Some(mappings.clone()),
+    )
+    .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    assert_eq!(saved.body, mappings);
+    let read = through_proxy(
+        &mut app,
+        "GET",
+        "/api/v1/group-mappings",
+        PROXY_ADDRESS,
+        Some(PROXY_SECRET),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(read.body, mappings);
+    // A permission group that is not the organisation's, and a field the route does not know, are refused.
+    let unknown = through_proxy(
+        &mut app,
+        "PUT",
+        "/api/v1/group-mappings",
+        PROXY_ADDRESS,
+        Some(PROXY_SECRET),
+        &admin,
+        Some(json!({ "mappings": [{ "idp_group": "x", "permission_group_id": "00000000-0000-4000-8000-000000000001" }] })),
+    )
+    .await;
+    assert_eq!(
+        unknown.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        unknown.body
+    );
+    let extra = through_proxy(
+        &mut app,
+        "PUT",
+        "/api/v1/group-mappings",
+        PROXY_ADDRESS,
+        Some(PROXY_SECRET),
+        &admin,
+        Some(json!({ "mappings": [], "admin_groups": [] })),
+    )
+    .await;
+    assert!(extra.status.is_client_error(), "{}", extra.body);
+    assert_eq!(read.body, mappings, "a refused save changed nothing");
+
+    // A member the proxy puts in the mapped group (its comma travelling as %2C) gets the group's section; the
+    // same member without it does not, and is taken back out on the next request.
+    let member = Proxied {
+        user: "cloud:7",
+        name: None,
+        email: Some("member@example.com"),
+        role: "member",
+        groups: Some("Sales%2C%20North, other"),
+    };
+    let granted = through_proxy(
+        &mut app,
+        "GET",
+        "/api/v1/flows",
+        PROXY_ADDRESS,
+        Some(PROXY_SECRET),
+        &member,
+        None,
+    )
+    .await;
+    assert_eq!(granted.status, StatusCode::OK, "{}", granted.body);
+    let ungrouped = Proxied {
+        groups: Some("other"),
+        ..member.clone()
+    };
+    let refused = through_proxy(
+        &mut app,
+        "GET",
+        "/api/v1/flows",
+        PROXY_ADDRESS,
+        Some(PROXY_SECRET),
+        &ungrouped,
+        None,
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(error_code(&refused), "section_required");
+    // Matching is exact: a group differing only in case is a different group.
+    let shouting = Proxied {
+        groups: Some("SALES%2C%20NORTH"),
+        ..member.clone()
+    };
+    let refused = through_proxy(
+        &mut app,
+        "GET",
+        "/api/v1/flows",
+        PROXY_ADDRESS,
+        Some(PROXY_SECRET),
+        &shouting,
+        None,
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    // A member may not change the mappings, which would hand them any section.
+    let own = through_proxy(
+        &mut app,
+        "PUT",
+        "/api/v1/group-mappings",
+        PROXY_ADDRESS,
+        Some(PROXY_SECRET),
+        &member,
+        Some(json!({ "mappings": [] })),
+    )
+    .await;
+    assert_eq!(own.status, StatusCode::FORBIDDEN, "{}", own.body);
+    assert_eq!(error_code(&own), "admin_only");
     test.finish().await.expect("cleanup");
 }
 

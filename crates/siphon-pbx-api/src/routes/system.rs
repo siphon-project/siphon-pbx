@@ -17,7 +17,9 @@ use siphon_pbx_core::migrate::latest_version;
 use siphon_pbx_core::organisation::{self, Organisation};
 use siphon_pbx_core::permissions::{self, Section, Sections};
 use siphon_pbx_core::second_factor::SignedIn as SignInAttempt;
-use siphon_pbx_core::second_factor_policy::{SecondFactorReport, SignedInWith};
+use siphon_pbx_core::second_factor_policy::{
+    SecondFactorReport, SecondFactorStanding, SignedInWith,
+};
 use siphon_pbx_core::sessions::{self, SESSION_LIFETIME, SessionUser};
 use siphon_pbx_core::setup::TenantSetup;
 use siphon_pbx_core::users::{self, Role};
@@ -31,8 +33,8 @@ use crate::error::{ApiError, ApiResult};
 use crate::routes::{identity_providers, second_factor};
 use crate::section;
 use crate::session::{
-    Acting, ApiJson, CurrentOperator, SignedIn, end_cookie, session_cookie, start_cookie, token,
-    view_cookie, with_cookie,
+    Acting, ApiJson, ByTrustedProxy, CurrentOperator, SignedIn, end_cookie, session_cookie,
+    start_cookie, token, view_cookie, with_cookie,
 };
 use crate::site::{AccessRefused, Site, TenantSite};
 use crate::{AppState, ClientAddress, sign_in_throttle};
@@ -194,6 +196,15 @@ async fn me(state: &AppState, tenant: &TenantId, token: &str) -> ApiResult<Me> {
     let (user, standing) = sessions::user_with_standing(&state.database, tenant, token)
         .await?
         .ok_or_else(ApiError::unauthorized)?;
+    me_of(state, user, standing).await
+}
+
+/// Who `user` is with their organisation, as `GET /session` answers it.
+async fn me_of(
+    state: &AppState,
+    user: SessionUser,
+    standing: SecondFactorStanding,
+) -> ApiResult<Me> {
     let organisation = organisation::get(&state.database, &user.tenant_id).await?;
     let extensions =
         users::held_extensions(&state.database, &user.tenant_id, &user.user_id).await?;
@@ -319,8 +330,17 @@ pub async fn sign_out(
 pub async fn session(
     State(state): State<AppState>,
     TenantSite(tenant): TenantSite,
+    ByTrustedProxy(proxied): ByTrustedProxy,
     headers: HeaderMap,
 ) -> ApiResult<Json<Me>> {
+    // Signed in by a trusted proxy, nobody is anybody but who it says, and no cookie is read. The proxy owns
+    // the person's authentication, a second factor included, as an identity provider does.
+    if state.trusted_proxy.is_some() {
+        let user = proxied.ok_or_else(ApiError::unauthorized)?;
+        return Ok(Json(
+            me_of(&state, user, SecondFactorStanding::Exempt).await?,
+        ));
+    }
     if let Some(token) = token(&headers, session_cookie(state.secure_cookies))
         && sessions::user(&state.database, &tenant, &token)
             .await?

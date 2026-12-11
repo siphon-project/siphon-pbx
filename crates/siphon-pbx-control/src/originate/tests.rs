@@ -145,6 +145,9 @@ struct FakeResolver {
     /// What each organisation lets a bot transfer a call to, by organisation. Nothing for one that is not here.
     settings:
         std::collections::HashMap<TenantId, siphon_pbx_core::transfer_destinations::ForATransfer>,
+    /// Where every trunk's calls leave from, as this node's resolver says. [`LeavesFrom::Here`] unless a
+    /// test says it is another node that registered the trunk.
+    leaves_from: crate::resolve::LeavesFrom,
 }
 
 impl FakeResolver {
@@ -157,7 +160,28 @@ impl FakeResolver {
             flow_asks: Mutex::new(Vec::new()),
             transfers: std::collections::HashMap::new(),
             settings: std::collections::HashMap::new(),
+            leaves_from: crate::resolve::LeavesFrom::Here,
         }
+    }
+
+    /// Every trunk is one another node registered, and its calls leave from that node.
+    fn with_trunks_owned_by_another_node(mut self) -> Self {
+        self.leaves_from = crate::resolve::LeavesFrom::Owner(crate::resolve::OwnerHop {
+            node: "node-a".to_owned(),
+            next_hop: "sip:198.51.100.2:5060;transport=tcp".to_owned(),
+            contact_host: "198.51.100.3".to_owned(),
+            signer: siphon_pbx_core::cluster_hop::TrunkHopSigner::new(
+                Arc::new(siphon_pbx_core::cluster_hop::HopKey::derive(
+                    &siphon_pbx_core::seal::MasterKey::new([5; 32]),
+                )),
+                &siphon_pbx_core::instances::NodeId::parse("node-b").expect("node"),
+                TENANT,
+                FIRST_TRUNK,
+                1_700_000_000,
+            )
+            .expect("a signer"),
+        });
+        self
     }
 
     /// `tenant` lets a bot transfer a call as `settings` say.
@@ -310,7 +334,7 @@ impl FlowResolver for FakeResolver {
                 carrier_identifies_us_by: siphon_pbx_core::trunks::Identification::PresentedNumber,
                 diversion_headers: siphon_pbx_core::trunks::DiversionHeaders::Both,
                 carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
-                leaves_from: crate::resolve::LeavesFrom::Here,
+                leaves_from: self.leaves_from.clone(),
                 presented_number: None,
             }))
         })
@@ -1068,6 +1092,58 @@ fn notes(record: &CallRecord) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+/// A registrar-bound carrier accepts a call only from the address that registered, so a call placed here
+/// through a trunk another node registers is handed to that node, signed, rather than sent to the carrier.
+#[tokio::test]
+async fn a_placed_call_through_a_trunk_another_node_registers_leaves_via_that_node() {
+    let script = || Script::Placed {
+        first: vec![answered()],
+        on_hangup: vec![ended("bye", None)],
+        on_dial_out: Vec::new(),
+        report: Some(VoiceReport::Finished),
+    };
+    let harness = harness(
+        FakeResolver::new(Some(outbound(&[FIRST_TRUNK]))).with_trunks_owned_by_another_node(),
+        vec![script()],
+    );
+    harness.run(to_the_bot()).await;
+    let placements = harness.placer.placements();
+    assert_eq!(placements.len(), 1);
+    let placement = &placements[0];
+    assert_eq!(
+        placement.next_hop.as_deref(),
+        Some("sip:198.51.100.2:5060;transport=tcp"),
+        "the leg goes to the node that registered the trunk, not to the carrier"
+    );
+    assert_eq!(placement.contact_host.as_deref(), Some("198.51.100.3"));
+    assert!(
+        placement
+            .headers
+            .iter()
+            .any(|(name, _)| name == siphon_pbx_core::cluster_hop::HEADER),
+        "the signed hop rides the leg: {placement:?}"
+    );
+
+    // The control: the same call on the node that registered the trunk goes to the carrier, unsigned.
+    let harness = self::harness(
+        FakeResolver::new(Some(outbound(&[FIRST_TRUNK]))),
+        vec![script()],
+    );
+    harness.run(to_the_bot()).await;
+    let placements = harness.placer.placements();
+    assert_eq!(
+        placements[0].next_hop.as_deref(),
+        Some("sip:first.carrier.test:5060;transport=udp")
+    );
+    assert!(placements[0].contact_host.is_none());
+    assert!(
+        !placements[0]
+            .headers
+            .iter()
+            .any(|(name, _)| name == siphon_pbx_core::cluster_hop::HEADER)
+    );
 }
 
 #[tokio::test]

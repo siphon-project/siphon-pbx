@@ -6,6 +6,47 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.12] - 2026-12-11
+
+
+### Changed
+
+- **A trunk that registers now sends its calls out from the node that registers it, unless set otherwise.**
+  `outbound_via_owner` defaulted to false; it now defaults to true for a trunk that registers (and stays false for
+  one that does not, which has no owner node), in the API, the OpenAPI document and the console form. Migration
+  0153 switches on every existing registering trunk. Set it to false on a trunk whose carrier accepts calls from
+  any node. A single node is unaffected: the node that owns the trunk places the call itself.
+
+### Fixed
+
+- **A call placed through the API over a registering trunk left from whichever node took the request.** A carrier
+  that accepts calls only from the address that registered the account answered 403 on the node that did not
+  register the trunk. The leg now goes to the owning node over the signed hop, as a flow's call out through such a
+  trunk already did once `outbound_via_owner` was set, which is now the default (#538).
+
+### Added
+
+- **The web interface can be framed by named origins.** `SIPHON_PBX_FRAME_ANCESTORS` (YAML `frame_ancestors`) takes a
+  comma-separated list of exact origins. Set, every response's content security policy names them in
+  `frame-ancestors` and `X-Frame-Options` is left out, since it cannot name an origin. Unset, nothing changes:
+  `X-Frame-Options: DENY` and `frame-ancestors 'none'`. An entry that is not one exact origin (a wildcard, a path, a
+  user, a bad port or host) stops the start, naming the variable.
+
+- **A voice block can name the operator's bot.** The reserved value `operator` in a voice, spoken menu or prepare
+  bot block's bot field hands the call to the deployment's bot whatever bots the organisation has of its own, so an
+  organisation that adds a bot for the calls it places (`destination.voice_bot`) keeps its inbound flows on the
+  operator's. Publishing a flow naming it is refused while the deployment has no bot, and a call that meets that
+  later takes the block's unavailable output. The flow editor's bot picker offers it, and the flow schema lists it.
+- **A trusted reverse proxy can sign people in.** With single-organisation mode, `SIPHON_PBX_TRUSTED_PROXY_SOURCES`
+  and `SIPHON_PBX_TRUSTED_PROXY_SECRET_FILE` make every request the user named by the proxy's identity headers, when
+  it comes from the proxy's networks with its secret, and 401 otherwise. The user is created on first sight and kept
+  as the headers say, role and groups included, on every request; no session cookie is set or read, and the other
+  ways to sign in, sign out and change an account's own way in are refused. The e-mail address is required and
+  unique, so two people the proxy names can never become one account.
+- **Group mappings are the organisation's.** `GET` and `PUT /api/v1/group-mappings` read and replace which group
+  puts a person in which permission group, with or without an identity provider; the provider's settings still
+  write the same mappings, and removing the provider keeps them.
+
 ## [1.0.11] - 2026-12-10
 
 ### Changed
@@ -79,7 +120,6 @@ All notable changes to siphon-pbx are documented here. The format follows
   with the token beside it and the call's record names the token as who asked. Without it, a provisioning system
   needed a token issued by hand in the console for every organisation before it could place one call. The token
   page offers the scope and `docs/integrator-api.md` and the OpenAPI document describe the routes.
-
 - **A voice bot behind an internal load balancer can name its instance by IP address.** A bot has a new optional
   `instance_network`, a list of one to eight CIDRs (migration 0147, expanding), set wherever `instance_domain` is: the
   organisation's and the operator's bot routes, the operator's by-name route, `voice-bot.yaml` and the console. A
