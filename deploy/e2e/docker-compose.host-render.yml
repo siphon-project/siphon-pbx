@@ -1,0 +1,25 @@
+# The host-namespace deployment's RENDER of the phones' TLS hop, inside the isolated compose project.
+#
+# docker-compose.host.yml makes siphon-sip's TLS hop bind a port of its own (5062), because the proxy holds
+# 5061 on the same machine, and the renderer then writes `advertise: <advertised address>:5061` on that
+# listener. That changed siphon-sip's default outbound TLS identity once (#544), and no end-to-end run saw
+# it, because every one of them composed the network shape, where the hop binds 5061 itself and advertises
+# nothing. This layer gives a network-shape stack the same render, so the paths that depend on it run in CI.
+#
+# REPRODUCED: what init-telephony renders (the hop on :5062, `advertise: <address>:5061`), what siphon-pbx
+# reports for the hop, and (docker-compose.host-render-proxy.yml) the proxy's upstream moved to match.
+#
+# NOT REPRODUCED, and said so because a green run of this layer is not a host-namespace run: the services stay
+# on the project's bridge (no network_mode: host, no extra_hosts, no real 80/443/5061 on the runner, which two
+# jobs cannot share), so the hop binds 0.0.0.0 here where a deployment binds loopback; the proxy is
+# reached over the bridge and trusted as its /32, not over loopback; and siphon-sip and Caddy do not share a
+# namespace, so a collision of the two on one port is not exercised. The real host-namespace shape is
+# proven for telephony only (the telephony-host job).
+
+services:
+  init-telephony:
+    environment:
+      SIPHON_PBX_SIP_TLS_LISTEN: 0.0.0.0:5062
+  siphon-pbx:
+    environment:
+      SIPHON_PBX_SIP_TLS_LISTEN: 0.0.0.0:5062
