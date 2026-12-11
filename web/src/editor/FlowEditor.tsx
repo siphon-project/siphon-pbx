@@ -46,6 +46,7 @@ import { Link, navigate } from "../router";
 import { createAutosave, leave, warnWhileUnsaved } from "./autosave";
 import { BlockForm } from "./BlockForm";
 import { CopilotPanel } from "./CopilotPanel";
+import { EditorNotices } from "./EditorNotices";
 import { type InspectorTab, inspectorTabs } from "./inspectorTabs";
 import { BlockList, BlockPicker, hasEntry, mayAdd } from "./BlockList";
 import { BlockNode, type BlockNodeData } from "./BlockNode";
@@ -506,7 +507,7 @@ function Editor({ id, account, banner }: { id: string; account: Account | null; 
         </div>
       </header>
 
-      {banner}
+      <EditorNotices banner={banner} />
       {conflict ? (
         <div className="notice crit editor-banner">
           <Icon name="warning" />
