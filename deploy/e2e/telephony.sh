@@ -660,7 +660,10 @@ dtmf_capture_start() {
     fi
     sleep 0.25
   done
-  if [ -z "$capturing" ]; then
+  # "Capturing on" is printed before the device is opened, so a tshark refused the device prints it and exits:
+  # it has to still be running a moment later to be capturing.
+  sleep 0.5
+  if [ -z "$capturing" ] || ! kill -0 "$dtmf_capture_job" 2>/dev/null; then
     tail -n 20 "$2" >&2
     fail "tshark did not start capturing inside the stack's namespace"
   fi
