@@ -165,7 +165,9 @@ out, since it cannot name an origin. Unset, every response keeps `X-Frame-Option
 Refused at start, naming the variable: an entry with a wildcard, a path, query or fragment, a user, a port outside 1
 to 65535, a scheme other than `https` or `http`, or a host that is not a DNS name (international names in their
 `xn--` form) or a bracketed IPv6 address. Blank counts as unset.
-### `SIPHON_PBX_TRUSTED_PROXY_SOURCES` and `SIPHON_PBX_TRUSTED_PROXY_SECRET_FILE`
+- Default: unset. Layers: base. Read by: siphon-pbx. On change: siphon-pbx restarts.
+
+### `SIPHON_PBX_TRUSTED_PROXY_SOURCES`
 Sign-in by a trusted reverse proxy, for a deployment embedded in another product's interface whose proxy owns the
 session (YAML: `trusted_proxy_sources`, a list, and `trusted_proxy_secret_file`). `SIPHON_PBX_TRUSTED_PROXY_SOURCES`
 is the comma-separated networks the proxy connects from; `SIPHON_PBX_TRUSTED_PROXY_SECRET_FILE` a file holding the
@@ -197,6 +199,13 @@ The proxy has to strip every `X-Siphon-Pbx-*` header a browser sends before addi
 only the organisation's own routes. Refused at start, naming the variable: one without the other, either without
 single-organisation mode, a network that does not parse or holds every address, and a secret file that cannot be
 read or holds a shorter secret.
+- Default: unset. Layers: base. Read by: siphon-pbx. On change: siphon-pbx restarts.
+
+### `SIPHON_PBX_TRUSTED_PROXY_SECRET_FILE`
+The file holding the secret the trusted reverse proxy sends in `X-Siphon-Pbx-Proxy-Secret` (YAML:
+`trusted_proxy_secret_file`), at least 32 characters, read at start. Set together with
+`SIPHON_PBX_TRUSTED_PROXY_SOURCES`, whose section above says what both do; one without the other is refused at
+start.
 - Default: unset. Layers: base. Read by: siphon-pbx. On change: siphon-pbx restarts.
 
 ### `SIPHON_PBX_ORIGINATE_CONCURRENT_CALLS`
