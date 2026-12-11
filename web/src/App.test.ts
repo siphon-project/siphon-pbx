@@ -5,8 +5,8 @@
 // order of the lines, not in anything a rendered component would expose.
 
 import { describe, expect, it } from "vitest";
-import type { OperatorMe } from "./api/types";
-import { operatorBoot } from "./App";
+import type { Me, OperatorMe } from "./api/types";
+import { operatorBoot, organisationBoot } from "./App";
 import { isSecondFactorAsked } from "./secondFactor";
 import { afterSessionRefused } from "./sessionEnded";
 import source from "./App.tsx?raw";
@@ -88,11 +88,13 @@ describe("a session that may only enrol a second factor", () => {
   it("is sent to the enrolment screen before the directory or the shell is touched", () => {
     const enter = source.slice(source.indexOf("const enter = useCallback"));
     const body = enter.slice(0, enter.indexOf("}, []);"));
-    const guard = body.indexOf("mustEnrol(me.user?.second_factor)");
-    expect(guard, "enter() checks the standing").toBeGreaterThan(-1);
+    const guard = body.indexOf("organisationBoot(me)");
+    expect(guard, "enter() decides by the standing").toBeGreaterThan(-1);
     expect(guard).toBeLessThan(body.indexOf("allowDirectory("));
-    expect(guard).toBeLessThan(body.indexOf('state: "signed-in"'));
-    expect(body.slice(guard, body.indexOf("allowDirectory("))).toContain('state: "enrolment-user"');
+    // The directory only loads for the app, never for the enrolment screen.
+    expect(body.slice(body.indexOf("allowDirectory(") - 160, body.indexOf("allowDirectory("))).toContain('next.state === "signed-in"');
+    const decision = source.slice(source.indexOf("export function organisationBoot"));
+    expect(decision.slice(0, decision.indexOf("\n}\n"))).toContain("mustEnrol(me.user?.second_factor)");
   });
 
   it("never reaches the console for an operator in that standing", () => {
@@ -155,5 +157,35 @@ describe("the session-ended notice on the sign-in page", () => {
     expect(notice).toBeGreaterThan(-1);
     expect(signInSource.slice(notice, notice + 120)).toContain('className="notice info"');
     expect(notice).toBeLessThan(signInSource.indexOf('label="Password"'));
+  });
+});
+
+describe("an organisation user signing in with a password and no authenticator app", () => {
+  const me = (standing: "not_required" | "compliant" | "enrolment_only"): Me =>
+    ({
+      user: {
+        user_id: "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b",
+        name: "Alex Morgan",
+        email: "admin@example.com",
+        role: "administrator",
+        extensions: [],
+        sections: [],
+        second_factor: { required: standing !== "not_required", standing, deadline: null },
+      },
+      organisation: { name: "Example Office", time_zone: "Europe/Amsterdam" },
+    }) as unknown as Me;
+
+  it("lands in the organisation's app, not back on the form", () => {
+    for (const standing of ["not_required", "compliant"] as const) {
+      const answer = me(standing);
+      expect(isSecondFactorAsked(answer), standing).toBe(false);
+      expect(organisationBoot(answer).state, standing).toBe("signed-in");
+    }
+  });
+
+  it("is sent to enrolment when the session may only enrol, without being asked for a code", () => {
+    const answer = me("enrolment_only");
+    expect(isSecondFactorAsked(answer)).toBe(false);
+    expect(organisationBoot(answer).state).toBe("enrolment-user");
   });
 });

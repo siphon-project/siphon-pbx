@@ -7863,6 +7863,46 @@ fn error_code(reply: &Reply) -> &str {
     reply.body["error"]["code"].as_str().unwrap_or_default()
 }
 
+/// The organisation's side of the same contract: a password sign-in with no authenticator app is a session
+/// whose answer has no top-level `second_factor` (the standing is inside `user`), so the console lands in the
+/// app; with one on, the answer is a pending sign-in and no session.
+#[tokio::test]
+async fn an_organisation_users_password_sign_in_opens_a_session_and_a_factor_asks_for_a_code() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, mut office) = onboard(&test).await;
+    let credentials = json!({ "email": "admin@example.com", "password": PASSWORD });
+
+    let mut laptop = operator.at("office.test");
+    let signed_in = laptop
+        .json("POST", "/api/v1/session", credentials.clone())
+        .await;
+    assert_eq!(signed_in.status, StatusCode::OK, "{}", signed_in.body);
+    assert!(signed_in.set_cookie.is_some(), "a session starts");
+    assert_eq!(signed_in.body["user"]["email"], "admin@example.com");
+    assert!(
+        signed_in.body.get("second_factor").is_none()
+            && signed_in.body["user"]["second_factor"].is_object(),
+        "a session answer carries the standing inside the user, never a pending sign-in: {}",
+        signed_in.body
+    );
+    // What the console makes next, with the cookie the sign-in set.
+    for path in ["/api/v1/session", "/api/v1/extensions"] {
+        let next = laptop.get(path).await;
+        assert_eq!(next.status, StatusCode::OK, "{path}: {}", next.body);
+    }
+
+    // Control: with an authenticator on, the same password is a pending sign-in and no session.
+    turn_on(&mut office, "/api/v1/session").await;
+    let mut phone = operator.at("office.test");
+    let asked = phone.json("POST", "/api/v1/session", credentials).await;
+    pending_from(&asked);
+    assert_eq!(
+        phone.get("/api/v1/extensions").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn a_user_signs_in_in_two_steps_once_a_second_factor_is_on() {
     let test = TestDatabase::migrated().await.expect("test database");
