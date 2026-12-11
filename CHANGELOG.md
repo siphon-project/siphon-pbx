@@ -6,6 +6,33 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.13] - 2026-12-11
+
+### Changed
+
+- **siphon-sip 1.23.1, siphon-rtp 1.3.0 and the control SDK 0.18.0.** The telephony stack and the e2e pins move up
+  together.
+
+### Fixed
+
+- **Microsoft refused every Teams probe (SIP cause 63) on a host-namespace deploy, broken since 1.0.1 by the TLS
+  hop advertise.** Since 1.0.1 the phones' TLS hop on a port of its own advertises the public address and 5061, and
+  as the first TLS listener with an advertise it became siphon-sip's default TLS identity, so the probe to
+  Microsoft's proxies named that bare address in Via and Contact rather than the SBC FQDN. The Teams gateway rows
+  now carry `probe_listener`, the Teams listener the rendered file binds, so the probe leaves from it and
+  advertises the FQDN whatever the other listeners advertise. Needs a siphon-sip that reads `probe_listener` on
+  gateway source rows (1.23.1). The Teams end-to-end's fake Microsoft now checks the probe's Contact and Via
+  host, which the certificate check alone did not; the render of the hop beside the Teams listener is covered
+  by unit tests, and the end-to-end with the hop on a port of its own comes with 1.0.14. **Teams on a
+  host-namespace deploy is not fully fixed by this release:** a call toward Teams that finds no probe connection
+  up, and the ACK and BYE of every call, still leave with the phones' TLS identity until siphon-sip 1.23.2, which
+  1.0.14 pins.
+- **An operator's password sign-in no longer leaves the console on the sign-in page.** Since 1.0.9 an operator's
+  signed-in answer carries `second_factor` (where the session stands), and the console read any `second_factor` as a
+  request for a code: the session was open, but the form stayed up, still showing "Your session ended" from before.
+  Only a pending sign-in inside it asks for a code now. Organisation users were not affected (their answer holds it
+  inside `user`). The notice is an info notice above the fields instead of bare text under the password.
+
 ## [1.0.12] - 2026-12-11
 
 

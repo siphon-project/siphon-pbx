@@ -72,6 +72,27 @@ describe("the second step of signing in", () => {
     ).toBe(false);
   });
 
+  it("is not asked for by a signed-in answer that carries the second factor requirement", () => {
+    // What the server answers a password sign-in with since the requirement was added to both: who signed in,
+    // and `second_factor` as where the session stands. It has no pending sign-in, so nothing is asked.
+    const standing = { required: true, standing: "compliant", deadline: null };
+    expect(
+      isSecondFactorAsked({
+        operator: { operator_id: "5d0e7a3c-8b1f-4c2e-9d6a-7f8e9a0b1c2d", name: "Robin Hale", email: "operator@example.com" },
+        locale: null,
+        second_factor: standing,
+      }),
+    ).toBe(false);
+    expect(
+      isSecondFactorAsked({
+        user: { user_id: "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b", name: "Alex Morgan", email: "admin@example.com" },
+        second_factor: { required: false, standing: "not_required", deadline: null },
+      }),
+    ).toBe(false);
+    // The control: a pending sign-in beside it is still asked for.
+    expect(isSecondFactorAsked({ second_factor: { pending: "00ff", expires_at: "2026-09-14T09:05:00Z" } })).toBe(true);
+  });
+
   it("sends either the code or the recovery code, without the spaces around it", () => {
     expect(secondStep("code", " 123 456 ")).toEqual({ code: "123456" });
     expect(secondStep("recovery", " 0a1b-2c3d-4e5f-6a7b ")).toEqual({ recovery_code: "0a1b-2c3d-4e5f-6a7b" });

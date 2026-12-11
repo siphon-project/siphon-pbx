@@ -5766,6 +5766,28 @@ mod tests {
         assert_eq!(config["listen"]["tls"].as_array().map(Vec::len), Some(2));
     }
 
+    /// The gateway source's `probe_listener` for Microsoft's proxies names `listen.tls[1]`, because
+    /// `listen.tls[0]` is the one every probe and call leaves from by default: the phones' listener, a bare
+    /// address Microsoft's certificate check refuses. Pinned so a reorder cannot make the default one the
+    /// Teams one by accident, or the other way, unnoticed.
+    #[test]
+    fn the_teams_listener_is_the_second_tls_listener_and_the_default_one_is_the_phones() {
+        let config = rendered_as_teams_sbc();
+        let default = &config["listen"]["tls"][0];
+        assert_eq!(default["address"], "0.0.0.0:5061");
+        assert!(
+            default["proxy_protocol"].is_object(),
+            "the first TLS listener is the phones', behind the proxy: {default}"
+        );
+        assert_ne!(default["advertise"], "sbc.example.com:5068");
+        assert_eq!(config["listen"]["tls"][1]["address"], "0.0.0.0:5068");
+        // A deployment that is not a Teams SBC has the phones' listener alone.
+        assert_eq!(
+            rendered()["listen"]["tls"].as_array().map(Vec::len),
+            Some(1)
+        );
+    }
+
     /// A node whose SIP binds one address gets a second TCP listener on its cluster address, which is where
     /// another node's hop arrives; the UDP listeners and everything else are what they were.
     #[test]

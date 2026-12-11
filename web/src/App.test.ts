@@ -5,8 +5,13 @@
 // order of the lines, not in anything a rendered component would expose.
 
 import { describe, expect, it } from "vitest";
+import type { Me, OperatorMe } from "./api/types";
+import { operatorBoot, organisationBoot } from "./App";
+import { isSecondFactorAsked } from "./secondFactor";
+import { afterSessionRefused } from "./sessionEnded";
 import source from "./App.tsx?raw";
 import enrolmentSource from "./components/EnrolmentRequired.tsx?raw";
+import signInSource from "./pages/SignIn.tsx?raw";
 
 /** A hook the shell itself calls, not one inside a callback it hands to something else. */
 const HOOK =
@@ -83,11 +88,13 @@ describe("a session that may only enrol a second factor", () => {
   it("is sent to the enrolment screen before the directory or the shell is touched", () => {
     const enter = source.slice(source.indexOf("const enter = useCallback"));
     const body = enter.slice(0, enter.indexOf("}, []);"));
-    const guard = body.indexOf("mustEnrol(me.user?.second_factor)");
-    expect(guard, "enter() checks the standing").toBeGreaterThan(-1);
+    const guard = body.indexOf("organisationBoot(me)");
+    expect(guard, "enter() decides by the standing").toBeGreaterThan(-1);
     expect(guard).toBeLessThan(body.indexOf("allowDirectory("));
-    expect(guard).toBeLessThan(body.indexOf('state: "signed-in"'));
-    expect(body.slice(guard, body.indexOf("allowDirectory("))).toContain('state: "enrolment-user"');
+    // The directory only loads for the app, never for the enrolment screen.
+    expect(body.slice(body.indexOf("allowDirectory(") - 160, body.indexOf("allowDirectory("))).toContain('next.state === "signed-in"');
+    const decision = source.slice(source.indexOf("export function organisationBoot"));
+    expect(decision.slice(0, decision.indexOf("\n}\n"))).toContain("mustEnrol(me.user?.second_factor)");
   });
 
   it("never reaches the console for an operator in that standing", () => {
@@ -118,5 +125,67 @@ describe("a session that may only enrol a second factor", () => {
     expect(enrolmentSource).not.toMatch(/from "\.\.\/api\/client"[^;]*\bapi\b/);
     expect(enrolmentSource).toContain("<Passkeys");
     expect(enrolmentSource).toContain("enrolling");
+  });
+});
+
+describe("signing in with a password", () => {
+  const answer: OperatorMe = {
+    operator: { operator_id: "5d0e7a3c-8b1f-4c2e-9d6a-7f8e9a0b1c2d", name: "Robin Hale", email: "operator@example.com" },
+    locale: null,
+    second_factor: { required: true, standing: "compliant", deadline: null },
+  };
+
+  it("lands in the console, not back on the form with the session-ended notice still up", () => {
+    // The page was left on the sign-in form with the notice of the session that ended before it.
+    expect(afterSessionRefused("operator").notice).not.toBeNull();
+    // The answer to a right password is who signed in; the form moves on only when it is not read as a
+    // request for a second step (which would leave the boot state, and its notice, where they were).
+    expect(isSecondFactorAsked(answer)).toBe(false);
+    expect(operatorBoot(answer).state).toBe("operator");
+  });
+
+  it("is sent to enrolment when the session may only enrol, still without being asked for a code", () => {
+    const owed: OperatorMe = { ...answer, second_factor: { required: true, standing: "enrolment_only", deadline: null } };
+    expect(isSecondFactorAsked(owed)).toBe(false);
+    expect(operatorBoot(owed).state).toBe("enrolment-operator");
+  });
+});
+
+describe("the session-ended notice on the sign-in page", () => {
+  it("is an info notice above the fields, not bare text between the password and the button", () => {
+    const notice = signInSource.indexOf("{notice && !pending && !error");
+    expect(notice).toBeGreaterThan(-1);
+    expect(signInSource.slice(notice, notice + 120)).toContain('className="notice info"');
+    expect(notice).toBeLessThan(signInSource.indexOf('label="Password"'));
+  });
+});
+
+describe("an organisation user signing in with a password and no authenticator app", () => {
+  const me = (standing: "not_required" | "compliant" | "enrolment_only"): Me =>
+    ({
+      user: {
+        user_id: "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b",
+        name: "Alex Morgan",
+        email: "admin@example.com",
+        role: "administrator",
+        extensions: [],
+        sections: [],
+        second_factor: { required: standing !== "not_required", standing, deadline: null },
+      },
+      organisation: { name: "Example Office", time_zone: "Europe/Amsterdam" },
+    }) as unknown as Me;
+
+  it("lands in the organisation's app, not back on the form", () => {
+    for (const standing of ["not_required", "compliant"] as const) {
+      const answer = me(standing);
+      expect(isSecondFactorAsked(answer), standing).toBe(false);
+      expect(organisationBoot(answer).state, standing).toBe("signed-in");
+    }
+  });
+
+  it("is sent to enrolment when the session may only enrol, without being asked for a code", () => {
+    const answer = me("enrolment_only");
+    expect(isSecondFactorAsked(answer)).toBe(false);
+    expect(organisationBoot(answer).state).toBe("enrolment-user");
   });
 });

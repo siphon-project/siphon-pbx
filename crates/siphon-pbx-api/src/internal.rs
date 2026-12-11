@@ -707,6 +707,12 @@ struct GatewayRow {
     probe_interval_secs: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     probe_from_domain: Option<String>,
+    /// The listener the group's probes leave from and advertise in Via, From and Contact, as `<ip>:<port>`
+    /// exactly as siphon-sip binds it (siphon-sip's `probe_listener`, on gateway source rows from 1.23.1).
+    /// Written only for the Teams group: Microsoft refuses a probe that names anything but the SBC FQDN
+    /// (cause 63), and the first TLS listener is the phones' one, a bare address.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    probe_listener: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     username: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -736,10 +742,19 @@ const TEAMS_PROBE_INTERVAL_SECS: u32 = 60;
 /// Verified when the deployment names the authority Microsoft's certificates chain to
 /// (`TeamsConfig::server_ca`): so a probe of a proxy whose certificate does not name it fails and marks it
 /// down. The ring to a Teams user says so on its own targets too, which is what decides a call.
-fn teams_gateways(teams: &siphon_pbx_core::config::TeamsConfig) -> Vec<GatewayRow> {
+fn teams_gateways(
+    teams: &siphon_pbx_core::config::TeamsConfig,
+    listener: Option<&str>,
+) -> Vec<GatewayRow> {
     let Some(fqdn) = teams.sbc_fqdn() else {
         return Vec::new();
     };
+    if listener.is_none() {
+        tracing::error!(
+            %fqdn,
+            "the Teams gateway group is served with no probe listener: Microsoft will refuse the probes the default listener sends"
+        );
+    }
     teams
         .proxies()
         .into_iter()
@@ -752,6 +767,7 @@ fn teams_gateways(teams: &siphon_pbx_core::config::TeamsConfig) -> Vec<GatewayRo
             probe: Some(true),
             probe_interval_secs: Some(TEAMS_PROBE_INTERVAL_SECS),
             probe_from_domain: Some(fqdn.clone()),
+            probe_listener: listener.map(str::to_owned),
             username: None,
             password: None,
             verify_server: teams.verifies_microsoft().then_some(true),
@@ -791,7 +807,10 @@ pub async fn gateways(State(state): State<AppState>, headers: HeaderMap) -> Resp
     };
     let mut gateways: Vec<GatewayRow> = trunks.into_iter().map(trunk_gateway_row).collect();
     // After the trunks, so a trunk's group keeps its place whatever this deployment is.
-    gateways.extend(teams_gateways(&state.teams));
+    gateways.extend(teams_gateways(
+        &state.teams,
+        state.teams_listener.as_deref(),
+    ));
     axum::Json(GatewayList {
         version: CONTRACT_VERSION,
         gateways,
@@ -811,6 +830,7 @@ fn trunk_gateway_row(trunk: trunks::OutboundTrunk) -> GatewayRow {
         probe: None,
         probe_interval_secs: None,
         probe_from_domain: None,
+        probe_listener: None,
         // Its own credential, whether or not it registers: see `GatewayRow`.
         username: trunk.username,
         password: trunk.password,
@@ -1105,6 +1125,77 @@ fn unavailable() -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn teams_config() -> siphon_pbx_core::config::TeamsConfig {
+        siphon_pbx_core::config::TeamsConfig {
+            sbc_fqdn: Some("sbc.example.com".to_owned()),
+            certificate_dir: Some(std::path::PathBuf::from("/etc/siphon/teams")),
+            ..siphon_pbx_core::config::TeamsConfig::default()
+        }
+    }
+
+    #[test]
+    fn every_teams_row_names_the_teams_listener_as_its_probe_listener() {
+        let rows = teams_gateways(&teams_config(), Some("192.0.2.30:5068"));
+        assert_eq!(rows.len(), 3);
+        for row in &rows {
+            assert_eq!(row.probe_listener.as_deref(), Some("192.0.2.30:5068"));
+        }
+        // The field name and shape siphon-sip's gateway source reads: a plain string, `<ip>:<port>`.
+        let json = serde_json::to_value(&rows[0]).expect("a row serialises");
+        assert_eq!(json["probe_listener"], "192.0.2.30:5068");
+    }
+
+    #[test]
+    fn a_trunk_row_carries_no_probe_listener_at_all() {
+        // Positive control: the same serialisation does write the field for a Teams row.
+        let teams =
+            serde_json::to_value(&teams_gateways(&teams_config(), Some("192.0.2.30:5068"))[0])
+                .expect("a row serialises");
+        assert!(teams.get("probe_listener").is_some());
+        let trunk = trunk_gateway_row(trunks::OutboundTrunk {
+            id: siphon_pbx_core::TrunkId::new("00000000-0000-0000-0000-000000000001"),
+            tenant: siphon_pbx_core::TenantId::new("00000000-0000-0000-0000-000000000002"),
+            name: "carrier".to_owned(),
+            host: "carrier.example".to_owned(),
+            port: None,
+            transport: trunks::Transport::Udp,
+            username: None,
+            password: None,
+            proxy: None,
+        });
+        let json = serde_json::to_value(&trunk).expect("a row serialises");
+        assert!(json.get("probe_listener").is_none(), "{json}");
+    }
+
+    /// A trunk over TLS gets no probe listener in any deployment, Teams or not, so siphon-sip's default TLS
+    /// identity is what it presents; the render side pins what that is
+    /// (`a_tls_trunk_takes_the_hop_as_its_identity_on_the_host_namespace_and_none_on_the_compose_network`).
+    #[test]
+    fn a_tls_trunk_row_carries_no_probe_listener_even_beside_the_teams_rows() {
+        let trunk = |transport| {
+            serde_json::to_value(trunk_gateway_row(trunks::OutboundTrunk {
+                id: siphon_pbx_core::TrunkId::new("00000000-0000-0000-0000-000000000001"),
+                tenant: siphon_pbx_core::TenantId::new("00000000-0000-0000-0000-000000000002"),
+                name: "carrier".to_owned(),
+                host: "carrier.example".to_owned(),
+                port: Some(5061),
+                transport,
+                username: None,
+                password: None,
+                proxy: None,
+            }))
+            .expect("a row serialises")
+        };
+        let tls = trunk(trunks::Transport::Tls);
+        assert_eq!(tls["transport"], "tls");
+        assert!(tls.get("probe_listener").is_none(), "{tls}");
+        // Positive control: the Teams rows, served beside it, do name one.
+        let teams =
+            serde_json::to_value(&teams_gateways(&teams_config(), Some("192.0.2.30:5068"))[0])
+                .expect("a row serialises");
+        assert_eq!(teams["probe_listener"], "192.0.2.30:5068");
+    }
 
     #[test]
     fn an_implicit_registration_set_splits_at_the_commas_between_identities_only() {

@@ -159,6 +159,7 @@ impl App {
             originate: None,
             // Not a Teams SBC: the gateway route serves the trunks alone unless a test makes it one.
             teams: Arc::default(),
+            teams_listener: None,
             // The default node, as a single-node deployment runs. It has decided nothing about its trunks
             // until a test beats for it (`beat_for_trunks`), exactly as the binary has not before its
             // first beat.
@@ -197,6 +198,7 @@ impl App {
                 server_ca: server_ca.map(std::path::PathBuf::from),
                 ..siphon_pbx_core::config::TeamsConfig::default()
             }),
+            teams_listener: Some(Arc::from("192.0.2.30:5068")),
             ..self.state.clone()
         };
         Self {
@@ -7863,6 +7865,46 @@ fn error_code(reply: &Reply) -> &str {
     reply.body["error"]["code"].as_str().unwrap_or_default()
 }
 
+/// The organisation's side of the same contract: a password sign-in with no authenticator app is a session
+/// whose answer has no top-level `second_factor` (the standing is inside `user`), so the console lands in the
+/// app; with one on, the answer is a pending sign-in and no session.
+#[tokio::test]
+async fn an_organisation_users_password_sign_in_opens_a_session_and_a_factor_asks_for_a_code() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, mut office) = onboard(&test).await;
+    let credentials = json!({ "email": "admin@example.com", "password": PASSWORD });
+
+    let mut laptop = operator.at("office.test");
+    let signed_in = laptop
+        .json("POST", "/api/v1/session", credentials.clone())
+        .await;
+    assert_eq!(signed_in.status, StatusCode::OK, "{}", signed_in.body);
+    assert!(signed_in.set_cookie.is_some(), "a session starts");
+    assert_eq!(signed_in.body["user"]["email"], "admin@example.com");
+    assert!(
+        signed_in.body.get("second_factor").is_none()
+            && signed_in.body["user"]["second_factor"].is_object(),
+        "a session answer carries the standing inside the user, never a pending sign-in: {}",
+        signed_in.body
+    );
+    // What the console makes next, with the cookie the sign-in set.
+    for path in ["/api/v1/session", "/api/v1/extensions"] {
+        let next = laptop.get(path).await;
+        assert_eq!(next.status, StatusCode::OK, "{path}: {}", next.body);
+    }
+
+    // Control: with an authenticator on, the same password is a pending sign-in and no session.
+    turn_on(&mut office, "/api/v1/session").await;
+    let mut phone = operator.at("office.test");
+    let asked = phone.json("POST", "/api/v1/session", credentials).await;
+    pending_from(&asked);
+    assert_eq!(
+        phone.get("/api/v1/extensions").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn a_user_signs_in_in_two_steps_once_a_second_factor_is_on() {
     let test = TestDatabase::migrated().await.expect("test database");
@@ -8147,6 +8189,51 @@ async fn a_user_signs_in_in_two_steps_once_a_second_factor_is_on() {
             !everything.contains(code.as_str()) && !everything.contains(&code.replace('-', ""))
         );
     }
+    test.finish().await.expect("cleanup");
+}
+
+/// What the console reads a password sign-in's answer by: a session answer names who signed in and carries
+/// `second_factor` as the session's standing, with no `pending` in it; only a right password for an account
+/// with a factor on carries a `pending` there. The console treated any `second_factor` as a request for a
+/// code, so a password sign-in that opened a session left it on the form.
+#[tokio::test]
+async fn a_password_sign_in_answers_with_a_session_the_next_requests_use_and_a_factor_with_a_pending_one()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    let credentials = json!({ "email": "operator@example.com", "password": PASSWORD });
+
+    let mut laptop = operator.at("pbx.test");
+    let signed_in = laptop
+        .json("POST", "/api/v1/operator/session", credentials.clone())
+        .await;
+    assert_eq!(signed_in.status, StatusCode::OK, "{}", signed_in.body);
+    assert!(signed_in.set_cookie.is_some(), "a session starts");
+    assert_eq!(signed_in.body["operator"]["email"], "operator@example.com");
+    assert!(
+        signed_in.body["second_factor"].is_object()
+            && signed_in.body["second_factor"].get("pending").is_none(),
+        "a session answer carries the standing, never a pending sign-in: {}",
+        signed_in.body
+    );
+    // What the console makes next, with the cookie the sign-in set.
+    for path in ["/api/v1/operator/session", "/api/v1/operator/organisations"] {
+        let next = laptop.get(path).await;
+        assert_eq!(next.status, StatusCode::OK, "{path}: {}", next.body);
+    }
+
+    // With an authenticator on, the same password is a pending sign-in and no session.
+    turn_on(&mut operator, "/api/v1/operator/session").await;
+    let mut phone = operator.at("pbx.test");
+    let asked = phone
+        .json("POST", "/api/v1/operator/session", credentials)
+        .await;
+    pending_from(&asked);
+    assert!(asked.body["second_factor"].get("standing").is_none());
+    assert_eq!(
+        phone.get("/api/v1/operator/organisations").await.status,
+        StatusCode::UNAUTHORIZED
+    );
     test.finish().await.expect("cleanup");
 }
 
@@ -9589,6 +9676,7 @@ async fn a_teams_sbc_serves_microsofts_proxies_as_a_probed_group_beside_the_trun
             "probe": true,
             "probe_interval_secs": 60,
             "probe_from_domain": "sbc.example.com",
+            "probe_listener": "192.0.2.30:5068",
             "enabled": true,
         })
     };
@@ -24033,6 +24121,7 @@ async fn an_administrator_binds_their_own_extensions_to_teams_users_once_connect
     let mut office_without = office.at("office.test");
     office_without.router = router(AppState {
         teams: Arc::default(),
+        teams_listener: None,
         ..office.state.clone()
     });
     office_without.cookie = office.cookie.clone();

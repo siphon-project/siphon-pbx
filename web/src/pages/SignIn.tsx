@@ -41,7 +41,7 @@ export function SignIn({
   oidcError?: string | null;
   /** The path on this site to go on to once signed in through the identity provider. */
   returnTo?: string;
-  /** Said above the form when the person was sent here because their session ended. */
+  /** Said above the form's fields when the person was sent here because their session ended. */
   notice?: string;
 }) {
   const offered = offers(methods ?? DEFAULT_METHODS);
@@ -131,6 +131,11 @@ export function SignIn({
                 : "Enter one of the recovery codes you kept. Each one works once."}
           </p>
         </div>
+        {notice && !pending && !error ? (
+          <div className="notice info">
+            <span>{notice}</span>
+          </div>
+        ) : null}
         {pending ? (
           <Field label={method === "code" ? "Code" : "Recovery code"}>
             <input
@@ -154,11 +159,6 @@ export function SignIn({
               <input className="input" type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} required />
             </Field>
           </>
-        ) : null}
-        {notice && !pending && !error ? (
-          <div className="notice">
-            <span>{notice}</span>
-          </div>
         ) : null}
         {error || (oidcError && !pending) ? (
           <div className="notice crit">
