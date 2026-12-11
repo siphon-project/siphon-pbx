@@ -169,7 +169,8 @@ export type Block =
       invalid_prompt: string | null;
       options: IvrOption[];
     }
-  // `bot` is the id of one of the organisation's bots, and null is a version that does not say which.
+  // `bot` is the id of one of the organisation's bots, or the reserved value `operator` for the bot the
+  // deployment's operator provides, and null is a version that does not say which.
   // It is always written out, never left off: that is what tells a block saying "none" from one written
   // before a flow could say. Null goes to the organisation's bot while it has exactly one, and to none
   // once it has several, which the validator refuses at publish and the executor sends out `unavailable`.

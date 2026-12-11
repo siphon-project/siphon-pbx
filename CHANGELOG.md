@@ -20,6 +20,13 @@ All notable changes to siphon-pbx are documented here. The format follows
   that accepts calls only from the address that registered the account answered 403 on the node that did not
   register the trunk. The leg now goes to the owning node over the signed hop, as a flow's call out through such a
   trunk already did once `outbound_via_owner` was set, which is now the default (#538).
+### Added
+
+- **A voice block can name the operator's bot.** The reserved value `operator` in a voice, spoken menu or prepare
+  bot block's bot field hands the call to the deployment's bot whatever bots the organisation has of its own, so an
+  organisation that adds a bot for the calls it places (`destination.voice_bot`) keeps its inbound flows on the
+  operator's. Publishing a flow naming it is refused while the deployment has no bot, and a call that meets that
+  later takes the block's unavailable output. The flow editor's bot picker offers it, and the flow schema lists it.
 
 ## [1.0.11] - 2026-12-10
 

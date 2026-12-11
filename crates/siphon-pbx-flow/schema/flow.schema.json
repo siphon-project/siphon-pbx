@@ -382,7 +382,7 @@
         "type": { "const": "voice_bot" },
         "bot": {
           "oneOf": [{ "$ref": "#/$defs/Id" }, { "type": "null" }],
-          "description": "Which of the organisation's voice bots takes the call. Omitted or null resolves to the organisation's bot while it has exactly one, which is what keeps a version published before this field could be written working; with several bots it resolves to none and the call takes the unavailable port, so name one."
+          "description": "Which of the organisation's voice bots takes the call. Omitted or null resolves to the organisation's bot while it has exactly one, which is what keeps a version published before this field could be written working; with several bots it resolves to none and the call takes the unavailable port, so name one. The reserved value \"operator\" is the bot the deployment's operator provides, whatever bots the organisation has; it is refused at publish while the operator provides none."
         },
         "instructions": {
           "type": "string",
@@ -412,7 +412,7 @@
         "type": { "const": "prepare_voice_bot" },
         "bot": {
           "oneOf": [{ "$ref": "#/$defs/Id" }, { "type": "null" }],
-          "description": "Which of the organisation's voice bots is prepared. Omitted or null resolves exactly as a voice bot block's does: to the organisation's bot while it has exactly one, otherwise to none and the call takes unavailable, so name one."
+          "description": "Which of the organisation's voice bots is prepared. Omitted or null resolves exactly as a voice bot block's does: to the organisation's bot while it has exactly one, otherwise to none and the call takes unavailable, so name one. The reserved value \"operator\" is the bot the deployment's operator provides, whatever bots the organisation has."
         },
         "max_wait_secs": {
           "type": "integer",
@@ -432,7 +432,7 @@
         "type": { "const": "voice_menu" },
         "bot": {
           "oneOf": [{ "$ref": "#/$defs/Id" }, { "type": "null" }],
-          "description": "Which of the organisation's voice bots takes the call. Omitted or null resolves to the organisation's bot while it has exactly one, which is what keeps a version published before this field could be written working; with several bots it resolves to none and the call takes the unavailable port, so name one."
+          "description": "Which of the organisation's voice bots takes the call. Omitted or null resolves to the organisation's bot while it has exactly one, which is what keeps a version published before this field could be written working; with several bots it resolves to none and the call takes the unavailable port, so name one. The reserved value \"operator\" is the bot the deployment's operator provides, whatever bots the organisation has; it is refused at publish while the operator provides none."
         },
         "instructions": {
           "type": "string",

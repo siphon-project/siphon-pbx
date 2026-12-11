@@ -41,7 +41,7 @@ import { directionOfEdited, flowChoices, flowTarget } from "../goToFlow";
 import { Link } from "../router";
 import { offers } from "../nav";
 import { holds, missing, useAccess } from "../sections";
-import { noBotNamedLabel } from "../voiceBot";
+import { OPERATOR_VOICE_BOT, noBotNamedLabel, operatorBotLabel } from "../voiceBot";
 import { providedEndpointLabel } from "../announcementEndpoint";
 import { type OpenedResource, type ResourceField, resourceKind, sectionOf } from "./drawer";
 import { ResourceDrawer } from "./ResourceDrawer";
@@ -170,14 +170,18 @@ function VoiceBotPicker({
   onChange,
 }: {
   bots: VoiceBot[];
-  /** The bot the operator provides, by name, or null. Never an option of its own: a block cannot name it,
-   *  and reaches it only by naming none while the organisation has no bot. */
+  /** The bot the operator provides, by name, or null. An option of its own (the reserved `operator` value)
+   *  whenever there is one, so a block can name it beside the organisation's own bots; with none provided
+   *  the option is not offered. */
   provided: string | null;
   value: string | null;
   onChange: (bot: string | null) => void;
 }) {
   const select = useId();
-  const known = value === null || bots.some((bot) => bot.id === value);
+  const known =
+    value === null ||
+    bots.some((bot) => bot.id === value) ||
+    (value === OPERATOR_VOICE_BOT && provided !== null);
   return (
     <div className="field">
       <label className="label" htmlFor={select}>
@@ -196,7 +200,18 @@ function VoiceBotPicker({
               {bot.name}
             </option>
           ))}
-          {known ? null : <option value={value ?? ""}>a bot this organisation no longer has</option>}
+          {provided !== null ? (
+            <option key={OPERATOR_VOICE_BOT} value={OPERATOR_VOICE_BOT}>
+              {operatorBotLabel(provided)}
+            </option>
+          ) : null}
+          {known ? null : (
+            <option value={value ?? ""}>
+              {value === OPERATOR_VOICE_BOT
+                ? "the operator's bot, which the operator no longer provides"
+                : "a bot this organisation no longer has"}
+            </option>
+          )}
         </select>
       ) : null}
       {bots.length || provided !== null ? null : <Missing what="voice bots" to="/voice-bots" />}

@@ -64,6 +64,9 @@ fn samples() -> Vec<Value> {
         json!({ "type": "voice_bot", "instructions": "Answer questions about opening hours.",
                 "max_secs": 300, "destinations": ["support", "sales"] }),
         json!({ "type": "prepare_voice_bot", "bot": "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b", "max_wait_secs": 10 }),
+        // The reserved value for the operator's bot is a bot field the schema and the model both accept.
+        json!({ "type": "voice_bot", "bot": "operator", "instructions": "Answer questions.", "max_secs": 120 }),
+        json!({ "type": "prepare_voice_bot", "bot": "operator", "max_wait_secs": 10 }),
         // No `bot` and no wait: both fall back, the bot to the organisation's only one and the wait to ten.
         json!({ "type": "prepare_voice_bot" }),
         json!({ "type": "voice_menu", "instructions": "Ask what the caller is calling about.",
