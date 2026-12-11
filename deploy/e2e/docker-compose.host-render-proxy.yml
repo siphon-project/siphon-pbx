@@ -1,0 +1,9 @@
+# The proxy half of docker-compose.host-render.yml: Caddy's upstream moves to the port the hop binds, as
+# docker-compose.tls-host.yml does. Its own file because a layer that names `caddy` defines it, and without
+# the TLS layer that service has no image (the way docker-compose.tls-host.yml is kept apart from the host
+# layer). Name it after docker-compose.tls.yml.
+
+services:
+  caddy:
+    environment:
+      SIPHON_PBX_SIP_TLS_UPSTREAM_PORT: "5062"
