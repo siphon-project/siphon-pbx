@@ -647,7 +647,11 @@ dtmf_capture_start() {
     [ -n "$stack_pid" ] && [ "$stack_pid" != 0 ] || fail "the stack's namespace has no process to enter"
     in_stack=(sudo -n nsenter --target "$stack_pid" --net)
   fi
-  "${in_stack[@]}" tshark -i any -f "udp port $3 or udp port $4" -w "$1" -q 2>"$2" &
+  # tshark writes the capture to its standard output and this shell (the runner's own user) writes the file:
+  # a capture tshark and dumpcap write themselves, as root, came out missing on the CI runners, with tshark
+  # reporting it was capturing, so the file is opened here rather than by the confined capture tool.
+  dtmf_capture_filter="udp port $3 or udp port $4"
+  "${in_stack[@]}" tshark -i any -f "$dtmf_capture_filter" -w - -q >"$1" 2>"$2" &
   dtmf_capture_job=$!
   for _ in $(seq 40); do
     if [ "$(grep -c -F "Capturing on" "$2" || true)" -ge 1 ]; then
@@ -665,9 +669,13 @@ dtmf_capture_start() {
 # whatever the call did.
 dtmf_capture_stop() {
   sleep 1
-  sudo -n pkill -INT -f -- "-w $1" || true
+  # The bracket keeps the pattern from matching the command line of this very sudo and pkill.
+  sudo -n pkill -INT -f -- "[${dtmf_capture_filter:0:1}]${dtmf_capture_filter:1}" || true
   wait "$dtmf_capture_job" || true
-  sudo -n chmod a+r "$1"
+  if [ ! -s "$1" ]; then
+    tail -n 20 "$2" >&2 || true
+    fail "the capture inside the stack's namespace wrote nothing to $1"
+  fi
 }
 # dtmf_events_assert <pcap> <caller port> <far port> <the far party's name>: what Wireshark read at each end.
 # The positive controls come first, and are printed beside the verdict: a capture with no audio at all, or no
