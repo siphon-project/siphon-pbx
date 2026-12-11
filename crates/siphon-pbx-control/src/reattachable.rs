@@ -9,7 +9,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use crate::control::{
     BotLeg, CallControl, CallerOrigin, ImsLeg, OutboundLeg, PresentedCaller, RecordingFuture,
-    RecordingKind, RingTarget, TeamsCaller, VerbFuture, WhenAnswered,
+    RecordingKind, RingTarget, SourcePlacement, TeamsCaller, VerbFuture, WhenAnswered,
 };
 
 /// A [`CallControl`] whose handle on the call can be replaced.
@@ -57,6 +57,29 @@ impl CallControl for Reattachable {
         let handle = self.handle();
         let recording_id = recording_id.to_owned();
         Box::pin(async move { handle.record_stop(&recording_id).await })
+    }
+    fn record_add_source(
+        &self,
+        recording_id: &str,
+        source_channel: &str,
+        placement: SourcePlacement,
+    ) -> VerbFuture<'_> {
+        let handle = self.handle();
+        let (recording_id, source_channel) = (recording_id.to_owned(), source_channel.to_owned());
+        Box::pin(async move {
+            handle
+                .record_add_source(&recording_id, &source_channel, placement)
+                .await
+        })
+    }
+    fn record_remove_source(&self, recording_id: &str, source_channel: &str) -> VerbFuture<'_> {
+        let handle = self.handle();
+        let (recording_id, source_channel) = (recording_id.to_owned(), source_channel.to_owned());
+        Box::pin(async move {
+            handle
+                .record_remove_source(&recording_id, &source_channel)
+                .await
+        })
     }
     fn answer_anchored(&self, caller: CallerOrigin) -> VerbFuture<'_> {
         let handle = self.handle();
@@ -266,6 +289,8 @@ mod tests {
         unused! {
             bridge(with: String) -> VerbFuture<'_>;
             record_stop(recording_id: &str) -> VerbFuture<'_>;
+            record_add_source(recording_id: &str, source_channel: &str, placement: SourcePlacement) -> VerbFuture<'_>;
+            record_remove_source(recording_id: &str, source_channel: &str) -> VerbFuture<'_>;
             answer_anchored(caller: CallerOrigin) -> VerbFuture<'_>;
             ring() -> VerbFuture<'_>;
             call_is_being_forwarded() -> VerbFuture<'_>;

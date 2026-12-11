@@ -1836,6 +1836,21 @@ only while the call is at the voice block the session was opened for.
      the bot on **the session it already has** (`ReattachVoiceBot`, the same address, so the bot that asked
      carries on), and only then answers the bot. A bot whose pipeline ends with its socket must keep its
      transfer request open across the hold: it is answered on the HTTP request, not on the socket.
+  - **The recording of a warm-transferred call.** When the destination answers the consult and the caller's
+    recording is open and the bot has not stopped it, the consult's leg is summed into that recording
+    (`record_add_source`, siphon-sip 1.24.0, siphon-rtp 1.4.0): the caller stays on the left, the destination
+    and the bot speaking to it are both on the right, and `owner_egress: mute` records silence in place of the
+    hold audio the caller is sent meanwhile (the caller still hears it). It needs the recording to keep what
+    the call is sent on a channel of its own, which a call's recording does (`ogg_opus`, `direction: both`,
+    stereo). The consult is one part of the recording, true to the clock, declined and failed consults
+    included. It is taken off (`record_remove_source`) before the bridge, because the bridge gives the caller
+    a fresh engine session (the part ends there and the next starts on `ChannelBridged`), and when a consult
+    that was answered ends without being bridged (declined, the bot ending, the caller hanging up). A
+    destination that hangs up first is taken off by the engine (`RecordingSourceRemoved`, `source_ended`), and
+    a recording that ends on its own (its maximum length) drops its sources without an event, so nothing waits
+    for one. A call that is not recorded, or whose recording the bot stopped, adds nothing. An engine without
+    `record_live_sources`, or a refused verb, is an `error!` carrying the call's context and the call goes
+    on with the consult out of the recording.
   - **Bounded by one timer**, the ring time plus `CONSULT_MS` (60 s) from the moment the consult is placed.
     Its firing hangs the consult up and gives the caller back, so a caller is never left on hold with nothing
     driving the call. A caller who hangs up mid-consult has the consult hung up and the bot answered `failed`.

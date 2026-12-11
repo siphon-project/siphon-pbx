@@ -408,6 +408,14 @@ the destination's side) is detached at the same moment and its socket ends in th
 the caller's session token stays valid only until the call hangs up, and only for stopping the call's
 recording; every other route on it answers `404`.
 
+**The recording of a warm-transferred call** is one part: when the destination answers the consult and the call
+is being recorded (and the bot has not stopped the recording), the consult is mixed into the caller's recording.
+The caller is on the left channel, the destination and your consult bot on the right, and the hold audio the
+caller hears meanwhile is left out of the file. The consult is taken out again before the caller is bridged
+to the destination, so after a `completed` the recording carries on as the next part, as for any bridged call.
+It needs siphon-sip 1.24.0 on siphon-rtp 1.4.0 or later; on an older engine the call goes on exactly as before and
+the consult is not in the recording.
+
 **If the bot's own connection fails during the consult** (the bot closes it, or it breaks, before the PBX has
 detached it), the PBX notes that the bot went away and lets the transfer finish. A destination that takes the
 call is still put through. One that does not has nobody to give the caller back to, so no new socket is

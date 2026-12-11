@@ -657,6 +657,17 @@ impl CallControl for FakeControl {
     fn record_stop(&self, _recording_id: &str) -> VerbFuture<'_> {
         self.other("record_stop")
     }
+    fn record_add_source(
+        &self,
+        _recording_id: &str,
+        _source_channel: &str,
+        _placement: crate::control::SourcePlacement,
+    ) -> VerbFuture<'_> {
+        self.other("record_add_source")
+    }
+    fn record_remove_source(&self, _recording_id: &str, _source_channel: &str) -> VerbFuture<'_> {
+        self.other("record_remove_source")
+    }
     fn answer_anchored(&self, _caller: CallerOrigin) -> VerbFuture<'_> {
         self.other("answer_anchored")
     }
