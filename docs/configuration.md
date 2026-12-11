@@ -154,6 +154,19 @@ the TLS proxy layer's. A reference an organisation cannot carry (printable ASCII
 Blank counts as unset, and unset leaves every host deciding its site as before.
 - Default: unset. Layers: base. Read by: siphon-pbx. On change: siphon-pbx restarts.
 
+### `SIPHON_PBX_FRAME_ANCESTORS`
+The origins whose pages may show the web interface in a frame, comma-separated (YAML: `frame_ancestors`, a list),
+for a deployment embedded in another product's interface. Each entry is one exact origin, `https://host[:port]` or
+`http://host[:port]`, kept in the form a browser reports it: lower case, no default port, no trailing slash. Set,
+every response's content security policy says `frame-ancestors` with those origins, and `X-Frame-Options` is left
+out, since it cannot name an origin. Unset, every response keeps `X-Frame-Options: DENY` and `frame-ancestors
+'none'`, so no page may frame the interface.
+
+Refused at start, naming the variable: an entry with a wildcard, a path, query or fragment, a user, a port outside 1
+to 65535, a scheme other than `https` or `http`, or a host that is not a DNS name (international names in their
+`xn--` form) or a bracketed IPv6 address. Blank counts as unset.
+- Default: unset. Layers: base. Read by: siphon-pbx. On change: siphon-pbx restarts.
+
 ### `SIPHON_PBX_ORIGINATE_CONCURRENT_CALLS`
 How many calls placed through the API one organisation may have up at once. At least 1.
 - Default: `5`. Layers: none. Read by: siphon-pbx. On change: siphon-pbx restarts.

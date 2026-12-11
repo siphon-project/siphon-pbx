@@ -339,6 +339,12 @@ pub struct Config {
     /// an organisation to have hostnames of its own: Teams and the TLS proxy's settings.
     #[serde(default)]
     pub single_organisation: Option<String>,
+    /// The origins allowed to frame the web interface (`SIPHON_PBX_FRAME_ANCESTORS`), each one exact
+    /// `scheme://host[:port]`; see `frame_ancestors`. Set, the content security policy's `frame-ancestors`
+    /// names them and `X-Frame-Options` is left out, since it cannot name an origin. Empty, as it is by
+    /// default, no page may frame the interface.
+    #[serde(default)]
+    pub frame_ancestors: Vec<String>,
     /// The XCAP server for an IMS line's supplementary services (TS 24.623); see [`XcapConfig`]. Unset, as it
     /// is by default, nothing is served.
     #[serde(default)]
@@ -1195,6 +1201,7 @@ impl Default for Config {
             identity_providers: IdentityProvidersConfig::default(),
             trusted_proxies: default_trusted_proxies(),
             single_organisation: None,
+            frame_ancestors: Vec::new(),
             xcap: XcapConfig::default(),
         }
     }
@@ -1366,6 +1373,9 @@ pub mod environment {
     /// The external reference of the one organisation this deployment serves. Blank is unset. See
     /// `Config::single_organisation`.
     pub const SINGLE_ORGANISATION: &str = "SIPHON_PBX_SINGLE_ORGANISATION";
+    /// Comma-separated origins allowed to frame the web interface. Blank is unset. See
+    /// `Config::frame_ancestors`.
+    pub const FRAME_ANCESTORS: &str = "SIPHON_PBX_FRAME_ANCESTORS";
 }
 
 /// The non-blank entries of a comma-separated list, or `None` when there are none, so an unset compose
@@ -1713,6 +1723,12 @@ impl Config {
         {
             config.single_organisation = Some(reference);
         }
+        if let Some(origins) = lookup(environment::FRAME_ANCESTORS)
+            .as_deref()
+            .and_then(listed)
+        {
+            config.frame_ancestors = origins;
+        }
         config.control = control_from(
             config.control.take(),
             lookup(environment::CONTROL_URL),
@@ -1809,6 +1825,9 @@ impl Config {
         self.teams.check()?;
         self.xcap.check()?;
         self.check_single_organisation()?;
+        // Refused rather than dropped: a typo dropped would leave the embedding page showing a refused frame,
+        // which reads as the embedding being broken rather than as the setting being wrong.
+        self.frame_ancestors()?;
         self.redis.check()?;
         self.turn.check()?;
         // Refused rather than dropped, like a trusted source: a public range named by mistake must stop
@@ -2073,6 +2092,16 @@ impl Config {
                     crate::error::Error::Invalid(reason) => reason,
                     other => other.to_string(),
                 },
+            }
+        })
+    }
+
+    /// The origins allowed to frame the web interface, each in the form a browser reports it, or none.
+    pub fn frame_ancestors(&self) -> Result<Vec<String>, ConfigError> {
+        crate::frame_ancestors::parse(&self.frame_ancestors).map_err(|reason| {
+            ConfigError::Environment {
+                variable: environment::FRAME_ANCESTORS,
+                reason,
             }
         })
     }
@@ -3507,6 +3536,52 @@ mod tests {
         )
         .expect("named");
         assert_eq!(named.single_organisation.as_deref(), Some("install-0042"));
+    }
+
+    #[test]
+    fn frame_ancestors_are_none_unless_named_and_are_read_from_the_file_or_the_environment() {
+        let unset = Config::load(None, environment(&[])).expect("defaults");
+        assert_eq!(unset.frame_ancestors().expect("none"), Vec::<String>::new());
+        // Compose passes an unset variable through as an empty string.
+        let blank = Config::load(None, environment(&[(environment::FRAME_ANCESTORS, " , ")]))
+            .expect("blank");
+        assert_eq!(blank.frame_ancestors().expect("none"), Vec::<String>::new());
+        let named = Config::load(
+            None,
+            environment(&[(
+                environment::FRAME_ANCESTORS,
+                "https://Console.example.com/, https://cloud.example.com:8443",
+            )]),
+        )
+        .expect("named");
+        assert_eq!(
+            named.frame_ancestors().expect("parses"),
+            vec![
+                "https://console.example.com".to_owned(),
+                "https://cloud.example.com:8443".to_owned(),
+            ]
+        );
+        let from_file: Config =
+            from_yaml("frame_ancestors: [\"https://console.example.com\"]\n").expect("parses");
+        assert_eq!(
+            from_file.frame_ancestors().expect("parses"),
+            vec!["https://console.example.com".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_frame_ancestor_that_is_not_an_origin_stops_the_start_naming_its_variable() {
+        let message = Config::load(
+            None,
+            environment(&[(
+                environment::FRAME_ANCESTORS,
+                "https://console.example.com, https://*.example.com",
+            )]),
+        )
+        .expect_err("refused")
+        .to_string();
+        assert!(message.contains(environment::FRAME_ANCESTORS), "{message}");
+        assert!(message.contains("https://*.example.com"), "{message}");
     }
 
     #[test]

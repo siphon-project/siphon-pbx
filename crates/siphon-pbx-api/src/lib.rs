@@ -37,7 +37,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use axum::Router;
-use axum::extract::{DefaultBodyLimit, Request};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -261,6 +261,9 @@ pub struct AppState {
     /// every request is that organisation's whatever its host, and what needs hostnames is not served (see
     /// `single_organisation`). `None`, as it is by default, hosts decide the site.
     pub single_organisation: Option<Arc<str>>,
+    /// The origins allowed to frame the web interface, each in the form a browser reports it
+    /// (`siphon_pbx_core::frame_ancestors`). Empty, as it is by default, no page may frame it.
+    pub frame_ancestors: Arc<[String]>,
 }
 
 /// The voice session routes a bot fetches its brief from and reports to. See the comment where
@@ -315,7 +318,11 @@ pub fn cluster_router(state: AppState) -> Router {
     voice_router()
         .merge(cluster_calls_router())
         .fallback(|| async { StatusCode::NOT_FOUND })
-        .layer(middleware::from_fn(security_headers))
+        // Nothing here is a page, so nothing here may be framed, whoever may frame the interface.
+        .layer(middleware::from_fn_with_state(
+            ResponseHeaders::for_frame_ancestors(&[]),
+            security_headers,
+        ))
         .layer(middleware::from_fn(log_request))
         .with_state(state)
 }
@@ -1659,7 +1666,10 @@ pub fn router(state: AppState) -> Router {
         .route("/internal", any(internal_not_here))
         .route("/internal/{*rest}", any(internal_not_here));
     top.fallback(ui::serve)
-        .layer(middleware::from_fn(security_headers))
+        .layer(middleware::from_fn_with_state(
+            ResponseHeaders::for_frame_ancestors(&state.frame_ancestors),
+            security_headers,
+        ))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             metrics::count_request,
@@ -1706,26 +1716,84 @@ async fn require_requested_with(request: Request, next: Next) -> Response {
     }
 }
 
-/// Headers every response carries: no sniffing, no framing, and a content security policy that
-/// allows only this origin (inline styles excepted: the flow canvas positions blocks with them).
-async fn security_headers(request: Request, next: Next) -> Response {
+/// The content security policy every response carries unless it sets its own, with no framing. It allows
+/// only this origin (inline styles excepted: the flow canvas positions blocks with them).
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self'; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+
+/// What `security_headers` writes on every response, worked out once when the router is built.
+#[derive(Clone)]
+struct ResponseHeaders {
+    content_security_policy: HeaderValue,
+    /// `DENY` unless an origin may frame the interface. `X-Frame-Options` cannot name an origin, so where
+    /// one may, it is left out and the policy's `frame-ancestors` alone decides.
+    frame_options: Option<HeaderValue>,
+}
+
+impl ResponseHeaders {
+    /// The headers for a deployment that lets `origins` frame the interface; none, no page may.
+    fn for_frame_ancestors(origins: &[String]) -> Self {
+        let deny = Self {
+            content_security_policy: HeaderValue::from_static(CONTENT_SECURITY_POLICY),
+            frame_options: Some(HeaderValue::from_static("DENY")),
+        };
+        if origins.is_empty() {
+            return deny;
+        }
+        let policy = CONTENT_SECURITY_POLICY.replace(
+            "frame-ancestors 'none'",
+            &format!("frame-ancestors {}", origins.join(" ")),
+        );
+        match HeaderValue::from_str(&policy) {
+            Ok(content_security_policy) => Self {
+                content_security_policy,
+                frame_options: None,
+            },
+            // The configuration only lets through origins that fit in a header, so this is a state built
+            // some other way. Framing is then refused, the direction that exposes nothing.
+            Err(error) => {
+                tracing::error!(
+                    %error,
+                    ?origins,
+                    "the frame ancestors do not fit in a header; no page may frame the interface"
+                );
+                deny
+            }
+        }
+    }
+
+    fn apply(&self, headers: &mut axum::http::HeaderMap) {
+        headers.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        match &self.frame_options {
+            Some(value) => {
+                headers.insert(header::X_FRAME_OPTIONS, value.clone());
+            }
+            None => {
+                headers.remove(header::X_FRAME_OPTIONS);
+            }
+        }
+        headers.insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("same-origin"),
+        );
+        // A response that set its own policy keeps it: the brand mark's is stricter than this one.
+        headers
+            .entry(header::CONTENT_SECURITY_POLICY)
+            .or_insert_with(|| self.content_security_policy.clone());
+    }
+}
+
+/// Headers every response carries: no sniffing, framing only by the allowed origins, and the content
+/// security policy (`ResponseHeaders`).
+async fn security_headers(
+    State(policy): State<ResponseHeaders>,
+    request: Request,
+    next: Next,
+) -> Response {
     let mut response = next.run(request).await;
-    let headers = response.headers_mut();
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    headers.insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("same-origin"),
-    );
-    // A response that set its own policy keeps it: the brand mark's is stricter than this one.
-    headers
-        .entry(header::CONTENT_SECURITY_POLICY)
-        .or_insert(HeaderValue::from_static(
-            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self'; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
-        ));
+    policy.apply(response.headers_mut());
     response
 }
 
@@ -1747,6 +1815,77 @@ async fn log_request(request: Request, next: Next) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn with_no_frame_ancestors_no_page_may_frame_the_interface() {
+        let mut headers = axum::http::HeaderMap::new();
+        ResponseHeaders::for_frame_ancestors(&[]).apply(&mut headers);
+        assert_eq!(headers[header::X_FRAME_OPTIONS], "DENY");
+        assert_eq!(
+            headers[header::CONTENT_SECURITY_POLICY],
+            CONTENT_SECURITY_POLICY
+        );
+        assert!(CONTENT_SECURITY_POLICY.contains("frame-ancestors 'none';"));
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    }
+
+    #[test]
+    fn named_frame_ancestors_are_the_policys_and_x_frame_options_is_left_out() {
+        let origins = [
+            "https://console.example.com".to_owned(),
+            "https://cloud.example.com:8443".to_owned(),
+        ];
+        let mut headers = axum::http::HeaderMap::new();
+        // A response that came back with one still loses it: it cannot name the origins.
+        headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+        ResponseHeaders::for_frame_ancestors(&origins).apply(&mut headers);
+        assert!(!headers.contains_key(header::X_FRAME_OPTIONS));
+        let policy = headers[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .expect("ascii");
+        assert!(
+            policy.contains(
+                "; frame-ancestors https://console.example.com https://cloud.example.com:8443;"
+            ),
+            "{policy}"
+        );
+        // The rest of the policy is unchanged.
+        assert_eq!(
+            policy.replace(
+                "frame-ancestors https://console.example.com https://cloud.example.com:8443",
+                "frame-ancestors 'none'"
+            ),
+            CONTENT_SECURITY_POLICY
+        );
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    }
+
+    #[test]
+    fn a_response_with_its_own_policy_keeps_it_when_framing_is_allowed() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("default-src 'none'; sandbox"),
+        );
+        ResponseHeaders::for_frame_ancestors(&["https://console.example.com".to_owned()])
+            .apply(&mut headers);
+        assert_eq!(
+            headers[header::CONTENT_SECURITY_POLICY],
+            "default-src 'none'; sandbox"
+        );
+    }
+
+    #[test]
+    fn frame_ancestors_that_cannot_be_a_header_refuse_framing_rather_than_break_the_header() {
+        let mut headers = axum::http::HeaderMap::new();
+        ResponseHeaders::for_frame_ancestors(&["https://console.example.com\n".to_owned()])
+            .apply(&mut headers);
+        assert_eq!(headers[header::X_FRAME_OPTIONS], "DENY");
+        assert_eq!(
+            headers[header::CONTENT_SECURITY_POLICY],
+            CONTENT_SECURITY_POLICY
+        );
+    }
 
     #[test]
     fn the_setup_gate_accepts_only_its_code_and_only_while_open() {

@@ -8,6 +8,12 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **The web interface can be framed by named origins.** `SIPHON_PBX_FRAME_ANCESTORS` (YAML `frame_ancestors`) takes a
+  comma-separated list of exact origins. Set, every response's content security policy names them in
+  `frame-ancestors` and `X-Frame-Options` is left out, since it cannot name an origin. Unset, nothing changes:
+  `X-Frame-Options: DENY` and `frame-ancestors 'none'`. An entry that is not one exact origin (a wildcard, a path, a
+  user, a bad port or host) stops the start, naming the variable.
+
 - **A voice bot behind an internal load balancer can name its instance by IP address.** A bot has a new optional
   `instance_network`, a list of one to eight CIDRs (migration 0147, expanding), set wherever `instance_domain` is: the
   organisation's and the operator's bot routes, the operator's by-name route, `voice-bot.yaml` and the console. A
