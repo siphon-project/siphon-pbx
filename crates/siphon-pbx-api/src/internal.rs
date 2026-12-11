@@ -1168,6 +1168,35 @@ mod tests {
         assert!(json.get("probe_listener").is_none(), "{json}");
     }
 
+    /// A trunk over TLS gets no probe listener in any deployment, Teams or not, so siphon-sip's default TLS
+    /// identity is what it presents; the render side pins what that is
+    /// (`a_tls_trunk_takes_the_hop_as_its_identity_on_the_host_namespace_and_none_on_the_compose_network`).
+    #[test]
+    fn a_tls_trunk_row_carries_no_probe_listener_even_beside_the_teams_rows() {
+        let trunk = |transport| {
+            serde_json::to_value(trunk_gateway_row(trunks::OutboundTrunk {
+                id: siphon_pbx_core::TrunkId::new("00000000-0000-0000-0000-000000000001"),
+                tenant: siphon_pbx_core::TenantId::new("00000000-0000-0000-0000-000000000002"),
+                name: "carrier".to_owned(),
+                host: "carrier.example".to_owned(),
+                port: Some(5061),
+                transport,
+                username: None,
+                password: None,
+                proxy: None,
+            }))
+            .expect("a row serialises")
+        };
+        let tls = trunk(trunks::Transport::Tls);
+        assert_eq!(tls["transport"], "tls");
+        assert!(tls.get("probe_listener").is_none(), "{tls}");
+        // Positive control: the Teams rows, served beside it, do name one.
+        let teams =
+            serde_json::to_value(&teams_gateways(&teams_config(), Some("192.0.2.30:5068"))[0])
+                .expect("a row serialises");
+        assert_eq!(teams["probe_listener"], "192.0.2.30:5068");
+    }
+
     #[test]
     fn an_implicit_registration_set_splits_at_the_commas_between_identities_only() {
         assert_eq!(

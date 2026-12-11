@@ -1622,6 +1622,283 @@ mod tests {
         );
     }
 
+    /// One TLS listener as the rendered file writes it.
+    #[derive(Debug)]
+    struct RenderedTlsListener {
+        address: String,
+        advertise: Option<String>,
+    }
+
+    /// The `listen.tls` listeners of a rendered file, in file order. The rendered YAML is read line by line
+    /// because this crate has no YAML parser; the shape it relies on (a `tls:` key whose first item is
+    /// `- address:`, which no other `tls:` key in the file has) is itself asserted by the callers finding
+    /// listeners at all.
+    fn rendered_tls_listeners(text: &str) -> Vec<RenderedTlsListener> {
+        let lines: Vec<&str> = text.lines().collect();
+        let indent = |line: &str| line.len() - line.trim_start().len();
+        let value = |line: &str, key: &str| {
+            line.trim_start()
+                .trim_start_matches("- ")
+                .strip_prefix(key)
+                .map(|rest| rest.trim().trim_matches('"').trim_matches('\'').to_owned())
+        };
+        let mut listeners = Vec::new();
+        for (position, line) in lines.iter().enumerate() {
+            let opens_the_listener_list = line.trim() == "tls:"
+                && lines
+                    .get(position + 1)
+                    .is_some_and(|next| next.trim_start().starts_with("- address:"));
+            if !opens_the_listener_list {
+                continue;
+            }
+            let depth = indent(line);
+            for entry in &lines[position + 1..] {
+                // Items sit at the key's own indent (`  tls:` then `  - address:`), so the list ends at
+                // the first line at that indent or less that is not another item.
+                let ends_the_list = indent(entry) < depth
+                    || (indent(entry) == depth && !entry.trim_start().starts_with("- "));
+                if !entry.trim().is_empty() && ends_the_list {
+                    break;
+                }
+                if let Some(address) = value(entry, "address:") {
+                    listeners.push(RenderedTlsListener {
+                        address,
+                        advertise: None,
+                    });
+                } else if let Some(advertise) = value(entry, "advertise:")
+                    && let Some(last) = listeners.last_mut()
+                {
+                    last.advertise = Some(advertise);
+                }
+            }
+        }
+        listeners
+    }
+
+    /// A listener shape the render supports: where SIP binds, where the phones' re-encrypted hop binds, the
+    /// address phones reach the machine at, and the Teams port.
+    struct ListenerShape {
+        name: &'static str,
+        sip_bind: &'static str,
+        hop: &'static str,
+        advertised_address: &'static str,
+        teams_port: u16,
+        /// What the phones' hop advertises: `None` when it binds the public TLS port.
+        hop_advertise: Option<&'static str>,
+        /// The Teams listener's bound address, which is what the gateway rows must name.
+        teams_listen: &'static str,
+    }
+
+    fn listener_shapes() -> Vec<ListenerShape> {
+        vec![
+            ListenerShape {
+                name: "compose network, default bind",
+                sip_bind: "0.0.0.0",
+                hop: "0.0.0.0:5061",
+                advertised_address: "192.0.2.10",
+                teams_port: 5068,
+                hop_advertise: None,
+                teams_listen: "0.0.0.0:5068",
+            },
+            ListenerShape {
+                name: "compose network, non-default Teams port",
+                sip_bind: "0.0.0.0",
+                hop: "0.0.0.0:5061",
+                advertised_address: "192.0.2.10",
+                teams_port: 5071,
+                hop_advertise: None,
+                teams_listen: "0.0.0.0:5071",
+            },
+            ListenerShape {
+                name: "host namespace, hop on loopback, SIP bound to one address",
+                sip_bind: "192.0.2.30",
+                hop: "127.0.0.1:5062",
+                advertised_address: "192.0.2.10",
+                teams_port: 5068,
+                hop_advertise: Some("192.0.2.10:5061"),
+                teams_listen: "192.0.2.30:5068",
+            },
+            ListenerShape {
+                name: "host namespace, hop on the telephony address",
+                sip_bind: "198.51.100.5",
+                hop: "198.51.100.5:5062",
+                advertised_address: "198.51.100.5",
+                teams_port: 5068,
+                hop_advertise: Some("198.51.100.5:5061"),
+                teams_listen: "198.51.100.5:5068",
+            },
+            ListenerShape {
+                name: "host namespace, default SIP bind, non-default Teams port",
+                sip_bind: "0.0.0.0",
+                hop: "127.0.0.1:5062",
+                advertised_address: "192.0.2.10",
+                teams_port: 5070,
+                hop_advertise: Some("192.0.2.10:5061"),
+                teams_listen: "0.0.0.0:5070",
+            },
+            ListenerShape {
+                name: "host namespace, IPv6 hop and advertised address",
+                sip_bind: "2001:db8::30",
+                hop: "[::1]:5062",
+                advertised_address: "2001:db8::10",
+                teams_port: 5068,
+                hop_advertise: Some("[2001:db8::10]:5061"),
+                teams_listen: "[2001:db8::30]:5068",
+            },
+            ListenerShape {
+                name: "host namespace, hostname as the advertised address",
+                sip_bind: "192.0.2.30",
+                hop: "127.0.0.1:5062",
+                advertised_address: "pbx.example.com",
+                teams_port: 5068,
+                hop_advertise: Some("pbx.example.com:5061"),
+                teams_listen: "192.0.2.30:5068",
+            },
+        ]
+    }
+
+    /// The file a shape renders, with the Teams SBC `teams_sbc` builds for it (the very value `main`
+    /// serves as the probe listener), or without Teams.
+    fn render_shape(shape: &ListenerShape, as_teams_sbc: bool) -> (String, Option<TeamsSbc>) {
+        let namespace = Namespace::new(shape.sip_bind, "127.0.0.1");
+        let sbc = as_teams_sbc.then(|| {
+            teams_sbc(
+                &namespace,
+                &TeamsConfig {
+                    port: shape.teams_port,
+                    ..teams_config()
+                },
+            )
+            .expect("a Teams SBC")
+        });
+        let text = render(&Telephony {
+            advertised_address: shape.advertised_address.to_owned(),
+            local_domains: vec![shape.advertised_address.to_owned()],
+            sip_listen: namespace.sip_listen.clone(),
+            metrics_listen: namespace.metrics_listen.clone(),
+            tls_listen: shape.hop.to_owned(),
+            teams: sbc.clone(),
+            ..rendered_telephony()
+        })
+        .unwrap_or_else(|error| panic!("{}: render: {error}", shape.name));
+        (text, sbc)
+    }
+
+    /// For every listener shape the render supports, the address the gateway source serves as the probe
+    /// listener (`teams_sbc(..).listen`, which `main` hands the API) is the address of the listener the
+    /// written file advertises the SBC FQDN on, and no other listener.
+    #[test]
+    fn the_served_probe_listener_is_the_address_of_the_rendered_listener_that_advertises_the_sbc() {
+        for shape in listener_shapes() {
+            let (text, sbc) = render_shape(&shape, true);
+            let served = sbc.expect("a Teams SBC").listen;
+            assert_eq!(served, shape.teams_listen, "{}", shape.name);
+            let advertised = format!("sbc.example.com:{}", shape.teams_port);
+            let listeners = rendered_tls_listeners(&text);
+            let teams: Vec<_> = listeners
+                .iter()
+                .filter(|listener| listener.advertise.as_deref() == Some(advertised.as_str()))
+                .collect();
+            assert_eq!(teams.len(), 1, "{}: {listeners:?}\n{text}", shape.name);
+            assert_eq!(teams[0].address, served, "{}: {listeners:?}", shape.name);
+            // Positive control: the hop is a different listener with a different address, so the
+            // comparison above distinguishes the two.
+            assert_ne!(
+                listeners[0].address, served,
+                "{}: {listeners:?}",
+                shape.name
+            );
+        }
+    }
+
+    /// The PBX's half of the Teams identity: whatever the hop looks like (first in the file, with or
+    /// without an advertise), the Teams listener advertises `<fqdn>:<port>`, the served probe listener names
+    /// exactly it and never the hop, and it is a bound `ip:port` that is a TLS listener, not a hostname.
+    /// Which listener siphon-sip takes as its default TLS identity is upstream behaviour and is not asserted
+    /// here; only what the PBX controls is.
+    #[test]
+    fn the_teams_listener_advertises_the_sbc_and_the_probe_listener_names_it_whatever_the_hop_is() {
+        for shape in listener_shapes() {
+            let (text, sbc) = render_shape(&shape, true);
+            let served = sbc.expect("a Teams SBC").listen;
+            let listeners = rendered_tls_listeners(&text);
+            assert_eq!(listeners.len(), 2, "{}: {listeners:?}", shape.name);
+            // The phones' hop is first and is bound where the shape says, advertising what it should.
+            assert_eq!(listeners[0].address, shape.hop, "{}", shape.name);
+            assert_eq!(
+                listeners[0].advertise.as_deref(),
+                shape.hop_advertise,
+                "{}",
+                shape.name
+            );
+            assert_ne!(served, listeners[0].address, "{}", shape.name);
+            // The Teams listener is the one the probe listener names, and it advertises the SBC.
+            assert_eq!(listeners[1].address, served, "{}", shape.name);
+            assert_eq!(
+                listeners[1].advertise,
+                Some(format!("sbc.example.com:{}", shape.teams_port)),
+                "{}",
+                shape.name
+            );
+            // A bound address siphon-sip accepts as a listener: a socket address, not a name.
+            let bound: std::net::SocketAddr = served
+                .parse()
+                .unwrap_or_else(|error| panic!("{}: {served:?}: {error}", shape.name));
+            assert_eq!(bound.port(), shape.teams_port, "{}", shape.name);
+            // Positive control for "a socket address, not a name": a hostname is refused by the same parse.
+            assert!(
+                "sbc.example.com:5068"
+                    .parse::<std::net::SocketAddr>()
+                    .is_err()
+            );
+        }
+    }
+
+    /// A TLS trunk row carries no probe listener (see the API's `a_tls_trunk_row_carries_no_probe_listener`),
+    /// so a call out over TLS, and a trunk's TLS probe, take siphon-sip's default TLS identity: the first TLS
+    /// listener with an `advertise`. This pins what that is in the render, so a change to the hop that moves
+    /// it fails here and not on a carrier: on the host namespace it is the hop, advertising the advertised
+    /// address on the public TLS port, with or without Teams; on the compose network the hop advertises
+    /// nothing and nothing before the Teams listener does, so there is no explicit identity to take.
+    #[test]
+    fn a_tls_trunk_takes_the_hop_as_its_identity_on_the_host_namespace_and_none_on_the_compose_network()
+     {
+        for shape in listener_shapes() {
+            for as_teams_sbc in [false, true] {
+                let (text, _) = render_shape(&shape, as_teams_sbc);
+                let listeners = rendered_tls_listeners(&text);
+                let first_with_advertise = listeners
+                    .iter()
+                    .find(|listener| listener.advertise.is_some());
+                let context = format!("{} (teams: {as_teams_sbc}): {listeners:?}", shape.name);
+                match shape.hop_advertise {
+                    Some(advertised) => {
+                        let identity = first_with_advertise.unwrap_or_else(|| panic!("{context}"));
+                        assert_eq!(identity.address, shape.hop, "{context}");
+                        assert_eq!(identity.advertise.as_deref(), Some(advertised), "{context}");
+                    }
+                    None => {
+                        // Positive control: without Teams there is no advertise anywhere; with it the first
+                        // one is the Teams listener's, which is after the hop, so the hop is no identity.
+                        match (as_teams_sbc, first_with_advertise) {
+                            (false, found) => assert!(found.is_none(), "{context}"),
+                            (true, Some(found)) => {
+                                assert_eq!(
+                                    found.advertise,
+                                    Some(format!("sbc.example.com:{}", shape.teams_port)),
+                                    "{context}"
+                                );
+                                assert_eq!(found.address, shape.teams_listen, "{context}");
+                                assert_eq!(listeners[0].advertise, None, "{context}");
+                            }
+                            (true, None) => panic!("{context}"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// The authority Microsoft's certificates chain to reaches the rendered SBC as the path given, and an SBC
     /// that names none renders none.
     #[test]
