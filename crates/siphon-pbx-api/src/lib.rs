@@ -249,6 +249,11 @@ pub struct AppState {
     /// The deployment as a Microsoft Teams Direct Routing SBC, which is what makes the gateway route serve
     /// Microsoft's proxies as the `teams` group. Off unless an SBC FQDN is configured.
     pub teams: Arc<siphon_pbx_core::config::TeamsConfig>,
+    /// The address and port the Teams listener is bound at in the siphon-sip configuration this process
+    /// renders (`listen.tls[]`), exactly as written there: what Microsoft's probes must leave from. The
+    /// same value the rendered listener comes from, never rebuilt here. `None` when the deployment is not a
+    /// Teams SBC.
+    pub teams_listener: Option<Arc<str>>,
     /// The node this process runs as. `/internal/registrants` serves its siphon-sip the trunks this node
     /// owns and nothing else.
     pub node: siphon_pbx_core::instances::NodeId,

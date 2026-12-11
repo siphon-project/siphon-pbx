@@ -1587,6 +1587,41 @@ mod tests {
         assert_eq!(written, expected);
     }
 
+    /// The address the gateway source tells siphon-sip to probe Microsoft from is the one the rendered file
+    /// binds the Teams listener at: both come from `teams_sbc`, whatever the SIP bind address is.
+    #[test]
+    fn the_teams_listener_served_as_the_probe_listener_is_the_one_rendered() {
+        let scratch = Scratch::new("teams-probe").with_secrets();
+        let namespace = Namespace::new("192.0.2.30", "127.0.0.1");
+        init(
+            &scratch.secrets(),
+            &scratch.config(),
+            &namespace,
+            "192.0.2.10",
+            proxy_cidrs(),
+            Vec::new(),
+            None,
+            false,
+            None,
+            false,
+            &NodeId::default(),
+            &teams_config(),
+            None,
+            &RedisConfig::default(),
+            &LogShipping::default(),
+        )
+        .expect("init");
+        let listener = teams_sbc(&namespace, &teams_config())
+            .map(|sbc| sbc.listen)
+            .expect("a Teams SBC");
+        assert_eq!(listener, "192.0.2.30:5068");
+        let written = scratch.written();
+        assert!(
+            written.contains(&format!("address: {listener}")),
+            "{written}"
+        );
+    }
+
     /// The authority Microsoft's certificates chain to reaches the rendered SBC as the path given, and an SBC
     /// that names none renders none.
     #[test]

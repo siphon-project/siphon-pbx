@@ -9,6 +9,9 @@ Two roles, one per run:
           one JSON line per request it receives to --log, so the script asserts on what arrived on the wire.
           --busy NUMBER rings that Teams user and then answers 486, the user declining after being alerted;
           --refuse NUMBER answers 503 before ringing anyone, a proxy that reached nobody.
+          --sbc-fqdn NAME refuses (403, Reason cause 63) an OPTIONS whose Contact or top Via host is not
+          NAME, as Microsoft refuses a probe that does not name the SBC; each request's log line carries
+          the Via and the reason it was refused, if it was.
 
   call    A Teams user placing a call through Microsoft: a TLS connection to the SBC's Teams port with the
           organisation's derived-trunk FQDN as SNI, the server certificate verified against the test
@@ -57,6 +60,36 @@ def request_line(message):
     """`(method, request URI)` of a request, or None for a response."""
     match = re.match(r"([A-Z]+)\s+(\S+)\s+SIP/2\.0", message)
     return (match.group(1), match.group(2)) if match else None
+
+
+def via_host(value):
+    """The sent-by host of a Via header value (`SIP/2.0/TLS host:port;branch=...`), or None."""
+    if value is None:
+        return None
+    parts = value.split(None, 1)
+    if len(parts) != 2:
+        return None
+    sent_by = parts[1].split(";", 1)[0].strip()
+    if sent_by.startswith("["):
+        return sent_by[1:].split("]", 1)[0]
+    return sent_by.split(":", 1)[0]
+
+
+def probe_refusal(message, sbc_fqdn):
+    """Why Microsoft refuses an OPTIONS probe, or None when it takes it.
+
+    Microsoft's proxies check that an SBC's OPTIONS names the SBC's FQDN, the name its certificate covers,
+    in both the Contact and the top Via. A probe that advertises anything else (a bare IP address, the
+    listener the phones register on) is refused. The fake does the same, so a probe that leaves from the
+    wrong listener fails here the way it fails against Microsoft, not only on the connection's certificate.
+    """
+    contact = host_of(uri_of(header(message, "Contact")))
+    sent_by = via_host(header(message, "Via"))
+    if contact != sbc_fqdn:
+        return "Contact host %r is not the SBC FQDN %r" % (contact, sbc_fqdn)
+    if sent_by != sbc_fqdn:
+        return "Via sent-by host %r is not the SBC FQDN %r" % (sent_by, sbc_fqdn)
+    return None
 
 
 def uri_of(value):
@@ -285,6 +318,8 @@ def serve(arguments):
                 if line is None:
                     continue
                 method, uri = line
+                refusal = probe_refusal(message, arguments.sbc_fqdn) \
+                    if method == "OPTIONS" and arguments.sbc_fqdn else None
                 log({
                     "event": "request",
                     "method": method,
@@ -292,6 +327,8 @@ def serve(arguments):
                     "from": header(message, "From"),
                     "to": header(message, "To"),
                     "contact": header(message, "Contact"),
+                    "via": header(message, "Via"),
+                    "refused": refusal,
                     "p_asserted_identity": header(message, "P-Asserted-Identity"),
                     "client_certificate": subject.get("commonName"),
                     "peer": "%s:%d" % peer,
@@ -300,7 +337,12 @@ def serve(arguments):
                     # section 5) the answer the ACK carries to the offer this side made in its 200.
                     "sdp": media_of(body_of(message)) if method in ("INVITE", "ACK") else None,
                 })
-                if method == "OPTIONS":
+                if method == "OPTIONS" and refusal:
+                    # Microsoft's refusal of a probe that does not name the SBC: SIP cause 63 (Q.850 "service
+                    # or option not available"), a final response rather than silence.
+                    connection.send(response(message, "403 Forbidden",
+                                             ['Reason: Q.850;cause=63;text="%s"' % refusal]))
+                elif method == "OPTIONS":
                     connection.send(response(message, "200 OK"))
                 elif method == "INVITE":
                     offer = media_of(body_of(message))
@@ -539,6 +581,8 @@ def main():
     serving.add_argument("--talk", type=float, default=3.0)
     serving.add_argument("--busy", action="append", default=[])
     serving.add_argument("--refuse", action="append", default=[])
+    serving.add_argument("--sbc-fqdn", default="",
+                         help="refuse an OPTIONS whose Contact or top Via does not name this host")
     calling = sub.add_parser("call")
     calling.add_argument("--target", required=True)
     calling.add_argument("--source", required=True)

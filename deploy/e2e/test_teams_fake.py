@@ -5,6 +5,43 @@ import unittest
 import teams_fake
 
 
+def probe(contact, via):
+    return "\r\n".join([
+        "OPTIONS sip:sip.pstnhub.example.test:5061;transport=tls SIP/2.0",
+        "Via: %s" % via,
+        "From: <sip:sbc.example.test>;tag=a",
+        "To: <sip:sip.pstnhub.example.test>",
+        "Call-ID: p1",
+        "CSeq: 1 OPTIONS",
+        "Contact: %s" % contact,
+        "Content-Length: 0",
+        "",
+        "",
+    ])
+
+
+class ProbeCheck(unittest.TestCase):
+    def test_a_probe_naming_the_sbc_fqdn_in_contact_and_via_is_accepted(self):
+        message = probe("<sip:sbc.example.test:5068;transport=tls>",
+                        "SIP/2.0/TLS sbc.example.test:5068;branch=z9hG4bK1")
+        self.assertIsNone(teams_fake.probe_refusal(message, "sbc.example.test"))
+
+    def test_a_probe_naming_a_bare_address_is_refused_in_the_contact(self):
+        message = probe("<sip:192.0.2.10:5061;transport=tls>",
+                        "SIP/2.0/TLS sbc.example.test:5068;branch=z9hG4bK1")
+        self.assertIn("Contact", teams_fake.probe_refusal(message, "sbc.example.test"))
+
+    def test_a_probe_naming_a_bare_address_is_refused_in_the_via(self):
+        message = probe("<sip:sbc.example.test:5068;transport=tls>",
+                        "SIP/2.0/TLS 192.0.2.10:5061;branch=z9hG4bK1")
+        self.assertIn("Via", teams_fake.probe_refusal(message, "sbc.example.test"))
+
+    def test_a_probe_with_no_contact_is_refused_and_a_via_host_is_read_without_port_or_parameters(self):
+        message = probe("<sip:sbc.example.test>", "SIP/2.0/TLS [2001:db8::1]:5061;branch=z9hG4bK1")
+        self.assertEqual(teams_fake.via_host(teams_fake.header(message, "Via")), "2001:db8::1")
+        self.assertIsNotNone(teams_fake.probe_refusal(message.replace("Contact:", "X-Contact:"), "sbc.example.test"))
+
+
 class Reading(unittest.TestCase):
     def test_the_host_of_a_contact_is_read_without_user_port_or_parameters(self):
         for contact, host in [

@@ -159,6 +159,7 @@ impl App {
             originate: None,
             // Not a Teams SBC: the gateway route serves the trunks alone unless a test makes it one.
             teams: Arc::default(),
+            teams_listener: None,
             // The default node, as a single-node deployment runs. It has decided nothing about its trunks
             // until a test beats for it (`beat_for_trunks`), exactly as the binary has not before its
             // first beat.
@@ -197,6 +198,7 @@ impl App {
                 server_ca: server_ca.map(std::path::PathBuf::from),
                 ..siphon_pbx_core::config::TeamsConfig::default()
             }),
+            teams_listener: Some(Arc::from("192.0.2.30:5068")),
             ..self.state.clone()
         };
         Self {
@@ -9589,6 +9591,7 @@ async fn a_teams_sbc_serves_microsofts_proxies_as_a_probed_group_beside_the_trun
             "probe": true,
             "probe_interval_secs": 60,
             "probe_from_domain": "sbc.example.com",
+            "probe_listener": "192.0.2.30:5068",
             "enabled": true,
         })
     };
@@ -24033,6 +24036,7 @@ async fn an_administrator_binds_their_own_extensions_to_teams_users_once_connect
     let mut office_without = office.at("office.test");
     office_without.router = router(AppState {
         teams: Arc::default(),
+        teams_listener: None,
         ..office.state.clone()
     });
     office_without.cookie = office.cookie.clone();

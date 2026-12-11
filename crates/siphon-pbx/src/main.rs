@@ -1530,6 +1530,12 @@ async fn serve(
         isc_sources: config.isc.trusted_networks().into(),
         originate,
         teams: Arc::new(config.teams.clone()),
+        // The one the rendered siphon-sip file binds, from the same function and the same environment.
+        teams_listener: telephony::teams_sbc(
+            &telephony::Namespace::from_environment(),
+            &config.teams,
+        )
+        .map(|sbc| Arc::from(sbc.listen)),
         node: registration.node.clone(),
         trunk_ownership,
         retention_fallbacks: siphon_pbx_core::retention::Fallbacks {

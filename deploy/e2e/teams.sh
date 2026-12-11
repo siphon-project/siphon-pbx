@@ -343,13 +343,13 @@ proxy_container="$(docker run --detach $(in_the_stack) \
   --volume "$work/out:/out" "$python_image" \
   python /e2e/teams_fake.py serve --listen "$microsoft_address:$proxy_port" --log /out/proxy.jsonl \
   --talk 4 --ca /fake/ca.pem --cert /fake/microsoft.pem --key /fake/microsoft.key \
-  --busy +15550103 --refuse +15550104)"
+  --busy +15550103 --refuse +15550104 --sbc-fqdn "$base")"
 fake_proxy() { # <log name> <port> <certificate name>
   docker run --detach $(in_the_stack) \
     --label "com.docker.compose.project=$project" --label com.docker.compose.service=teams-fake \
     --volume "$here:/e2e:ro" --volume "$work/fake:/fake:ro" --volume "$work/out:/out" "$python_image" \
     python /e2e/teams_fake.py serve --listen "$microsoft_address:$2" --log "/out/$1.jsonl" \
-    --talk 4 --ca /fake/ca.pem --cert "/fake/$3.pem" --key "/fake/$3.key"
+    --talk 4 --sbc-fqdn "$base" --ca /fake/ca.pem --cert "/fake/$3.pem" --key "/fake/$3.key"
 }
 second_proxy_container="$(fake_proxy proxy2 "$second_proxy_port" elsewhere)"
 third_proxy_container="$(fake_proxy proxy3 "$third_proxy_port" microsoft)"
@@ -422,6 +422,17 @@ jq -e --arg base "$base" '.client_certificate == $base' <<<"$probe" >/dev/null |
 jq -e --arg base "$base" '.from | test("@?" + ($base | gsub("\\."; "\\.")) + "[>;:]")' <<<"$probe" >/dev/null ||
   fail "the probe is not From the SBC's base FQDN: $probe"
 printf '   (%s)\n' "$(jq -r .from <<<"$probe")"
+
+# What the fake Microsoft checks and the certificate does not: the probe names the SBC, not the listener the
+# phones use. siphon-sip sends it from the Teams listener only when the gateway row carries probe_listener
+# (siphon-sip 1.23.1); before that it left from the default TLS listener and Microsoft refused it (cause 63).
+step "the probe is accepted: its Contact and Via name $base, not a bare address"
+jq -e '.refused == null' <<<"$probe" >/dev/null ||
+  fail "Microsoft refused the probe: $probe"
+jq -e --arg base "$base" '(.contact | test("^<?sip:" + ($base | gsub("\\."; "\\.")) + "[:;>]")) and (.via | test(" " + ($base | gsub("\\."; "\\.")) + "[:;]"))' \
+  <<<"$probe" >/dev/null || fail "the probe's Contact and Via do not both name $base: $probe"
+[ "$(proxy_log '[.[] | select(.event == "request" and .method == "OPTIONS" and .refused != null)] | length')" = 0 ] ||
+  fail "a probe was refused for naming something other than $base: $(proxy_log '[.[] | select(.refused != null)]')"
 
 step "the Teams listener serves the SBC certificate for the derived trunk and the base, and answers OPTIONS"
 for name in "$derived" "$base"; do

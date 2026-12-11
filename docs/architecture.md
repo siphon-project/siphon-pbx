@@ -753,7 +753,9 @@ can belong to a Teams user, and calls go both ways. Transfers through Teams do n
   Microsoft never presents a digest, so it could never clear a score.
 - **Microsoft's proxies.** `sip`, `sip2` and `sip3.pstnhub.microsoft.com:5061` are served to siphon-sip
   over the internal gateway route as the `teams` group, in that order, over TLS, and probed with OPTIONS
-  once a minute from `<base>`.
+  once a minute from `<base>`. Each row names the Teams listener as its `probe_listener` (the address the
+  rendered file binds it at), so the probe leaves from it and advertises `<base>` in Via and Contact: the first
+  TLS listener is the phones' one, and Microsoft refuses a probe that names a bare address.
 - **Media.** Toward Teams, SDES-SRTP with the caller answered in its own transport (`teams`, or
   `phone_to_teams` for one of our phones behind NAT, whose half takes the source hint); from Teams out
   through a plain trunk, the carrier offered plain RTP and Teams answered in SRTP (`teams_to_trunk`); from
