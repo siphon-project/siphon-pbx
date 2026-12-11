@@ -851,6 +851,7 @@
     "/operator/organisations/{id}/default-flow": {
       "post": {
         "summary": "Give the organisation the default voice bot flow",
+        "description": "Makes and publishes the flow named `Every call to the voice bot`. The body is optional: none, `{}` and `{\"voice_bot\": null}` make a flow whose voice block names no bot, which reaches the organisation's own bot as soon as it has one. `{\"voice_bot\": \"operator\"}` makes the voice block name the bot the deployment provides, so an organisation bot added later does not move this flow's calls. 409 `no_deployment_voice_bot` while the deployment has none; 422 for any other `voice_bot`.",
         "tags": [
           "organisations"
         ],
@@ -874,6 +875,19 @@
             }
           }
         ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApplyDefaultFlowRequest"
+              },
+              "example": {
+                "voice_bot": "operator"
+              }
+            }
+          }
+        },
         "responses": {
           "201": {
             "description": "Created and published. Cache-Control: no-store.",
@@ -896,6 +910,98 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "put": {
+        "summary": "Change which bot the organisation's default flow hands calls to",
+        "description": "Publishes a new version of the live default flow with the bot of its voice block (and of any Prepare bot block) set to `operator`, or cleared with `null` for the organisation's own bot. Nothing else in the flow changes. 201 with the new version; 200 and no new version when the live version already says it. 404 when the organisation has no default flow; 409 `no_voice_block` when the flow has no voice block; 409 `draft_pending` when the flow has unpublished changes; 409 `no_deployment_voice_bot` when `operator` is asked for and the deployment has none. A flow changed this way is no longer reported as the unchanged default by the operator's update of default flows.",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "put_operator_organisations_id_default_flow",
+        "security": [
+          {
+            "operatorToken": [
+              "flows:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AmendDefaultFlowRequest"
+              },
+              "example": {
+                "voice_bot": "operator"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The live version already said it; nothing was written. Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DefaultFlowAmended"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "A new version carrying the change is live. Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DefaultFlowAmended"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
@@ -9556,6 +9662,68 @@
           "sip_domain",
           "teams_label",
           "time_zone"
+        ],
+        "additionalProperties": false
+      },
+      "ApplyDefaultFlowRequest": {
+        "type": "object",
+        "properties": {
+          "voice_bot": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "operator",
+              null
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "AmendDefaultFlowRequest": {
+        "type": "object",
+        "properties": {
+          "voice_bot": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "operator",
+              null
+            ]
+          }
+        },
+        "required": [
+          "voice_bot"
+        ],
+        "additionalProperties": false
+      },
+      "DefaultFlowAmended": {
+        "type": "object",
+        "properties": {
+          "flow_id": {
+            "type": "string"
+          },
+          "flow_name": {
+            "type": "string"
+          },
+          "live_version": {
+            "type": "integer"
+          },
+          "voice_bot": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "flow_id",
+          "flow_name",
+          "live_version",
+          "voice_bot"
         ],
         "additionalProperties": false
       },

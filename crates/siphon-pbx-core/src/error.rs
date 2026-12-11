@@ -58,6 +58,12 @@ pub enum Error {
         "this deployment has no voice bot, so a flow that hands every call to it cannot be applied; the operator sets one first"
     )]
     NoDeploymentVoiceBot,
+    /// A change to the bot a flow hands calls to was asked of a flow that has no Voice bot block, so there is
+    /// no bot to change.
+    #[error(
+        "this flow has no Voice bot block, so there is no bot to change: the block was removed, or this is not the flow that hands calls to a bot"
+    )]
+    NoVoiceBlock,
     /// The operator asked for new organisations' calls to be recorded and no recording notice is stored, so
     /// there would be nothing to tell the caller before recording starts.
     #[error(

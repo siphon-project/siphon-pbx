@@ -863,7 +863,7 @@ the ends as the request wrote them:
 ### `POST /operator/organisations/{organisation}/default-flow`
 
 Scope `flows:write`. **Give the organisation the default flow:** an inbound flow named `Every call to the voice
-bot` that hands every call to the voice bot the deployment provides. No body.
+bot` that hands every call to the voice bot the deployment provides. The body is optional (below).
 
 The flow is the **catch-all** of the organisation, so it takes every number no other flow of the organisation
 claims, and anything an administrator draws later wins over it. It claims no number by name: attach numbers to it
@@ -875,6 +875,12 @@ published as version 1, and the organisation's administrator can edit, publish a
 **It needs a voice bot in the deployment, and no more.** The operator's setting that gives organisations created
 from then on this flow does not govern this route: this is the operator asking for the flow for one organisation,
 so it applies with that setting on or off.
+
+**The body is optional**: none, `{}` and `{"voice_bot": null}` are the same request, and make the flow described
+above, whose voice block names no bot. `{"voice_bot": "operator"}` makes the voice block name the operator's bot
+(the reserved value `operator`), so adding a bot of the organisation's own later does not move this flow's calls
+to it. Any other `voice_bot` is 422 `invalid`. A flow made naming `operator` is no longer the plain default, so
+the operator's update of default flows reports it with no provenance and leaves it alone.
 
 ```json
 { "flow_id": "7c1e9d20-3b5a-4c6d-8e7f-0a1b2c3d4e5f", "flow_name": "Every call to the voice bot" }
@@ -894,6 +900,41 @@ so it applies with that setting on or off.
   voice bots of its own. Nothing is written.
 
 Two requests at once leave one flow: the second is answered 409 `flow_exists`.
+
+### `PUT /operator/organisations/{organisation}/default-flow`
+
+Scope `flows:write`. **Change which bot the organisation's existing default flow hands calls to**, for an
+organisation that has the flow already (where `POST` answers 409 `flow_exists`). The body is required:
+
+```json
+{ "voice_bot": "operator" }
+```
+
+`"operator"` names the operator's bot; `null` goes back to no name, the organisation's own bot. It publishes a
+**new version derived from the live one** (the way attaching a number does) and changes **only the bot** of the
+flow's Voice bot block, and of any Prepare bot block, which has to prepare the bot the conversation is with.
+Every other node, edge, label, position and hand edit is left exactly as it was. The default flow is found by its
+name, `Every call to the voice bot`.
+
+```json
+{ "flow_id": "7c1e9d20-3b5a-4c6d-8e7f-0a1b2c3d4e5f", "flow_name": "Every call to the voice bot", "live_version": 3, "voice_bot": "operator" }
+```
+
+- **201** and the answer: a new version carrying the change is live.
+- **200**, the same answer and no new version: the live version already names that bot. Repeating a request is
+  safe, and this is decided from the live version before the draft is looked at.
+- 403 `missing_scope`: the token lacks `flows:write`.
+- 404 `not_found`: no such organisation, or it has no default flow (apply it with `POST`).
+- 409 `no_voice_block`: the flow has no Voice bot block, for instance because an administrator removed it.
+  Nothing is written.
+- 409 `draft_pending`: the flow has unpublished changes, which publishing would otherwise publish or replace.
+- 409 `no_deployment_voice_bot`: `operator` was asked for and the deployment has no voice bot. Clearing the name
+  (`null`) needs none.
+- 422 `invalid`: a `voice_bot` that is not `operator` or `null`, a body without `voice_bot`, or a field the body
+  does not have; or the new version does not validate. Nothing is written.
+
+The change is audited as `flow.voice_bot_set` against the token that made it. Like any edit, it means the
+operator's update of default flows reports the flow as edited and does not write the plain default over it.
 
 ### `POST /operator/organisations/{organisation}/default-outbound-flow`
 

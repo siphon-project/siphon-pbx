@@ -42700,7 +42700,7 @@ async fn the_default_flow_is_applied_to_an_existing_organisation_once_and_only_w
 
     // No bot: refused by name, and nothing written.
     assert!(matches!(
-        new_organisation_flow::apply_to_existing(database, &operator, &tenant).await,
+        new_organisation_flow::apply_to_existing(database, &operator, &tenant, None).await,
         Err(Error::NoDeploymentVoiceBot)
     ));
     assert!(
@@ -42716,8 +42716,8 @@ async fn the_default_flow_is_applied_to_an_existing_organisation_once_and_only_w
     assert!(!bot.default_flow_for_new_organisations);
     // Two at once leave one flow, and the other is told which.
     let both = tokio::join!(
-        new_organisation_flow::apply_to_existing(database, &operator, &tenant),
-        new_organisation_flow::apply_to_existing(database, &operator, &tenant),
+        new_organisation_flow::apply_to_existing(database, &operator, &tenant, None),
+        new_organisation_flow::apply_to_existing(database, &operator, &tenant, None),
     );
     let both = [both.0, both.1];
     let created: Vec<&FlowId> = both
@@ -42915,6 +42915,78 @@ async fn the_default_outbound_flow_never_replaces_one_the_organisation_chose() {
 }
 
 #[tokio::test]
+async fn a_default_flow_naming_the_operators_bot_is_never_written_over_by_the_update_of_default_flows()
+ {
+    use siphon_pbx_core::flows::{Amended, Amendment};
+    use siphon_pbx_core::new_organisation_flow::{self, DefaultFlowStatus};
+    use siphon_pbx_flow::ids::VoiceBotId;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    set_operator_bot(database, &operator, &key, None).await;
+    let named = VoiceBotId::from("operator");
+
+    // The flow made naming the operator's bot records no provenance, so the update reports it and leaves it.
+    new_organisation_flow::apply_to_existing(database, &operator, &tenant, Some(&named))
+        .await
+        .expect("applied");
+    assert!(
+        new_organisation_flow::provenance(database, &tenant)
+            .await
+            .expect("provenance")
+            .is_empty()
+    );
+    let report = new_organisation_flow::update_existing(database, &operator, true)
+        .await
+        .expect("report");
+    let mine = report
+        .organisations
+        .iter()
+        .find(|entry| entry.organisation == tenant)
+        .expect("the organisation");
+    assert_eq!(mine.status, DefaultFlowStatus::NoProvenance, "{mine:?}");
+
+    // The control: a plain default flow in another organisation does record it, so the empty list above is
+    // the bot and not a provenance that is never kept.
+    let other = tenants::create(database, &operator, &amsterdam("Plain Office"), &a_plan())
+        .await
+        .expect("organisation");
+    new_organisation_flow::apply_to_existing(database, &operator, &other, None)
+        .await
+        .expect("applied");
+    let recorded = new_organisation_flow::provenance(database, &other)
+        .await
+        .expect("provenance");
+    assert_eq!(recorded.len(), 1);
+
+    // A flow amended to the bot is an edited flow, never a candidate for the plain default.
+    let amended = flows::amend_inbound(
+        database,
+        Actor::Operator(&operator),
+        &other,
+        &recorded[0].flow,
+        &Amendment::SetVoiceBot(Some(named)),
+        &directory::load(database, &other, jiff::Timestamp::now())
+            .await
+            .expect("directory"),
+    )
+    .await
+    .expect("amended");
+    assert_eq!(amended, Amended::Published { version: 2 });
+    let report = new_organisation_flow::update_existing(database, &operator, true)
+        .await
+        .expect("report");
+    let theirs = report
+        .organisations
+        .iter()
+        .find(|entry| entry.organisation == other)
+        .expect("the organisation");
+    assert_eq!(theirs.status, DefaultFlowStatus::Edited, "{theirs:?}");
+}
+
+#[tokio::test]
 async fn the_default_flow_is_refused_where_the_catch_all_is_taken_or_the_voice_block_is_ambiguous()
 {
     use siphon_pbx_core::{new_organisation_flow, voice_bots};
@@ -42941,7 +43013,7 @@ async fn the_default_flow_is_refused_where_the_catch_all_is_taken_or_the_voice_b
         flows::list(database, &tenant).await.expect("flows"),
         actions_of(database, &tenant).await,
     );
-    match new_organisation_flow::apply_to_existing(database, &operator, &tenant).await {
+    match new_organisation_flow::apply_to_existing(database, &operator, &tenant, None).await {
         Err(Error::Conflict(message)) => assert!(
             message.contains("every other number of this organisation")
                 && message.contains("Everything else"),
@@ -42961,7 +43033,7 @@ async fn the_default_flow_is_refused_where_the_catch_all_is_taken_or_the_voice_b
     flows::delete(database, Actor::Operator(&operator), &tenant, &held)
         .await
         .expect("deleted");
-    new_organisation_flow::apply_to_existing(database, &operator, &tenant)
+    new_organisation_flow::apply_to_existing(database, &operator, &tenant, None)
         .await
         .expect("applied");
 
@@ -42982,7 +43054,7 @@ async fn the_default_flow_is_refused_where_the_catch_all_is_taken_or_the_voice_b
         .await
         .expect("a bot of its own");
     }
-    match new_organisation_flow::apply_to_existing(database, &operator, &other).await {
+    match new_organisation_flow::apply_to_existing(database, &operator, &other, None).await {
         Err(Error::Invalid(message)) => {
             assert!(message.contains("would not validate"), "{message}")
         }
@@ -44417,7 +44489,7 @@ async fn applying_the_default_flow_to_an_existing_organisation_never_adds_the_re
     set_recording_setting(database, &operator, &key, Some(true))
         .await
         .expect("on");
-    new_organisation_flow::apply_to_existing(database, &operator, &tenant)
+    new_organisation_flow::apply_to_existing(database, &operator, &tenant, None)
         .await
         .expect("applied");
     let name = tenants::get(database, &tenant)
@@ -45405,7 +45477,7 @@ async fn the_default_flow_given_to_an_organisation_that_had_none_records_what_it
         .await
         .expect("on");
     // The explicit per-organisation apply still gives today's plain flow, and now says so.
-    let flow = default_flow::apply_to_existing(database, &operator, &tenant)
+    let flow = default_flow::apply_to_existing(database, &operator, &tenant, None)
         .await
         .expect("applied");
     let recorded = default_flow::provenance(database, &tenant)
