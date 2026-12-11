@@ -245,4 +245,7 @@ Content-Length: 0
 
   <recv response="200" />
 
+  <!-- SIPp refuses a variable assigned and never read; the inverse checks that assign them are the point. -->
+  <Reference variables="answered_on_101,bridged_on_101,held_on_101,resumed_on_101" />
+
 </scenario>

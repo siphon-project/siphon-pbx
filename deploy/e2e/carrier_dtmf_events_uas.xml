@@ -157,4 +157,7 @@ Content-Length: 0
 ]]>
   </send>
 
+  <!-- SIPp refuses a variable assigned and never read; the inverse checks that assign them are the point. -->
+  <Reference variables="ack_on_101,bridged_on_101,bridged_on_96" />
+
 </scenario>
