@@ -8,12 +8,15 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
-- **Microsoft refused every Teams probe (SIP cause 63).** siphon-sip probed Microsoft's proxies from its default TLS
-  listener, the phones' one, so the OPTIONS named a bare address in Via and Contact rather than the SBC FQDN. The
-  Teams gateway rows now carry `probe_listener`, the Teams listener the rendered file binds, so the probe leaves from
-  it and advertises the FQDN. Needs a siphon-sip that reads `probe_listener` on gateway source rows (1.23.1). The
-  fake Microsoft in the Teams end-to-end now checks the probe's Contact and Via host, which the certificate check
-  alone did not.
+- **Microsoft refused every Teams probe (SIP cause 63) on a host-namespace deploy, broken since 1.0.1 by the TLS
+  hop advertise.** Since 1.0.1 the phones' TLS hop on a port of its own advertises the public address and 5061, and
+  as the first TLS listener with an advertise it became siphon-sip's default TLS identity, so the probe to
+  Microsoft's proxies named that bare address in Via and Contact rather than the SBC FQDN. The Teams gateway rows
+  now carry `probe_listener`, the Teams listener the rendered file binds, so the probe leaves from it and
+  advertises the FQDN whatever the other listeners advertise. Needs a siphon-sip that reads `probe_listener` on
+  gateway source rows (1.23.1). The Teams end-to-end now runs with the hop on a port of its own, as a
+  host-namespace deploy does, and its fake Microsoft checks the probe's Contact and Via host, which the
+  certificate check alone did not.
 
 ## [1.0.12] - 2026-12-11
 
