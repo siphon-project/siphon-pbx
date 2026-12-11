@@ -11,7 +11,7 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use siphon_pbx_flow::directory::Directory;
-use siphon_pbx_flow::ids::NodeId;
+use siphon_pbx_flow::ids::{NodeId, VoiceBotId};
 use siphon_pbx_flow::model::{
     Block, Edge, Flow, FlowDirection, Node, NumberRange, NumericNumber, Position, port,
 };
@@ -810,6 +810,10 @@ pub enum Amendment {
     AddRange(NumberRange),
     /// Stop claiming a block, the same ends.
     RemoveRange(NumberRange),
+    /// Name which bot the flow's voice block hands the call to (`Some`, the reserved `operator` or one of the
+    /// organisation's), or name none (`None`: the organisation's own bot, as a block that names none resolves).
+    /// Changes nothing else in the flow.
+    SetVoiceBot(Option<VoiceBotId>),
 }
 
 impl Amendment {
@@ -826,8 +830,52 @@ impl Amendment {
                 "flow.number_range_detached",
                 format!("{}-{} on {flow}", range.from, range.to),
             ),
+            Self::SetVoiceBot(bot) => (
+                "flow.voice_bot_set",
+                format!(
+                    "{} on {flow}",
+                    bot.as_ref()
+                        .map_or("the organisation's own bot", |bot| bot.as_str())
+                ),
+            ),
         }
     }
+
+    /// Make this change to `flow`, saying whether it changed anything.
+    fn apply_to(&self, flow: &mut Flow) -> Result<bool> {
+        match self {
+            Self::SetVoiceBot(bot) => set_voice_bot(flow, bot.as_ref()),
+            claim => Ok(apply(inbound_block(flow)?, claim)),
+        }
+    }
+}
+
+/// Name `bot` in every Voice bot block of `flow`, and in every Prepare bot block, which has to prepare the bot
+/// the conversation will be with. Nothing else in the flow is touched. Says whether anything changed.
+///
+/// [`Error::NoVoiceBlock`] when the flow has no Voice bot block (a Prepare bot block alone is not one), and
+/// the flow is as it was.
+pub fn set_voice_bot(flow: &mut Flow, bot: Option<&VoiceBotId>) -> Result<bool> {
+    if !flow
+        .nodes
+        .iter()
+        .any(|node| matches!(node.block, Block::VoiceBot(_)))
+    {
+        return Err(Error::NoVoiceBlock);
+    }
+    let mut changed = false;
+    for node in &mut flow.nodes {
+        let named = match &mut node.block {
+            Block::VoiceBot(block) => &mut block.bot,
+            Block::PrepareVoiceBot(block) => &mut block.bot,
+            _ => continue,
+        };
+        if named.as_ref() != bot {
+            *named = bot.cloned();
+            changed = true;
+        }
+    }
+    Ok(changed)
 }
 
 /// What [`amend_inbound`] did.
@@ -918,6 +966,8 @@ fn apply(inbound: &mut siphon_pbx_flow::model::Inbound, amendment: &Amendment) -
             inbound.ranges.retain(|claimed| !same_range(range, claimed));
             inbound.ranges.len() != before
         }
+        // Not a claim: [`Amendment::apply_to`] never hands it here.
+        Amendment::SetVoiceBot(_) => false,
     }
 }
 
@@ -978,7 +1028,7 @@ pub async fn amend_inbound(
     let Some(live_version) = row.get::<_, Option<i32>>(3) else {
         // An outbound flow takes no number whether or not it was ever published, and says so rather than
         // asking for a publish that would change nothing.
-        inbound_block(&mut draft.clone())?;
+        amendment.apply_to(&mut draft.clone())?;
         return Err(Error::DraftPending(format!(
             "the flow \u{201c}{name}\u{201d} has not been published, so there is no live version to change; publish it first"
         )));
@@ -995,12 +1045,20 @@ pub async fn amend_inbound(
             .get(0),
     )?;
     let mut amended = live.clone();
-    let changed = apply(inbound_block(&mut amended)?, amendment);
+    let changed = amendment.apply_to(&mut amended)?;
     if !changed {
         // Nothing to write, and the draft is not looked at: the answer is about the live version.
         return Ok(Amended::Unchanged {
             version: live_version,
         });
+    }
+    // Refused as a request, not by the validator, so it is a 409 about the deployment and not a 422 about the
+    // flow: the reserved bot is the one the deployment provides, and there is none to name.
+    if let Amendment::SetVoiceBot(Some(bot)) = amendment
+        && bot.is_operator()
+        && directory.deployment_voice_bot().is_none()
+    {
+        return Err(Error::NoDeploymentVoiceBot);
     }
     if draft != live {
         return Err(Error::DraftPending(format!(
@@ -1544,6 +1602,94 @@ mod tests {
             from: from.to_owned(),
             to: to.to_owned(),
         }
+    }
+
+    fn voice_flow(bot: Option<&str>) -> Flow {
+        let mut flow = starter("Main line", FlowDirection::Inbound);
+        flow.nodes.push(Node {
+            id: NodeId::from("bot"),
+            position: Position { x: 1.0, y: 2.0 },
+            label: Some("kept".to_owned()),
+            block: Block::VoiceBot(siphon_pbx_flow::model::VoiceBot {
+                bot: bot.map(VoiceBotId::from),
+                instructions: "hand edited".to_owned(),
+                max_secs: 90,
+                destinations: Some(Vec::new()),
+            }),
+        });
+        flow
+    }
+
+    fn named_bots(flow: &Flow) -> Vec<Option<String>> {
+        flow.nodes
+            .iter()
+            .filter_map(|node| match &node.block {
+                Block::VoiceBot(block) => {
+                    Some(block.bot.as_ref().map(|bot| bot.as_str().to_owned()))
+                }
+                Block::PrepareVoiceBot(block) => {
+                    Some(block.bot.as_ref().map(|bot| bot.as_str().to_owned()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn setting_the_voice_bot_changes_only_the_bot_of_the_voice_block() {
+        let mut flow = voice_flow(None);
+        let before = flow.clone();
+        let operator = VoiceBotId::from("operator");
+        assert!(set_voice_bot(&mut flow, Some(&operator)).expect("a voice block"));
+        assert_eq!(named_bots(&flow), vec![Some("operator".to_owned())]);
+        // Everything but that one field is as it was.
+        let mut restored = flow.clone();
+        for node in &mut restored.nodes {
+            if let Block::VoiceBot(block) = &mut node.block {
+                block.bot = None;
+            }
+        }
+        assert_eq!(restored, before);
+        // The same again says it changed nothing, and clearing it goes back.
+        assert!(!set_voice_bot(&mut flow, Some(&operator)).expect("a voice block"));
+        assert!(set_voice_bot(&mut flow, None).expect("a voice block"));
+        assert_eq!(flow, before);
+        assert!(!set_voice_bot(&mut flow, None).expect("a voice block"));
+    }
+
+    #[test]
+    fn setting_the_voice_bot_also_moves_a_prepare_block_so_the_two_name_one_bot() {
+        let mut flow = voice_flow(None);
+        flow.nodes.push(Node {
+            id: NodeId::from("prepare"),
+            position: Position { x: 0.0, y: 0.0 },
+            label: None,
+            block: Block::PrepareVoiceBot(siphon_pbx_flow::model::PrepareVoiceBot {
+                bot: None,
+                max_wait_secs: 7,
+            }),
+        });
+        let operator = VoiceBotId::from("operator");
+        assert!(set_voice_bot(&mut flow, Some(&operator)).expect("a voice block"));
+        assert_eq!(
+            named_bots(&flow),
+            vec![Some("operator".to_owned()), Some("operator".to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_flow_with_no_voice_block_cannot_have_its_bot_set() {
+        let mut flow = starter("Main line", FlowDirection::Inbound);
+        let before = flow.clone();
+        let operator = VoiceBotId::from("operator");
+        assert!(matches!(
+            set_voice_bot(&mut flow, Some(&operator)),
+            Err(Error::NoVoiceBlock)
+        ));
+        assert_eq!(flow, before);
+        // The control: with a voice block the same call succeeds.
+        let mut with = voice_flow(None);
+        assert!(set_voice_bot(&mut with, Some(&operator)).is_ok());
     }
 
     #[test]
