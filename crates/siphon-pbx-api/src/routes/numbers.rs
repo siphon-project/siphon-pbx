@@ -13,6 +13,7 @@
 //! one, the flow's own checks. Nothing here checks a number a second time.
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::header::CACHE_CONTROL;
 use axum::http::{HeaderName, HeaderValue, StatusCode};
@@ -24,6 +25,7 @@ use siphon_pbx_core::flows::{self, Amended, Amendment, Held};
 use siphon_pbx_core::new_organisation_flow::{self, FLOW_NAME};
 use siphon_pbx_core::numbers::{self, NumberEntry, OrganisationNumber};
 use siphon_pbx_core::{FlowId, OrganisationNumberId, TenantId, TrunkId, directory, is_uuid};
+use siphon_pbx_flow::ids::{OPERATOR_VOICE_BOT, VoiceBotId};
 use siphon_pbx_flow::model::NumberRange;
 
 use super::extensions::organisation;
@@ -403,29 +405,148 @@ struct DefaultFlow {
     flow_name: &'static str,
 }
 
+/// What the default-flow routes take as `voice_bot`: only the reserved `operator`, the bot the deployment
+/// provides, or `null` for none named (the organisation's own bot while it has one).
+fn bot_named(value: Option<&str>) -> ApiResult<Option<VoiceBotId>> {
+    match value {
+        None => Ok(None),
+        Some(OPERATOR_VOICE_BOT) => Ok(Some(VoiceBotId::from(OPERATOR_VOICE_BOT))),
+        Some(_) => Err(ApiError::invalid(format!(
+            "voice_bot takes only \"{OPERATOR_VOICE_BOT}\" (the bot the deployment provides) or null (the organisation's own bot)"
+        ))),
+    }
+}
+
+/// What applying the default flow may be given. The body itself is optional: none at all, `{}` and
+/// `{"voice_bot": null}` are the same request.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyDefaultFlow {
+    /// `"operator"`: the flow's voice block names the deployment's bot, so adding a bot of the organisation's
+    /// own later does not move this flow's calls to it. Absent or `null`: the block names none.
+    #[serde(default)]
+    voice_bot: Option<String>,
+}
+
 /// Give an organisation the flow that hands every call to the deployment's voice bot, published and live: 201
-/// with its id. From the console or with a `flows:write` token.
+/// with its id. From the console or with a `flows:write` token. The body is optional ([`ApplyDefaultFlow`]).
 ///
 /// 409 `flow_exists`, with the id, when the organisation has a flow of that name, so a retry recognises
 /// the flow it made; 409 `no_deployment_voice_bot` when the deployment has no bot; 409 when another flow holds
-/// every other number of the organisation. It needs a bot, and not the setting that gives new organisations the
-/// flow: this is the operator asking for it.
+/// every other number of the organisation; 409 `no_voice_block` when a default-flow template has no Voice bot
+/// block to name the bot in; 422 for a `voice_bot` that is not `operator` or `null`. It needs a bot, and not
+/// the setting that gives new organisations the flow: this is the operator asking for it.
 pub async fn operator_apply_default_flow(
     State(state): State<AppState>,
     CurrentOperator(operator): CurrentOperator,
     Path(id): Path<String>,
+    body: Bytes,
 ) -> ApiResult<impl IntoResponse> {
+    let request = if body.is_empty() {
+        ApplyDefaultFlow::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|error| {
+            ApiError::invalid(format!(
+                "the body is optional, and is {{\"voice_bot\": \"operator\"}} or {{\"voice_bot\": null}}: {error}"
+            ))
+        })?
+    };
+    let bot = bot_named(request.voice_bot.as_deref())?;
     let tenant = organisation(&state, &id).await?;
     let flow =
-        new_organisation_flow::apply_to_existing(&state.database, &operator, &tenant).await?;
+        new_organisation_flow::apply_to_existing(&state.database, &operator, &tenant, bot.as_ref())
+            .await?;
     state.metrics.flow_published();
-    tracing::info!(organisation = %tenant, operator = %operator.operator_id, %flow, "the default flow was applied by the operator");
+    tracing::info!(organisation = %tenant, operator = %operator.operator_id, %flow, voice_bot = ?bot, "the default flow was applied by the operator");
     Ok((
         StatusCode::CREATED,
         no_store(),
         Json(DefaultFlow {
             flow_id: flow,
             flow_name: FLOW_NAME,
+        }),
+    ))
+}
+
+/// What amending the default flow takes. `voice_bot` has to be there, so that `{}` is not mistaken for a
+/// request to clear it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AmendDefaultFlow {
+    /// `"operator"`, or `null` to go back to the organisation's own bot.
+    #[serde(deserialize_with = "present")]
+    voice_bot: Option<String>,
+}
+
+/// A field that may be `null` but may not be left out.
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    Option::<String>::deserialize(deserializer)
+}
+
+/// What amending the default flow answers.
+#[derive(Serialize)]
+struct DefaultFlowAmended {
+    flow_id: FlowId,
+    flow_name: String,
+    live_version: i32,
+    voice_bot: Option<String>,
+}
+
+/// Change which bot the organisation's default flow hands calls to, and nothing else in it: a new published
+/// version of the live one made by [`flows::amend_inbound`], 201; or 200, writing nothing, when the live version
+/// already says it. From the console or with a `flows:write` token.
+///
+/// 404 `not_found` when the organisation has no default flow; 409 `no_voice_block` when the flow has no Voice
+/// bot block (an administrator removed it); 409 `draft_pending` when the flow has unpublished changes; 409
+/// `no_deployment_voice_bot` when `operator` is asked for and the deployment has none; 422 for a `voice_bot` that
+/// is not `operator` or `null`, or one that is left out.
+pub async fn operator_amend_default_flow(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<AmendDefaultFlow>,
+) -> ApiResult<impl IntoResponse> {
+    let bot = bot_named(body.voice_bot.as_deref())?;
+    let tenant = organisation(&state, &id).await?;
+    let flow = {
+        let connection = state.database.get().await?;
+        flows::id_by_name(&*connection, &tenant, FLOW_NAME).await?
+    }
+    .ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!(
+                "this organisation has no default flow, a flow named \u{201c}{FLOW_NAME}\u{201d}; apply it with POST /default-flow"
+            ),
+        )
+    })?;
+    let seen = directory::load(&state.database, &tenant, jiff::Timestamp::now()).await?;
+    let amended = flows::amend_inbound(
+        &state.database,
+        Actor::Operator(&operator),
+        &tenant,
+        &flow,
+        &Amendment::SetVoiceBot(bot.clone()),
+        &seen,
+    )
+    .await?;
+    let (status, version) = match amended {
+        Amended::Published { version } => {
+            state.metrics.flow_published();
+            tracing::info!(organisation = %tenant, operator = %operator.operator_id, %flow, version, voice_bot = ?bot, "the default flow's bot was changed by the operator");
+            (StatusCode::CREATED, version)
+        }
+        Amended::Unchanged { version } => (StatusCode::OK, version),
+    };
+    Ok((
+        status,
+        no_store(),
+        Json(DefaultFlowAmended {
+            flow_id: flow,
+            flow_name: FLOW_NAME.to_owned(),
+            live_version: version,
+            voice_bot: body.voice_bot,
         }),
     ))
 }

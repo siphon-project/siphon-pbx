@@ -6,6 +6,17 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **The operator API can make an organisation's default flow name the operator's bot.** `POST
+  /operator/organisations/{id}/default-flow` takes an optional body `{"voice_bot": "operator"}`; without it
+  nothing changes. The new `PUT` on the same path (`flows:write`) amends an existing default flow the same way,
+  or back with `null`: a new version of the live flow with only the bot of its voice block changed, 200 and no
+  version when it already says it, 404 without a default flow, 409 `no_voice_block` when the block is gone and
+  409 `no_deployment_voice_bot` while the deployment has no bot. This lets an integrator add an organisation bot
+  for placed calls without silently moving that organisation's inbound calls to it. A default flow that names a
+  bot is no longer the plain default, so the operator's update of default flows leaves it alone (#547).
+
 ## [1.0.12] - 2026-12-11
 
 

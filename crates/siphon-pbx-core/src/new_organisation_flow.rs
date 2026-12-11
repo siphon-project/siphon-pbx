@@ -34,7 +34,7 @@
 
 use serde::Serialize;
 use siphon_pbx_flow::directory::{Directory, StaticDirectory};
-use siphon_pbx_flow::ids::{NodeId, PromptId};
+use siphon_pbx_flow::ids::{NodeId, PromptId, VoiceBotId};
 use siphon_pbx_flow::model::{
     Announcement, Block, Edge, Flow, Inbound, Node, Position, RecordCall, VoiceBot, port,
 };
@@ -300,14 +300,15 @@ async fn notice_prompt(
     ))
 }
 
-/// Make `flow` the organisation's, publish it, and record which default it is: the one place a default flow is
-/// given to an organisation that has none, for a new one and for an explicit request alike.
+/// Make `flow` the organisation's, publish it, and record which default it is (`version`; `None` records
+/// nothing): the one place a default flow is given to an organisation that has none, for a new one and for an
+/// explicit request alike.
 async fn insert_and_publish(
     client: &impl GenericClient,
     by: &SessionOperator,
     tenant: &TenantId,
     flow: &Flow,
-    version: &str,
+    version: Option<&str>,
     directory: &(dyn Directory + Sync),
 ) -> Result<std::result::Result<FlowId, siphon_pbx_flow::validate::Validation>> {
     let record = flows::insert(client, Actor::Operator(by), tenant, flow).await?;
@@ -323,7 +324,9 @@ async fn insert_and_publish(
     .await?
     {
         PublishOutcome::Published { .. } => {
-            record_provenance(client, tenant, &id, version).await?;
+            if let Some(version) = version {
+                record_provenance(client, tenant, &id, version).await?;
+            }
             Ok(Ok(id))
         }
         PublishOutcome::Refused { validation } => Ok(Err(validation)),
@@ -436,7 +439,7 @@ pub(crate) async fn provision(
         StaticDirectory::new().with_deployment_voice_bot(start.bot.as_str()),
     )
     .await?;
-    match insert_and_publish(client, by, tenant, &flow, &version, &directory).await? {
+    match insert_and_publish(client, by, tenant, &flow, Some(&version), &directory).await? {
         Ok(id) => Ok(Some(id)),
         // Cannot happen with the document above, and a test holds it to that; answered rather than
         // assumed, and the whole organisation goes with it rather than starting without the flow it was
@@ -463,6 +466,9 @@ pub(crate) async fn provision(
 /// the recording one, and records itself as the plain default ([`default_version`]): bringing an organisation
 /// to the recording flow is [`update_existing`]'s job, which copies the notice and publishes a new version.
 ///
+/// `bot` names the bot the flow's voice block hands calls to: `None` leaves the block naming none (the
+/// organisation's own bot while it has one), `Some` names it (the reserved `operator`).
+///
 /// Made through the same insert and publish as a new organisation's own (`insert_and_publish`), in one
 /// transaction, so the flow is either there and live or not there at all. It is validated against the
 /// organisation's own directory (`directory::load`), the one snapshot its bot, its own bots and everything
@@ -474,12 +480,14 @@ pub(crate) async fn provision(
 ///   same request is recognisable. Checked and written under a lock of the organisation's own, so two
 ///   requests at once leave one flow and answer the other the same way;
 /// - [`Error::NoDeploymentVoiceBot`] when there is no bot;
+/// - [`Error::NoVoiceBlock`] when `bot` is asked for and the template has no Voice bot block;
 /// - [`Error::Conflict`] when another of its flows already holds every other number of the organisation,
 ///   in the publish's own words.
 pub async fn apply_to_existing(
     database: &Database,
     by: &SessionOperator,
     tenant: &TenantId,
+    bot: Option<&VoiceBotId>,
 ) -> Result<FlowId> {
     let organisation = tenants::get(database, tenant).await?;
     let directory = directory::load(database, tenant, jiff::Timestamp::now()).await?;
@@ -499,7 +507,7 @@ pub async fn apply_to_existing(
     }
     // The template while one is set; otherwise always today's plain flow, never the recording one.
     let template = default_flow_template::fetch(&transaction).await?;
-    let (flow, version, directory) = make_flow(
+    let (mut flow, version, directory) = make_flow(
         &transaction,
         by,
         tenant,
@@ -509,7 +517,17 @@ pub async fn apply_to_existing(
         directory,
     )
     .await?;
-    match insert_and_publish(&transaction, by, tenant, &flow, &version, &directory).await? {
+    // A flow that names a bot is not the default any more, so no provenance is recorded for it: the
+    // operator's update of default flows ([`update_existing`]) compares a flow with what the default produced
+    // and would write the plain default over it, which would put the bot back to the organisation's own.
+    let recorded = match bot {
+        Some(bot) => {
+            flows::set_voice_bot(&mut flow, Some(bot))?;
+            None
+        }
+        None => Some(version.as_str()),
+    };
+    match insert_and_publish(&transaction, by, tenant, &flow, recorded, &directory).await? {
         Ok(id) => {
             transaction.commit().await?;
             Ok(id)
@@ -974,7 +992,7 @@ pub async fn replace_with_template(
         )
         .await?;
     let Some(target) = target else {
-        return match insert_and_publish(&transaction, by, tenant, &flow, &version, &directory)
+        return match insert_and_publish(&transaction, by, tenant, &flow, Some(&version), &directory)
             .await?
         {
             Ok(id) => {
@@ -1564,6 +1582,34 @@ mod tests {
             Some(VoiceBotId::from("assistant"))
         );
         assert_eq!(hung_up_at(&simulation), FINISHED);
+    }
+
+    #[test]
+    fn a_default_flow_amended_to_the_operators_bot_keeps_reaching_it_after_the_organisation_adds_its_own()
+     {
+        let mut amended = document("Example Office");
+        let operator = VoiceBotId::from("operator");
+        assert!(flows::set_voice_bot(&mut amended, Some(&operator)).expect("a voice block"));
+        let own = provided().with_voice_bot("assistant");
+        let reached = simulate(
+            Arc::new(amended.clone()),
+            &own,
+            &scenario(Some(BotAnswer::Finishes { after_ms: 1_000 })),
+        )
+        .expect("simulation");
+        assert_eq!(
+            bot_started(&reached),
+            Some(VoiceBotId::from(OPERATOR_BOT)),
+            "the operator's bot, not the organisation's"
+        );
+        assert_eq!(hung_up_at(&reached), FINISHED);
+        // The control, on the same directory: the plain default (naming none) goes to the organisation's bot,
+        // so the call above reached the operator's because the flow names it.
+        let plain = run(&own, Some(BotAnswer::Finishes { after_ms: 1_000 }));
+        assert_eq!(bot_started(&plain), Some(VoiceBotId::from("assistant")));
+        // Clearing the name takes the flow back to the organisation's own bot.
+        assert!(flows::set_voice_bot(&mut amended, None).expect("a voice block"));
+        assert_eq!(amended, document("Example Office"));
     }
 
     #[test]

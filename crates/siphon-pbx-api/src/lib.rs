@@ -731,7 +731,8 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/operator/organisations/{id}/default-flow",
-            post(routes::numbers::operator_apply_default_flow),
+            post(routes::numbers::operator_apply_default_flow)
+                .put(routes::numbers::operator_amend_default_flow),
         )
         .route(
             "/operator/organisations/{id}/default-outbound-flow",

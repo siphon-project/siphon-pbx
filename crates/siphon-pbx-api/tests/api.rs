@@ -39348,6 +39348,452 @@ async fn the_default_flow_is_applied_once_needs_a_voice_bot_and_is_what_flow_def
     test.finish().await.expect("cleanup");
 }
 
+/// The bot the voice block of version `version` of `flow` names, `null` when it names none.
+async fn voice_block_bot(app: &mut App, flow: &str, version: i32) -> Value {
+    voice_block(app, flow, version).await["block"]["bot"].clone()
+}
+
+/// The voice block's node in version `version` of `flow`.
+async fn voice_block(app: &mut App, flow: &str, version: i32) -> Value {
+    let document = app
+        .get(&format!("/api/v1/flows/{flow}/versions/{version}"))
+        .await;
+    assert_eq!(document.status, StatusCode::OK, "{}", document.body);
+    document.body["nodes"]
+        .as_array()
+        .expect("nodes")
+        .iter()
+        .find(|node| node["block"]["type"] == "voice_bot")
+        .expect("a voice block")
+        .clone()
+}
+
+#[tokio::test]
+async fn the_default_flow_takes_an_optional_body_naming_the_operators_bot() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (flows_writer, _) = operator_token(&mut operator, "Flow writer", &["flows:write"]).await;
+    let operators = Some(json!({ "voice_bot": "operator" }));
+
+    // Without a bot in the deployment `operator` is refused as the flow without a body is, and nothing is made.
+    let without = operator
+        .as_a_program(
+            "POST",
+            &default_flow_path(&id),
+            &flows_writer,
+            operators.clone(),
+        )
+        .await;
+    assert_eq!(without.status, StatusCode::CONFLICT, "{}", without.body);
+    assert_eq!(error_code(&without), "no_deployment_voice_bot");
+    assert_eq!(office.get("/api/v1/flows").await.body, json!([]));
+    provide_a_voice_bot(&mut operator).await;
+
+    // A value that is neither `operator` nor null, or a field the body does not have, is a 422 and writes nothing.
+    for refused in [
+        json!({ "voice_bot": "assistant" }),
+        json!({ "voice_bot": 7 }),
+        json!({ "voice_bot": "operator", "walked_by_a_test": true }),
+    ] {
+        let answer = operator
+            .as_a_program(
+                "POST",
+                &default_flow_path(&id),
+                &flows_writer,
+                Some(refused.clone()),
+            )
+            .await;
+        assert_eq!(
+            answer.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{refused}: {}",
+            answer.body
+        );
+    }
+    assert_eq!(office.get("/api/v1/flows").await.body, json!([]));
+
+    // The control: with the bot there, the request that was refused as 409 makes a flow naming `operator`.
+    let created = operator
+        .as_a_program("POST", &default_flow_path(&id), &flows_writer, operators)
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.body["flow_name"], "Every call to the voice bot");
+    let flow = created.body["flow_id"].as_str().expect("id").to_owned();
+    assert_eq!(voice_block_bot(&mut office, &flow, 1).await, "operator");
+    let own = office.get("/api/v1/flows").await;
+    assert_eq!(own.body[0]["live_version"], 1);
+    assert_eq!(own.body[0]["draft_changed"], false);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_absent_body_an_empty_object_and_a_null_bot_each_make_the_flow_that_names_no_bot() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    provide_a_voice_bot(&mut operator).await;
+    let (flows_writer, _) = operator_token(&mut operator, "Flow writer", &["flows:write"]).await;
+    let (mut empty, empty_id) = onboard_other(&mut operator, "empty.test", "b@example.com").await;
+    let (mut null, null_id) = onboard_other(&mut operator, "null.test", "c@example.com").await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let mut named = Vec::new();
+    for (app, id, body) in [
+        (&mut office, office_id, None),
+        (&mut empty, empty_id, Some(json!({}))),
+        (&mut null, null_id, Some(json!({ "voice_bot": null }))),
+    ] {
+        let created = operator
+            .as_a_program("POST", &default_flow_path(&id), &flows_writer, body.clone())
+            .await;
+        assert_eq!(
+            created.status,
+            StatusCode::CREATED,
+            "{body:?}: {}",
+            created.body
+        );
+        let flow = created.body["flow_id"].as_str().expect("id").to_owned();
+        named.push(voice_block(app, &flow, 1).await);
+    }
+    // The block exists in each (so the null is not a missing block), and none names a bot.
+    for block in &named {
+        assert_eq!(block["block"]["type"], "voice_bot");
+        assert!(block["block"]["bot"].is_null(), "{block}");
+    }
+    test.finish().await.expect("cleanup");
+}
+
+/// The default flow made for the organisation, then edited by hand and published again: its instructions
+/// reworded, a hand-drawn node added and its position moved. Returns the flow's id and the version live.
+async fn hand_edited_default_flow(
+    operator: &mut App,
+    office: &mut App,
+    token: &str,
+    id: &str,
+) -> (String, i32) {
+    let created = operator
+        .as_a_program("POST", &default_flow_path(id), token, None)
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let flow = created.body["flow_id"].as_str().expect("id").to_owned();
+    let record = office.get(&format!("/api/v1/flows/{flow}")).await;
+    let mut draft = record.body["draft"].clone();
+    for node in draft["nodes"].as_array_mut().expect("nodes") {
+        if node["block"]["type"] == "voice_bot" {
+            node["block"]["instructions"] = json!("Reworded by hand, with   odd   spacing.");
+            node["block"]["max_secs"] = json!(111);
+            node["position"] = json!({ "x": 4.5, "y": 9.0 });
+            node["label"] = json!("Front desk bot");
+        }
+    }
+    draft["nodes"].as_array_mut().expect("nodes").push(json!(
+        { "id": "spare", "position": { "x": 1.0, "y": 2.0 }, "label": "spare", "block": { "type": "hang_up" } }
+    ));
+    let saved = office
+        .json(
+            "PUT",
+            &format!("/api/v1/flows/{flow}/draft"),
+            json!({ "revision": record.body["revision"], "flow": draft }),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    let published = office
+        .json(
+            "POST",
+            &format!("/api/v1/flows/{flow}/publish"),
+            json!({ "revision": saved.body["revision"] }),
+        )
+        .await;
+    assert_eq!(published.body["result"], "published", "{}", published.body);
+    assert_eq!(version_count(office, &flow).await, 2);
+    (flow, 2)
+}
+
+#[tokio::test]
+async fn amending_the_default_flow_changes_only_the_bot_and_is_idempotent_and_reversible() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    provide_a_voice_bot(&mut operator).await;
+    let (flows_writer, _) = operator_token(&mut operator, "Flow writer", &["flows:write"]).await;
+    let (flow, live) =
+        hand_edited_default_flow(&mut operator, &mut office, &flows_writer, &id).await;
+    let before = office
+        .get(&format!("/api/v1/flows/{flow}/versions/{live}"))
+        .await
+        .body;
+
+    // To the operator's bot: a new version, 201, naming it.
+    let set = operator
+        .as_a_program(
+            "PUT",
+            &default_flow_path(&id),
+            &flows_writer,
+            Some(json!({ "voice_bot": "operator" })),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::CREATED, "{}", set.body);
+    assert_eq!(set.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(
+        set.body,
+        json!({ "flow_id": flow, "flow_name": "Every call to the voice bot",
+                "live_version": live + 1, "voice_bot": "operator" })
+    );
+    // Every other node, edge and hand edit is what it was: the new version is the old one with that one field.
+    let after = office
+        .get(&format!("/api/v1/flows/{flow}/versions/{}", live + 1))
+        .await
+        .body;
+    let mut expected = before.clone();
+    for node in expected["nodes"].as_array_mut().expect("nodes") {
+        if node["block"]["type"] == "voice_bot" {
+            node["block"]["bot"] = json!("operator");
+        }
+    }
+    assert_eq!(after, expected);
+    assert_ne!(after, before, "the control: the bot did change");
+    // The draft is the version, so the administrator sees nothing pending.
+    let listed = office.get("/api/v1/flows").await;
+    assert_eq!(listed.body[0]["draft_changed"], false);
+    assert_eq!(listed.body[0]["live_version"], live + 1);
+
+    // The same again: 200, the same version, no second one.
+    let again = operator
+        .as_a_program(
+            "PUT",
+            &default_flow_path(&id),
+            &flows_writer,
+            Some(json!({ "voice_bot": "operator" })),
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    assert_eq!(again.body["live_version"], live + 1);
+    assert_eq!(version_count(&mut office, &flow).await, 3);
+
+    // And back to the organisation's own bot: one more version, the one before the first change again.
+    let cleared = operator
+        .as_a_program(
+            "PUT",
+            &default_flow_path(&id),
+            &flows_writer,
+            Some(json!({ "voice_bot": null })),
+        )
+        .await;
+    assert_eq!(cleared.status, StatusCode::CREATED, "{}", cleared.body);
+    assert_eq!(cleared.body["live_version"], live + 2);
+    assert!(cleared.body["voice_bot"].is_null());
+    let restored = office
+        .get(&format!("/api/v1/flows/{flow}/versions/{}", live + 2))
+        .await
+        .body;
+    assert_eq!(restored, before);
+    let cleared_again = operator
+        .as_a_program(
+            "PUT",
+            &default_flow_path(&id),
+            &flows_writer,
+            Some(json!({ "voice_bot": null })),
+        )
+        .await;
+    assert_eq!(
+        cleared_again.status,
+        StatusCode::OK,
+        "{}",
+        cleared_again.body
+    );
+    assert_eq!(version_count(&mut office, &flow).await, 4);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn amending_the_default_flow_is_refused_with_a_code_for_each_reason_and_each_has_a_control() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (flows_writer, _) = operator_token(&mut operator, "Flow writer", &["flows:write"]).await;
+    let (numbers_writer, _) =
+        operator_token(&mut operator, "Number writer", &["numbers:write"]).await;
+    let body = Some(json!({ "voice_bot": "operator" }));
+
+    // No default flow yet: 404 that says how to make one, and nothing is made.
+    let none = operator
+        .as_a_program("PUT", &default_flow_path(&id), &flows_writer, body.clone())
+        .await;
+    assert_eq!(none.status, StatusCode::NOT_FOUND, "{}", none.body);
+    assert_eq!(error_code(&none), "not_found");
+    assert_eq!(office.get("/api/v1/flows").await.body, json!([]));
+
+    // The operator's bot asked for while the deployment has none: the flow is made without a name first.
+    provide_a_voice_bot(&mut operator).await;
+    let created = operator
+        .as_a_program("POST", &default_flow_path(&id), &flows_writer, None)
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let flow = created.body["flow_id"].as_str().expect("id").to_owned();
+    let removed = operator.delete("/api/v1/operator/voice-bot").await;
+    assert!(removed.status.is_success(), "{}", removed.body);
+    let no_bot = operator
+        .as_a_program("PUT", &default_flow_path(&id), &flows_writer, body.clone())
+        .await;
+    assert_eq!(no_bot.status, StatusCode::CONFLICT, "{}", no_bot.body);
+    assert_eq!(error_code(&no_bot), "no_deployment_voice_bot");
+    assert_eq!(version_count(&mut office, &flow).await, 1);
+    // ... and clearing the name needs no bot in the deployment: the same route, accepted.
+    let cleared = operator
+        .as_a_program(
+            "PUT",
+            &default_flow_path(&id),
+            &flows_writer,
+            Some(json!({ "voice_bot": null })),
+        )
+        .await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
+    provide_a_voice_bot(&mut operator).await;
+
+    // The body: a value that is not `operator`, a field left out, one it does not have, none at all: 422.
+    for refused in [
+        Some(json!({ "voice_bot": "assistant" })),
+        Some(json!({})),
+        Some(json!({ "voice_bot": "operator", "walked_by_a_test": true })),
+    ] {
+        let answer = operator
+            .as_a_program(
+                "PUT",
+                &default_flow_path(&id),
+                &flows_writer,
+                refused.clone(),
+            )
+            .await;
+        assert!(
+            answer.status == StatusCode::UNPROCESSABLE_ENTITY
+                || answer.status == StatusCode::BAD_REQUEST,
+            "{refused:?}: {} {}",
+            answer.status,
+            answer.body
+        );
+    }
+    assert_eq!(version_count(&mut office, &flow).await, 1);
+
+    // A scope that is not flows:write.
+    let wrong = operator
+        .as_a_program(
+            "PUT",
+            &default_flow_path(&id),
+            &numbers_writer,
+            body.clone(),
+        )
+        .await;
+    assert_eq!(wrong.status, StatusCode::FORBIDDEN, "{}", wrong.body);
+    assert_eq!(error_code(&wrong), "missing_scope");
+
+    // Unpublished changes in the draft: 409 draft_pending, and nothing published.
+    let record = office.get(&format!("/api/v1/flows/{flow}")).await;
+    let mut draft = record.body["draft"].clone();
+    draft["nodes"][1]["block"]["instructions"] = json!("Edited, not published.");
+    let saved = office
+        .json(
+            "PUT",
+            &format!("/api/v1/flows/{flow}/draft"),
+            json!({ "revision": record.body["revision"], "flow": draft }),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    let pending = operator
+        .as_a_program("PUT", &default_flow_path(&id), &flows_writer, body.clone())
+        .await;
+    assert_eq!(pending.status, StatusCode::CONFLICT, "{}", pending.body);
+    assert_eq!(error_code(&pending), "draft_pending");
+    assert_eq!(version_count(&mut office, &flow).await, 1);
+
+    // The voice block removed by the administrator: 409 no_voice_block. (The control is every success above.)
+    let mut without = draft.clone();
+    without["nodes"] = json!([
+        { "id": "inbound", "position": { "x": 0, "y": 0 },
+          "block": { "type": "inbound", "numbers": [], "ranges": [], "catch_all": true } },
+        { "id": "bye", "position": { "x": 200, "y": 0 }, "block": { "type": "hang_up" } }
+    ]);
+    without["edges"] = json!([ { "from": "inbound", "port": "next", "to": "bye" } ]);
+    let resaved = office
+        .json(
+            "PUT",
+            &format!("/api/v1/flows/{flow}/draft"),
+            json!({ "revision": saved.body["revision"], "flow": without }),
+        )
+        .await;
+    assert_eq!(resaved.status, StatusCode::OK, "{}", resaved.body);
+    let published = office
+        .json(
+            "POST",
+            &format!("/api/v1/flows/{flow}/publish"),
+            json!({ "revision": resaved.body["revision"] }),
+        )
+        .await;
+    assert_eq!(published.body["result"], "published", "{}", published.body);
+    let versions = version_count(&mut office, &flow).await;
+    let gone = operator
+        .as_a_program("PUT", &default_flow_path(&id), &flows_writer, body)
+        .await;
+    assert_eq!(gone.status, StatusCode::CONFLICT, "{}", gone.body);
+    assert_eq!(error_code(&gone), "no_voice_block");
+    assert_eq!(version_count(&mut office, &flow).await, versions);
+
+    // An organisation that does not exist.
+    let nobody = operator
+        .as_a_program(
+            "PUT",
+            &default_flow_path("00000000-0000-4000-8000-000000000001"),
+            &flows_writer,
+            Some(json!({ "voice_bot": "operator" })),
+        )
+        .await;
+    assert_eq!(nobody.status, StatusCode::NOT_FOUND, "{}", nobody.body);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn amending_the_default_flow_is_audited_with_the_token_and_an_unchanged_one_is_not() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    provide_a_voice_bot(&mut operator).await;
+    let (flows_writer, _) = operator_token(&mut operator, "Flow writer", &["flows:write"]).await;
+    let created = operator
+        .as_a_program("POST", &default_flow_path(&id), &flows_writer, None)
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let set = || Some(json!({ "voice_bot": "operator" }));
+    for expected in [StatusCode::CREATED, StatusCode::OK] {
+        let answer = operator
+            .as_a_program("PUT", &default_flow_path(&id), &flows_writer, set())
+            .await;
+        assert_eq!(answer.status, expected, "{}", answer.body);
+    }
+    let log = office.get("/api/v1/audit?limit=100").await;
+    let entries: Vec<(String, String, String)> = log
+        .body
+        .as_array()
+        .expect("entries")
+        .iter()
+        .filter(|entry| entry["action"] == "flow.voice_bot_set")
+        .map(|entry| {
+            (
+                entry["actor_kind"].as_str().unwrap_or_default().to_owned(),
+                entry["token"].as_str().unwrap_or_default().to_owned(),
+                entry["subject"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        vec![(
+            "operator".to_owned(),
+            "Flow writer".to_owned(),
+            "operator on Every call to the voice bot".to_owned()
+        )],
+        "one row: the change, and not the retry that changed nothing"
+    );
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn the_default_flow_is_refused_while_another_flow_holds_every_other_number() {
     let test = TestDatabase::migrated().await.expect("test database");
@@ -41895,6 +42341,15 @@ async fn every_answer_of_an_operator_route_fits_the_schema_the_document_gives_it
         409,
     )
     .await;
+    api.call(
+        &mut operator,
+        "PUT",
+        &format!("{by_id}/default-flow"),
+        &me,
+        Some(json!({ "voice_bot": "operator" })),
+        404,
+    )
+    .await;
     let bot = json!({ "name": "Reception bot", "endpoint": "wss://bot.example.com/media", "secret": "a-long-shared-secret", "context": "organisation", "media": "engine_turns", "audio": { "echo_cancellation": true, "ws_vad_engine": "energy" } });
     // Bringing organisations up to the default needs a bot to bring them to.
     api.call(
@@ -42148,6 +42603,25 @@ async fn every_answer_of_an_operator_route_fits_the_schema_the_document_gives_it
         .await;
     api.call(&mut operator, "GET", template, &[], None, 404)
         .await;
+    // The default flow's bot amended, new version and then the same again.
+    api.call(
+        &mut operator,
+        "PUT",
+        &format!("{by_id}/default-flow"),
+        &me,
+        Some(json!({ "voice_bot": "operator" })),
+        201,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "PUT",
+        &format!("{by_id}/default-flow"),
+        &me,
+        Some(json!({ "voice_bot": "operator" })),
+        200,
+    )
+    .await;
     api.call(
         &mut operator,
         "POST",

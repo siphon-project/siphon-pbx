@@ -384,6 +384,11 @@ pub const ROUTES: &[Route] = &[
         FLOWS_WRITE,
     ),
     route(
+        "PUT",
+        "/operator/organisations/{id}/default-flow",
+        FLOWS_WRITE,
+    ),
+    route(
         "POST",
         "/operator/organisations/{id}/default-flow/replace",
         FLOWS_WRITE,
