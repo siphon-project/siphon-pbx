@@ -6,6 +6,7 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+
 ### Changed
 
 - **A trunk that registers now sends its calls out from the node that registers it, unless set otherwise.**
@@ -20,7 +21,18 @@ All notable changes to siphon-pbx are documented here. The format follows
   that accepts calls only from the address that registered the account answered 403 on the node that did not
   register the trunk. The leg now goes to the owning node over the signed hop, as a flow's call out through such a
   trunk already did once `outbound_via_owner` was set, which is now the default (#538).
+
+- **The payload-type numbers each party agreed are kept across a bridge, a warm transfer join and a cold transfer.**
+  A telephone-event number one side agreed (for example 96) is no longer replaced by the other side's (101) on
+  the far leg (RFC 3264 section 8.3.2).
+
 ### Added
+
+- **The web interface can be framed by named origins.** `SIPHON_PBX_FRAME_ANCESTORS` (YAML `frame_ancestors`) takes a
+  comma-separated list of exact origins. Set, every response's content security policy names them in
+  `frame-ancestors` and `X-Frame-Options` is left out, since it cannot name an origin. Unset, nothing changes:
+  `X-Frame-Options: DENY` and `frame-ancestors 'none'`. An entry that is not one exact origin (a wildcard, a path, a
+  user, a bad port or host) stops the start, naming the variable.
 
 - **A voice block can name the operator's bot.** The reserved value `operator` in a voice, spoken menu or prepare
   bot block's bot field hands the call to the deployment's bot whatever bots the organisation has of its own, so an
@@ -29,13 +41,6 @@ All notable changes to siphon-pbx are documented here. The format follows
   later takes the block's unavailable output. The flow editor's bot picker offers it, and the flow schema lists it.
 - **siphon-sip 1.23.0, siphon-rtp 1.3.0 and the control SDK 0.18.0.** The telephony stack and the e2e pins move up
   together.
-
-### Fixed
-
-- **The payload-type numbers each party agreed are kept across a bridge, a warm transfer join and a cold transfer.**
-  A telephone-event number one side agreed (for example 96) is no longer replaced by the other side's (101) on
-  the far leg (RFC 3264 section 8.3.2).
-### Added
 
 - **A trusted reverse proxy can sign people in.** With single-organisation mode, `SIPHON_PBX_TRUSTED_PROXY_SOURCES`
   and `SIPHON_PBX_TRUSTED_PROXY_SECRET_FILE` make every request the user named by the proxy's identity headers, when
@@ -120,12 +125,6 @@ All notable changes to siphon-pbx are documented here. The format follows
   with the token beside it and the call's record names the token as who asked. Without it, a provisioning system
   needed a token issued by hand in the console for every organisation before it could place one call. The token
   page offers the scope and `docs/integrator-api.md` and the OpenAPI document describe the routes.
-- **The web interface can be framed by named origins.** `SIPHON_PBX_FRAME_ANCESTORS` (YAML `frame_ancestors`) takes a
-  comma-separated list of exact origins. Set, every response's content security policy names them in
-  `frame-ancestors` and `X-Frame-Options` is left out, since it cannot name an origin. Unset, nothing changes:
-  `X-Frame-Options: DENY` and `frame-ancestors 'none'`. An entry that is not one exact origin (a wildcard, a path, a
-  user, a bad port or host) stops the start, naming the variable.
-
 - **A voice bot behind an internal load balancer can name its instance by IP address.** A bot has a new optional
   `instance_network`, a list of one to eight CIDRs (migration 0147, expanding), set wherever `instance_domain` is: the
   organisation's and the operator's bot routes, the operator's by-name route, `voice-bot.yaml` and the console. A

@@ -484,6 +484,16 @@ impl App {
                 .map(|origin| (*origin).to_owned())
                 .collect::<Vec<_>>()
                 .into(),
+            ..self.state.clone()
+        };
+        Self {
+            router: router(state.clone()),
+            state,
+            host: self.host.clone(),
+            cookie: self.cookie.clone(),
+        }
+    }
+
     /// This browser, at a server that serves the one organisation with external reference `reference` and is
     /// signed in to by a trusted proxy connecting from [`PROXY_NETWORK`] with [`PROXY_SECRET`].
     fn signed_in_by_proxy(&self, reference: &str) -> Self {

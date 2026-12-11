@@ -1750,6 +1750,7 @@ impl Config {
             .and_then(listed)
         {
             config.frame_ancestors = origins;
+        }
         if let Some(sources) = lookup(environment::TRUSTED_PROXY_SOURCES)
             .as_deref()
             .and_then(listed)
