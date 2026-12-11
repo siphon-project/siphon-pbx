@@ -27,11 +27,11 @@ All notable changes to siphon-pbx are documented here. The format follows
   host-namespace deploy is not fully fixed by this release:** a call toward Teams that finds no probe connection
   up, and the ACK and BYE of every call, still leave with the phones' TLS identity until siphon-sip 1.23.2, which
   1.0.14 pins.
-- **A password sign-in no longer leaves the console on the sign-in page.** Since 1.0.9 a signed-in answer carries
-  `second_factor` (where the session stands), and the console read any `second_factor` as a request for a code: the
-  session was open, but the form stayed up, still showing "Your session ended" from before. Only a pending sign-in
-  inside it asks for a code now, for operators and organisation users alike. The notice is an info notice above the
-  fields instead of bare text under the password.
+- **An operator's password sign-in no longer leaves the console on the sign-in page.** Since 1.0.9 an operator's
+  signed-in answer carries `second_factor` (where the session stands), and the console read any `second_factor` as a
+  request for a code: the session was open, but the form stayed up, still showing "Your session ended" from before.
+  Only a pending sign-in inside it asks for a code now. Organisation users were not affected (their answer holds it
+  inside `user`). The notice is an info notice above the fields instead of bare text under the password.
 
 ## [1.0.12] - 2026-12-11
 

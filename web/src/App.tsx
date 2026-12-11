@@ -104,6 +104,11 @@ export function operatorBoot(answer: OperatorMe): Boot {
     : { state: "operator", operator: answer.operator, locale: answer.locale, requirement: answer.second_factor };
 }
 
+/** Where an organisation user's session leads: the app, or the enrolment screen while a second factor is owed. */
+export function organisationBoot(me: Me): Boot {
+  return mustEnrol(me.user?.second_factor) ? { state: "enrolment-user", me } : { state: "signed-in", me };
+}
+
 /** Who a session probe finds signed in, or null when there is no valid session. */
 async function signedInAs<T>(load: () => Promise<T>): Promise<T | null> {
   try {
@@ -163,14 +168,13 @@ export function App() {
    *  that reads it renders: a member's would only be refused. */
   const enter = useCallback((me: Me) => {
     // Nothing of the app may start for a session that can only enrol: its first calls would all be refused.
-    if (mustEnrol(me.user?.second_factor)) {
-      setBoot({ state: "enrolment-user", me });
-      return;
+    const next = organisationBoot(me);
+    if (next.state === "signed-in") {
+      const access = accessOf(me);
+      setAccess(access);
+      allowDirectory(directorySource(me), listedParts(access));
     }
-    const access = accessOf(me);
-    setAccess(access);
-    allowDirectory(directorySource(me), listedParts(access));
-    setBoot({ state: "signed-in", me });
+    setBoot(next);
   }, []);
 
   const start = useCallback(async () => {
