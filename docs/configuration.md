@@ -1157,6 +1157,12 @@ so the stack resolves through it. Set by the script, never by hand.
 A siphon-sip image for `ims.sh` to run instead of the pinned one.
 - Default: unset (the pinned image). Read by: `deploy/e2e/ims.sh`.
 
+### `SIPHON_PBX_E2E_RECORD_LIVE_SOURCES`
+Any value runs the `telephony.sh` scenario that checks a warm transfer's consult is mixed into the call's recording.
+Set it only on a stack whose siphon-sip has `record_add_source` (1.24.0) on a siphon-rtp that lists
+`record_live_sources` (1.4.0): on an older one the scenario would rightly fail. Unset, it prints that it was skipped.
+- Default: unset (skipped). Read by: `deploy/e2e/telephony.sh`.
+
 ### `SIPHON_PBX_E2E_REGISTRAR`
 `valkey` runs `cluster.sh`'s two nodes with siphon-sip's registrar in one Valkey over TLS, with a password
 and a private CA; `memory` keeps it in memory, and the restart step then shows nothing is kept.
