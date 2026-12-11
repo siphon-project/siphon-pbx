@@ -8,6 +8,12 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A voice bot's warm-transfer consult is in the call's recording.** When the destination answers the consult,
+  the consult is mixed into the caller's open recording (caller on the left, destination and consult bot on the
+  right, the hold audio left out), so the recording is one part that is true to the clock. It is taken out before
+  the bridge and when a consult ends unbridged. Needs siphon-sip 1.24.0 (siphon-rtp 1.4.0); on an older engine
+  the call carries on as before with the consult out of the recording, and the PBX logs an error.
+
 - **`context.called.routed`: the number the call was routed by.** A carrier that delivers to a registering trunk's
   contact often writes the registration's username as the Request-URI user, so a voice bot's brief and a Remote
   announcement endpoint's request named the username in `called.number` and nothing named the number that was rung.
