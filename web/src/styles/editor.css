@@ -3,18 +3,20 @@
 .editor {
   display: grid;
   grid-template-columns: 220px minmax(0, 1fr) 320px;
-  grid-template-rows: 56px minmax(0, 1fr);
+  grid-template-rows: 56px auto minmax(0, 1fr);
   grid-template-areas:
     "head head head"
+    "notices notices notices"
     "palette canvas inspector";
   height: 100%;
   background: var(--bg);
 }
 
 .editor.simulating {
-  grid-template-rows: 56px minmax(0, 1fr) 232px;
+  grid-template-rows: 56px auto minmax(0, 1fr) 232px;
   grid-template-areas:
     "head head head"
+    "notices notices notices"
     "palette canvas inspector"
     "palette simulation inspector";
 }
@@ -65,6 +67,16 @@
   display: flex;
   align-items: center;
   gap: 10px;
+}
+
+/* The operator and grace banners. They are full-width rows of their own: a banner that is a bare grid child
+   is auto-placed into whichever cell is free, which put it inside the 220px palette. The row is auto, so it
+   takes no height when nothing is shown. */
+.editor-notices {
+  grid-area: notices;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
 }
 
 .editor-banner {
