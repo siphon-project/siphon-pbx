@@ -16,11 +16,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
 import type {
-  Bans,
+  Ban,
   Binding,
+  Clustered,
   LiveCall,
   LogRecord,
   MediaSystem,
+  NodeResult,
+  OperatorTrunkRegistration,
   PbxLog,
   PbxLogDetail,
   PbxSystem,
@@ -36,9 +39,11 @@ import { Confirm } from "../components/Modal";
 import { Empty, Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
 import { nodeNames, gapNotice, restartedNotice, unreachableNotice } from "../clusterLog";
-import { ago } from "../format";
+import { ago, until } from "../format";
 import { intlTag } from "../i18n";
 import {
+  actionSummary,
+  bansByAddress,
   branchTone,
   callTone,
   count,
@@ -48,11 +53,12 @@ import {
   metricsAreUninitialised,
   permille,
   remaining,
+  trunkStateTone,
   uptime,
   valueAt,
 } from "../system";
 import { type ClusterLogState, useClusterLog } from "./useClusterLog";
-import { ByLabel, Line, Metric, Metrics, Reads, State } from "./SystemParts";
+import { ByLabel, ClusterReads, Line, Metric, Metrics, NodeChip, Reads, State } from "./SystemParts";
 
 /** How often every panel is read again. The same interval the sidebar's live-call light uses, for the same
  *  reason: often enough to be live, rare enough that a page left open is not a load on siphon-sip. */
@@ -89,9 +95,11 @@ export function SystemPage() {
   const [media, setMedia] = useState<MediaSystem | null>(null);
   const [pbx, setPbx] = useState<PbxSystem | null>(null);
   const [graphs, setGraphs] = useState<Record<string, Reading<Range>>>({});
-  const [registrations, setRegistrations] = useState<Reading<Binding[]> | null>(null);
-  const [calls, setCalls] = useState<Reading<LiveCall[]> | null>(null);
-  const [bans, setBans] = useState<Reading<Bans> | null>(null);
+  const [registrations, setRegistrations] = useState<Clustered<Binding> | null>(null);
+  const [trunkRegistrations, setTrunkRegistrations] =
+    useState<Reading<OperatorTrunkRegistration[]> | null>(null);
+  const [calls, setCalls] = useState<Clustered<LiveCall> | null>(null);
+  const [bans, setBans] = useState<Clustered<Ban> | null>(null);
   const [confirming, setConfirming] = useState<{
     title: string;
     message: string;
@@ -118,6 +126,7 @@ export function SystemPage() {
     api.operator.system.media().then(keep(setMedia), () => {});
     api.operator.system.pbx().then(keep(setPbx), () => {});
     api.operator.system.registrations().then(keep(setRegistrations), () => {});
+    api.operator.system.trunkRegistrations().then(keep(setTrunkRegistrations), () => {});
     api.operator.system.calls().then(keep(setCalls), () => {});
     api.operator.system.bans().then(keep(setBans), () => {});
     for (const graph of GRAPHS) {
@@ -136,11 +145,17 @@ export function SystemPage() {
     return () => window.clearInterval(timer);
   }, [load]);
 
-  /** Carry one action out, say what happened, and read everything again so the row it acted on is gone. */
-  const act = (what: string, run: () => Promise<unknown>) => async () => {
+  /** Carry one action out, say what each node did, and read everything again so the row it acted on is gone.
+   *
+   *  An action that some node did not take is shown as an error even when another did, because "done" is
+   *  not true of the node that could not be reached. */
+  const act = (what: string, run: () => Promise<{ nodes: NodeResult[] }>) => async () => {
     try {
-      await run();
-      toast(what);
+      const done = await run();
+      const refused = done.nodes.some((node) =>
+        ["failed", "node_unreachable", "not_configured"].includes(node.outcome),
+      );
+      toast(actionSummary(what, done.nodes), { error: refused });
       load();
     } catch (error) {
       toastError(error);
@@ -225,64 +240,119 @@ export function SystemPage() {
         ) : null}
 
         {section === "registrations" ? (
-          <div className="card panel stack">
-            <div className="panel-head">
-              <h2>Registrations siphon-sip holds</h2>
-              <span className="faint" style={{ marginLeft: "auto", fontSize: 12.5 }}>
-                one row per contact, so a phone registered twice appears twice
-              </span>
+          <div className="stack">
+            <div className="card panel stack">
+              <div className="panel-head">
+                <h2>Phones registered here</h2>
+                <span className="faint" style={{ marginLeft: "auto", fontSize: 12.5 }}>
+                  every node's siphon-sip, one row per contact, so a phone registered twice appears twice
+                </span>
+              </div>
+              <ClusterReads
+                reading={registrations ?? { configured: false, unavailable: null, value: null, nodes: [], unreachable: [] }}
+                notConfigured="siphon-sip's admin API is not configured, so its registrations cannot be read."
+              >
+                {(bindings) =>
+                  bindings.length === 0 ? (
+                    <Empty title="No phone is registered">
+                      No phone currently holds a binding with siphon-sip on the nodes that could be read.
+                      Trunks that register out to a carrier are listed below.
+                    </Empty>
+                  ) : (
+                    <div className="stack-tight">
+                      {bindings.map((binding, index) => (
+                        <div key={`${binding.node}-${binding.aor}-${index}`} className="list-row">
+                          <Icon name="people" size={15} />
+                          <span className="mono">{binding.aor}</span>
+                          <NodeChip node={binding.node} />
+                          {binding.transport ? <State tone="idle">{binding.transport}</State> : null}
+                          {binding.nated ? <State tone="warn">behind NAT</State> : null}
+                          {/* The contact is where siphon-sip will send the INVITE, and the source is where
+                              the REGISTER came from. Showing both is the whole NAT diagnosis: a phone whose
+                              contact names an address its REGISTER did not come from cannot be rung there. */}
+                          <span className="faint mono">{binding.uri}</span>
+                          <span className="faint mono">from {binding.source_addr ?? "an unknown source"}</span>
+                          <span className="faint" style={{ marginLeft: "auto" }}>
+                            {binding.expires_remaining > 0
+                              ? `${binding.expires_remaining}s to refresh`
+                              : "expiring"}
+                          </span>
+                          <button
+                            className="btn small"
+                            type="button"
+                            onClick={() =>
+                              setConfirming({
+                                title: "Drop this registration?",
+                                message: `Every contact of ${binding.aor} is removed from siphon-sip on node ${binding.node}, which holds it. Nothing is sent to the phone: it finds out at its next REGISTER, and until then calls to it will not be delivered.`,
+                                confirm: "Drop it",
+                                act: act(
+                                  "the registration was dropped",
+                                  () => api.operator.system.dropRegistration(binding.aor, binding.node),
+                                ),
+                              })
+                            }
+                          >
+                            <Icon name="trash" size={13} strokeWidth={1.8} />
+                            Drop
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )
+                }
+              </ClusterReads>
             </div>
-            <Reads
-              reading={registrations ?? { configured: false, unavailable: null, value: null }}
-              notConfigured="siphon-sip's admin API is not configured, so its registrations cannot be read."
-            >
-              {(bindings) =>
-                bindings.length === 0 ? (
-                  <Empty title="Nothing is registered">
-                    No phone or trunk currently holds a binding with siphon-sip.
-                  </Empty>
-                ) : (
-                  <div className="stack-tight">
-                    {bindings.map((binding, index) => (
-                      <div key={`${binding.aor}-${index}`} className="list-row">
-                        <Icon name="people" size={15} />
-                        <span className="mono">{binding.aor}</span>
-                        {binding.transport ? <State tone="idle">{binding.transport}</State> : null}
-                        {binding.nated ? <State tone="warn">behind NAT</State> : null}
-                        {/* The contact is where siphon-sip will send the INVITE, and the source is where
-                            the REGISTER came from. Showing both is the whole NAT diagnosis: a phone whose
-                            contact names an address its REGISTER did not come from cannot be rung there. */}
-                        <span className="faint mono">{binding.uri}</span>
-                        <span className="faint mono">from {binding.source_addr ?? "an unknown source"}</span>
-                        <span className="faint" style={{ marginLeft: "auto" }}>
-                          {binding.expires_remaining > 0
-                            ? `${binding.expires_remaining}s to refresh`
-                            : "expiring"}
-                        </span>
-                        <button
-                          className="btn small"
-                          type="button"
-                          onClick={() =>
-                            setConfirming({
-                              title: "Drop this registration?",
-                              message: `Every contact of ${binding.aor} is removed from siphon-sip. Nothing is sent to the phone: it finds out at its next REGISTER, and until then calls to it will not be delivered.`,
-                              confirm: "Drop it",
-                              act: act(
-                                "the registration was dropped",
-                                () => api.operator.system.dropRegistration(binding.aor),
-                              ),
-                            })
-                          }
-                        >
-                          <Icon name="trash" size={13} strokeWidth={1.8} />
-                          Drop
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )
-              }
-            </Reads>
+
+            <div className="card panel stack">
+              <div className="panel-head">
+                <h2>Trunks registered out</h2>
+                <span className="faint" style={{ marginLeft: "auto", fontSize: 12.5 }}>
+                  every organisation's trunks that register to a carrier, as each live node last reported them
+                </span>
+              </div>
+              <Reads
+                reading={trunkRegistrations ?? { configured: false, unavailable: null, value: null }}
+                notConfigured={null}
+              >
+                {(rows) =>
+                  rows.length === 0 ? (
+                    <Empty title="No trunk is registering out">
+                      No live node has reported an outbound registration. A trunk that registers to a carrier
+                      appears here once the node that owns it has reported on it.
+                    </Empty>
+                  ) : (
+                    <div className="stack-tight">
+                      {rows.map((row) => (
+                        <div key={`${row.trunk_id}-${row.node}`} className="list-row">
+                          <Icon name="outbound" size={15} />
+                          <b>{row.trunk_name}</b>
+                          <span className="faint">{row.organisation}</span>
+                          <State tone={trunkStateTone(row.state)}>{row.state}</State>
+                          <span className="faint">
+                            owner <NodeChip node={row.owner_node ?? "none"} />
+                          </span>
+                          {row.node !== row.owner_node ? (
+                            <span className="faint">
+                              reported by <NodeChip node={row.node} />
+                            </span>
+                          ) : null}
+                          <span className="faint" style={{ marginLeft: "auto" }}>
+                            {row.expires_at ? `expires ${until(row.expires_at)}` : "no expiry"}
+                          </span>
+                          <span className="faint">refreshed {ago(row.updated_at)}</span>
+                          <span className="faint mono">
+                            {row.status_code !== null ? `last response ${row.status_code}` : "no failure"}
+                          </span>
+                          <span className="faint mono">
+                            {row.failure_count} {row.failure_count === 1 ? "failure" : "failures"}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )
+                }
+              </Reads>
+            </div>
           </div>
         ) : null}
 
@@ -290,22 +360,27 @@ export function SystemPage() {
           <div className="card panel stack">
             <div className="panel-head">
               <h2>Calls siphon-sip is carrying</h2>
+              <span className="faint" style={{ marginLeft: "auto", fontSize: 12.5 }}>
+                every node's siphon-sip; ending a call goes to the node that carries it
+              </span>
             </div>
-            <Reads
-              reading={calls ?? { configured: false, unavailable: null, value: null }}
+            <ClusterReads
+              reading={calls ?? { configured: false, unavailable: null, value: null, nodes: [], unreachable: [] }}
               notConfigured="siphon-sip's admin API is not configured, so its live calls cannot be read."
             >
               {(live) =>
                 live.length === 0 ? (
                   <Empty title="No call is up">
-                    Nothing is being carried right now. Calls that have finished are in the call log.
+                    Nothing is being carried right now on the nodes that could be read. Calls that have
+                    finished are in the call log.
                   </Empty>
                 ) : (
                   <div className="stack">
                     {live.map((call) => (
-                      <div key={call.call_id} className="stack-tight">
+                      <div key={`${call.node}-${call.call_id}`} className="stack-tight">
                         <div className="list-row">
                           <State tone={callTone(call.state)}>{call.state}</State>
+                          <NodeChip node={call.node} />
                           <span className="mono">{call.a_party ?? "caller unknown"}</span>
                           <Icon name="chevron" size={13} />
                           <span className="mono">{call.b_party ?? "not answered"}</span>
@@ -321,10 +396,10 @@ export function SystemPage() {
                             onClick={() =>
                               setConfirming({
                                 title: "End this call?",
-                                message: `siphon-sip tears the call down at once, choosing BYE, CANCEL or a decline from its state. Whoever is on it will be cut off.`,
+                                message: `Node ${call.node}, which carries it, tears the call down at once, choosing BYE, CANCEL or a decline from its state. Whoever is on it will be cut off.`,
                                 confirm: "End the call",
                                 act: act("the call was ended", () =>
-                                  api.operator.system.hangUp(call.call_id),
+                                  api.operator.system.hangUp(call.call_id, call.node),
                                 ),
                               })
                             }
@@ -359,7 +434,7 @@ export function SystemPage() {
                   </div>
                 )
               }
-            </Reads>
+            </ClusterReads>
           </div>
         ) : null}
 
@@ -367,25 +442,32 @@ export function SystemPage() {
           <div className="card panel stack">
             <div className="panel-head">
               <h2>Sources siphon-sip is blocking</h2>
+              <span className="faint" style={{ marginLeft: "auto", fontSize: 12.5 }}>
+                each node blocks what it saw fail; lifting a block lifts it on every node
+              </span>
             </div>
-            <Reads
-              reading={bans ?? { configured: false, unavailable: null, value: null }}
+            <ClusterReads
+              reading={bans ?? { configured: false, unavailable: null, value: null, nodes: [], unreachable: [] }}
               notConfigured="siphon-sip's admin API is not configured, so its blocked sources cannot be read."
             >
               {(held) =>
-                held.banned.length === 0 ? (
+                held.length === 0 ? (
                   <Empty title="Nothing is blocked">
-                    No source has failed authentication often enough to be blocked. siphon-sip is watching:
-                    it says so for itself, and a siphon-sip with no ban store at all reads as unavailable
-                    here rather than as an empty list.
+                    No source has failed authentication often enough to be blocked on the nodes that could
+                    be read. siphon-sip is watching: it says so for itself, and a siphon-sip with no ban
+                    store at all reads as unavailable here rather than as an empty list.
                   </Empty>
                 ) : (
                   <div className="stack-tight">
-                    {held.banned.map((ban) => (
+                    {bansByAddress(held).map((ban) => (
                       <div key={ban.ip} className="list-row">
                         <Icon name="shield" size={15} />
                         <span className="mono">{ban.ip}</span>
-                        <span className="faint">{remaining(ban.expires_remaining)}</span>
+                        {ban.holders.map((holder) => (
+                          <span key={holder.node} className="faint">
+                            <NodeChip node={holder.node} /> {remaining(holder.expires_remaining)}
+                          </span>
+                        ))}
                         <button
                           className="btn small"
                           type="button"
@@ -393,7 +475,7 @@ export function SystemPage() {
                           onClick={() =>
                             setConfirming({
                               title: "Let this address through again?",
-                              message: `${ban.ip} can reach siphon-sip again at once. It was blocked for failing authentication repeatedly, so lift it only if you know whose it is.`,
+                              message: `${ban.ip} can reach siphon-sip again at once, on every node. It was blocked for failing authentication repeatedly, so lift it only if you know whose it is.`,
                               confirm: "Lift the block",
                               act: act("the block was lifted", () =>
                                 api.operator.system.unban(ban.ip),
@@ -408,7 +490,7 @@ export function SystemPage() {
                   </div>
                 )
               }
-            </Reads>
+            </ClusterReads>
           </div>
         ) : null}
 

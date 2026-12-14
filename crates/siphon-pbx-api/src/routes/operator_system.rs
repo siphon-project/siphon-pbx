@@ -30,15 +30,19 @@ use siphon_pbx_core::instances::{self, Instance};
 use siphon_pbx_core::live_calls::LiveCallsSnapshot;
 use siphon_pbx_core::migrate::latest_version;
 use siphon_pbx_core::operators::SessionOperator;
+use siphon_pbx_core::registrations::{self, OperatorTrunkRegistration};
 use siphon_pbx_core::system::engine::{EngineState, SHOWN_SERIES};
 use siphon_pbx_core::system::prometheus::{Range, Series};
 use siphon_pbx_core::system::sip_admin::{
-    ADMIN_LOG_NOTE, Bans, Binding, Done, Health, LiveCall, SipAdminError,
+    ADMIN_LOG_NOTE, Ban, Binding, Done, Health, LiveCall, SipAdminError,
 };
 use siphon_pbx_core::{counts, db, siphon_sip};
 
 use crate::AppState;
 use crate::cluster_logs::{self, ClusterLog, LogRequest, PbxDetail, SipDetail, Source};
+use crate::cluster_system::{
+    self, Acted, Attempt, ClusterDone, Clustered, audited_subject, settle,
+};
 use crate::error::{ApiError, ApiResult};
 use crate::session::{ApiJson, CurrentOperator};
 
@@ -229,6 +233,10 @@ fn default_window_hours() -> u32 {
 #[serde(deny_unknown_fields)]
 pub struct DropRegistration {
     pub aor: String,
+    /// The node that holds the binding, as the list labelled it. Absent means every node is asked and each
+    /// says whether the binding was its own.
+    #[serde(default)]
+    pub node: Option<String>,
 }
 
 /// Which call to end. The SIP Call-ID, in a body for the same reason.
@@ -236,6 +244,10 @@ pub struct DropRegistration {
 #[serde(deny_unknown_fields)]
 pub struct HangUpCall {
     pub call_id: String,
+    /// The node that carries the call, as the list labelled it. Absent means every node is asked and the one
+    /// that carries it ends it.
+    #[serde(default)]
+    pub node: Option<String>,
 }
 
 /// What siphon-sip says about itself: liveness, drain and its curated snapshot.
@@ -343,23 +355,24 @@ pub async fn pbx_log(
     Ok(Json(PbxLog { log }))
 }
 
-/// The sources siphon-sip is currently holding banned.
+/// The sources every node's siphon-sip is currently holding banned, each row naming its node.
 pub async fn bans(
     State(state): State<AppState>,
     CurrentOperator(_): CurrentOperator,
-) -> ApiResult<Json<Reading<Bans>>> {
-    Ok(Json(match &state.sip_admin {
-        Some(admin) => Reading::from(admin.bans().await),
-        None => Reading::not_configured(),
-    }))
+) -> ApiResult<Json<Clustered<Ban>>> {
+    Ok(Json(cluster_system::bans(&state).await))
 }
 
-/// Lift one ban.
+/// Lift one ban on every node.
+///
+/// A ban is held by the siphon-sip that saw the failures, so lifting it on this node alone would leave the
+/// source blocked on the others while the console said it was lifted. It goes to every node and the answer
+/// says, per node, whether it took.
 pub async fn unban(
     State(state): State<AppState>,
     CurrentOperator(operator): CurrentOperator,
     Path(address): Path<String>,
-) -> ApiResult<Json<Done>> {
+) -> ApiResult<Json<ClusterDone>> {
     // Parsed here as well as by siphon-sip, so a value that is not an address is refused by siphon-pbx
     // with its own message rather than becoming siphon-sip's 400 wrapped in ours.
     let address: IpAddr = address.trim().parse().map_err(|_| {
@@ -367,29 +380,49 @@ pub async fn unban(
             "that is not an IP address. A ban is held against one address, never a range",
         )
     })?;
-    let admin = admin_or_refuse(&state)?;
     tracing::info!(
         operator = %operator.operator_id,
         %address,
-        "an operator is lifting a ban on siphon-sip"
+        "an operator is lifting a ban on every node's siphon-sip"
     );
-    let done = admin.unban(address).await.map_err(refusal)?;
-    recorded(&state, &operator, "sip.ban.lifted", &address.to_string()).await;
-    Ok(Json(done))
+    let acted = cluster_system::lift(&state, address).await;
+    let done = Done::Unbanned {
+        ip: address.to_string(),
+    };
+    let answered = answer(acted, done)?;
+    recorded(
+        &state,
+        &operator,
+        "sip.ban.lifted",
+        &audited_subject(&address.to_string(), &answered.nodes),
+    )
+    .await;
+    Ok(Json(answered))
 }
 
-/// Every registered binding siphon-sip holds.
+/// Every registered binding every node's siphon-sip holds, each row naming its node.
 pub async fn registrations(
     State(state): State<AppState>,
     CurrentOperator(_): CurrentOperator,
-) -> ApiResult<Json<Reading<Vec<Binding>>>> {
-    Ok(Json(match &state.sip_admin {
-        Some(admin) => Reading::from(admin.registrations().await),
-        None => Reading::not_configured(),
-    }))
+) -> ApiResult<Json<Clustered<Binding>>> {
+    Ok(Json(cluster_system::registrations(&state).await))
 }
 
-/// Remove every contact of one address of record.
+/// Every trunk's outbound registration at every live node, for every organisation.
+///
+/// Read from the database rather than asked of the nodes: each node's `registration_sync` wrote what its
+/// siphon-sip reported, so this needs no fan-out and a node that is down does not make it fail. A node that
+/// stopped beating takes its reports with it.
+pub async fn trunk_registrations(
+    State(state): State<AppState>,
+    CurrentOperator(_): CurrentOperator,
+) -> ApiResult<Json<Reading<Vec<OperatorTrunkRegistration>>>> {
+    Ok(Json(Reading::from(
+        registrations::list_trunks_for_operator(&state.database).await,
+    )))
+}
+
+/// Remove every contact of one address of record, on the node that holds it.
 ///
 /// Nothing is sent to the phone: it finds out at its next REGISTER, which is the whole of what siphon-sip's
 /// route does and is worth the view saying.
@@ -397,52 +430,91 @@ pub async fn drop_registration(
     State(state): State<AppState>,
     CurrentOperator(operator): CurrentOperator,
     ApiJson(body): ApiJson<DropRegistration>,
-) -> ApiResult<Json<Done>> {
+) -> ApiResult<Json<ClusterDone>> {
     let aor = body.aor.trim();
     if aor.is_empty() {
         return Err(ApiError::invalid("name the address of record to drop"));
     }
-    let admin = admin_or_refuse(&state)?;
     tracing::info!(
         operator = %operator.operator_id,
         %aor,
+        node = body.node.as_deref().unwrap_or("every node"),
         "an operator is dropping a registration on siphon-sip"
     );
-    let done = admin.drop_registration(aor).await.map_err(refusal)?;
-    recorded(&state, &operator, "sip.registration.dropped", aor).await;
-    Ok(Json(done))
+    let acted = cluster_system::drop_registration(&state, aor, body.node.as_deref()).await;
+    let done = Done::RegistrationDropped {
+        aor: aor.to_owned(),
+    };
+    let answered = answer(acted, done)?;
+    recorded(
+        &state,
+        &operator,
+        "sip.registration.dropped",
+        &audited_subject(aor, &answered.nodes),
+    )
+    .await;
+    Ok(Json(answered))
 }
 
-/// The live calls siphon-sip is carrying, each with its branches.
+/// The live calls every node's siphon-sip is carrying, each with its branches and its node.
 pub async fn calls(
     State(state): State<AppState>,
     CurrentOperator(_): CurrentOperator,
-) -> ApiResult<Json<Reading<Vec<LiveCall>>>> {
-    Ok(Json(match &state.sip_admin {
-        Some(admin) => Reading::from(admin.calls().await),
-        None => Reading::not_configured(),
-    }))
+) -> ApiResult<Json<Clustered<LiveCall>>> {
+    Ok(Json(cluster_system::calls(&state).await))
 }
 
-/// End one live call.
+/// End one live call, on the node that carries it.
+///
+/// Goes to the node the list named. A node that cannot be reached is reported as that and never as an
+/// ended call: the answer is an error naming the node when nothing was ended.
 pub async fn hang_up(
     State(state): State<AppState>,
     CurrentOperator(operator): CurrentOperator,
     ApiJson(body): ApiJson<HangUpCall>,
-) -> ApiResult<Json<Done>> {
+) -> ApiResult<Json<ClusterDone>> {
     let call_id = body.call_id.trim();
     if call_id.is_empty() {
         return Err(ApiError::invalid("name the call to end by its Call-ID"));
     }
-    let admin = admin_or_refuse(&state)?;
     tracing::info!(
         operator = %operator.operator_id,
         %call_id,
+        node = body.node.as_deref().unwrap_or("every node"),
         "an operator is ending a live call on siphon-sip"
     );
-    let done = admin.hang_up(call_id).await.map_err(refusal)?;
-    recorded(&state, &operator, "sip.call.ended", call_id).await;
-    Ok(Json(done))
+    let acted = cluster_system::hang_up(&state, call_id, body.node.as_deref()).await;
+    let done = Done::CallEnded {
+        call_id: call_id.to_owned(),
+    };
+    let answered = answer(acted, done)?;
+    recorded(
+        &state,
+        &operator,
+        "sip.call.ended",
+        &audited_subject(call_id, &answered.nodes),
+    )
+    .await;
+    Ok(Json(answered))
+}
+
+/// An action's per-node results as the request's answer.
+///
+/// A request that only this node took part in answers exactly as it did before there was a cluster: the
+/// refusal is siphon-sip's own, with its own status and code. With more than one node the results are settled
+/// ([`cluster_system::settle`]): success if any node took it, and otherwise an error that names every node.
+fn answer(acted: Acted, done: Done) -> Result<ClusterDone, ApiError> {
+    if let ([_], Some(attempt)) = (acted.results.as_slice(), &acted.local) {
+        return match attempt {
+            Attempt::Done => Ok(ClusterDone {
+                done,
+                nodes: acted.results,
+            }),
+            Attempt::NotConfigured => Err(not_configured()),
+            Attempt::Refused(error) => Err(refusal(error)),
+        };
+    }
+    settle(done, acted.results)
 }
 
 /// One series over a window, for a graph.
@@ -506,21 +578,17 @@ async fn recorded(
     }
 }
 
-/// The admin client, or the reason an action cannot be carried out.
+/// The refusal for an action on a node with no admin client.
 ///
 /// An action is not a reading: an operator pressed a button, so this answers with a refusal they can act
 /// on rather than with a panel that says nothing is configured.
-fn admin_or_refuse(
-    state: &AppState,
-) -> Result<&siphon_pbx_core::system::sip_admin::SipAdmin, ApiError> {
-    state.sip_admin.as_deref().ok_or_else(|| {
-        ApiError::new(
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            "sip_admin_not_configured",
-            "this siphon-pbx is not configured to reach siphon-sip's admin API, so it cannot change \
-             anything on siphon-sip",
-        )
-    })
+fn not_configured() -> ApiError {
+    ApiError::new(
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "sip_admin_not_configured",
+        "this siphon-pbx is not configured to reach siphon-sip's admin API, so it cannot change \
+         anything on siphon-sip",
+    )
 }
 
 /// One of siphon-sip's refusals, as an API error that keeps its own reason and its own status.
@@ -528,8 +596,8 @@ fn admin_or_refuse(
 /// siphon-sip's codes are carried through rather than flattened, because each says a different thing an
 /// operator can act on: 404 is a target that is not there any more, 409 is a call that ended between the
 /// list and the button, and 501 is a node with no B2BUA, which is a deployment fact and not a mistake.
-fn refusal(error: SipAdminError) -> ApiError {
-    let status = match &error {
+fn refusal(error: &SipAdminError) -> ApiError {
+    let status = match error {
         SipAdminError::Refused { status, .. } => match status {
             404 => axum::http::StatusCode::NOT_FOUND,
             409 => axum::http::StatusCode::CONFLICT,
@@ -555,7 +623,7 @@ fn refusal(error: SipAdminError) -> ApiError {
         | SipAdminError::SourceUnreadable { .. }
         | SipAdminError::NoCredentialCache { .. } => axum::http::StatusCode::BAD_GATEWAY,
     };
-    let code = match &error {
+    let code = match error {
         SipAdminError::Refused { status: 404, .. } => "not_found",
         SipAdminError::Refused { status: 409, .. } => "gone",
         SipAdminError::Unauthorized => "sip_admin_token_refused",

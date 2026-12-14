@@ -1,0 +1,37 @@
+{
+  "configured": true,
+  "nodes": [
+    "node-b",
+    "node-a",
+    "node-c"
+  ],
+  "unavailable": null,
+  "unreachable": [
+    {
+      "node": "node-c",
+      "reason": "127.0.0.2 could not be reached: Connection refused (os error 111)"
+    }
+  ],
+  "value": [
+    {
+      "aor": "sip:202@office.test",
+      "call_id": "register-1@example.invalid",
+      "expires_remaining": 120,
+      "nated": false,
+      "node": "node-b",
+      "source_addr": "192.0.2.21:5060",
+      "transport": "udp",
+      "uri": "sip:192.0.2.21:5060"
+    },
+    {
+      "aor": "sip:201@office.test",
+      "call_id": "register-1@example.invalid",
+      "expires_remaining": 120,
+      "nated": false,
+      "node": "node-a",
+      "source_addr": "192.0.2.20:5060",
+      "transport": "udp",
+      "uri": "sip:192.0.2.20:5060"
+    }
+  ]
+}

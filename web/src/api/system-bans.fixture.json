@@ -1,0 +1,27 @@
+{
+  "configured": true,
+  "nodes": [
+    "node-b",
+    "node-a",
+    "node-c"
+  ],
+  "unavailable": null,
+  "unreachable": [
+    {
+      "node": "node-c",
+      "reason": "127.0.0.2 could not be reached: Connection refused (os error 111)"
+    }
+  ],
+  "value": [
+    {
+      "expires_remaining": 300,
+      "ip": "192.0.2.7",
+      "node": "node-b"
+    },
+    {
+      "expires_remaining": 300,
+      "ip": "192.0.2.7",
+      "node": "node-a"
+    }
+  ]
+}

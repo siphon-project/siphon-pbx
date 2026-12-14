@@ -1,0 +1,41 @@
+{
+  "configured": true,
+  "nodes": [
+    "node-b",
+    "node-a"
+  ],
+  "unavailable": null,
+  "unreachable": [],
+  "value": [
+    {
+      "a_party": "sip:203@192.0.2.22",
+      "a_remote_addr": "192.0.2.20:5060",
+      "a_transport": "udp",
+      "b_legs": 1,
+      "b_party": "sip:202@192.0.2.21:5060",
+      "branches": [],
+      "call_id": "on-b@example.invalid",
+      "id": "internal-1",
+      "node": "node-b",
+      "originated": false,
+      "ringing_secs": 2,
+      "state": "answered",
+      "talk_secs": 30
+    },
+    {
+      "a_party": "sip:201@192.0.2.20",
+      "a_remote_addr": "192.0.2.20:5060",
+      "a_transport": "udp",
+      "b_legs": 1,
+      "b_party": "sip:202@192.0.2.21:5060",
+      "branches": [],
+      "call_id": "on-a@example.invalid",
+      "id": "internal-1",
+      "node": "node-a",
+      "originated": false,
+      "ringing_secs": 2,
+      "state": "answered",
+      "talk_secs": 30
+    }
+  ]
+}

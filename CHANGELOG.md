@@ -17,6 +17,15 @@ All notable changes to siphon-pbx are documented here. The format follows
   node filter, a follow-live switch and a load-older button. A single node answers as before, labelled with its
   own id. siphon-pbx's ring gives each line a sequence number (memory bound unchanged).
 
+- **The operator console's System > Registrations, Live calls and Blocked sources cover every node.** Each row names
+  the node whose siphon-sip holds it, and a node that did not answer is named in the view rather than left out
+  silently. Registrations has a second section, trunks registered out, read from what each live node reported
+  (trunk, organisation, owner node, state, expiry, last refresh, last response, failures). Dropping a registration
+  and ending a call go to the node that holds it, and lifting a block goes to every node; each answer reports what
+  each node did, and an unreachable node is reported as that. `GET /operator/system/registrations`, `/calls` and
+  `/bans` keep their fields and add `node`, `nodes` and `unreachable`; the three actions add `nodes` to their
+  answer and the first two take an optional `node`. New: `GET /operator/system/trunk-registrations`.
+
 ### Added
 
 - **A voice bot's warm-transfer consult is in the call's recording.** When the destination answers the consult,

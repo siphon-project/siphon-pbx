@@ -6,9 +6,18 @@
 // zero. A series with no measurements in it says so instead of drawing a flat line along the bottom.
 
 import type { ReactNode } from "react";
-import type { Point, Reading } from "../api/types";
+import type { Clustered, Labelled, Point, Reading } from "../api/types";
 import { Icon } from "../components/Icon";
-import { count, line, peak, polyline, rate, readingState, type Tone } from "../system";
+import {
+  count,
+  line,
+  peak,
+  polyline,
+  rate,
+  readingState,
+  unreachableNotice,
+  type Tone,
+} from "../system";
 
 /** What a component's reading looks like, in whichever of its three states it is in.
  *
@@ -49,6 +58,46 @@ export function Reads<T>({
   // `readingState` has already ruled out a null value, so this cast is the type system catching up with a
   // check that has happened rather than an assumption.
   return <>{children(reading.value as T)}</>;
+}
+
+/** A reading across every node: [`Reads`] for the rows, and above them a notice for each node that
+ *  contributed nothing.
+ *
+ *  The notice is the point. A view that covers the cluster and quietly covers less is worse than one that says
+ *  so, so a node that did not answer, or whose siphon-sip could not be read, is named here beside the rows of
+ *  the nodes that did. When no node could be read at all `Reads` already says why, so it is not said twice. */
+export function ClusterReads<T>({
+  reading,
+  notConfigured,
+  children,
+}: {
+  reading: Clustered<T>;
+  notConfigured: ReactNode;
+  children: (rows: Labelled<T>[]) => ReactNode;
+}) {
+  const notice = readingState(reading) === "read" ? unreachableNotice(reading.unreachable) : null;
+  return (
+    <>
+      {notice ? (
+        <div className="notice warn" role="status">
+          <Icon name="warning" />
+          <span>{notice}</span>
+        </div>
+      ) : null}
+      <Reads reading={reading} notConfigured={notConfigured}>
+        {children}
+      </Reads>
+    </>
+  );
+}
+
+/** The node a row belongs to, shown beside it. */
+export function NodeChip({ node }: { node: string }) {
+  return (
+    <span className="chip mono" title={`held by node ${node}`}>
+      {node}
+    </span>
+  );
 }
 
 /** One number, with the unit it is in, showing an em dash where nothing measured it.

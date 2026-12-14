@@ -51826,3 +51826,136 @@ async fn the_claims_migration_is_expanding() {
         .expect("migration 155");
     assert_eq!(migration.compatible_from, 154, "0155 is expanding");
 }
+
+/// The operator's view of trunk registrations reads every organisation's, names the trunk, the organisation
+/// and the owner node, and counts only what a live node wrote. Another organisation's trunk is listed beside
+/// the first (the read is not scoped to one), and a node that stopped beating takes its report with it while a
+/// live node's, the control, stays.
+#[tokio::test]
+async fn the_operators_trunk_registrations_span_organisations_and_leave_out_a_node_that_is_no_longer_live()
+ {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let administrator = the_administrator(&test, &tenant).await;
+    let key = master_key();
+    let own = trunks::create(
+        database,
+        Actor::User(&administrator),
+        SecretAuthority::Granted,
+        &tenant,
+        Some(&key),
+        &digest_trunk("Own carrier", Some("s3cret")),
+    )
+    .await
+    .expect("trunk");
+    let other_tenant = TenantId::new(
+        database
+            .get()
+            .await
+            .expect("connection")
+            .query_one(
+                "INSERT INTO tenants (name, time_zone) VALUES ('Second Office', 'UTC') RETURNING id::text",
+                &[],
+            )
+            .await
+            .expect("second tenant")
+            .get::<_, String>(0),
+    );
+    let other = trunks::create(
+        database,
+        Actor::Operator(&operator),
+        SecretAuthority::Granted,
+        &other_tenant,
+        Some(&key),
+        &digest_trunk("Second carrier", Some("s3cret")),
+    )
+    .await
+    .expect("second trunk");
+    let live = registering(&test, &tenant).await;
+    let gone = node(database, "pbx-node-gone").await;
+    let rows = |trunk: &TrunkId, tenant: &TenantId, node: &str, state: &str, failures: i32| {
+        (
+            trunk.as_str().to_owned(),
+            tenant.as_str().to_owned(),
+            node.to_owned(),
+            state.to_owned(),
+            failures,
+        )
+    };
+    let connection = database.get().await.expect("connection");
+    connection
+        .execute(
+            "UPDATE trunks SET owner_node = $2 WHERE id = $1::text::uuid",
+            &[&own.id.as_str(), &live.as_str()],
+        )
+        .await
+        .expect("owner");
+    for (trunk, tenant_id, node_id, state, failures) in [
+        rows(&own.id, &tenant, live.as_str(), "registered", 0),
+        rows(&own.id, &tenant, "pbx-node-gone", "failed", 4),
+        rows(&other.id, &other_tenant, live.as_str(), "failed", 2),
+    ] {
+        connection
+            .execute(
+                "INSERT INTO trunk_registrations
+                    (tenant_id, trunk_id, node_id, state, expires_at, failure_count, status_code)
+                 VALUES ($1::text::uuid, $2::text::uuid, $3, $4,
+                         CASE WHEN $4 = 'registered' THEN now() + interval '30 minutes' END, $5,
+                         CASE WHEN $4 = 'failed' THEN 403 END)",
+                &[&tenant_id, &trunk, &node_id, &state, &failures],
+            )
+            .await
+            .expect("report");
+    }
+    let listed = registrations::list_trunks_for_operator(database)
+        .await
+        .expect("list");
+    // Both organisations, and both nodes while both beat.
+    assert_eq!(listed.len(), 3, "{listed:?}");
+    let of = |name: &str, node: &str| {
+        listed
+            .iter()
+            .find(|row| row.trunk_name == name && row.node == node)
+            .unwrap_or_else(|| panic!("no row for {name} on {node}: {listed:?}"))
+    };
+    let registered = of("Own carrier", live.as_str());
+    assert_eq!(registered.organisation, "Example Office");
+    assert_eq!(registered.owner_node.as_deref(), Some(live.as_str()));
+    assert_eq!(registered.state, TrunkState::Registered);
+    assert!(registered.expires_at.is_some());
+    assert_eq!(registered.failure_count, 0);
+    assert_eq!(registered.status_code, None);
+    let second = of("Second carrier", live.as_str());
+    assert_eq!(second.organisation, "Second Office");
+    assert_eq!(second.owner_node, None, "nobody owns it yet");
+    assert_eq!(second.status_code, Some(403));
+    assert_eq!(second.failure_count, 2);
+    assert_eq!(of("Own carrier", "pbx-node-gone").failure_count, 4);
+
+    // The node stops beating: its report is no longer listed, and the live node's rows, the control, are.
+    connection
+        .execute(
+            "UPDATE instances SET last_seen = now() - interval '1 hour' WHERE id = $1::text::uuid",
+            &[&gone.id],
+        )
+        .await
+        .expect("the node stops beating");
+    let listed = registrations::list_trunks_for_operator(database)
+        .await
+        .expect("list");
+    let kept: Vec<(&str, &str)> = listed
+        .iter()
+        .map(|row| (row.trunk_name.as_str(), row.node.as_str()))
+        .collect();
+    assert_eq!(
+        kept,
+        vec![
+            ("Own carrier", live.as_str()),
+            ("Second carrier", live.as_str())
+        ],
+        "ordered by organisation then trunk, and without the node that is gone"
+    );
+    drop(connection);
+    test.finish().await.expect("cleanup");
+}

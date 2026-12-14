@@ -1,0 +1,10 @@
+{
+  "call_id": "on-a@example.invalid",
+  "nodes": [
+    {
+      "node": "node-a",
+      "outcome": "done"
+    }
+  ],
+  "outcome": "call_ended"
+}

@@ -24,6 +24,13 @@
 #                                        engines (each engine's own per-leg counters)
 #   B2  a number of the first node      a ring group of 201 and 202: both ring, 202 answers through the second
 #       rings 201 and 202               node, and 201 is CANCELled
+#   B2d the operator's System view   a call the first node carries, connected to 202 on the second, is listed by
+#       lists and ends a call            the SECOND node's operator endpoint labelled with the first node, and
+#                                        ended from the second with the node named: the answer carries the first
+#                                        node's result, both legs get a BYE, and the call leaves the list
+#   B2e a source blocked on both     the same source fails digest authentication against both nodes and is listed
+#       nodes                            by either node's System view once per node; one lift through the first
+#                                        node is reported done by both, and neither node's ban store holds it
 #   B3  forged hops                     a hop header from outside the cluster network, and one with a bad MAC
 #                                        from inside it, are both dropped without an answer and counted; the
 #                                        valid hops of B1 and B2 beside them are the positive control
@@ -1210,6 +1217,105 @@ request "$second_address" office.test "$office_cookies" POST \
 phone_passed "$phone" "202 is sent a BYE when the call that was switched to the translator and back is ended"
 docker rm --force "$translator_container" >/dev/null 2>&1 || true
 step "a call is switched to the translator and back from whichever node is asked: passed"
+
+step "B2d: a call the first node owns is listed in the operator's System view and ended from the second node"
+# The operator's System view spans the nodes too. The same held call as B2b (the first node's flow, its far leg
+# a phone registered on the second), this time read and ended through the OPERATOR endpoints of the SECOND
+# node: the list names the first node as the one that carries the call, and the hang-up goes to that node,
+# which sends the BYEs. Asserted on the wire as B2b does, and on the per-node result the answer carries.
+phone="$(sipp_detached -sf /scenarios/phone_answers_ended_uas.xml \
+  -i "$second_address" -p 5083 -mi "$second_address" -mp 6083 -m 1 -timeout 120s)"
+call_id="cluster-system-$(date +%s%N)@example.invalid"
+caller="$(sipp_detached -sf /scenarios/invite_ring_answered_held_uac.xml \
+  -i "$first_address" -p 5093 -mi "$first_address" -mp 6093 \
+  -s +15550114 -cid_str "$call_id" -m 1 -timeout 100s -timeout_error "$first_address:5060")"
+operator_on() { request "$1" pbx.test "$operator_cookies" "${@:2}"; }
+listed=""
+for _ in $(seq 80); do
+  listed="$(operator_on "$second_address" GET /operator/system/calls |
+    jq -c --arg id "$call_id" --arg node "$first_node" \
+      'first(.value[]? | select(.call_id == $id and .node == $node)) // empty')"
+  [ -n "$listed" ] && break
+  sleep 0.5
+done
+if [ -z "$listed" ]; then
+  operator_on "$second_address" GET /operator/system/calls >&2 || true
+  docker logs "$caller" 2>&1 | tail -n 30 >&2 || true
+  fail "the second node's System view does not list the call the first node carries, labelled with the first node"
+fi
+printf '   (%s)\n' "$(jq -c '{node, call_id, state}' <<<"$listed")"
+operator_on "$second_address" GET /operator/system/calls |
+  jq -e '.unreachable == [] and (.nodes | length) == 2' >/dev/null ||
+  fail "the second node could not read both nodes' calls for the System view"
+ended="$(operator_on "$second_address" POST /operator/system/calls/hangup \
+  "$(jq -cn --arg id "$call_id" --arg node "$first_node" '{call_id: $id, node: $node}')")" ||
+  fail "the first node's call was not ended through the second node's System view"
+jq -e --arg id "$call_id" --arg node "$first_node" \
+  '.outcome == "call_ended" and .call_id == $id and .nodes == [{node: $node, outcome: "done"}]' \
+  <<<"$ended" >/dev/null || fail "the hang-up did not report the first node's result: $ended"
+[ "$(timeout 60 docker wait "$caller" 2>/dev/null || echo "did not finish")" = 0 ] || {
+  docker logs "$caller" 2>&1 | tail -n 40 >&2 || true
+  fail "the caller on the first node was not sent a BYE after the System view ended its call from the second node"
+}
+phone_passed "$phone" "202, on the second node, is sent a BYE when the first node's call is ended from the second node's System view"
+gone=""
+for _ in $(seq 40); do
+  gone="$(operator_on "$second_address" GET /operator/system/calls |
+    jq -r --arg id "$call_id" 'all(.value[]?; .call_id != $id)')"
+  [ "$gone" = true ] && break
+  sleep 0.5
+done
+[ "$gone" = true ] || fail "the call is still listed after it was ended from the second node"
+step "a call is listed and ended from the operator's System view of whichever node is asked: passed"
+
+step "B2e: a source blocked on both nodes is listed by either node and lifted on both from one"
+# A source that presents the wrong digest again and again is blocked by the siphon-sip that saw it (four
+# attempts at the weight a present-but-wrong credential carries reach the threshold of ten). Here the same
+# source is made to fail against BOTH nodes, from an address of its own, so each node holds the block. A source
+# no ban exempts: not a carrier, not in the cluster network, and not the address B3 forges its hops from.
+# The block is provoked by wire behaviour siphon-sip scores itself, so this asserts the console's reading and
+# the lift on what each node's ban store then says.
+ban_address="$outside_prefix.10"
+provoke_ban() { # <node address>
+  local attempt
+  for attempt in 1 2 3 4 5 6; do
+    printf 'SEQUENTIAL\noffice.test;201;w%s%s\n' "$attempt" "$(date +%s%N)" >"$work/scenarios/register-ban.csv"
+    sipp -sf /scenarios/register_uac.xml -inf /scenarios/register-ban.csv -au 201 -ap "not-the-password" \
+      -m 1 -timeout 6s -i "$ban_address" -p 5094 "$1:5060" >/dev/null 2>&1 || true
+  done
+}
+provoke_ban "$first_address"
+provoke_ban "$second_address"
+held_by_both=""
+for _ in $(seq 40); do
+  held_by_both="$(operator_on "$first_address" GET /operator/system/bans |
+    jq -r --arg ip "$ban_address" --arg first "$first_node" --arg second "$second_node" \
+      '[.value[]? | select(.ip == $ip) | .node] | sort == ([$first, $second] | sort)')"
+  [ "$held_by_both" = true ] && break
+  sleep 0.5
+done
+if [ "$held_by_both" != true ]; then
+  operator_on "$first_address" GET /operator/system/bans >&2 || true
+  fail "the source $ban_address is not listed as blocked by both nodes (is it exempt from the abuse controls, or did the attempts not score?)"
+fi
+# Either node lists the same two rows: the view does not depend on which node the operator reached.
+operator_on "$second_address" GET /operator/system/bans |
+  jq -e --arg ip "$ban_address" --arg first "$first_node" --arg second "$second_node" \
+    '[.value[]? | select(.ip == $ip) | .node] | sort == ([$first, $second] | sort)' >/dev/null ||
+  fail "the second node's System view does not list the source blocked on both nodes"
+lifted="$(operator_on "$first_address" DELETE "/operator/system/bans/$ban_address")" ||
+  fail "the block was not lifted through the first node's System view"
+jq -e --arg ip "$ban_address" --arg first "$first_node" --arg second "$second_node" \
+  '.outcome == "unbanned" and .ip == $ip
+   and ([.nodes[] | select(.outcome == "done") | .node] | sort == ([$first, $second] | sort))' \
+  <<<"$lifted" >/dev/null || fail "the lift did not report that both nodes took it: $lifted"
+# The side effect, not the answer: neither node's own ban store holds the source any more.
+for address in "$first_address" "$second_address"; do
+  operator_on "$address" GET /operator/system/bans |
+    jq -e --arg ip "$ban_address" 'all(.value[]?; .ip != $ip)' >/dev/null ||
+    fail "$ban_address is still listed as blocked after it was lifted through the first node"
+done
+step "a blocked source is listed by either node and lifted on both: passed"
 
 step "B3: a hop header from outside the cluster network and one with a bad MAC are dropped and counted"
 refused_before="$(metric second "$second_address" 'siphon_pbx_calls_ended_total{outcome="cluster_hop_refused"}')"

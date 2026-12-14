@@ -18,6 +18,7 @@ mod cluster_calls;
 mod cluster_logs;
 mod cluster_operator;
 mod cluster_queues;
+mod cluster_system;
 mod enrolment_access;
 mod error;
 mod forwarded_prefix;
@@ -305,6 +306,30 @@ fn cluster_calls_router() -> Router<AppState> {
         .route("/cluster/queues/lines", get(cluster_queues::lines_here))
         .route("/cluster/operator/logs/sip", get(cluster_logs::sip_here))
         .route("/cluster/operator/logs/pbx", get(cluster_logs::pbx_here))
+        .route(
+            "/cluster/operator/system/registrations",
+            get(cluster_system::registrations_here),
+        )
+        .route(
+            "/cluster/operator/system/registrations/drop",
+            post(cluster_system::drop_registration_here),
+        )
+        .route(
+            "/cluster/operator/system/calls",
+            get(cluster_system::calls_listed_here),
+        )
+        .route(
+            "/cluster/operator/system/calls/hangup",
+            post(cluster_system::hang_up_call_here),
+        )
+        .route(
+            "/cluster/operator/system/bans",
+            get(cluster_system::bans_listed_here),
+        )
+        .route(
+            "/cluster/operator/system/bans/lift",
+            post(cluster_system::lift_ban_here),
+        )
         .route("/cluster/calls/live", get(cluster_calls::list_here))
         .route("/cluster/calls/live/end", post(cluster_calls::end_here))
         .route(
@@ -1087,6 +1112,10 @@ pub fn router(state: AppState) -> Router {
             "/operator/system/registrations",
             get(routes::operator_system::registrations)
                 .delete(routes::operator_system::drop_registration),
+        )
+        .route(
+            "/operator/system/trunk-registrations",
+            get(routes::operator_system::trunk_registrations),
         )
         .route("/operator/system/bans", get(routes::operator_system::bans))
         .route(

@@ -645,6 +645,88 @@ pub async fn list_trunks(database: &Database, tenant: &TenantId) -> Result<Vec<T
         .collect()
 }
 
+/// One trunk's outbound registration at one live node, with what the operator's view names it by: the
+/// trunk, the organisation it belongs to and the node that owns it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OperatorTrunkRegistration {
+    pub trunk_id: TrunkId,
+    pub trunk_name: String,
+    pub tenant_id: TenantId,
+    pub organisation: String,
+    /// The node that owns the trunk now (`trunks.owner_node`), which is the one that registers it. `None`
+    /// while nobody owns it, for instance between an owner leaving and another taking over.
+    pub owner_node: Option<String>,
+    /// The node that wrote this row, whose siphon-sip reported the state.
+    pub node: String,
+    pub state: TrunkState,
+    pub expires_at: Option<jiff::Timestamp>,
+    pub failure_count: i32,
+    pub status_code: Option<i32>,
+    /// When the owning siphon-sip last reported, which is the last refresh the registration saw.
+    pub updated_at: jiff::Timestamp,
+}
+
+/// Every organisation's trunk registrations at every live node, for the operator's System view.
+///
+/// The cross-tenant counterpart of [`list_trunks`], and read the same way: only rows a live node
+/// ([`instances::live_nodes`]) wrote count, so a node that stopped beating takes its reports with it without
+/// anything having to delete them. Nothing is asked of any node: each node's `registration_sync` already
+/// wrote its siphon-sip's state here.
+pub async fn list_trunks_for_operator(
+    database: &Database,
+) -> Result<Vec<OperatorTrunkRegistration>> {
+    let connection = database.get().await?;
+    let rows = connection
+        .query(
+            &format!(
+                "SELECT trunk_registrations.trunk_id::text, trunks.name,
+                        trunk_registrations.tenant_id::text, tenants.name, trunks.owner_node,
+                        trunk_registrations.node_id, trunk_registrations.state,
+                        trunk_registrations.expires_at, trunk_registrations.failure_count,
+                        trunk_registrations.status_code, trunk_registrations.updated_at
+                 FROM trunk_registrations
+                 JOIN trunks ON trunks.id = trunk_registrations.trunk_id
+                 JOIN tenants ON tenants.id = trunk_registrations.tenant_id
+                 WHERE trunk_registrations.node_id IN ({})
+                 ORDER BY tenants.name, trunks.name, trunk_registrations.node_id",
+                instances::live_nodes()
+            ),
+            &[],
+        )
+        .await?;
+    rows.iter()
+        .map(|row| {
+            let state = match row.get::<_, String>(6).as_str() {
+                "registered" => TrunkState::Registered,
+                "failed" => TrunkState::Failed,
+                "deregistered" => TrunkState::Deregistered,
+                other => {
+                    return Err(crate::error::Error::Corrupt {
+                        what: "trunk registration state",
+                        reason: other.to_owned(),
+                    });
+                }
+            };
+            Ok(OperatorTrunkRegistration {
+                trunk_id: TrunkId::new(row.get::<_, String>(0)),
+                trunk_name: row.get(1),
+                tenant_id: TenantId::new(row.get::<_, String>(2)),
+                organisation: row.get(3),
+                owner_node: row.get(4),
+                node: row.get(5),
+                state,
+                expires_at: row
+                    .get::<_, Option<std::time::SystemTime>>(7)
+                    .map(time::timestamp)
+                    .transpose()?,
+                failure_count: row.get(8),
+                status_code: row.get(9),
+                updated_at: time::timestamp(row.get::<_, std::time::SystemTime>(10))?,
+            })
+        })
+        .collect()
+}
+
 /// Delete the extension bindings that have lapsed, and every row of a node the registry no longer holds
 /// at all (`instances` keeps a silent node's row for a day). A node that is merely not live is left
 /// alone: its rows already count for nothing, and it replaces them itself when it connects again. Called

@@ -1014,6 +1014,63 @@ export type Done =
   | { outcome: "unbanned"; ip: string }
   | { outcome: "call_ended"; call_id: string };
 
+/** A row of a cluster-wide reading, and the node that holds it. */
+export type Labelled<T> = T & { node: string };
+
+/** A node that contributed nothing to a reading, and why. Shown, never left as a silent gap. */
+export interface NodeProblem {
+  node: string;
+  reason: string;
+}
+
+/** A reading across every node. A superset of `Reading`, so `configured` is false only when no node has
+ *  siphon-sip's admin API, `unavailable` is set only when no node could be read, and `value` is every
+ *  readable node's rows together, each naming its node. `nodes` is every node asked, this one first, and
+ *  `unreachable` is each one that contributed nothing (could not be asked, or its siphon-sip could not be
+ *  read). */
+export interface Clustered<T> extends Reading<Labelled<T>[]> {
+  nodes: string[];
+  unreachable: NodeProblem[];
+}
+
+/** What an action did on one node. */
+export type NodeOutcome =
+  | "done"
+  | "not_found"
+  | "gone"
+  | "failed"
+  | "node_unreachable"
+  | "not_configured";
+
+/** One node's part of an action. `message` is absent for a clean `done`. */
+export interface NodeResult {
+  node: string;
+  outcome: NodeOutcome;
+  message?: string;
+}
+
+/** An action's answer: what was done, and one result per node it was sent to. */
+export type ClusterDone = Done & { nodes: NodeResult[] };
+
+/** One trunk's outbound registration at one live node, across every organisation. */
+export interface OperatorTrunkRegistration {
+  trunk_id: string;
+  trunk_name: string;
+  tenant_id: string;
+  organisation: string;
+  /** The node that owns the trunk now, which registers it. Null while nobody does. */
+  owner_node: string | null;
+  /** The node whose siphon-sip reported this state. */
+  node: string;
+  state: "registered" | "failed" | "deregistered";
+  expires_at: string | null;
+  failure_count: number;
+  /** The last failure's SIP status, when the state is failed. */
+  status_code: number | null;
+  /** When the owning siphon-sip last reported: the last refresh the registration saw. */
+  updated_at: string;
+}
+
 /** One point of a graph. `value` is null where Prometheus reported a gap, which is drawn as a gap and never
  *  as a zero. */
 export interface Point {

@@ -1,0 +1,32 @@
+{
+  "configured": true,
+  "unavailable": null,
+  "value": [
+    {
+      "expires_at": "2026-12-14T12:30:00Z",
+      "failure_count": 0,
+      "node": "node-a",
+      "organisation": "Example Office",
+      "owner_node": "node-a",
+      "state": "registered",
+      "status_code": null,
+      "tenant_id": "00000000-0000-4000-8000-000000000000",
+      "trunk_id": "00000000-0000-4000-9000-000000000000",
+      "trunk_name": "Carrier",
+      "updated_at": "2026-12-14T12:00:00Z"
+    },
+    {
+      "expires_at": null,
+      "failure_count": 3,
+      "node": "node-c",
+      "organisation": "Example Office",
+      "owner_node": "node-a",
+      "state": "failed",
+      "status_code": 403,
+      "tenant_id": "00000000-0000-4000-8000-000000000001",
+      "trunk_id": "00000000-0000-4000-9000-000000000001",
+      "trunk_name": "Carrier",
+      "updated_at": "2026-12-14T12:00:00Z"
+    }
+  ]
+}

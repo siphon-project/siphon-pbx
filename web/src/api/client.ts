@@ -36,8 +36,11 @@ import type {
   NewOrganisation,
   ApiToken,
   AssertionCredentialJSON,
-  Bans,
+  Ban,
   Binding,
+  ClusterDone,
+  Clustered,
+  OperatorTrunkRegistration,
   BrandAssetKind,
   Branding,
   BrandSettings,
@@ -54,7 +57,6 @@ import type {
   CreationOptionsJSON,
   CredentialState,
   DiallingPlanState,
-  Done,
   Enrolment,
   ExchangeKind,
   ExchangeSummary,
@@ -511,20 +513,29 @@ export const api = {
       pbx: () => get<PbxSystem>("/operator/system/pbx"),
       /** siphon-pbx's own ring from every node, merged by time. */
       pbxLog: (query: LogQuery = {}) => get<PbxLog>(`/operator/system/pbx/log${logQueryString(query)}`),
-      registrations: () => get<Reading<Binding[]>>("/operator/system/registrations"),
-      /** Remove every contact of one address of record. Hand it the string the list printed: it is
-       *  siphon-sip's own normalised key, and nothing is sent to the phone — it finds out at its next
-       *  REGISTER. It travels in a body, not the path, so no hop has to agree about `%2F`. */
-      dropRegistration: (aor: string) =>
-        request<Done>("DELETE", "/operator/system/registrations", { body: { aor } }),
-      bans: () => get<Reading<Bans>>("/operator/system/bans"),
-      /** Lift one ban, by the address the list printed. */
-      unban: (address: string) => request<Done>("DELETE", `/operator/system/bans/${segment(address)}`),
-      calls: () => get<Reading<LiveCall[]>>("/operator/system/calls"),
-      /** End one live call, by its SIP Call-ID. siphon-sip chooses BYE, CANCEL or 603 from the call's own
-       *  state, so this is a real teardown and not a status change. */
-      hangUp: (callId: string) =>
-        post<Done>("/operator/system/calls/hangup", { call_id: callId }),
+      /** The phones' bindings on every node's siphon-sip, each row naming its node. */
+      registrations: () => get<Clustered<Binding>>("/operator/system/registrations"),
+      /** Every trunk's outbound registration at every live node, for every organisation. Read from the
+       *  database, so it needs no node to answer. */
+      trunkRegistrations: () =>
+        get<Reading<OperatorTrunkRegistration[]>>("/operator/system/trunk-registrations"),
+      /** Remove every contact of one address of record on the node that holds it (`node`, as the list
+       *  labelled it). Hand it the string the list printed: it is siphon-sip's own normalised key, and
+       *  nothing is sent to the phone — it finds out at its next REGISTER. It travels in a body, not the
+       *  path, so no hop has to agree about `%2F`. */
+      dropRegistration: (aor: string, node: string) =>
+        request<ClusterDone>("DELETE", "/operator/system/registrations", { body: { aor, node } }),
+      bans: () => get<Clustered<Ban>>("/operator/system/bans"),
+      /** Lift one ban, by the address the list printed, on every node. The answer says per node whether it
+       *  took. */
+      unban: (address: string) =>
+        request<ClusterDone>("DELETE", `/operator/system/bans/${segment(address)}`),
+      calls: () => get<Clustered<LiveCall>>("/operator/system/calls"),
+      /** End one live call, by its SIP Call-ID, on the node that carries it (`node`, as the list labelled
+       *  it). siphon-sip chooses BYE, CANCEL or 603 from the call's own state, so this is a real teardown
+       *  and not a status change. */
+      hangUp: (callId: string, node: string) =>
+        post<ClusterDone>("/operator/system/calls/hangup", { call_id: callId, node }),
       /** One series over the last `hours`, for a graph. The name is one of a fixed list. */
       series: (name: SeriesName, hours: number) =>
         get<Reading<Range>>(`/operator/system/series/${segment(name)}?hours=${hours}`),

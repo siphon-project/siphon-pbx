@@ -1,0 +1,19 @@
+{
+  "ip": "192.0.2.7",
+  "nodes": [
+    {
+      "node": "node-b",
+      "outcome": "done"
+    },
+    {
+      "node": "node-a",
+      "outcome": "done"
+    },
+    {
+      "message": "it did not answer a moment ago, so it was not asked again yet",
+      "node": "node-c",
+      "outcome": "node_unreachable"
+    }
+  ],
+  "outcome": "unbanned"
+}

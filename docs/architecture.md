@@ -1116,6 +1116,37 @@ invent the number.
   API tells the two apart. siphon-pbx always renders `security.failed_auth_ban`, so on a stack it configured
   an empty list means nothing is banned, and the view says that rather than inferring it from a zero.
 
+#### Registrations, live calls and blocked sources cover every node
+
+Each node has a siphon-sip of its own, so each holds its own registrar bindings, its own live calls and its own
+blocked sources. The System view's three tabs read all of them, whichever node the operator's request lands
+on, and say which node holds each row.
+
+- **Readings.** `GET /operator/system/registrations`, `/calls` and `/bans` answer one list with every row
+  carrying a `node`, plus `nodes` (every node asked, this one first) and `unreachable` (a `{node, reason}` for
+  each node that contributed nothing: it could not be asked, or its siphon-sip could not be read). `configured`,
+  `unavailable` and `value` keep their single-node meaning, so a client that only knows that shape still reads
+  it. A node that does not answer is named, never left as a silent gap, and a deployment of one node answers
+  as before, labelled with its own node id.
+- **Trunks registered out** are not asked of any node. `GET /operator/system/trunk-registrations` reads the
+  `trunk_registrations` table each node's registration sync already writes, across every organisation: the
+  trunk, its organisation, the owner node, the state, the expiry, when it was last reported (`updated_at`),
+  the last response and the failure count. Only rows a live node wrote count, so a node that stopped beating
+  takes its reports with it.
+- **Actions.** `DELETE /operator/system/registrations` and `POST /operator/system/calls/hangup` take an
+  optional `node` (the row's label) and go to that node alone; without it every node is asked and each says
+  whether the target was its own. `DELETE /operator/system/bans/{address}` always goes to every node, because a
+  block lifted on one leaves the source blocked on the others. The answer is the action as before plus `nodes`,
+  one `{node, outcome}` each (`done`, `not_found`, `gone`, `failed`, `node_unreachable`, `not_configured`).
+  It succeeds when at least one node took it; otherwise it is an error whose message names every node (`404`
+  when the target is on none, `409` when the call had ended, `502` `node_unreachable` or `sip_admin` when a node
+  could not be asked or refused, `503` when no node has the admin API). An unreachable node is reported as that
+  and never as a success. The audit entry is written once, after the action, and its subject names each node's
+  outcome.
+- **How other nodes are asked.** Over the signed operator fan-out (`/cluster/operator/...`, see the logs
+  section), under the cluster key: six routes under `/cluster/operator/system/`, each answering `404` to
+  anything that is not another live member's signature over exactly that request.
+
 #### Logs are read per component, because a shared log volume cannot be built
 
 The obvious arrangement — one volume every container writes its log to — is not implementable. Docker's

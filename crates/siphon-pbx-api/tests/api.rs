@@ -51655,3 +51655,764 @@ async fn a_cluster_request_for_queue_lines_that_is_not_a_nodes_is_not_found_and_
     );
     test.finish().await.expect("cleanup");
 }
+
+// ---- The System view's registrations, calls and blocked sources cover every node ----
+
+/// A stand-in for one node's siphon-sip admin API that answers by method and path and records every request
+/// it is sent as `METHOD /path`. A request no route matches is a 404 with an empty object. Returns its base URL
+/// and the record.
+fn routed_admin(
+    routes: &[(&str, &str, u16, Value)],
+) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{Read, Write};
+    let routes: Vec<(String, String, u16, String)> = routes
+        .iter()
+        .map(|(method, path, status, body)| {
+            (
+                (*method).to_owned(),
+                (*path).to_owned(),
+                *status,
+                body.to_string(),
+            )
+        })
+        .collect();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = Arc::clone(&seen);
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a port");
+    let base_url = format!("http://{}", listener.local_addr().expect("its address"));
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                match stream.read(&mut byte) {
+                    Ok(1) => head.push(byte[0]),
+                    _ => break,
+                }
+            }
+            let text = String::from_utf8_lossy(&head).to_string();
+            let mut line = text.lines().next().unwrap_or_default().split(' ');
+            let method = line.next().unwrap_or_default().to_owned();
+            let path = line.next().unwrap_or_default().to_owned();
+            if let Ok(mut record) = record.lock() {
+                record.push(format!("{method} {path}"));
+            }
+            let (status, body) = routes
+                .iter()
+                .find(|(wanted_method, wanted_path, _, _)| {
+                    *wanted_method == method && *wanted_path == path
+                })
+                .map_or((404, "{}".to_owned()), |(_, _, status, body)| {
+                    (*status, body.clone())
+                });
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    (base_url, seen)
+}
+
+fn requests_seen(seen: &Arc<std::sync::Mutex<Vec<String>>>) -> Vec<String> {
+    seen.lock().expect("the record").clone()
+}
+
+fn a_binding(aor: &str, source: &str) -> Value {
+    json!({
+        "aor": aor,
+        "uri": format!("sip:{source}"),
+        "expires_remaining": 120,
+        "transport": "udp",
+        "source_addr": source,
+        "nated": false,
+        "call_id": "register-1@example.invalid"
+    })
+}
+
+fn a_call(call_id: &str, caller: &str) -> Value {
+    json!({
+        "id": "internal-1",
+        "call_id": call_id,
+        "state": "answered",
+        "a_party": caller,
+        "b_party": "sip:202@192.0.2.21:5060",
+        "b_legs": 1,
+        "originated": false,
+        "ringing_secs": 2,
+        "talk_secs": 30,
+        "a_transport": "udp",
+        "a_remote_addr": "192.0.2.20:5060",
+        "branches": []
+    })
+}
+
+/// The cluster as the operator sees it: node A with its own siphon-sip admin API behind a real cluster
+/// listener, and node B, where the operator's request lands, with its own. Both are live members. Returns the
+/// operator at B, the app that is A, and what each siphon-sip was asked.
+struct SystemCluster {
+    test: TestDatabase,
+    operator: App,
+    node_a: App,
+    seen_a: Arc<std::sync::Mutex<Vec<String>>>,
+    seen_b: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+async fn a_cluster_of_two_siphon_sips(
+    routes_a: &[(&str, &str, u16, Value)],
+    routes_b: &[(&str, &str, u16, Value)],
+) -> SystemCluster {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, office) = onboard(&test).await;
+    let (admin_a, seen_a) = routed_admin(routes_a);
+    let (admin_b, seen_b) = routed_admin(routes_b);
+    let node_a = office
+        .as_a_node("node-a", 0, CLUSTER_NETWORK)
+        .reading_siphon_sip_at(&admin_a);
+    let port = listening(siphon_pbx_api::cluster_router(node_a.state.clone())).await;
+    let operator = operator
+        .as_a_node("node-b", port, CLUSTER_NETWORK)
+        .reading_siphon_sip_at(&admin_b);
+    a_live_member(&test, "node-a", "127.0.0.1").await;
+    a_live_member(&test, "node-b", "127.0.0.1").await;
+    SystemCluster {
+        test,
+        operator,
+        node_a,
+        seen_a,
+        seen_b,
+    }
+}
+
+/// Write `body` as the web app's fixture `name` when asked to, and refuse a fixture that has gone stale.
+fn pin_system_fixture(name: &str, body: &Value) {
+    let expected = format!("{}\n", serde_json::to_string_pretty(body).expect("json"));
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api")
+        .join(name);
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "web/src/api/{name} is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+    );
+}
+
+#[tokio::test]
+async fn the_registrations_of_every_node_are_listed_each_labelled_and_a_node_that_is_down_is_named()
+{
+    let mut cluster = a_cluster_of_two_siphon_sips(
+        &[(
+            "GET",
+            "/admin/registrations",
+            200,
+            json!([a_binding("sip:201@office.test", "192.0.2.20:5060")]),
+        )],
+        &[(
+            "GET",
+            "/admin/registrations",
+            200,
+            json!([a_binding("sip:202@office.test", "192.0.2.21:5060")]),
+        )],
+    )
+    .await;
+    // A member that is registered and cannot be reached: named, and the rest still listed.
+    a_live_member(&cluster.test, "node-c", "127.0.0.2").await;
+    let listed = cluster
+        .operator
+        .get("/api/v1/operator/system/registrations")
+        .await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    let rows: Vec<(String, String)> = listed.body["value"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|row| {
+            (
+                row["node"].as_str().expect("node").to_owned(),
+                row["aor"].as_str().expect("aor").to_owned(),
+            )
+        })
+        .collect();
+    // This node first, then the others by name: the labels are the nodes' ids, not names they gave.
+    assert_eq!(
+        rows,
+        vec![
+            ("node-b".to_owned(), "sip:202@office.test".to_owned()),
+            ("node-a".to_owned(), "sip:201@office.test".to_owned()),
+        ]
+    );
+    assert_eq!(listed.body["configured"], json!(true));
+    assert_eq!(listed.body["unavailable"], Value::Null);
+    assert_eq!(listed.body["nodes"], json!(["node-b", "node-a", "node-c"]));
+    let unreachable = listed.body["unreachable"].as_array().expect("unreachable");
+    assert_eq!(unreachable.len(), 1, "{unreachable:?}");
+    assert_eq!(unreachable[0]["node"], "node-c");
+    pin_system_fixture("system-registrations.fixture.json", &listed.body);
+    cluster.test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_node_with_no_cluster_to_ask_lists_its_own_registrations_labelled_with_its_own_node() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, _office) = onboard(&test).await;
+    let (admin, _) = routed_admin(&[(
+        "GET",
+        "/admin/registrations",
+        200,
+        json!([a_binding("sip:201@office.test", "192.0.2.20:5060")]),
+    )]);
+    let mut alone = operator.reading_siphon_sip_at(&admin);
+    let listed = alone.get("/api/v1/operator/system/registrations").await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(listed.body["value"][0]["node"], "siphon-pbx");
+    assert_eq!(listed.body["value"][0]["aor"], "sip:201@office.test");
+    assert_eq!(listed.body["unreachable"], json!([]));
+    assert_eq!(listed.body["nodes"], json!(["siphon-pbx"]));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_trunk_registrations_are_read_for_every_organisation_with_their_owner_and_a_gone_node_is_left_out()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    // Nothing reported yet: an empty list is a reading, not an absence.
+    let none = operator
+        .get("/api/v1/operator/system/trunk-registrations")
+        .await;
+    assert_eq!(none.status, StatusCode::OK, "{}", none.body);
+    assert_eq!(none.body["value"], json!([]));
+
+    let created = office
+        .json(
+            "POST",
+            "/api/v1/trunks",
+            registering_trunk("Carrier", Some("s3cret")),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let trunk = created.body["id"].as_str().expect("id").to_owned();
+    let tenant = tenant_of(&test, "office.test").await;
+    a_live_member(&test, "node-a", "127.0.0.1").await;
+    a_live_member(&test, "node-c", "127.0.0.2").await;
+    let connection = test.database.get().await.expect("connection");
+    connection
+        .execute(
+            "UPDATE trunks SET owner_node = 'node-a' WHERE id = $1::text::uuid",
+            &[&trunk],
+        )
+        .await
+        .expect("owner");
+    for (node, state, failures, status) in [
+        ("node-a", "registered", 0, None),
+        ("node-c", "failed", 3, Some(403)),
+    ] {
+        connection
+            .execute(
+                "INSERT INTO trunk_registrations
+                    (tenant_id, trunk_id, node_id, state, expires_at, failure_count, status_code)
+                 VALUES ($1::text::uuid, $2::text::uuid, $3, $4,
+                         CASE WHEN $4 = 'registered' THEN now() + interval '30 minutes' END, $5, $6)",
+                &[&tenant.as_str(), &trunk, &node, &state, &failures, &status],
+            )
+            .await
+            .expect("report");
+    }
+    let listed = operator
+        .get("/api/v1/operator/system/trunk-registrations")
+        .await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    let rows = listed.body["value"].as_array().expect("rows");
+    assert_eq!(rows.len(), 2, "both nodes beat: {rows:?}");
+    let first = &rows[0];
+    assert_eq!(first["trunk_name"], "Carrier");
+    assert_eq!(first["organisation"], "Example Office");
+    assert_eq!(first["owner_node"], "node-a");
+    assert_eq!(first["node"], "node-a");
+    assert_eq!(first["state"], "registered");
+    assert_eq!(first["failure_count"], 0);
+    assert_eq!(first["status_code"], Value::Null);
+    assert!(first["expires_at"].is_string(), "{first}");
+    assert!(first["updated_at"].is_string(), "{first}");
+    assert_eq!(rows[1]["state"], "failed");
+    assert_eq!(rows[1]["status_code"], 403);
+    assert_eq!(rows[1]["failure_count"], 3);
+    // The two moments are the database clock's and the two ids are minted per run, so the pinned copy holds
+    // fixed ones; the shape is the same.
+    let mut pinned = listed.body.clone();
+    for (index, row) in pinned["value"]
+        .as_array_mut()
+        .expect("rows")
+        .iter_mut()
+        .enumerate()
+    {
+        row["tenant_id"] = json!(format!("00000000-0000-4000-8000-00000000000{index}"));
+        row["trunk_id"] = json!(format!("00000000-0000-4000-9000-00000000000{index}"));
+        row["updated_at"] = json!("2026-12-14T12:00:00Z");
+        if row["expires_at"].is_string() {
+            row["expires_at"] = json!("2026-12-14T12:30:00Z");
+        }
+    }
+    pin_system_fixture("system-trunk-registrations.fixture.json", &pinned);
+
+    // node-c stops beating: its report goes with it, and node-a's, the control, stays.
+    connection
+        .execute(
+            "UPDATE instances SET last_seen = now() - interval '1 hour' WHERE node_id = 'node-c'",
+            &[],
+        )
+        .await
+        .expect("node-c stops beating");
+    let listed = operator
+        .get("/api/v1/operator/system/trunk-registrations")
+        .await;
+    let rows = listed.body["value"].as_array().expect("rows");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["node"], "node-a");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_calls_of_every_node_are_listed_and_a_hang_up_goes_to_the_node_that_carries_the_call() {
+    let mut cluster = a_cluster_of_two_siphon_sips(
+        &[
+            (
+                "GET",
+                "/admin/calls",
+                200,
+                json!([a_call("on-a@example.invalid", "sip:201@192.0.2.20")]),
+            ),
+            (
+                "POST",
+                "/admin/calls/on-a%40example.invalid/hangup",
+                200,
+                json!({}),
+            ),
+        ],
+        &[(
+            "GET",
+            "/admin/calls",
+            200,
+            json!([a_call("on-b@example.invalid", "sip:203@192.0.2.22")]),
+        )],
+    )
+    .await;
+    let listed = cluster.operator.get("/api/v1/operator/system/calls").await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    let rows: Vec<(String, String)> = listed.body["value"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|row| {
+            (
+                row["node"].as_str().expect("node").to_owned(),
+                row["call_id"].as_str().expect("call").to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            ("node-b".to_owned(), "on-b@example.invalid".to_owned()),
+            ("node-a".to_owned(), "on-a@example.invalid".to_owned()),
+        ]
+    );
+    pin_system_fixture("system-calls.fixture.json", &listed.body);
+
+    // Ending A's call from B goes to A's siphon-sip and to nothing of B's.
+    let ended = cluster
+        .operator
+        .json(
+            "POST",
+            "/api/v1/operator/system/calls/hangup",
+            json!({ "call_id": "on-a@example.invalid", "node": "node-a" }),
+        )
+        .await;
+    assert_eq!(ended.status, StatusCode::OK, "{}", ended.body);
+    assert_eq!(ended.body["outcome"], "call_ended");
+    assert_eq!(ended.body["call_id"], "on-a@example.invalid");
+    assert_eq!(
+        ended.body["nodes"],
+        json!([{ "node": "node-a", "outcome": "done" }])
+    );
+    assert!(
+        requests_seen(&cluster.seen_a)
+            .contains(&"POST /admin/calls/on-a%40example.invalid/hangup".to_owned()),
+        "{:?}",
+        requests_seen(&cluster.seen_a)
+    );
+    assert!(
+        !requests_seen(&cluster.seen_b)
+            .iter()
+            .any(|request| request.starts_with("POST")),
+        "B's siphon-sip was told to end a call it does not carry: {:?}",
+        requests_seen(&cluster.seen_b)
+    );
+    pin_system_fixture("system-call-ended.fixture.json", &ended.body);
+
+    // The same on this node's own call, which never leaves the node. Positive control for the above: the
+    // routing is by the node named, so a call on B named for B reaches B's siphon-sip.
+    let own = cluster
+        .operator
+        .json(
+            "POST",
+            "/api/v1/operator/system/calls/hangup",
+            json!({ "call_id": "on-b@example.invalid", "node": "node-b" }),
+        )
+        .await;
+    // B's fake has no hangup route, so siphon-sip answers 404: refused as not found, naming the node.
+    assert_eq!(own.status, StatusCode::NOT_FOUND, "{}", own.body);
+    assert!(
+        requests_seen(&cluster.seen_b)
+            .contains(&"POST /admin/calls/on-b%40example.invalid/hangup".to_owned())
+    );
+
+    // A node named that cannot be reached is said to be, and nothing is reported ended.
+    a_live_member(&cluster.test, "node-c", "127.0.0.2").await;
+    let down = cluster
+        .operator
+        .json(
+            "POST",
+            "/api/v1/operator/system/calls/hangup",
+            json!({ "call_id": "on-c@example.invalid", "node": "node-c" }),
+        )
+        .await;
+    assert_eq!(down.status, StatusCode::BAD_GATEWAY, "{}", down.body);
+    assert_eq!(down.body["error"]["code"], "node_unreachable");
+    assert!(
+        down.body["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("node-c"),
+        "{}",
+        down.body
+    );
+    // And a name that is no member at all is the same refusal, not a quiet success.
+    let nobody = cluster
+        .operator
+        .json(
+            "POST",
+            "/api/v1/operator/system/calls/hangup",
+            json!({ "call_id": "x", "node": "node-z" }),
+        )
+        .await;
+    assert_eq!(nobody.status, StatusCode::BAD_GATEWAY, "{}", nobody.body);
+    cluster.test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_dropped_registration_is_sent_to_the_node_that_holds_it() {
+    let mut cluster = a_cluster_of_two_siphon_sips(
+        &[(
+            "DELETE",
+            "/admin/registrations/sip%3A201%40office.test",
+            200,
+            json!({}),
+        )],
+        &[],
+    )
+    .await;
+    let dropped = cluster
+        .operator
+        .json(
+            "DELETE",
+            "/api/v1/operator/system/registrations",
+            json!({ "aor": "sip:201@office.test", "node": "node-a" }),
+        )
+        .await;
+    assert_eq!(dropped.status, StatusCode::OK, "{}", dropped.body);
+    assert_eq!(dropped.body["outcome"], "registration_dropped");
+    assert_eq!(
+        dropped.body["nodes"],
+        json!([{ "node": "node-a", "outcome": "done" }])
+    );
+    assert_eq!(
+        requests_seen(&cluster.seen_a),
+        vec!["DELETE /admin/registrations/sip%3A201%40office.test".to_owned()]
+    );
+    assert!(
+        requests_seen(&cluster.seen_b).is_empty(),
+        "B's siphon-sip was not asked: {:?}",
+        requests_seen(&cluster.seen_b)
+    );
+    // Without a node every node is asked, and each says whether the binding was its own: A held it, B did not.
+    let everywhere = cluster
+        .operator
+        .json(
+            "DELETE",
+            "/api/v1/operator/system/registrations",
+            json!({ "aor": "sip:201@office.test" }),
+        )
+        .await;
+    assert_eq!(everywhere.status, StatusCode::OK, "{}", everywhere.body);
+    let outcomes: Vec<(&str, &str)> = everywhere.body["nodes"]
+        .as_array()
+        .expect("nodes")
+        .iter()
+        .map(|node| {
+            (
+                node["node"].as_str().expect("node"),
+                node["outcome"].as_str().expect("outcome"),
+            )
+        })
+        .collect();
+    assert_eq!(outcomes, vec![("node-b", "not_found"), ("node-a", "done")]);
+    cluster.test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_blocked_sources_of_every_node_are_listed_and_a_ban_is_lifted_on_every_node_with_one_audit_entry()
+ {
+    let ban = |address: &str| json!([{ "ip": address, "expires_remaining": 300 }]);
+    let mut cluster = a_cluster_of_two_siphon_sips(
+        &[
+            ("GET", "/admin/bans", 200, ban("192.0.2.7")),
+            ("DELETE", "/admin/bans/192.0.2.7", 200, json!({})),
+        ],
+        &[
+            ("GET", "/admin/bans", 200, ban("192.0.2.7")),
+            ("DELETE", "/admin/bans/192.0.2.7", 200, json!({})),
+        ],
+    )
+    .await;
+    // A third member nobody can reach, so the unban has a node it cannot take effect on.
+    a_live_member(&cluster.test, "node-c", "127.0.0.2").await;
+    let listed = cluster.operator.get("/api/v1/operator/system/bans").await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    let rows: Vec<(&str, &str)> = listed.body["value"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|row| {
+            (
+                row["node"].as_str().expect("node"),
+                row["ip"].as_str().expect("ip"),
+            )
+        })
+        .collect();
+    assert_eq!(rows, vec![("node-b", "192.0.2.7"), ("node-a", "192.0.2.7")]);
+    assert_eq!(listed.body["unreachable"][0]["node"], "node-c");
+    pin_system_fixture("system-bans.fixture.json", &listed.body);
+
+    let lifted = cluster
+        .operator
+        .delete("/api/v1/operator/system/bans/192.0.2.7")
+        .await;
+    assert_eq!(lifted.status, StatusCode::OK, "{}", lifted.body);
+    assert_eq!(lifted.body["outcome"], "unbanned");
+    assert_eq!(lifted.body["ip"], "192.0.2.7");
+    let outcomes: Vec<(&str, &str)> = lifted.body["nodes"]
+        .as_array()
+        .expect("nodes")
+        .iter()
+        .map(|node| {
+            (
+                node["node"].as_str().expect("node"),
+                node["outcome"].as_str().expect("outcome"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        outcomes,
+        vec![
+            ("node-b", "done"),
+            ("node-a", "done"),
+            ("node-c", "node_unreachable"),
+        ]
+    );
+    // Lifted on both siphon-sips that can be reached, not on this one alone.
+    for seen in [&cluster.seen_a, &cluster.seen_b] {
+        assert!(
+            requests_seen(seen).contains(&"DELETE /admin/bans/192.0.2.7".to_owned()),
+            "{:?}",
+            requests_seen(seen)
+        );
+    }
+    pin_system_fixture("system-ban-lifted.fixture.json", &lifted.body);
+
+    // One audit entry, which names what each node did.
+    let log = cluster.operator.get("/api/v1/operator/audit").await;
+    let entries: Vec<&Value> = log
+        .body
+        .as_array()
+        .expect("entries")
+        .iter()
+        .filter(|entry| entry["action"] == "sip.ban.lifted")
+        .collect();
+    assert_eq!(entries.len(), 1, "{}", log.body);
+    let subject = entries[0]["subject"].as_str().expect("subject");
+    for part in [
+        "192.0.2.7",
+        "node-a: done",
+        "node-b: done",
+        "node-c: node_unreachable",
+    ] {
+        assert!(subject.contains(part), "{part} is not in {subject}");
+    }
+
+    // A ban that was already lifted everywhere (the nodes now answer 404 for it) is not claimed lifted. While
+    // node-c may still hold it and cannot be asked, the answer says that; once it is no longer a member, it
+    // is not found on any node.
+    let missing = cluster
+        .operator
+        .delete("/api/v1/operator/system/bans/192.0.2.9")
+        .await;
+    assert_eq!(missing.status, StatusCode::BAD_GATEWAY, "{}", missing.body);
+    assert_eq!(missing.body["error"]["code"], "node_unreachable");
+    assert!(
+        missing.body["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("node-c"),
+        "{}",
+        missing.body
+    );
+    cluster
+        .test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE instances SET last_seen = now() - interval '1 hour' WHERE node_id = 'node-c'",
+            &[],
+        )
+        .await
+        .expect("node-c stops beating");
+    let missing = cluster
+        .operator
+        .delete("/api/v1/operator/system/bans/192.0.2.9")
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND, "{}", missing.body);
+    cluster.test.finish().await.expect("cleanup");
+}
+
+/// Every route another node calls for the System view, with the body it takes.
+fn system_cluster_routes() -> Vec<(&'static str, &'static str, Option<Value>)> {
+    vec![
+        ("GET", "/cluster/operator/system/registrations", None),
+        (
+            "POST",
+            "/cluster/operator/system/registrations/drop",
+            Some(json!({ "aor": "sip:201@office.test" })),
+        ),
+        ("GET", "/cluster/operator/system/calls", None),
+        (
+            "POST",
+            "/cluster/operator/system/calls/hangup",
+            Some(json!({ "call_id": "on-a@example.invalid" })),
+        ),
+        ("GET", "/cluster/operator/system/bans", None),
+        (
+            "POST",
+            "/cluster/operator/system/bans/lift",
+            Some(json!({ "ip": "192.0.2.7" })),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn a_cluster_request_for_the_system_view_that_is_not_a_nodes_is_not_found_and_changes_nothing()
+ {
+    let cluster = a_cluster_of_two_siphon_sips(
+        &[
+            ("GET", "/admin/registrations", 200, json!([])),
+            ("GET", "/admin/calls", 200, json!([])),
+            ("GET", "/admin/bans", 200, json!([])),
+            (
+                "DELETE",
+                "/admin/registrations/sip%3A201%40office.test",
+                200,
+                json!({}),
+            ),
+            (
+                "POST",
+                "/admin/calls/on-a%40example.invalid/hangup",
+                200,
+                json!({}),
+            ),
+            ("DELETE", "/admin/bans/192.0.2.7", 200, json!({})),
+        ],
+        &[],
+    )
+    .await;
+    let router = siphon_pbx_api::cluster_router(cluster.node_a.state.clone());
+    let key = siphon_pbx_core::cluster_request::RequestKey::derive(
+        cluster
+            .node_a
+            .state
+            .master_key
+            .as_deref()
+            .expect("a master key"),
+    );
+    let now = jiff::Timestamp::now().as_second();
+    let node = |text: &str| siphon_pbx_core::instances::NodeId::parse(text).expect("node id");
+    let ask =
+        |method: &'static str, target: &str, body: &Option<Value>, signature: Option<String>| {
+            let mut builder = Request::builder()
+                .method(method)
+                .uri(target)
+                .header(header::CONTENT_TYPE, "application/json");
+            if let Some(signature) = signature {
+                builder = builder.header(siphon_pbx_core::cluster_request::HEADER, signature);
+            }
+            let body = body.as_ref().map(Value::to_string).unwrap_or_default();
+            connected(builder.body(Body::from(body)).unwrap())
+        };
+    for (method, target, body) in system_cluster_routes() {
+        let bytes = body
+            .as_ref()
+            .map(|body| body.to_string())
+            .unwrap_or_default();
+        let sign = |from: &str, over: &[u8]| {
+            key.sign(&node(from), method, target, over, now)
+                .expect("signed")
+        };
+        // Unsigned, signed over another body, signed by this very node, and signed by a node that is not a
+        // member: every one is a route that is not there.
+        for signature in [
+            None,
+            Some(sign("node-b", b"{}")),
+            Some(sign("node-a", bytes.as_bytes())),
+            Some(sign("node-z", bytes.as_bytes())),
+        ] {
+            let answered = router
+                .clone()
+                .oneshot(ask(method, target, &body, signature))
+                .await
+                .expect("answered");
+            assert_eq!(
+                answered.status(),
+                StatusCode::NOT_FOUND,
+                "{method} {target}"
+            );
+        }
+        // The control: another live member's signature over exactly this request is answered.
+        let answered = router
+            .clone()
+            .oneshot(ask(
+                method,
+                target,
+                &body,
+                Some(sign("node-b", bytes.as_bytes())),
+            ))
+            .await
+            .expect("answered");
+        assert_eq!(answered.status(), StatusCode::OK, "{method} {target}");
+    }
+    // The refused requests reached nothing: siphon-sip was asked once per route, by the control alone.
+    assert_eq!(
+        requests_seen(&cluster.seen_a).len(),
+        6,
+        "{:?}",
+        requests_seen(&cluster.seen_a)
+    );
+    cluster.test.finish().await.expect("cleanup");
+}

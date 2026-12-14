@@ -5,7 +5,15 @@
 // It is all here rather than inside the components because this is the part that can be wrong in a way
 // nobody notices. A tile that shows 0 where the answer is "nothing measured this" reads as healthy.
 
-import type { Point, Reading } from "./api/types";
+import type {
+  Ban,
+  Labelled,
+  NodeProblem,
+  NodeResult,
+  OperatorTrunkRegistration,
+  Point,
+  Reading,
+} from "./api/types";
 import { intlTag } from "./i18n";
 
 /** The three states a component's reading can be in, as one word the view switches on. */
@@ -197,4 +205,84 @@ export function rate(value: number | null): string {
  *  clock on the wall, so this is deliberately not the organisation's configured zone. */
 export function logTime(timestampMs: number): string {
   return new Date(timestampMs).toLocaleTimeString(intlTag(), { hour12: false });
+}
+
+// ---- Across the cluster ----
+//
+// Registrations, live calls and blocked sources are read from every node's siphon-sip, so each row names its
+// node and a node that contributed nothing is named too. These are the rules the view applies to that, kept
+// here so they can be tested against what the server really sends.
+
+/** The notice for the nodes that contributed nothing to a reading, or null when every node did.
+ *
+ *  Always names the node and says why: a view that covers the cluster and silently covers less is worse than
+ *  one that says so. */
+export function unreachableNotice(problems: NodeProblem[]): string | null {
+  if (problems.length === 0) return null;
+  const named = problems.map((problem) => `node ${problem.node}: ${problem.reason}`);
+  return `Not every node could be read, so what follows may be missing rows. ${named.join("; ")}.`;
+}
+
+/** One blocked source, and every node that holds the block. */
+export interface BanHolders {
+  ip: string;
+  holders: { node: string; expires_remaining: number }[];
+}
+
+/** The blocked sources merged by address, in the order each address first appears.
+ *
+ *  A block is held by the node that saw the failures, so one address may be blocked on several. Lifting it
+ *  goes to every node whichever row is pressed, which is why the rows are shown by address with the nodes
+ *  that hold it beside them. */
+export function bansByAddress(rows: Labelled<Ban>[]): BanHolders[] {
+  const merged: BanHolders[] = [];
+  for (const row of rows) {
+    let entry = merged.find((candidate) => candidate.ip === row.ip);
+    if (!entry) {
+      entry = { ip: row.ip, holders: [] };
+      merged.push(entry);
+    }
+    entry.holders.push({ node: row.node, expires_remaining: row.expires_remaining });
+  }
+  return merged;
+}
+
+/** What one node's part of an action says, in words. */
+export function outcomeWords(result: NodeResult): string {
+  const detail = result.message ? ` (${result.message})` : "";
+  switch (result.outcome) {
+    case "done":
+      return "done";
+    case "not_found":
+      return "does not hold it";
+    case "gone":
+      return "it had already ended";
+    case "failed":
+      return `refused it${detail}`;
+    case "node_unreachable":
+      return `could not be reached${detail}`;
+    case "not_configured":
+      return "has no siphon-sip admin API configured";
+  }
+}
+
+/** What an action did, per node, for the line shown once it is over.
+ *
+ *  An action on one node says only what was done, as it always has. With several nodes it says which took it
+ *  and what each of the others said, so "lifted" is never claimed for a node it did not reach. */
+export function actionSummary(what: string, nodes: NodeResult[]): string {
+  if (nodes.length <= 1) return what;
+  const took = nodes.filter((node) => node.outcome === "done").map((node) => node.node);
+  const others = nodes
+    .filter((node) => node.outcome !== "done")
+    .map((node) => `node ${node.node} ${outcomeWords(node)}`);
+  const head = took.length > 0 ? `${what} on ${took.join(", ")}` : what;
+  return others.length > 0 ? `${head}; ${others.join("; ")}` : head;
+}
+
+/** The tone a trunk's outbound registration state is drawn in. */
+export function trunkStateTone(state: OperatorTrunkRegistration["state"]): Tone {
+  if (state === "registered") return "ok";
+  if (state === "failed") return "crit";
+  return "idle";
 }
