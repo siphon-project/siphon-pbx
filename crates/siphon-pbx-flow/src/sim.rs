@@ -90,6 +90,10 @@ pub struct Scenario {
     #[serde(default)]
     pub caller_withheld: bool,
     pub dialled_number: String,
+    /// The far end has already answered when the flow starts: a call this PBX placed to a number that picked
+    /// up, whose flow runs from then on. No block answers it again.
+    #[serde(default)]
+    pub answered_on_arrival: bool,
     #[serde(default)]
     pub keys: Vec<KeyPress>,
     /// Extensions not listed here cannot be reached.
@@ -1672,7 +1676,11 @@ pub fn simulate(
         caller_name: scenario.caller_name.clone(),
         dialled_number: scenario.dialled_number.clone(),
     };
-    let (mut executor, commands) = CallExecutor::start(flow, call, scenario.start, &directory);
+    let (mut executor, commands) = if scenario.answered_on_arrival {
+        CallExecutor::start_answered(flow, call, scenario.start, &directory)
+    } else {
+        CallExecutor::start(flow, call, scenario.start, &directory)
+    };
     let mut log: Vec<TimedCommand> = Vec::new();
     let mut now = scenario.start;
     world.apply(now, &commands, &directory)?;

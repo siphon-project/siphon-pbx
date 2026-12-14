@@ -26486,6 +26486,185 @@ async fn a_voice_bot(app: &mut App, name: &str) -> String {
     bot.body["id"].as_str().expect("id").to_owned()
 }
 
+/// A flow of the office's, made and published through the API: outbound or inbound, with an announcement
+/// (when `outbound`) or the starter's own hang-up. Returns its id.
+async fn a_published_flow(office: &mut App, name: &str, direction: &str, publish: bool) -> String {
+    let created = office
+        .json(
+            "POST",
+            "/api/v1/flows",
+            json!({ "name": name, "direction": direction }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let flow_id = created.body["id"].as_str().expect("id").to_owned();
+    if inbound_needs_a_number(direction) {
+        let saved = office
+            .json(
+                "PUT",
+                &format!("/api/v1/flows/{flow_id}/draft"),
+                json!({ "revision": 1, "flow": {
+                    "name": name,
+                    "nodes": [
+                        { "id": "in", "position": { "x": 0, "y": 0 }, "block": { "type": "inbound", "numbers": ["+15550177"] } },
+                        { "id": "bye", "position": { "x": 200, "y": 0 }, "block": { "type": "hang_up" } }
+                    ],
+                    "edges": [ { "from": "in", "port": "next", "to": "bye" } ]
+                } }),
+            )
+            .await;
+        assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    }
+    if publish {
+        let revision =
+            office.get(&format!("/api/v1/flows/{flow_id}")).await.body["revision"].clone();
+        let published = office
+            .json(
+                "POST",
+                &format!("/api/v1/flows/{flow_id}/publish"),
+                json!({ "revision": revision }),
+            )
+            .await;
+        assert_eq!(published.status, StatusCode::OK, "{}", published.body);
+    }
+    flow_id
+}
+
+fn inbound_needs_a_number(direction: &str) -> bool {
+    direction == "inbound"
+}
+
+#[tokio::test]
+async fn a_call_placed_with_a_flow_runs_one_published_outbound_flow_of_the_organisation_and_no_other()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, office) = onboard(&test).await;
+    let (mut other, _other_id) =
+        onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let placer = Arc::new(RecordingPlacer::default());
+    let mut office = office.placing_calls(Arc::clone(&placer));
+    let bot = a_voice_bot(&mut office, "Assistant").await;
+    let token = token_with(&mut office, "Backend", json!(["calls:originate"])).await;
+
+    let outbound = a_published_flow(&mut office, "Announce and talk", "outbound", true).await;
+    let draft_only = a_published_flow(&mut office, "Not yet", "outbound", false).await;
+    let inbound = a_published_flow(&mut office, "A line", "inbound", true).await;
+    let theirs = a_published_flow(&mut other, "Theirs", "outbound", true).await;
+    let place =
+        |destination: serde_json::Value| json!({ "to": "+15550100", "destination": destination });
+
+    // The accepted one: reaches the placer as a flow destination, nothing else attached.
+    let accepted = office
+        .as_a_backend(
+            "POST",
+            "/api/v1/calls",
+            Some(&token),
+            Some(place(json!({ "flow": outbound }))),
+        )
+        .await;
+    assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.body);
+    assert_eq!(
+        placer.asked()[0].destination,
+        siphon_pbx_core::originate::Destination::Flow {
+            flow: siphon_pbx_core::FlowId::new(&outbound)
+        }
+    );
+    let placed_so_far = placer.asked().len();
+
+    // Each refusal, with the status that says what is wrong.
+    for (destination, status, what) in [
+        (
+            json!({ "flow": theirs }),
+            StatusCode::NOT_FOUND,
+            "another organisation's flow",
+        ),
+        (
+            json!({ "flow": "not-a-flow" }),
+            StatusCode::NOT_FOUND,
+            "no such flow",
+        ),
+        (
+            json!({ "flow": draft_only }),
+            StatusCode::CONFLICT,
+            "a flow never published",
+        ),
+        (
+            json!({ "flow": inbound }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "an inbound flow",
+        ),
+        (
+            json!({ "flow": outbound, "voice_bot": bot }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "a flow and a bot",
+        ),
+        (
+            json!({ "flow": outbound, "extension": "201" }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "a flow and an extension",
+        ),
+        (
+            json!({ "flow": outbound, "instructions": "Hello." }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "instructions beside a flow",
+        ),
+        (
+            json!({ "flow": outbound, "max_secs": 60 }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "max_secs beside a flow",
+        ),
+    ] {
+        let refused = office
+            .as_a_backend(
+                "POST",
+                "/api/v1/calls",
+                Some(&token),
+                Some(place(destination)),
+            )
+            .await;
+        assert_eq!(refused.status, status, "{what}: {}", refused.body);
+    }
+    assert_eq!(
+        placer.asked().len(),
+        placed_so_far,
+        "a refusal places nothing"
+    );
+
+    // The control beside the refusals: the flow that was refused for never being published is accepted
+    // once it is.
+    let revision = office
+        .get(&format!("/api/v1/flows/{draft_only}"))
+        .await
+        .body["revision"]
+        .clone();
+    assert_eq!(
+        office
+            .json(
+                "POST",
+                &format!("/api/v1/flows/{draft_only}/publish"),
+                json!({ "revision": revision })
+            )
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let now_published = office
+        .as_a_backend(
+            "POST",
+            "/api/v1/calls",
+            Some(&token),
+            Some(place(json!({ "flow": draft_only }))),
+        )
+        .await;
+    assert_eq!(
+        now_published.status,
+        StatusCode::ACCEPTED,
+        "{}",
+        now_published.body
+    );
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn a_token_that_may_place_calls_asks_for_one_to_its_own_bot_or_extension_and_no_other() {
     let test = TestDatabase::migrated().await.expect("test database");
@@ -42878,6 +43057,7 @@ async fn every_answer_of_placing_a_call_fits_the_schema_the_document_gives_its_s
     let placer = Arc::new(RecordingPlacer::default());
     let mut office = office.placing_calls(Arc::clone(&placer));
     let bot = a_voice_bot(&mut office, "Assistant").await;
+    let outbound_flow = a_published_flow(&mut office, "Announce and talk", "outbound", true).await;
     let reader = token_with(&mut office, "Reader", json!(["flows:read"])).await;
     let token = token_with(&mut office, "Backend", json!(["calls:originate"])).await;
     let template = "/calls";
@@ -42913,12 +43093,15 @@ async fn every_answer_of_placing_a_call_fits_the_schema_the_document_gives_its_s
         if filled["destination"].get("voice_bot").is_some() {
             filled["destination"]["voice_bot"] = json!(bot);
         }
+        if filled["destination"].get("flow").is_some() {
+            filled["destination"]["flow"] = json!(outbound_flow);
+        }
         let reply = office
             .as_a_backend("POST", path, Some(&token), Some(filled))
             .await;
         api.hold("POST", template, 202, &reply);
     }
-    assert_eq!(placer.asked().len(), 4, "each example was placed");
+    assert_eq!(placer.asked().len(), 5, "each example was placed");
 
     // 202, with the id the record will be written under.
     let placed = office
@@ -42987,6 +43170,7 @@ async fn every_answer_of_placing_a_call_fits_the_schema_the_document_gives_its_s
     for destination in [
         json!({ "voice_bot": "00000000-0000-4000-8000-000000000000" }),
         json!({ "extension": "998" }),
+        json!({ "flow": "00000000-0000-4000-8000-000000000000" }),
     ] {
         let refused = office
             .as_a_backend(
@@ -43000,6 +43184,19 @@ async fn every_answer_of_placing_a_call_fits_the_schema_the_document_gives_its_s
         record(&refused, &mut codes);
     }
 
+    // 409: a flow of this organisation that has no published version.
+    let unpublished = a_published_flow(&mut office, "Not yet", "outbound", false).await;
+    let refused = office
+        .as_a_backend(
+            "POST",
+            path,
+            Some(&token),
+            Some(json!({ "to": "+15550100", "destination": { "flow": unpublished } })),
+        )
+        .await;
+    api.hold("POST", template, 409, &refused);
+    record(&refused, &mut codes);
+
     // 422: the body is refused, in each way the handler has.
     for body in [
         json!({ "to": "+15550100", "from": "+15550199", "destination": { "voice_bot": bot } }),
@@ -43009,6 +43206,7 @@ async fn every_answer_of_placing_a_call_fits_the_schema_the_document_gives_its_s
         json!({ "to": "+15550100", "destination": { "extension": "201", "instructions": "hi" } }),
         json!({ "destination": { "extension": "201" } }),
         json!({ "to": "+15550100", "destination": { "voice_bot": bot, "instructions": "x".repeat(5000) } }),
+        json!({ "to": "+15550100", "destination": { "flow": outbound_flow, "max_secs": 60 } }),
     ] {
         let refused = office
             .as_a_backend("POST", path, Some(&token), Some(body))

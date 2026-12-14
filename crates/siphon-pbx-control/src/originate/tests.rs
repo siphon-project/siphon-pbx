@@ -139,8 +139,15 @@ fn directory() -> StaticDirectory {
         })
 }
 
+/// The flow a call placed with a flow runs, when a test names one.
+const NAMED_FLOW: &str = "ffffffff-0000-4000-8000-0000000000aa";
+
 struct FakeResolver {
     outbound: Option<Flow>,
+    /// The flow `flow_to_run` answers with, at version 7. Nothing unless a test says.
+    to_run: Option<Flow>,
+    /// The flows each read of a named flow was for, in order.
+    run_asks: Mutex<Vec<String>>,
     bot: Option<BotContext>,
     /// The audio settings the bot changes from its preset. None unless a test says.
     bot_audio: siphon_pbx_core::voice_bot_audio::AudioSettings,
@@ -163,6 +170,8 @@ impl FakeResolver {
     fn new(outbound: Option<Flow>) -> Self {
         Self {
             outbound,
+            to_run: None,
+            run_asks: Mutex::new(Vec::new()),
             bot: Some(BotContext::None),
             bot_audio: siphon_pbx_core::voice_bot_audio::AudioSettings::default(),
             context_asks: Mutex::new(Vec::new()),
@@ -171,6 +180,12 @@ impl FakeResolver {
             settings: std::collections::HashMap::new(),
             leaves_from: crate::resolve::LeavesFrom::Here,
         }
+    }
+
+    /// `flow` is the live version, 7, of the flow a call placed with a flow runs.
+    fn with_the_flow_to_run(mut self, flow: Flow) -> Self {
+        self.to_run = Some(flow);
+        self
     }
 
     /// Every trunk is one another node registered, and its calls leave from that node.
@@ -347,6 +362,29 @@ impl FlowResolver for FakeResolver {
                 presented_number: None,
             }))
         })
+    }
+
+    fn flow_to_run<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        flow: &'a FlowId,
+        _now: jiff::Timestamp,
+    ) -> OutboundFlowFuture<'a> {
+        self.run_asks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(flow.as_str().to_owned());
+        // Only the organisation's own flow, the way the store is keyed.
+        let found = (tenant.as_str() == TENANT && flow.as_str() == NAMED_FLOW)
+            .then(|| self.to_run.clone())
+            .flatten()
+            .map(|document| OutboundFlow {
+                flow_id: flow.clone(),
+                version: 7,
+                flow: Arc::new(document),
+                directory: Arc::new(directory().with_voice_bot(BOT)),
+            });
+        Box::pin(async move { Ok(found) })
     }
 
     fn outbound_flow<'a>(
@@ -646,6 +684,10 @@ struct FakeControl {
     on_refer: Arc<Mutex<Vec<Vec<Heard>>>>,
     /// Who each ring beside the bot showed the phones as the caller, in order.
     presented: Arc<Mutex<Vec<Option<PresentedCaller>>>>,
+    /// Whether a prompt played finishes at once, as the media engine reports it.
+    plays_finish: bool,
+    /// The address each bot attached to the call was dialled at, in order.
+    attached: Arc<Mutex<Vec<String>>>,
 }
 
 impl FakeControl {
@@ -700,7 +742,11 @@ impl CallControl for FakeControl {
         self.other("ring")
     }
     fn play(&self, _path: String) -> VerbFuture<'_> {
-        self.other("play")
+        self.did(Verb::Other("play"));
+        if self.plays_finish {
+            self.say(vec![Heard::Input(CallInput::PlaybackFinished)]);
+        }
+        Box::pin(async { Ok(()) })
     }
     fn play_looping(&self, _path: String) -> VerbFuture<'_> {
         self.other("play_looping")
@@ -786,8 +832,12 @@ impl CallControl for FakeControl {
         &self,
         _caller: CallerOrigin,
         _bot: crate::control::BotLeg,
-        _ws_uri: String,
+        ws_uri: String,
     ) -> VerbFuture<'_> {
+        self.attached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(ws_uri);
         self.other("attach_bot")
     }
     fn reject_refer(&self, _code: u16, _reason: &'static str) -> VerbFuture<'_> {
@@ -847,6 +897,10 @@ struct FakePlacer {
     on_dial: Mutex<Vec<Heard>>,
     on_refer: Arc<Mutex<Vec<Vec<Heard>>>>,
     presented: Arc<Mutex<Vec<Option<PresentedCaller>>>>,
+    /// Whether a prompt played on a call placed from here finishes at once.
+    plays_finish: AtomicBool,
+    /// The address each bot attached to a call placed from here was dialled at.
+    attached: Arc<Mutex<Vec<String>>>,
 }
 
 impl FakePlacer {
@@ -863,6 +917,8 @@ impl FakePlacer {
             on_dial: Mutex::new(Vec::new()),
             on_refer: Arc::default(),
             presented: Arc::default(),
+            plays_finish: AtomicBool::new(false),
+            attached: Arc::default(),
         }
     }
 
@@ -936,6 +992,8 @@ impl Placer for FakePlacer {
             .clone();
         let on_refer = Arc::clone(&self.on_refer);
         let presented = Arc::clone(&self.presented);
+        let plays_finish = self.plays_finish.load(Ordering::Relaxed);
+        let attached = Arc::clone(&self.attached);
         Box::pin(async move {
             match script {
                 Script::Refused(error) => Err(error),
@@ -954,8 +1012,36 @@ impl Placer for FakePlacer {
                         on_dial_out,
                         on_dial,
                         on_refer,
+                        plays_finish,
+                        attached: Arc::clone(&attached),
                     };
                     control.say(first);
+                    if let (Some(report), None) = (report.clone(), session_of(&placement)) {
+                        // A call that runs a flow has no session until the flow's voice block opens one: the
+                        // bot reports once it has been attached, on the session named in the address.
+                        let sessions = Arc::clone(&sessions);
+                        tokio::spawn(async move {
+                            for _ in 0..200 {
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                                let dialled = attached
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .first()
+                                    .cloned();
+                                if let Some(address) = dialled
+                                    && let Some((_, token)) = address.split_once("session=")
+                                {
+                                    let owner = SessionOwner {
+                                        tenant: tenant(),
+                                        bot: siphon_pbx_core::VoiceBotId::new(BOT),
+                                    };
+                                    let _ =
+                                        sessions.report(&SessionToken::new(token), &owner, report);
+                                    return;
+                                }
+                            }
+                        });
+                    }
                     if let (Some(report), Some(token)) = (report, session_of(&placement)) {
                         // The bot reports once it has the call, which is after the reply.
                         tokio::spawn(async move {
@@ -1974,6 +2060,8 @@ async fn a_call_whose_connection_drops_carries_on_when_it_is_handed_back() {
             let (sender, events) = mpsc::channel(EVENT_DEPTH);
             let channel = format!("{CHANNEL_PREFIX}{CALL_ID}-1");
             let control = FakeControl {
+                plays_finish: false,
+                attached: Arc::default(),
                 presented: Arc::default(),
                 verbs: Arc::clone(&hand_back_verbs),
                 events: sender.clone(),
@@ -2042,6 +2130,8 @@ fn a_channel_this_process_does_not_own_is_refused_and_one_it_does_is_kept() {
         let (sender, events) = mpsc::channel(1);
         Placed {
             control: Box::new(FakeControl {
+                plays_finish: false,
+                attached: Arc::default(),
                 presented: Arc::default(),
                 verbs: Arc::default(),
                 events: sender,
@@ -2085,6 +2175,8 @@ async fn a_call_placed_before_a_restart_is_hung_up_when_handed_back_and_one_stil
         let (sender, events) = mpsc::channel(1);
         Placed {
             control: Box::new(FakeControl {
+                plays_finish: false,
+                attached: Arc::default(),
                 presented: Arc::default(),
                 verbs: Arc::clone(&verbs),
                 events: sender,
@@ -3117,6 +3209,8 @@ async fn a_transfer_asked_after_the_call_was_handed_back_is_placed_on_its_new_ha
             let (sender, events) = mpsc::channel(EVENT_DEPTH);
             let channel = format!("{CHANNEL_PREFIX}{CALL_ID}-1");
             let control = FakeControl {
+                plays_finish: false,
+                attached: Arc::default(),
                 presented: Arc::default(),
                 verbs: Arc::clone(&handle_verbs),
                 events: sender,
@@ -3274,4 +3368,188 @@ async fn a_bot_on_a_placed_call_consults_first_and_joins_the_caller_only_if_the_
             ("manager", "warm", "completed")
         ]
     );
+}
+
+// ── a call placed with a flow ───────────────────────────────────────────────────────────────────────
+
+/// The flow a call placed with a flow runs: announce to whoever answered, record, then the voice bot, then hang up.
+/// The bot's own maximum is `bot_secs`.
+fn announce_record_bot(bot_secs: u16) -> Flow {
+    use siphon_pbx_flow::ids::PromptId;
+    use siphon_pbx_flow::model::{Announcement, RecordCall, VoiceBot};
+    let wired = |from: &str, port_name: &str, to: &str| Edge {
+        from: NodeId::from(from),
+        port: PortId::from(port_name),
+        to: NodeId::from(to),
+    };
+    Flow {
+        name: "Announce, record and talk".to_owned(),
+        nodes: vec![
+            node("start", Block::Outbound),
+            node(
+                "notice",
+                Block::Announcement(Announcement {
+                    prompt: PromptId::from("calls-are-recorded"),
+                }),
+            ),
+            node(
+                "tape",
+                Block::RecordCall(RecordCall {
+                    announcement: None,
+                    max_secs: 3_600,
+                }),
+            ),
+            node(
+                "bot",
+                Block::VoiceBot(VoiceBot {
+                    bot: Some(siphon_pbx_flow::ids::VoiceBotId::from(BOT)),
+                    instructions: "Confirm the delivery window.".to_owned(),
+                    max_secs: bot_secs,
+                    destinations: None,
+                }),
+            ),
+            node("done", Block::HangUp),
+            node("gave-up", Block::HangUp),
+        ],
+        edges: vec![
+            edge("start", "notice"),
+            edge("notice", "tape"),
+            edge("tape", "bot"),
+            wired("tape", port::FAILED, "gave-up"),
+            wired("bot", port::COMPLETED, "done"),
+            wired("bot", port::UNAVAILABLE, "gave-up"),
+        ],
+    }
+}
+
+fn to_the_flow() -> Request {
+    request(Destination::Flow {
+        flow: FlowId::new(NAMED_FLOW),
+    })
+}
+
+fn position_of(verbs: &[Verb], name: &'static str) -> Option<usize> {
+    verbs.iter().position(|verb| *verb == Verb::Other(name))
+}
+
+fn left_by(record: &CallRecord, port_name: &str) -> Option<String> {
+    record.trace.iter().find_map(|entry| match &entry.step {
+        Step::Left { port, reason } if port.as_str() == port_name => Some(reason.clone()),
+        _ => None,
+    })
+}
+
+#[tokio::test]
+async fn a_call_placed_with_a_flow_announces_records_and_then_hands_the_answered_call_to_the_bot() {
+    let harness = harness(
+        FakeResolver::new(Some(outbound(&[FIRST_TRUNK])))
+            .with_the_flow_to_run(announce_record_bot(60)),
+        vec![Script::Placed {
+            first: vec![answered()],
+            on_hangup: vec![ended("bye", None)],
+            on_dial_out: Vec::new(),
+            report: Some(VoiceReport::Finished),
+        }],
+    );
+    harness.placer.plays_finish.store(true, Ordering::Relaxed);
+    let (record, _) = harness.run(to_the_flow()).await;
+
+    // Placed anchored and plain, with no bot dialled on the answer: the flow decides what the answer leads to.
+    let placement = harness.placer.placements().pop().expect("placed");
+    assert_eq!(
+        placement.profile,
+        siphon_pbx_core::siphon_sip::ANCHOR_PROFILE
+    );
+    assert_eq!(placement.ws_uri, None);
+    assert!(placement.bot.is_none());
+    // The three steps in the order the owner asked for, each one a verb on the call, and the call answered once
+    // (by the far end) and never again by the flow.
+    let verbs = harness.placer.verbs();
+    let played = position_of(&verbs, "play").expect("the announcement was played");
+    let recorded = position_of(&verbs, "record_start").expect("the recording was started");
+    let handed = position_of(&verbs, "attach_bot").expect("the bot was attached");
+    assert!(played < recorded && recorded < handed, "{verbs:?}");
+    for answer in ["answer_anchored", "answer_with_bot"] {
+        assert_eq!(position_of(&verbs, answer), None, "{answer}: {verbs:?}");
+    }
+    // The flow's own bot port decided the end, and the record names the flow and version that ran.
+    assert_eq!(
+        left_by(&record, port::COMPLETED).as_deref(),
+        Some("the conversation ended")
+    );
+    assert!(
+        !matches!(record.outcome, Outcome::FlowError { .. }),
+        "{:?}",
+        record.outcome
+    );
+    assert_eq!(record.flow_id, Some(FlowId::new(NAMED_FLOW)));
+    assert_eq!(record.flow_version, 7);
+    assert_eq!(record.details.voice_bots.len(), 1);
+}
+
+#[tokio::test]
+async fn a_call_placed_with_a_flow_takes_the_flows_own_port_when_its_bot_runs_out_of_time() {
+    let harness = harness(
+        FakeResolver::new(Some(outbound(&[FIRST_TRUNK])))
+            .with_the_flow_to_run(announce_record_bot(1)),
+        vec![Script::Placed {
+            first: vec![answered()],
+            on_hangup: vec![ended("bye", None)],
+            on_dial_out: Vec::new(),
+            // The bot never reports: it is still talking when its one second is up.
+            report: None,
+        }],
+    );
+    harness.placer.plays_finish.store(true, Ordering::Relaxed);
+    let (record, _) = harness.run(to_the_flow()).await;
+    assert_eq!(
+        left_by(&record, port::UNAVAILABLE).as_deref(),
+        Some("the conversation reached its 1 s limit")
+    );
+    // The flow handled it (it hangs up on that port), so the bot's failure is not what the record ends on:
+    // unlike a call placed to a bot with no flow around it, where it is.
+    assert!(
+        !matches!(record.outcome, Outcome::FlowError { .. }),
+        "{:?}",
+        record.outcome
+    );
+}
+
+#[tokio::test]
+async fn a_call_placed_with_a_flow_that_is_not_there_places_nothing_and_says_why() {
+    // The flow is gone (or never was the organisation's): nothing rings.
+    let missing = harness(
+        FakeResolver::new(Some(outbound(&[FIRST_TRUNK]))),
+        vec![placed(vec![answered()])],
+    );
+    let (record, _) = missing.run(to_the_flow()).await;
+    assert!(
+        matches!(&record.outcome, Outcome::FlowError { message, .. } if message.contains("not a published flow")),
+        "{:?}",
+        record.outcome
+    );
+    assert!(missing.placer.placements().is_empty(), "nothing rang");
+    // An inbound flow is not one a placed call can run, whatever the API let through.
+    let inbound = Flow {
+        name: "A line".to_owned(),
+        nodes: vec![
+            node(
+                "in",
+                Block::Inbound(siphon_pbx_flow::model::Inbound::default()),
+            ),
+            node("bye", Block::HangUp),
+        ],
+        edges: vec![edge("in", "bye")],
+    };
+    let wrong = harness(
+        FakeResolver::new(Some(outbound(&[FIRST_TRUNK]))).with_the_flow_to_run(inbound),
+        vec![placed(vec![answered()])],
+    );
+    let (record, _) = wrong.run(to_the_flow()).await;
+    assert!(
+        matches!(&record.outcome, Outcome::FlowError { message, .. } if message.contains("outbound block")),
+        "{:?}",
+        record.outcome
+    );
+    assert!(wrong.placer.placements().is_empty());
 }

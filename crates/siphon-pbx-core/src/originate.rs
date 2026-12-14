@@ -64,6 +64,12 @@ pub enum Destination {
         /// which [`check_conversation_secs`] bounds.
         max_secs: u16,
     },
+    /// One of the organisation's own flows, run once the number answers: whatever it says to do, in the same
+    /// executor a call that rang in runs on (an announcement, a recording, a voice bot). It is a published
+    /// flow that starts with the outbound block, and the call runs the version that is live when the call is
+    /// placed. The bot, its instructions and its maximum conversation are the flow's voice block's own, which
+    /// is why none of them is asked for beside it.
+    Flow { flow: crate::FlowId },
     /// One of the organisation's extensions: its phones ring first, and the number is called once one of
     /// them answers, the way click-to-dial works.
     Extension { number: String },

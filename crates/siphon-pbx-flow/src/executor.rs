@@ -1502,13 +1502,37 @@ impl CallExecutor {
         now: Timestamp,
         directory: &dyn Directory,
     ) -> (Self, Vec<Command>) {
+        Self::start_with(flow, call, now, directory, false)
+    }
+
+    /// Start a call whose far end has **already answered**, at the flow's entry: a call this PBX placed and
+    /// whose number picked up before any block ran. No block answers it again (an announcement or a recording
+    /// would otherwise ask for an answer the call already has, which the control plane refuses), and the
+    /// media engine already holds its audio, so a prompt, a recording or a voice bot is carried out on it at
+    /// once. Everything else is [`Self::start`].
+    pub fn start_answered(
+        flow: Arc<Flow>,
+        call: CallInfo,
+        now: Timestamp,
+        directory: &dyn Directory,
+    ) -> (Self, Vec<Command>) {
+        Self::start_with(flow, call, now, directory, true)
+    }
+
+    fn start_with(
+        flow: Arc<Flow>,
+        call: CallInfo,
+        now: Timestamp,
+        directory: &dyn Directory,
+        answered: bool,
+    ) -> (Self, Vec<Command>) {
         let variables = call_variables(&call, directory.number_plan());
         let entry = flow.entries().next().map(|node| node.id.clone());
         let mut executor = Self {
             flow,
             variables,
             ringing: None,
-            answered: false,
+            answered,
             bot_holds_the_audio: false,
             media_settled: false,
             caller_withheld: call.caller_withheld,

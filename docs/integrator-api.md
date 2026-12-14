@@ -1120,7 +1120,7 @@ counted across every node of the deployment. A web call that ends, and one whose
 ## Placed calls
 
 An operator token holding `calls:originate` asks the PBX to call a number for an organisation and hand the call
-to one of the organisation's voice bots or extensions. It is the operator's counterpart of an organisation's own
+to one of the organisation's voice bots or extensions, or runs one of its outbound flows on the answer. It is the operator's counterpart of an organisation's own
 `POST /api/v1/calls` (an organisation API token with `calls:originate`, at its own hostname), with the same body,
 the same checks, the same originator and the same limits: the organisation's own outbound flow decides the trunk,
 the number form and the number shown, so there is no `from` (a body naming one is 422).
@@ -1135,6 +1135,14 @@ the number form and the number shown, so there is no `from` (a body naming one i
 - `destination`: exactly one of `voice_bot` (one of the organisation's bots, or the one the operator provides to
   every organisation) and `extension` (a number of the organisation; its phones ring first and `to` is called once
   one answers). `instructions` (at most 4000 characters) is only beside `voice_bot`.
+- `destination.flow` (instead of `voice_bot` and `extension`): the id of one of the organisation's **published
+  flows that starts with the outbound block**, run once the number answers, for example an announcement, then a
+  recording, then a voice bot. The call is pinned to the flow's live version when it is placed and its record names
+  that flow and version; a flow published afterwards changes nothing for it. The organisation's own outbound flow still
+  routes the call (trunk, number form, number shown); the named flow runs on the answer. The bot, its instructions
+  and its maximum conversation are the flow's voice block's own, so `instructions` and `max_secs` beside a `flow` are
+  422. A flow of another organisation or one that does not exist is 404, one with no published version 409
+  `not_published`, an inbound flow 422. The recording the flow makes is stored with the call like any other.
 - `destination.max_secs` (optional, only beside `voice_bot`): the longest the bot may hold the call, in seconds
   from the answer, 1 to 14400 (four hours), 600 when absent. When it is reached the PBX ends the conversation even
   while the bot is talking, and the call's record says `the conversation reached its N s limit`. Outside the range
@@ -1151,8 +1159,9 @@ The call counts against the **organisation's** limits on calls placed through th
 unless the deployment says otherwise), the same count its own tokens spend.
 
 - 403 `missing_scope`: the token lacks `calls:originate`.
-- 404 `not_found`: no such organisation, or a bot or extension that is not the organisation's.
-- 422 `invalid`: a malformed body, a `to` that is not a number, a `from`, both or neither destination.
+- 404 `not_found`: no such organisation, or a bot, extension or flow that is not the organisation's.
+- 409 `not_published`: the `flow` has no published version.
+- 422 `invalid`: a malformed body, a `to` that is not a number, a `from`, more than one or no destination, or a `flow` that is inbound.
 - 429 `at_capacity` or `rate_limited` with `Retry-After`: the organisation is at its limit. Nothing was placed.
 - 503 `not_connected`: this PBX is not connected to its SIP core, so it cannot place a call now.
 

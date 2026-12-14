@@ -364,6 +364,7 @@ fn scenario(start: &str) -> Scenario {
         remote_announcement: None,
         flows: BTreeMap::new(),
         max_call_ms: 3_600_000,
+        answered_on_arrival: false,
     }
 }
 
@@ -11685,4 +11686,141 @@ fn every_outbound_trunk_is_written_only_when_set() {
     }))
     .expect("an older document reads");
     assert_eq!(read, dial_out_block());
+}
+
+// ── a call this PBX placed: the far end has answered before the first block runs ────────────────────
+
+/// What a call placed through the API with a flow runs: announce to whoever answered, record, then the bot.
+/// Each block's own ports lead to an end of their own, so the end a call reaches names the port it left by.
+fn placed_call_flow() -> Arc<Flow> {
+    let mut build = Build::outbound();
+    build
+        .node("notice", announcement_block("closed"))
+        .node("tape", record_call(None))
+        .node("bot", voice_bot(60))
+        .node("done", Block::HangUp)
+        .wire("in", port::NEXT, "notice")
+        .wire("notice", port::NEXT, "tape")
+        .wire("tape", port::NEXT, "bot")
+        .wire("bot", port::COMPLETED, "done");
+    build.finish()
+}
+
+fn placed(start: &str) -> Scenario {
+    Scenario {
+        answered_on_arrival: true,
+        ..scenario(start)
+    }
+}
+
+fn command_names(simulation: &Simulation) -> Vec<&'static str> {
+    simulation
+        .commands
+        .iter()
+        .map(|timed| match &timed.command {
+            Command::Answer => "answer",
+            Command::Play { .. } => "play",
+            Command::StartCallRecording { .. } => "record",
+            Command::StartVoiceBot { .. } => "bot",
+            _ => "other",
+        })
+        .filter(|name| *name != "other")
+        .collect()
+}
+
+#[test]
+fn a_placed_call_announces_then_records_then_hands_the_call_to_the_bot_and_never_answers_again() {
+    let mut scenario = placed(WEDNESDAY_1805);
+    scenario.bot = Some(BotAnswer::Finishes { after_ms: 5_000 });
+    let simulation = run(placed_call_flow(), &scenario);
+    // The bot finished, so the flow went on to its hang-up.
+    assert_eq!(ended_at_node(&simulation), "done");
+    // In the order the owner asked for: the notice, then the recording, then the bot. No answer: the far end
+    // already gave it.
+    assert_eq!(
+        command_names(&simulation),
+        vec!["play", "record", "bot"],
+        "{:#?}",
+        simulation.commands
+    );
+}
+
+#[test]
+fn the_same_flow_on_a_call_still_ringing_answers_it_first() {
+    // The control for the test above: it is the flag that removes the answer, not the flow.
+    let mut scenario = scenario(WEDNESDAY_1805);
+    scenario.bot = Some(BotAnswer::Finishes { after_ms: 5_000 });
+    let simulation = run(placed_call_flow(), &scenario);
+    assert_eq!(
+        command_names(&simulation),
+        vec!["answer", "play", "record", "bot"]
+    );
+}
+
+#[test]
+fn a_placed_calls_announcement_leaves_by_next_once_it_has_played() {
+    let flow = Build::outbound()
+        .node("notice", announcement_block("closed"))
+        .wire("in", port::NEXT, "notice")
+        .finish();
+    let scenario = placed(WEDNESDAY_1805);
+    let simulation = run(flow, &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:notice:next");
+    // The settling pause still stands between the answer and the first prompt: the leg has only just
+    // answered, whoever answered it.
+    assert_eq!(
+        elapsed_ms(&simulation, &scenario),
+        i128::from(MEDIA_SETTLE_MS + CLOSED_MS)
+    );
+}
+
+#[test]
+fn a_placed_calls_recording_leaves_by_next_when_started_and_failed_when_refused_or_silent() {
+    let flow = || {
+        Build::outbound()
+            .node("tape", record_call(None))
+            .wire("in", port::NEXT, "tape")
+            .finish()
+    };
+    let started = run(flow(), &placed(WEDNESDAY_1805));
+    assert_eq!(ended_at_node(&started), "end:tape:next");
+    for answer in [
+        AttachmentAnswer::Refused {
+            reason: "the engine would not record".to_owned(),
+        },
+        AttachmentAnswer::Never,
+    ] {
+        let mut scenario = placed(WEDNESDAY_1805);
+        scenario.recording = Some(answer);
+        assert_eq!(ended_at_node(&run(flow(), &scenario)), "end:tape:failed");
+    }
+}
+
+#[test]
+fn a_placed_calls_bot_leaves_by_completed_when_it_finishes_and_unavailable_when_it_cannot_serve_or_goes_quiet()
+ {
+    let flow = || {
+        let mut build = Build::outbound();
+        build
+            .node("bot", voice_bot(60))
+            .wire("in", port::NEXT, "bot");
+        build.finish()
+    };
+    for (answer, port_name) in [
+        (BotAnswer::Finishes { after_ms: 3_000 }, "completed"),
+        (
+            BotAnswer::Unavailable {
+                reason: "the socket would not open".to_owned(),
+            },
+            "unavailable",
+        ),
+        (BotAnswer::Silent, "unavailable"),
+    ] {
+        let mut scenario = placed(WEDNESDAY_1805);
+        scenario.bot = Some(answer);
+        assert_eq!(
+            ended_at_node(&run(flow(), &scenario)),
+            format!("end:bot:{port_name}")
+        );
+    }
 }

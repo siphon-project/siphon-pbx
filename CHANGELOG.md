@@ -8,6 +8,12 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A call placed through the API can run a flow when the number answers.** `destination.flow` names one of the
+  organisation's published flows that starts with the outbound block, for example an announcement, then a
+  recording, then a voice bot. The call is pinned to the flow's live version when it is placed, and its record names
+  that flow and version. The flow's own voice block carries the bot and its maximum conversation, so `instructions` and
+  `max_secs` beside a `flow` are 422. Another organisation's or a missing flow is 404, one never published is 409
+  `not_published`, an inbound flow is 422.
 - **A conversation with a voice bot can be set up to four hours.** A voice block's `max_secs` in a flow and
   `destination.max_secs` on a call placed through the API (only beside `voice_bot`) share one rule: 1 to 14400
   seconds. A call placed through the API with none keeps 600, and a flow's blocks keep whatever they were saved with

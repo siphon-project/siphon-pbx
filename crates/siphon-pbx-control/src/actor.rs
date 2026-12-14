@@ -635,8 +635,27 @@ pub struct AdoptedBot {
     pub max_secs: u16,
 }
 
-/// A call this PBX placed to a number, answered and already in the hands of a voice bot: what its flow is made
-/// from. See [`run_adopted`].
+/// A flow of the organisation that a call this PBX placed runs once its number answers, as it was live when
+/// the call was placed: the version the call is pinned to, and the directory its blocks resolve against.
+pub struct AdoptedFlow {
+    pub flow_id: siphon_pbx_core::FlowId,
+    pub version: i32,
+    pub flow: Arc<Flow>,
+    pub directory: Arc<StaticDirectory>,
+}
+
+/// What a call this PBX placed runs once its number answers.
+pub enum AdoptedRun {
+    /// A voice bot the engine already dialled on the answer: the call is the bot's from the first moment, and
+    /// the flow is the built-in one around it (`adopted_flow`).
+    Bot(AdoptedBot),
+    /// A flow of the organisation. The far end is answered and anchored at the engine and the flow starts at
+    /// its outbound entry: a prompt, a recording or a voice bot is carried out on that call like on any other.
+    Flow(AdoptedFlow),
+}
+
+/// A call this PBX placed to a number and whose far end answered: what its flow is made from. See
+/// [`run_adopted`].
 pub struct Adoption {
     pub sip_call_id: String,
     pub tenant: TenantId,
@@ -645,7 +664,7 @@ pub struct Adoption {
     /// The address the call was placed to.
     pub request_uri: String,
     pub caller_withheld: bool,
-    pub bot: AdoptedBot,
+    pub run: AdoptedRun,
     /// The id the call's record is written under (the id its request was answered with), which a call this
     /// call's bot asks for names as its root.
     pub call_id: String,
@@ -654,7 +673,10 @@ pub struct Adoption {
 }
 
 pub(crate) struct Adopted<'a> {
-    bot: AdoptedBot,
+    /// The bot already holding the call. `None` for a call that runs a flow of the organisation: its far end
+    /// is answered and its audio anchored at the engine, and the flow's own voice block, if it has one, hands
+    /// the call to a bot the way it does on a call that rang in.
+    bot: Option<AdoptedBot>,
     end: &'a mut Option<AdoptedEnd>,
     call_id: String,
     linked_call_id: Option<String>,
@@ -687,6 +709,11 @@ pub struct AdoptedEnd {
     /// The bot the call was handed to, with what it reported: what the call's record keeps of it, as a call
     /// that rang in keeps it.
     pub voice_bots: Vec<siphon_pbx_flow::executor::VoiceBotVisit>,
+    /// The call's recording, closed off, when its flow recorded: for whatever writes the call's record to
+    /// import once the row exists, as a call that rang in has it imported.
+    pub recording: Option<media_intent::Recording>,
+    /// How many parts of the recording were written, which the record's details and the upload wait on.
+    pub recorded_parts: u32,
 }
 
 /// The flow a call this PBX placed runs once it is answered: a voice block on the bot that holds it, and a
@@ -754,14 +781,26 @@ pub async fn run_adopted(
         number,
         request_uri,
         caller_withheld,
-        bot,
+        run,
         call_id,
         linked_call_id,
     } = adoption;
-    let flow = Arc::new(adopted_flow(&bot));
-    // The one bot, named by the block, so it resolves to nothing else. Everything a bot's transfer is checked
-    // against is read from the organisation's own settings when it asks, never from this.
-    let directory = Arc::new(StaticDirectory::new().with_voice_bot(bot.bot.clone()));
+    let (bot, flow, directory, flow_id, version) = match run {
+        AdoptedRun::Bot(bot) => {
+            let flow = Arc::new(adopted_flow(&bot));
+            // The one bot, named by the block, so it resolves to nothing else. Everything a bot's transfer is
+            // checked against is read from the organisation's own settings when it asks, never from this.
+            let directory = Arc::new(StaticDirectory::new().with_voice_bot(bot.bot.clone()));
+            (Some(bot), flow, directory, None, 0)
+        }
+        AdoptedRun::Flow(adopted) => (
+            None,
+            adopted.flow,
+            adopted.directory,
+            Some(adopted.flow_id),
+            adopted.version,
+        ),
+    };
     let handover = Handover {
         sip_call_id,
         call: IncomingCall {
@@ -793,8 +832,8 @@ pub async fn run_adopted(
             handover,
             number,
             tenant,
-            flow_id: None,
-            version: 0,
+            flow_id,
+            version,
             flow,
             directory,
             // The far end of a call placed to a number is a carrier's, which takes no source hint.
@@ -829,6 +868,8 @@ pub async fn run_adopted(
         final_code: None,
         bot_failure: None,
         voice_bots: Vec::new(),
+        recording: None,
+        recorded_parts: 0,
     })
 }
 
@@ -1199,12 +1240,15 @@ pub(crate) async fn run_flow(
 ) -> CallSummary {
     let (adopted_bot, adopted_end, adopted_ids) = match adopted {
         Some(adopted) => (
-            Some(adopted.bot),
+            adopted.bot,
             Some(adopted.end),
             Some((adopted.call_id, adopted.linked_call_id)),
         ),
         None => (None, None, None),
     };
+    // A call this PBX placed that runs a flow of the organisation: no bot holds it, and its far end has already
+    // answered, so the flow starts on an answered call whose audio the engine anchors.
+    let answered_on_arrival = adopted_end.is_some() && adopted_bot.is_none();
     let Flight {
         handover,
         number,
@@ -1244,7 +1288,7 @@ pub(crate) async fn run_flow(
     };
     // Claimed before the flow runs, so the capture of a call still in progress can already be read,
     // and so can that of a call whose record fails to be written at its end.
-    match if adopted_bot.is_none() {
+    match if adopted_end.is_none() {
         services
             .history
             .claim(&tenant, sip_call_id, started_at)
@@ -1323,13 +1367,16 @@ pub(crate) async fn run_flow(
             .collect(),
         started_at,
     };
-    let (mut executor, first) =
-        CallExecutor::start(flow, info, services.clock.now(), directory.as_ref());
+    let (mut executor, first) = if answered_on_arrival {
+        CallExecutor::start_answered(flow, info, services.clock.now(), directory.as_ref())
+    } else {
+        CallExecutor::start(flow, info, services.clock.now(), directory.as_ref())
+    };
     let mut calling = Calling {
         control,
         sip_call_id,
         timers: Timers::default(),
-        answered: false,
+        answered: answered_on_arrival,
         answered_at: None,
         bridged: false,
         transferred_to: None,
@@ -1343,7 +1390,7 @@ pub(crate) async fn run_flow(
         ended_as_reported: None,
         hangup_cause: None,
         bot_had_the_last_word: false,
-        anchored: false,
+        anchored: answered_on_arrival,
         dial_answer_reported: false,
         ringing: Vec::new(),
         dialled_at: Vec::new(),
@@ -1371,7 +1418,7 @@ pub(crate) async fn run_flow(
         ims,
         call_facts,
         source_address: handover.call.source_address,
-        final_code: None,
+        final_code: answered_on_arrival.then_some(200),
         unsupported: Vec::new(),
         transfer_permit: None,
         consult: None,
@@ -1871,6 +1918,16 @@ pub(crate) async fn run_flow(
     // A call this PBX placed keeps its own record, written by whatever placed it (see [`run_adopted`]), so
     // what the flow did is handed back instead.
     if let Some(slot) = adopted_end {
+        // A recording the flow made is closed off and handed back with the rest, to be imported once the
+        // call's row exists: the same audio a call that rang in has stored, from the same step.
+        let recorded = calling.close_the_recording();
+        let recorded_parts = recorded.as_ref().map_or(0, |recorded| {
+            u32::try_from(recorded.written.len()).unwrap_or(u32::MAX)
+        });
+        let mut trace = executor.trace().to_vec();
+        if let Some(at) = calling.recording_stopped_by_the_bot {
+            recording_stop::note_the_stop(&mut trace, at);
+        }
         let bot_failure = executor
             .voice_bots()
             .last()
@@ -1884,11 +1941,13 @@ pub(crate) async fn run_flow(
             ended_by: Some(calling.ended_by(&outcome)),
             hangup: calling.hangup_cause.take(),
             outcome,
-            trace: executor.trace().to_vec(),
+            trace,
             legs,
             final_code,
             bot_failure,
             voice_bots: executor.voice_bots().to_vec(),
+            recording: recorded,
+            recorded_parts,
         });
         return CallSummary {
             ending,
@@ -8771,7 +8830,7 @@ fn said_to(to: &str) -> String {
 /// **A part that cannot be stored leaves the engine's file where it is.** That follows voicemail: a file
 /// kept is a file somebody can still recover, and a file deleted after a failed insert is audio of a real
 /// conversation that is simply gone. The retention sweep clears what is never claimed.
-async fn import_the_recording(
+pub(crate) async fn import_the_recording(
     call_id: &str,
     tenant: &TenantId,
     recorded: media_intent::Recording,
@@ -12169,6 +12228,16 @@ pub(crate) mod tests {
     }
 
     impl FlowResolver for FakeResolver {
+        fn flow_to_run<'a>(
+            &'a self,
+            _tenant: &'a TenantId,
+            _flow: &'a FlowId,
+            _now: jiff::Timestamp,
+        ) -> crate::resolve::OutboundFlowFuture<'a> {
+            // No test of the call's actor places a call with a flow: those are the placing side's.
+            Box::pin(async move { Ok(None) })
+        }
+
         fn outbound_flow<'a>(
             &'a self,
             _tenant: &'a TenantId,

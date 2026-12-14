@@ -20,7 +20,7 @@
           "calls"
         ],
         "operationId": "post_calls",
-        "description": "Asks the PBX to call `to` and, once answered, hand the call to a voice bot or an extension of the organisation. The request is answered `202` as soon as the call is accepted; the call is placed in a task of its own, and `GET /calls/{id}` reads what became of it (that route is not described here). Each call is audited with the token that placed it. What may be asked for is the number and who takes it, nothing about how it is placed. It costs the organisation money, so `calls:originate` is a scope of its own that no other scope implies.",
+        "description": "Asks the PBX to call `to` and, once answered, hand the call to a voice bot or an extension of the organisation, or run one of its outbound flows on the answer. The request is answered `202` as soon as the call is accepted; the call is placed in a task of its own, and `GET /calls/{id}` reads what became of it (that route is not described here). Each call is audited with the token that placed it. What may be asked for is the number and who takes it, nothing about how it is placed. It costs the organisation money, so `calls:originate` is a scope of its own that no other scope implies.",
         "security": [
           {
             "apiToken": [
@@ -68,6 +68,15 @@
                     "to": "+15550100",
                     "destination": {
                       "voice_bot": "5b0c3f7e-2a4d-4e0f-9a4b-1c2d3e4f5a6b"
+                    }
+                  }
+                },
+                "flow": {
+                  "summary": "Run one of your outbound flows on the answer",
+                  "value": {
+                    "to": "+15550100",
+                    "destination": {
+                      "flow": "7d1e9a52-6c3b-4f08-8b1d-2e4f6a8c0b13"
                     }
                   }
                 },
@@ -167,7 +176,7 @@
             }
           },
           "404": {
-            "description": "The voice bot or the extension is not one of this organisation's.",
+            "description": "The voice bot, the extension or the flow is not one of this organisation's.",
             "content": {
               "application/json": {
                 "schema": {
@@ -201,8 +210,43 @@
               }
             }
           },
+          "409": {
+            "description": "The destination is a `flow` that exists but has no published version: publish it, then ask again.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "not_published"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
           "422": {
-            "description": "The body is refused: not JSON of this shape (an unknown field such as `from`, a missing one, a wrong type), a `to` that is not a number, no destination or two, instructions or `max_secs` beside an extension, a `max_secs` outside 1 to 14400, or instructions over 4000 characters.",
+            "description": "The body is refused: not JSON of this shape (an unknown field such as `from`, a missing one, a wrong type), a `to` that is not a number, no destination or two, instructions or `max_secs` beside an extension, a `max_secs` outside 1 to 14400, instructions over 4000 characters, a `flow` beside a bot or an extension or beside `instructions` or `max_secs`, or a `flow` that is an inbound flow (a flow run on a placed call starts with the outbound block).",
             "content": {
               "application/json": {
                 "schema": {
@@ -5520,6 +5564,41 @@
                             "ambiguous_default_flow",
                             "default_flow_unpublished",
                             "default_flow_not_inbound"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The destination is a `flow` that exists but has no published version: publish it, then ask again.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "not_published"
                           ]
                         },
                         "message": {
@@ -11993,7 +12072,7 @@
       "PlaceCallDestination": {
         "type": "object",
         "additionalProperties": false,
-        "description": "Who takes the call once it is answered: exactly one of `voice_bot` and `extension`.",
+        "description": "Who takes the call once it is answered: exactly one of `voice_bot`, `extension` and `flow`.",
         "properties": {
           "voice_bot": {
             "type": "string",
@@ -12007,6 +12086,10 @@
             "type": "integer",
             "default": 600,
             "description": "The longest the bot may hold the call, in seconds counted from the answer, 1 to 14400 (four hours); ten minutes when absent. At that point the PBX ends the conversation even while the bot is talking, and the call's record says `the conversation reached its N s limit`. A value outside the range is `422`. Only beside `voice_bot`. It is the same limit, with the same range, as a voice block's `max_secs` in a flow."
+          },
+          "flow": {
+            "type": "string",
+            "description": "The id of one of the organisation's published flows, which starts with the outbound block: it runs once the number answers (for example an announcement, then a recording, then a voice bot). The call is pinned to the flow's live version when it is placed, and its record names that flow and version. Instead of `voice_bot` and `extension`, and never with `instructions` or `max_secs`: the flow's own voice block carries the bot, its instructions and its `max_secs`. A flow that does not exist or is another organisation's is `404`, one with no published version `409`, an inbound flow `422`."
           },
           "extension": {
             "type": "string",

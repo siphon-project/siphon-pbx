@@ -12184,6 +12184,116 @@ jq -e '.outcome.outcome == "flow_error"
   fail "the call cut at its limit was kept as $limited_record"
 printf '   (a bot still talking was cut at 4 s and the record says the limit)\n'
 
+# **A call placed with a flow.** `destination.flow` names a published outbound flow that runs once the number
+# answers: here a notice, then the recording, then the bot. The carrier (a SIPp UAS) answers; what is proven is
+# the order in the call's own path (the notice left by `next` only once the engine reported it played, before the
+# recording, before the bot), the engine's own count of what it sent the carrier, the recording written and kept
+# as a stereo Ogg Opus part decoded by ffmpeg, the bot's session opened and served, and the record naming the
+# flow and version it ran. The controls: a flow that was never published is refused 409 and a flow of the
+# office's that starts with an inbound block is refused 422, and neither places a call.
+placed_notice="$(upload_prompt "Placed call notice" "$here/prompt.wav")"
+placed_notice_ms="$(api_call GET /prompts | jq -r --arg id "$placed_notice" '.[] | select(.id == $id) | .duration_ms')"
+[ -n "$placed_notice_ms" ] && [ "$placed_notice_ms" -gt 0 ] || fail "the placed call's notice has no duration: $placed_notice_ms"
+placed_flow_document() {
+  jq -cn --arg name "$1" --arg prompt "$placed_notice" --arg bot "$bot_id" '{
+    name: $name,
+    nodes: [
+      {id: "start", position: {x: 0, y: 0}, block: {type: "outbound"}},
+      {id: "notice", position: {x: 200, y: 0}, block: {type: "announcement", prompt: $prompt}},
+      {id: "tape", position: {x: 400, y: 0}, block: {type: "record_call", announcement: null, max_secs: 600}},
+      {id: "bot", position: {x: 600, y: 0}, block: {type: "voice_bot", bot: $bot,
+        instructions: "Confirm the delivery window.", max_secs: 60}},
+      {id: "done", position: {x: 800, y: 0}, block: {type: "hang_up"}},
+      {id: "gave-up", position: {x: 800, y: 100}, block: {type: "hang_up"}}
+    ],
+    edges: [
+      {from: "start", port: "next", to: "notice"},
+      {from: "notice", port: "next", to: "tape"},
+      {from: "tape", port: "next", to: "bot"},
+      {from: "tape", port: "failed", to: "gave-up"},
+      {from: "bot", port: "completed", to: "done"},
+      {from: "bot", port: "unavailable", to: "gave-up"}
+    ]
+  }'
+}
+placed_flow="$(publish_flow "$(placed_flow_document "Placed call: notice, record, bot")")"
+unpublished_flow="$(api_call POST /flows '{"name": "Placed call, never published", "direction": "outbound"}' | jq -r .id)"
+refused="$(place_through_the_api +15550132 "$(jq -cn --arg flow "$unpublished_flow" '{flow: $flow}')")"
+[ "$(tail -n 1 <<<"$refused")" = 409 ] || fail "a flow that was never published was not refused 409: $refused"
+refused="$(place_through_the_api +15550132 "$(jq -cn --arg flow "$placed_flow" --arg bot "$bot_id" '{flow: $flow, voice_bot: $bot}')")"
+[ "$(tail -n 1 <<<"$refused")" = 422 ] || fail "a flow beside a voice bot was not refused 422: $refused"
+
+rm -f "$work"/carrier/carrier_challenges_uas_*_messages.log
+carrier_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" --volume "$work/carrier:/carrier" --workdir /carrier \
+  "$sipp_image" -sf /carrier/carrier_challenges_uas.xml \
+  -i "$stack_address" -p 5093 -mi "$stack_address" -mp 6193 -m 10 -timeout 180s -trace_msg)"
+bot_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+  python /scenarios/stub_bot.py --host "$stack_address" --port "$BOT_PORT" \
+  --pbx "http://$stack_address:8080" --secret "$bot_secret" \
+  --finish --listen-secs 4 --linger-secs 1 --calls 1)"
+listening=""
+for _ in $(seq 40); do
+  if [ "$(said "$bot_container" "is listening on")" -ge 1 ]; then
+    listening=1
+    break
+  fi
+  sleep 0.25
+done
+[ -n "$listening" ] || fail "the stub bot did not start listening"
+engine_lines_before="$(engine_log | wc -l)"
+placed="$(place_through_the_api +15550132 "$(jq -cn --arg flow "$placed_flow" '{flow: $flow}')")"
+[ "$(tail -n 1 <<<"$placed")" = 202 ] || fail "the call with a flow was not accepted: $placed"
+flow_call_id="$(head -n 1 <<<"$placed" | jq -r .id)"
+flow_record="$(placed_call_ended "$flow_call_id")"
+timeout 30 docker wait "$bot_container" >/dev/null 2>&1 || true
+flow_seen="$(docker logs "$bot_container" 2>&1 | sed -n 's/^served: //p' | tail -n 1)"
+docker rm --force "$bot_container" >/dev/null 2>&1 || true
+bot_container=""
+docker rm --force "$carrier_container" >/dev/null 2>&1 || true
+carrier_container=""
+received="$(cat "$work"/carrier/carrier_challenges_uas_*_messages.log 2>/dev/null | tr -d '\r' || true)"
+grep -qE "^INVITE sip:\+15550132@" <<<"$received" ||
+  fail "the call placed with a flow did not reach the carrier: $received"
+# The record names the flow that ran and its version, and the order the flow went in.
+jq -e --arg flow "$placed_flow" --arg id "$flow_call_id" '.id == $id and .origin == "api" and .flow_id == $flow
+  and .flow_version == 1 and .final_code == 200 and .answered_at != null
+  and (.trace | any(.node == "notice" and .step == "left" and .port == "next"))
+  and (.trace | any(.node == "tape" and .step == "left" and .port == "next"))
+  and (.trace | any(.node == "tape" and .step == "left" and .port == "failed") | not)
+  and (.trace | any(.node == "bot" and .step == "left" and .port == "completed"))
+  and ([.trace[] | select(.step == "entered") | .node] as $order
+       | ($order | index("notice")) < ($order | index("tape"))
+         and ($order | index("tape")) < ($order | index("bot")))' <<<"$flow_record" >/dev/null ||
+  fail "the call placed with a flow did not go notice, record, bot: $flow_record"
+# The notice was played to the called party: the engine sent the carrier more than the notice alone is worth.
+# The notice is 50 packets a second of 20 ms, and the engine counts what it sent on the carrier's own leg.
+flow_legs=""
+for _ in $(seq 30); do
+  flow_legs="$(engine_log | tail -n +"$((engine_lines_before + 1))" | grep -E 'leg="near"' || true)"
+  [ -n "$flow_legs" ] && break
+  sleep 1
+done
+flow_packets_out="$(printf '%s\n' "$flow_legs" | grep -o 'packets_out=[0-9]\+' | cut -d= -f2 | tail -n 1)"
+[ -n "$flow_packets_out" ] && [ "$flow_packets_out" -ge $((placed_notice_ms / 20)) ] ||
+  fail "the engine sent the carrier $flow_packets_out packets, fewer than the $((placed_notice_ms / 20)) the notice alone is: $flow_legs"
+# The bot's session was opened by the flow's voice block and served the called party.
+jq -e '.brief_status == 200 and .report_status == 204
+  and (.brief.instructions | contains("delivery window")) and .audio_frames_in > 25' <<<"$flow_seen" >/dev/null ||
+  fail "the bot did not serve the call placed with a flow: $flow_seen"
+# The recording the flow made is kept with the call: one stereo Ogg Opus part, decoded by ffmpeg.
+flow_parts="$(api_call GET "/calls/$flow_call_id/recording")"
+[ "$(jq length <<<"$flow_parts")" = 1 ] ||
+  fail "the call placed with a flow must be kept as one recorded part, not $(jq length <<<"$flow_parts"): $flow_parts"
+jq -e '.[0].format == "ogg_opus" and .[0].channels == 2 and .[0].duration_ms > 1000' <<<"$flow_parts" >/dev/null ||
+  fail "the recorded part is not stereo Ogg Opus of some length: $flow_parts"
+api_call GET "/calls/$flow_call_id/recording/1" >"$work/placed-flow-part-1.opus"
+assert_recorded_part "$work/placed-flow-part-1.opus" "$(jq -r '.[0].duration_ms' <<<"$flow_parts")" 2 every
+api_call DELETE "/calls/$flow_call_id/recording" >/dev/null
+printf '   (the notice played (%s packets sent), the call was recorded as %s ms, and the bot heard %s frames)\n' \
+  "$flow_packets_out" "$(jq -r '.[0].duration_ms' <<<"$flow_parts")" "$(jq -r '.audio_frames_in' <<<"$flow_seen")"
+
 # The organisation's own outbound flow goes back to the one the rest of this run published.
 api_call PUT /organisation/outbound-flow \
   "$(jq -cn --arg flow "$outbound_flow" '{flow_id: $flow}')" >/dev/null
