@@ -33,6 +33,7 @@ pub mod cdr_delivery;
 pub mod cdr_delivery_apply;
 pub mod cdr_freeze;
 pub mod cdr_webhook;
+pub mod cluster_busy;
 pub mod cluster_hop;
 pub mod cluster_request;
 pub mod config;
@@ -79,6 +80,7 @@ pub mod multipart;
 pub mod name_addr;
 pub mod new_organisation_flow;
 pub mod numbers;
+pub mod offer_claims;
 pub mod ogg_opus;
 pub mod oidc;
 #[cfg(any(test, feature = "postgres-tests"))]

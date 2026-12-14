@@ -38,6 +38,7 @@ use siphon_pbx_core::migrate::{
     MIGRATIONS, Migration, MigrationError, latest_version, migrate, schema_version,
 };
 use siphon_pbx_core::numbers::{self, NumberEntry};
+use siphon_pbx_core::offer_claims::{DatabaseOfferClaims, OfferClaims};
 use siphon_pbx_core::operators::{self, NewOperator, SessionOperator};
 use siphon_pbx_core::organisation::{self, Organisation};
 use siphon_pbx_core::passkeys::{self, Finished, PasskeyRefusal, RelyingParty};
@@ -1840,7 +1841,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
             108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
             125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141,
-            142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154,
+            142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
         ]
     );
     drop(connection);
@@ -3913,7 +3914,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
                 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123,
                 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
-                140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154,
+                140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
             ]
         );
     }
@@ -43213,7 +43214,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
         vec![
             105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
             122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138,
-            139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154,
+            139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
         ]
     );
     drop(connection);
@@ -43616,7 +43617,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
         vec![
             106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
             123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
-            140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154
+            140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155
         ]
     );
     assert_eq!(report.schema_version, latest_version());
@@ -43654,6 +43655,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
     expected.insert("deployment_second_factor_policy".to_owned(), 1);
     expected.insert("password_failures".to_owned(), 0);
     expected.insert("deployment_security_policy".to_owned(), 1);
+    expected.insert("queue_agent_claims".to_owned(), 0);
     assert_eq!(row_counts(&*connection, "siphon_pbx").await, expected);
     let partitions: i64 = connection
         .query_one(
@@ -51304,4 +51306,143 @@ async fn migration_0153_sends_every_registering_trunks_calls_out_from_its_owner_
         .expect("migration 153");
     assert_eq!(migration.compatible_from, 152, "0153 is expanding");
     test.finish().await.expect("cleanup");
+}
+
+fn claims_of(test: &TestDatabase, node: &str) -> DatabaseOfferClaims {
+    DatabaseOfferClaims::new(
+        test.database.clone(),
+        instances::NodeId::parse(node).expect("node id"),
+    )
+}
+
+/// Two nodes claiming one agent at the same moment: exactly one wins, however often it is run.
+///
+/// The claim is one statement, so the loser's update is decided against the row the winner wrote. A
+/// read-then-write would let both read "free" and both write, which is the double offer this prevents.
+#[tokio::test]
+async fn two_nodes_claiming_one_agent_at_once_give_exactly_one_winner() {
+    let (test, tenant, _) = set_up().await;
+    for round in 0..20 {
+        let extension = format!("30{round}");
+        let first = claims_of(&test, "pbx-node-a");
+        let second = claims_of(&test, "pbx-node-b");
+        let ttl = std::time::Duration::from_secs(30);
+        let (one, other) = tokio::join!(
+            first.claim(&tenant, &extension, ttl),
+            second.claim(&tenant, &extension, ttl)
+        );
+        let wins = [one.expect("claim"), other.expect("claim")]
+            .iter()
+            .filter(|won| **won)
+            .count();
+        assert_eq!(wins, 1, "round {round}: exactly one node holds the agent");
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_claim_blocks_another_node_until_it_is_released_or_expires_and_its_holder_may_renew_it() {
+    let (test, tenant, _) = set_up().await;
+    let live = claims_of(&test, "pbx-node-a");
+    let other = claims_of(&test, "pbx-node-b");
+    let ttl = std::time::Duration::from_secs(30);
+    assert!(live.claim(&tenant, "201", ttl).await.expect("claim"));
+    // The positive control: the holder itself may claim again, so a retry is not refused by its own row.
+    assert!(live.claim(&tenant, "201", ttl).await.expect("claim"));
+    assert!(
+        !other.claim(&tenant, "201", ttl).await.expect("claim"),
+        "an unexpired claim of a live holder blocks"
+    );
+    // Another extension is not affected.
+    assert!(other.claim(&tenant, "202", ttl).await.expect("claim"));
+    // Only the holder's release counts.
+    other.release(&tenant, "201").await.expect("release");
+    assert!(!other.claim(&tenant, "201", ttl).await.expect("claim"));
+    live.release(&tenant, "201").await.expect("release");
+    assert!(other.claim(&tenant, "201", ttl).await.expect("claim"));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_claim_whose_holder_died_is_taken_over_once_it_has_expired() {
+    let (test, tenant, _) = set_up().await;
+    let dead = claims_of(&test, "pbx-node-a");
+    let live = claims_of(&test, "pbx-node-b");
+    assert!(
+        dead.claim(&tenant, "201", std::time::Duration::from_millis(600))
+            .await
+            .expect("claim")
+    );
+    assert!(
+        !live
+            .claim(&tenant, "201", std::time::Duration::from_secs(30))
+            .await
+            .expect("claim"),
+        "before it expires the claim holds"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+    assert!(
+        live.claim(&tenant, "201", std::time::Duration::from_secs(30))
+            .await
+            .expect("claim"),
+        "after it expires the agent is free to the other node"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_hold_keeps_other_nodes_off_an_agent_for_the_wrap_up_and_is_listed() {
+    let (test, tenant, _) = set_up().await;
+    let ended = claims_of(&test, "pbx-node-a");
+    let other = claims_of(&test, "pbx-node-b");
+    ended
+        .hold(&tenant, "201", std::time::Duration::from_millis(600))
+        .await
+        .expect("hold");
+    // A shorter hold never shortens one already there.
+    ended
+        .hold(&tenant, "201", std::time::Duration::from_millis(10))
+        .await
+        .expect("hold");
+    let asked = vec!["201".to_owned(), "202".to_owned()];
+    let held = other.holds(&tenant, &asked).await.expect("holds");
+    assert_eq!(
+        held.iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["201"],
+        "201 is wrapping up and 202 is not listed"
+    );
+    assert!(
+        !other
+            .claim(&tenant, "201", std::time::Duration::from_secs(30))
+            .await
+            .expect("claim"),
+        "the wrap-up holds the agent from the other node"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+    assert!(
+        other
+            .holds(&tenant, &asked)
+            .await
+            .expect("holds")
+            .is_empty()
+    );
+    assert!(
+        other
+            .claim(&tenant, "201", std::time::Duration::from_secs(30))
+            .await
+            .expect("claim"),
+        "once the wrap-up has passed the agent is free"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_claims_migration_is_expanding() {
+    let migration = MIGRATIONS
+        .iter()
+        .find(|migration| migration.version == 155)
+        .expect("migration 155");
+    assert_eq!(migration.compatible_from, 154, "0155 is expanding");
 }

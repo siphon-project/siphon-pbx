@@ -13,6 +13,7 @@
 
 mod certificates;
 mod client_address;
+mod cluster_busy;
 mod cluster_calls;
 mod enrolment_access;
 mod error;
@@ -50,6 +51,7 @@ use siphon_pbx_core::prompts::MAX_PROMPT_BYTES;
 use siphon_pbx_core::seal::MasterKey;
 
 pub use client_address::{ClientAddress, FORWARDED_FOR, client_address};
+pub use cluster_busy::ClusterBusyView;
 pub use error::ApiError;
 pub use metrics::{Metrics, router as metrics_router};
 pub use openapi::DOCUMENT as OPENAPI_DOCUMENT;
