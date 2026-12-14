@@ -47,7 +47,7 @@ use siphon_pbx_core::calls::{
 use siphon_pbx_core::originate::{
     Destination, Limits, Originate, Permit, Refusal, Request, Requester,
 };
-use siphon_pbx_core::siphon_sip::{PHONE_ANCHOR_PROFILE, voice_bot_profile_name};
+use siphon_pbx_core::siphon_sip::{ANCHOR_PROFILE, PHONE_ANCHOR_PROFILE, voice_bot_profile_name};
 use siphon_pbx_core::voice_sessions::{SessionBrief, SessionOwner, SessionToken};
 use siphon_pbx_flow::executor::{Outcome, Step, TraceEntry};
 use siphon_pbx_flow::ids::{ExtensionId, TrunkId};
@@ -56,7 +56,8 @@ use siphon_pbx_flow::numbers;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::actor::{
-    AdoptedBot, AdoptedEnd, Adoption, CallInput, HangupCause, HangupParty, Services,
+    AdoptedBot, AdoptedEnd, AdoptedFlow, AdoptedRun, Adoption, CallInput, HangupCause, HangupParty,
+    Services,
 };
 use crate::control::{CallControl, CallerOrigin, OutboundLeg, VerbError, WhenAnswered};
 use crate::live::{LiveCall, input_for, verb_error};
@@ -68,11 +69,6 @@ pub const CHANNEL_PREFIX: &str = "pbx-originate-";
 
 /// How long an extension's phones ring before the call is given up on, when the program did not say.
 const EXTENSION_RING_SECS: u64 = 30;
-
-/// How long a bot may hold a call placed here, at most. The longest a flow's voice block may wait for its
-/// bot, for the same reason: a bot that never reports is a call left up with nobody deciding anything, and
-/// on a call the organisation pays for that is a bill with no end.
-const CONVERSATION_SECS: u64 = siphon_pbx_flow::validate::MAX_VOICE_SECS as u64;
 
 /// How long a call whose control connection dropped waits to be handed back on the next one before it is
 /// written off. siphon-sip holds an application's channels for its reattach grace (rendered at 10 s), so a
@@ -636,6 +632,13 @@ struct Run<'a> {
     attempt: u32,
     /// The bot a call was handed to and what it reported, once the call is over.
     voice_bots: Vec<siphon_pbx_flow::executor::VoiceBotVisit>,
+    /// The recording the call's flow made, once it is over: imported when the record is written.
+    recording: Option<crate::media_intent::Recording>,
+    /// How many parts of it were written.
+    recorded_parts: u32,
+    /// Whether the call ran a flow of the organisation, whose own ports decide what a bot that could not serve
+    /// the call leads to, so the bot's failure is not what ends the record.
+    ran_a_flow: bool,
     /// When the far end answered, from the event that said so. `None` for a call nobody answered.
     answered_at: Option<jiff::Timestamp>,
     /// Who ended the call, only where siphon-sip named the party whose BYE did.
@@ -660,6 +663,9 @@ async fn drive(request: Request, context: &Context, permit: Permit) {
         caller_extension: None,
         attempt: 0,
         voice_bots: Vec::new(),
+        recording: None,
+        recorded_parts: 0,
+        ran_a_flow: false,
         answered_at: None,
         ended_by: None,
         hangup: None,
@@ -681,9 +687,19 @@ async fn drive(request: Request, context: &Context, permit: Permit) {
     };
     run.note(asked);
     let ending = match &request.destination {
-        Destination::VoiceBot { bot, instructions } => {
-            run.note(format!("the voice bot {bot} takes it once it is answered"));
-            run.hand_to_a_bot(bot, instructions).await
+        Destination::VoiceBot {
+            bot,
+            instructions,
+            max_secs,
+        } => {
+            run.note(format!(
+                "the voice bot {bot} takes it once it is answered, for at most {max_secs} s"
+            ));
+            run.hand_to_a_bot(bot, instructions, *max_secs).await
+        }
+        Destination::Flow { flow } => {
+            run.note(format!("the flow {flow} runs once it is answered"));
+            run.hand_to_a_flow(flow).await
         }
         Destination::Extension { number } => {
             run.note(format!(
@@ -886,6 +902,7 @@ impl Run<'_> {
         &mut self,
         bot: &siphon_pbx_core::VoiceBotId,
         instructions: &str,
+        max_secs: u16,
     ) -> Ending {
         let routing = match self.route("").await {
             Ok(routing) => routing,
@@ -951,7 +968,7 @@ impl Run<'_> {
                 call_id: String::new(),
                 instructions: instructions.to_owned(),
                 options: Vec::new(),
-                deadline_secs: u16::try_from(CONVERSATION_SECS).unwrap_or(u16::MAX),
+                deadline_secs: max_secs,
                 media: reached.media,
                 // What the engine runs: the preset under the bot's own settings, which travel with the
                 // originate (see `Placement::bot`).
@@ -996,7 +1013,7 @@ impl Run<'_> {
                     .requested_by
                     .linked_call_id()
                     .map(str::to_owned),
-                bot: AdoptedBot {
+                run: AdoptedRun::Bot(AdoptedBot {
                     bot: siphon_pbx_flow::ids::VoiceBotId::from(bot.as_str()),
                     token: token.clone(),
                     reports,
@@ -1004,14 +1021,122 @@ impl Run<'_> {
                     media: reached.media,
                     audio: reached.audio,
                     instructions: instructions.to_owned(),
-                    max_secs: u16::try_from(CONVERSATION_SECS).unwrap_or(u16::MAX),
-                },
+                    max_secs,
+                }),
             };
             let attempt = self
-                .attempt_with_a_bot(placement, &token, adoption, &routing.number)
+                .attempt(placement, Some(&token), adoption, &routing.number)
                 .await;
             services.voice_sessions.close(&token);
             match attempt {
+                Attempt::Over(ending) => return ending,
+                Attempt::NextTrunk(ending) => {
+                    self.note(format!(
+                        "trunk {} did not take the call ({}); a phone's call out would move on, and so does this",
+                        trunk,
+                        ending
+                            .final_code
+                            .map_or_else(|| "no response".to_owned(), |code| code.to_string())
+                    ));
+                    last = ending;
+                }
+            }
+        }
+        last
+    }
+
+    /// Call the number and run one of the organisation's flows once it answers.
+    ///
+    /// **The flow is read once, before anything rings, and the call is pinned to that version.** A flow
+    /// published while the number rings changes nothing for this call, and the call's record names the flow and
+    /// version it ran. The organisation's outbound flow still decides the trunk, the number form and the number
+    /// shown, exactly as for every other call placed here: it only routes, and the named flow runs on the answer.
+    ///
+    /// The call is placed with no bot and on the plain anchor profile, so the far end answers into the media
+    /// engine and the flow's blocks (a prompt, a recording, a voice bot) are carried out on a call that is
+    /// answered and anchored, which is the state the executor is started in (`CallExecutor::start_answered`).
+    async fn hand_to_a_flow(&mut self, flow: &siphon_pbx_core::FlowId) -> Ending {
+        let routing = match self.route("").await {
+            Ok(routing) => routing,
+            Err(ending) => return ending,
+        };
+        let services = &self.context.services;
+        let to_run = match services
+            .resolver
+            .flow_to_run(self.tenant(), flow, self.now())
+            .await
+        {
+            Ok(Some(found)) => found,
+            Ok(None) => {
+                return Ending::failed(
+                    "the flow to run is not a published flow of the organisation",
+                );
+            }
+            Err(error) => {
+                tracing::error!(call_id = self.request.call_id, organisation = %self.tenant(), %flow, %error, "the flow a placed call is to run could not be read");
+                return Ending::failed(format!("the flow to run could not be read: {error}"));
+            }
+        };
+        if to_run.flow.direction() != Some(FlowDirection::Outbound) {
+            return Ending::failed("the flow to run does not start with the outbound block");
+        }
+        if let (Some(routed_by), routed_version) = (self.flow_id.take(), self.version) {
+            self.note(format!(
+                "routed by the outbound flow {routed_by} version {routed_version}"
+            ));
+        }
+        // From here the record names the flow the call runs, not the one that routed it.
+        self.flow_id = Some(to_run.flow_id.clone());
+        self.version = to_run.version;
+        self.ran_a_flow = true;
+        self.note(format!(
+            "runs flow {} version {}",
+            to_run.flow_id, to_run.version
+        ));
+        let mut last = Ending::failed("no trunk could place the call");
+        for (trunk, leg) in &routing.legs {
+            self.trunk = Some(trunk.clone());
+            let channel = self.next_channel();
+            let placement = Placement {
+                channel,
+                target: Target::Uri(leg.uri.clone()),
+                // A carrier's far end, answered plain at the engine: the flow's own blocks decide what is
+                // then attached to the audio.
+                profile: ANCHOR_PROFILE,
+                ws_uri: None,
+                bot: None,
+                from: leg.from.clone(),
+                from_display: None,
+                p_asserted_identity: leg.p_asserted_identity.clone(),
+                next_hop: Some(leg.next_hop.clone()),
+                headers: leg.headers.clone(),
+                timeout_secs: routing.ring_secs,
+                contact_host: leg.relay.as_ref().map(|relay| relay.contact_host.clone()),
+            };
+            let adoption = Adoption {
+                // Named once siphon-sip has placed the call and said what its Call-ID is.
+                sip_call_id: String::new(),
+                tenant: self.tenant().clone(),
+                number: routing.number.clone(),
+                request_uri: leg.uri.clone(),
+                caller_withheld: routing.caller_id == CallerId::Withheld,
+                call_id: self.request.call_id.clone(),
+                linked_call_id: self
+                    .request
+                    .requested_by
+                    .linked_call_id()
+                    .map(str::to_owned),
+                run: AdoptedRun::Flow(AdoptedFlow {
+                    flow_id: to_run.flow_id.clone(),
+                    version: to_run.version,
+                    flow: Arc::clone(&to_run.flow),
+                    directory: Arc::clone(&to_run.directory),
+                }),
+            };
+            match self
+                .attempt(placement, None, adoption, &routing.number)
+                .await
+            {
                 Attempt::Over(ending) => return ending,
                 Attempt::NextTrunk(ending) => {
                     self.note(format!(
@@ -1033,10 +1158,14 @@ impl Run<'_> {
     /// **Until the far end answers this follows the call itself**: the ring, a refusal, a ring that runs out, a
     /// connection that drops. Once it answers the bot holds the call and it is handed to the call's actor
     /// ([`Self::serve_with_the_actor`]), which is what every other call a bot serves is driven by.
-    async fn attempt_with_a_bot(
+    ///
+    /// `token` is the bot's session when the engine is to dial a bot on the answer; a call that runs a flow
+    /// has none, because its far end is answered and anchored and a voice block, if the flow has one, opens
+    /// its own session when the flow reaches it.
+    async fn attempt(
         &mut self,
         placement: Placement,
-        token: &SessionToken,
+        token: Option<&SessionToken>,
         mut adoption: Adoption,
         number: &str,
     ) -> Attempt {
@@ -1064,16 +1193,22 @@ impl Run<'_> {
         self.sip_call_id.clone_from(&placed.sip_call_id);
         self.claim_leg(&placed.sip_call_id).await;
         adoption.sip_call_id.clone_from(&placed.sip_call_id);
-        self.context
-            .services
-            .voice_sessions
-            .name_call(token, &placed.sip_call_id);
+        if let Some(token) = token {
+            self.context
+                .services
+                .voice_sessions
+                .name_call(token, &placed.sip_call_id);
+        }
         let leg_started = self.now();
         let ending = loop {
             match placed.events.recv().await {
                 Some(Heard::Input(CallInput::RingAnswered)) => {
                     self.answered_at = Some(self.now());
-                    self.note(format!("{number} answered, and the voice bot has the call"));
+                    self.note(if token.is_some() {
+                        format!("{number} answered, and the voice bot has the call")
+                    } else {
+                        format!("{number} answered, and the flow runs")
+                    });
                     break self
                         .serve_with_the_actor(
                             placed,
@@ -1116,15 +1251,22 @@ impl Run<'_> {
                             LegOutcome::Answered,
                             code,
                         );
-                        self.note(format!(
-                            "{number} answered and the voice bot could not be given the call"
-                        ));
+                        let (noted, message) = if token.is_some() {
+                            (
+                                "the voice bot could not be given the call",
+                                "the call was answered and the voice bot could not be reached",
+                            )
+                        } else {
+                            (
+                                "the media engine could not take the call",
+                                "the call was answered and the media engine could not take it",
+                            )
+                        };
+                        self.note(format!("{number} answered and {noted}"));
                         break Ending {
                             outcome: Outcome::FlowError {
                                 node: None,
-                                message:
-                                    "the call was answered and the voice bot could not be reached"
-                                        .to_owned(),
+                                message: message.to_owned(),
                             },
                             final_code: code,
                         };
@@ -1278,10 +1420,14 @@ impl Run<'_> {
             final_code,
             bot_failure,
             voice_bots,
+            recording,
+            recorded_parts,
             ended_by,
             hangup,
         } = end;
         self.voice_bots = voice_bots;
+        self.recording = recording;
+        self.recorded_parts = recorded_parts;
         self.ended_by = ended_by;
         if hangup.is_some() {
             self.hangup = hangup;
@@ -1295,18 +1441,18 @@ impl Run<'_> {
                 outcome,
                 final_code,
             },
-            (_, Some(reason)) => Ending {
+            (_, Some(reason)) if !self.ran_a_flow => Ending {
                 outcome: Outcome::FlowError {
                     node: None,
                     message: format!("the voice bot could not serve the call: {reason}"),
                 },
                 final_code,
             },
-            (outcome @ Outcome::FlowError { .. }, None) => Ending {
+            (outcome @ Outcome::FlowError { .. }, _) => Ending {
                 outcome,
                 final_code,
             },
-            (_, None) => Ending {
+            _ => Ending {
                 outcome: Outcome::DialledOut {
                     number: number.to_owned(),
                 },
@@ -1686,6 +1832,7 @@ impl Run<'_> {
                     .map(str::to_owned),
                 caller_withheld: Some(false),
                 voice_bots: std::mem::take(&mut self.voice_bots),
+                recorded_parts: self.recorded_parts,
                 ..CallDetails::default()
             },
         };
@@ -1701,12 +1848,34 @@ impl Run<'_> {
             placed_by_operator: self.request.requested_by.is_operator(),
             external_ref: self.request.external_ref.clone(),
         };
-        if let Err(error) = services
+        let recording = self.recording.take();
+        match services
             .history
             .record_originated(&record, &origination)
             .await
         {
-            tracing::error!(call_id = self.request.call_id, %error, "a call placed through the API could not be recorded");
+            // The audio the call's own flow recorded is stored against the row that now exists, the way a
+            // call that rang in has it stored from the same step.
+            Ok(call_id) => {
+                if let Some(recording) = recording {
+                    crate::actor::import_the_recording(
+                        &call_id,
+                        &record.tenant,
+                        recording,
+                        services,
+                    )
+                    .await;
+                }
+            }
+            Err(error) => {
+                tracing::error!(call_id = self.request.call_id, %error, "a call placed through the API could not be recorded");
+                if recording.is_some_and(|recording| !recording.written.is_empty()) {
+                    tracing::error!(
+                        call_id = self.request.call_id,
+                        "the call was recorded but its record could not be written, so its audio cannot be stored against it; the engine's files are left on the volume"
+                    );
+                }
+            }
         }
     }
 }

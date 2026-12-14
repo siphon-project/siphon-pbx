@@ -820,6 +820,18 @@ pub trait FlowResolver: LiveFlows {
         extension: Option<&'a ExtensionId>,
         now: Timestamp,
     ) -> OutboundFlowFuture<'a>;
+    /// The live version of one named flow of `tenant`, with the directory as it stands at `now`: what a call
+    /// this PBX placed runs once its number answers. `None` when the organisation has no such flow or it has no
+    /// live version, which ends the call with that reason rather than leaving it up with nothing to run.
+    ///
+    /// Keyed on the organisation, so another's flow is a flow that does not exist here. The version read is
+    /// the one the call is pinned to from then on, and the call's record names it.
+    fn flow_to_run<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        flow: &'a FlowId,
+        now: Timestamp,
+    ) -> OutboundFlowFuture<'a>;
     /// Where one named bot of the organisation is, for a voice block to hand the caller's audio to.
     ///
     /// **Which bot is settled before this is asked**, by `siphon_pbx_flow::directory::choose_voice_bot`,
@@ -2232,6 +2244,30 @@ impl FlowResolver for DatabaseResolver {
             let directory = directory::load(&self.database, tenant, now).await?;
             Ok(Some(OutboundFlow {
                 flow_id,
+                version: live.version,
+                flow: Arc::new(live.document),
+                directory: Arc::new(directory),
+            }))
+        })
+    }
+
+    fn flow_to_run<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        flow: &'a FlowId,
+        now: Timestamp,
+    ) -> OutboundFlowFuture<'a> {
+        Box::pin(async move {
+            // A disabled organisation places nothing new, the same refusal a transfer out of its call gets.
+            if tenants::is_disabled(&self.database, tenant).await? {
+                return Ok(None);
+            }
+            let Some(live) = flows::live_by_id(&self.database, tenant, flow).await? else {
+                return Ok(None);
+            };
+            let directory = directory::load(&self.database, tenant, now).await?;
+            Ok(Some(OutboundFlow {
+                flow_id: flow.clone(),
                 version: live.version,
                 flow: Arc::new(live.document),
                 directory: Arc::new(directory),

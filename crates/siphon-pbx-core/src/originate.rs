@@ -35,6 +35,20 @@ pub const DEFAULT_CALLS_PER_MINUTE: u32 = 20;
 /// The window [`DEFAULT_CALLS_PER_MINUTE`] is counted over.
 pub const RATE_WINDOW: Duration = Duration::from_secs(60);
 
+/// How long a bot may hold a call placed through the API when the program did not say: the same default a
+/// voice block has.
+pub use siphon_pbx_flow::validate::DEFAULT_VOICE_SECS as DEFAULT_CONVERSATION_SECS;
+
+/// The longest a program may ask a bot to hold a call placed through the API: the voice block's own ceiling,
+/// four hours, one constant for both.
+pub use siphon_pbx_flow::validate::MAX_VOICE_SECS as MAX_CONVERSATION_SECS;
+
+/// `asked` as a conversation length in seconds, or why it is not one: the one rule a voice block in a flow
+/// is held to as well.
+pub fn check_conversation_secs(asked: i64) -> std::result::Result<u16, &'static str> {
+    siphon_pbx_flow::validate::check_voice_secs(asked)
+}
+
 /// Who a call placed through the API is handed to once the number answers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Destination {
@@ -45,7 +59,17 @@ pub enum Destination {
         /// What the bot is for on this call, in the program's own words: the brief's `instructions`, as a
         /// flow's voice block would give them.
         instructions: String,
+        /// The longest the conversation may last, in seconds from the answer: at that point the PBX ends it
+        /// whatever the bot is saying. [`DEFAULT_CONVERSATION_SECS`] unless the program asked for another,
+        /// which [`check_conversation_secs`] bounds.
+        max_secs: u16,
     },
+    /// One of the organisation's own flows, run once the number answers: whatever it says to do, in the same
+    /// executor a call that rang in runs on (an announcement, a recording, a voice bot). It is a published
+    /// flow that starts with the outbound block, and the call runs the version that is live when the call is
+    /// placed. The bot, its instructions and its maximum conversation are the flow's voice block's own, which
+    /// is why none of them is asked for beside it.
+    Flow { flow: crate::FlowId },
     /// One of the organisation's extensions: its phones ring first, and the number is called once one of
     /// them answers, the way click-to-dial works.
     Extension { number: String },
@@ -327,6 +351,27 @@ mod tests {
 
     fn tenant(id: &str) -> TenantId {
         TenantId::new(id)
+    }
+
+    #[test]
+    fn a_conversation_length_is_one_second_to_four_hours() {
+        assert_eq!(DEFAULT_CONVERSATION_SECS, 600);
+        // The accepted: both bounds and a value between.
+        for accepted in [1, 600, 601, 14_400] {
+            assert_eq!(
+                check_conversation_secs(accepted),
+                Ok(u16::try_from(accepted).unwrap_or(0))
+            );
+        }
+        // The refused, one step outside each bound and well outside, each naming the rule.
+        for refused in [0, 14_401, -1, 65_536, i64::MAX] {
+            assert!(
+                check_conversation_secs(refused)
+                    .unwrap_err()
+                    .contains("1 to 14400"),
+                "{refused}"
+            );
+        }
     }
 
     #[test]

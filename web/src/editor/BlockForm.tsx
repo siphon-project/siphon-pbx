@@ -1781,13 +1781,13 @@ function Settings({
             />
           </Field>
           <Field
-            label="Give up after"
-            hint="If the bot has said nothing by then, the call takes the unavailable output."
+            label="Longest conversation"
+            hint="The most the conversation may last, counted from the answer, even while the bot is still talking, up to 14400 s (four hours). At that point the call ends the conversation and takes the unavailable output."
           >
             <NumberInput
               value={block.max_secs}
               min={1}
-              max={600}
+              max={14400}
               suffix="s"
               onChange={(value) => onChange({ ...block, max_secs: value ?? 300 })}
             />
@@ -1866,13 +1866,13 @@ function Settings({
             />
           </Field>
           <Field
-            label="Give up after"
-            hint="If the caller has not been understood by then, the call takes the unavailable output."
+            label="Longest conversation"
+            hint="The most the conversation may last, counted from the answer, up to 14400 s (four hours). If the caller has not been understood by then, the call takes the unavailable output."
           >
             <NumberInput
               value={block.max_secs}
               min={1}
-              max={600}
+              max={14400}
               suffix="s"
               onChange={(value) => onChange({ ...block, max_secs: value ?? 120 })}
             />

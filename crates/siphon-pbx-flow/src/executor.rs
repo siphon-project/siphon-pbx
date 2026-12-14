@@ -982,7 +982,7 @@ pub enum BotReport {
     Chose { option: String },
     /// The conversation ended without naming an option.
     Finished,
-    /// The bot could not serve the call, or reported a failure, or did not report in time.
+    /// The bot could not serve the call, or reported a failure, or the conversation reached its limit.
     Failed { reason: String },
     /// The bot's transfer took the caller to `to`, a destination's name or a number, in `mode`.
     Transferred { to: String, mode: String },
@@ -1290,6 +1290,14 @@ const MAX_REPORTED_OPTION: usize = 40;
 /// sentence, and bounded for the same reason: it is written by the bot.
 const MAX_REPORTED_REASON: usize = 200;
 
+/// Why a voice block ended because its timer ran out. The block's `max_secs` is the longest the conversation
+/// may last, counted from the answer, and a bot still talking when it passes is cut: the reason says so
+/// rather than blaming a bot that was working. The block leaves by `unavailable` all the same, the port a
+/// flow already wires for "the bot did not carry the call to its end".
+fn conversation_limit_reason(timeout_ms: u64) -> String {
+    format!("the conversation reached its {} s limit", timeout_ms / 1000)
+}
+
 /// `text` as a record may repeat it: at most `limit` characters, and with nothing in it that is not
 /// printable.
 fn bounded(text: &str, limit: usize) -> String {
@@ -1494,13 +1502,37 @@ impl CallExecutor {
         now: Timestamp,
         directory: &dyn Directory,
     ) -> (Self, Vec<Command>) {
+        Self::start_with(flow, call, now, directory, false)
+    }
+
+    /// Start a call whose far end has **already answered**, at the flow's entry: a call this PBX placed and
+    /// whose number picked up before any block ran. No block answers it again (an announcement or a recording
+    /// would otherwise ask for an answer the call already has, which the control plane refuses), and the
+    /// media engine already holds its audio, so a prompt, a recording or a voice bot is carried out on it at
+    /// once. Everything else is [`Self::start`].
+    pub fn start_answered(
+        flow: Arc<Flow>,
+        call: CallInfo,
+        now: Timestamp,
+        directory: &dyn Directory,
+    ) -> (Self, Vec<Command>) {
+        Self::start_with(flow, call, now, directory, true)
+    }
+
+    fn start_with(
+        flow: Arc<Flow>,
+        call: CallInfo,
+        now: Timestamp,
+        directory: &dyn Directory,
+        answered: bool,
+    ) -> (Self, Vec<Command>) {
         let variables = call_variables(&call, directory.number_plan());
         let entry = flow.entries().next().map(|node| node.id.clone());
         let mut executor = Self {
             flow,
             variables,
             ringing: None,
-            answered: false,
+            answered,
             bot_holds_the_audio: false,
             media_settled: false,
             caller_withheld: call.caller_withheld,
@@ -4493,10 +4525,7 @@ impl CallExecutor {
                 reason: bounded(reason, MAX_REPORTED_REASON),
             }),
             Event::TimerFired { timer } if Some(*timer) == state.timer => Some(BotReport::Failed {
-                reason: format!(
-                    "the bot did not report within {} s",
-                    state.timeout_ms / 1000
-                ),
+                reason: conversation_limit_reason(state.timeout_ms),
             }),
             _ => None,
         };
@@ -4556,10 +4585,7 @@ impl CallExecutor {
             Event::VoiceUnavailable { reason } => (port::UNAVAILABLE.to_owned(), reason),
             Event::TimerFired { timer } if Some(timer) == state.timer => (
                 port::UNAVAILABLE.to_owned(),
-                format!(
-                    "the bot did not report within {} s",
-                    state.timeout_ms / 1000
-                ),
+                conversation_limit_reason(state.timeout_ms),
             ),
             // Keypresses reach the bot rather than the flow on a leg the bot has taken over, and
             // nothing else that happens to the call is this block's business.

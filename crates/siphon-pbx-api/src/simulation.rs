@@ -254,6 +254,8 @@ pub(crate) async fn run(
         remote_announcement: request.remote_announcement,
         flows: live_flows,
         max_call_ms: DEFAULT_MAX_CALL_MS,
+        // The simulator of a flow in the editor starts a call that is ringing: a placed call is run by tests.
+        answered_on_arrival: false,
     };
     let flow = Arc::new(request.flow);
     let simulation = tokio::task::spawn_blocking(move || {

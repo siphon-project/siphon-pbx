@@ -16,41 +16,6 @@ All notable changes to siphon-pbx are documented here. The format follows
   409 `no_deployment_voice_bot` while the deployment has no bot. This lets an integrator add an organisation bot
   for placed calls without silently moving that organisation's inbound calls to it. A default flow that names a
   bot is no longer the plain default, so the operator's update of default flows leaves it alone (#547).
-
-### Fixed
-
-- **The "acting as" banner no longer lands in the flow editor's block palette.** It was a bare child of the editor grid and got auto-placed into the 220px palette cell; it now has its own full-width row under the editor head (the grace banner too), so the text, countdown and Leave stay on one line and the palette stays whole.
-- **The SIP capture of a call placed through the API is complete for its organisation, and the call detail no longer
-  invents an inbound leg.** A placed call's own Call-ID is the leg this PBX placed, and the carrier leg a trunk's
-  owning node places for it (`outbound_via_owner`) has a Call-ID of its own; neither was claimed for the
-  organisation, so the organisation read two packets of the call and the carrier exchange showed as no
-  organisation's. The originate driver now claims each leg it places as it is created (a claim reaches back only a
-  minute), and the owning node claims the carrier leg of a hop call out for the organisation the hop names. The
-  call detail of a call placed by this PBX (`origin` `api`) lists the legs it placed and no inbound leg, so no
-  Call-ID appears twice. The node that rings a phone for another node's call claims that leg too, for the
-  organisation that has the domain of the address rung (read on that node, so the hop header is unchanged and
-  a node of an older release still accepts it); an address in no organisation's domain is rung as before and
-  not claimed.
-- **A queue with callers on both nodes of a cluster no longer rings one agent twice, keeps ringing an agent who is
-  on a call on the other node, or skips the agent's wrap-up.** Each node runs its own queue engine for a queue and
-  they shared nothing, so both offered the same free agent (the phone got two INVITEs), an agent talking to a
-  caller on one node was still free to the other, and wrap-up held only on the node that carried the call. Before
-  an offer a node now asks the cluster whether the agent is on a call anywhere, and takes a short-lived claim on
-  the agent in Postgres (migration 0155, `queue_agent_claims`) that another node cannot take until it is let go or
-  has expired; the same row holds an agent for the queue's wrap-up across nodes. If a node cannot be asked, the
-  offer goes ahead and the claim is the guard. **First come, first served order and announced positions still
-  hold per node only**, and wait for the queue ownership fix in 1.0.15 (#560). Dynamic queue login is unchanged.
-- **A node that stopped answering no longer slows every queue offer by 3 seconds.** The cluster-wide busy check
-  before an offer waits up to 3 seconds for each other node, and while a node was still a live member but not
-  answering, every offer and every retry of every waiting caller paid that. A node that failed to answer (timeout,
-  connection error, refusal, unreadable answer) is now left unasked by the queues for 15 seconds, still named as
-  unreachable, and asked again the moment the window passes; one that answers is never skipped. The offer claim
-  remains the guard against ringing an agent twice. The live calls list still asks every node.
-- **Upgrading to 1.0.14 adds migration 0155** (`queue_agent_claims`, expanding): it runs when siphon-pbx starts, and
-  needs nothing done beforehand.
-
-### Added
-
 - **The web interface can be served under a path a trusted proxy gives it.** A request from the trusted proxy
   (its network and its secret, as for its sign-in) that carries `X-Forwarded-Prefix: /pbx` gets the page with
   `<base href="/pbx/">`, and the interface resolves every API call, link, download, route and deep link against
@@ -68,6 +33,54 @@ All notable changes to siphon-pbx are documented here. The format follows
   first-start setup link have no request to take the prefix from and stay at the root.
 - **`SIPHON_PBX_FRAME_ANCESTORS` accepts the keyword `'self'`.** Alone or next to origins, it goes into
   `frame-ancestors` as the keyword, for a page that frames the interface from the origin the browser sees it on.
+
+### Fixed
+
+- **The "acting as" banner no longer lands in the flow editor's block palette.** It was a bare child of the editor grid and got auto-placed into the 220px palette cell; it now has its own full-width row under the editor head (the grace banner too), so the text, countdown and Leave stay on one line and the palette stays whole.
+- **The SIP capture of a call placed through the API is complete for its organisation, and the call detail no longer
+  invents an inbound leg.** A placed call's own Call-ID is the leg this PBX placed, and the carrier leg a trunk's
+  owning node places for it (`outbound_via_owner`) has a Call-ID of its own; neither was claimed for the
+  organisation, so the organisation read two packets of the call and the carrier exchange showed as no
+  organisation's. The originate driver now claims each leg it places as it is created (a claim reaches back only a
+  minute), and the owning node claims the carrier leg of a hop call out for the organisation the hop names. The
+  call detail of a call placed by this PBX (`origin` `api`) lists the legs it placed and no inbound leg, so no
+  Call-ID appears twice. The node that rings a phone for another node's call claims that leg too, for the
+  organisation that has the domain of the address rung (read on that node, so the hop header is unchanged and
+  a node of an older release still accepts it); an address in no organisation's domain is rung as before and
+  not claimed.
+- **A call placed through the API can run a flow when the number answers.** `destination.flow` names one of the
+  organisation's published flows that starts with the outbound block, for example an announcement, then a
+  recording, then a voice bot. The call is pinned to the flow's live version when it is placed, and its record names
+  that flow and version. The flow's own voice block carries the bot and its maximum conversation, so `instructions` and
+  `max_secs` beside a `flow` are 422. Another organisation's or a missing flow is 404, one never published is 409
+  `not_published`, an inbound flow is 422.
+- **A conversation with a voice bot can be set up to four hours.** A voice block's `max_secs` in a flow and
+  `destination.max_secs` on a call placed through the API (only beside `voice_bot`) share one rule: 1 to 14400
+  seconds. A call placed through the API with none keeps 600, and a flow's blocks keep whatever they were saved with
+  (600 was their ceiling). A value outside the range
+  is 422 on the API and a validation error in a flow. Flows already published with 600 or less are unchanged.
+- **A bot call cut at its limit no longer reports that the bot "did not report".** The voice block's time is the
+  longest the conversation may last, counted from the answer, and a bot still talking when it passes is cut; the
+  flow error and the call's trace now say `the conversation reached its N s limit`. The port it leaves by is still
+  `unavailable`, so no flow changes route. The console's hint on the voice block says the same ("Longest
+  conversation").
+- **A queue with callers on both nodes of a cluster no longer rings one agent twice, keeps ringing an agent who is
+  on a call on the other node, or skips the agent's wrap-up.** Each node runs its own queue engine for a queue and
+  they shared nothing, so both offered the same free agent (the phone got two INVITEs), an agent talking to a
+  caller on one node was still free to the other, and wrap-up held only on the node that carried the call. Before
+  an offer a node now asks the cluster whether the agent is on a call anywhere, and takes a short-lived claim on
+  the agent in Postgres (migration 0155, `queue_agent_claims`) that another node cannot take until it is let go or
+  has expired; the same row holds an agent for the queue's wrap-up across nodes. If a node cannot be asked, the
+  offer goes ahead and the claim is the guard. **First come, first served order and announced positions still
+  hold per node only**, and wait for the queue ownership fix in 1.0.15 (#560). Dynamic queue login is unchanged.
+- **A node that stopped answering no longer slows every queue offer by 3 seconds.** The cluster-wide busy check
+  before an offer waits up to 3 seconds for each other node, and while a node was still a live member but not
+  answering, every offer and every retry of every waiting caller paid that. A node that failed to answer (timeout,
+  connection error, refusal, unreadable answer) is now left unasked by the queues for 15 seconds, still named as
+  unreachable, and asked again the moment the window passes; one that answers is never skipped. The offer claim
+  remains the guard against ringing an agent twice. The live calls list still asks every node.
+- **Upgrading to 1.0.14 adds migration 0155** (`queue_agent_claims`, expanding): it runs when siphon-pbx starts, and
+  needs nothing done beforehand.
 
 ## [1.0.13] - 2026-12-11
 

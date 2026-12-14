@@ -38,7 +38,10 @@ use serde_json::json;
 use siphon_pbx_core::api_tokens::{self, Scope, TokenGrant};
 use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::originate::{self, Destination, Refusal, Request, Requester};
-use siphon_pbx_core::{TenantId, VoiceBotId, audit, calls, extensions, is_uuid, voice_bots};
+use siphon_pbx_core::{
+    FlowId, TenantId, VoiceBotId, audit, calls, extensions, flows, is_uuid, voice_bots,
+};
+use siphon_pbx_flow::model::FlowDirection;
 
 use super::extensions::organisation;
 use crate::AppState;
@@ -158,8 +161,18 @@ pub(crate) struct NewDestination {
     /// What the bot is for on this call. Only beside `voice_bot`.
     #[serde(default)]
     instructions: Option<String>,
+    /// The longest the bot may hold the call, in seconds from the answer: 1 to
+    /// [`originate::MAX_CONVERSATION_SECS`], ten minutes when absent. Only beside `voice_bot`. Read as a
+    /// signed integer so a negative or oversized number is refused with the rule rather than a parse error.
+    #[serde(default)]
+    max_secs: Option<i64>,
     #[serde(default)]
     extension: Option<String>,
+    /// One of the organisation's published outbound flows, run once the number answers. Instead of
+    /// `voice_bot` and `extension`, and with neither `instructions` nor `max_secs`: the flow's own voice block
+    /// carries them.
+    #[serde(default)]
+    flow: Option<String>,
     /// The caller's own label for the call, 1 to 128 printable characters ([`originate::check_external_ref`]):
     /// stored with the call, told to a voice bot in its brief, carried in the call detail record and read
     /// back. For either kind of destination.
@@ -312,6 +325,7 @@ async fn accept(
     let subject = match &destination {
         Destination::VoiceBot { bot, .. } => format!("{to} to the voice bot {bot}"),
         Destination::Extension { number } => format!("{to} from extension {number}"),
+        Destination::Flow { flow } => format!("{to} to the flow {flow}"),
     };
     placer
         .place(Request {
@@ -332,8 +346,42 @@ async fn destination(
     tenant: &TenantId,
     asked: NewDestination,
 ) -> Result<Destination, ApiError> {
-    match (asked.voice_bot, asked.extension) {
-        (Some(bot), None) => {
+    match (asked.voice_bot, asked.extension, asked.flow) {
+        (None, None, Some(flow)) => {
+            if asked.instructions.is_some() || asked.max_secs.is_some() {
+                return Err(ApiError::invalid(
+                    "instructions and max_secs are for a voice bot; a flow's own voice block carries them",
+                ));
+            }
+            let flow = FlowId::new(flow.trim());
+            // Found the way a go-to-flow block finds one: of this organisation, with a live version. One that
+            // is not has to be told apart, because "does not exist" and "exists, publish it" are different
+            // things for the program to do next.
+            match flows::live_by_id(&state.database, tenant, &flow).await? {
+                Some(live) => {
+                    if live.document.direction() != Some(FlowDirection::Outbound) {
+                        return Err(ApiError::invalid(
+                            "a flow run on a placed call starts with the outbound block; this one is an inbound flow",
+                        ));
+                    }
+                }
+                None => {
+                    return Err(match flows::get(&state.database, tenant, &flow).await {
+                        Ok(_) => ApiError::new(
+                            StatusCode::CONFLICT,
+                            "not_published",
+                            "this flow has no published version; publish it first",
+                        ),
+                        Err(siphon_pbx_core::Error::NotFound(_)) => {
+                            ApiError::new(StatusCode::NOT_FOUND, "not_found", "flow not found")
+                        }
+                        Err(error) => error.into(),
+                    });
+                }
+            }
+            Ok(Destination::Flow { flow })
+        }
+        (Some(bot), None, None) => {
             let instructions = asked.instructions.unwrap_or_default();
             if instructions.chars().count() > siphon_pbx_flow::validate::MAX_VOICE_INSTRUCTIONS {
                 return Err(ApiError::invalid(format!(
@@ -341,6 +389,12 @@ async fn destination(
                     siphon_pbx_flow::validate::MAX_VOICE_INSTRUCTIONS
                 )));
             }
+            let max_secs = match asked.max_secs {
+                Some(seconds) => {
+                    originate::check_conversation_secs(seconds).map_err(ApiError::invalid)?
+                }
+                None => originate::DEFAULT_CONVERSATION_SECS,
+            };
             let bot = VoiceBotId::new(bot.trim());
             // One of the organisation's own bots, or the one the operator provides to every organisation:
             // the same lookup a voice block's call reaches its bot by, so a bot of another organisation is
@@ -356,9 +410,13 @@ async fn destination(
                     "voice bot not found",
                 ));
             }
-            Ok(Destination::VoiceBot { bot, instructions })
+            Ok(Destination::VoiceBot {
+                bot,
+                instructions,
+                max_secs,
+            })
         }
-        (None, Some(number)) if asked.instructions.is_none() => {
+        (None, Some(number), None) if asked.instructions.is_none() && asked.max_secs.is_none() => {
             let number = number.trim().to_owned();
             if extensions::check_number(&number).is_err()
                 || !extensions::exists(&state.database, tenant, &number).await?
@@ -371,11 +429,11 @@ async fn destination(
             }
             Ok(Destination::Extension { number })
         }
-        (None, Some(_)) => Err(ApiError::invalid(
-            "instructions are for a voice bot; an extension is a person",
+        (None, Some(_), None) => Err(ApiError::invalid(
+            "instructions and max_secs are for a voice bot; an extension is a person",
         )),
         _ => Err(ApiError::invalid(
-            "the destination is exactly one of voice_bot and extension",
+            "the destination is exactly one of voice_bot, extension and flow",
         )),
     }
 }
