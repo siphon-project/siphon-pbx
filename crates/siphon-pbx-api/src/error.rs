@@ -387,6 +387,10 @@ impl From<Error> for ApiError {
                 "no_deployment_voice_bot",
                 error.to_string(),
             ),
+            // The flow, not the request or the deployment: the block that names the bot is gone.
+            error @ Error::NoVoiceBlock => {
+                Self::new(StatusCode::CONFLICT, "no_voice_block", error.to_string())
+            }
             // A request that cannot be taken as it stands: the notice has to be uploaded before the setting that
             // plays it is turned on. Its own code, so a console can point at the upload.
             error @ Error::RecordingNoticeMissing => Self::new(
