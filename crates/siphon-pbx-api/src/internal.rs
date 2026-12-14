@@ -713,6 +713,14 @@ struct GatewayRow {
     /// (cause 63), and the first TLS listener is the phones' one, a bare address.
     #[serde(skip_serializing_if = "Option::is_none")]
     probe_listener: Option<String>,
+    /// The listener every call toward the group leaves from, and whose connection its ACK and BYE keep, as
+    /// `<ip>:<port>` as siphon-sip binds it (siphon-sip's gateway `listener`, on gateway source rows from
+    /// 1.23.2; `probe_listener` defaults to it). Written only for the Teams group, with the same value as
+    /// `probe_listener`: without it a B-leg dialled to Microsoft leaves with the phones' TLS identity on a
+    /// host-namespace deploy. siphon-sip 1.23.1 ignores the key (its row type rejects no unknown field).
+    /// The key's name is this field's; a rename upstream is a one-line change here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    listener: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     username: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -768,6 +776,7 @@ fn teams_gateways(
             probe_interval_secs: Some(TEAMS_PROBE_INTERVAL_SECS),
             probe_from_domain: Some(fqdn.clone()),
             probe_listener: listener.map(str::to_owned),
+            listener: listener.map(str::to_owned),
             username: None,
             password: None,
             verify_server: teams.verifies_microsoft().then_some(true),
@@ -831,6 +840,7 @@ fn trunk_gateway_row(trunk: trunks::OutboundTrunk) -> GatewayRow {
         probe_interval_secs: None,
         probe_from_domain: None,
         probe_listener: None,
+        listener: None,
         // Its own credential, whether or not it registers: see `GatewayRow`.
         username: trunk.username,
         password: trunk.password,
@@ -1146,6 +1156,23 @@ mod tests {
         assert_eq!(json["probe_listener"], "192.0.2.30:5068");
     }
 
+    /// The listener the group's calls leave from is the one its probes do, in every shape the bound address
+    /// takes (a specific address, a wildcard, IPv6): a call toward Teams, its ACK and its BYE must present the
+    /// SBC identity, not the phones' hop, which is siphon-sip's default TLS identity on a host-namespace deploy.
+    #[test]
+    fn every_teams_row_pins_its_calls_to_the_teams_listener_as_bound() {
+        for bound in ["192.0.2.30:5068", "0.0.0.0:5068", "[2001:db8::30]:5068"] {
+            let rows = teams_gateways(&teams_config(), Some(bound));
+            assert_eq!(rows.len(), 3, "{bound}");
+            for row in &rows {
+                assert_eq!(row.listener.as_deref(), Some(bound), "{bound}");
+                assert_eq!(row.listener, row.probe_listener, "{bound}");
+            }
+            let json = serde_json::to_value(&rows[0]).expect("a row serialises");
+            assert_eq!(json["listener"], bound);
+        }
+    }
+
     #[test]
     fn a_trunk_row_carries_no_probe_listener_at_all() {
         // Positive control: the same serialisation does write the field for a Teams row.
@@ -1166,6 +1193,7 @@ mod tests {
         });
         let json = serde_json::to_value(&trunk).expect("a row serialises");
         assert!(json.get("probe_listener").is_none(), "{json}");
+        assert!(json.get("listener").is_none(), "{json}");
     }
 
     /// A trunk over TLS gets no probe listener in any deployment, Teams or not, so siphon-sip's default TLS
@@ -1190,11 +1218,13 @@ mod tests {
         let tls = trunk(trunks::Transport::Tls);
         assert_eq!(tls["transport"], "tls");
         assert!(tls.get("probe_listener").is_none(), "{tls}");
+        assert!(tls.get("listener").is_none(), "{tls}");
         // Positive control: the Teams rows, served beside it, do name one.
         let teams =
             serde_json::to_value(&teams_gateways(&teams_config(), Some("192.0.2.30:5068"))[0])
                 .expect("a row serialises");
         assert_eq!(teams["probe_listener"], "192.0.2.30:5068");
+        assert_eq!(teams["listener"], "192.0.2.30:5068");
     }
 
     #[test]
