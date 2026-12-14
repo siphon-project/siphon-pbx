@@ -1,0 +1,36 @@
+# TEST ONLY (deploy/e2e/cluster.sh with SIPHON_PBX_E2E_TWO_ADDRESSES=1): each node on two addresses, the way a
+# deployment that signals node to node on an internal network and advertises a public address in SDP runs.
+#
+#   SIPHON_PBX_SIP_BIND / SIPHON_PBX_SIP_ADDRESS / SIPHON_PBX_CLUSTER_ADDRESS   the node's first address:
+#                                      siphon-sip's SIP listener, the address it advertises in Via and Contact, and
+#                                      the one the other node reaches it on.
+#   SIPHON_PBX_MEDIA_ADDRESS           its second address: the one siphon-rtp binds its relay on and advertises in
+#                                      every SDP it writes.
+#
+# The base stack cannot do this by itself: SIPHON_PBX_SIP_ADDRESS is one variable that is both siphon-sip's
+# advertised address and siphon-rtp's --advertise-ip, and the host layer binds the relay to SIPHON_PBX_SIP_BIND, so
+# an advertised address that is not the bound one receives nothing (loopback has no NAT to forward it).
+#
+# THIS RESTATES THE ENGINE'S COMMAND, and can drift from it. It is a copy of the siphon-rtp command in
+# docker-compose.host.yml (which restates docker-compose.telephony.yml's) with the two values changed that this
+# layer exists for: --relay-bind-ip and --advertise-ip. cluster.sh renders the command with and without this layer
+# and fails the run unless those are the ONLY two elements that differ, so a flag added to or removed from the
+# host layer's command makes the run refuse rather than run on flags the deployment no longer has.
+services:
+  siphon-rtp:
+    command: !override
+      - --control
+      - ${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:8081
+      - --control-secret-file
+      - /secrets/media_engine_secret
+      - --metrics-addr
+      - ${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:9091
+      - --relay-bind-ip
+      - ${SIPHON_PBX_MEDIA_ADDRESS:?set SIPHON_PBX_MEDIA_ADDRESS to the address the engine relays media on}
+      - --advertise-ip
+      - ${SIPHON_PBX_MEDIA_ADDRESS}
+      - --port-min
+      - ${SIPHON_PBX_MEDIA_PORT_MIN:-30000}
+      - --port-max
+      - ${SIPHON_PBX_MEDIA_PORT_MAX:-30999}
+      - --ice-full

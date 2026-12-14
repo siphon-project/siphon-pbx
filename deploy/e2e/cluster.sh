@@ -225,6 +225,9 @@ case "$only" in
     exit 1
     ;;
 esac
+# SIPHON_PBX_E2E_TWO_ADDRESSES=1 gives each node a second address (.2 of its /24) for SDP and media: the engine
+# relays and advertises it, while SIP, the cluster hop and siphon-sip's advertised address stay on the first.
+two_addresses="${SIPHON_PBX_E2E_TWO_ADDRESSES:-}"
 # The Valkey both nodes keep their registrar in, at an address of its own in the first /24 (the carriers are
 # .3 and the stub bot .4), on a port clear of every port a stack binds.
 valkey_image="valkey/valkey:8.0.12-alpine@sha256:19f0b3d350f5e6de618086d79ecdc9c474ab159bebb16ed95a92e4211562fee5"
@@ -251,7 +254,7 @@ if [ "$registrar_mode" = valkey ]; then
 fi
 
 # The environment one stack is rendered with: every bind from its own address, and its own node id.
-# stack_environment <address> <node id> <media window start>
+# stack_environment <address> <node id> <media window start> [media address]
 stack_environment() {
   printf '%s\n' \
     "SIPHON_PBX_SIP_BIND=$1" \
@@ -262,6 +265,9 @@ stack_environment() {
     "SIPHON_PBX_NODE_ID=$2" \
     "SIPHON_PBX_MEDIA_PORT_MIN=$3" \
     "SIPHON_PBX_MEDIA_PORT_MAX=$(($3 + 15))"
+  if [ -n "${4:-}" ]; then
+    printf '%s\n' "SIPHON_PBX_MEDIA_ADDRESS=$4"
+  fi
   if [ "$registrar_mode" = valkey ]; then
     printf '%s\n' \
       "SIPHON_PBX_REDIS_URL=rediss://$valkey_address:$valkey_port/0" \
@@ -271,10 +277,39 @@ stack_environment() {
   fi
 }
 media_base=$((30000 + $(cksum <<<"$project" | cut -d' ' -f1) % 160 * 16))
-mapfile -t first_environment < <(stack_environment "$first_address" "$first_node" "$media_base")
+# The address each node's engine relays and advertises media on: its own address, or with two addresses its second.
+first_media_address="$first_address"
+second_media_address="$second_address"
+if [ -n "$two_addresses" ]; then
+  first_media_address="$first_prefix.2"
+  second_media_address="$second_prefix.2"
+fi
+mapfile -t first_environment < <(stack_environment "$first_address" "$first_node" "$media_base" \
+  "$([ -n "$two_addresses" ] && printf '%s' "$first_media_address")")
 # Windows of their own: two nodes on one window hand out the same port numbers on their own addresses, which makes
 # a port seen in a capture ambiguous (a node's port and the other's read as one) and hides which engine it is on.
-mapfile -t second_environment < <(stack_environment "$second_address" "$second_node" "$((media_base + 32))")
+mapfile -t second_environment < <(stack_environment "$second_address" "$second_node" "$((media_base + 32))" \
+  "$([ -n "$two_addresses" ] && printf '%s' "$second_media_address")")
+if [ -n "$two_addresses" ]; then
+  # The engine's command, with and without the layer that restates it: only the two addresses may differ.
+  engine_command() {
+    env "${first_environment[@]}" docker compose --project-name "$project" "${layers[@]}" config --format json |
+      jq -c '.services["siphon-rtp"].command'
+  }
+  command_before="$(engine_command)"
+  layers+=(-f "$here/docker-compose.two-addresses.yml")
+  command_after="$(engine_command)"
+  jq -en --argjson before "$command_before" --argjson after "$command_after" '
+    ($before | length) == ($after | length)
+    and ([range(0; $before | length) | select($before[.] != $after[.])] as $changed
+      | ($changed | length) == 2 and all($changed[]; . > 0 and ($before[. - 1] | IN("--relay-bind-ip", "--advertise-ip"))))
+  ' >/dev/null || {
+    printf 'before: %s\nafter:  %s\n' "$command_before" "$command_after" >&2
+    fail "the two-address layer's copy of the engine's command differs from the stack's by more than the two addresses; it has drifted"
+  }
+  printf 'each node on two addresses: SIP on %s and %s, media on %s and %s\n' \
+    "$first_address" "$second_address" "$first_media_address" "$second_media_address"
+fi
 
 env "${first_environment[@]}" python3 "$here/image_override.py" --run "$project" \
   --out "$work/image.yml" -- --project-name "$project" "${layers[@]}" || exit 1
@@ -1919,8 +1954,8 @@ w_first_session=""
 for _ in $(seq 60); do
   w_second_legs="$(engine_log second | tail -n +"$((w_second_engine_before + 1))")"
   w_first_legs="$(engine_log first | tail -n +"$((w_first_engine_before + 1))")"
-  w_second_session="$(engine_session "$w_second_legs" "$(escaped "$w_caller_address"):$w_caller_media_port" "$(escaped "$first_address"):")"
-  w_first_session="$(engine_session "$w_first_legs" "$(escaped "$carrier_address"):$w_carrier_media_port" "$(escaped "$second_address"):")"
+  w_second_session="$(engine_session "$w_second_legs" "$(escaped "$w_caller_address"):$w_caller_media_port" "$(escaped "$first_media_address"):")"
+  w_first_session="$(engine_session "$w_first_legs" "$(escaped "$carrier_address"):$w_carrier_media_port" "$(escaped "$second_media_address"):")"
   [ -n "$w_second_session" ] && [ -n "$w_first_session" ] && break
   sleep 1
 done
@@ -1983,7 +2018,7 @@ fi
 if [[ "$w_hop_answer_port" =~ ^[0-9]+$ && -n "$w_reoffer_time" ]]; then
   # The consult's old endpoint, still sending toward the owner after the owner was re-offered: the bot's and the
   # destination's audio of the consult, up to the moment that endpoint is deleted.
-  w_old_endpoint_times="$(w_tshark -Y "udp && ip.src == $second_address && ip.dst == $first_address && udp.srcport == $w_hop_answer_port && frame.time_epoch > $w_reoffer_time" \
+  w_old_endpoint_times="$(w_tshark -Y "udp && ip.src == $second_media_address && ip.dst == $first_media_address && udp.srcport == $w_hop_answer_port && frame.time_epoch > $w_reoffer_time" \
     -T fields -e frame.time_epoch)"
   w_old_endpoint_rtp="$(grep -c . <<<"$w_old_endpoint_times" || true)"
   w_old_endpoint_last="$(tail -n 1 <<<"$w_old_endpoint_times")"
@@ -2037,6 +2072,13 @@ printf '%s\n' "$w_report"
   -T fields -e sdp.media)" ] ||
   w_fail "the owner hop's 200 carries no SDP either, so the capture cannot tell a delayed offer from a missing body"
 
+# 1a. With two addresses per node, the SDP the caller's node writes names the MEDIA address while its SIP is
+# signalled from the other: the shape this variant exists to give.
+if [ -n "$two_addresses" ]; then
+  [ "$(w_tshark -Y "sip.Method == \"ACK\" && ip.src == $second_address && ip.dst == $first_address && sip.Call-ID == \"$w_hop_call_id\" && sdp" \
+    -T fields -e sdp.connection_info | awk 'NR == 1 { print $3 }')" = "$second_media_address" ] ||
+    w_fail "the caller's node does not name its media address $second_media_address in the SDP of the hop's ACK, though it signals from $second_address"
+fi
 # 1b. The caller's node moved the consult's hop endpoint at the bridge, as the customer's did: the port it
 # re-offers the owner from is not the one it answered the owner with, and the consult's old endpoint went on
 # sending toward the owner for a while after the re-offer (at least 10 packets, 200 ms of 20 ms audio): the
