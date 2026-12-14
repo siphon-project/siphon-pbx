@@ -5415,6 +5415,27 @@ async fn a_phone_on_another_node_is_rung_with_a_hop_that_node_accepts_only_from_
             .expect("verdict"),
         HopVerdict::Ring {
             aor: "sip:202@office.test:5061".to_owned(),
+            tenant: Some(tenant.clone()),
+            from: node_a.clone(),
+            contact_host: Some("198.51.100.3".to_owned()),
+        }
+    );
+    // The control: an address in a domain no organisation has is still a ring, naming no organisation.
+    let elsewhere = siphon_pbx_core::cluster_hop::mint_extension(
+        &HopKey::derive(&MasterKey::new([5; 32])),
+        &node_a,
+        "sip:202@elsewhere.test",
+        now().as_second(),
+    )
+    .expect("minted");
+    assert_eq!(
+        resolver_b
+            .classify_hop(&elsewhere, from_a, now())
+            .await
+            .expect("verdict"),
+        HopVerdict::Ring {
+            aor: "sip:202@elsewhere.test".to_owned(),
+            tenant: None,
             from: node_a.clone(),
             contact_host: Some("198.51.100.3".to_owned()),
         }

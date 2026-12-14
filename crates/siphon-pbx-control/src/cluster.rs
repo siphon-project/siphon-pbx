@@ -74,12 +74,13 @@ pub async fn serve(
         }
         verdict = services.resolver.classify_hop(header, source, services.clock.now()) => verdict,
     };
-    let (aor, from, contact_host) = match verdict {
+    let (aor, tenant, from, contact_host) = match verdict {
         Ok(HopVerdict::Ring {
             aor,
+            tenant,
             from,
             contact_host,
-        }) => (aor, from, contact_host),
+        }) => (aor, tenant, from, contact_host),
         Ok(HopVerdict::CallOut(placing)) => {
             return call_out(*placing, handover, control, mailbox, services).await;
         }
@@ -111,6 +112,14 @@ pub async fn serve(
             return reject(control, sip_call_id, 500, Ending::ClusterHop).await;
         }
     };
+    if tenant.is_none() {
+        tracing::warn!(
+            sip_call_id,
+            aor,
+            "no organisation has the domain of the address another node's hop rings; the phone is rung and its \
+             leg is not claimed, so the organisation will not see that leg's SIP"
+        );
+    }
     tracing::info!(sip_call_id, %from, aor, "ringing a phone registered here for another node's call");
     if let Some(host) = contact_host {
         control.caller_reaches_us_at(host);
@@ -151,7 +160,15 @@ pub async fn serve(
         }
     }
     let extension = siphon_pbx_core::registrations::parse_aor(&aor).map(|(number, _)| number);
-    follow(sip_call_id, extension, None, control, mailbox, services).await
+    follow(
+        sip_call_id,
+        extension,
+        tenant.as_ref(),
+        control,
+        mailbox,
+        services,
+    )
+    .await
 }
 
 /// Place the one leg a trunk hop asks for, through this node's own siphon-sip, and relay its outcome.
@@ -246,9 +263,9 @@ async fn call_out(
 /// Follow the one dial a hop placed to its end, relaying its outcome as the hop's final response and
 /// keeping its legs on the calling node's record. `extension` is the phone's, for a ring.
 ///
-/// `claim_for` is the organisation a call out names: each leg it places is claimed for it as it is created,
-/// so the organisation reads the carrier exchange next to the call that asked for it (a claim only reaches
-/// back a minute). A ring hop names no organisation here and claims nothing.
+/// `claim_for` is the organisation the hop's call belongs to (named by a call out, read from the address a
+/// ring rings): each leg placed is claimed for it as it is created, so the organisation reads that exchange
+/// next to the call that asked for it (a claim only reaches back a minute). `None` claims nothing.
 async fn follow(
     sip_call_id: &str,
     extension: Option<String>,

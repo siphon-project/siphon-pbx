@@ -274,6 +274,11 @@ pub enum HopVerdict {
     /// A live member asked this node to ring the phones registered here at `aor`.
     Ring {
         aor: String,
+        /// The organisation whose SIP domain the address-of-record is in, read here: the hop header does not
+        /// carry it, and a header with another field would be refused by a node of an older release during a
+        /// rolling upgrade. `None` when no organisation has that domain; the phone is rung all the same, and
+        /// its leg is not claimed.
+        tenant: Option<TenantId>,
         from: siphon_pbx_core::instances::NodeId,
         /// This node's cluster address, which every Contact the calling node is shown names. `None` when
         /// this node has none configured, and then siphon-sip's advertised address is shown.
@@ -962,6 +967,15 @@ impl DatabaseResolver {
             Err(siphon_pbx_core::Error::NotFound(_)) => Ok(None),
             Err(error) => Err(error),
         }
+    }
+
+    /// The organisation whose SIP domain `aor` is in, for claiming the leg a ring hop makes. `None` for an
+    /// address no organisation has the domain of.
+    async fn tenant_of_address(&self, aor: &str) -> siphon_pbx_core::Result<Option<TenantId>> {
+        let Some((_, domain)) = siphon_pbx_core::registrations::parse_aor(aor) else {
+            return Ok(None);
+        };
+        tenants::with_sip_domain(&self.database, &domain).await
     }
 
     /// What a verified trunk hop from `from` asks of this node: the call out it names, when this node owns
@@ -2099,6 +2113,7 @@ impl FlowResolver for DatabaseResolver {
             }
             match hop.kind {
                 siphon_pbx_core::cluster_hop::HopKind::Extension { aor } => Ok(HopVerdict::Ring {
+                    tenant: self.tenant_of_address(&aor).await?,
                     aor,
                     from: hop.from,
                     contact_host: self.cluster.address.map(|address| address.to_string()),

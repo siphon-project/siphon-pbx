@@ -25101,13 +25101,88 @@ pub(crate) mod tests {
     }
 
     fn a_valid_hop() -> FakeResolver {
+        a_hop_for(Some(TenantId::new(ORGANISATION)))
+    }
+
+    /// A ring hop whose address-of-record belongs to `tenant`, or to no organisation this node can name.
+    fn a_hop_for(tenant: Option<TenantId>) -> FakeResolver {
         let mut resolver = FakeResolver::new(Lookup::Live(ring_flow()));
         resolver.hop = Some(crate::resolve::HopVerdict::Ring {
             aor: HOP_AOR.to_owned(),
+            tenant,
             from: siphon_pbx_core::instances::NodeId::parse("node-a").expect("node"),
             contact_host: Some("198.51.100.2".to_owned()),
         });
         resolver
+    }
+
+    /// The phone another node's flow call rings is the organisation's own traffic: its leg is claimed for the
+    /// organisation as the leg is created. A peer on an older release names none, and its call still rings
+    /// (the positive control) and claims nothing, rather than being refused.
+    #[tokio::test]
+    async fn a_ring_hop_claims_the_phone_leg_for_the_organisation_that_owns_the_address() {
+        let leg = |ended| {
+            CallInput::Branch(crate::legs::Branch {
+                leg_id: "leg-1".to_owned(),
+                sip_call_id: "b-leg@example.invalid".to_owned(),
+                target: "sip:202@192.0.2.60:5061;transport=tls".to_owned(),
+                aor: Some(HOP_AOR.to_owned()),
+                ended,
+            })
+        };
+        let answered = || {
+            leg(Some(crate::legs::BranchEnd {
+                outcome: LegOutcome::Answered,
+                code: Some(200),
+                reason: None,
+            }))
+        };
+        let named = run_call_with(
+            a_hop_for(Some(TenantId::new(ORGANISATION))),
+            hop_handover(),
+            Plan {
+                ring: Some(RingResult::Answered),
+                branches: vec![leg(None), answered()],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let claimed: Vec<(TenantId, String)> = named
+            .claims
+            .iter()
+            .map(|(tenant, call_id, _)| (tenant.clone(), call_id.clone()))
+            .collect();
+        assert_eq!(
+            claimed,
+            vec![(
+                TenantId::new(ORGANISATION),
+                "b-leg@example.invalid".to_owned()
+            )],
+            "the ring leg is claimed once, for the organisation that owns the address"
+        );
+        let unnamed = run_call_with(
+            a_hop_for(None),
+            hop_handover(),
+            Plan {
+                ring: Some(RingResult::Answered),
+                branches: vec![leg(None), answered()],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(unnamed.claims.is_empty(), "{:?}", unnamed.claims);
+        assert!(
+            unnamed
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::Dial(..))),
+            "a hop that names no organisation is still rung: {:?}",
+            unnamed.verbs
+        );
+        assert_eq!(unnamed.summary.final_code, Some(200));
+        assert_eq!(unnamed.hop_legs.len(), 1, "and its leg is still kept");
     }
 
     fn a_phone_on_another_node() -> RingTarget {
