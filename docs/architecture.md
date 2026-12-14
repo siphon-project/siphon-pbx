@@ -815,7 +815,9 @@ can belong to a Teams user, and calls go both ways. Transfers through Teams do n
   Microsoft's chain ends at when it is deployed, and be updated if Microsoft moves to another. Unset, the
   connection is encrypted and not authenticated, as before, and siphon-pbx says so once at start.
 - **Known limits.**
-  - Transfers: a REFER from a Teams leg is declined `603` at once.
+  - Transfers: a REFER from a Teams leg is declined `603` at once. A desk phone's blind transfer to a
+    Teams-bound extension is declined at once too: the transfer rings the extension's registrar address,
+    where it has no contact.
   - Pickup from Teams: a Teams user may dial the organisation's feature codes, but a Pick up block reached
     from a call that came in from Teams takes its `failed` port and asks no ringing call, for the same
     reason a transfer is declined. The other way works: a call ringing a Teams-bound extension is in the

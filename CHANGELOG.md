@@ -12,6 +12,7 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 - Queue ownership across nodes (#560): the FIFO order and the announced positions of callers on different nodes stay per node.
 - A bot transfer into a queue with breakout (#552).
+- A desk phone's blind transfer to an extension bound to a Teams user (#571): declined at once, as before.
 
 ### Changed
 
@@ -89,7 +90,7 @@ All notable changes to siphon-pbx are documented here. The format follows
 - **Calls toward Teams, with their ACK and BYE, leave from the Teams listener on a host-namespace deploy.** The
   phones' TLS hop there binds a port of its own and advertises the public address on 5061, which makes it
   siphon-sip's default TLS identity, so a B-leg dialled to Microsoft (a queue's offer, a ring group, a forward, a
-  transfer, a call placed through the API) could present the Contact and Via of the phones, which Microsoft
+  call placed through the API) could present the Contact and Via of the phones, which Microsoft
   refuses. The Teams gateway rows now carry `listener`, the Teams listener as bound (the value of
   `probe_listener`), which pins every call of the group, and the ACK and BYE of its dialogs, to it. The Teams
   end-to-end now runs with the hop on a port of its own and checks the Via, Contact and certificate of every

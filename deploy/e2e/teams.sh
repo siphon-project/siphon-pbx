@@ -43,7 +43,7 @@
 #                                  advertising another address), every request toward Microsoft's proxy for a
 #                                  call (INVITE, ACK and BYE) has a top Via under the SBC's domain, a Contact
 #                                  on the Teams port and a connection with the SBC certificate: for a direct
-#                                  dial, a queue's offer, a ring group, a forward, a transfer and a call
+#                                  dial, a queue's offer, a ring group, a forward and a call
 #                                  placed through the API, each to a Teams user (teams_fake.identity_fault)
 #   an unknown derived trunk     404
 #   an unbound Teams number      404, and the carrier sees nothing (the positive control is the call out)
@@ -867,74 +867,6 @@ record="$(call_record "teams-forward-$run@example.invalid")"
 jq -e --arg flow "$forward_flow" '.flow_id == $flow' <<<"$record" >/dev/null ||
   fail "the forwarded call was kept as $record"
 assert_identity "a call forwarded to a Teams user" "$forward_mark"
-
-step "a call transferred to a Teams user rings Microsoft as the SBC, ACK and BYE included"
-# Three parties, as telephony.sh's transfer step: a carrier caller that stays, a registered phone that
-# answers and REFERs, and the Teams user the REFER names, rung by the transfer itself.
-sipp_network() { in_the_stack; }
-phone_passed() { # <container> <what the phone was there to check>
-  local status
-  status="$(timeout 60 docker wait "$1" 2>/dev/null || echo "did not finish")"
-  if [ "$status" != 0 ]; then
-    docker logs "$1" 2>&1 | tail -n 40 >&2 || true
-    docker rm --force "$1" >/dev/null 2>&1 || true
-    fail "a rung phone failed its own checks (exit: $status): $2"
-  fi
-}
-transfer_from="$(api_call GET /extensions |
-  jq -r '[.[].number | select(test("^[0-9]+$")) | tonumber] | if length == 0 then empty else max + 1 end')"
-[ -n "$transfer_from" ] || fail "no numeric extension to derive the transferring phone's from"
-api_call POST /extensions "$(jq -cn --arg number "$transfer_from" \
-  '{number: $number, name: ("Transfer " + $number), voicemail: false}')" >/dev/null
-transfer_password="$(api_call POST "/extensions/$transfer_from/credential" | jq -r .password)"
-cp "$here/register_uac.xml" "$work/scenarios/register_uac.xml"
-printf 'SEQUENTIAL\n%s;%s;r%s\n' office.test "$transfer_from" "$(date +%s%N)" >"$work/scenarios/register.csv"
-mkdir "$work/register-trace"
-chmod 777 "$work/register-trace"
-docker run --rm $(in_the_stack) --volume "$work/scenarios:/scenarios:ro" \
-  --volume "$work/register-trace:/trace" --workdir /trace "$sipp_image" \
-  -sf /scenarios/register_uac.xml -inf /scenarios/register.csv -au "$transfer_from" -ap "$transfer_password" \
-  -m 1 -timeout 30s -i "$stack_address" -p 5100 "$stack_address:5060" \
-  -trace_msg -message_file /trace/messages.log >"$work/sipp-register-$transfer_from.log" 2>&1 || {
-  cat "$work/register-trace/messages.log" >>"$work/sipp-register-$transfer_from.log" 2>/dev/null || true
-  tail -n 40 "$work/sipp-register-$transfer_from.log" >&2
-  fail "the transferring phone did not register"
-}
-transfer_flow="$(publish_flow "$(jq -cn --arg extension "$transfer_from" '{
-  name: "Transfer line to Teams",
-  nodes: [
-    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550153"]}},
-    {id: "desk", position: {x: 200, y: 0}, block: {type: "ring_extension",
-      extension: $extension, timeout_secs: 30}},
-    {id: "bye", position: {x: 400, y: 0}, block: {type: "hang_up"}}
-  ],
-  edges: [
-    {from: "inbound", port: "next", to: "desk"},
-    {from: "desk", port: "no_answer", to: "bye"},
-    {from: "desk", port: "busy", to: "bye"},
-    {from: "desk", port: "unavailable", to: "bye"}
-  ]}')")"
-cp "$here/invite_transferred_uac.xml" "$work/scenarios/invite_transferred_uac.xml"
-sed -e "s#REFER_TARGET#sip:201@office.test#" -e 's#EXPECTED_SIPFRAG#SIP/2\\.0 200#' \
-  "$here/phone_transfers_uas.xml" >"$work/scenarios/phone_transfers_to_teams_uas.xml"
-transferor_container="$(docker run --detach $(in_the_stack) \
-  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
-  -sf /scenarios/phone_transfers_to_teams_uas.xml \
-  -i "$stack_address" -p 5100 -mi "$stack_address" -mp 6170 -m 1 -timeout 180s)"
-transfer_mark="$(identity_mark)"
-transfer_call="teams-transfer-$run@example.invalid"
-docker run --rm $(in_the_stack) --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
-  -sf /scenarios/invite_transferred_uac.xml -i "$stack_address" -p 5102 -mi "$stack_address" -mp 6178 \
-  -s +15550153 -cid_str "$transfer_call" -m 1 -timeout 180s -timeout_error "$stack_address:5060" \
-  >"$work/sipp-$transfer_call.log" 2>&1 || {
-  tail -n 40 "$work/sipp-$transfer_call.log" >&2
-  docker logs "$transferor_container" 2>&1 | tail -n 40 >&2
-  docker rm --force "$transferor_container" >/dev/null 2>&1 || true
-  fail "the party that stays on a call transferred to a Teams user was not moved onto the Teams user"
-}
-phone_passed "$transferor_container" "the phone that transferred its call to a Teams user"
-docker rm --force "$transferor_container" >/dev/null 2>&1 || true
-assert_identity "a call transferred to a Teams user" "$transfer_mark"
 
 step "a call placed through the API reaches a Teams user as the SBC, ACK and BYE included"
 # The extension takes the placed call: it is rung first and the number once it answers. A Teams-bound
