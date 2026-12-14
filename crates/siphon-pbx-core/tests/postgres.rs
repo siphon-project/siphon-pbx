@@ -1841,7 +1841,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
             108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
             125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141,
-            142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
+            142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
         ]
     );
     drop(connection);
@@ -3915,6 +3915,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123,
                 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
                 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
+                156,
             ]
         );
     }
@@ -38681,6 +38682,11 @@ mod identity_provider_sign_in {
         }
 
         async fn begin_on(&self, host: &Hostname, return_path: &str) -> Start {
+            self.begin_under("", host, return_path).await
+        }
+
+        /// As [`Self::begin_on`], with the console served under `prefix`.
+        async fn begin_under(&self, prefix: &str, host: &Hostname, return_path: &str) -> Start {
             identity_providers::start(
                 &self.test.database,
                 &self.runtime,
@@ -38688,6 +38694,7 @@ mod identity_provider_sign_in {
                 &self.address,
                 &self.tenant,
                 host,
+                prefix,
                 return_path,
                 real_now(),
             )
@@ -40049,6 +40056,7 @@ mod identity_provider_sign_in {
             &address,
             &tenant,
             &host,
+            "",
             "/",
             real_now(),
         )
@@ -40080,6 +40088,43 @@ mod identity_provider_sign_in {
         assert!(sent[0].header("authorization").is_none());
         assert!(String::from_utf8_lossy(&sent[0].body).contains("client_id=pbx-client"));
         test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_under_a_prefix_exchanges_its_code_with_the_prefixed_redirect_uri() {
+        let f = federation(Signer::elliptic_curve()).await;
+        f.save(SignInMethods::ALL, true).await;
+        for (prefix, expected) in [
+            ("", "http://office.test/api/v1/session/oidc/callback"),
+            (
+                "/pbx",
+                "http://office.test/pbx/api/v1/session/oidc/callback",
+            ),
+        ] {
+            let Start::Redirect(url) = f.begin_under(prefix, &f.host, "/").await else {
+                panic!("the sign-in did not start under {prefix:?}");
+            };
+            let authorization = Authorization::from_location(&url);
+            assert_eq!(authorization.redirect_uri, expected);
+            let claims = f
+                .double
+                .claims(&authorization, "prefixed-1", "prefixed@example.com");
+            let code = f.double.grant_signed(&authorization, &f.signer, &claims);
+            // The provider refuses a token request whose redirect URI is not the authorization request's,
+            // so a signed-in person is the proof the callback repeated it, prefix and all.
+            let finished = f
+                .finish_on(&f.host, &authorization, Some(code), None, real_now())
+                .await;
+            assert!(
+                matches!(finished, Finished::Done { .. }),
+                "{prefix:?}: {finished:?}"
+            );
+            let sent = f.double.token_requests();
+            let body = String::from_utf8_lossy(&sent[sent.len() - 1].body).into_owned();
+            let encoded = expected.replace(':', "%3A").replace('/', "%2F");
+            assert!(body.contains(&format!("redirect_uri={encoded}")), "{body}");
+        }
+        f.test.finish().await.expect("cleanup");
     }
 
     #[tokio::test]
@@ -40445,6 +40490,7 @@ mod identity_provider_sign_in {
                 Some(&self.key),
                 &self.address,
                 &self.host,
+                "",
                 user,
                 real_now(),
             )
@@ -43215,6 +43261,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
             105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
             122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138,
             139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
+            156,
         ]
     );
     drop(connection);
@@ -43617,7 +43664,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
         vec![
             106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
             123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
-            140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155
+            140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156
         ]
     );
     assert_eq!(report.schema_version, latest_version());

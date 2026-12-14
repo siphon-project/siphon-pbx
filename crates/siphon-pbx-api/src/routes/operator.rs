@@ -31,6 +31,7 @@ use siphon_pbx_flow::numbers::NumberPlan;
 use siphon_pbx_flow::schedule::ZoneName;
 
 use crate::error::{ApiError, ApiResult};
+use crate::forwarded_prefix::LinkPrefix;
 use crate::routes::second_factor;
 use crate::routes::system::{DiallingPlanState, LocaleChoice};
 use crate::session::{
@@ -313,6 +314,7 @@ pub struct CreatedOrganisation {
 /// named one.
 async fn provisioned(
     state: &AppState,
+    prefix: &str,
     operator: &SessionOperator,
     provision: &tenants::Provision,
 ) -> ApiResult<Response> {
@@ -339,7 +341,7 @@ async fn provisioned(
             }
             tracing::info!(organisation = %tenant, operator = %operator.operator_id, invited = invite.is_some(), "organisation created");
             let invitation = match invite {
-                Some(issued) => Some(invitation(state, operator, &tenant, issued).await?),
+                Some(issued) => Some(invitation(state, prefix, operator, &tenant, issued).await?),
                 None => None,
             };
             Ok((
@@ -361,10 +363,11 @@ async fn provisioned(
 pub async fn create(
     State(state): State<AppState>,
     CurrentOperator(operator): CurrentOperator,
+    LinkPrefix(prefix): LinkPrefix,
     ApiJson(body): ApiJson<NewOrganisation>,
 ) -> ApiResult<Response> {
     let provision = body.provision(None)?;
-    provisioned(&state, &operator, &provision).await
+    provisioned(&state, &prefix, &operator, &provision).await
 }
 
 /// Create the organisation with this external reference unless one already has it: 201 and the new
@@ -374,11 +377,12 @@ pub async fn create(
 pub async fn provision_by_reference(
     State(state): State<AppState>,
     CurrentOperator(operator): CurrentOperator,
+    LinkPrefix(prefix): LinkPrefix,
     Path(external_ref): Path<String>,
     ApiJson(body): ApiJson<NewOrganisation>,
 ) -> ApiResult<Response> {
     let provision = body.provision(Some(external_ref))?;
-    provisioned(&state, &operator, &provision).await
+    provisioned(&state, &prefix, &operator, &provision).await
 }
 
 /// The dialling conventions of each country in the built-in table, by name: what the create form starts a
@@ -781,6 +785,7 @@ async fn email_invite(
 pub async fn invite(
     State(state): State<AppState>,
     CurrentOperator(operator): CurrentOperator,
+    LinkPrefix(prefix): LinkPrefix,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<OrganisationInvite>,
 ) -> ApiResult<impl IntoResponse> {
@@ -797,7 +802,7 @@ pub async fn invite(
     Ok((
         StatusCode::CREATED,
         [(CACHE_CONTROL, HeaderValue::from_static("no-store"))],
-        Json(invitation(&state, &operator, &tenant, issued).await?),
+        Json(invitation(&state, &prefix, &operator, &tenant, issued).await?),
     ))
 }
 
@@ -805,6 +810,7 @@ pub async fn invite(
 /// with the operator address's scheme and port, and whether it was emailed. Never logged.
 async fn invitation(
     state: &AppState,
+    prefix: &str,
     operator: &SessionOperator,
     tenant: &TenantId,
     issued: invites::IssuedInvite,
@@ -819,9 +825,10 @@ async fn invitation(
                     .to_owned(),
             )
         })?;
-    let link = state
-        .public_address
-        .link(&hostname, &format!("/setup?invite={}", issued.token));
+    let link = state.public_address.link(
+        &hostname,
+        &format!("{prefix}/setup?invite={}", issued.token),
+    );
     let emailed = email_invite(
         state,
         operator,
@@ -855,13 +862,14 @@ pub async fn operators(
 pub async fn invite_operator(
     State(state): State<AppState>,
     CurrentOperator(operator): CurrentOperator,
+    LinkPrefix(prefix): LinkPrefix,
     ApiJson(body): ApiJson<InviteRequest>,
 ) -> ApiResult<impl IntoResponse> {
     let issued = operators::invite(&state.database, &operator, &body.email).await?;
     tracing::info!(operator = %operator.operator_id, "operator invite issued");
     let link = state.public_address.link(
         state.public_address.host(),
-        &format!("/join?invite={}", issued.token),
+        &format!("{prefix}/join?invite={}", issued.token),
     );
     let emailed = email_invite(&state, &operator, &issued, Invited::Operate, &link).await;
     Ok((
@@ -955,6 +963,7 @@ pub struct ViewLink {
 pub async fn view(
     State(state): State<AppState>,
     CurrentOperator(operator): CurrentOperator,
+    LinkPrefix(prefix): LinkPrefix,
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult<impl IntoResponse> {
@@ -979,7 +988,7 @@ pub async fn view(
     );
     let link = state
         .public_address
-        .link(&hostname, &format!("/view?token={}", issued.token));
+        .link(&hostname, &format!("{prefix}/view?token={}", issued.token));
     Ok((
         StatusCode::CREATED,
         [(CACHE_CONTROL, HeaderValue::from_static("no-store"))],

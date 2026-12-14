@@ -25,6 +25,7 @@ use siphon_pbx_flow::ids::ExtensionId;
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
+use crate::forwarded_prefix::LinkPrefix;
 use crate::section;
 use crate::session::HandlingASecret;
 use crate::site::{RequestHost, TenantSite};
@@ -52,13 +53,15 @@ pub async fn issue(
     State(state): State<AppState>,
     HandlingASecret(user, _): HandlingASecret<section::Extensions>,
     RequestHost(host): RequestHost,
+    LinkPrefix(prefix): LinkPrefix,
     Path(number): Path<String>,
 ) -> ApiResult<Json<IssuedLink>> {
     let number = ExtensionId::from(number);
     let link = provisioning::issue(&state.database, &user, &user.tenant_id, &number).await?;
-    let url = state
-        .public_address
-        .link(&host, &format!("{PROVISIONING_PATH}/{}", link.token));
+    let url = state.public_address.link(
+        &host,
+        &format!("{prefix}{PROVISIONING_PATH}/{}", link.token),
+    );
     Ok(Json(IssuedLink {
         linphone_url: format!("{LINPHONE_SCHEME}{url}"),
         expires_at: link.expires_at,

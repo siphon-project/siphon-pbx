@@ -16,6 +16,7 @@ use siphon_pbx_flow::ids::LanguageTag;
 
 use crate::AppState;
 use crate::error::ApiResult;
+use crate::forwarded_prefix::LinkPrefix;
 use crate::routes::system::signed_in;
 use crate::section;
 use crate::session::{Acting, ApiJson, Destroying, HandlingASecret};
@@ -64,6 +65,7 @@ pub struct Invitation {
 pub async fn invite(
     State(state): State<AppState>,
     HandlingASecret(user, _): HandlingASecret<section::AdminOnly>,
+    LinkPrefix(prefix): LinkPrefix,
     ApiJson(body): ApiJson<InviteRequest>,
 ) -> ApiResult<impl IntoResponse> {
     let tenant = &user.tenant_id;
@@ -85,7 +87,7 @@ pub async fn invite(
     tracing::info!(organisation = %tenant, user = %user.user_id, role = issued.role.as_str(), "user invite issued");
     let link = state
         .public_address
-        .link(&hostname, &format!("/join?invite={}", issued.token));
+        .link(&hostname, &format!("{prefix}/join?invite={}", issued.token));
     let emailed = invite_email::send(
         &state.database,
         state.master_key.as_deref(),

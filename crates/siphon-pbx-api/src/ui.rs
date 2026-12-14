@@ -405,6 +405,11 @@ fn index(template: &[u8], brand: Option<&Brand>, prefix: Option<&str>) -> Respon
         page,
     )
         .into_response();
+    // The same path is a different page under a prefix, so a cache must not hand one to the other.
+    response.headers_mut().append(
+        header::VARY,
+        HeaderValue::from_static(crate::forwarded_prefix::HEADER),
+    );
     if prefix.is_some() {
         // The policy's `base-uri` must let this page name its base; see `ResponseHeaders`.
         response.extensions_mut().insert(NamesBase);

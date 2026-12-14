@@ -215,6 +215,17 @@ its routes under that base, and a `Location` the server sends for one of its own
 is not a plain path (it must start with `/`, with no `//`, `..`, `?`, `#`, `\`, `%`, space or control character, at
 most 256 bytes, once) is answered 400 `forwarded_prefix_invalid`. Absent, the interface is served at `/` as always.
 
+Under a prefix the absolute URLs the server writes carry it too, so the proxy routes them back: the identity-provider
+redirect URI (`https://pbx.example.test/pbx/api/v1/session/oidc/callback`, which is what the operator registers at the
+provider, and what the identity-provider page lists when it is read through the proxy), the invite, join and view links
+an administrator or operator issues, and the phone provisioning link and its `linphone_url`. A sign-in keeps the prefix
+it started with, since the provider requires the token request to repeat the redirect URI exactly. (While a trusted proxy signs people in, the console's own identity-provider sign-in is refused as `signed_in_by_proxy`, so the registered URI matters for a deployment that signs in at the provider as well as behind the proxy; the page still lists it prefixed.) What is written
+with no request in hand cannot know the prefix and stays at the root: the link in a voicemail email, and the setup link
+logged at the first start. The public address takes no path, so add the prefix by hand to such a link.
+
+One limitation: the console's session cookie is `__Host-` prefixed with `Path=/`, so two siphon-pbx consoles under
+different prefixes on the same host share one cookie slot, and signing in to one replaces the other's session.
+
 ### `SIPHON_PBX_TRUSTED_PROXY_SECRET_FILE`
 The file holding the secret the trusted reverse proxy sends in `X-Siphon-Pbx-Proxy-Secret` (YAML:
 `trusted_proxy_secret_file`), at least 32 characters, read at start. Set together with

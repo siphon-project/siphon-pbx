@@ -43726,6 +43726,21 @@ async fn through_proxy(
     who: &Proxied<'_>,
     body: Option<Value>,
 ) -> Reply {
+    through_proxy_under(app, None, method, path, peer, secret, who, body).await
+}
+
+/// As [`through_proxy`], with the `X-Forwarded-Prefix` the proxy names, when it names one.
+#[allow(clippy::too_many_arguments)]
+async fn through_proxy_under(
+    app: &mut App,
+    prefix: Option<&str>,
+    method: &str,
+    path: &str,
+    peer: &str,
+    secret: Option<&str>,
+    who: &Proxied<'_>,
+    body: Option<Value>,
+) -> Reply {
     let mut builder = Request::builder()
         .method(method)
         .uri(path)
@@ -43734,6 +43749,9 @@ async fn through_proxy(
         .header("x-siphon-pbx-role", who.role);
     if method != "GET" {
         builder = builder.header(REQUESTED_WITH, REQUESTED_WITH_VALUE);
+    }
+    if let Some(prefix) = prefix {
+        builder = builder.header("x-forwarded-prefix", prefix);
     }
     if let Some(secret) = secret {
         builder = builder.header("x-siphon-pbx-proxy-secret", secret);
@@ -43856,6 +43874,8 @@ async fn a_trusted_proxys_path_prefix_is_the_pages_base_and_nobody_elses_is() {
     assert_eq!(plain.status, StatusCode::OK, "{}", plain.body);
     let plain_page = plain.body.as_str().expect("page").to_owned();
     assert!(!plain_page.contains("<base"));
+    // The page differs by the header, so a cache is told to key on it, with or without one.
+    assert_eq!(plain.headers[header::VARY], "x-forwarded-prefix");
     let plain_policy = plain.headers[header::CONTENT_SECURITY_POLICY]
         .to_str()
         .expect("ascii")
@@ -43867,6 +43887,7 @@ async fn a_trusted_proxys_path_prefix_is_the_pages_base_and_nobody_elses_is() {
     for given in ["/pbx", "/pbx/"] {
         let prefixed = page_through(&mut app, PROXY_ADDRESS, Some(PROXY_SECRET), Some(given)).await;
         assert_eq!(prefixed.status, StatusCode::OK, "{}", prefixed.body);
+        assert_eq!(prefixed.headers[header::VARY], "x-forwarded-prefix");
         let page = prefixed.body.as_str().expect("page");
         let head = page.find("<head>").expect("head") + "<head>".len();
         assert!(
@@ -43892,6 +43913,153 @@ async fn a_trusted_proxys_path_prefix_is_the_pages_base_and_nobody_elses_is() {
         );
         assert!(policy.contains("base-uri 'self'"), "{policy}");
         assert_eq!(prefixed.set_cookie, None);
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_redirect_uris_and_links_the_server_writes_carry_a_trusted_proxys_prefix() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let mut app = proxied_organisation(&test)
+        .await
+        .signing_in_through_a_local_provider();
+    let signer = Arc::new(Signer::elliptic_curve());
+    let double =
+        IdentityProviderDouble::start(Arc::clone(&signer), IDP_CLIENT, Some(IDP_SECRET)).await;
+    let admin = Proxied::administrator("local:admin", "admin@pbx.example.invalid");
+    // Seen once, so the account exists; with a password, so saving the provider leaves them a way in.
+    let seen = through_proxy(
+        &mut app,
+        "GET",
+        "/api/v1/session",
+        PROXY_ADDRESS,
+        Some(PROXY_SECRET),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(seen.status, StatusCode::OK, "{}", seen.body);
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE users SET password_hash = 'placeholder'
+             WHERE email = 'admin@pbx.example.invalid'",
+            &[],
+        )
+        .await
+        .expect("give the account a password");
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .execute("UPDATE tenants SET sip_domain = 'phones.office.test'", &[])
+        .await
+        .expect("a SIP domain");
+    let extension = through_proxy(
+        &mut app,
+        "POST",
+        "/api/v1/extensions",
+        PROXY_ADDRESS,
+        Some(PROXY_SECRET),
+        &admin,
+        Some(json!({ "number": "201", "name": "Reception", "voicemail": false })),
+    )
+    .await;
+    assert_eq!(extension.status, StatusCode::CREATED, "{}", extension.body);
+    let credential = through_proxy(
+        &mut app,
+        "POST",
+        "/api/v1/extensions/201/credential",
+        PROXY_ADDRESS,
+        Some(PROXY_SECRET),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(
+        credential.status,
+        StatusCode::CREATED,
+        "{}",
+        credential.body
+    );
+    // A hostname for the organisation: the redirect URIs are written on it.
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "INSERT INTO tenant_hostnames (hostname, tenant_id) SELECT 'office.test', id FROM tenants",
+            &[],
+        )
+        .await
+        .expect("a hostname");
+    let saved = through_proxy(
+        &mut app,
+        "PUT",
+        "/api/v1/identity-provider",
+        PROXY_ADDRESS,
+        Some(PROXY_SECRET),
+        &admin,
+        Some(provider_json(&double, "all", true)),
+    )
+    .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    // THE POSITIVE CONTROL is the first case: no prefix, nothing changes. A prefix from anyone but the proxy
+    // never gets this far (the request is not signed in) and is tested where it is read.
+    for (prefix, under) in [
+        (None, ""),
+        (Some("/pbx"), "/pbx"),
+        (Some("/api/cores/7/pbx/"), "/api/cores/7/pbx"),
+    ] {
+        let read = through_proxy_under(
+            &mut app,
+            prefix,
+            "GET",
+            "/api/v1/identity-provider",
+            PROXY_ADDRESS,
+            Some(PROXY_SECRET),
+            &admin,
+            None,
+        )
+        .await;
+        assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+        let uris = read.body["redirect_uris"].as_array().expect("uris");
+        assert!(!uris.is_empty(), "{}", read.body);
+        for uri in uris {
+            let uri = uri.as_str().expect("text");
+            let rest = uri.split_once("://").expect("a scheme").1;
+            let path = &rest[rest.find('/').expect("a path")..];
+            assert_eq!(
+                path,
+                format!("{under}/api/v1/session/oidc/callback"),
+                "{prefix:?}: {uri}"
+            );
+        }
+        let issued = through_proxy_under(
+            &mut app,
+            prefix,
+            "POST",
+            "/api/v1/extensions/201/provisioning",
+            PROXY_ADDRESS,
+            Some(PROXY_SECRET),
+            &admin,
+            None,
+        )
+        .await;
+        assert_eq!(issued.status, StatusCode::OK, "{}", issued.body);
+        let url = issued.body["url"].as_str().expect("url");
+        let rest = url.split_once("://").expect("a scheme").1;
+        let path = &rest[rest.find('/').expect("a path")..];
+        assert!(
+            path.starts_with(&format!("{under}/provision/")),
+            "{prefix:?}: {url}"
+        );
+        assert_eq!(
+            issued.body["linphone_url"],
+            format!("linphone-config://{url}")
+        );
     }
     test.finish().await.expect("cleanup");
 }

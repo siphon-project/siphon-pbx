@@ -891,9 +891,10 @@ pub async fn allow_every_way_in(
 }
 
 /// The redirect URI of the organisation's hostname `host`: where this provider has to be told to send the
-/// browser back.
-pub fn redirect_uri(public_address: &PublicAddress, host: &Hostname) -> String {
-    format!("{}{CALLBACK_PATH}", public_address.origin(host))
+/// browser back. `prefix` is the path a trusted proxy serves the console under (`/pbx`), or `""` when it is
+/// served from the root: the proxy routes only what is under it, so the callback has to be too.
+pub fn redirect_uri(public_address: &PublicAddress, host: &Hostname, prefix: &str) -> String {
+    format!("{}{prefix}{CALLBACK_PATH}", public_address.origin(host))
 }
 
 /// A return path as the sign-in page may ask for it: a path on this site and nothing else. Anything that
@@ -956,6 +957,7 @@ pub async fn start(
     public_address: &PublicAddress,
     tenant: &TenantId,
     host: &Hostname,
+    prefix: &str,
     return_path: &str,
     now: Timestamp,
 ) -> Result<Start> {
@@ -966,6 +968,7 @@ pub async fn start(
         public_address,
         tenant,
         host,
+        prefix,
         return_path,
         None,
         now,
@@ -982,6 +985,7 @@ pub async fn start_link(
     master_key: Option<&MasterKey>,
     public_address: &PublicAddress,
     host: &Hostname,
+    prefix: &str,
     user: &SessionUser,
     now: Timestamp,
 ) -> Result<Start> {
@@ -992,6 +996,7 @@ pub async fn start_link(
         public_address,
         &user.tenant_id,
         host,
+        prefix,
         LINK_RETURN_PATH,
         Some(&user.user_id),
         now,
@@ -1009,6 +1014,7 @@ async fn start_ceremony(
     public_address: &PublicAddress,
     tenant: &TenantId,
     host: &Hostname,
+    prefix: &str,
     return_path: &str,
     link_user: Option<&UserId>,
     now: Timestamp,
@@ -1077,8 +1083,8 @@ async fn start_ceremony(
         .execute(
             "INSERT INTO oidc_sign_ins
                  (state_hash, tenant_id, hostname, nonce_hash, code_verifier, return_path, expires_at,
-                  link_user_id)
-             VALUES ($1, $2::text::uuid, $3, $4, $5, $6, $7, $8::text::uuid)",
+                  link_user_id, redirect_prefix)
+             VALUES ($1, $2::text::uuid, $3, $4, $5, $6, $7, $8::text::uuid, $9)",
             &[
                 &secrets.state_hash,
                 &tenant.as_str(),
@@ -1088,12 +1094,13 @@ async fn start_ceremony(
                 &clean_return_path(return_path),
                 &expires_at,
                 &link_user.map(UserId::as_str),
+                &prefix,
             ],
         )
         .await?;
     transaction.commit().await?;
 
-    let redirect = redirect_uri(public_address, host);
+    let redirect = redirect_uri(public_address, host, prefix);
     let scope = if provider.wants_groups {
         "openid email profile groups"
     } else {
@@ -1199,6 +1206,9 @@ struct Resolved {
 
 /// Finish a sign-in at `host` with what the provider's redirect carried, at `now`: a session, or why not.
 ///
+/// The redirect URI sent to the token endpoint is the one the ceremony started with, prefix included, since
+/// the provider requires the two to be exactly equal.
+///
 /// The ceremony is found by the state's hash, for this organisation and this hostname, and ended before
 /// anything else happens, so whatever goes wrong the same redirect cannot be used twice. An answer to
 /// another hostname leaves it alone and finds none.
@@ -1214,13 +1224,14 @@ pub async fn finish(
 ) -> Result<Finished> {
     let key = sealing_key(master_key)?;
     let state_hash = oidc::sha256(&callback.state);
-    let (nonce_hash, sealed_verifier, return_path, linking, expires_at) = {
+    let (nonce_hash, sealed_verifier, return_path, linking, expires_at, prefix) = {
         let connection = database.get().await?;
         let Some(row) = connection
             .query_opt(
                 "DELETE FROM oidc_sign_ins
                  WHERE state_hash = $1 AND tenant_id = $2::text::uuid AND hostname = $3
-                 RETURNING nonce_hash, code_verifier, return_path, expires_at, link_user_id::text",
+                 RETURNING nonce_hash, code_verifier, return_path, expires_at, link_user_id::text,
+                           redirect_prefix",
                 &[&state_hash, &tenant.as_str(), &host.as_str()],
             )
             .await?
@@ -1233,6 +1244,7 @@ pub async fn finish(
             row.get::<_, String>(2),
             row.get::<_, Option<String>>(4).map(UserId::new),
             row.get::<_, SystemTime>(3),
+            row.get::<_, String>(5),
         )
     };
     let refused = |refusal: Refusal| {
@@ -1319,7 +1331,7 @@ pub async fn finish(
             client_id: &provider.client_id,
             client_secret: secret.as_deref(),
         },
-        &redirect_uri(public_address, host),
+        &redirect_uri(public_address, host, &prefix),
         code,
         &verifier,
         &runtime.destinations,
@@ -1961,8 +1973,23 @@ mod tests {
         let address = PublicAddress::parse("https://pbx.example.com:8443").expect("address");
         let host = Hostname::parse("office.example.com").expect("host");
         assert_eq!(
-            redirect_uri(&address, &host),
+            redirect_uri(&address, &host, ""),
             "https://office.example.com:8443/api/v1/session/oidc/callback"
+        );
+    }
+
+    #[test]
+    fn the_redirect_uri_is_written_under_the_prefix_the_console_is_served_under() {
+        let address = PublicAddress::parse("https://pbx.example.com").expect("address");
+        let host = Hostname::parse("office.example.com").expect("host");
+        assert_eq!(
+            redirect_uri(&address, &host, "/pbx"),
+            "https://office.example.com/pbx/api/v1/session/oidc/callback"
+        );
+        assert_eq!(
+            redirect_uri(&address, &host, ""),
+            "https://office.example.com/api/v1/session/oidc/callback",
+            "the control: no prefix, no change"
         );
     }
 

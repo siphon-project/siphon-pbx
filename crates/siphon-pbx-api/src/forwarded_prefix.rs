@@ -33,6 +33,29 @@ const MAXIMUM_BYTES: usize = 256;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ForwardedPrefix(pub String);
 
+/// The path a link or redirect URI this server writes must start with, so it reaches the server through the
+/// proxy: `/pbx` under a trusted proxy's prefix, and `""` otherwise (no header, one that is not the proxy's,
+/// or the root).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LinkPrefix(pub String);
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for LinkPrefix {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Self(
+            parts
+                .extensions
+                .get::<ForwardedPrefix>()
+                .map(|prefix| prefix.0.clone())
+                .unwrap_or_default(),
+        ))
+    }
+}
+
 /// Marks a response whose page names a `<base>`, which the policy's `base-uri` must then allow.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NamesBase;
@@ -183,6 +206,10 @@ mod tests {
                         .map_or_else(|| "none".to_owned(), |prefix| prefix.0.clone())
                 }),
             )
+            .route(
+                "/link",
+                get(|LinkPrefix(prefix): LinkPrefix| async move { format!("[{prefix}]") }),
+            )
             .route("/moved", get(redirect(StatusCode::FOUND, "/?oidc_error=x")))
             .route(
                 "/made",
@@ -229,6 +256,41 @@ mod tests {
             location,
             String::from_utf8_lossy(&body).into_owned(),
         )
+    }
+
+    #[tokio::test]
+    async fn links_are_written_under_the_trusted_proxys_prefix_and_no_one_elses() {
+        let router = server(true);
+        let write = |peer: &'static str, prefix: Option<&'static str>, secret| {
+            let router = router.clone();
+            async move { ask(router, "/link", peer, prefix, secret).await.2 }
+        };
+        // THE POSITIVE CONTROL: the proxy's own prefix is what a link is written under, a trailing slash
+        // taken off, and none from the proxy is none.
+        assert_eq!(
+            write("192.0.2.9", Some("/pbx/"), Some(SECRET_VALUE)).await,
+            "[/pbx]"
+        );
+        assert_eq!(write("192.0.2.9", None, Some(SECRET_VALUE)).await, "[]");
+        // The same header from another address, or without the secret, writes nothing under it.
+        assert_eq!(
+            write("203.0.113.9", Some("/pbx"), Some(SECRET_VALUE)).await,
+            "[]"
+        );
+        assert_eq!(write("192.0.2.9", Some("/pbx"), None).await, "[]");
+        // And with no trusted proxy at all.
+        assert_eq!(
+            ask(
+                server(false),
+                "/link",
+                "192.0.2.9",
+                Some("/pbx"),
+                Some(SECRET_VALUE)
+            )
+            .await
+            .2,
+            "[]"
+        );
     }
 
     #[tokio::test]

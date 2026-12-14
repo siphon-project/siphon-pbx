@@ -1840,8 +1840,11 @@ impl ResponseHeaders {
 /// `policy` with `base-uri 'self'` in place of `base-uri 'none'`: the one change a page under a path prefix
 /// needs, because a `<base>` is ignored under `'none'`. The rest of the policy is as it was.
 fn with_base(policy: &str) -> HeaderValue {
-    HeaderValue::from_str(&policy.replace("base-uri 'none'", "base-uri 'self'"))
-        .unwrap_or_else(|_| HeaderValue::from_static(CONTENT_SECURITY_POLICY))
+    let with_base = policy.replace("base-uri 'none'", "base-uri 'self'");
+    HeaderValue::from_str(&with_base).unwrap_or_else(|error| {
+        tracing::error!(%error, policy = with_base, "the content security policy for a page under a path prefix is not a valid header; the plain policy is used, so such a page will not load its files");
+        HeaderValue::from_static(CONTENT_SECURITY_POLICY)
+    })
 }
 
 /// Headers every response carries: no sniffing, framing only by the allowed origins, and the content
