@@ -3679,6 +3679,19 @@ mod tests {
     }
 
     #[test]
+    fn the_self_keyword_is_a_frame_ancestor_from_the_environment() {
+        let config = Config::load(
+            None,
+            environment(&[(environment::FRAME_ANCESTORS, "'self'")]),
+        )
+        .expect("named");
+        assert_eq!(
+            config.frame_ancestors().expect("parses"),
+            vec!["'self'".to_owned()]
+        );
+    }
+
+    #[test]
     fn a_frame_ancestor_that_is_not_an_origin_stops_the_start_naming_its_variable() {
         let message = Config::load(
             None,

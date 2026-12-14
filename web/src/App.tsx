@@ -5,6 +5,7 @@
 
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, api, whenEnrolmentRequired, whenUnauthorized } from "./api/client";
+import { appPath, appUrl } from "./base";
 import { afterSessionRefused } from "./sessionEnded";
 import type { Me, Operator, OperatorMe, SecondFactorRequirement, SignInMethods } from "./api/types";
 import { startFor } from "./boot";
@@ -123,9 +124,9 @@ async function signedInAs<T>(load: () => Promise<T>): Promise<T | null> {
  *  was refused. The refusal is read once and taken off the address, so a reload does not say it again. */
 function OrganisationSignIn({ onSignedIn, notice }: { onSignedIn: (me: Me) => void; notice?: string }) {
   const [methods, setMethods] = useState<SignInMethods | null>(null);
-  const [coming] = useState(() => oidcReturn(window.location));
+  const [coming] = useState(() => oidcReturn({ pathname: appPath(window.location.pathname), search: window.location.search }));
   useEffect(() => {
-    if (coming.error) window.history.replaceState(null, "", coming.returnTo);
+    if (coming.error) window.history.replaceState(null, "", appUrl(coming.returnTo));
     // A hostname that cannot say offers the way it always was: the server refuses what it does not allow.
     api.signInMethods().then(setMethods, () => setMethods(null));
   }, [coming]);
@@ -185,7 +186,7 @@ export function App() {
         // The one place the brand is read: every wordmark, the colour tokens and the title follow it.
         setBrand(status.brand);
       }
-      const begin = startFor(status, new URL(window.location.href));
+      const begin = startFor(status, new URL(appPath(window.location.pathname) + window.location.search, window.location.origin));
       switch (begin.kind) {
         case "unknown-site":
           // A host that is no site is told nothing, not even what it is talking to.
@@ -200,27 +201,27 @@ export function App() {
           break;
         case "operator-setup":
           // Read once: from here on the code stays out of the address bar and the history.
-          if (begin.code) window.history.replaceState(null, "", "/setup");
+          if (begin.code) window.history.replaceState(null, "", appUrl("/setup"));
           setBoot({ state: "operator-setup", code: begin.code });
           break;
         case "invite":
-          window.history.replaceState(null, "", "/setup");
+          window.history.replaceState(null, "", appUrl("/setup"));
           setBoot({ state: "invite", token: begin.token });
           break;
         case "join":
           // Read once: from here on the token stays out of the address bar and the history.
-          window.history.replaceState(null, "", "/join");
+          window.history.replaceState(null, "", appUrl("/join"));
           setBoot({ state: "join", token: begin.token });
           break;
         case "operator-join":
           // Read once: from here on the token stays out of the address bar and the history.
-          window.history.replaceState(null, "", "/join");
+          window.history.replaceState(null, "", appUrl("/join"));
           setBoot({ state: "operator-join", token: begin.token });
           break;
         case "view": {
           // Spend the link at once and drop it from the address bar and the history: it works once, and a
           // reload must not try it again. What comes back is the organisation's app with a banner on it.
-          window.history.replaceState(null, "", "/flows");
+          window.history.replaceState(null, "", appUrl("/flows"));
           const me = await api.enterView(begin.token);
           enter(me);
           break;
@@ -278,7 +279,7 @@ export function App() {
 
   const signedIn = (me: Me) => {
     enter(me);
-    const { pathname } = window.location;
+    const pathname = appPath(window.location.pathname);
     if (pathname === "/setup" || pathname === "/sign-in" || pathname === "/join") {
       navigate(landingFor(accessOf(me)), { replace: true });
     }

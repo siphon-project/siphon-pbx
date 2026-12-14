@@ -1,4 +1,5 @@
 import { type FormEvent, useCallback, useEffect, useState } from "react";
+import { currentBase } from "../base";
 import { api } from "../api/client";
 import type { ApiToken, ApiTokenScope, IssuedApiToken } from "../api/types";
 import { Field } from "../components/Fields";
@@ -33,7 +34,7 @@ export function Tokens() {
     }
   };
 
-  const endpoint = mcpEndpoint(window.location.origin);
+  const endpoint = mcpEndpoint(window.location.origin + currentBase());
 
   return (
     <>

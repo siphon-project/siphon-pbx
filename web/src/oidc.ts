@@ -3,6 +3,7 @@
 // answer came back refused. The server decides everything; nothing here is a gate.
 
 import type { SignInMethods } from "./api/types";
+import { appUrl } from "./base";
 
 /** What a hostname offers until the server has said: the way it always was, before any provider. */
 export const DEFAULT_METHODS: SignInMethods = { password: true, passkey: true, oidc: false };
@@ -10,7 +11,7 @@ export const DEFAULT_METHODS: SignInMethods = { password: true, passkey: true, o
 /** Where the browser goes to start a sign-in at the provider (a navigation, not an API call). `returnTo` is
  *  a path on this site; the server believes nothing else. */
 export function oidcStartUrl(returnTo: string): string {
-  return `/api/v1/session/oidc/start?return=${encodeURIComponent(returnTo)}`;
+  return appUrl(`/api/v1/session/oidc/start?return=${encodeURIComponent(returnTo)}`);
 }
 
 /** The sentence for each code the provider's callback (or the start) sends the browser back with, in

@@ -5,6 +5,7 @@
 // branded; this keeps the running app in step with that without a reload.
 
 import { useSyncExternalStore } from "react";
+import { appUrl } from "./base";
 import type { BrandAssetKind, BrandRadius, BrandSettings, Branding, StatusBrand } from "./api/types";
 
 /** The stock brand, what an unbranded deployment shows. It matches the server's defaults. */
@@ -56,7 +57,7 @@ export function hasAsset(brand: Pick<StatusBrand, "assets">, kind: BrandAssetKin
 
 /** Where the brand's file of `kind` is served, asked for by `revision` so a changed file is fetched anew. */
 export function brandAssetUrl(kind: BrandAssetKind, revision: number): string {
-  return `/api/v1/brand/${kind}?r=${revision}`;
+  return appUrl(`/api/v1/brand/${kind}?r=${revision}`);
 }
 
 /** The custom properties a brand sets. app.css takes the theme's accent from them and derives the hover and

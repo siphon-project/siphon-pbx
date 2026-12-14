@@ -36,6 +36,7 @@ use siphon_pbx_core::{TenantId, UserId};
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
+use crate::forwarded_prefix::LinkPrefix;
 use crate::routes::operator::organisation_id;
 use crate::section;
 use crate::session::{
@@ -53,11 +54,11 @@ pub struct View {
     redirect_uris: Vec<String>,
 }
 
-async fn view(state: &AppState, tenant: &TenantId) -> ApiResult<View> {
+async fn view(state: &AppState, tenant: &TenantId, prefix: &str) -> ApiResult<View> {
     let redirect_uris = hostnames::list(&state.database, tenant)
         .await?
         .iter()
-        .map(|host| identity_providers::redirect_uri(&state.public_address, host))
+        .map(|host| identity_providers::redirect_uri(&state.public_address, host, prefix))
         .collect();
     Ok(View {
         identity_provider: identity_providers::get(&state.database, tenant).await?,
@@ -70,8 +71,9 @@ async fn view(state: &AppState, tenant: &TenantId) -> ApiResult<View> {
 pub async fn get(
     State(state): State<AppState>,
     acting: Acting<section::AdminOnly>,
+    LinkPrefix(prefix): LinkPrefix,
 ) -> ApiResult<Json<View>> {
-    Ok(Json(view(&state, acting.organisation()).await?))
+    Ok(Json(view(&state, acting.organisation(), &prefix).await?))
 }
 
 /// Save the organisation's identity provider, replacing what it had. The provider's metadata is fetched
@@ -80,6 +82,7 @@ pub async fn get(
 pub async fn put(
     State(state): State<AppState>,
     HandlingASecret(user, _): HandlingASecret<section::AdminOnly>,
+    LinkPrefix(prefix): LinkPrefix,
     ApiJson(body): ApiJson<Settings>,
 ) -> ApiResult<Json<View>> {
     identity_providers::set(
@@ -93,7 +96,7 @@ pub async fn put(
     )
     .await?;
     tracing::info!(organisation = %user.tenant_id, user = %user.user_id, "identity provider saved");
-    Ok(Json(view(&state, &user.tenant_id).await?))
+    Ok(Json(view(&state, &user.tenant_id, &prefix).await?))
 }
 
 /// Remove the organisation's identity provider. People linked to it stay linked, but those without a
@@ -234,6 +237,7 @@ pub async fn start(
     State(state): State<AppState>,
     TenantSite(tenant): TenantSite,
     RequestHost(host): RequestHost,
+    LinkPrefix(prefix): LinkPrefix,
     client: ClientAddress,
     Query(query): Query<StartQuery>,
 ) -> ApiResult<Response> {
@@ -245,6 +249,7 @@ pub async fn start(
         &state.public_address,
         &tenant,
         &host,
+        &prefix,
         query.r#return.as_deref().unwrap_or("/"),
         jiff::Timestamp::now(),
     )
@@ -380,6 +385,7 @@ pub async fn link_start(
     State(state): State<AppState>,
     SignedIn(user): SignedIn,
     RequestHost(host): RequestHost,
+    LinkPrefix(prefix): LinkPrefix,
 ) -> ApiResult<Response> {
     let started = identity_providers::start_link(
         &state.database,
@@ -387,6 +393,7 @@ pub async fn link_start(
         state.master_key.as_deref(),
         &state.public_address,
         &host,
+        &prefix,
         &user,
         jiff::Timestamp::now(),
     )

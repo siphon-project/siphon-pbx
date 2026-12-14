@@ -2,6 +2,7 @@
 // except an override's own name and state, which are saved to the override at once.
 
 import { useId, useState } from "react";
+import { appUrl } from "../base";
 import { api } from "../api/client";
 import type {
   AnnouncementEndpoint,
@@ -333,7 +334,7 @@ function FlowPicker({
       {target.state === "found" && onOpenFlow ? (
         <a
           className="hint"
-          href={`/flows/${target.flow.id}`}
+          href={appUrl(`/flows/${target.flow.id}`)}
           onClick={(event) => {
             event.preventDefault();
             onOpenFlow(target.flow.id);

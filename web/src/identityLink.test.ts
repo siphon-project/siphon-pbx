@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { LINK_START_URL, linkOffer, linkReturn, nameProblem, personLabel } from "./identityLink";
+import { linkStartUrl, linkOffer, linkReturn, nameProblem, personLabel } from "./identityLink";
 
 describe("telling two people of the same name apart", () => {
   it("puts the address beside the name, so duplicates differ", () => {
@@ -31,7 +31,7 @@ describe("what the You page offers for the identity provider", () => {
   });
 
   it("starts a link by navigating to the public route", () => {
-    expect(LINK_START_URL).toBe("/api/v1/session/identity-provider/link/start");
+    expect(linkStartUrl()).toBe("/api/v1/session/identity-provider/link/start");
   });
 });
 

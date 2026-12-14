@@ -7,6 +7,7 @@
 
 import type { ReactNode } from "react";
 import type { StatusBrand } from "../api/types";
+import { appUrl } from "../base";
 import { brandAssetUrl, hasAsset, showsKitLockup, useBrand, wordmarkParts } from "../brand";
 import { Logo } from "./Icon";
 
@@ -27,8 +28,8 @@ function FullLogo({ brand }: { brand: StatusBrand }) {
 function KitLockup() {
   return (
     <span className="logo-full themed">
-      <img className="logo-light" src="/brand/siphon-pbx.svg" alt="SIPhon /pbx" />
-      <img className="logo-dark" src="/brand/siphon-pbx-reversed.svg" alt="SIPhon /pbx" />
+      <img className="logo-light" src={appUrl("/brand/siphon-pbx.svg")} alt="SIPhon /pbx" />
+      <img className="logo-dark" src={appUrl("/brand/siphon-pbx-reversed.svg")} alt="SIPhon /pbx" />
     </span>
   );
 }

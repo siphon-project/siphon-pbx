@@ -1362,6 +1362,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 154,
         sql: include_str!("../migrations/0155_queue_agent_claims.sql"),
     },
+    Migration {
+        version: 156,
+        name: "oidc ceremony redirect prefix",
+        // **Expanding.** A column with a default the release before it never reads; a ceremony it finishes
+        // uses the redirect URI without a prefix, as it always did.
+        compatible_from: 155,
+        sql: include_str!("../migrations/0156_oidc_redirect_prefix.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

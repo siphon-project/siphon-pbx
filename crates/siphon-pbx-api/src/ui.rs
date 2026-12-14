@@ -31,6 +31,7 @@ use siphon_pbx_core::branding::{
 };
 
 use crate::AppState;
+use crate::forwarded_prefix::{ForwardedPrefix, NamesBase};
 use crate::routes::branding::mark_response;
 use crate::site::{Site, site_of_request};
 
@@ -337,9 +338,47 @@ fn page_for(template: &str, brand: Option<&Brand>) -> String {
     }
 }
 
-fn index(template: &[u8], brand: Option<&Brand>) -> Response {
+/// The built page with its URLs written from the root (`/assets/...`), which is how a page served at `/`
+/// names its files. The build writes them relative (`./assets/...`) so that a page under a path prefix can
+/// resolve them against its `<base>`; served at the root, that would break a deep link (`/flows/3` would ask
+/// for `/flows/assets/...`), so the root page is the one the build would have written for `/`.
+fn rooted(template: &str) -> String {
+    template
+        .replace("src=\"./", "src=\"/")
+        .replace("href=\"./", "href=\"/")
+}
+
+/// `page` (written from the root) for a deployment served under `prefix` (`/pbx`): its `<base>` named first in
+/// the head, and every URL in it relative, which the browser resolves against that base. Where the page has
+/// no `<head>` there is nowhere to name a base, and it is returned as it is.
+fn under_prefix(page: &str, prefix: &str) -> String {
+    let Some(head) = page.find("<head>") else {
+        tracing::warn!("index.html has no <head>; it is served without the path prefix");
+        return page.to_owned();
+    };
+    let at = head + "<head>".len();
+    let relative = |text: &str| {
+        text.replace("src=\"/", "src=\"")
+            .replace("href=\"/", "href=\"")
+            .replace("url(\"/", "url(\"")
+    };
+    format!(
+        "{}<base href=\"{}/\" />{}",
+        &page[..at],
+        escape_html(prefix),
+        relative(&page[at..])
+    )
+}
+
+fn index(template: &[u8], brand: Option<&Brand>, prefix: Option<&str>) -> Response {
     let page = match std::str::from_utf8(template) {
-        Ok(text) => page_for(text, brand),
+        Ok(text) => {
+            let page = page_for(&rooted(text), brand);
+            match prefix {
+                Some(prefix) => under_prefix(&page, prefix),
+                None => page,
+            }
+        }
         Err(error) => {
             tracing::error!(%error, "the built index.html is not UTF-8; it is served without the brand");
             return (
@@ -355,7 +394,7 @@ fn index(template: &[u8], brand: Option<&Brand>) -> Response {
                 .into_response();
         }
     };
-    (
+    let mut response = (
         [
             (
                 header::CONTENT_TYPE,
@@ -365,7 +404,17 @@ fn index(template: &[u8], brand: Option<&Brand>) -> Response {
         ],
         page,
     )
-        .into_response()
+        .into_response();
+    // The same path is a different page under a prefix, so a cache must not hand one to the other.
+    response.headers_mut().append(
+        header::VARY,
+        HeaderValue::from_static(crate::forwarded_prefix::HEADER),
+    );
+    if prefix.is_some() {
+        // The policy's `base-uri` must let this page name its base; see `ResponseHeaders`.
+        response.extensions_mut().insert(NamesBase);
+    }
+    response
 }
 
 /// Serve a UI file, or the app for any other path.
@@ -415,7 +464,12 @@ pub async fn serve(State(state): State<AppState>, request: Request) -> Response 
     match Assets::get(INDEX) {
         Some(asset) => {
             let brand = brand_for(&state, &request).await;
-            index(&asset.data, brand.as_ref())
+            let prefix = request.extensions().get::<ForwardedPrefix>();
+            index(
+                &asset.data,
+                brand.as_ref(),
+                prefix.map(|prefix| prefix.0.as_str()),
+            )
         }
         None => (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -455,6 +509,120 @@ mod tests {
             "",
         );
         assert_eq!(without_style, SOURCE_INDEX);
+    }
+
+    /// The page the build writes: Vite's own, with relative URLs and the bundle's tags in its head.
+    const BUILT_INDEX: &str = "<!doctype html>\n<html lang=\"en\">\n  <head>\n    <meta charset=\"utf-8\" />\n    <link rel=\"icon\" href=\"./favicon.svg\" type=\"image/svg+xml\" /><link rel=\"apple-touch-icon\" href=\"./brand/apple-touch-icon.png\" />\n    <title>SIPhon PBX</title>\n    <script src=\"./theme.js\"></script>\n    <script type=\"module\" crossorigin src=\"./assets/index-D1FiuQXT.js\"></script>\n    <link rel=\"stylesheet\" crossorigin href=\"./assets/index-n93xv-Ql.css\">\n  </head>\n  <body>\n    <div id=\"root\"></div>\n  </body>\n</html>\n";
+
+    /// Every URL the page writes in `src`, `href` or `url(...)`.
+    fn urls(page: &str) -> Vec<&str> {
+        // The base is the one URL that starts at the root: it is what the others are relative to.
+        let page = match page.find("<base ") {
+            Some(at) => &page[page[at..].find("/>").map_or(at, |end| at + end + 2)..],
+            None => page,
+        };
+        let mut found = Vec::new();
+        for marker in ["src=\"", "href=\"", "url(\""] {
+            for piece in page.split(marker).skip(1) {
+                if let Some(end) = piece.find('"') {
+                    found.push(&piece[..end]);
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn at_the_root_the_built_page_names_its_files_from_the_root_as_a_build_for_the_root_would() {
+        let page = page_for(&rooted(BUILT_INDEX), Some(&Brand::stock()));
+        assert!(!page.contains("<base"), "{page}");
+        for url in urls(&page) {
+            assert!(url.starts_with('/') || url.starts_with("data:"), "{url}");
+        }
+        assert!(page.contains("src=\"/assets/index-D1FiuQXT.js\""));
+        assert!(page.contains("href=\"/favicon.svg\""));
+        // The stock icon links are the ones the brand replaces: they are still found in the built page.
+        let branded = Brand {
+            product_name: "Example Voice".to_owned(),
+            ..Brand::stock()
+        };
+        assert!(rooted(BUILT_INDEX).contains(STOCK_ICON_LINK));
+        assert_eq!(
+            with_icon_links(&rooted(BUILT_INDEX), &branded),
+            rooted(BUILT_INDEX)
+        );
+    }
+
+    #[test]
+    fn under_a_prefix_the_page_names_its_base_first_and_no_url_starts_at_the_root() {
+        let page = under_prefix(
+            &page_for(&rooted(BUILT_INDEX), Some(&Brand::stock())),
+            "/pbx",
+        );
+        let head = page.find("<head>").expect("head") + "<head>".len();
+        assert!(
+            page[head..].starts_with("<base href=\"/pbx/\" />"),
+            "{page}"
+        );
+        assert_eq!(page.matches("<base").count(), 1);
+        for url in urls(&page) {
+            assert!(!url.starts_with('/'), "{url}\n{page}");
+        }
+        assert!(page.contains("src=\"assets/index-D1FiuQXT.js\""));
+        assert!(page.contains("src=\"theme.js\""));
+        assert!(page.contains("href=\"favicon.svg\""));
+    }
+
+    #[test]
+    fn the_brand_files_the_page_names_are_relative_under_a_prefix_too() {
+        let brand = Brand {
+            assets: [
+                (AssetKind::FontBody, AssetType::Woff2),
+                (AssetKind::Favicon, AssetType::Svg),
+            ]
+            .into_iter()
+            .map(|(kind, content_type)| branding::AssetSummary {
+                kind,
+                content_type,
+                sha256: "0".repeat(64),
+                bytes: 1,
+            })
+            .collect(),
+            ..Brand::stock()
+        };
+        let rooted_page = page_for(&rooted(BUILT_INDEX), Some(&brand));
+        assert!(
+            rooted_page.contains("url(\"/api/v1/brand/font_body?r="),
+            "{rooted_page}"
+        );
+        let page = under_prefix(&rooted_page, "/api/cores/0f3c/pbx");
+        assert!(page.contains("<base href=\"/api/cores/0f3c/pbx/\" />"));
+        assert!(page.contains("url(\"api/v1/brand/font_body?r="), "{page}");
+        assert!(page.contains("href=\"api/v1/brand/favicon?r="), "{page}");
+        for url in urls(&page) {
+            assert!(!url.starts_with('/'), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_prefix_is_escaped_where_it_is_written() {
+        // The header check keeps quotes out; the page does not rely on it.
+        let page = under_prefix(BUILT_INDEX, "/a\"><script>x</script>");
+        assert!(!page.contains("<script>x"), "{page}");
+        assert!(page.contains("&quot;&gt;&lt;script&gt;"), "{page}");
+    }
+
+    #[test]
+    fn only_a_page_under_a_prefix_is_marked_as_naming_a_base() {
+        let plain = index(BUILT_INDEX.as_bytes(), None, None);
+        assert!(plain.extensions().get::<NamesBase>().is_none());
+        let prefixed = index(BUILT_INDEX.as_bytes(), None, Some("/pbx"));
+        assert!(prefixed.extensions().get::<NamesBase>().is_some());
+    }
+
+    #[test]
+    fn a_page_with_no_head_has_nowhere_for_a_base() {
+        assert_eq!(under_prefix("<p>x</p>", "/pbx"), "<p>x</p>");
     }
 
     #[test]

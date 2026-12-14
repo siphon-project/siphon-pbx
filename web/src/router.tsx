@@ -1,5 +1,6 @@
 // Client-side routing over the History API: a path, a way to change it, and links.
 
+import { appPath, appUrl } from "./base";
 import { type MouseEvent, type ReactNode, useSyncExternalStore } from "react";
 
 const CHANGE = "siphon-pbx:navigate";
@@ -13,7 +14,8 @@ function subscribe(onChange: () => void): () => void {
   };
 }
 
-const snapshot = () => window.location.pathname + window.location.search;
+/** The address as the app routes it: the base the server wrote into the page taken off the path. */
+const snapshot = () => appPath(window.location.pathname) + window.location.search;
 
 /** The current path and query, re-rendering on every change. */
 export function useLocation(): { path: string; query: URLSearchParams } {
@@ -24,8 +26,8 @@ export function useLocation(): { path: string; query: URLSearchParams } {
 
 export function navigate(to: string, options: { replace?: boolean } = {}): void {
   if (to === snapshot()) return;
-  if (options.replace) window.history.replaceState(null, "", to);
-  else window.history.pushState(null, "", to);
+  if (options.replace) window.history.replaceState(null, "", appUrl(to));
+  else window.history.pushState(null, "", appUrl(to));
   window.dispatchEvent(new Event(CHANGE));
 }
 
@@ -64,7 +66,7 @@ export function Link({
     else navigate(to);
   };
   return (
-    <a href={to} className={className} onClick={follow} title={title}>
+    <a href={appUrl(to)} className={className} onClick={follow} title={title}>
       {children}
     </a>
   );

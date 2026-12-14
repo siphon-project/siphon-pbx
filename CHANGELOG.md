@@ -38,6 +38,26 @@ All notable changes to siphon-pbx are documented here. The format follows
 - **Upgrading to 1.0.14 adds migration 0155** (`queue_agent_claims`, expanding): it runs when siphon-pbx starts, and
   needs nothing done beforehand.
 
+### Added
+
+- **The web interface can be served under a path a trusted proxy gives it.** A request from the trusted proxy
+  (its network and its secret, as for its sign-in) that carries `X-Forwarded-Prefix: /pbx` gets the page with
+  `<base href="/pbx/">`, and the interface resolves every API call, link, download, route and deep link against
+  that base, so one siphon-pbx can sit under `/pbx/` locally and `/api/cores/{id}/pbx/` in a cloud. A `Location`
+  the server sends for a path of its own goes under the prefix. The header is ignored from anywhere else, and from
+  the proxy a value that is not a plain path (no leading `/`, a `//`, `..`, `?`, `#`, `\`, `%`, a space or control
+  character, over 256 bytes, or given twice) is a 400. Only that page's policy says `base-uri 'self'` in place of
+  `'none'`, which a browser needs to honour a `<base>`; no other part of the policy changes. Without the header
+  nothing changes: the page is served for `/` as before.
+  The identity-provider redirect URI (what the operator registers at the provider), the invite, join and view
+  links and the phone provisioning link carry the prefix as well, and a sign-in keeps the prefix it started
+  with (migration 0156) so the token request repeats the same redirect URI. The page is sent with
+  `Vary: X-Forwarded-Prefix`. Limitation: the `__Host-` session cookie has `Path=/`, so two consoles under
+  different prefixes on one host share it and one sign-in replaces the other. The voicemail email link and the
+  first-start setup link have no request to take the prefix from and stay at the root.
+- **`SIPHON_PBX_FRAME_ANCESTORS` accepts the keyword `'self'`.** Alone or next to origins, it goes into
+  `frame-ancestors` as the keyword, for a page that frames the interface from the origin the browser sees it on.
+
 ## [1.0.13] - 2026-12-11
 
 ### Changed

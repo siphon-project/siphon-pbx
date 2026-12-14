@@ -165,6 +165,10 @@ out, since it cannot name an origin. Unset, every response keeps `X-Frame-Option
 Refused at start, naming the variable: an entry with a wildcard, a path, query or fragment, a user, a port outside 1
 to 65535, a scheme other than `https` or `http`, or a host that is not a DNS name (international names in their
 `xn--` form) or a bracketed IPv6 address. Blank counts as unset.
+
+The keyword `'self'` (with its quotes) is accepted next to origins, or alone: the page that frames the interface
+then shares the origin the browser sees, which no fixed list can name for a deployment reached under more than one
+host. It goes into `frame-ancestors` as the keyword.
 - Default: unset. Layers: base. Read by: siphon-pbx. On change: siphon-pbx restarts.
 
 ### `SIPHON_PBX_TRUSTED_PROXY_SOURCES`
@@ -200,6 +204,27 @@ only the organisation's own routes. Refused at start, naming the variable: one w
 single-organisation mode, a network that does not parse or holds every address, and a secret file that cannot be
 read or holds a shorter secret.
 - Default: unset. Layers: base. Read by: siphon-pbx. On change: siphon-pbx restarts.
+
+### `X-Forwarded-Prefix`
+Not a setting: the header a trusted proxy sends when it serves the interface under a path of its own and strips that
+path before it forwards (`X-Forwarded-Prefix: /pbx`, no trailing slash needed). It is believed only on a request
+that comes from `SIPHON_PBX_TRUSTED_PROXY_SOURCES` with the proxy's secret, so it needs the trusted proxy to be set;
+from anywhere else it is ignored. The page is then served with `<base href="/pbx/">` and its content security policy
+names `base-uri 'self'` (a browser ignores a `<base>` under `'none'`); the interface asks for its files, its API and
+its routes under that base, and a `Location` the server sends for one of its own paths gets the prefix. A value that
+is not a plain path (it must start with `/`, with no `//`, `..`, `?`, `#`, `\`, `%`, space or control character, at
+most 256 bytes, once) is answered 400 `forwarded_prefix_invalid`. Absent, the interface is served at `/` as always.
+
+Under a prefix the absolute URLs the server writes carry it too, so the proxy routes them back: the identity-provider
+redirect URI (`https://pbx.example.test/pbx/api/v1/session/oidc/callback`, which is what the operator registers at the
+provider, and what the identity-provider page lists when it is read through the proxy), the invite, join and view links
+an administrator or operator issues, and the phone provisioning link and its `linphone_url`. A sign-in keeps the prefix
+it started with, since the provider requires the token request to repeat the redirect URI exactly. (While a trusted proxy signs people in, the console's own identity-provider sign-in is refused as `signed_in_by_proxy`, so the registered URI matters for a deployment that signs in at the provider as well as behind the proxy; the page still lists it prefixed.) What is written
+with no request in hand cannot know the prefix and stays at the root: the link in a voicemail email, and the setup link
+logged at the first start. The public address takes no path, so add the prefix by hand to such a link.
+
+One limitation: the console's session cookie is `__Host-` prefixed with `Path=/`, so two siphon-pbx consoles under
+different prefixes on the same host share one cookie slot, and signing in to one replaces the other's session.
 
 ### `SIPHON_PBX_TRUSTED_PROXY_SECRET_FILE`
 The file holding the secret the trusted reverse proxy sends in `X-Siphon-Pbx-Proxy-Secret` (YAML:
