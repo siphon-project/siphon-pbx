@@ -303,7 +303,10 @@ fail() {
 registrar_containers=()
 phone_containers=()
 # W1's capture of both nodes' SIP and media (dumpcap on the loopback, which every address of this run is on).
-capture_file="$work/media.pcap"
+# In its own directory open to everyone: dumpcap runs through sudo and cannot create a file in the run's mode
+# 0700 directory where root does not bypass permissions (an unprivileged container's root, for one).
+capture_directory="$work/capture"
+capture_file="$capture_directory/media.pcap"
 capture_started=""
 stop_capture() {
   if [ -n "$capture_started" ]; then
@@ -1795,6 +1798,9 @@ done
 
 # Both nodes' SIP and media, from before the call: every address of this run is on the loopback, so one capture
 # sees both engines. Started and waited for here, so the first packet of the call is in it.
+mkdir -p "$capture_directory"
+chmod 0777 "$capture_directory"
+chmod 0711 "$work"
 sudo -n dumpcap -q -i lo -f "udp or (tcp port 5060)" -F pcap -w "$capture_file" >/dev/null 2>"$work/w1-dumpcap.txt" &
 capture_started=1
 for _ in $(seq 40); do
