@@ -14544,6 +14544,23 @@ for cdr_call in "$cdr_answered:answered" "$cdr_unanswered:no_answer"; do
     "$cdr_pulled" >/dev/null || fail "the pull does not hold ${cdr_call%%:*} as the webhook delivered it"
 done
 # Caught up: asking again from the last cursor is an empty page that gives the cursor back, so a poller resumes.
+# Calls of the steps above may still sit in the freeze's settle window, and each lands as a new record after the
+# pull above, so the queue is drained first and anything it froze is read on from the cursor, never as a repeat.
+cdr_drain_deadline=$((SECONDS + 60))
+until [ "$(metric siphon_pbx_cdr_freeze_queue)" = 0 ]; do
+  [ "$SECONDS" -lt "$cdr_drain_deadline" ] ||
+    fail "the record freeze queue did not drain: $(metric siphon_pbx_cdr_freeze_queue) still queued"
+  sleep 1
+done
+while :; do
+  cdr_late="$(token_call "$cdr_pull_token" GET "/operator/cdrs?cursor=$cdr_cursor" | head -n -1)"
+  [ "$(jq '.cdrs | length' <<<"$cdr_late")" -gt 0 ] || break
+  jq -e --slurpfile pulled "$cdr_pulled" 'all(.cdrs[]; .cdr_id as $id | all($pulled[]; .cdr_id != $id))' \
+    <<<"$cdr_late" >/dev/null || fail "a record frozen after the pull came back as one already read: $cdr_late"
+  jq -c '.cdrs[]' <<<"$cdr_late" >>"$cdr_pulled"
+  cdr_cursor="$(jq -r '.next_cursor // empty' <<<"$cdr_late")"
+  [ -n "$cdr_cursor" ] || fail "a page of late records gave no cursor: $cdr_late"
+done
 cdr_again="$(token_call "$cdr_pull_token" GET "/operator/cdrs?cursor=$cdr_cursor" | head -n -1)"
 jq -e --arg cursor "$cdr_cursor" '.cdrs == [] and .next_cursor == $cursor and .more == false' <<<"$cdr_again" >/dev/null ||
   fail "a poll from the last cursor was not an empty page giving the cursor back: $cdr_again"
