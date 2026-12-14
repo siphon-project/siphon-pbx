@@ -179,7 +179,7 @@ for scenario in register_uac.xml invite_out_nat_uac.xml phone_answers_uas.xml \
   invite_ring_answered_held_uac.xml phone_answers_ended_uas.xml \
   invite_final_uac.xml stub_bot.py invite_voice_bot_uac.xml invite_contact_answered_uac.xml \
   stub_translator.py stub_transcriber.py invite_queue_waits_uac.xml queue_agent_counter.py \
-  invite_transferred_uac.xml invite_transferred_challenged_uac.xml carrier_strict_media_uas.xml; do
+  invite_transferred_uac.xml invite_transferred_challenged_uac.xml invite_transferred_unchallenged_uac.xml carrier_strict_media_uas.xml; do
   cp "$here/$scenario" "$work/scenarios/$scenario"
 done
 sipp_image="ctaloi/sipp:latest@sha256:c459f2340443ddcc159227efc798217dbdaad0dbe88b76b78b1a876aa271986a"
@@ -222,6 +222,17 @@ case "$only" in
   "" | w1) ;;
   *)
     printf 'FAIL: SIPHON_PBX_E2E_ONLY is %s; it is empty or w1\n' "$only" >&2
+    exit 1
+    ;;
+esac
+# SIPHON_PBX_E2E_W1_CHALLENGE=0 is W1's control: the caller answers the bridge's re-INVITE 200 at once instead of
+# challenging it with 401 after 800 ms. The default (1) challenges, which is the case. Without the challenge the
+# old endpoint may send too few packets for the straggler window; that count is then reported, not asserted.
+w1_challenge="${SIPHON_PBX_E2E_W1_CHALLENGE:-1}"
+case "$w1_challenge" in
+  0 | 1) ;;
+  *)
+    printf 'FAIL: SIPHON_PBX_E2E_W1_CHALLENGE is %s; it is 0 or 1\n' "$w1_challenge" >&2
     exit 1
     ;;
 esac
@@ -1897,7 +1908,9 @@ w_bridge_second_before="$(sip_log second | grep -c -F "$w_bridge_text" || true)"
 # stays on the call 14 s after the join, which is longer than the audio streamed lasts (12 s), so each direction
 # carries it whole.
 w_call_id="cluster-w1-$(date +%s%N)@example.invalid"
-sipp -sf /scenarios/invite_transferred_challenged_uac.xml -i "$w_caller_address" -p "$w_caller_sip_port" \
+w_caller_scenario=invite_transferred_challenged_uac.xml
+[ "$w1_challenge" = 1 ] || w_caller_scenario=invite_transferred_unchallenged_uac.xml
+sipp -sf "/scenarios/$w_caller_scenario" -i "$w_caller_address" -p "$w_caller_sip_port" \
   -mi "$w_caller_address" -mp "$w_caller_media_port" -s "$w_caller_number" -cid_str "$w_call_id" \
   -m 1 -timeout 150s -timeout_error "$second_address:5060" >"$work/sipp-w1.log" 2>&1 || {
   tail -n 40 "$work/sipp-w1.log" >&2
@@ -2088,7 +2101,7 @@ fi
 [[ "$w_hop_reoffer_port" =~ ^[0-9]+$ ]] || w_fail "the capture holds no re-INVITE with SDP from the second node over the hop"
 [ "$w_hop_answer_port" != "$w_hop_reoffer_port" ] ||
   w_fail "the hop endpoint did not move at the bridge: port $w_hop_answer_port in the ACK and in the re-INVITE"
-[ "$w_old_endpoint_rtp" -ge 10 ] ||
+[ "$w1_challenge" = 0 ] || [ "$w_old_endpoint_rtp" -ge 10 ] ||
   w_fail "the consult's old endpoint sent the owner only $w_old_endpoint_rtp packets after the re-offer: the window of two senders is not there"
 
 # 2. Media in all four directions on both engines, near the audio streamed.
