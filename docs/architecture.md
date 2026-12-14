@@ -818,6 +818,8 @@ can belong to a Teams user, and calls go both ways. Transfers through Teams do n
   - Transfers: a REFER from a Teams leg is declined `603` at once. A desk phone's blind transfer to a
     Teams-bound extension is declined at once too: the transfer rings the extension's registrar address,
     where it has no contact.
+  - A call placed through the API to a Teams-bound extension is refused for the same reason: the placed
+    call rings the registrar address first.
   - Pickup from Teams: a Teams user may dial the organisation's feature codes, but a Pick up block reached
     from a call that came in from Teams takes its `failed` port and asks no ringing call, for the same
     reason a transfer is declined. The other way works: a call ringing a Teams-bound extension is in the
