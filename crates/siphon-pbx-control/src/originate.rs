@@ -703,6 +703,27 @@ impl Run<'_> {
         self.context.services.clock.now()
     }
 
+    /// Claim a leg this call placed for its organisation, so the organisation can read that leg's SIP.
+    ///
+    /// Made as the leg is created, not at the call's end: a claim only reaches back a minute, so a late one
+    /// would leave a long call's opening exchange showing as no organisation's. A failure is logged and the
+    /// call goes on, as it does for a leg a flow places.
+    async fn claim_leg(&self, sip_call_id: &str) {
+        let services = &self.context.services;
+        if let Err(error) = services
+            .history
+            .claim(&self.request.tenant, sip_call_id, services.clock.now())
+            .await
+        {
+            tracing::error!(
+                call_id = self.request.call_id,
+                leg = sip_call_id,
+                %error,
+                "cannot claim a leg's capture; the call detail will not show that leg's traffic"
+            );
+        }
+    }
+
     /// Keep what siphon-sip's `StasisEnd` said: its status and reason, and the party whose BYE it was. A
     /// call this PBX placed has no one to infer from, so `ended_by` is set only when the party is named.
     fn note_the_end(&mut self, reason: &str, code: Option<u16>, initiator: Option<HangupParty>) {
@@ -1041,6 +1062,7 @@ impl Run<'_> {
             }
         };
         self.sip_call_id.clone_from(&placed.sip_call_id);
+        self.claim_leg(&placed.sip_call_id).await;
         adoption.sip_call_id.clone_from(&placed.sip_call_id);
         self.context
             .services
@@ -1367,6 +1389,7 @@ impl Run<'_> {
             }
         };
         self.sip_call_id.clone_from(&placed.sip_call_id);
+        self.claim_leg(&placed.sip_call_id).await;
         let ending = self
             .extension_then_number(&mut placed, &channel, extension, &aor, &routing)
             .await;
@@ -1401,6 +1424,7 @@ impl Run<'_> {
                     let index = match branches.iter().position(|leg| leg.leg_id == branch.leg_id) {
                         Some(index) => index,
                         None => {
+                            self.claim_leg(&branch.sip_call_id).await;
                             branches.push(LegRecord {
                                 leg_id: branch.leg_id.clone(),
                                 sip_call_id: branch.sip_call_id.clone(),

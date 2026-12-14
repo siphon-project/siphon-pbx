@@ -1276,6 +1276,127 @@ grep -qx "ok $second_address" <<<"$seen" ||
 
 step "a call out through a trunk another node registers leaves from that node: passed"
 
+# ── A5: the capture of a call placed through a trunk another node registers ─────────────────────────────────
+
+step "A5: a call placed with the organisation's token through the owner of a trunk is captured whole, for the organisation"
+# The call has two Call-IDs the organisation never sent itself: the leg the second node places to the first
+# (the call's own Call-ID, the leg the record lists first) and the leg the first node places to the carrier.
+# Both are claimed for the organisation as they are created, so the organisation reads each exchange whole, the
+# call detail shows no inbound leg (nothing arrived), and the carrier exchange is the organisation's in the
+# operator's list rather than nobody's. This carrier challenges the INVITE and answers the retry 486, so the
+# ladder asserted is what it really sends: no 100, 180 or 200, and no BYE.
+uri_encoded() { jq -rn --arg value "$1" '$value | @uri'; }
+# captured <api_call or operator_call> <captures path> <call id> <jq condition over the SIP texts captured for
+# the call>: waits until what that caller reads of the exchange satisfies the condition.
+captured() {
+  local caller="$1" path="$2" call_id="$3" condition="$4"
+  for _ in $(seq 30); do
+    if "$caller" GET "$path/exchange?id=$(uri_encoded "$call_id")" |
+      jq -e "[.packets[].text // empty] | $condition" >/dev/null; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  fail "the capture of $call_id at $path does not satisfy: $condition"
+}
+# office_status <path>: the HTTP status the organisation's administrator gets for a GET of the path.
+office_status() {
+  curl --silent --output /dev/null --write-out '%{http_code}' --cookie "$office_cookies" \
+    --resolve "office.test:$port:$first_address" "http://office.test:$port/api/v1$1"
+}
+set_via_owner true
+capture_token="$(api_call POST /tokens '{"name": "Capture check", "scopes": ["calls:originate"]}' | jq -r .token)"
+[ -n "$capture_token" ] && [ "$capture_token" != null ] || fail "no token that may place calls was issued"
+# token_call <address> <method> <path> [json body]: as a backend with the token, no cookie.
+token_call() {
+  local address="$1" method="$2" path="$3" body="${4:-}"
+  local arguments=(--silent --show-error --resolve "office.test:$port:$address" --request "$method"
+    --header "authorization: Bearer $capture_token" --write-out '\n%{http_code}')
+  if [ -n "$body" ]; then
+    arguments+=(--header "content-type: application/json" --data "$body")
+  fi
+  curl "${arguments[@]}" "http://office.test:$port/api/v1$path"
+}
+reply="$(token_call "$second_address" POST /calls "$(jq -cn --arg bot "$placed_bot" \
+  '{to: "+15550188", destination: {voice_bot: $bot, instructions: "Say hello."}}')")"
+[ "$(tail -n 1 <<<"$reply")" = 202 ] || fail "the call placed with the token was not accepted: $reply"
+capture_call="$(head -n 1 <<<"$reply" | jq -r .id)"
+# Ended, with the first node's leg to the carrier appended to the second node's record.
+capture_record=""
+for _ in $(seq 60); do
+  capture_record="$(token_call "$second_address" GET "/calls/$capture_call" | head -n 1)"
+  jq -e '.state == "ended" and (.legs | length) >= 2' <<<"$capture_record" >/dev/null 2>&1 && break
+  sleep 1
+done
+jq -e '.state == "ended" and .origin == "api" and (.legs | length) == 2
+  and ([.legs[].sip_call_id] | unique | length) == 2 and any(.legs[]; .sip_call_id == $hop)' \
+  --arg hop "$(jq -r .sip_call_id <<<"$capture_record")" <<<"$capture_record" >/dev/null ||
+  fail "the placed call's record does not hold two legs under two Call-IDs, the hop's and the carrier's: $capture_record"
+hop_call_id="$(jq -r .sip_call_id <<<"$capture_record")"
+carrier_call_id="$(jq -r --arg hop "$hop_call_id" '.legs[] | select(.sip_call_id != $hop) | .sip_call_id' <<<"$capture_record")"
+[ -n "$carrier_call_id" ] || fail "the placed call's record names no leg to the carrier: $capture_record"
+printf '   (hop leg %s, carrier leg %s)\n' "$hop_call_id" "$carrier_call_id"
+# No inbound leg: the call detail, read as the organisation's administrator, is a call this PBX placed (the web
+# console shows no leg it did not place) and lists each Call-ID once.
+api_call GET "/calls?call_id=$(uri_encoded "$hop_call_id")" |
+  jq -e --arg hop "$hop_call_id" --arg carrier "$carrier_call_id" 'length == 1 and .[0].origin == "api"
+    and ([.[0].legs[].sip_call_id] | sort) == ([$hop, $carrier] | sort)' >/dev/null ||
+  fail "the organisation's call detail is not the placed call with its two legs"
+
+# The organisation reads the whole of each exchange.
+exchange_path() { printf '/captures/exchange?id=%s' "$(uri_encoded "$1")"; }
+captured api_call /captures "$hop_call_id" \
+  'any(startswith("INVITE ")) and any(startswith("SIP/2.0 486")) and any(startswith("ACK ")) and (map(startswith("BYE ")) | any | not)'
+captured api_call /captures "$carrier_call_id" \
+  '([.[] | select(startswith("INVITE "))] | length) >= 2 and any(startswith("SIP/2.0 401")) and any(startswith("SIP/2.0 486")) and any(startswith("ACK ")) and (map(startswith("BYE ")) | any | not)'
+# The list counts what the details show, for each Call-ID, read by the organisation; and the operator's list
+# names the organisation on the carrier exchange, which used to read as nobody's.
+detail_total=0
+for leg in "$hop_call_id" "$carrier_call_id"; do
+  detail="$(api_call GET "$(exchange_path "$leg")" | jq '.packets | length')"
+  listed="$(api_call GET '/captures?kind=call&hours=1&limit=1000' |
+    jq --arg id "$leg" '[.[] | select(.call_id == $id)][0].packets // 0')"
+  [ "$detail" -gt 0 ] && [ "$detail" = "$listed" ] ||
+    fail "the list counts $listed SIP packets for $leg and the detail shows $detail"
+  detail_total=$((detail_total + detail))
+  operator_call GET '/operator/captures?kind=call&hours=1&limit=1000' |
+    jq -e --arg id "$leg" '[.[] | select(.call_id == $id)][0] | .packets == '"$detail"'
+      and .attributed.organisation == "Example Office"' >/dev/null ||
+    fail "the operator's list does not name the organisation on $leg with the packets the detail shows ($detail)"
+done
+printf '   (the organisation reads %s SIP packets over both legs)\n' "$detail_total"
+
+# The control: another organisation reads nothing of either Call-ID, though the first organisation reads both.
+rival_cookies="$work/rival-cookies"
+rival="$(operator_call POST /operator/organisations \
+  '{"name": "Rival Office", "time_zone": "Europe/Amsterdam", "dialling_plan": {"country_code": "1", "national_prefix": "1", "international_prefix": "011", "emergency_numbers": ["911"]}}' | jq -r .id)"
+[ -n "$rival" ] && [ "$rival" != null ] || fail "the second organisation was not created"
+operator_call POST "/operator/organisations/$rival/hostnames" '{"hostname": "rival.test"}' >/dev/null
+link="$(operator_call POST "/operator/organisations/$rival/invite" '{"email": "rival@example.com"}' | jq -r .link)"
+request "$first_address" rival.test "$rival_cookies" POST /setup "$(jq -cn --arg invite "${link##*invite=}" '{invite: $invite, setup: {
+  organisation: {name: "Rival Office", time_zone: "Europe/Amsterdam"},
+  administrator: {name: "Jo Rival", password: "correct horse battery staple"}, extensions: null}}')" >/dev/null ||
+  fail "the second organisation's administrator could not be set up"
+rival_status() {
+  curl --silent --output /dev/null --write-out '%{http_code}' --cookie "$rival_cookies" \
+    --resolve "rival.test:$port:$first_address" "http://rival.test:$port/api/v1$1"
+}
+for leg in "$hop_call_id" "$carrier_call_id"; do
+  [ "$(rival_status "$(exchange_path "$leg")")" = 404 ] ||
+    fail "another organisation could read the capture of $leg"
+  request "$first_address" rival.test "$rival_cookies" GET "/calls?call_id=$(uri_encoded "$leg")" |
+    jq -e 'length == 0' >/dev/null || fail "another organisation was shown the call with Call-ID $leg"
+  [ "$(office_status "$(exchange_path "$leg")")" = 200 ] ||
+    fail "the control failed: the organisation itself cannot read the capture of $leg"
+done
+request "$first_address" rival.test "$rival_cookies" GET '/captures?kind=call&hours=1&limit=1000' |
+  jq -e --arg hop "$hop_call_id" --arg carrier "$carrier_call_id" \
+    'all(.[]; .call_id != $hop and .call_id != $carrier)' >/dev/null ||
+  fail "another organisation's capture list shows the placed call's exchanges"
+set_via_owner false
+
+step "a call placed through a trunk another node registers is captured whole for its organisation: passed"
+
 # ── V1: a voice bot's requests reaching the node that does not hold its session ──────────────────────────
 
 step "V1: a call on the first node hands the caller to a bot, which asks the second node for everything"

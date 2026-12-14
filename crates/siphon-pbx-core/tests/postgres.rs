@@ -7792,6 +7792,100 @@ async fn an_organisation_reads_only_the_captured_calls_it_claimed() {
     test.finish().await.expect("cleanup");
 }
 
+/// A call placed through a trunk another node registers has two Call-IDs the organisation did not send
+/// itself: the leg to the owning node and the leg the owning node places to the carrier. Both are claimed
+/// as they are created, and the organisation then reads the whole exchange of each.
+#[tokio::test]
+async fn an_organisation_reads_both_legs_of_a_placed_call_and_another_organisation_neither() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let other = tenants::create(
+        database,
+        &the_operator(&test).await,
+        &amsterdam("Other Office"),
+        &a_plan(),
+    )
+    .await
+    .expect("second organisation");
+    let now = jiff::Timestamp::now();
+    capture::ensure_partitions(database, now)
+        .await
+        .expect("partitions");
+    let at = |seconds: i64| {
+        now.checked_add(jiff::SignedDuration::from_secs(seconds))
+            .expect("in range")
+    };
+    let hop = "b2b-hop@192.0.2.10";
+    let carrier = "b2b-carrier@192.0.2.11";
+    let hop_ladder = [
+        "INVITE sip:+15550100@pbx.example",
+        "SIP/2.0 100 Trying",
+        "SIP/2.0 200 OK",
+        "ACK sip:+15550100@pbx.example",
+        "BYE sip:+15550100@pbx.example",
+        "SIP/2.0 200 OK",
+    ];
+    let carrier_ladder = [
+        "INVITE sip:+15550100@carrier.example",
+        "SIP/2.0 401 Unauthorized",
+        "ACK sip:+15550100@carrier.example",
+        "INVITE sip:+15550100@carrier.example",
+        "SIP/2.0 100 Trying",
+        "SIP/2.0 180 Ringing",
+        "SIP/2.0 200 OK",
+        "ACK sip:+15550100@carrier.example",
+    ];
+    let mut packets = Vec::new();
+    for (index, line) in hop_ladder.iter().enumerate() {
+        packets.push(sip_packet(hop, at(index as i64), line));
+    }
+    for (index, line) in carrier_ladder.iter().enumerate() {
+        packets.push(sip_packet(carrier, at(index as i64), line));
+    }
+    capture::store(database, &packets).await.expect("store");
+
+    // The claims are made as each leg is created, a moment before its first packet.
+    for leg in [hop, carrier] {
+        assert!(
+            capture::claim(database, &tenant, leg, at(-1))
+                .await
+                .expect("claim"),
+            "{leg}"
+        );
+    }
+
+    for (leg, ladder) in [(hop, hop_ladder.len()), (carrier, carrier_ladder.len())] {
+        let mine = capture::exchange_packets(database, CaptureScope::Tenant(&tenant), leg, 100)
+            .await
+            .expect("the claiming organisation reads the leg");
+        assert_eq!(mine.len(), ladder, "{leg} is read whole");
+        // The control: the same read as an organisation that claimed nothing finds nothing.
+        assert!(
+            matches!(
+                capture::exchange_packets(database, CaptureScope::Tenant(&other), leg, 100).await,
+                Err(Error::NotFound("exchange"))
+            ),
+            "{leg} is not another organisation's"
+        );
+    }
+    let listed =
+        capture::recent_exchanges(database, CaptureScope::Tenant(&tenant), None, at(-3600), 10)
+            .await
+            .expect("exchanges");
+    assert_eq!(
+        listed.iter().map(|exchange| exchange.packets).sum::<i64>() as usize,
+        hop_ladder.len() + carrier_ladder.len(),
+        "the list counts what the details show"
+    );
+    assert!(
+        capture::recent_exchanges(database, CaptureScope::Tenant(&other), None, at(-3600), 10)
+            .await
+            .expect("exchanges")
+            .is_empty()
+    );
+    test.finish().await.expect("cleanup");
+}
+
 /// A captured SIP message built the way the collector files one, attributed against `peers`.
 fn attributed(
     peers: &attribution::Directory,

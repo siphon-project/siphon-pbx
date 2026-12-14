@@ -32,6 +32,7 @@
 
 use std::time::Duration;
 
+use siphon_pbx_core::TenantId;
 use siphon_pbx_core::calls::{LegEnd, LegRecord};
 use tokio::sync::mpsc;
 
@@ -150,7 +151,7 @@ pub async fn serve(
         }
     }
     let extension = siphon_pbx_core::registrations::parse_aor(&aor).map(|(number, _)| number);
-    follow(sip_call_id, extension, control, mailbox, services).await
+    follow(sip_call_id, extension, None, control, mailbox, services).await
 }
 
 /// Place the one leg a trunk hop asks for, through this node's own siphon-sip, and relay its outcome.
@@ -239,14 +240,19 @@ async fn call_out(
             return reject(control, sip_call_id, 503, Ending::ClusterHop).await;
         }
     }
-    follow(sip_call_id, None, control, mailbox, services).await
+    follow(sip_call_id, None, Some(&tenant), control, mailbox, services).await
 }
 
 /// Follow the one dial a hop placed to its end, relaying its outcome as the hop's final response and
 /// keeping its legs on the calling node's record. `extension` is the phone's, for a ring.
+///
+/// `claim_for` is the organisation a call out names: each leg it places is claimed for it as it is created,
+/// so the organisation reads the carrier exchange next to the call that asked for it (a claim only reaches
+/// back a minute). A ring hop names no organisation here and claims nothing.
 async fn follow(
     sip_call_id: &str,
     extension: Option<String>,
+    claim_for: Option<&TenantId>,
     control: &dyn CallControl,
     mut mailbox: mpsc::Receiver<CallInput>,
     services: &Services,
@@ -265,17 +271,32 @@ async fn follow(
             CallInput::Branch(branch) => {
                 let at = services.clock.now();
                 match branch.ended {
-                    None => legs.created(LegRecord {
-                        leg_id: branch.leg_id,
-                        sip_call_id: branch.sip_call_id,
-                        target: branch.target,
-                        aor: branch.aor,
-                        extension_number: extension.clone(),
-                        started_at: at,
-                        ended: None,
-                        kind: siphon_pbx_core::calls::LegKind::Branch,
-                        presented_caller: None,
-                    }),
+                    None => {
+                        if let Some(tenant) = claim_for
+                            && let Err(error) = services
+                                .history
+                                .claim(tenant, &branch.sip_call_id, at)
+                                .await
+                        {
+                            tracing::error!(
+                                sip_call_id,
+                                leg = branch.sip_call_id,
+                                %error,
+                                "cannot claim a leg's capture; the call detail will not show that leg's traffic"
+                            );
+                        }
+                        legs.created(LegRecord {
+                            leg_id: branch.leg_id,
+                            sip_call_id: branch.sip_call_id,
+                            target: branch.target,
+                            aor: branch.aor,
+                            extension_number: extension.clone(),
+                            started_at: at,
+                            ended: None,
+                            kind: siphon_pbx_core::calls::LegKind::Branch,
+                            presented_caller: None,
+                        });
+                    }
                     Some(ended) => {
                         legs.ended(
                             &branch.leg_id,

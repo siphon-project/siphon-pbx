@@ -1248,7 +1248,7 @@ pub(crate) async fn run_flow(
             .claim(&tenant, sip_call_id, started_at)
             .await
     } else {
-        // A call this PBX placed has no capture to claim by its own Call-ID; the record names its legs.
+        // A placed call has no inbound leg; the originate driver and a trunk's owning node claim the legs they place.
         Ok(true)
     } {
         Ok(true) => {}
@@ -25990,6 +25990,67 @@ pub(crate) mod tests {
         assert!(finished.records.is_empty(), "{:?}", finished.records);
         assert_eq!(finished.hop_legs.len(), 1);
         assert_eq!(finished.hop_legs[0].1[0].extension_number, None);
+    }
+
+    /// The carrier leg an owning node places for another node's call is the organisation's traffic, named
+    /// by the hop, and is claimed for it as the leg is created: a claim reaches back only a minute, so a
+    /// late one would leave the carrier exchange showing as no organisation's. A leg's later events (it
+    /// ending) claim nothing more.
+    #[tokio::test]
+    async fn the_carrier_leg_of_a_trunk_hop_is_claimed_for_the_organisation_the_hop_names() {
+        let leg = |ended| {
+            CallInput::Branch(crate::legs::Branch {
+                leg_id: "leg-1".to_owned(),
+                sip_call_id: "carrier-leg@example.invalid".to_owned(),
+                target: "sip:+15550100@carrier.test:5060".to_owned(),
+                aor: None,
+                ended,
+            })
+        };
+        let finished = run_call_with(
+            a_valid_trunk_hop(None),
+            trunk_hop_handover(),
+            Plan {
+                ring: Some(RingResult::Answered),
+                branches: vec![
+                    leg(None),
+                    leg(Some(crate::legs::BranchEnd {
+                        outcome: LegOutcome::Answered,
+                        code: Some(200),
+                        reason: None,
+                    })),
+                ],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let claimed: Vec<(TenantId, String)> = finished
+            .claims
+            .iter()
+            .map(|(tenant, call_id, _)| (tenant.clone(), call_id.clone()))
+            .collect();
+        assert_eq!(
+            claimed,
+            vec![(
+                TenantId::new(ORGANISATION),
+                "carrier-leg@example.invalid".to_owned()
+            )],
+            "the carrier leg is claimed once, for the organisation the hop names"
+        );
+        // The control: the hop's own Call-ID is the calling node's leg, claimed by the calling node, and a
+        // hop that places no leg claims nothing.
+        let none = run_call_with(
+            a_valid_trunk_hop(None),
+            trunk_hop_handover(),
+            Plan {
+                ring: Some(RingResult::Answered),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(none.claims.is_empty(), "{:?}", none.claims);
     }
 
     /// The carrier's own refusal is relayed back as the hop's final response, so the calling node's hunt

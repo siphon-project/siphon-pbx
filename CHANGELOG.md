@@ -8,6 +8,15 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **The SIP capture of a call placed through the API is complete for its organisation, and the call detail no longer
+  invents an inbound leg.** A placed call's own Call-ID is the leg this PBX placed, and the carrier leg a trunk's
+  owning node places for it (`outbound_via_owner`) has a Call-ID of its own; neither was claimed for the
+  organisation, so the organisation read two packets of the call and the carrier exchange showed as no
+  organisation's. The originate driver now claims each leg it places as it is created (a claim reaches back only a
+  minute), and the owning node claims the carrier leg of a hop call out for the organisation the hop names. The
+  call detail of a call placed by this PBX (`origin` `api`) lists the legs it placed and no inbound leg, so no
+  Call-ID appears twice. A hop that rings a phone on another node names no organisation, so that leg is still
+  not claimed.
 - **A queue with callers on both nodes of a cluster no longer rings one agent twice, keeps ringing an agent who is
   on a call on the other node, or skips the agent's wrap-up.** Each node runs its own queue engine for a queue and
   they shared nothing, so both offered the same free agent (the phone got two INVITEs), an agent talking to a
