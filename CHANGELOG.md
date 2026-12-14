@@ -6,6 +6,18 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **A queue with callers on both nodes of a cluster no longer rings one agent twice, keeps ringing an agent who is
+  on a call on the other node, or skips the agent's wrap-up.** Each node runs its own queue engine for a queue and
+  they shared nothing, so both offered the same free agent (the phone got two INVITEs), an agent talking to a
+  caller on one node was still free to the other, and wrap-up held only on the node that carried the call. Before
+  an offer a node now asks the cluster whether the agent is on a call anywhere, and takes a short-lived claim on
+  the agent in Postgres (migration 0155, `queue_agent_claims`) that another node cannot take until it is let go or
+  has expired; the same row holds an agent for the queue's wrap-up across nodes. If a node cannot be asked, the
+  offer goes ahead and the claim is the guard. **First come, first served order and announced positions still
+  hold per node only**, and wait for the queue ownership fix in 1.0.15 (#560). Dynamic queue login is unchanged.
+
 ## [1.0.13] - 2026-12-11
 
 ### Changed

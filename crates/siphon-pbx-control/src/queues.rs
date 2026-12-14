@@ -36,7 +36,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use siphon_pbx_core::TenantId;
+use siphon_pbx_core::cluster_busy::ClusterBusy;
 use siphon_pbx_core::db::Database;
+use siphon_pbx_core::offer_claims::OfferClaims;
 use siphon_pbx_flow::directory::{Directory, StaticDirectory};
 use siphon_pbx_flow::ids::{ExtensionId, QueueId};
 use siphon_pbx_flow::queue::{CallKey, QueueAction, QueueEngine, QueueTimerId};
@@ -66,6 +68,11 @@ const LOOK_AGAIN_EVERY: Duration = Duration::from_secs(2);
 /// the answer changes while a caller waits. A second is short enough that an agent who hangs up is
 /// offered the next caller promptly, and long enough that a burst of engine inputs costs one query.
 const SNAPSHOT_GOOD_FOR: Duration = Duration::from_secs(1);
+
+/// How long an offer claim outlasts the ring it was taken for, so a claim does not lapse while the phone is
+/// still ringing. The claim is let go as soon as the offer ends; this only bounds how long one outlives a
+/// node that died holding it.
+const CLAIM_MARGIN: Duration = Duration::from_secs(10);
 
 /// How long a queue with nobody in it is kept before its task retires.
 ///
@@ -150,6 +157,66 @@ pub struct Queues {
     live: Registry,
     source: Arc<dyn QueueDirectory>,
     clock: Arc<dyn Clock>,
+    cluster: Cluster,
+}
+
+/// What a queue asks of the rest of the cluster before it rings an agent: whether the agent is busy
+/// anywhere, and the claim that keeps two nodes from ringing the agent at once.
+#[derive(Clone)]
+struct Cluster {
+    busy: Arc<dyn ClusterBusy>,
+    claims: Arc<dyn OfferClaims>,
+}
+
+impl Cluster {
+    /// A process that is not coordinating with any other: nobody is busy elsewhere and every claim is
+    /// granted. What [`Queues::new`] starts from, and what a test of one queue's own behaviour wants; the
+    /// server always replaces it ([`Queues::with_cluster`]).
+    fn alone() -> Self {
+        Self {
+            busy: Arc::new(siphon_pbx_core::cluster_busy::ClusterBusySlot::default()),
+            claims: Arc::new(Unclaimed),
+        }
+    }
+}
+
+/// Grants every claim and remembers none.
+struct Unclaimed;
+
+impl OfferClaims for Unclaimed {
+    fn claim<'a>(
+        &'a self,
+        _: &'a TenantId,
+        _: &'a str,
+        _: Duration,
+    ) -> siphon_pbx_core::offer_claims::ClaimFuture<'a, bool> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn release<'a>(
+        &'a self,
+        _: &'a TenantId,
+        _: &'a str,
+    ) -> siphon_pbx_core::offer_claims::ClaimFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn hold<'a>(
+        &'a self,
+        _: &'a TenantId,
+        _: &'a str,
+        _: Duration,
+    ) -> siphon_pbx_core::offer_claims::ClaimFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn holds<'a>(
+        &'a self,
+        _: &'a TenantId,
+        _: &'a [String],
+    ) -> siphon_pbx_core::offer_claims::ClaimFuture<'a, Vec<(String, jiff::Timestamp)>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 impl std::fmt::Debug for Queues {
@@ -164,7 +231,22 @@ impl Queues {
             live: Arc::new(Mutex::new(HashMap::new())),
             source,
             clock,
+            cluster: Cluster::alone(),
         }
+    }
+
+    /// Coordinate with the other nodes of the cluster: `busy` says whether an agent is on a call or
+    /// wrapping up anywhere, and `claims` is the one-statement claim two nodes race for before ringing the
+    /// same agent. Without this a queue judges its agents by what this process alone knows, which is right
+    /// for one node and wrong for several.
+    #[must_use]
+    pub fn with_cluster(
+        mut self,
+        busy: Arc<dyn ClusterBusy>,
+        claims: Arc<dyn OfferClaims>,
+    ) -> Self {
+        self.cluster = Cluster { busy, claims };
+        self
     }
 
     /// How many queues are running. For the leak test: a deployment whose lines are all empty holds
@@ -255,6 +337,8 @@ impl Queues {
             offer: 0,
             source: Arc::clone(&self.source),
             clock: Arc::clone(&self.clock),
+            cluster: self.cluster.clone(),
+            held: BTreeMap::new(),
             snapshot: Arc::new(snapshot),
             snapshot_at: Instant::now(),
             look_again_at: None,
@@ -335,6 +419,9 @@ struct QueueTask {
     offer: u64,
     source: Arc<dyn QueueDirectory>,
     clock: Arc<dyn Clock>,
+    cluster: Cluster,
+    /// The agents this queue holds an offer claim on, by the caller they were offered to.
+    held: BTreeMap<CallKey, Vec<ExtensionId>>,
     snapshot: Arc<StaticDirectory>,
     snapshot_at: Instant,
     /// When to look at the agents again, while anybody is waiting.
@@ -382,18 +469,154 @@ impl QueueTask {
         while !pending.is_empty() {
             let batch = std::mem::take(&mut pending);
             let mut gone: Vec<CallKey> = Vec::new();
-            self.carry_out_once(batch, &mut gone).await;
+            let mut unclaimed: Vec<CallKey> = Vec::new();
+            self.carry_out_once(batch, &mut gone, &mut unclaimed).await;
             for call in gone {
+                self.release_claims(call).await;
                 let directory = self.directory().await;
                 let now = self.clock.now();
                 pending.extend(self.engine.leave(call, now, directory.as_ref()));
+            }
+            // **An offer no agent could be rung for is an offer that failed**, which is what the engine
+            // already knows how to continue from: it rests those agents for the retry pause and offers the
+            // next ones per the strategy, so a caller whose first agent is busy elsewhere is not left
+            // waiting on one nobody will ring.
+            for call in unclaimed {
+                let directory = self.directory().await;
+                let now = self.clock.now();
+                pending.extend(self.engine.offer_failed(call, now, directory.as_ref()));
             }
         }
         self.settle();
     }
 
-    /// One batch of actions, collecting the callers whose mailbox is closed.
-    async fn carry_out_once(&mut self, actions: Vec<QueueAction>, gone: &mut Vec<CallKey>) {
+    /// Which of `agents` this queue may ring for `call`, claiming each of them.
+    ///
+    /// An agent is skipped when they are on a call or wrapping up anywhere in the cluster, or when another
+    /// node holds the claim on them. **When the other nodes cannot be asked the agents are offered anyway**
+    /// and the nodes are named in a warning: refusing would leave callers waiting on an outage that has
+    /// nothing to do with them, and the claim, which every node reaches through the one database, is what
+    /// still keeps two nodes from ringing one agent. A claim that cannot be made at all (the database is
+    /// down) offers too, with an error: a queue that rang nobody would be the worse failure.
+    async fn claim_agents(&mut self, call: CallKey, agents: Vec<ExtensionId>) -> Vec<ExtensionId> {
+        let names: Vec<String> = agents
+            .iter()
+            .map(|agent| agent.as_str().to_owned())
+            .collect();
+        let report = self.cluster.busy.busy(&self.tenant, &names).await;
+        if !report.unreachable.is_empty() {
+            tracing::warn!(
+                organisation = %self.tenant,
+                queue = self.queue.as_str(),
+                call = call.0,
+                unreachable = ?report.unreachable,
+                "nodes of the cluster could not be asked which agents are on a call; offering anyway, \
+                 with the offer claim as the guard against ringing an agent twice"
+            );
+        }
+        let ttl =
+            Duration::from_secs(u64::from(self.engine.settings().agent_ring_secs)) + CLAIM_MARGIN;
+        let mut offerable = Vec::new();
+        for agent in agents {
+            if let Some(busy) = report.busy.get(agent.as_str()) {
+                tracing::debug!(
+                    organisation = %self.tenant,
+                    queue = self.queue.as_str(),
+                    call = call.0,
+                    agent = agent.as_str(),
+                    ?busy,
+                    "an agent is busy elsewhere in the cluster; not offered the caller"
+                );
+                continue;
+            }
+            match self
+                .cluster
+                .claims
+                .claim(&self.tenant, agent.as_str(), ttl)
+                .await
+            {
+                Ok(true) => offerable.push(agent),
+                Ok(false) => tracing::debug!(
+                    organisation = %self.tenant,
+                    queue = self.queue.as_str(),
+                    call = call.0,
+                    agent = agent.as_str(),
+                    "another node is already ringing this agent; not offered the caller"
+                ),
+                Err(error) => {
+                    tracing::error!(
+                        organisation = %self.tenant,
+                        queue = self.queue.as_str(),
+                        call = call.0,
+                        agent = agent.as_str(),
+                        %error,
+                        "the offer claim could not be taken; offering the agent without it"
+                    );
+                    offerable.push(agent);
+                }
+            }
+        }
+        if !offerable.is_empty() {
+            self.held.insert(call, offerable.clone());
+        }
+        offerable
+    }
+
+    /// Let go of the claims held for `call`'s offer: it was answered, refused, withdrawn, or the caller left.
+    async fn release_claims(&mut self, call: CallKey) {
+        let Some(agents) = self.held.remove(&call) else {
+            return;
+        };
+        for agent in agents {
+            if let Err(error) = self
+                .cluster
+                .claims
+                .release(&self.tenant, agent.as_str())
+                .await
+            {
+                // The claim lapses by itself at its expiry, so this costs the agent a short wait and no more.
+                tracing::error!(
+                    organisation = %self.tenant,
+                    queue = self.queue.as_str(),
+                    agent = agent.as_str(),
+                    %error,
+                    "an offer claim could not be released; it lapses on its own"
+                );
+            }
+        }
+    }
+
+    /// An agent's queue call ended: hold them for the queue's wrap-up where every node can see it, since
+    /// only this node's engine knows to leave them alone.
+    async fn hold_for_wrap_up(&self, agent: &ExtensionId) {
+        let wrap_up = Duration::from_secs(u64::from(self.engine.settings().wrap_up_secs));
+        if wrap_up.is_zero() {
+            return;
+        }
+        if let Err(error) = self
+            .cluster
+            .claims
+            .hold(&self.tenant, agent.as_str(), wrap_up)
+            .await
+        {
+            tracing::error!(
+                organisation = %self.tenant,
+                queue = self.queue.as_str(),
+                agent = agent.as_str(),
+                %error,
+                "an agent's wrap-up could not be recorded for the other nodes"
+            );
+        }
+    }
+
+    /// One batch of actions, collecting the callers whose mailbox is closed and the callers whose offer no
+    /// agent could be rung for.
+    async fn carry_out_once(
+        &mut self,
+        actions: Vec<QueueAction>,
+        gone: &mut Vec<CallKey>,
+        unclaimed: &mut Vec<CallKey>,
+    ) {
         let ring_ms = u64::from(self.engine.settings().agent_ring_secs) * 1000;
         for action in actions {
             match action {
@@ -410,6 +633,11 @@ impl QueueTask {
                         .await;
                 }
                 QueueAction::Offer { call, agents } => {
+                    let agents = self.claim_agents(call, agents).await;
+                    if agents.is_empty() {
+                        unclaimed.push(call);
+                        continue;
+                    }
                     self.offer += 1;
                     let generation = self.offer;
                     tracing::info!(
@@ -432,6 +660,7 @@ impl QueueTask {
                     .await;
                 }
                 QueueAction::CancelOffer { call } => {
+                    self.release_claims(call).await;
                     // The generation being withdrawn is the one that is live; bumping after naming it
                     // is what makes anything still to come from it stale.
                     let generation = self.offer;
@@ -445,6 +674,7 @@ impl QueueTask {
                 // this queue the offer was answered. There is no second act of connecting them, and a
                 // verb here would be one the caller does not need. What is left is the bookkeeping.
                 QueueAction::Connect { call, agent } => {
+                    self.release_claims(call).await;
                     tracing::info!(
                         organisation = %self.tenant,
                         queue = self.queue.as_str(),
@@ -455,6 +685,7 @@ impl QueueTask {
                     self.callers.remove(&call);
                 }
                 QueueAction::Failover { call, reason } => {
+                    self.release_claims(call).await;
                     tracing::info!(
                         organisation = %self.tenant,
                         queue = self.queue.as_str(),
@@ -573,6 +804,7 @@ async fn run(
                     }
                     Message::Left { call } => {
                         task.callers.remove(&call);
+                        task.release_claims(call).await;
                         task.engine.leave(call, now, directory.as_ref())
                     }
                     Message::OfferAnswered { call, generation, agent } => {
@@ -593,6 +825,7 @@ async fn run(
                             );
                             continue;
                         }
+                        task.release_claims(call).await;
                         task.engine.offer_answered(call, agent, now, directory.as_ref())
                     }
                     Message::OfferFailed { call, generation } => {
@@ -606,9 +839,11 @@ async fn run(
                             );
                             continue;
                         }
+                        task.release_claims(call).await;
                         task.engine.offer_failed(call, now, directory.as_ref())
                     }
                     Message::AgentCallEnded { agent } => {
+                        task.hold_for_wrap_up(&agent).await;
                         task.engine.agent_call_ended(&agent, now, directory.as_ref())
                     }
                 };
@@ -1219,5 +1454,464 @@ mod tests {
             "the queue looked again and found 201"
         );
         waiting.left().await;
+    }
+
+    // ── two nodes ───────────────────────────────────────────────────────────────────────────────────
+
+    use siphon_pbx_core::cluster_busy::{Busy, ClusterBusyReport};
+    use siphon_pbx_core::offer_claims::ClaimFuture;
+    use std::collections::HashMap as Map;
+
+    /// The claims table two nodes share, as each node sees it. Expiry runs on the test's paused clock,
+    /// where Postgres' own is `now()`; the statement itself is raced against a real database in the core
+    /// crate's tests.
+    #[derive(Default)]
+    struct SharedClaims {
+        rows: std::sync::Mutex<Map<String, (String, Instant)>>,
+        ttls: std::sync::Mutex<Vec<Duration>>,
+    }
+
+    impl SharedClaims {
+        fn rows(&self) -> std::sync::MutexGuard<'_, Map<String, (String, Instant)>> {
+            self.rows
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+
+        /// A claim somebody else wrote, as a node that has since died left it.
+        fn leave(&self, extension: &str, holder: &str, lasting: Duration) {
+            self.rows().insert(
+                extension.to_owned(),
+                (holder.to_owned(), Instant::now() + lasting),
+            );
+        }
+
+        fn held(&self) -> Vec<String> {
+            let now = Instant::now();
+            let mut held: Vec<String> = self
+                .rows()
+                .iter()
+                .filter(|(_, (_, until))| *until > now)
+                .map(|(extension, _)| extension.clone())
+                .collect();
+            held.sort();
+            held
+        }
+    }
+
+    /// One node's view of the shared claims.
+    struct NodeClaims {
+        node: &'static str,
+        shared: Arc<SharedClaims>,
+        /// Make every claim fail with a database error, to see what the queue does without its guard.
+        broken: bool,
+    }
+
+    impl OfferClaims for NodeClaims {
+        fn claim<'a>(
+            &'a self,
+            _: &'a TenantId,
+            extension: &'a str,
+            ttl: Duration,
+        ) -> ClaimFuture<'a, bool> {
+            Box::pin(async move {
+                if self.broken {
+                    return Err(siphon_pbx_core::Error::Invalid("database down".to_owned()));
+                }
+                self.shared
+                    .ttls
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(ttl);
+                let now = Instant::now();
+                let mut rows = self.shared.rows();
+                if let Some((holder, until)) = rows.get(extension)
+                    && *until > now
+                    && holder != self.node
+                {
+                    return Ok(false);
+                }
+                rows.insert(extension.to_owned(), (self.node.to_owned(), now + ttl));
+                Ok(true)
+            })
+        }
+
+        fn release<'a>(&'a self, _: &'a TenantId, extension: &'a str) -> ClaimFuture<'a, ()> {
+            Box::pin(async move {
+                let mut rows = self.shared.rows();
+                if rows
+                    .get(extension)
+                    .is_some_and(|(holder, _)| holder == self.node)
+                {
+                    rows.remove(extension);
+                }
+                Ok(())
+            })
+        }
+
+        fn hold<'a>(
+            &'a self,
+            _: &'a TenantId,
+            extension: &'a str,
+            duration: Duration,
+        ) -> ClaimFuture<'a, ()> {
+            Box::pin(async move {
+                let until = Instant::now() + duration;
+                let mut rows = self.shared.rows();
+                let until = rows
+                    .get(extension)
+                    .map_or(until, |(_, existing)| (*existing).max(until));
+                rows.insert(extension.to_owned(), (self.node.to_owned(), until));
+                Ok(())
+            })
+        }
+
+        fn holds<'a>(
+            &'a self,
+            _: &'a TenantId,
+            _: &'a [String],
+        ) -> ClaimFuture<'a, Vec<(String, jiff::Timestamp)>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    /// What the rest of the cluster says is busy, which a test sets.
+    #[derive(Default)]
+    struct ScriptedBusy {
+        report: std::sync::Mutex<ClusterBusyReport>,
+    }
+
+    impl ScriptedBusy {
+        fn set(&self, busy: &[&str], unreachable: &[&str]) {
+            *self
+                .report
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = ClusterBusyReport {
+                busy: busy
+                    .iter()
+                    .map(|extension| ((*extension).to_owned(), Busy::OnCall))
+                    .collect(),
+                unreachable: unreachable.iter().map(|node| (*node).to_owned()).collect(),
+            };
+        }
+    }
+
+    impl ClusterBusy for ScriptedBusy {
+        fn busy<'a>(
+            &'a self,
+            _: &'a TenantId,
+            extensions: &'a [String],
+        ) -> siphon_pbx_core::cluster_busy::BusyFuture<'a> {
+            let mut report = self
+                .report
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            report
+                .busy
+                .retain(|extension, _| extensions.contains(extension));
+            Box::pin(async move { report })
+        }
+    }
+
+    /// One node of a cluster: its own queues and directory, the claims and the busy view all share.
+    fn a_node(
+        settings: QueueSettings,
+        node: &'static str,
+        shared: &Arc<SharedClaims>,
+        busy: &Arc<ScriptedBusy>,
+        broken: bool,
+    ) -> Arc<Queues> {
+        let (queues, _) = a_queue(settings, &[]);
+        let queues = Arc::try_unwrap(queues)
+            .expect("nothing else holds the queues yet")
+            .with_cluster(
+                Arc::clone(busy) as Arc<dyn ClusterBusy>,
+                Arc::new(NodeClaims {
+                    node,
+                    shared: Arc::clone(shared),
+                    broken,
+                }),
+            );
+        Arc::new(queues)
+    }
+
+    async fn join(queues: &Queues) -> (Waiting, mpsc::Receiver<CallInput>) {
+        let (inputs, mailbox) = mpsc::channel(64);
+        let waiting = queues
+            .join(&tenant(), &QueueId::from("sales"), inputs)
+            .await
+            .expect("the caller joins");
+        (waiting, mailbox)
+    }
+
+    /// How many offers a caller has been sent, over the next `seconds` of the test's clock, drained as it
+    /// goes so a ring that is withdrawn and tried again is counted each time.
+    async fn offers_over(mailbox: &mut mpsc::Receiver<CallInput>, seconds: u64) -> usize {
+        let mut count = 0;
+        for _ in 0..seconds {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            count += told(mailbox)
+                .await
+                .iter()
+                .filter(|input| matches!(input, CallInput::QueueOffer { .. }))
+                .count();
+        }
+        count
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_free_agent_with_callers_on_both_nodes_is_offered_to_one_caller_only() {
+        let shared = Arc::new(SharedClaims::default());
+        let busy = Arc::new(ScriptedBusy::default());
+        let one_agent = settings(QueueStrategy::Linear, &["201"]);
+        let node_a = a_node(one_agent.clone(), "node-a", &shared, &busy, false);
+        let node_b = a_node(one_agent, "node-b", &shared, &busy, false);
+
+        let (first, mut first_mailbox) = join(&node_a).await;
+        let (second, mut second_mailbox) = join(&node_b).await;
+        let at_first = told(&mut first_mailbox).await;
+        let at_second = told(&mut second_mailbox).await;
+        let offers = [&at_first, &at_second]
+            .iter()
+            .filter(|told| offered(told).is_some())
+            .count();
+        assert_eq!(
+            offers, 1,
+            "one agent is rung for one caller, not for both: {at_first:?} / {at_second:?}"
+        );
+        assert!(
+            offered(&at_first).is_some(),
+            "the caller who got there first holds the agent"
+        );
+        assert!(
+            at_second.contains(&CallInput::QueueHoldMusic {
+                prompt: PromptId::from("hold")
+            }),
+            "the other still waits, with hold music: {at_second:?}"
+        );
+        // The control: the refusal was the claim and nothing else. Once the first caller is out of the
+        // line the claim is let go and the second caller is offered the same agent.
+        first.left().await;
+        let _ = told(&mut first_mailbox).await;
+        assert_eq!(
+            offers_over(&mut second_mailbox, 8).await,
+            1,
+            "with the claim released the other node's caller is offered the agent"
+        );
+        second.left().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_agent_on_a_call_on_the_other_node_is_not_offered_until_it_ends_and_wrap_up_passes()
+    {
+        let shared = Arc::new(SharedClaims::default());
+        let busy = Arc::new(ScriptedBusy::default());
+        let node_a = a_node(
+            settings(QueueStrategy::Linear, &["201"]),
+            "node-a",
+            &shared,
+            &busy,
+            false,
+        );
+        busy.set(&["201"], &[]);
+        let (waiting, mut mailbox) = join(&node_a).await;
+        assert_eq!(
+            offers_over(&mut mailbox, 20).await,
+            0,
+            "201 is on a call the other node carries, so it is not rung"
+        );
+
+        // The call ends there. The node that carried it holds the agent for the wrap-up, which the
+        // queue's own is 15 seconds.
+        busy.set(&[], &[]);
+        shared.leave("201", "node-b", Duration::from_secs(15));
+        assert_eq!(
+            offers_over(&mut mailbox, 10).await,
+            0,
+            "the call is over but the agent is still wrapping up"
+        );
+        assert_eq!(
+            offers_over(&mut mailbox, 10).await,
+            1,
+            "the control: once the call has ended and the wrap-up has passed the agent is offered"
+        );
+        waiting.left().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_agents_call_ending_holds_the_agent_from_the_other_node_for_the_wrap_up() {
+        let shared = Arc::new(SharedClaims::default());
+        let busy = Arc::new(ScriptedBusy::default());
+        let two = settings(QueueStrategy::Linear, &["201"]);
+        let node_a = a_node(two.clone(), "node-a", &shared, &busy, false);
+        let node_b = a_node(two, "node-b", &shared, &busy, false);
+
+        let (talking, mut talking_mailbox) = join(&node_a).await;
+        let (generation, _) = offered(&told(&mut talking_mailbox).await).expect("an offer");
+        talking
+            .offer_answered(generation, ExtensionId::from("201"))
+            .await;
+        tokio::time::advance(Duration::from_millis(100)).await;
+        assert_eq!(
+            shared.held(),
+            Vec::<String>::new(),
+            "answered: the claim is let go"
+        );
+
+        // 201 is on that call, which the other node sees through the busy view.
+        busy.set(&["201"], &[]);
+        let (waiting, mut mailbox) = join(&node_b).await;
+        assert_eq!(offers_over(&mut mailbox, 5).await, 0, "201 is on a call");
+
+        // The call ends on node A, which tells its queue; the agent is no longer on a call anywhere.
+        busy.set(&[], &[]);
+        talking.agent_call_ended(ExtensionId::from("201")).await;
+        // Not `told`: the answered caller's mailbox is closed, so that returns without letting the queue run.
+        tokio::time::advance(Duration::from_millis(100)).await;
+        assert_eq!(
+            shared.held(),
+            vec!["201".to_owned()],
+            "the wrap-up is written where the other node can see it"
+        );
+        assert_eq!(
+            offers_over(&mut mailbox, 10).await,
+            0,
+            "node B leaves the agent alone while it wraps up"
+        );
+        assert_eq!(
+            offers_over(&mut mailbox, 10).await,
+            1,
+            "the control: after the wrap-up it is offered"
+        );
+        waiting.left().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_claim_whose_holder_died_frees_the_agent_once_it_expires_and_a_live_one_blocks() {
+        let shared = Arc::new(SharedClaims::default());
+        let busy = Arc::new(ScriptedBusy::default());
+        let node = a_node(
+            settings(QueueStrategy::Linear, &["201"]),
+            "node-a",
+            &shared,
+            &busy,
+            false,
+        );
+        shared.leave("201", "node-dead", Duration::from_secs(30));
+        let (waiting, mut mailbox) = join(&node).await;
+        assert_eq!(
+            offers_over(&mut mailbox, 25).await,
+            0,
+            "the holder's claim has not expired, so it blocks"
+        );
+        assert_eq!(
+            offers_over(&mut mailbox, 15).await,
+            1,
+            "the control: once the dead holder's claim has expired the agent is taken over"
+        );
+        waiting.left().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unreachable_node_does_not_stop_an_offer_and_the_claim_still_refuses_a_second_one() {
+        let shared = Arc::new(SharedClaims::default());
+        let busy = Arc::new(ScriptedBusy::default());
+        busy.set(&[], &["node-c"]);
+        let one_agent = settings(QueueStrategy::Linear, &["201"]);
+        let node_a = a_node(one_agent.clone(), "node-a", &shared, &busy, false);
+        let node_b = a_node(one_agent, "node-b", &shared, &busy, false);
+
+        let (first, mut first_mailbox) = join(&node_a).await;
+        assert!(
+            offered(&told(&mut first_mailbox).await).is_some(),
+            "a node that cannot be asked is not a reason to leave the agent unrung"
+        );
+        let (second, mut second_mailbox) = join(&node_b).await;
+        assert_eq!(
+            offered(&told(&mut second_mailbox).await),
+            None,
+            "the claim, which both nodes share, still refuses a second offer"
+        );
+        first.left().await;
+        second.left().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_its_database_a_queue_still_offers_rather_than_leaving_the_caller_unanswered() {
+        let shared = Arc::new(SharedClaims::default());
+        let busy = Arc::new(ScriptedBusy::default());
+        let node = a_node(
+            settings(QueueStrategy::Linear, &["201"]),
+            "node-a",
+            &shared,
+            &busy,
+            true,
+        );
+        let (waiting, mut mailbox) = join(&node).await;
+        assert!(offered(&told(&mut mailbox).await).is_some());
+        waiting.left().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_claim_is_taken_for_the_ring_and_let_go_on_answer_refusal_timeout_and_leaving() {
+        let shared = Arc::new(SharedClaims::default());
+        let busy = Arc::new(ScriptedBusy::default());
+        let node = a_node(
+            settings(QueueStrategy::Linear, &["201", "202", "203", "204"]),
+            "node-a",
+            &shared,
+            &busy,
+            false,
+        );
+
+        // Answered: 201 is claimed while it rings, and free of the claim once somebody has picked up.
+        let (answered, mut answered_mailbox) = join(&node).await;
+        let (generation, agents) = offered(&told(&mut answered_mailbox).await).expect("an offer");
+        assert_eq!(agents, vec!["201".to_owned()]);
+        assert_eq!(
+            shared.held(),
+            vec!["201".to_owned()],
+            "claimed while it rings"
+        );
+        assert_eq!(
+            shared.ttls.lock().unwrap().last().copied(),
+            Some(Duration::from_secs(20) + CLAIM_MARGIN),
+            "the claim outlasts the ring by a margin"
+        );
+        answered
+            .offer_answered(generation, ExtensionId::from("201"))
+            .await;
+        let _ = told(&mut answered_mailbox).await;
+        assert_eq!(shared.held(), Vec::<String>::new(), "answered");
+
+        // Refused: 202 rings, nobody takes it, and the claim goes with the offer.
+        let (refused, mut refused_mailbox) = join(&node).await;
+        let (generation, agents) = offered(&told(&mut refused_mailbox).await).expect("an offer");
+        assert_eq!(agents, vec!["202".to_owned()]);
+        assert_eq!(shared.held(), vec!["202".to_owned()]);
+        refused.offer_failed(generation).await;
+        // The next agent is tried at once, so the claim now is 203's and 202's has gone.
+        let _ = told(&mut refused_mailbox).await;
+        assert_eq!(shared.held(), vec!["203".to_owned()], "refused");
+
+        // Timed out: the ring runs out, the offer is withdrawn and 203's claim goes.
+        tokio::time::advance(Duration::from_secs(21)).await;
+        let _ = told(&mut refused_mailbox).await;
+        assert!(
+            !shared.held().contains(&"203".to_owned()),
+            "timed out: {:?}",
+            shared.held()
+        );
+
+        // The caller leaving: whatever is claimed for them is let go.
+        let (leaving, mut leaving_mailbox) = join(&node).await;
+        let _ = told(&mut leaving_mailbox).await;
+        assert!(!shared.held().is_empty(), "claimed for the leaving caller");
+        leaving.left().await;
+        let _ = told(&mut leaving_mailbox).await;
+        refused.left().await;
+        let _ = told(&mut refused_mailbox).await;
+        assert_eq!(shared.held(), Vec::<String>::new(), "left");
     }
 }

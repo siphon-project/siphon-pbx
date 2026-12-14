@@ -37,6 +37,10 @@
 #                                        address: the second node hands both to the first, which holds the
 #                                        session, and the call leaves the bot's block by the option the bot
 #                                        chose. Asserted on the call record and its path.
+#   Q1  one queue, callers on both   a queue of one agent (202, on the second node) with a caller waiting on each
+#       nodes                            node: the agent's phone, which refuses every ring so the queue keeps
+#                                        offering, never has two INVITEs open at once, and was rung more than
+#                                        once (the control: an agent nobody rang would also pass)
 #   R1  (valkey only) the bindings      each phone's binding is in the Valkey under the prefix of the node it
 #       in the Valkey                    registered on, and no key is under any other prefix
 #   R2  the second node's siphon-sip    restarted after B, then 203 registers there: with the Valkey the
@@ -153,7 +157,7 @@ for scenario in register_uac.xml invite_out_nat_uac.xml phone_answers_uas.xml \
   phone_rings_on_connecting_uas.xml invite_ring_answered_uac.xml invite_dropped_uac.xml voicemail.pcap \
   invite_ring_answered_held_uac.xml phone_answers_ended_uas.xml \
   invite_final_uac.xml stub_bot.py invite_voice_bot_uac.xml invite_contact_answered_uac.xml \
-  stub_translator.py stub_transcriber.py; do
+  stub_translator.py stub_transcriber.py invite_queue_waits_uac.xml queue_agent_counter.py; do
   cp "$here/$scenario" "$work/scenarios/$scenario"
 done
 sipp_image="ctaloi/sipp:latest@sha256:c459f2340443ddcc159227efc798217dbdaad0dbe88b76b78b1a876aa271986a"
@@ -1033,6 +1037,59 @@ second_pbx_log() { second logs --no-color siphon-pbx | sed "s/$(printf '\033')\[
   fail "the hop with a bad MAC was not refused for its signature"
 
 step "both nodes ring each other's phones, and refuse forged hops: passed"
+
+# ── Q1: one queue, callers on both nodes, one agent ──────────────────────────────────────────────────────
+
+step "Q1: callers of one queue on both nodes are offered one agent without ringing it twice at once"
+# Each node runs a queue engine of its own for an organisation's queue, and the two share nothing but the
+# database. Before the offer claim, a caller waiting on each node meant two INVITEs to the one agent at the
+# same moment, and an agent on a call from one node kept being rung from the other. The agent here is 202,
+# registered on the second node, so the first node's engine reaches it over a cluster hop and the second
+# node's directly: the two paths that used to ring it twice.
+#
+# The agent's phone (queue_agent_counter.py) never answers: it rings, refuses each INVITE after a few seconds,
+# and counts the most INVITEs it had open at once. Refusing is what keeps the queue offering for the whole
+# window, so the count has more than one chance to go wrong, and a phone that rang at all is the control: an
+# agent nobody rang would also have no concurrent INVITEs.
+api_call POST /trunks/numbers '{"from": "+15550150"}' >/dev/null || fail "+15550150 was not added to the organisation's numbers"
+queue="$(api_call POST /queues "$(jq -cn '{
+  name: "Both nodes", strategy: "linear", max_wait_secs: 120, join_when_empty: true, leave_when_empty: false,
+  agent_ring_secs: 10, agent_retry_secs: 1, wrap_up_secs: 0, members: [{extension: "202", priority: 1}]
+}')" | jq -r .id)"
+[ -n "$queue" ] && [ "$queue" != null ] || fail "the queue of both nodes was not created"
+queue_flow="$(api_call POST /flows '{"name": "Queue on both nodes"}' | jq -r .id)"
+api_call PUT "/flows/$queue_flow/draft" "$(jq -cn --arg queue "$queue" '{revision: 1, flow: {
+  name: "Queue on both nodes",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550150"]}},
+    {id: "line", position: {x: 200, y: 0}, block: {type: "queue", queue: $queue}},
+    {id: "gave-up", position: {x: 400, y: 0}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "line"},
+    {from: "line", port: "failover", to: "gave-up"}
+  ]}}')" | jq -e '.validation.issues == []' >/dev/null || fail "the queue flow does not validate"
+api_call POST "/flows/$queue_flow/publish" '{"revision": 2}' | jq -e '.result == "published"' >/dev/null ||
+  fail "the queue flow was not published"
+counter="$(docker run --detach --network host --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+  python /scenarios/queue_agent_counter.py --host "$second_address" --port 5081 --ring-seconds 3 --duration 28)"
+phone_containers+=("$counter")
+sleep 2
+caller_first="$(sipp_detached -sf /scenarios/invite_queue_waits_uac.xml -i "$first_address" -p 5301 \
+  -mi "$first_address" -mp 6301 -s +15550150 -m 1 -timeout 60s -timeout_error "$first_address:5060")"
+caller_second="$(sipp_detached -sf /scenarios/invite_queue_waits_uac.xml -i "$second_address" -p 5302 \
+  -mi "$second_address" -mp 6302 -s +15550150 -m 1 -timeout 60s -timeout_error "$second_address:5060")"
+phone_passed "$caller_first" "a caller on the first node waited in the queue"
+phone_passed "$caller_second" "a caller on the second node waited in the queue"
+phone_passed "$counter" "the agent's phone counted its INVITEs"
+summary="$(docker logs "$counter" 2>&1 | sed -n 's/^SUMMARY //p' | tail -n 1)"
+printf '   (the agent saw: %s)\n' "$summary"
+[ -n "$summary" ] || fail "the agent's phone reported nothing: $(docker logs "$counter" 2>&1 | tail -n 20)"
+jq -e '.invites >= 2' <<<"$summary" >/dev/null ||
+  fail "the agent was rung fewer than twice, so nothing was measured (the control): $summary"
+jq -e '.max_concurrent == 1' <<<"$summary" >/dev/null ||
+  fail "the agent was rung for two callers at the same moment: $summary"
+step "a queue shared by callers on both nodes rings its agent once at a time: passed"
 
 # ── R2: the second node's siphon-sip restarted ────────────────────────────────────────────────────────────
 

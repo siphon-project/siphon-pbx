@@ -1388,6 +1388,21 @@ cannot live in the queue lives in the actor: a caller whose wait runs out while 
 ringing has its failover **held** until that ring has settled, so an agent who answers in the same
 instant gets the caller rather than talking into the voicemail the caller was about to reach.
 
+**On several nodes each node runs a queue engine of its own**, and the engines share nothing. What keeps them
+from ringing one agent for two callers is two checks made just before an offer, in the host and not in the
+engine (which stays free of I/O): the agent is asked about cluster-wide (`siphon_pbx_core::cluster_busy`,
+answered from the live-calls fan-out of every live member, so an agent on a call any node carries is skipped),
+and a short-lived claim on the agent is taken in Postgres (`siphon_pbx_core::offer_claims`, table
+`queue_agent_claims`, one statement that succeeds only when no other node holds an unexpired claim). The claim
+lasts the ring plus a margin, is let go when the offer is answered, refused or withdrawn, and a claim whose node
+died is taken over once it has expired. A caller who loses the claim is treated as an offer that failed: the
+agent rests for the retry pause and the next agent is tried. The same table carries an agent's **wrap-up**
+across nodes: the node whose queue call ended writes a hold lasting the queue's wrap-up. A node that cannot be
+asked which agents are busy is named in a warning and the offer goes ahead, **failing open**, since the claim,
+which every node reaches through the one database, still guards against a double ring. What this does not give
+is one line across the nodes: first come, first served order and announced positions hold per node only, and
+wait for a single owning node per queue.
+
 A queue's periodic announcement plays its prompt; the caller's place in the line is recorded against the
 call and **not read out**, because speaking a number needs number audio this release does not have, and
 the validator warns at publish time wherever a queue asks for it. A dynamic member takes calls only while
