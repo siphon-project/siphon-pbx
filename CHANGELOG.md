@@ -15,8 +15,9 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Changed
 
-- **siphon-sip 1.23.2.** Reads the gateway `listener` the Teams rows now carry, so calls toward Teams and their ACK and
-  BYE leave from the Teams listener on a host-namespace deploy.
+- **siphon-sip 1.23.3.** Reads the gateway `listener` the Teams rows now carry, so calls toward Teams and their ACK and
+  BYE leave from the Teams listener on a host-namespace deploy. On a cluster, a registration whose holding node is
+  gone is now taken over once its hold has run out, rather than only after a lookup failed.
 
 ### Added
 
