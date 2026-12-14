@@ -95,7 +95,7 @@ Content-Length: 0
   <!-- The retry: the same re-INVITE, at the next CSeq, carrying the credential. -->
   <recv request="INVITE" timeout="10000" crlf="true">
     <action>
-      <ereg regexp="^Digest " search_in="hdr" header="Authorization:" check_it="true" assign_to="retried_with_credentials" />
+      <ereg regexp="Digest username" search_in="hdr" header="Authorization:" check_it="true" assign_to="retried_with_credentials" />
       <log message="the bridge's re-INVITE was retried with credentials: [$retried_with_credentials]" />
     </action>
   </recv>
