@@ -14,6 +14,7 @@ use std::sync::Arc;
 use jiff::Timestamp;
 use siphon_pbx_core::access_rules::{AccessRules, Decision};
 use siphon_pbx_core::call_context::{self, BotContext, ContextSources, TrunkContext};
+use siphon_pbx_core::cluster_busy::{ClusterBusy, ClusterBusySlot};
 use siphon_pbx_core::config::UnknownServedUser;
 use siphon_pbx_core::db::Database;
 use siphon_pbx_core::geo::{Dimension, Geo, Placement, Verdict};
@@ -904,6 +905,10 @@ pub struct DatabaseResolver {
     /// The deployment's own country and network rules, shared with the API like `access_rules`. None by
     /// default, so every source passes.
     geo: Arc<Geo>,
+    /// Which extensions are on a call anywhere in the cluster, read into every directory this resolver
+    /// loads so the Extension status block answers as the queues and the voice bot's destination state do.
+    /// Nobody is busy until [`Self::with_cluster_busy`] says otherwise, which is right for one node.
+    busy: Arc<dyn ClusterBusy>,
 }
 
 impl DatabaseResolver {
@@ -924,7 +929,24 @@ impl DatabaseResolver {
             )),
             access_rules: Arc::default(),
             geo: Arc::default(),
+            busy: Arc::new(ClusterBusySlot::default()),
         }
+    }
+
+    /// The same resolver reading which extensions are on a call from `busy`, the cluster-wide answer, so an
+    /// extension on a call another node carries reads busy in the directory a flow runs against.
+    pub fn with_cluster_busy(mut self, busy: Arc<dyn ClusterBusy>) -> Self {
+        self.busy = busy;
+        self
+    }
+
+    /// The directory a flow runs against, with the cluster's word on which extensions are on a call.
+    async fn load_directory(
+        &self,
+        tenant: &TenantId,
+        now: Timestamp,
+    ) -> Result<StaticDirectory, siphon_pbx_core::Error> {
+        directory::load_with_cluster_busy(&self.database, tenant, now, self.busy.as_ref()).await
     }
 
     /// The same resolver reading organisations' access rules through `access_rules`, the copy the API
@@ -1077,7 +1099,7 @@ impl DatabaseResolver {
         };
         let teams_caller = TeamsCaller { contact_host };
         let extension = line.extension;
-        let directory = directory::load(&self.database, &tenant, now).await?;
+        let directory = self.load_directory(&tenant, now).await?;
         let live = |flow_id, version, flow: Flow, directory, tenant: TenantId, caller_extension| {
             Resolution::Live {
                 tenant,
@@ -1125,10 +1147,7 @@ impl DatabaseResolver {
             let (directory, caller_extension) = if claimed.tenant == tenant {
                 (directory, Some(extension))
             } else {
-                (
-                    directory::load(&self.database, &claimed.tenant, now).await?,
-                    None,
-                )
+                (self.load_directory(&claimed.tenant, now).await?, None)
             };
             return Ok(live(
                 Some(claimed.flow_id),
@@ -1256,7 +1275,7 @@ impl DatabaseResolver {
                 onward: continue_leg(request, return_route),
             });
         }
-        let directory = directory::load(&self.database, &tenant, now).await?;
+        let directory = self.load_directory(&tenant, now).await?;
         match request.session_case {
             SessionCase::Terminating => {
                 // Another of the organisation's own IMS lines calling is recorded as that extension's
@@ -1332,7 +1351,7 @@ impl DatabaseResolver {
                     let directory = if claimed.tenant == tenant {
                         directory
                     } else {
-                        directory::load(&self.database, &claimed.tenant, now).await?
+                        self.load_directory(&claimed.tenant, now).await?
                     };
                     let caller_extension = (claimed.tenant == tenant).then(|| extension.clone());
                     return Ok(Resolution::Live {
@@ -1606,7 +1625,7 @@ impl DatabaseResolver {
             && let Some(dialled) =
                 feature_codes::lookup_dialled(&self.database, tenant, number).await?
         {
-            let directory = directory::load(&self.database, tenant, now).await?;
+            let directory = self.load_directory(tenant, now).await?;
             let flow = feature_code_flow(&dialled);
             tracing::info!(
                 organisation = %tenant,
@@ -1635,7 +1654,7 @@ impl DatabaseResolver {
         if let Some((tenant, extension)) = &caller
             && let Some((flow_id, published)) = self.emergency_call_out(tenant, number).await?
         {
-            let directory = directory::load(&self.database, tenant, now).await?;
+            let directory = self.load_directory(tenant, now).await?;
             return Ok(Resolution::Live {
                 tenant: tenant.clone(),
                 flow_id: Some(flow_id),
@@ -1649,7 +1668,7 @@ impl DatabaseResolver {
             });
         }
         if let Some(live) = flows::live_for_number(&self.database, number).await? {
-            let directory = directory::load(&self.database, &live.tenant, now).await?;
+            let directory = self.load_directory(&live.tenant, now).await?;
             let caller_extension = own_extension(caller.as_ref(), &live.tenant);
             return Ok(Resolution::Live {
                 tenant: live.tenant,
@@ -1667,7 +1686,7 @@ impl DatabaseResolver {
         if let Some((tenant, extension)) = &caller
             && extensions::exists(&self.database, tenant, number).await?
         {
-            let directory = directory::load(&self.database, tenant, now).await?;
+            let directory = self.load_directory(tenant, now).await?;
             let flow = auto_ring_flow(number, &directory);
             return Ok(Resolution::Live {
                 tenant: tenant.clone(),
@@ -1718,7 +1737,7 @@ impl DatabaseResolver {
                         && at.organisations.contains(&tenant)
                 })
         {
-            let directory = directory::load(&self.database, &tenant, now).await?;
+            let directory = self.load_directory(&tenant, now).await?;
             let flow = auto_ring_flow(number, &directory);
             return Ok(Resolution::Live {
                 tenant,
@@ -1774,7 +1793,7 @@ impl DatabaseResolver {
             if let Some(owner) = owner
                 && let Some(live) = flows::live_catch_all(&self.database, &owner).await?
             {
-                let directory = directory::load(&self.database, &live.tenant, now).await?;
+                let directory = self.load_directory(&live.tenant, now).await?;
                 return Ok(Resolution::Live {
                     tenant: live.tenant,
                     flow_id: Some(live.flow_id),
@@ -1823,7 +1842,7 @@ impl DatabaseResolver {
             );
             return Ok(Resolution::Unknown { peer: Peer::Known });
         };
-        let directory = directory::load(&self.database, &tenant, now).await?;
+        let directory = self.load_directory(&tenant, now).await?;
         Ok(Resolution::Live {
             tenant,
             flow_id: Some(flow_id),
@@ -2241,7 +2260,7 @@ impl FlowResolver for DatabaseResolver {
             let Some(live) = flows::live_by_id(&self.database, tenant, &flow_id).await? else {
                 return Ok(None);
             };
-            let directory = directory::load(&self.database, tenant, now).await?;
+            let directory = self.load_directory(tenant, now).await?;
             Ok(Some(OutboundFlow {
                 flow_id,
                 version: live.version,

@@ -90,12 +90,12 @@ fn now() -> i64 {
 /// What reaching the other nodes takes, when this node is one of several: its forwarding rules, the key
 /// requests are signed under, and who the live members are. `None` on a node with no cluster address, which
 /// asks nobody.
-struct Peers {
+pub(crate) struct Peers {
     key: RequestKey,
     members: Vec<Instance>,
 }
 
-async fn peers(state: &AppState) -> Option<Peers> {
+pub(crate) async fn peers(state: &AppState) -> Option<Peers> {
     state.voice_forwarding.as_deref()?;
     let master = state.master_key.as_deref()?;
     match instances::live(&state.database).await {
@@ -111,7 +111,7 @@ async fn peers(state: &AppState) -> Option<Peers> {
 }
 
 /// Ask `node` for something and return what it answered, or why it could not be asked.
-async fn ask(
+pub(crate) async fn ask(
     state: &AppState,
     peers: &Peers,
     node: &NodeId,
@@ -151,7 +151,7 @@ async fn ask(
 }
 
 /// The other live members' node ids, each once.
-fn others(state: &AppState, peers: &Peers) -> Vec<NodeId> {
+pub(crate) fn others(state: &AppState, peers: &Peers) -> Vec<NodeId> {
     let mut nodes: Vec<NodeId> = Vec::new();
     for member in &peers.members {
         let Ok(node) = NodeId::parse(&member.node_id) else {
@@ -401,7 +401,7 @@ pub async fn translate_on(
 
 /// The node that signed `headers`' request, when it is a live member other than this one and the
 /// signature covers exactly this request. Everything else is answered `404`, as a route that is not there.
-async fn from_a_node(
+pub(crate) async fn from_a_node(
     state: &AppState,
     headers: &HeaderMap,
     method: &str,

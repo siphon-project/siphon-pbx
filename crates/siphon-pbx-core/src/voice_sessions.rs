@@ -414,6 +414,10 @@ struct Session {
     brief: SessionBrief,
     reports: tokio::sync::mpsc::Sender<VoiceReport>,
     phase: Phase,
+    /// The voice block's own subset of the organisation's transfer destinations: the ones this session's bot
+    /// may transfer to, and so the ones it may be told the state of. `None` is every one of them, as a block
+    /// that names none says. Set by [`VoiceSessions::limit_destinations`] once a block has the call.
+    destinations: Option<Vec<TransferDestinationName>>,
 }
 
 /// Where a session is in its life.
@@ -579,6 +583,7 @@ impl VoiceSessions {
                 brief,
                 reports: sender,
                 phase,
+                destinations: None,
             },
         );
         receiver
@@ -677,6 +682,53 @@ impl VoiceSessions {
             }
             _ => false,
         }
+    }
+
+    /// Record which of the organisation's transfer destinations the voice block that has this call lets its bot
+    /// transfer to (`None` for every one of them). It is what the destinations route lists, so the bot is told
+    /// the state of what it could transfer to and of nothing else. A session that is gone is left alone.
+    pub fn limit_destinations(
+        &self,
+        token: &SessionToken,
+        destinations: Option<Vec<TransferDestinationName>>,
+    ) {
+        if let Some(session) = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(token)
+        {
+            session.destinations = destinations;
+        }
+    }
+
+    /// The destinations the bot holding `token` may transfer to, `None` being every one of the organisation's.
+    ///
+    /// Refused as a report is, for a session that is gone or another bot's, and **only for a live session
+    /// serving a caller**: one still being prepared has no block yet, a consult transfers nobody, and one
+    /// narrowed to stopping the recording takes nothing else.
+    pub fn destination_scope(
+        &self,
+        token: &SessionToken,
+        owner: &SessionOwner,
+    ) -> Result<Option<Vec<TransferDestinationName>>, ReportError> {
+        let sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let session = sessions.get(token).ok_or(ReportError::NoSuchSession)?;
+        if !session.belongs_to(owner) {
+            return Err(ReportError::WrongBot);
+        }
+        match session.phase {
+            Phase::Preparing { .. } => return Err(ReportError::NotWaiting),
+            Phase::StopOnly => return Err(ReportError::NoSuchSession),
+            Phase::Live => {}
+        }
+        if session.brief.kind != SessionKind::Call {
+            return Err(ReportError::NotForThisSession);
+        }
+        Ok(session.destinations.clone())
     }
 
     /// Name the SIP Call-ID of the call a session serves, once it is known.
@@ -1037,6 +1089,78 @@ mod tests {
         );
         // The control: the organisation it was minted for, with the same bot, reads it.
         assert!(sessions.brief(&token, &owner(&office, &assistant)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_live_sessions_destination_scope_is_its_blocks_and_only_for_the_bot_it_was_minted_for()
+     {
+        let sessions = VoiceSessions::default();
+        let (office, elsewhere) = tenants();
+        let (assistant, after_hours, _) = bots();
+        let token = SessionToken::new("abc123");
+        let _reports = sessions.open(token.clone(), &owner(&office, &assistant), brief());
+        // Not narrowed until the block says so: every destination.
+        assert_eq!(
+            sessions.destination_scope(&token, &owner(&office, &assistant)),
+            Ok(None)
+        );
+        let narrowed = vec![TransferDestinationName::new("support")];
+        sessions.limit_destinations(&token, Some(narrowed.clone()));
+        assert_eq!(
+            sessions.destination_scope(&token, &owner(&office, &assistant)),
+            Ok(Some(narrowed))
+        );
+        // The same refusals as every other read of a session: another bot, another organisation, a miss.
+        assert_eq!(
+            sessions.destination_scope(&token, &owner(&office, &after_hours)),
+            Err(ReportError::WrongBot)
+        );
+        assert_eq!(
+            sessions.destination_scope(&token, &owner(&elsewhere, &assistant)),
+            Err(ReportError::WrongBot)
+        );
+        assert_eq!(
+            sessions.destination_scope(&SessionToken::new("nope"), &owner(&office, &assistant)),
+            Err(ReportError::NoSuchSession)
+        );
+    }
+
+    #[tokio::test]
+    async fn only_a_live_session_serving_a_caller_has_a_destination_scope() {
+        let sessions = VoiceSessions::default();
+        let (office, _) = tenants();
+        let (assistant, _, _) = bots();
+        let me = owner(&office, &assistant);
+        // Still being prepared: no block has the call, so there is nothing it may transfer to yet.
+        let preparing = SessionToken::new("prepared");
+        let _held = sessions.open_preparing(preparing.clone(), &me, brief());
+        assert_eq!(
+            sessions.destination_scope(&preparing, &me),
+            Err(ReportError::NotWaiting)
+        );
+        // A consult places a question to a destination and transfers nobody.
+        let consult = SessionToken::new("consult");
+        let _consulting = sessions.open(
+            consult.clone(),
+            &me,
+            SessionBrief {
+                kind: SessionKind::Consult,
+                ..brief()
+            },
+        );
+        assert_eq!(
+            sessions.destination_scope(&consult, &me),
+            Err(ReportError::NotForThisSession)
+        );
+        // Once only the recording may be stopped, nothing else is read.
+        let stopped = SessionToken::new("stopped");
+        let _live = sessions.open(stopped.clone(), &me, brief());
+        assert!(sessions.destination_scope(&stopped, &me).is_ok());
+        assert!(sessions.restrict_to_stop(&stopped));
+        assert_eq!(
+            sessions.destination_scope(&stopped, &me),
+            Err(ReportError::NoSuchSession)
+        );
     }
 
     #[tokio::test]

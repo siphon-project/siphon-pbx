@@ -15418,6 +15418,86 @@ async fn a_registered_extension_is_available_in_the_directory_and_an_unregistere
     test.finish().await.expect("cleanup");
 }
 
+/// Busy extensions the cluster names, whatever node carries them.
+struct BusyOn(&'static [&'static str]);
+
+impl siphon_pbx_core::cluster_busy::ClusterBusy for BusyOn {
+    fn busy<'a>(
+        &'a self,
+        _: &'a TenantId,
+        extensions: &'a [String],
+    ) -> siphon_pbx_core::cluster_busy::BusyFuture<'a> {
+        Box::pin(async move {
+            siphon_pbx_core::cluster_busy::ClusterBusyReport {
+                busy: extensions
+                    .iter()
+                    .filter(|extension| self.0.contains(&extension.as_str()))
+                    .map(|extension| {
+                        (
+                            extension.clone(),
+                            siphon_pbx_core::cluster_busy::Busy::OnCall,
+                        )
+                    })
+                    .collect(),
+                unreachable: Vec::new(),
+            }
+        })
+    }
+}
+
+/// An extension on a call another node carries reads **busy** in the directory a flow runs against, so the
+/// Extension status block answers the same as the voice bot's destination state. The free registered
+/// extension beside it stays available (the positive control), and one that is not registered is unavailable
+/// whatever the cluster says: busy is "registered and on a call", never a way to make a phone reachable.
+#[tokio::test]
+async fn an_extension_on_a_call_elsewhere_in_the_cluster_reads_busy_in_the_directory() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let node = registering(&test, &tenant).await;
+    for (aor, contact) in [
+        (TLS_AOR, TLS_CONTACT),
+        (
+            "sip:202@sip.office.test:5061",
+            "sip:202@192.0.2.51:5061;transport=tls",
+        ),
+    ] {
+        registrations::record_extension(
+            database,
+            &node,
+            &aor_bindings(aor, &[(contact, Some(TLS_SOURCE), 3600)]),
+        )
+        .await
+        .expect("record");
+    }
+    let busy_on_201 = BusyOn(&["201", "203"]);
+    let seen = directory::load_with_cluster_busy(database, &tenant, now(), &busy_on_201)
+        .await
+        .expect("directory");
+    assert_eq!(
+        seen.extension_state(&ExtensionId::from("201")),
+        ExtensionState::Busy
+    );
+    assert_eq!(
+        seen.extension_state(&ExtensionId::from("202")),
+        ExtensionState::Available,
+        "a registered extension on no call is still available"
+    );
+    assert_eq!(
+        seen.extension_state(&ExtensionId::from("203")),
+        ExtensionState::Unavailable,
+        "an extension that is not registered is not made busy by a call"
+    );
+    // Without the cluster's word the same registrations read available, as before.
+    let alone = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    assert_eq!(
+        alone.extension_state(&ExtensionId::from("201")),
+        ExtensionState::Available
+    );
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn an_extensions_contacts_gather_under_one_number() {
     let (test, tenant, _) = set_up().await;

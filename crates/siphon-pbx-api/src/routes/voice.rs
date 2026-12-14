@@ -511,6 +511,7 @@ const FORWARD_MAX_RESPONSE_BYTES: usize = 256 * 1024;
 #[derive(Debug, Clone, Copy)]
 pub(super) enum SessionRoute {
     Brief,
+    Destinations,
     Report,
     Transfer,
     Originate,
@@ -608,6 +609,9 @@ pub(super) async fn answered_elsewhere(
     // The token was checked by `candidate` to be hex and a node id, so it is safe in a path as it stands.
     let url = match route {
         SessionRoute::Brief => format!("http://{target}/voice/sessions/{token}"),
+        SessionRoute::Destinations => {
+            format!("http://{target}/voice/sessions/{token}/destinations")
+        }
         SessionRoute::Report => format!("http://{target}/voice/sessions/{token}/report"),
         SessionRoute::Transfer => format!("http://{target}/voice/sessions/{token}/transfer"),
         SessionRoute::Originate => format!("http://{target}/voice/sessions/{token}/originate"),
@@ -617,7 +621,7 @@ pub(super) async fn answered_elsewhere(
         }
     };
     let request = match route {
-        SessionRoute::Brief => https::Request::get(&url),
+        SessionRoute::Brief | SessionRoute::Destinations => https::Request::get(&url),
         SessionRoute::Report
         | SessionRoute::Transfer
         | SessionRoute::Originate
@@ -641,6 +645,7 @@ pub(super) async fn answered_elsewhere(
         deadline: match route {
             SessionRoute::Transfer => TRANSFER_ANSWER_DEADLINE + FORWARD_DEADLINE,
             SessionRoute::Brief
+            | SessionRoute::Destinations
             | SessionRoute::Report
             | SessionRoute::Originate
             | SessionRoute::Ready
@@ -649,17 +654,22 @@ pub(super) async fn answered_elsewhere(
         max_response_bytes: FORWARD_MAX_RESPONSE_BYTES,
     };
     match https::send(request, limits).await {
-        Ok(answer) if answer.status == 200 && matches!(route, SessionRoute::Brief) => Some(
-            (
-                no_store(),
-                [(
-                    axum::http::header::CONTENT_TYPE,
-                    HeaderValue::from_static("application/json"),
-                )],
-                answer.body,
+        Ok(answer)
+            if answer.status == 200
+                && matches!(route, SessionRoute::Brief | SessionRoute::Destinations) =>
+        {
+            Some(
+                (
+                    no_store(),
+                    [(
+                        axum::http::header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    )],
+                    answer.body,
+                )
+                    .into_response(),
             )
-                .into_response(),
-        ),
+        }
         Ok(answer)
             if answer.status == 204
                 && matches!(route, SessionRoute::Report | SessionRoute::Ready) =>
@@ -1107,7 +1117,7 @@ struct TransferRefusalBody {
     message: String,
 }
 
-fn transfer_refused(
+pub(super) fn transfer_refused(
     status: StatusCode,
     reason: &'static str,
     message: impl Into<String>,

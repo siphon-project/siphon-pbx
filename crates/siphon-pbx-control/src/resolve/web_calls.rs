@@ -13,7 +13,7 @@ use jiff::Timestamp;
 use siphon_pbx_core::hostnames::Hostname;
 use siphon_pbx_core::live_calls::WebCallRefusal;
 use siphon_pbx_core::web_calls::{self, Consumption};
-use siphon_pbx_core::{FlowId, TenantId, directory, tenants};
+use siphon_pbx_core::{FlowId, TenantId, tenants};
 use siphon_pbx_flow::directory::StaticDirectory;
 use siphon_pbx_flow::model::Flow;
 
@@ -81,7 +81,7 @@ impl DatabaseResolver {
         if let Some(refusal) = self.gate(&tenant, source).await? {
             return Ok(WebCallVerdict::Gated(Box::new(refusal)));
         }
-        let directory = directory::load(&self.database, &tenant, now).await?;
+        let directory = self.load_directory(&tenant, now).await?;
         // Which organisation the browser says it is calling: the SIP domain of the Request-URI. A token is
         // the organisation's own, so a domain that is another's, or nobody's, spends nothing.
         let domain_tenant = match domain.and_then(|host| Hostname::parse(host).ok()) {

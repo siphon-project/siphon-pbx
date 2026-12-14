@@ -418,6 +418,49 @@ call is still put through. One that does not has nobody to give the caller back 
 opened, the request is still answered with the verdict, and the call leaves the voice block by its
 `unavailable` exit. So do not close the caller's socket yourself during a warm transfer.
 
+### Reading the state of a bot's destinations
+
+`GET /voice/sessions/{token}/destinations` tells a bot, before it commits a caller, whether each place it may send
+the caller is reachable right now: "they are on another call, shall I take a message?", "there are four people
+ahead of you". It is authenticated exactly as a transfer is (the session token in the path and the session's bot's
+own secret as a bearer credential; any miss is the same bare `404`) and it is not in the OpenAPI document, which
+describes `/api/v1` only. A session that is a consult, is still being prepared, or has been narrowed to stopping
+the recording has no destinations and is a `404`.
+
+It lists **only the destinations the bot's voice block lets it transfer to**, in the organisation's order: the
+same list a transfer is checked against, so it reveals nothing the bot cannot already name. **No phone,
+registration address, number or caller** is in it.
+
+```json
+{
+  "destinations": [
+    { "name": "support", "kind": "extension", "state": "busy" },
+    { "name": "desks", "kind": "ring_group", "available": 2, "size": 3 },
+    { "name": "mobile", "kind": "number", "state": "unknown" },
+    { "name": "sales", "kind": "queue", "waiting": 3, "agents_available": 1,
+      "longest_wait_secs": 42, "expected_wait_secs": null }
+  ],
+  "partial": false
+}
+```
+
+- `extension`: `state` is `available` (registered and free), `busy` (on a call, or held in a queue's wrap-up) or
+  `unavailable` (not registered). It is the very state a flow's Extension status block reads, **busy anywhere in
+  the cluster**: an extension on a call another node carries is `busy` here and to that block in a flow alike.
+- `ring_group`: how many members are `available` now, of `size`.
+- `number`: always `unknown`. The PBX cannot know whether somebody outside can take a call.
+- `queue`: `waiting` callers in line, `agents_available` (members free now), `longest_wait_secs` (the caller who
+  has waited longest), summed over every node that runs the queue. `expected_wait_secs` is **always `null` for now**:
+  the queue does not estimate a wait yet, and a made-up number would be worse than none; an estimate will fill it
+  in without changing the shape. A queue's callers are still in one line **per node** until a queue is owned by
+  one node, so the numbers are cluster-wide but the order of callers is not.
+- `partial` is `true` when a live node of the cluster did not answer, so a call it carries or callers waiting on
+  it are not counted: what is listed is what is known, and a count may be short. A bot may say less about it.
+  `false` when every live node answered, and always on a deployment of one node.
+
+A destination that is a queue is listed even though a bot cannot yet transfer into one (a transfer to it is
+refused `queue_not_yet_supported`), so a bot can offer a callback instead of sending the caller in blind.
+
 ## Prompts
 
 A **prompt** is a recording an organisation's flows, its mailboxes and its transfer `hold_prompt` play to a caller,

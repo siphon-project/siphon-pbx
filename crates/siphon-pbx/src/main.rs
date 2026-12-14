@@ -1149,6 +1149,9 @@ async fn serve(
             registration.node.clone(),
         ));
     let cluster_busy = Arc::new(siphon_pbx_core::cluster_busy::ClusterBusySlot::default());
+    // The queue host's own lines, for the voice bot's destination state. The API's state is built before the
+    // host is reachable, so it holds a slot the host is put in.
+    let queue_lines = Arc::new(siphon_pbx_core::queue_lines::QueueLinesSlot::default());
     // Each organisation's own access rules, one copy for the whole process: the API forgets an
     // organisation's entry when its rules change, and the call resolver reads the same copy, so a rule saved
     // on this node refuses the next call as well as the next request.
@@ -1236,6 +1239,10 @@ async fn serve(
                     ))
                     .with_access_rules(Arc::clone(&access_rules))
                     .with_geo(Arc::clone(&geo))
+                    // The same cluster-wide answer the queues read, so an Extension status block sees an
+                    // extension on a call the other node carries as busy.
+                    .with_cluster_busy(Arc::clone(&cluster_busy)
+                        as Arc<dyn siphon_pbx_core::cluster_busy::ClusterBusy>)
                     // This node among the others on its database. The hop key is derived from the
                     // master key every node of one deployment shares, so there is no second secret to keep
                     // in step; without one no hop is sent or accepted.
@@ -1290,19 +1297,25 @@ async fn serve(
                 )),
                 // One per process, shared by every call's actor: a queue is the one piece of flow state
                 // several calls are in at once, so it is held here rather than built per call.
-                queues: Arc::new(
-                    siphon_pbx_control::queues::Queues::new(
-                        Arc::new(siphon_pbx_control::queues::DatabaseDirectory::new(
-                            database.clone(),
-                        )),
-                        Arc::new(SystemClock),
-                    )
-                    .with_cluster(
-                        Arc::clone(&cluster_busy)
-                            as Arc<dyn siphon_pbx_core::cluster_busy::ClusterBusy>,
-                        Arc::clone(&offer_claims),
-                    ),
-                ),
+                queues: {
+                    let queues = Arc::new(
+                        siphon_pbx_control::queues::Queues::new(
+                            Arc::new(siphon_pbx_control::queues::DatabaseDirectory::new(
+                                database.clone(),
+                            )),
+                            Arc::new(SystemClock),
+                        )
+                        .with_cluster(
+                            Arc::clone(&cluster_busy)
+                                as Arc<dyn siphon_pbx_core::cluster_busy::ClusterBusy>,
+                            Arc::clone(&offer_claims),
+                        ),
+                    );
+                    queue_lines
+                        .set(Arc::clone(&queues)
+                            as Arc<dyn siphon_pbx_core::queue_lines::QueueLines>);
+                    queues
+                },
                 // The same reasoning, one feature along: which of the organisation's calls are ringing
                 // is not any one call's own state, and a pickup is one call reaching another.
                 ringing: Arc::new(siphon_pbx_control::ringing::RingingCalls::new()),
@@ -1527,6 +1540,9 @@ async fn serve(
         trunk_hosts,
         voice_sessions,
         live_call_registry,
+        cluster_busy: Arc::clone(&cluster_busy)
+            as Arc<dyn siphon_pbx_core::cluster_busy::ClusterBusy>,
+        queue_lines: Arc::clone(&queue_lines) as Arc<dyn siphon_pbx_core::queue_lines::QueueLines>,
         voice_forwarding,
         dialog_presence,
         voice_runtime,
