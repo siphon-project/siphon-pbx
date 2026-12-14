@@ -755,7 +755,9 @@ can belong to a Teams user, and calls go both ways. Transfers through Teams do n
   over the internal gateway route as the `teams` group, in that order, over TLS, and probed with OPTIONS
   once a minute from `<base>`. Each row names the Teams listener as its `probe_listener` (the address the
   rendered file binds it at), so the probe leaves from it and advertises `<base>` in Via and Contact: the first
-  TLS listener is the phones' one, and Microsoft refuses a probe that names a bare address.
+  TLS listener is the phones' one, and Microsoft refuses a probe that names a bare address. Each row also
+  names it as its `listener`, which pins every call of the group, with its ACK and BYE, to the same listener
+  (siphon-sip 1.23.2): without it a call toward Teams could leave with the phones' identity.
 - **Media.** Toward Teams, SDES-SRTP with the caller answered in its own transport (`teams`, or
   `phone_to_teams` for one of our phones behind NAT, whose half takes the source hint); from Teams out
   through a plain trunk, the carrier offered plain RTP and Teams answered in SRTP (`teams_to_trunk`); from

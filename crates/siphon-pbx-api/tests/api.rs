@@ -9681,6 +9681,7 @@ async fn a_teams_sbc_serves_microsofts_proxies_as_a_probed_group_beside_the_trun
             "probe_interval_secs": 60,
             "probe_from_domain": "sbc.example.com",
             "probe_listener": "192.0.2.30:5068",
+            "listener": "192.0.2.30:5068",
             "enabled": true,
         })
     };

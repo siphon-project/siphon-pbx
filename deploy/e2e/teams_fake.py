@@ -92,6 +92,54 @@ def probe_refusal(message, sbc_fqdn):
     return None
 
 
+def port_of(uri):
+    """The port of a sip or sips URI, as text, or None when it names none."""
+    if uri is None:
+        return None
+    rest = uri.split(":", 1)[1] if ":" in uri else uri
+    rest = rest.split("@", 1)[1] if "@" in rest else rest
+    rest = rest.split(";", 1)[0]
+    if rest.startswith("["):
+        rest = rest.split("]", 1)[1] if "]" in rest else ""
+    elif ":" in rest:
+        rest = ":" + rest.split(":", 1)[1]
+    else:
+        return None
+    return rest[1:] if rest.startswith(":") and len(rest) > 1 else None
+
+
+def identity_fault(message, client_certificate, sbc_fqdn, teams_port):
+    """Why a request from siphon-sip does not carry the SBC's identity, or None when it does.
+
+    Every request siphon-sip sends Microsoft, a call's INVITE, its ACK and its BYE as much as a probe,
+    has to present the SBC and nothing else: the top Via names the SBC FQDN of the call (the base or a
+    derived trunk's, anything under it), a Contact names such an FQDN on the Teams port, and the
+    connection presented the SBC certificate. A request that leaves with the phones' TLS identity (a
+    bare address, the phones' port) fails here the way Microsoft refuses it. This only records the
+    verdict; the call carries on, so one wrong request does not hide the ones after it.
+    """
+    if not sbc_fqdn:
+        return None
+
+    def names_the_sbc(host):
+        return host is not None and (host == sbc_fqdn or host.endswith("." + sbc_fqdn))
+
+    faults = []
+    sent_by = via_host(header(message, "Via"))
+    if not names_the_sbc(sent_by):
+        faults.append("Via sent-by host %r is not under the SBC FQDN %r" % (sent_by, sbc_fqdn))
+    contact = uri_of(header(message, "Contact"))
+    if contact is not None:
+        if not names_the_sbc(host_of(contact)):
+            faults.append("Contact host %r is not under the SBC FQDN %r" % (host_of(contact), sbc_fqdn))
+        if teams_port and port_of(contact) != teams_port:
+            faults.append("Contact port %r is not the Teams port %r" % (port_of(contact), teams_port))
+    if client_certificate != sbc_fqdn:
+        faults.append("connection presented the certificate %r, not the SBC's %r"
+                      % (client_certificate, sbc_fqdn))
+    return "; ".join(faults) or None
+
+
 def uri_of(value):
     """The URI inside a name-addr or addr-spec header value."""
     if value is None:
@@ -333,6 +381,8 @@ def serve(arguments):
                     "contact": header(message, "Contact"),
                     "via": header(message, "Via"),
                     "refused": refusal,
+                    "identity_fault": identity_fault(message, subject.get("commonName"),
+                                                     arguments.sbc_fqdn, arguments.teams_port),
                     "p_asserted_identity": header(message, "P-Asserted-Identity"),
                     "client_certificate": subject.get("commonName"),
                     "peer": "%s:%d" % peer,
@@ -587,6 +637,8 @@ def main():
     serving.add_argument("--refuse", action="append", default=[])
     serving.add_argument("--sbc-fqdn", default="",
                          help="refuse an OPTIONS whose Contact or top Via does not name this host")
+    serving.add_argument("--teams-port", default="",
+                         help="the Teams listener's port: a Contact on any other is recorded as an identity fault")
     calling = sub.add_parser("call")
     calling.add_argument("--target", required=True)
     calling.add_argument("--source", required=True)

@@ -101,5 +101,50 @@ class Reading(unittest.TestCase):
         self.assertEqual(teams_fake.header(teams_fake.response(request, "200 OK", to=to), "To"), to)
 
 
+BASE = "sbc.example.test"
+DERIVED = "office.sbc.example.test"
+
+
+def request(via_host, contact_host, contact_port="5068", method="INVITE"):
+    contact = "Contact: <sip:%s:%s;transport=tls>\r\n" % (contact_host, contact_port) if contact_host else ""
+    return (
+        "%s sip:+15550101@192.0.2.40;user=phone SIP/2.0\r\n"
+        "Via: SIP/2.0/TLS %s:5068;branch=z9hG4bK1\r\n%s\r\n" % (method, via_host, contact)
+    )
+
+
+class IdentityFault(unittest.TestCase):
+    def check(self, message, certificate=BASE):
+        return teams_fake.identity_fault(message, certificate, BASE, "5068")
+
+    def test_a_derived_trunk_identity_passes(self):
+        self.assertIsNone(self.check(request(DERIVED, DERIVED)))
+
+    def test_the_base_identity_passes(self):
+        self.assertIsNone(self.check(request(BASE, BASE, method="OPTIONS")))
+
+    def test_a_request_without_a_contact_is_judged_on_its_via_and_connection(self):
+        self.assertIsNone(self.check(request(DERIVED, None, method="BYE")))
+
+    def test_a_bare_address_in_the_via_is_a_fault(self):
+        self.assertIn("Via", self.check(request("192.0.2.10", DERIVED)))
+
+    def test_a_contact_on_the_phones_port_is_a_fault(self):
+        self.assertIn("Contact port", self.check(request(DERIVED, DERIVED, "5061")))
+
+    def test_a_contact_naming_another_host_is_a_fault(self):
+        self.assertIn("Contact host", self.check(request(DERIVED, "other.example.test")))
+
+    def test_a_name_that_only_ends_like_the_sbc_is_a_fault(self):
+        self.assertIn("Via", self.check(request("notsbc.example.test", DERIVED)))
+
+    def test_a_connection_without_the_sbc_certificate_is_a_fault(self):
+        self.assertIn("certificate", self.check(request(DERIVED, DERIVED), certificate="phones.example.test"))
+
+    def test_nothing_is_judged_when_no_sbc_is_named(self):
+        self.assertIsNone(teams_fake.identity_fault(request("192.0.2.10", None), None, "", ""))
+
+
+
 if __name__ == "__main__":
     unittest.main()

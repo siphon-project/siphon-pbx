@@ -39,6 +39,12 @@
 #   a ring after a prompt that   the first proxy refuses 503 before ringing, the second's certificate fails
 #     fails over                   verification, the third rings, answers and is bridged: failover works,
 #                                  which is the positive control for the line above
+#   the SBC's identity           on a host-namespace layout (the phones' TLS hop on a port of its own,
+#                                  advertising another address), every request toward Microsoft's proxy for a
+#                                  call (INVITE, ACK and BYE) has a top Via under the SBC's domain, a Contact
+#                                  on the Teams port and a connection with the SBC certificate: for a direct
+#                                  dial, a queue's offer, a ring group, a forward, a transfer and a call
+#                                  placed through the API, each to a Teams user (teams_fake.identity_fault)
 #   an unknown derived trunk     404
 #   an unbound Teams number      404, and the carrier sees nothing (the positive control is the call out)
 #   a source outside Microsoft's no final response at all: the same INVITE that rings the colleague is a
@@ -107,9 +113,22 @@ chmod 777 "$work/out"
 export SIPHON_PBX_TEAMS_CERTIFICATE_DIR="$work/teams"
 # The test authority, inside the certificate directory because that is what is mounted into siphon-sip.
 export SIPHON_PBX_TEAMS_SERVER_CA="$work/teams/microsoft-authority.pem"
+# The phones' TLS hop on a port of its own, as a host-namespace deploy renders it (docker-compose.host.yml):
+# there the hop advertises the public address and 5061, and it is the first TLS listener, so a Teams probe
+# that falls back to the default TLS identity names the bare address instead of the SBC FQDN. On the compose
+# network the hop binds 5061 itself and advertises nothing, which hid exactly that regression.
+cat >"$work/tls-hop.yml" <<'EOF'
+services:
+  init-telephony:
+    environment:
+      SIPHON_PBX_SIP_TLS_LISTEN: 0.0.0.0:5062
+  siphon-pbx:
+    environment:
+      SIPHON_PBX_SIP_TLS_LISTEN: 0.0.0.0:5062
+EOF
 layers=(-f "$deploy/docker-compose.yml" -f "$deploy/docker-compose.telephony.yml"
   -f "$deploy/docker-compose.build.yml" -f "$deploy/docker-compose.telephony.build.yml"
-  -f "$deploy/docker-compose.teams.yml")
+  -f "$deploy/docker-compose.teams.yml" -f "$work/tls-hop.yml")
 # The image goes by the project's name, for every service built here: image_override.py reads which those
 # are from the layers (see telephony.sh), so a service added to them cannot be left on the shared tag. It
 # runs after the Teams variables are set, because the Teams layer refuses to load without them.
@@ -271,6 +290,42 @@ proxy_log_of() {
   fi
 }
 
+# identity_mark: how many requests (probes aside) the first fake proxy has received so far, taken before a
+# call so that assert_identity reads only what that call sent.
+identity_mark() { proxy_log '[.[] | select(.event == "request" and .method != "OPTIONS")] | length'; }
+
+# assert_identity <what the call was> <mark>: every request siphon-sip sent Microsoft's proxy since the mark,
+# for one call, carries the SBC's identity. The fake records a verdict on each (teams_fake.identity_fault):
+# the top Via names an FQDN under the SBC (the base or the organisation's derived trunk: which of the two
+# a Via carries is siphon-sip's, so only the SBC's domain is required), a Contact names one on the Teams
+# port, and the connection presented the SBC certificate. The INVITE's Contact is required to be the
+# organisation's derived trunk, as the steps above assert for their own calls. On a host-namespace deploy
+# (the hop layer above) the phones' hop is siphon-sip's default TLS identity, so a request that falls back
+# to it fails here. Read per method, so a message says which of the INVITE, its ACK and the BYE that ended the call went out wrong, and each is
+# required to be there at all: a call with no BYE has not shown that the BYE carries the identity.
+assert_identity() {
+  local what="$1" mark="$2" requests=null method
+  for _ in $(seq 20); do
+    requests="$(proxy_log "[.[] | select(.event == \"request\" and .method != \"OPTIONS\")][$mark:]")"
+    jq -e 'any(.[]?; .method == "BYE")' <<<"$requests" >/dev/null 2>&1 && break
+    sleep 1
+  done
+  for method in INVITE ACK BYE; do
+    jq -e --arg method "$method" 'any(.[]?; .method == $method)' <<<"$requests" >/dev/null 2>&1 ||
+      fail "$what: no $method reached Microsoft's proxy, so its identity was not checked: $requests"
+    jq -e --arg method "$method" '[.[] | select(.method == $method and .identity_fault != null)] | length == 0' \
+      <<<"$requests" >/dev/null ||
+      fail "$what: the $method toward Teams did not carry the SBC's identity: $(jq -c --arg method "$method" \
+        '[.[] | select(.method == $method and .identity_fault != null) | {fault: .identity_fault, via, contact}]' \
+        <<<"$requests")"
+  done
+  jq -e --arg host "$derived" --arg port "$teams_port" '[.[] | select(.method == "INVITE")
+    | select((.contact // "") | contains($host + ":" + $port) | not)] | length == 0' <<<"$requests" >/dev/null ||
+    fail "$what: the INVITE toward Teams does not present a Contact at $derived:$teams_port: $(jq -c \
+      '[.[] | select(.method == "INVITE") | .contact]' <<<"$requests")"
+  printf '   (%s: %s requests toward Teams, every one with the SBC identity)\n' "$what" "$(jq length <<<"$requests")"
+}
+
 call_record() {
   local record=""
   for _ in $(seq 20); do
@@ -343,13 +398,13 @@ proxy_container="$(docker run --detach $(in_the_stack) \
   --volume "$work/out:/out" "$python_image" \
   python /e2e/teams_fake.py serve --listen "$microsoft_address:$proxy_port" --log /out/proxy.jsonl \
   --talk 4 --ca /fake/ca.pem --cert /fake/microsoft.pem --key /fake/microsoft.key \
-  --busy +15550103 --refuse +15550104 --sbc-fqdn "$base")"
+  --busy +15550103 --refuse +15550104 --sbc-fqdn "$base" --teams-port "$teams_port")"
 fake_proxy() { # <log name> <port> <certificate name>
   docker run --detach $(in_the_stack) \
     --label "com.docker.compose.project=$project" --label com.docker.compose.service=teams-fake \
     --volume "$here:/e2e:ro" --volume "$work/fake:/fake:ro" --volume "$work/out:/out" "$python_image" \
     python /e2e/teams_fake.py serve --listen "$microsoft_address:$2" --log "/out/$1.jsonl" \
-    --talk 4 --sbc-fqdn "$base" --ca /fake/ca.pem --cert "/fake/$3.pem" --key "/fake/$3.key"
+    --talk 4 --sbc-fqdn "$base" --teams-port "$teams_port" --ca /fake/ca.pem --cert "/fake/$3.pem" --key "/fake/$3.key"
 }
 second_proxy_container="$(fake_proxy proxy2 "$second_proxy_port" elsewhere)"
 third_proxy_container="$(fake_proxy proxy3 "$third_proxy_port" microsoft)"
@@ -426,6 +481,17 @@ printf '   (%s)\n' "$(jq -r .from <<<"$probe")"
 # What the fake Microsoft checks and the certificate does not: the probe names the SBC, not the listener the
 # phones use. siphon-sip sends it from the Teams listener only when the gateway row carries probe_listener
 # (siphon-sip 1.23.1); before that it left from the default TLS listener and Microsoft refused it (cause 63).
+# The precondition that makes the check below mean something: the phones' hop is the first TLS listener and
+# advertises an address of its own, as in a host-namespace deploy. Without it the default TLS identity would
+# be the Teams listener's and a probe would pass with or without probe_listener.
+step "the phones' TLS hop is the first TLS listener and advertises something other than $base"
+rendered="$(docker run --rm --volume "${project}_siphon-sip-config:/rendered:ro" "$python_image" cat /rendered/siphon.yaml)" ||
+  fail "could not read siphon-sip's rendered configuration"
+hop="$(grep -A3 -m1 '0.0.0.0:5062' <<<"$rendered")" ||
+  fail "the rendered configuration has no TLS hop on 0.0.0.0:5062"
+grep -q 'advertise:.*:5061' <<<"$hop" || fail "the TLS hop advertises nothing: $hop"
+grep -q "$base" <<<"$hop" && fail "the TLS hop advertises the SBC FQDN: $hop"
+
 step "the probe is accepted: its Contact and Via name $base, not a bare address"
 jq -e '.refused == null' <<<"$probe" >/dev/null ||
   fail "Microsoft refused the probe: $probe"
@@ -577,6 +643,7 @@ teams_user stranger --source "$stranger_address" --sni "$derived" --wait 8 \
 step "a call to the extension bound to Teams reaches Microsoft as the Teams user, presenting $derived"
 cp "$here/invite_to_teams_uac.xml" "$work/scenarios/invite_to_teams_uac.xml"
 to_teams_call="to-teams-$run@example.invalid"
+direct_mark="$(identity_mark)"
 engine_before="$(engine_log | wc -l)"
 docker run --rm $(in_the_stack) --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
   -sf /scenarios/invite_to_teams_uac.xml -i "$stack_address" -p 5075 -mi "$stack_address" -mp 6075 \
@@ -616,6 +683,7 @@ printf '   (Teams received %s SRTP packets that authenticated, sent %s; the call
 record="$(call_record "$to_teams_call")"
 jq -e --arg flow "$teams_flow" '.flow_id == $flow and .outcome.outcome == "answered" and .outcome.by == "201"' \
   <<<"$record" >/dev/null || fail "the call to the Teams user was recorded as $record"
+assert_identity "a direct dial to an extension bound to Teams" "$direct_mark"
 
 step "a queue offers its caller to an agent bound to Teams in Teams, never at the agent's desk"
 # The agent has no phone registered here — that is what being bound to Teams means — so this also proves
@@ -640,6 +708,7 @@ queue_flow="$(publish_flow "$(jq -cn --arg queue "$queue" '{
   edges: [{from: "inbound", port: "next", to: "line"}, {from: "line", port: "failover", to: "gave-up"}]
 }')")"
 invites_before="$(proxy_log '[.[] | select(.event == "request" and .method == "INVITE")] | length')"
+queue_mark="$(identity_mark)"
 queue_call="queue-to-teams-$run@example.invalid"
 # The queue block answers the caller for its hold music, so the agent who picks up is bridged onto that
 # answer with a re-INVITE: the caller's scenario has to take one, which the prompt-then-ring caller does.
@@ -663,6 +732,7 @@ record="$(call_record "$queue_call")"
 jq -e --arg flow "$queue_flow" '.flow_id == $flow and .outcome.outcome == "answered" and .outcome.by == "201"
   and (.legs | length) == 1 and .legs[0].extension_number == "201"' <<<"$record" >/dev/null ||
   fail "the queued call answered in Teams was kept as $record"
+assert_identity "a queue's offer to an agent bound to Teams" "$queue_mark"
 
 # invites_for <log name> <number>: the INVITEs one fake proxy received for one Teams user, as an array.
 invites_for() {
@@ -738,5 +808,165 @@ jq -e --arg flow "$failover_flow" '.flow_id == $flow and .outcome.outcome == "an
   <<<"$record" >/dev/null || fail "the call answered through the third proxy was kept as $record"
 printf '   (first proxy %s INVITE, second refused at the handshake %s times, third answered)\n' \
   "$(jq length <<<"$refused")" "$(proxy_log_of proxy2 '[.[] | select(.event == "handshake_refused")] | length')"
+
+# ── The rest of the ways a call reaches a Teams user. Each is a call whose every request toward Microsoft
+# (INVITE, ACK, BYE) must carry the SBC's identity, which on the host-namespace layout above is only so if
+# siphon-sip pins the Teams gateway's calls to the Teams listener (the gateway rows' `listener`).
+cp "$here/invite_to_teams_uac.xml" "$work/scenarios/invite_to_teams_uac.xml"
+# carrier_to_teams <name> <number>: the carrier caller of the Teams step above, whose flow rings the Teams user
+# some other way; it talks and hangs up, so the BYE toward Teams is the one siphon-sip sends for it.
+carrier_to_teams() {
+  local call="teams-$1-$run@example.invalid"
+  docker run --rm $(in_the_stack) --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf /scenarios/invite_to_teams_uac.xml -i "$stack_address" -p 5075 -mi "$stack_address" -mp 6075 \
+    -s "$2" -cid_str "$call" -m 1 -timeout 60s -timeout_error "$stack_address:5060" \
+    >"$work/sipp-$call.log" 2>&1 ||
+    { tail -n 30 "$work/sipp-$call.log" >&2; fail "the call whose Teams user is rung by $1 was not answered"; }
+}
+
+step "a ring group with a Teams user in it rings Microsoft as the SBC, ACK and BYE included"
+group_flow="$(publish_flow "$(jq -cn '{
+  name: "Teams in a ring group",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550151"]}},
+    {id: "group", position: {x: 200, y: 0}, block: {type: "ring_group", extensions: ["201", "202"],
+      strategy: "all", timeout_secs: 20}},
+    {id: "bye", position: {x: 400, y: 0}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "group"},
+    {from: "group", port: "no_answer", to: "bye"},
+    {from: "group", port: "busy", to: "bye"},
+    {from: "group", port: "unavailable", to: "bye"}
+  ]}')")"
+group_mark="$(identity_mark)"
+carrier_to_teams ring-group +15550151
+record="$(call_record "teams-ring-group-$run@example.invalid")"
+jq -e --arg flow "$group_flow" '.flow_id == $flow and .outcome.outcome == "answered" and .outcome.by == "201"' \
+  <<<"$record" >/dev/null || fail "the ring group's call was kept as $record"
+assert_identity "a ring group with a Teams user in it" "$group_mark"
+
+step "a call forwarded to a Teams user rings Microsoft as the SBC, ACK and BYE included"
+forward_flow="$(publish_flow "$(jq -cn '{
+  name: "Forward to Teams",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550152"]}},
+    {id: "forward", position: {x: 200, y: 0}, block: {type: "divert",
+      target: {to: "extension", extension: "201"}, reason: "unconditional", ring_secs: 20}},
+    {id: "bye", position: {x: 400, y: 0}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "forward"},
+    {from: "forward", port: "no_answer", to: "bye"},
+    {from: "forward", port: "busy", to: "bye"},
+    {from: "forward", port: "unavailable", to: "bye"}
+  ]}')")"
+forward_mark="$(identity_mark)"
+carrier_to_teams forward +15550152
+record="$(call_record "teams-forward-$run@example.invalid")"
+jq -e --arg flow "$forward_flow" '.flow_id == $flow' <<<"$record" >/dev/null ||
+  fail "the forwarded call was kept as $record"
+assert_identity "a call forwarded to a Teams user" "$forward_mark"
+
+step "a call transferred to a Teams user rings Microsoft as the SBC, ACK and BYE included"
+# Three parties, as telephony.sh's transfer step: a carrier caller that stays, a registered phone that
+# answers and REFERs, and the Teams user the REFER names, rung by the transfer itself.
+sipp_network() { in_the_stack; }
+phone_passed() { # <container> <what the phone was there to check>
+  local status
+  status="$(timeout 60 docker wait "$1" 2>/dev/null || echo "did not finish")"
+  if [ "$status" != 0 ]; then
+    docker logs "$1" 2>&1 | tail -n 40 >&2 || true
+    docker rm --force "$1" >/dev/null 2>&1 || true
+    fail "a rung phone failed its own checks (exit: $status): $2"
+  fi
+}
+transfer_from="$(api_call GET /extensions |
+  jq -r '[.[].number | select(test("^[0-9]+$")) | tonumber] | if length == 0 then empty else max + 1 end')"
+[ -n "$transfer_from" ] || fail "no numeric extension to derive the transferring phone's from"
+api_call POST /extensions "$(jq -cn --arg number "$transfer_from" \
+  '{number: $number, name: ("Transfer " + $number), voicemail: false}')" >/dev/null
+transfer_password="$(api_call POST "/extensions/$transfer_from/credential" | jq -r .password)"
+cp "$here/register_uac.xml" "$work/scenarios/register_uac.xml"
+printf 'SEQUENTIAL\n%s;%s;r%s\n' office.test "$transfer_from" "$(date +%s%N)" >"$work/scenarios/register.csv"
+mkdir "$work/register-trace"
+chmod 777 "$work/register-trace"
+docker run --rm $(in_the_stack) --volume "$work/scenarios:/scenarios:ro" \
+  --volume "$work/register-trace:/trace" --workdir /trace "$sipp_image" \
+  -sf /scenarios/register_uac.xml -inf /scenarios/register.csv -au "$transfer_from" -ap "$transfer_password" \
+  -m 1 -timeout 30s -i "$stack_address" -p 5100 "$stack_address:5060" \
+  -trace_msg -message_file /trace/messages.log >"$work/sipp-register-$transfer_from.log" 2>&1 || {
+  cat "$work/register-trace/messages.log" >>"$work/sipp-register-$transfer_from.log" 2>/dev/null || true
+  tail -n 40 "$work/sipp-register-$transfer_from.log" >&2
+  fail "the transferring phone did not register"
+}
+transfer_flow="$(publish_flow "$(jq -cn --arg extension "$transfer_from" '{
+  name: "Transfer line to Teams",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550153"]}},
+    {id: "desk", position: {x: 200, y: 0}, block: {type: "ring_extension",
+      extension: $extension, timeout_secs: 30}},
+    {id: "bye", position: {x: 400, y: 0}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "desk"},
+    {from: "desk", port: "no_answer", to: "bye"},
+    {from: "desk", port: "busy", to: "bye"},
+    {from: "desk", port: "unavailable", to: "bye"}
+  ]}')")"
+cp "$here/invite_transferred_uac.xml" "$work/scenarios/invite_transferred_uac.xml"
+sed -e "s#REFER_TARGET#sip:201@office.test#" -e 's#EXPECTED_SIPFRAG#SIP/2\\.0 200#' \
+  "$here/phone_transfers_uas.xml" >"$work/scenarios/phone_transfers_to_teams_uas.xml"
+transferor_container="$(docker run --detach $(in_the_stack) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_transfers_to_teams_uas.xml \
+  -i "$stack_address" -p 5100 -mi "$stack_address" -mp 6170 -m 1 -timeout 180s)"
+transfer_mark="$(identity_mark)"
+transfer_call="teams-transfer-$run@example.invalid"
+docker run --rm $(in_the_stack) --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_transferred_uac.xml -i "$stack_address" -p 5102 -mi "$stack_address" -mp 6178 \
+  -s +15550153 -cid_str "$transfer_call" -m 1 -timeout 180s -timeout_error "$stack_address:5060" \
+  >"$work/sipp-$transfer_call.log" 2>&1 || {
+  tail -n 40 "$work/sipp-$transfer_call.log" >&2
+  docker logs "$transferor_container" 2>&1 | tail -n 40 >&2
+  docker rm --force "$transferor_container" >/dev/null 2>&1 || true
+  fail "the party that stays on a call transferred to a Teams user was not moved onto the Teams user"
+}
+phone_passed "$transferor_container" "the phone that transferred its call to a Teams user"
+docker rm --force "$transferor_container" >/dev/null 2>&1 || true
+assert_identity "a call transferred to a Teams user" "$transfer_mark"
+
+step "a call placed through the API reaches a Teams user as the SBC, ACK and BYE included"
+# The extension takes the placed call: it is rung first and the number once it answers. A Teams-bound
+# extension is rung through Microsoft; the carrier is the number's far end, and ends the call from the
+# console, which is the BYE both legs wait for.
+docker rm --force "$carrier_container" >/dev/null 2>&1 || true
+cp "$here/carrier_answers_bridged_uas.xml" "$work/scenarios/carrier_answers_bridged_uas.xml"
+carrier_container="$(docker run --detach $(in_the_stack) --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/carrier_answers_bridged_uas.xml -i "$stack_address" -p 5090 -mi "$stack_address" -mp 6090 \
+  -m 10 -timeout 120s)"
+originate_token="$(api_call POST /tokens '{"name": "Backend", "scopes": ["calls:originate"]}' | jq -r .token)"
+[ -n "$originate_token" ] && [ "$originate_token" != null ] || fail "no token that may place calls was issued"
+originate_mark="$(identity_mark)"
+placed="$(curl --silent --show-error --resolve "office.test:$port:$stack_address" \
+  --header "authorization: Bearer $originate_token" --header "content-type: application/json" \
+  --data '{"to": "+15550118", "destination": {"extension": "201"}}' \
+  --write-out '\n%{http_code}' "http://office.test:$port/api/v1/calls")"
+[ "$(tail -n 1 <<<"$placed")" = 202 ] || fail "the call to a Teams user was not accepted: $placed"
+placed_live=""
+for _ in $(seq 60); do
+  placed_live="$(api_call GET /calls/live |
+    jq -c 'first(.calls[] | select(.direction == "outbound" and .dialled_number == "+15550118")) // empty')"
+  [ -n "$placed_live" ] && break
+  sleep 0.5
+done
+[ -n "$placed_live" ] || {
+  api_call GET /calls/live >&2 || true
+  docker logs "$carrier_container" 2>&1 | tail -n 30 >&2 || true
+  fail "the call placed to a Teams user is not among the organisation's live calls"
+}
+api_call POST "/calls/live/$(jq -rn --arg id "$(jq -r .id <<<"$placed_live")" '$id | @uri')/hang-up" >/dev/null ||
+  fail "the call placed to a Teams user was not ended through the API"
+assert_identity "a call placed through the API to a Teams user" "$originate_mark"
 
 step "all Teams steps passed"

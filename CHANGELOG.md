@@ -73,6 +73,14 @@ All notable changes to siphon-pbx are documented here. The format follows
   flow error and the call's trace now say `the conversation reached its N s limit`. The port it leaves by is still
   `unavailable`, so no flow changes route. The console's hint on the voice block says the same ("Longest
   conversation").
+- **Calls toward Teams, with their ACK and BYE, leave from the Teams listener on a host-namespace deploy.** The
+  phones' TLS hop there binds a port of its own and advertises the public address on 5061, which makes it
+  siphon-sip's default TLS identity, so a B-leg dialled to Microsoft (a queue's offer, a ring group, a forward, a
+  transfer, a call placed through the API) could present the Contact and Via of the phones, which Microsoft
+  refuses. The Teams gateway rows now carry `listener`, the Teams listener as bound (the value of
+  `probe_listener`), which pins every call of the group, and the ACK and BYE of its dialogs, to it. The Teams
+  end-to-end now runs with the hop on a port of its own and checks the Via, Contact and certificate of every
+  request toward Microsoft for each of those calls.
 - **A queue with callers on both nodes of a cluster no longer rings one agent twice, keeps ringing an agent who is
   on a call on the other node, or skips the agent's wrap-up.** Each node runs its own queue engine for a queue and
   they shared nothing, so both offered the same free agent (the phone got two INVITEs), an agent talking to a
@@ -107,11 +115,9 @@ All notable changes to siphon-pbx are documented here. The format follows
   now carry `probe_listener`, the Teams listener the rendered file binds, so the probe leaves from it and
   advertises the FQDN whatever the other listeners advertise. Needs a siphon-sip that reads `probe_listener` on
   gateway source rows (1.23.1). The Teams end-to-end's fake Microsoft now checks the probe's Contact and Via
-  host, which the certificate check alone did not; the render of the hop beside the Teams listener is covered
-  by unit tests, and the end-to-end with the hop on a port of its own comes with 1.0.14. **Teams on a
-  host-namespace deploy is not fully fixed by this release:** a call toward Teams that finds no probe connection
-  up, and the ACK and BYE of every call, still leave with the phones' TLS identity until siphon-sip 1.23.2, which
-  1.0.14 pins.
+  host, which the certificate check alone did not. **Corrected note: on a host-namespace deploy this release does
+  not fully fix Teams.** A call toward Teams can still leave with the phones' TLS identity (seen on a queue's
+  offer to a Teams-bound agent), as can the ACK and BYE of calls toward Teams, until 1.0.14; the probe is fixed.
 - **An operator's password sign-in no longer leaves the console on the sign-in page.** Since 1.0.9 an operator's
   signed-in answer carries `second_factor` (where the session stands), and the console read any `second_factor` as a
   request for a code: the session was open, but the form stayed up, still showing "Your session ended" from before.
