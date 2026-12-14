@@ -165,6 +165,10 @@ out, since it cannot name an origin. Unset, every response keeps `X-Frame-Option
 Refused at start, naming the variable: an entry with a wildcard, a path, query or fragment, a user, a port outside 1
 to 65535, a scheme other than `https` or `http`, or a host that is not a DNS name (international names in their
 `xn--` form) or a bracketed IPv6 address. Blank counts as unset.
+
+The keyword `'self'` (with its quotes) is accepted next to origins, or alone: the page that frames the interface
+then shares the origin the browser sees, which no fixed list can name for a deployment reached under more than one
+host. It goes into `frame-ancestors` as the keyword.
 - Default: unset. Layers: base. Read by: siphon-pbx. On change: siphon-pbx restarts.
 
 ### `SIPHON_PBX_TRUSTED_PROXY_SOURCES`
@@ -200,6 +204,16 @@ only the organisation's own routes. Refused at start, naming the variable: one w
 single-organisation mode, a network that does not parse or holds every address, and a secret file that cannot be
 read or holds a shorter secret.
 - Default: unset. Layers: base. Read by: siphon-pbx. On change: siphon-pbx restarts.
+
+### `X-Forwarded-Prefix`
+Not a setting: the header a trusted proxy sends when it serves the interface under a path of its own and strips that
+path before it forwards (`X-Forwarded-Prefix: /pbx`, no trailing slash needed). It is believed only on a request
+that comes from `SIPHON_PBX_TRUSTED_PROXY_SOURCES` with the proxy's secret, so it needs the trusted proxy to be set;
+from anywhere else it is ignored. The page is then served with `<base href="/pbx/">` and its content security policy
+names `base-uri 'self'` (a browser ignores a `<base>` under `'none'`); the interface asks for its files, its API and
+its routes under that base, and a `Location` the server sends for one of its own paths gets the prefix. A value that
+is not a plain path (it must start with `/`, with no `//`, `..`, `?`, `#`, `\`, `%`, space or control character, at
+most 256 bytes, once) is answered 400 `forwarded_prefix_invalid`. Absent, the interface is served at `/` as always.
 
 ### `SIPHON_PBX_TRUSTED_PROXY_SECRET_FILE`
 The file holding the secret the trusted reverse proxy sends in `X-Siphon-Pbx-Proxy-Secret` (YAML:

@@ -17,6 +17,7 @@ mod cluster_busy;
 mod cluster_calls;
 mod enrolment_access;
 mod error;
+mod forwarded_prefix;
 mod internal;
 mod mcp;
 mod metrics;
@@ -1701,6 +1702,11 @@ pub fn router(state: AppState) -> Router {
         .route("/internal", any(internal_not_here))
         .route("/internal/{*rest}", any(internal_not_here));
     top.fallback(ui::serve)
+        // Inside the headers below, so a refused prefix answers with them too.
+        .layer(middleware::from_fn_with_state(
+            state.trusted_proxy.clone(),
+            forwarded_prefix::apply,
+        ))
         .layer(middleware::from_fn_with_state(
             ResponseHeaders::for_frame_ancestors(&state.frame_ancestors),
             security_headers,
@@ -1759,6 +1765,9 @@ const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; st
 #[derive(Clone)]
 struct ResponseHeaders {
     content_security_policy: HeaderValue,
+    /// The same policy for a page that names a `<base>` (a trusted proxy's path prefix): `base-uri 'self'`
+    /// where the policy says `'none'`, which would make the browser ignore the element. Only that page has it.
+    content_security_policy_with_base: HeaderValue,
     /// `DENY` unless an origin may frame the interface. `X-Frame-Options` cannot name an origin, so where
     /// one may, it is left out and the policy's `frame-ancestors` alone decides.
     frame_options: Option<HeaderValue>,
@@ -1769,6 +1778,7 @@ impl ResponseHeaders {
     fn for_frame_ancestors(origins: &[String]) -> Self {
         let deny = Self {
             content_security_policy: HeaderValue::from_static(CONTENT_SECURITY_POLICY),
+            content_security_policy_with_base: with_base(CONTENT_SECURITY_POLICY),
             frame_options: Some(HeaderValue::from_static("DENY")),
         };
         if origins.is_empty() {
@@ -1780,6 +1790,7 @@ impl ResponseHeaders {
         );
         match HeaderValue::from_str(&policy) {
             Ok(content_security_policy) => Self {
+                content_security_policy_with_base: with_base(&policy),
                 content_security_policy,
                 frame_options: None,
             },
@@ -1796,7 +1807,8 @@ impl ResponseHeaders {
         }
     }
 
-    fn apply(&self, headers: &mut axum::http::HeaderMap) {
+    /// The headers, with the policy that lets the page name its `<base>` when it does.
+    fn apply_to(&self, headers: &mut axum::http::HeaderMap, names_base: bool) {
         headers.insert(
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
@@ -1814,10 +1826,22 @@ impl ResponseHeaders {
             HeaderValue::from_static("same-origin"),
         );
         // A response that set its own policy keeps it: the brand mark's is stricter than this one.
+        let policy = if names_base {
+            &self.content_security_policy_with_base
+        } else {
+            &self.content_security_policy
+        };
         headers
             .entry(header::CONTENT_SECURITY_POLICY)
-            .or_insert_with(|| self.content_security_policy.clone());
+            .or_insert_with(|| policy.clone());
     }
+}
+
+/// `policy` with `base-uri 'self'` in place of `base-uri 'none'`: the one change a page under a path prefix
+/// needs, because a `<base>` is ignored under `'none'`. The rest of the policy is as it was.
+fn with_base(policy: &str) -> HeaderValue {
+    HeaderValue::from_str(&policy.replace("base-uri 'none'", "base-uri 'self'"))
+        .unwrap_or_else(|_| HeaderValue::from_static(CONTENT_SECURITY_POLICY))
 }
 
 /// Headers every response carries: no sniffing, framing only by the allowed origins, and the content
@@ -1828,7 +1852,11 @@ async fn security_headers(
     next: Next,
 ) -> Response {
     let mut response = next.run(request).await;
-    policy.apply(response.headers_mut());
+    let names_base = response
+        .extensions()
+        .get::<forwarded_prefix::NamesBase>()
+        .is_some();
+    policy.apply_to(response.headers_mut(), names_base);
     response
 }
 
@@ -1854,7 +1882,7 @@ mod tests {
     #[test]
     fn with_no_frame_ancestors_no_page_may_frame_the_interface() {
         let mut headers = axum::http::HeaderMap::new();
-        ResponseHeaders::for_frame_ancestors(&[]).apply(&mut headers);
+        ResponseHeaders::for_frame_ancestors(&[]).apply_to(&mut headers, false);
         assert_eq!(headers[header::X_FRAME_OPTIONS], "DENY");
         assert_eq!(
             headers[header::CONTENT_SECURITY_POLICY],
@@ -1873,7 +1901,7 @@ mod tests {
         let mut headers = axum::http::HeaderMap::new();
         // A response that came back with one still loses it: it cannot name the origins.
         headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-        ResponseHeaders::for_frame_ancestors(&origins).apply(&mut headers);
+        ResponseHeaders::for_frame_ancestors(&origins).apply_to(&mut headers, false);
         assert!(!headers.contains_key(header::X_FRAME_OPTIONS));
         let policy = headers[header::CONTENT_SECURITY_POLICY]
             .to_str()
@@ -1896,6 +1924,52 @@ mod tests {
     }
 
     #[test]
+    fn only_a_page_that_names_a_base_may_name_one_and_nothing_else_is_loosened() {
+        let policies = ResponseHeaders::for_frame_ancestors(&["'self'".to_owned()]);
+        let mut plain = axum::http::HeaderMap::new();
+        policies.apply_to(&mut plain, false);
+        let mut based = axum::http::HeaderMap::new();
+        policies.apply_to(&mut based, true);
+        let plain = plain[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .expect("ascii")
+            .to_owned();
+        let based = based[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .expect("ascii")
+            .to_owned();
+        assert!(plain.contains("base-uri 'none'"), "{plain}");
+        assert!(based.contains("base-uri 'self'"), "{based}");
+        assert_eq!(based.replace("base-uri 'self'", "base-uri 'none'"), plain);
+        assert!(based.contains("script-src 'self';"));
+    }
+
+    #[test]
+    fn the_self_keyword_goes_into_the_policy_as_the_keyword() {
+        let origins = [
+            "'self'".to_owned(),
+            "https://console.example.com".to_owned(),
+        ];
+        let mut headers = axum::http::HeaderMap::new();
+        ResponseHeaders::for_frame_ancestors(&origins).apply_to(&mut headers, false);
+        assert!(!headers.contains_key(header::X_FRAME_OPTIONS));
+        let policy = headers[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .expect("ascii");
+        assert!(
+            policy.contains("; frame-ancestors 'self' https://console.example.com;"),
+            "{policy}"
+        );
+        assert_eq!(
+            policy.replace(
+                "frame-ancestors 'self' https://console.example.com",
+                "frame-ancestors 'none'"
+            ),
+            CONTENT_SECURITY_POLICY
+        );
+    }
+
+    #[test]
     fn a_response_with_its_own_policy_keeps_it_when_framing_is_allowed() {
         let mut headers = axum::http::HeaderMap::new();
         headers.insert(
@@ -1903,7 +1977,7 @@ mod tests {
             HeaderValue::from_static("default-src 'none'; sandbox"),
         );
         ResponseHeaders::for_frame_ancestors(&["https://console.example.com".to_owned()])
-            .apply(&mut headers);
+            .apply_to(&mut headers, false);
         assert_eq!(
             headers[header::CONTENT_SECURITY_POLICY],
             "default-src 'none'; sandbox"
@@ -1914,7 +1988,7 @@ mod tests {
     fn frame_ancestors_that_cannot_be_a_header_refuse_framing_rather_than_break_the_header() {
         let mut headers = axum::http::HeaderMap::new();
         ResponseHeaders::for_frame_ancestors(&["https://console.example.com\n".to_owned()])
-            .apply(&mut headers);
+            .apply_to(&mut headers, false);
         assert_eq!(headers[header::X_FRAME_OPTIONS], "DENY");
         assert_eq!(
             headers[header::CONTENT_SECURITY_POLICY],

@@ -5,15 +5,26 @@
 //! security policy's `frame-ancestors`, and it is also what a page compares a message's `origin` against,
 //! so the two can never disagree about which parent is allowed.
 //!
+//! The keyword `'self'` (with its quotes, as in a content security policy) is accepted next to the origins: the
+//! framing page and this interface then share the origin the browser sees, which no fixed origin can name for
+//! a deployment reached under more than one host. It is kept as written, in lower case.
+//!
 //! Wildcards are refused. A wildcard origin would let any subdomain frame the interface, and it cannot be
 //! compared exactly against a message's origin.
 
-/// Parse every listed origin into its serialised form, refusing the first that is not one. Duplicates
-/// after normalising are listed once, in the order first given.
+/// The keyword that names the origin the interface itself is served from.
+pub const SELF_KEYWORD: &str = "'self'";
+
+/// Parse every listed origin into its serialised form, refusing the first that is not one. The keyword
+/// `'self'` passes as it is. Duplicates after normalising are listed once, in the order first given.
 pub fn parse(entries: &[String]) -> Result<Vec<String>, String> {
     let mut origins: Vec<String> = Vec::with_capacity(entries.len());
     for entry in entries {
-        let origin = parse_origin(entry)?;
+        let origin = if entry.trim().eq_ignore_ascii_case(SELF_KEYWORD) {
+            SELF_KEYWORD.to_owned()
+        } else {
+            parse_origin(entry)?
+        };
         if !origins.contains(&origin) {
             origins.push(origin);
         }
@@ -216,5 +227,26 @@ mod tests {
         ];
         let message = parse(&listed).expect_err("refused");
         assert!(message.contains("https://*.example.com"), "{message}");
+    }
+
+    #[test]
+    fn the_self_keyword_passes_as_a_keyword_next_to_origins() {
+        let listed = [
+            " 'SELF' ".to_owned(),
+            "https://a.example.com".to_owned(),
+            "'self'".to_owned(),
+        ];
+        assert_eq!(
+            parse(&listed),
+            Ok(vec![
+                "'self'".to_owned(),
+                "https://a.example.com".to_owned()
+            ])
+        );
+        // Only that keyword: the others, and the bare word, are not origins.
+        for refused in ["self", "'none'", "'unsafe-inline'", "'self' 'none'", "*"] {
+            let listed = [refused.to_owned()];
+            assert!(parse(&listed).is_err(), "{refused}");
+        }
     }
 }

@@ -18,6 +18,20 @@ All notable changes to siphon-pbx are documented here. The format follows
   offer goes ahead and the claim is the guard. **First come, first served order and announced positions still
   hold per node only**, and wait for the queue ownership fix in 1.0.15 (#560). Dynamic queue login is unchanged.
 
+### Added
+
+- **The web interface can be served under a path a trusted proxy gives it.** A request from the trusted proxy
+  (its network and its secret, as for its sign-in) that carries `X-Forwarded-Prefix: /pbx` gets the page with
+  `<base href="/pbx/">`, and the interface resolves every API call, link, download, route and deep link against
+  that base, so one siphon-pbx can sit under `/pbx/` locally and `/api/cores/{id}/pbx/` in a cloud. A `Location`
+  the server sends for a path of its own goes under the prefix. The header is ignored from anywhere else, and from
+  the proxy a value that is not a plain path (no leading `/`, a `//`, `..`, `?`, `#`, `\`, `%`, a space or control
+  character, over 256 bytes, or given twice) is a 400. Only that page's policy says `base-uri 'self'` in place of
+  `'none'`, which a browser needs to honour a `<base>`; no other part of the policy changes. Without the header
+  nothing changes: the page is served for `/` as before.
+- **`SIPHON_PBX_FRAME_ANCESTORS` accepts the keyword `'self'`.** Alone or next to origins, it goes into
+  `frame-ancestors` as the keyword, for a page that frames the interface from the origin the browser sees it on.
+
 ## [1.0.13] - 2026-12-11
 
 ### Changed

@@ -1,5 +1,6 @@
 // The one way the UI talks to siphon-pbx: the same public API an integration uses.
 
+import { appUrl } from "../base";
 import type { Flow } from "../flow/model";
 import type { Locale } from "../i18n";
 import { sectionRefusalMessage } from "../sections";
@@ -255,7 +256,7 @@ async function request<T>(method: string, path: string, options: RequestOptions 
   }
   let response: Response;
   try {
-    response = await fetch(`/api/v1${path}`, { method, headers, body, credentials: "same-origin" });
+    response = await fetch(appUrl(`/api/v1${path}`), { method, headers, body, credentials: "same-origin" });
   } catch (error) {
     throw new ApiError(0, "network", "The PBX cannot be reached", error);
   }
@@ -355,7 +356,7 @@ export interface SetupRequest {
 export const api = {
   status: () => get<Status>("/status"),
   /** The deployment's mark, for an `<img>`; `revision` from the status makes a changed mark load anew. */
-  brandMarkUrl: (revision: number) => `/api/v1/brand/mark?r=${revision}`,
+  brandMarkUrl: (revision: number) => appUrl(`/api/v1/brand/mark?r=${revision}`),
   /** The token travels in a body, not the URL, so it stays out of access logs. */
   invite: (invite: string) => post<InviteDetails>("/setup/invite", { invite }),
   setup: (body: SetupRequest) => post<Me>("/setup", body),
@@ -523,7 +524,7 @@ export const api = {
       list: (hours: number, limit: number, kind: ExchangeKind | null) =>
         get<ExchangeSummary[]>(`/operator/captures?hours=${hours}&limit=${limit}${kind ? `&kind=${kind}` : ""}`),
       exchange: (id: string) => get<ExchangeView>(`/operator/captures/exchange?id=${segment(id)}`),
-      pcapUrl: (id: string) => `/api/v1/operator/captures/exchange.pcap?id=${segment(id)}`,
+      pcapUrl: (id: string) => appUrl(`/api/v1/operator/captures/exchange.pcap?id=${segment(id)}`),
     },
     setup: (code: string, operator: { name: string; email: string; password: string }) =>
       post<OperatorMe>("/operator/setup", { code, operator }),
@@ -745,7 +746,9 @@ export const api = {
       set: (settings: DeploymentVoiceBotSettings) => put<DeploymentVoiceBot>("/operator/voice-bot", settings),
       remove: () => remove("/operator/voice-bot"),
       /** Where the recording notice is played from: a WAV the console puts in an audio element. */
-      noticeUrl: "/api/v1/operator/voice-bot/notice",
+      get noticeUrl() {
+        return appUrl("/api/v1/operator/voice-bot/notice");
+      },
       /** Upload the recording notice, or replace it, held to the rules of a prompt. Answers with the bot. */
       setNotice: (file: Blob) =>
         request<DeploymentVoiceBot>("PUT", "/operator/voice-bot/notice", { raw: file, contentType: "audio/wav" }),
@@ -943,7 +946,7 @@ export const api = {
       request<Prompt>("PUT", `/prompts/${segment(id)}/audio`, { raw: file, contentType: "audio/wav" }),
     rename: (id: string, name: string) => put<Prompt>(`/prompts/${segment(id)}`, { name }),
     remove: (id: string) => remove(`/prompts/${segment(id)}`),
-    audioUrl: (id: string) => `/api/v1/prompts/${segment(id)}/audio`,
+    audioUrl: (id: string) => appUrl(`/api/v1/prompts/${segment(id)}/audio`),
     /** Spoken from text by a configured voice. Only the text leaves the machine, and the prompt it makes
      *  is an ordinary prompt: the same library, the same audio endpoint. */
     fromText: (name: string, voiceId: string, text: string) =>
@@ -1086,7 +1089,7 @@ export const api = {
     /** One part's audio, as a URL rather than a promise: the `<audio>` element and the download link
      *  take it and the browser sends the cookie, exactly as a voicemail message's does. */
     audioUrl: (callId: string, position: number) =>
-      `/api/v1/calls/${segment(callId)}/recording/${position}`,
+      appUrl(`/api/v1/calls/${segment(callId)}/recording/${position}`),
     /** Delete every part of a call's recording. */
     remove: (callId: string) => remove(`/calls/${segment(callId)}/recording`),
     /** The organisation's recordings across calls, newest first; `query` is from `recordingsQuery`. */
@@ -1094,7 +1097,7 @@ export const api = {
     /** One recording and its call. */
     get: (id: string) => get<import("./types").Recording>(`/recordings/${segment(id)}`),
     /** A recording's audio, as a URL for the `<audio>` element and the download link. */
-    fileUrl: (id: string) => `/api/v1/recordings/${segment(id)}/audio`,
+    fileUrl: (id: string) => appUrl(`/api/v1/recordings/${segment(id)}/audio`),
   },
   transcripts: {
     /** A call's transcript. 404 is the ordinary answer: a call is transcribed only where its flow had a
@@ -1104,7 +1107,8 @@ export const api = {
 
   mailboxes: {
     messages: (id: string) => get<import("./types").VoicemailMessage[]>(`/mailboxes/${segment(id)}/messages`),
-    messageAudio: (id: string, message: string) => `/api/v1/mailboxes/${segment(id)}/messages/${segment(message)}/audio`,
+    messageAudio: (id: string, message: string) =>
+      appUrl(`/api/v1/mailboxes/${segment(id)}/messages/${segment(message)}/audio`),
     removeMessage: (id: string, message: string) => remove(`/mailboxes/${segment(id)}/messages/${segment(message)}`),
     list: () => get<Mailbox[]>("/mailboxes"),
     create: (settings: MailboxSettings) => post<Mailbox>("/mailboxes", settings),
@@ -1223,7 +1227,7 @@ export const api = {
     trunk: (id: string, hours: number, limit: number) =>
       get<ExchangeSummary[]>(`/captures/trunk?id=${segment(id)}&hours=${hours}&limit=${limit}`),
     /** The browser downloads this one itself, so it is a URL rather than a call. */
-    pcapUrl: (id: string) => `/api/v1/captures/exchange.pcap?id=${segment(id)}`,
+    pcapUrl: (id: string) => appUrl(`/api/v1/captures/exchange.pcap?id=${segment(id)}`),
   },
 
   validate: (flow: Flow) => post<Validation>("/validate", { flow }),

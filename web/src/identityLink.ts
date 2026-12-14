@@ -2,9 +2,10 @@
 // You and Users pages need them. The server decides everything; nothing here is a gate.
 
 import type { LinkStatus } from "./api/types";
+import { appUrl } from "./base";
 
 /** Where the browser goes to start a link (a navigation, not an API call: it ends at the provider). */
-export const LINK_START_URL = "/api/v1/session/identity-provider/link/start";
+export const linkStartUrl = (): string => appUrl("/api/v1/session/identity-provider/link/start");
 
 /** How a person is told apart in a list: the name, and the address beside it so two of the same name differ. */
 export function personLabel(person: { name: string; email: string }): string {

@@ -9,6 +9,8 @@ import { defineConfig } from "vitest/config";
 const here = (name: string) => decodeURIComponent(new URL(name, import.meta.url).pathname);
 
 export default defineConfig({
+  // Relative URLs, so a page served under a proxy's path prefix loads its files through the <base> the server writes.
+  base: "./",
   oxc: { jsx: { runtime: "automatic" } },
   resolve: {
     // JsSIP (the browser phone) depends on `debug` and `events`. Both are a few lines of use, `debug` was

@@ -43605,6 +43605,31 @@ async fn the_interface_is_framed_only_by_the_named_origins_and_by_none_unless_na
 }
 
 #[tokio::test]
+async fn the_self_keyword_frames_the_interface_as_the_keyword() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let framed = App::new(&test).framed_by(&["'self'"]);
+    for path in ["/", "/api/v1/status"] {
+        let reply = framed.at("office.test").get(path).await;
+        assert!(
+            !reply.headers.contains_key(header::X_FRAME_OPTIONS),
+            "{path}"
+        );
+        let policy = reply.headers[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .expect("ascii");
+        assert!(
+            policy.contains("; frame-ancestors 'self';"),
+            "{path}: {policy}"
+        );
+        assert!(
+            !policy.contains("frame-ancestors 'none'"),
+            "{path}: {policy}"
+        );
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn in_single_organisation_mode_every_host_is_the_organisation() {
     let test = TestDatabase::migrated().await.expect("test database");
     let mut operator = App::new(&test);
@@ -43752,6 +43777,123 @@ async fn proxied_organisation(test: &TestDatabase) -> App {
         .at("pbx.example.invalid");
     proxied.provision_by_reference(&token, "install-0042").await;
     proxied
+}
+
+/// The interface's page from `peer`, with the proxy's `secret` and the `X-Forwarded-Prefix` it names, each if any.
+async fn page_through(
+    app: &mut App,
+    peer: &str,
+    secret: Option<&str>,
+    prefix: Option<&str>,
+) -> Reply {
+    let mut builder = app.builder("GET", "/deep/link");
+    if let Some(secret) = secret {
+        builder = builder.header("x-siphon-pbx-proxy-secret", secret);
+    }
+    if let Some(prefix) = prefix {
+        builder = builder.header("x-forwarded-prefix", prefix);
+    }
+    let mut request = builder.body(Body::empty()).unwrap();
+    let peer: std::net::IpAddr = peer.parse().expect("peer address");
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::new(peer, 40003)));
+    app.send(request).await
+}
+
+/// Whether the interface was built into `web/dist`, which a debug build of the server reads from disk. The test
+/// job of CI does not build it (the web job does), so what the page says is checked where it is there.
+fn the_interface_is_built() -> bool {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/dist/index.html")
+        .exists()
+}
+
+#[tokio::test]
+async fn a_trusted_proxys_path_prefix_is_the_pages_base_and_nobody_elses_is() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let mut app = proxied_organisation(&test).await;
+
+    // Refused from the proxy when it is no path, whatever the route; the answer carries the usual headers.
+    for prefix in [
+        "/pbx/../x",
+        "/pbx//x",
+        "//x",
+        "/pbx?x=1",
+        "/pbx#x",
+        "/pbx\\x",
+        "pbx",
+        "/pb x",
+        &format!("/{}", "a".repeat(256)),
+    ] {
+        let refused = page_through(&mut app, PROXY_ADDRESS, Some(PROXY_SECRET), Some(prefix)).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{prefix}");
+        assert_eq!(error_code(&refused), "forwarded_prefix_invalid", "{prefix}");
+        assert_eq!(refused.headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(refused.set_cookie, None);
+    }
+    // From anywhere else the same values are ignored: the page is served as it is without the header.
+    for (peer, secret) in [
+        ("203.0.113.9", Some(PROXY_SECRET)),
+        (PROXY_ADDRESS, Some("not-the-proxys-secret-not-the-proxys")),
+        (PROXY_ADDRESS, None),
+    ] {
+        for prefix in ["/pbx", "/pbx/../x"] {
+            let ignored = page_through(&mut app, peer, secret, Some(prefix)).await;
+            assert_ne!(ignored.status, StatusCode::BAD_REQUEST, "{peer} {prefix}");
+            if the_interface_is_built() {
+                assert_eq!(ignored.status, StatusCode::OK, "{}", ignored.body);
+                assert!(!ignored.body.as_str().expect("page").contains("<base"));
+            }
+        }
+    }
+    if !the_interface_is_built() {
+        test.finish().await.expect("cleanup");
+        return;
+    }
+
+    let plain = page_through(&mut app, PROXY_ADDRESS, Some(PROXY_SECRET), None).await;
+    assert_eq!(plain.status, StatusCode::OK, "{}", plain.body);
+    let plain_page = plain.body.as_str().expect("page").to_owned();
+    assert!(!plain_page.contains("<base"));
+    let plain_policy = plain.headers[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .expect("ascii")
+        .to_owned();
+    assert!(plain_policy.contains("base-uri 'none'"), "{plain_policy}");
+    // Served from the root, the page names its files from the root, so a deep link finds them.
+    assert!(plain_page.contains("src=\"/theme.js\""), "{plain_page}");
+
+    for given in ["/pbx", "/pbx/"] {
+        let prefixed = page_through(&mut app, PROXY_ADDRESS, Some(PROXY_SECRET), Some(given)).await;
+        assert_eq!(prefixed.status, StatusCode::OK, "{}", prefixed.body);
+        let page = prefixed.body.as_str().expect("page");
+        let head = page.find("<head>").expect("head") + "<head>".len();
+        assert!(
+            page[head..].starts_with("<base href=\"/pbx/\" />"),
+            "{page}"
+        );
+        assert!(page.contains("src=\"theme.js\""), "{page}");
+        // Nothing but the base starts at the root.
+        for marker in ["src=\"/", "href=\"/", "url(\"/"] {
+            assert_eq!(
+                page.matches(marker).count(),
+                usize::from(marker == "href=\"/"),
+                "{marker}\n{page}"
+            );
+        }
+        let policy = prefixed.headers[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .expect("ascii");
+        assert_eq!(
+            policy.replace("base-uri 'self'", "base-uri 'none'"),
+            plain_policy,
+            "only the base differs"
+        );
+        assert!(policy.contains("base-uri 'self'"), "{policy}");
+        assert_eq!(prefixed.set_cookie, None);
+    }
+    test.finish().await.expect("cleanup");
 }
 
 #[tokio::test]

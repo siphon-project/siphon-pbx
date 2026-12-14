@@ -12,7 +12,7 @@ import { Confirm, Modal } from "../components/Modal";
 import { Field } from "../components/Fields";
 import { SpokenLanguageModal } from "../components/SpokenLanguage";
 import { avatarTint, initials } from "../format";
-import { LINK_START_URL, linkOffer, linkReturn, nameProblem } from "../identityLink";
+import { linkOffer, linkReturn, linkStartUrl, nameProblem } from "../identityLink";
 import { oidcErrorMessage } from "../oidc";
 import { sectionDescription, sectionLabel } from "../sections";
 
@@ -255,7 +255,7 @@ function IdentityProviderLink() {
       )}
       <div className="row">
         {offer.canLink ? (
-          <a className="btn" href={LINK_START_URL}>
+          <a className="btn" href={linkStartUrl()}>
             Link sign-in through the identity provider
           </a>
         ) : null}
