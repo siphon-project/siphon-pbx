@@ -460,6 +460,14 @@ def serve_one_call(connection: socket.socket, arguments: argparse.Namespace) -> 
                 arguments.pbx, f"/voice/sessions/{token}", arguments.other_secret, None
             )
             seen["other_secret_status"] = other
+        # With `--destinations`: the state of the destinations the block allows, read the way a bot decides
+        # where to hand the caller on. Recorded beside the brief, from the same session and the same node.
+        if getattr(arguments, "destinations", False):
+            status, body = call_pbx(
+                arguments.pbx, f"/voice/sessions/{token}/destinations", arguments.secret, None
+            )
+            seen["destinations_status"] = status
+            seen["destinations"] = body
 
     kind = (seen.get("brief") or {}).get("kind", "call")
     with SESSIONS_LOCK:
@@ -747,6 +755,12 @@ def main() -> int:
         action="store_true",
         help="once a cold transfer has gone through and the socket has closed, wait, then stop the recording "
         "on the same token and try a report on it (answered as a dead session)",
+    )
+    parser.add_argument(
+        "--destinations",
+        action="store_true",
+        help="read the state of the destinations the block allows after the brief "
+        "(GET /voice/sessions/{token}/destinations)",
     )
     parser.add_argument("--after-transfer-wait-secs", type=float, default=2.0)
     parser.add_argument("--result", default="", help="a file to write what the bot saw into")

@@ -127,6 +127,10 @@ impl App {
                     siphon_pbx_core::instances::NodeId::default(),
                 ),
             ),
+            // Nobody is busy and no queue has a line until a test says so: the ordinary state of a node that
+            // is not clustered and runs no queue.
+            cluster_busy: Arc::new(siphon_pbx_core::cluster_busy::ClusterBusySlot::default()),
+            queue_lines: Arc::new(siphon_pbx_core::queue_lines::QueueLinesSlot::default()),
             dialog_presence: Arc::default(),
             // No voice runtime, so this server runs no bots of its own — the ordinary state of a stack
             // without the voice overlay. The tests that need one build it with `running_voice_bots`.
@@ -49434,5 +49438,551 @@ async fn a_token_write_is_held_to_the_same_checks_as_the_console_and_changes_not
     }
     let kept = office.as_a_backend("GET", path, Some(&token), None).await;
     assert_eq!(kept.body, owned.body);
+    test.finish().await.expect("cleanup");
+}
+
+// ── a voice bot reads the state of its destinations ─────────────────────────────────────────────────────
+
+/// Which extensions the cluster says are on a call, and what each node's queue lines are: the stand-ins for
+/// the cluster-wide busy view and the queue host.
+struct Scripted {
+    busy: &'static [&'static str],
+    lines: siphon_pbx_core::queue_lines::QueueLine,
+}
+
+impl siphon_pbx_core::cluster_busy::ClusterBusy for Scripted {
+    fn busy<'a>(
+        &'a self,
+        _: &'a siphon_pbx_core::TenantId,
+        extensions: &'a [String],
+    ) -> siphon_pbx_core::cluster_busy::BusyFuture<'a> {
+        Box::pin(async move {
+            siphon_pbx_core::cluster_busy::ClusterBusyReport {
+                busy: extensions
+                    .iter()
+                    .filter(|extension| self.busy.contains(&extension.as_str()))
+                    .map(|extension| {
+                        (
+                            extension.clone(),
+                            siphon_pbx_core::cluster_busy::Busy::OnCall,
+                        )
+                    })
+                    .collect(),
+                unreachable: Vec::new(),
+            }
+        })
+    }
+}
+
+impl siphon_pbx_core::queue_lines::QueueLines for Scripted {
+    fn line<'a>(
+        &'a self,
+        _: &'a siphon_pbx_core::TenantId,
+        _: &'a siphon_pbx_flow::ids::QueueId,
+    ) -> siphon_pbx_core::queue_lines::LineFuture<'a> {
+        Box::pin(async move { self.lines })
+    }
+}
+
+impl App {
+    /// This server where `busy` extensions are on a call and every queue has `lines` on this node.
+    fn where_the_cluster_says(
+        &self,
+        busy: &'static [&'static str],
+        lines: siphon_pbx_core::queue_lines::QueueLine,
+    ) -> Self {
+        let scripted = Arc::new(Scripted { busy, lines });
+        let state = AppState {
+            cluster_busy: Arc::clone(&scripted)
+                as Arc<dyn siphon_pbx_core::cluster_busy::ClusterBusy>,
+            queue_lines: scripted as Arc<dyn siphon_pbx_core::queue_lines::QueueLines>,
+            ..self.state.clone()
+        };
+        Self {
+            router: router(state.clone()),
+            state,
+            host: self.host.clone(),
+            cookie: self.cookie.clone(),
+        }
+    }
+}
+
+/// Phones 201 and 202 registered at node `node`, which must be a live member.
+async fn phones_registered(test: &TestDatabase, node: &str) {
+    use siphon_pbx_core::registrations::{self, AorBindings, Binding};
+    // A registration lands under the organisation whose SIP domain its address of record names.
+    test.database
+        .get()
+        .await
+        .expect("a connection")
+        .execute(
+            "UPDATE tenants SET sip_domain = 'office.test' WHERE name IS NOT NULL",
+            &[],
+        )
+        .await
+        .expect("SIP domain");
+    for (number, address) in [("201", "192.0.2.50"), ("202", "192.0.2.51")] {
+        registrations::record_extension(
+            &test.database,
+            &siphon_pbx_core::instances::NodeId::parse(node).expect("a node id"),
+            &AorBindings {
+                aor: format!("sip:{number}@office.test"),
+                bindings: vec![Binding {
+                    contact: format!("sip:{number}@{address}:5061;transport=tls"),
+                    source: Some(format!("sip:{address}:5061;transport=tls")),
+                    expires_secs: 3600,
+                }],
+            },
+        )
+        .await
+        .expect("record");
+    }
+}
+
+/// The office's extensions 201 to 203, a queue staffed by 201 and 202, and four transfer destinations, one of
+/// each kind. Returns the queue's id.
+async fn four_destinations(office: &mut App) -> String {
+    // Onboarding may already have given the organisation a first range of extensions.
+    for number in ["201", "202", "203"] {
+        let created = office
+            .json(
+                "POST",
+                "/api/v1/extensions",
+                json!({ "number": number, "name": format!("Desk {number}"), "voicemail": false }),
+            )
+            .await;
+        assert!(
+            created.status == StatusCode::CREATED || created.status == StatusCode::CONFLICT,
+            "{}",
+            created.body
+        );
+    }
+    let queue = office
+        .json(
+            "POST",
+            "/api/v1/queues",
+            json!({
+                "name": "Sales", "strategy": "linear", "max_wait_secs": 120,
+                "join_when_empty": true, "leave_when_empty": false, "agent_ring_secs": 20,
+                "agent_retry_secs": 5, "wrap_up_secs": 10,
+                "members": [
+                    { "extension": "201", "priority": 1 }, { "extension": "202", "priority": 1 }
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(queue.status, StatusCode::CREATED, "{}", queue.body);
+    let queue_id = queue.body["id"].as_str().expect("queue id").to_owned();
+    let written = office
+        .json(
+            "PUT",
+            "/api/v1/settings/transfer-destinations",
+            transfer_settings(
+                json!([
+                    { "name": "support", "description": "Support", "target": { "extension": "201" },
+                      "modes": ["cold"] },
+                    { "name": "desks", "description": "The desks",
+                      "target": { "ring_group": ["201", "202", "203"] }, "modes": ["cold"] },
+                    { "name": "mobile", "description": "A number", "target": { "number": "+15550188" },
+                      "modes": ["cold"] },
+                    { "name": "sales", "description": "The sales queue",
+                      "target": { "queue": queue_id }, "modes": ["cold"] }
+                ]),
+                false,
+            ),
+        )
+        .await;
+    assert_eq!(written.status, StatusCode::OK, "{}", written.body);
+    queue_id
+}
+
+const SECRET: &str = "the-organisations-bot-secret";
+
+#[tokio::test]
+async fn a_bot_reads_the_live_state_of_each_destination_its_block_allows_and_nothing_else() {
+    use siphon_pbx_core::queue_lines::QueueLine;
+    use siphon_pbx_flow::ids::TransferDestinationName;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let bot = a_voice_bot(&mut office, "Assistant").await;
+    four_destinations(&mut office).await;
+    a_live_member(&test, "node-a", "127.0.0.1").await;
+    phones_registered(&test, "node-a").await;
+    let busy_201 = office.where_the_cluster_says(
+        &["201"],
+        QueueLine {
+            waiting: 3,
+            longest_wait_secs: 42,
+        },
+    );
+    let _reports = open_a_session(&busy_201, "00000000000000d1", &office_id, &bot);
+    let mut office = busy_201;
+    let path = "/voice/sessions/00000000000000d1/destinations";
+
+    let read = office.session_request(path, SECRET, None, None).await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    assert_eq!(read.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(
+        read.body,
+        json!({
+            "destinations": [
+                { "name": "support", "kind": "extension", "state": "busy" },
+                { "name": "desks", "kind": "ring_group", "available": 1, "size": 3 },
+                { "name": "mobile", "kind": "number", "state": "unknown" },
+                { "name": "sales", "kind": "queue", "waiting": 3, "agents_available": 1,
+                  "longest_wait_secs": 42, "expected_wait_secs": null }
+            ],
+            "partial": false
+        })
+    );
+    // No phone, no registration address, no number the organisation dials out to.
+    let text = read.body.to_string();
+    for leaked in ["192.0.2", "5550188", "sip:", "tls"] {
+        assert!(!text.contains(leaked), "{leaked} leaked: {text}");
+    }
+
+    // The same cluster with nobody on a call is the positive control for "busy": the answer changes with the
+    // cluster's word, and is not a fixed one.
+    let mut free = office.where_the_cluster_says(&[], QueueLine::default());
+    let read = free.session_request(path, SECRET, None, None).await;
+    assert_eq!(read.body["destinations"][0]["state"], "available");
+    assert_eq!(read.body["destinations"][1]["available"], 2);
+    assert_eq!(read.body["destinations"][3]["agents_available"], 2);
+    assert_eq!(read.body["destinations"][3]["waiting"], 0);
+
+    // A block that narrows its bot to one destination lists that one: a destination outside it is not told.
+    free.state.voice_sessions.limit_destinations(
+        &siphon_pbx_core::voice_sessions::SessionToken::new("00000000000000d1"),
+        Some(vec![TransferDestinationName::new("mobile")]),
+    );
+    let narrowed = free.session_request(path, SECRET, None, None).await;
+    assert_eq!(
+        narrowed.body["destinations"],
+        json!([{ "name": "mobile", "kind": "number", "state": "unknown" }])
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_destinations_route_is_authenticated_like_the_transfer_route_and_refuses_what_a_transfer_would()
+ {
+    use siphon_pbx_core::queue_lines::QueueLine;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let bot = a_voice_bot(&mut office, "Assistant").await;
+    four_destinations(&mut office).await;
+    let mut office = office.where_the_cluster_says(&[], QueueLine::default());
+    let _live = open_a_session(&office, "00000000000000d2", &office_id, &bot);
+    let _consult = open_a_consult(&office, "00000000000000d3", &office_id, &bot);
+    let _preparing = office.state.voice_sessions.open_preparing(
+        siphon_pbx_core::voice_sessions::SessionToken::new("00000000000000d4"),
+        &siphon_pbx_core::voice_sessions::SessionOwner {
+            tenant: siphon_pbx_core::TenantId::new(&office_id),
+            bot: siphon_pbx_core::VoiceBotId::new(&bot),
+        },
+        siphon_pbx_core::voice_sessions::SessionBrief {
+            external_ref: None,
+            call_id: "prepared@example.invalid".to_owned(),
+            instructions: String::new(),
+            options: Vec::new(),
+            deadline_secs: 30,
+            media: siphon_pbx_core::voice_bot_media::BotMedia::EngineTurns,
+            audio: siphon_pbx_core::voice_bot_audio::effective(
+                siphon_pbx_core::voice_bot_media::BotMedia::EngineTurns,
+                &siphon_pbx_core::voice_bot_audio::AudioSettings::default(),
+            ),
+            context: None,
+            kind: siphon_pbx_core::voice_sessions::SessionKind::Call,
+            web_call: None,
+            summary: None,
+        },
+    );
+    // The positive control: the right secret on a live session reads.
+    let read = office
+        .session_request(
+            "/voice/sessions/00000000000000d2/destinations",
+            SECRET,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    // Everything else is the bare 404 every miss is.
+    for (path, secret, why) in [
+        (
+            "/voice/sessions/00000000000000d2/destinations",
+            "not-the-secret",
+            "a wrong secret",
+        ),
+        (
+            "/voice/sessions/00000000000000ff/destinations",
+            SECRET,
+            "an unknown session",
+        ),
+        (
+            "/voice/sessions/00000000000000d3/destinations",
+            SECRET,
+            "a consult, which transfers nobody",
+        ),
+        (
+            "/voice/sessions/00000000000000d4/destinations",
+            SECRET,
+            "a call no block has yet",
+        ),
+    ] {
+        let refused = office.session_request(path, secret, None, None).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::NOT_FOUND,
+            "{why}: {}",
+            refused.body
+        );
+        assert_eq!(refused.body, Value::Null, "{why}");
+    }
+    // No credential at all, and a page's request (which carries an Origin), are refused too.
+    let anonymous = office
+        .send(
+            Request::builder()
+                .uri("/voice/sessions/00000000000000d2/destinations")
+                .header(header::HOST, &office.host)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(anonymous.status, StatusCode::NOT_FOUND);
+    let from_a_page = office
+        .send(
+            Request::builder()
+                .uri("/voice/sessions/00000000000000d2/destinations")
+                .header(header::HOST, &office.host)
+                .header(header::AUTHORIZATION, format!("Bearer {SECRET}"))
+                .header(header::ORIGIN, "https://evil.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(from_a_page.status, StatusCode::NOT_FOUND);
+    // Only a GET reads: a POST there is not a route.
+    let posted = office
+        .session_request(
+            "/voice/sessions/00000000000000d2/destinations",
+            SECRET,
+            Some(json!({})),
+            None,
+        )
+        .await;
+    assert_eq!(posted.status, StatusCode::METHOD_NOT_ALLOWED);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_request_for_destinations_reaching_the_wrong_node_is_answered_by_the_node_holding_the_session()
+ {
+    use siphon_pbx_core::queue_lines::QueueLine;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let bot = a_voice_bot(&mut office, "Assistant").await;
+    four_destinations(&mut office).await;
+    let node_a = office
+        .where_the_cluster_says(&["202"], QueueLine::default())
+        .as_a_node("node-a", 0, CLUSTER_NETWORK);
+    let port = listening(siphon_pbx_api::cluster_router(node_a.state.clone())).await;
+    let mut node_b = office.as_a_node("node-b", port, CLUSTER_NETWORK);
+    a_live_member(&test, "node-a", "127.0.0.1").await;
+    phones_registered(&test, "node-a").await;
+    let (token, _reports) = a_minted_session(&node_a, &office_id, &bot);
+    let read = node_b
+        .session_request(
+            &format!("/voice/sessions/{token}/destinations"),
+            SECRET,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    assert_eq!(read.body["destinations"][0]["state"], "available");
+    // 202 is the one node A's cluster says is on a call, so only 201 of the desks and the queue is free.
+    assert_eq!(read.body["destinations"][1]["available"], 1);
+    let wrong = node_b
+        .session_request(
+            &format!("/voice/sessions/{token}/destinations"),
+            "not-the-secret",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(wrong.status, StatusCode::NOT_FOUND);
+    test.finish().await.expect("cleanup");
+}
+
+/// Two nodes, one database. An extension on a call that node B carries reads busy to a bot whose session node
+/// A holds, through the real signed fan-out; the queue's line is node A's callers plus node B's, the longest
+/// wait the longer of the two; and a member that cannot be asked is said in `partial`, the numbers being what
+/// is known.
+#[tokio::test]
+async fn busy_and_queue_lines_are_cluster_wide_and_an_unreachable_node_makes_them_partial() {
+    use siphon_pbx_core::live_call_registry::{EndReply, LiveCallRegistry};
+    use siphon_pbx_core::offer_claims::{DatabaseOfferClaims, OfferClaims};
+    use siphon_pbx_core::queue_lines::QueueLine;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let bot = a_voice_bot(&mut office, "Assistant").await;
+    four_destinations(&mut office).await;
+
+    // Node B listens for the other nodes first, so node A can be told where.
+    let mut node_b = office
+        .where_the_cluster_says(
+            &[],
+            QueueLine {
+                waiting: 2,
+                longest_wait_secs: 75,
+            },
+        )
+        .as_a_node("node-b", 0, CLUSTER_NETWORK);
+    node_b.state.live_call_registry = Arc::new(LiveCallRegistry::new(node_b.state.node.clone()));
+    let port = listening(siphon_pbx_api::cluster_router(node_b.state.clone())).await;
+    let mut node_a = office
+        .where_the_cluster_says(
+            &[],
+            QueueLine {
+                waiting: 1,
+                longest_wait_secs: 30,
+            },
+        )
+        .as_a_node("node-a", port, CLUSTER_NETWORK);
+    node_a.state.live_call_registry = Arc::new(LiveCallRegistry::new(node_a.state.node.clone()));
+    // The real busy view on node A: the signed fan-out over the live calls, and the offer claims.
+    let claims: Arc<dyn OfferClaims> = Arc::new(DatabaseOfferClaims::new(
+        test.database.clone(),
+        node_a.state.node.clone(),
+    ));
+    node_a.state.cluster_busy = Arc::new(siphon_pbx_api::ClusterBusyView::new(
+        node_a.state.clone(),
+        claims,
+    ));
+    node_a.router = router(node_a.state.clone());
+    a_live_member(&test, "node-a", "127.0.0.1").await;
+    a_live_member(&test, "node-b", "127.0.0.1").await;
+    phones_registered(&test, "node-a").await;
+
+    // 201 is on a call that node B carries; node A carries nothing.
+    let _on_b = an_actor_for(
+        &node_b.state.live_call_registry,
+        siphon_pbx_core::live_call_registry::LiveCall {
+            connected_to: Some("201".to_owned()),
+            ..a_live_call(&tenant, "node-b", "on-b@example.invalid", &[])
+        },
+        Some(EndReply::Ended),
+    );
+    let (token, _reports) = a_minted_session(&node_a, &office_id, &bot);
+    let path = format!("/voice/sessions/{token}/destinations");
+    let read = node_a.session_request(&path, SECRET, None, None).await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    assert_eq!(
+        read.body["destinations"][0],
+        json!({ "name": "support", "kind": "extension", "state": "busy" }),
+        "node A's bot sees the call node B carries"
+    );
+    assert_eq!(read.body["destinations"][1]["available"], 1);
+    assert_eq!(
+        read.body["destinations"][3],
+        json!({ "name": "sales", "kind": "queue", "waiting": 3, "agents_available": 1,
+                "longest_wait_secs": 75, "expected_wait_secs": null }),
+        "1 + 2 waiting, the longer of 30 and 75, and only 202 free"
+    );
+    assert_eq!(read.body["partial"], false, "{}", read.body);
+
+    // A member that is live and cannot be reached: what is known is answered, and it says so.
+    a_live_member(&test, "node-c", "127.0.0.2").await;
+    let partial = node_a.session_request(&path, SECRET, None, None).await;
+    assert_eq!(partial.status, StatusCode::OK, "{}", partial.body);
+    assert_eq!(partial.body["partial"], true, "{}", partial.body);
+    // Node B was still asked, so the sums did not fall back to this node's own.
+    assert_eq!(partial.body["destinations"][3]["waiting"], 3);
+    assert!(
+        !partial.body.to_string().contains("node-c"),
+        "a bot is not told the cluster's members: {}",
+        partial.body
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_cluster_request_for_queue_lines_that_is_not_a_nodes_is_not_found_and_reads_nothing() {
+    use siphon_pbx_core::queue_lines::QueueLine;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, office) = onboard(&test).await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let node_a = office
+        .where_the_cluster_says(
+            &[],
+            QueueLine {
+                waiting: 9,
+                longest_wait_secs: 9,
+            },
+        )
+        .as_a_node("node-a", 0, CLUSTER_NETWORK);
+    a_live_member(&test, "node-a", "127.0.0.1").await;
+    a_live_member(&test, "node-b", "127.0.0.1").await;
+    let cluster = siphon_pbx_api::cluster_router(node_a.state.clone());
+    let target = format!("/cluster/queues/lines?tenant={tenant}&queues=q1");
+    let ask = |signature: Option<String>| {
+        let mut request = Request::builder().method("GET").uri(&target);
+        if let Some(signature) = signature {
+            request = request.header(siphon_pbx_core::cluster_request::HEADER, signature);
+        }
+        connected(request.body(Body::empty()).unwrap())
+    };
+    let key = siphon_pbx_core::cluster_request::RequestKey::derive(
+        node_a.state.master_key.as_deref().expect("a master key"),
+    );
+    let node = |text: &str| siphon_pbx_core::instances::NodeId::parse(text).expect("node id");
+    let now = jiff::Timestamp::now().as_second();
+    let sign = |key: &siphon_pbx_core::cluster_request::RequestKey, from: &str, target: &str| {
+        key.sign(&node(from), "GET", target, &[], now)
+            .expect("signed")
+    };
+    // Unsigned, signed for another path, signed under another key, and signed by this very node: not found.
+    let elsewhere = siphon_pbx_core::cluster_request::RequestKey::derive(&MasterKey::new([7; 32]));
+    for (signature, why) in [
+        (None, "unsigned"),
+        (
+            Some(sign(
+                &key,
+                "node-b",
+                "/cluster/queues/lines?tenant=x&queues=q1",
+            )),
+            "another request's",
+        ),
+        (Some(sign(&elsewhere, "node-b", &target)), "another key's"),
+        (Some(sign(&key, "node-a", &target)), "this node's own"),
+    ] {
+        let answered = cluster
+            .clone()
+            .oneshot(ask(signature))
+            .await
+            .expect("a response");
+        assert_eq!(answered.status(), StatusCode::NOT_FOUND, "{why}");
+    }
+    // The positive control: another live member, signed under the cluster's own key, is answered.
+    let answered = cluster
+        .clone()
+        .oneshot(ask(Some(sign(&key, "node-b", &target))))
+        .await
+        .expect("a response");
+    assert_eq!(answered.status(), StatusCode::OK);
+    let body = to_bytes(answered.into_body(), 64 * 1024)
+        .await
+        .expect("body");
+    let lines: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(
+        lines,
+        json!([{ "queue": "q1", "waiting": 9, "longest_wait_secs": 9 }])
+    );
     test.finish().await.expect("cleanup");
 }

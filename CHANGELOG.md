@@ -6,6 +6,18 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **A voice bot can read whether its destinations can be reached, and a queue's live state.**
+  `GET /voice/sessions/{token}/destinations`, authenticated like a transfer, lists each destination the bot's voice
+  block allows with its state: an extension is `available`, `busy` or `unavailable`, a ring group is how many members
+  are available of its size, a number is `unknown`, and a queue is `waiting`, `agents_available`,
+  `longest_wait_secs` and `expected_wait_secs` (`null` for now; no estimate yet). No phone, address or caller is in
+  it. Busy is cluster-wide and is the same answer the Extension status block gives in a flow, which now also reads an
+  extension on a call another node carries as busy. Queue counts are summed over every node over a signed
+  node-to-node route, and `partial` says when a live node could not be asked. Queue order across nodes is still per
+  node until the queue ownership fix (#560). Closes #550 and #551.
+
 ### Fixed
 
 - **A queue with callers on both nodes of a cluster no longer rings one agent twice, keeps ringing an agent who is

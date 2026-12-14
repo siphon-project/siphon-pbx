@@ -15,6 +15,7 @@ mod certificates;
 mod client_address;
 mod cluster_busy;
 mod cluster_calls;
+mod cluster_queues;
 mod enrolment_access;
 mod error;
 mod internal;
@@ -189,6 +190,13 @@ pub struct AppState {
     /// a call through. Shared with the live adapter. Other nodes' calls are asked of those nodes over the
     /// cluster routes.
     pub live_call_registry: Arc<siphon_pbx_core::live_call_registry::LiveCallRegistry>,
+    /// Which extensions are on a call or held anywhere in the cluster: the one answer the queues, the flows'
+    /// Extension status block and a voice bot's destination state all read. Set once this state exists
+    /// ([`ClusterBusyView`]); until then nobody is busy, which is what a node that is not clustered would say.
+    pub cluster_busy: Arc<dyn siphon_pbx_core::cluster_busy::ClusterBusy>,
+    /// How long the lines of the queues this node runs are, which a voice bot's destination state adds to the
+    /// other nodes' (`cluster_queues`). Shared with the live adapter's queue host.
+    pub queue_lines: Arc<dyn siphon_pbx_core::queue_lines::QueueLines>,
     /// Which extensions have dialogs and which phones are watching them, shared with the live adapter:
     /// the adapter is told a dialog changed and pushes, this side accepts the subscriptions. In memory,
     /// because everything in it is derived from state that cannot outlive siphon-sip's own process —
@@ -286,6 +294,7 @@ pub struct AppState {
 /// the voice routes are, since what calls these is a node and not a browser.
 fn cluster_calls_router() -> Router<AppState> {
     Router::new()
+        .route("/cluster/queues/lines", get(cluster_queues::lines_here))
         .route("/cluster/calls/live", get(cluster_calls::list_here))
         .route("/cluster/calls/live/end", post(cluster_calls::end_here))
         .route(
@@ -298,6 +307,10 @@ fn cluster_calls_router() -> Router<AppState> {
 fn voice_router() -> Router<AppState> {
     Router::new()
         .route("/voice/sessions/{token}", get(routes::voice::brief))
+        .route(
+            "/voice/sessions/{token}/destinations",
+            get(routes::voice_destinations::destinations),
+        )
         .route(
             "/voice/sessions/{token}/report",
             post(routes::voice::report),

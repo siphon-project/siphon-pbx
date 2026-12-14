@@ -6280,6 +6280,11 @@ impl Calling<'_> {
                 tokio::spawn(forward_reports(reports, self.inputs.clone()))
             }
         };
+        // What the bot may be told the state of is what it may transfer to: the block's own subset, read by the
+        // destinations route off the session.
+        services
+            .voice_sessions
+            .limit_destinations(&token, destinations.clone());
         self.voice = Some(ActiveVoice {
             token: token.clone(),
             forwarding,
@@ -10325,6 +10330,9 @@ pub(crate) mod tests {
         sessions: Option<Arc<VoiceSessions>>,
         /// The brief behind each address the engine was told to dial for a bot, in order.
         briefs: Mutex<Vec<SessionBrief>>,
+        /// The destinations each of those bots may be told the state of, read off the session the way the
+        /// destinations route reads them: `None` for every one of the organisation's.
+        destination_scopes: Mutex<Vec<Option<Vec<TransferDestinationName>>>>,
         /// How many voice sessions were open each time the engine was asked to stop a recording: what says the
         /// session of a bot whose transfer went through was kept for the stop rather than closed.
         sessions_open_at_stop: Mutex<Vec<usize>>,
@@ -10359,7 +10367,20 @@ pub(crate) mod tests {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .push(brief);
+                if let Ok(scope) = sessions.destination_scope(&token, &owner) {
+                    self.destination_scopes
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(scope);
+                }
             }
+        }
+
+        fn destination_scopes(&self) -> Vec<Option<Vec<TransferDestinationName>>> {
+            self.destination_scopes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
         }
 
         fn briefs(&self) -> Vec<SessionBrief> {
@@ -10410,6 +10431,7 @@ pub(crate) mod tests {
                 cancelled_dial_reports: Mutex::new(plan.after_cancel.clone().into()),
                 sessions: None,
                 briefs: Mutex::new(Vec::new()),
+                destination_scopes: Mutex::new(Vec::new()),
                 sessions_open_at_stop: Mutex::new(Vec::new()),
                 bridge: plan.bridge.clone().map_or(Ok(()), Err),
                 record_stop: plan.record_stop.clone().map_or(Ok(()), Err),
@@ -16834,6 +16856,8 @@ pub(crate) mod tests {
         bot_addresses: Vec<String>,
         /// What the bot at each of those addresses was told, read from the live session as it would read it.
         briefs: Vec<SessionBrief>,
+        /// The destinations the bot at each of those addresses may be told the state of.
+        destination_scopes: Vec<Option<Vec<TransferDestinationName>>>,
         sessions_open_at_stop: Vec<usize>,
         /// Where each read of the organisation's half of a bot's context asked for a trunk to be found.
         context_asks: Vec<Option<std::net::IpAddr>>,
@@ -17270,6 +17294,7 @@ pub(crate) mod tests {
             call_handling_changes: call_handling.changes(),
             bot_addresses: control.bot_addresses(),
             briefs: control.briefs(),
+            destination_scopes: control.destination_scopes(),
             sessions_open_at_stop: control
                 .sessions_open_at_stop
                 .lock()
@@ -23123,6 +23148,39 @@ pub(crate) mod tests {
         assert_eq!(names, vec!["support", "billing"]);
         assert!(!context.to_string().contains("sales of"), "{context}");
         // The control is `a_bot_set_to_organisation_is_told_...`: the same call with no subset is told all three.
+    }
+
+    /// The session carries the block's own subset, which is what the destinations route lists from: a block that
+    /// narrows its bot to two destinations lets it read the state of those two, and a block that names none lets
+    /// it read every one (the positive control, in the same test).
+    #[tokio::test(start_paused = true)]
+    async fn the_session_a_voice_block_opens_carries_the_destinations_its_block_allows() {
+        let scope_of = |subset: Option<Vec<TransferDestinationName>>| async move {
+            let mut flow = spoken_menu_flow();
+            for node in &mut flow.nodes {
+                if let Block::VoiceMenu(menu) = &mut node.block {
+                    menu.destinations = subset.clone();
+                }
+            }
+            let mut handover = handover(Some(NUMBER));
+            handover.call.source_address = Some("192.0.2.10".parse().expect("address"));
+            let finished = run_call_with(
+                FakeResolver::new(Lookup::Live(flow)).called_in_from_elsewhere(),
+                handover,
+                bot_reporting("sales"),
+                FakeHistory::default(),
+            )
+            .await;
+            finished.destination_scopes
+        };
+        assert_eq!(
+            scope_of(Some(vec!["billing".into(), "support".into()])).await,
+            vec![Some(vec![
+                TransferDestinationName::from("billing"),
+                TransferDestinationName::from("support")
+            ])]
+        );
+        assert_eq!(scope_of(None).await, vec![None]);
     }
 
     #[tokio::test(start_paused = true)]

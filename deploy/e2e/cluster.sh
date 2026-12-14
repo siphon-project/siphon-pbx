@@ -36,7 +36,11 @@
 #       node                             fetches its brief from and posts its report to the SECOND node's
 #                                        address: the second node hands both to the first, which holds the
 #                                        session, and the call leaves the bot's block by the option the bot
-#                                        chose. Asserted on the call record and its path.
+#                                        chose. Asserted on the call record and its path. The bot also
+#                                        reads the state of its one destination (an extension of the second
+#                                        node) through the second node: available, and not partial. An
+#                                        extension on a call on the other node reading busy is covered by
+#                                        the API tests, not here.
 #   Q1  one queue, callers on both   a queue of one agent (202, on the second node) with a caller waiting on each
 #       nodes                            node: the agent's phone, which refuses every ring so the queue keeps
 #                                        offering, never has two INVITEs open at once, and was rung more than
@@ -1288,6 +1292,10 @@ bot_id="$(api_call POST /voice-bots "$(jq -cn --arg endpoint "ws://$bot_address:
   --arg secret "$bot_secret" '{name: "Assistant", endpoint: $endpoint, secret: $secret}')" | jq -r .id)"
 [ -n "$bot_id" ] && [ "$bot_id" != null ] || fail "the voice bot was not configured"
 api_call POST /trunks/numbers '{"from": "+15550112"}' >/dev/null || fail "+15550112 was not added to the organisation's numbers"
+# One destination, the extension registered on the second node, for the bot to read the state of.
+api_call PUT /settings/transfer-destinations '{"destinations": [{"name": "desk", "description": "The second desk",
+  "target": {"extension": "202"}, "modes": ["cold"]}], "allow_any_number": false}' |
+  jq -e '.destinations | length == 1' >/dev/null || fail "the transfer destination for the bot was not set"
 voice_flow="$(api_call POST /flows '{"name": "Spoken menu"}' | jq -r .id)"
 api_call PUT "/flows/$voice_flow/draft" "$(jq -cn --arg bot "$bot_id" '{revision: 1, flow: {
   name: "Spoken menu",
@@ -1316,7 +1324,7 @@ api_call POST "/flows/$voice_flow/publish" '{"revision": 2}' | jq -e '.result ==
 bot_container="$(docker run --detach --network host --volume "$work/scenarios:/scenarios:ro" "$python_image" \
   python /scenarios/stub_bot.py --host "$bot_address" --port "$bot_port" \
   --pbx "http://$second_address:$port" --secret "$bot_secret" \
-  --report support --listen-secs 3 --linger-secs 1 --calls 1)"
+  --report support --destinations --listen-secs 3 --linger-secs 1 --calls 1)"
 phone_containers+=("$bot_container")
 listening=""
 for _ in $(seq 40); do
@@ -1345,6 +1353,12 @@ jq -e --arg node "$first_node" '(.target | test("[?&]session=[0-9a-f]+[.]" + $no
   and .brief_status == 200 and .report_status == 204
   and (.brief.options | map(.option)) == ["sales", "support"]' <<<"$seen" >/dev/null ||
   fail "the bot's requests to the second node were not served from the first node's session: $seen"
+# The state of its destinations, read from the second node too: handed to the first, which holds the session,
+# and answered from the registrations in the database and the cluster-wide busy view. 202 is registered and
+# on no call, so it reads available; nothing is in it but the name, the kind and the state.
+jq -e '.destinations_status == 200 and .destinations.partial == false
+  and .destinations.destinations == [{name: "desk", kind: "extension", state: "available"}]' <<<"$seen" >/dev/null ||
+  fail "the bot's read of its destinations through the second node was not served from the first node's session: $seen"
 # The call is the first node's, and it left the bot's block by the option the bot reported to the second.
 record=""
 for _ in $(seq 20); do

@@ -395,6 +395,87 @@ class StopRecordingRequests(unittest.TestCase):
         self.assertEqual(_RecordingPbx.stops, [])
 
 
+class _DestinationsPbx(BaseHTTPRequestHandler):
+    """A PBX that answers the destinations of a session, and records who asked."""
+
+    asked: list = []
+
+    def do_GET(self) -> None:  # noqa: N802 - the name http.server calls
+        if self.path.endswith("/destinations"):
+            _DestinationsPbx.asked.append((self.path, self.headers.get("authorization")))
+            self._answer(
+                200,
+                {
+                    "destinations": [{"name": "desk", "kind": "extension", "state": "available"}],
+                    "partial": False,
+                },
+            )
+        else:
+            self._answer(200, {"kind": "call", "options": []})
+
+    def do_POST(self) -> None:  # noqa: N802
+        length = int(self.headers.get("content-length", "0"))
+        self.rfile.read(length)
+        self.send_response(204)
+        self.end_headers()
+
+    def _answer(self, status: int, body: dict) -> None:
+        raw = json.dumps(body).encode("utf-8")
+        self.send_response(status)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def log_message(self, *_arguments) -> None:
+        pass
+
+
+class DestinationStates(unittest.TestCase):
+    """The stub's read of its destinations: only when told to, with its own secret, and recorded."""
+
+    def setUp(self) -> None:
+        _DestinationsPbx.asked = []
+        stub_bot.SESSIONS.clear()
+        self.server = HTTPServer(("127.0.0.1", 0), _DestinationsPbx)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.server.server_port}"
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+    def _serve(self, token: str, destinations: bool) -> dict:
+        arguments = argparse.Namespace(
+            pbx=self.base, secret="secret", other_secret="", listen_secs=0.2, linger_secs=0.1,
+            transfer="", transfer_timeout_secs=5.0, close_wait_secs=2.0, consult="accept",
+            fail=False, finish=True, report="sales", originate="", originate_hold_secs=0.2,
+            destinations=destinations,
+        )
+        engine = _Engine(token)
+        closer = threading.Timer(1.0, engine.close)
+        closer.start()
+        try:
+            return stub_bot.serve_one_call(engine.theirs, arguments)
+        finally:
+            closer.cancel()
+            engine.theirs.close()
+            engine.ours.close()
+
+    def test_the_bot_reads_its_destinations_with_its_own_secret_when_told_to(self) -> None:
+        seen = self._serve("dest-1", True)
+        self.assertEqual(seen["destinations_status"], 200)
+        self.assertEqual(seen["destinations"]["destinations"][0]["state"], "available")
+        self.assertEqual(
+            _DestinationsPbx.asked, [("/voice/sessions/dest-1/destinations", "Bearer secret")]
+        )
+
+    def test_a_bot_not_told_to_read_them_asks_for_nothing(self) -> None:
+        seen = self._serve("dest-2", False)
+        self.assertNotIn("destinations_status", seen)
+        self.assertEqual(_DestinationsPbx.asked, [])
+
+
 class _TransferredPbx(BaseHTTPRequestHandler):
     """A PBX whose call was put through: its token still takes a stop and nothing else (a bare 404)."""
 

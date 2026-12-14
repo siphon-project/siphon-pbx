@@ -39,6 +39,7 @@ use siphon_pbx_core::TenantId;
 use siphon_pbx_core::cluster_busy::ClusterBusy;
 use siphon_pbx_core::db::Database;
 use siphon_pbx_core::offer_claims::OfferClaims;
+use siphon_pbx_core::queue_lines::{LineFuture, QueueLine, QueueLines};
 use siphon_pbx_flow::directory::{Directory, StaticDirectory};
 use siphon_pbx_flow::ids::{ExtensionId, QueueId};
 use siphon_pbx_flow::queue::{CallKey, QueueAction, QueueEngine, QueueTimerId};
@@ -150,6 +151,10 @@ enum Message {
     OfferFailed { call: CallKey, generation: u64 },
     /// An agent's queue call ended, so their wrap-up starts.
     AgentCallEnded { agent: ExtensionId },
+    /// Somebody asks how long the line is. Read-only: the engine's behaviour is not touched.
+    Line {
+        reply: tokio::sync::oneshot::Sender<QueueLine>,
+    },
 }
 
 /// Every live queue in this process.
@@ -333,6 +338,7 @@ impl Queues {
             tenant: tenant.clone(),
             queue: queue.clone(),
             callers: BTreeMap::new(),
+            joined: BTreeMap::new(),
             timers: BTreeMap::new(),
             offer: 0,
             source: Arc::clone(&self.source),
@@ -346,6 +352,47 @@ impl Queues {
         };
         tokio::spawn(run(task, mailbox, messages.clone(), Arc::clone(&self.live)));
         Ok(messages)
+    }
+}
+
+/// How long a task may take to say how long its line is. It answers from memory between two engine inputs,
+/// so this is only ever reached by a task that has stopped answering for itself.
+const LINE_DEADLINE: Duration = Duration::from_secs(2);
+
+impl QueueLines for Queues {
+    /// `queue`'s line on this node: read from the running engine, never changing it. A queue this node is not
+    /// running (nobody has joined it lately, or its task retired because the line was empty) has an empty
+    /// line, which is the truth. A task that does not answer is said so, and read as empty: this answers a
+    /// bot's question and must not hold it up.
+    fn line<'a>(&'a self, tenant: &'a TenantId, queue: &'a QueueId) -> LineFuture<'a> {
+        Box::pin(async move {
+            let Some(messages) = self
+                .live
+                .lock()
+                .await
+                .get(&(tenant.clone(), queue.clone()))
+                .cloned()
+            else {
+                return QueueLine::default();
+            };
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            if messages.send(Message::Line { reply }).await.is_err() {
+                // The task retired as it was asked, which it does only with nobody in the line.
+                return QueueLine::default();
+            }
+            match tokio::time::timeout(LINE_DEADLINE, answer).await {
+                Ok(Ok(line)) => line,
+                Ok(Err(_)) => QueueLine::default(),
+                Err(_) => {
+                    tracing::error!(
+                        organisation = %tenant,
+                        queue = queue.as_str(),
+                        "a queue's task did not say how long its line is in time; reading it as empty"
+                    );
+                    QueueLine::default()
+                }
+            }
+        })
     }
 }
 
@@ -412,6 +459,9 @@ struct QueueTask {
     queue: QueueId,
     /// The mailbox of each caller waiting in this queue.
     callers: BTreeMap<CallKey, mpsc::Sender<CallInput>>,
+    /// When each caller joined, for how long the longest has waited. Kept only for the callers the engine
+    /// still has in the line ([`Self::settle`]), so it drains with the line.
+    joined: BTreeMap<CallKey, Instant>,
     /// Every timer the engine has asked for and not cancelled, by when it is due.
     timers: BTreeMap<QueueTimerId, Instant>,
     /// Which offer is live. Bumped on every offer **and** every withdrawal, so anything arriving from a
@@ -736,7 +786,9 @@ impl QueueTask {
     /// Keep the two things the loop waits on up to date: when to look at the agents again, and since
     /// when there has been nothing at all to do.
     fn settle(&mut self) {
-        if self.engine.waiting().is_empty() {
+        let waiting = self.engine.waiting();
+        self.joined.retain(|call, _| waiting.contains(call));
+        if waiting.is_empty() {
             self.look_again_at = None;
             if self.timers.is_empty() {
                 let _ = self.idle_since.get_or_insert_with(Instant::now);
@@ -748,6 +800,21 @@ impl QueueTask {
             let _ = self
                 .look_again_at
                 .get_or_insert_with(|| Instant::now() + LOOK_AGAIN_EVERY);
+        }
+    }
+
+    /// How many callers are in the line and how long the first to join has waited.
+    fn line(&self) -> QueueLine {
+        let waiting = self.engine.waiting();
+        let longest = waiting
+            .iter()
+            .filter_map(|call| self.joined.get(call))
+            .map(|joined| joined.elapsed().as_secs())
+            .max()
+            .unwrap_or(0);
+        QueueLine {
+            waiting: u32::try_from(waiting.len()).unwrap_or(u32::MAX),
+            longest_wait_secs: longest,
         }
     }
 
@@ -786,11 +853,18 @@ async fn run(
         tokio::select! {
             message = mailbox.recv() => {
                 let Some(message) = message else { break };
+                // A question about the line is answered from what the task holds, without reading the
+                // directory or touching the engine.
+                if let Message::Line { reply } = message {
+                    let _ = reply.send(task.line());
+                    continue;
+                }
                 let directory = task.directory().await;
                 let now = task.clock.now();
                 let actions = match message {
                     Message::Join { call, inputs } => {
                         task.callers.insert(call, inputs);
+                        task.joined.insert(call, Instant::now());
                         task.idle_since = None;
                         let actions = task.engine.join(call, now, directory.as_ref());
                         tracing::info!(
@@ -846,6 +920,8 @@ async fn run(
                         task.hold_for_wrap_up(&agent).await;
                         task.engine.agent_call_ended(&agent, now, directory.as_ref())
                     }
+                    // Answered above, before the directory was read.
+                    Message::Line { .. } => continue,
                 };
                 task.carry_out(actions).await;
             }
@@ -1075,6 +1151,64 @@ mod tests {
             "{told:?}"
         );
         waiting.left().await;
+    }
+
+    /// The line a queue reports is its own callers and how long the first of them has waited, read from the
+    /// running engine and changing as callers come and go; a queue nobody is in reports an empty line. Counts and
+    /// durations only.
+    #[tokio::test(start_paused = true)]
+    async fn a_queue_reports_how_many_wait_in_it_and_how_long_the_first_has() {
+        use siphon_pbx_core::queue_lines::{QueueLine, QueueLines};
+        // Nobody registered, so nobody is offered a caller and every caller stays in the line.
+        let (queues, _) = a_queue(settings(QueueStrategy::Linear, &["201"]), &["201"]);
+        let sales = QueueId::from("sales");
+        assert_eq!(
+            queues.line(&tenant(), &sales).await,
+            QueueLine::default(),
+            "a queue nobody has joined has an empty line"
+        );
+        let (first_inputs, mut first_mailbox) = mpsc::channel(32);
+        let first = queues
+            .join(&tenant(), &sales, first_inputs)
+            .await
+            .expect("the first joins");
+        let _ = told(&mut first_mailbox).await;
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let (second_inputs, mut second_mailbox) = mpsc::channel(32);
+        let second = queues
+            .join(&tenant(), &sales, second_inputs)
+            .await
+            .expect("the second joins");
+        let _ = told(&mut second_mailbox).await;
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let line = queues.line(&tenant(), &sales).await;
+        assert_eq!(line.waiting, 2);
+        assert!(
+            (15..=16).contains(&line.longest_wait_secs),
+            "the first has waited 15 s and the line says {}",
+            line.longest_wait_secs
+        );
+        // The first leaves: the second, who has waited 5 s, is now the longest.
+        first.left().await;
+        let line = queues.line(&tenant(), &sales).await;
+        assert_eq!(line.waiting, 1);
+        assert!(
+            (5..=6).contains(&line.longest_wait_secs),
+            "{}",
+            line.longest_wait_secs
+        );
+        // Another organisation's queue of the same id is not this one's line.
+        assert_eq!(
+            queues
+                .line(
+                    &TenantId::new("22222222-2222-2222-2222-222222222222"),
+                    &sales
+                )
+                .await,
+            QueueLine::default()
+        );
+        second.left().await;
+        assert_eq!(queues.line(&tenant(), &sales).await, QueueLine::default());
     }
 
     #[tokio::test(start_paused = true)]
