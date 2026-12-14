@@ -1882,7 +1882,7 @@ for _ in $(seq 60); do
   w_second_legs="$(engine_log second | tail -n +"$((w_second_engine_before + 1))")"
   w_first_legs="$(engine_log first | tail -n +"$((w_first_engine_before + 1))")"
   w_second_session="$(engine_session "$w_second_legs" "$(escaped "$second_address"):$w_caller_media_port" "$(escaped "$first_address"):")"
-  w_first_session="$(engine_session "$w_first_legs" "$(escaped "$second_address"):" "$(escaped "$carrier_address"):$w_carrier_media_port")"
+  w_first_session="$(engine_session "$w_first_legs" "$(escaped "$carrier_address"):$w_carrier_media_port" "$(escaped "$second_address"):")"
   [ -n "$w_second_session" ] && [ -n "$w_first_session" ] && break
   sleep 1
 done
@@ -1910,15 +1910,17 @@ fi
 #   dest in        the destination's audio reaching the engine
 #   dest out       the caller's audio leaving toward the destination
 # On the second node's engine the caller's leg is `near` and the destination's is the leg to the first node's
-# engine; on the first node's, the leg from the second node's engine is `near` and the strict carrier's is `far`.
+# engine. On the first node's the carrier is `near`: the owner's engine call is created by the consult's answer,
+# so its offerer is the strict carrier, and the leg toward the second node's engine is `far` (observed on
+# siphon-rtp 1.2.0: `call created ... offerer=<carrier>`, then `re-offer ... offered_by="far"` from the hop).
 second_caller_in="$(leg_counter "$w_second_session" 'leg="near"' packets_in)"
 second_caller_out="$(leg_counter "$w_second_session" 'leg="near"' packets_out)"
 second_dest_in="$(leg_counter "$w_second_session" 'leg="far"' packets_in)"
 second_dest_out="$(leg_counter "$w_second_session" 'leg="far"' packets_out)"
-first_caller_in="$(leg_counter "$w_first_session" 'leg="near"' packets_in)"
-first_caller_out="$(leg_counter "$w_first_session" 'leg="near"' packets_out)"
-first_dest_in="$(leg_counter "$w_first_session" 'leg="far"' packets_in)"
-first_dest_out="$(leg_counter "$w_first_session" 'leg="far"' packets_out)"
+first_caller_in="$(leg_counter "$w_first_session" 'leg="far"' packets_in)"
+first_caller_out="$(leg_counter "$w_first_session" 'leg="far"' packets_out)"
+first_dest_in="$(leg_counter "$w_first_session" 'leg="near"' packets_in)"
+first_dest_out="$(leg_counter "$w_first_session" 'leg="near"' packets_out)"
 w_sdp_of() { # <node address>: every INVITE and every 200 carrying SDP that node sent or received, as the capture has them
   w_tshark -Y "(sip.Method == \"INVITE\" || (sip.Status-Code == 200 && sdp)) && ip.addr == $1" \
     -T fields -e frame.number -e frame.time_relative -e ip.src -e udp.srcport -e ip.dst -e udp.dstport \
