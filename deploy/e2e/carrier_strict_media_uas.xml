@@ -1,0 +1,157 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  A STRICT carrier behind a registering trunk, for deploy/e2e/cluster.sh's W1: one port that both takes the
+  trunk's REGISTER and answers the call out, and sends its audio ONLY to the address and port of the SDP it was
+  last given. SIPp's play_pcap_audio does exactly that, and nothing here latches onto the source of what
+  arrives (no symmetric return), so an engine that keeps pointing at a media address the carrier was told to
+  leave goes unheard, as a real carrier's session border controller would leave it.
+
+    recv REGISTER -> 200 (a trunk registering; no challenge, the digest is not what W1 is about)
+
+    recv INVITE -> 100 -> 200 (its own offer, or its answer when the INVITE carried an offer) -> recv ACK
+         -> audio to the SDP of the last message that carried one
+         -> recv re-INVITE (the warm transfer joining the caller) -> 200 -> recv ACK -> audio again
+         -> recv BYE -> 200
+
+  The INVITE may arrive with no SDP at all: a call out through the owner of a trunk can be a delayed offer
+  all the way. This answers it with an offer in the 200 and takes the engine's answer from the ACK, so the
+  audio then goes to the address that ACK named. With an offered INVITE the 200 is the answer and the audio
+  goes to the INVITE's.
+
+  Not optional, deliberately: the re-INVITE. A warm transfer that did not re-point this party's media is the
+  fault W1 exists for, and an optional `recv` would pass either way.
+
+  Run with -aa, so siphon-sip's OPTIONS health probe of the gateway is answered, and with a large -m: every
+  REGISTER of the trunk is a call of its own.
+-->
+<scenario name="A strict carrier: takes the trunk's REGISTER, answers a call out, sends audio only to the SDP it was given">
+
+  <recv request="REGISTER" optional="true" next="registered" />
+
+  <recv request="INVITE" timeout="120000" />
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 100 Trying
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+
+  <send retrans="500">
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:];tag=strict[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:carrier@[local_ip]:[local_port];transport=[transport]>
+User-Agent: siphon-pbx-e2e-carrier
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=carrier 7261 7261 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0 101
+a=rtpmap:0 PCMU/8000
+a=rtpmap:101 telephone-event/8000
+a=fmtp:101 0-16
+]]>
+  </send>
+
+  <recv request="ACK" rtd="true" />
+
+  <!-- The carrier talks to whoever consults it, so the engine has this party's audio to carry. -->
+  <nop><action><exec play_pcap_audio="/scenarios/voicemail.pcap" /></action></nop>
+
+  <!-- The warm transfer joining the caller: the bridge re-offers this leg onto the caller. -->
+  <recv request="INVITE" timeout="60000">
+    <action>
+      <ereg regexp="m=audio" search_in="body" check_it="true" assign_to="bridged" />
+      <log message="the bridge re-offered this leg onto the caller: [$bridged]" />
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:carrier@[local_ip]:[local_port];transport=[transport]>
+User-Agent: siphon-pbx-e2e-carrier
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=carrier 7261 7262 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0 101
+a=rtpmap:0 PCMU/8000
+a=rtpmap:101 telephone-event/8000
+a=fmtp:101 0-16
+]]>
+  </send>
+
+  <recv request="ACK" timeout="20000" />
+
+  <!-- Audio across the pair the transfer made: the stretch W1 counts the packets of. -->
+  <nop><action><exec play_pcap_audio="/scenarios/voicemail.pcap" /></action></nop>
+
+  <recv request="BYE" timeout="90000" />
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+
+  <nop next="finish" />
+
+  <label id="registered" />
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:];tag=strict-reg[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+[last_Contact:]
+Expires: 60
+Content-Length: 0
+
+]]>
+  </send>
+
+  <label id="finish" />
+
+</scenario>

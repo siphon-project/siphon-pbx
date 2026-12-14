@@ -10856,8 +10856,20 @@ for counter in "$(engine_leg_field "$bot_warm_legs" 6244 packets_in)" \
   [ -n "$counter" ] && [ "$counter" -gt 0 ] ||
     fail "the pair a bot's warm transfer joined did not carry the caller's audio to the destination: $bot_warm_legs"
 done
-printf '   (warm to %s: consulted and accepted, the caller sent %s and the destination was sent %s)\n' \
+# And the other two ways, the destination's audio to the caller: it reaches the engine on the destination's leg
+# (6240 in) and leaves on the caller's (6244 out). Same derivation as above (each party's leg, read by its own
+# media port, a non-zero count), and the destination streams voicemail.pcap after the join exactly as the caller
+# does, so a way at zero is a one-way join and not a quiet party. The cluster run (cluster.sh, W1) holds the
+# counts to the packets streamed.
+for counter in "$(engine_leg_field "$bot_warm_legs" 6240 packets_in)" \
+  "$(engine_leg_field "$bot_warm_legs" 6244 packets_out)"; do
+  [ -n "$counter" ] && [ "$counter" -gt 0 ] ||
+    fail "the pair a bot's warm transfer joined did not carry the destination's audio to the caller: $bot_warm_legs"
+done
+printf '   (warm to %s: consulted and accepted, the caller sent %s and received %s, the destination sent %s and was sent %s)\n' \
   "$bot_desk" "$(engine_leg_field "$bot_warm_legs" 6244 packets_in)" \
+  "$(engine_leg_field "$bot_warm_legs" 6244 packets_out)" \
+  "$(engine_leg_field "$bot_warm_legs" 6240 packets_in)" \
   "$(engine_leg_field "$bot_warm_legs" 6240 packets_out)"
 
 # ── 2. Declined. The consult's bot reports `decline`: the consult is hung up, the music stopped, the caller

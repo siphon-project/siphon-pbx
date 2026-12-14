@@ -5,6 +5,12 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      rtp_image:
+        description: "siphon-rtp image the two-node cluster job runs both nodes' media engine from (for example ghcr.io/siphon-project/siphon-rtp:1.2.0); empty runs the pin in deploy/docker-compose.telephony.yml"
+        required: false
+        default: ""
+        type: string
 
 # Only the latest commit on a ref matters — cancel superseded in-flight runs.
 concurrency:
@@ -750,10 +756,32 @@ jobs:
           name: siphon-pbx-image
       - name: load the image
         run: gunzip --stdout siphon-pbx-image.tar.gz | docker load
+      # W1 reads both nodes' media with Wireshark: dumpcap captures the loopback through sudo, tshark reads the
+      # capture back. Installed only when it is not already runnable, as in the jobs above.
+      - name: Wireshark (dumpcap, tshark)
+        run: |
+          if ! tshark --version >/dev/null 2>&1 || ! command -v dumpcap >/dev/null 2>&1; then
+            echo 'wireshark-common wireshark-common/install-setuid boolean false' | sudo -n debconf-set-selections
+            sudo -n apt-get update
+            sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends tshark
+          fi
+          tshark --version | sed -n 1p
+          sudo -n true
       - run: deploy/e2e/cluster.sh
         env:
           SIPHON_PBX_E2E_PREBUILT_IMAGE: siphon-pbx:ci-${{ github.run_id }}-${{ github.run_attempt }}
           SIPHON_PBX_E2E_PROJECT: siphon-pbx-cluster-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+          SIPHON_PBX_E2E_RTP_IMAGE: ${{ inputs.rtp_image }}
+          SIPHON_PBX_E2E_ARTIFACTS: ${{ github.workspace }}/cluster-artifacts
+      # Both nodes' siphon-sip, siphon-rtp and siphon-pbx logs and W1's capture of both nodes' SIP and media,
+      # pass or fail: what a report on a one-way audio finding is written from.
+      - name: keep both nodes' logs and the media capture
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cluster-logs-and-capture
+          path: cluster-artifacts
+          if-no-files-found: ignore
       # The second stack first: it mounts the first one's secrets volume.
       - name: tear both stacks down
         if: always()
@@ -780,11 +808,31 @@ jobs:
           name: siphon-pbx-image
       - name: load the image
         run: gunzip --stdout siphon-pbx-image.tar.gz | docker load
+      # W1 reads both nodes' media with Wireshark: dumpcap captures the loopback through sudo, tshark reads the
+      # capture back. Installed only when it is not already runnable, as in the jobs above.
+      - name: Wireshark (dumpcap, tshark)
+        run: |
+          if ! tshark --version >/dev/null 2>&1 || ! command -v dumpcap >/dev/null 2>&1; then
+            echo 'wireshark-common wireshark-common/install-setuid boolean false' | sudo -n debconf-set-selections
+            sudo -n apt-get update
+            sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends tshark
+          fi
+          tshark --version | sed -n 1p
+          sudo -n true
       - run: deploy/e2e/cluster.sh
         env:
           SIPHON_PBX_E2E_PREBUILT_IMAGE: siphon-pbx:ci-${{ github.run_id }}-${{ github.run_attempt }}
           SIPHON_PBX_E2E_REGISTRAR: valkey
           SIPHON_PBX_E2E_PROJECT: siphon-pbx-cluster-valkey-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+          SIPHON_PBX_E2E_RTP_IMAGE: ${{ inputs.rtp_image }}
+          SIPHON_PBX_E2E_ARTIFACTS: ${{ github.workspace }}/cluster-valkey-artifacts
+      - name: keep both nodes' logs and the media capture
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cluster-valkey-logs-and-capture
+          path: cluster-valkey-artifacts
+          if-no-files-found: ignore
       - name: tear both stacks down
         if: always()
         run: >-
