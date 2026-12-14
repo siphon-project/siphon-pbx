@@ -857,6 +857,81 @@ export interface PbxSystem {
   database_retries: number;
 }
 
+/** What siphon-sip says about itself on one node. `version` is read from its own metrics snapshot. */
+export interface NodeSip {
+  version: Reading<string>;
+  health: Reading<SipHealth>;
+  draining: Reading<boolean>;
+}
+
+/** What only one node can say about itself. siphon-rtp's release is not in it: the engine exposes none
+ *  over its HTTP listener. */
+export interface NodeHere {
+  sip: NodeSip;
+  media: Reading<EngineState>;
+  calls: { configured: boolean; connected: boolean; in_progress: number };
+}
+
+/** `live`: its heartbeat is current. `unreachable`: live, and it did not answer. `down`: it is in the
+ *  registry and its heartbeat stopped. */
+export type NodeStatus = "live" | "unreachable" | "down";
+
+/** One node of the cluster. */
+export interface ClusterNode {
+  node_id: string;
+  /** This is the node that answered the request. */
+  serving: boolean;
+  status: NodeStatus;
+  /** Why an unreachable node did not answer. */
+  reason: string | null;
+  release: string;
+  schema_version: number;
+  /** Null only for the serving node when it has no registry row. */
+  started_at: string | null;
+  last_seen: string | null;
+  leader: boolean;
+  registers_trunks: boolean;
+  cluster_address: string | null;
+  /** Trunks it holds a running lease on. */
+  trunks_owned: number;
+  /** Absent for a node that is down or did not answer. */
+  here: NodeHere | null;
+}
+
+/** Sums over the nodes. */
+export interface ClusterTotals {
+  nodes: number;
+  live: number;
+  unreachable: number;
+  down: number;
+  /** Calls in progress on the nodes that reported. */
+  calls_in_progress: number;
+  trunks_owned: number;
+  /** A live node did not report, so `calls_in_progress` is a floor. */
+  partial: boolean;
+}
+
+/** The live processes are not all one release and schema. */
+export interface ClusterMismatch {
+  releases: string[];
+  schema_versions: number[];
+}
+
+/** The whole cluster as the node that answered sees it. */
+export interface ClusterOverview {
+  serving_node: string;
+  /** The serving node's own release and schema. */
+  release: string;
+  schema_version: number;
+  /** When it was read, by the serving node's clock: what uptimes and heartbeat ages are measured to. */
+  read_at: string;
+  clustered: boolean;
+  /** Live nodes by name, then the ones that are down. */
+  nodes: ClusterNode[];
+  totals: ClusterTotals;
+  mismatch: ClusterMismatch | null;
+}
+
 /** A Postgres server as it sees itself: `address` is null over a Unix socket. */
 export interface DatabaseServer {
   address: string | null;

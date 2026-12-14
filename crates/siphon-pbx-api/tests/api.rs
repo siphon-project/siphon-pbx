@@ -52416,3 +52416,375 @@ async fn a_cluster_request_for_the_system_view_that_is_not_a_nodes_is_not_found_
     );
     cluster.test.finish().await.expect("cleanup");
 }
+
+// ---- The System Overview describes the whole cluster ----
+
+/// A member of the registry running `release`, reached at `address`.
+async fn a_live_member_running(test: &TestDatabase, node: &str, address: &str, release: &str) {
+    siphon_pbx_core::instances::register(
+        &test.database,
+        &siphon_pbx_core::instances::NodeId::parse(node).expect("a node id"),
+        &siphon_pbx_core::instances::Role {
+            registers_trunks: true,
+            cluster_address: Some(address.parse().expect("an address")),
+            ..siphon_pbx_core::instances::Role::default()
+        },
+        release,
+        siphon_pbx_core::migrate::latest_version(),
+    )
+    .await
+    .expect("register");
+}
+
+/// Stop `node`'s heartbeat the way a killed process does: its row stays and goes stale.
+async fn gone_quiet(test: &TestDatabase, node: &str) {
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE instances SET last_seen = now() - interval '31 seconds' WHERE node_id = $1",
+            &[&node],
+        )
+        .await
+        .expect("age the node");
+}
+
+/// This node's own state with a counter of its own, so two nodes in one test do not share their calls.
+fn with_its_own_counters(mut app: App, calls_in_progress: u64) -> App {
+    app.state.live_calls = Arc::new(siphon_pbx_core::live_calls::LiveCalls::default());
+    app.state.operator_dead_peers = Arc::new(siphon_pbx_api::DeadPeers::new(
+        siphon_pbx_api::monotonic_clock(),
+    ));
+    for _ in 0..calls_in_progress {
+        app.state.live_calls.call_started();
+    }
+    app.router = router(app.state.clone());
+    app
+}
+
+/// `operator` as node-a, with node-b listening for it, each carrying the calls named. Both are in the
+/// registry running the build this test binary says it is.
+async fn two_nodes_of_one_build(
+    test: &TestDatabase,
+    operator: &App,
+    on_a: u64,
+    on_b: u64,
+) -> (App, App) {
+    let node_b = with_its_own_counters(operator.as_a_node("node-b", 0, CLUSTER_NETWORK), on_b);
+    let port = listening(siphon_pbx_api::cluster_router(node_b.state.clone())).await;
+    let node_a = with_its_own_counters(operator.as_a_node("node-a", port, CLUSTER_NETWORK), on_a);
+    a_live_member(test, "node-a", "127.0.0.1").await;
+    a_live_member(test, "node-b", "127.0.0.1").await;
+    (node_a, node_b)
+}
+
+fn overview_rows(body: &Value) -> Vec<Value> {
+    body["value"]["nodes"].as_array().expect("nodes").clone()
+}
+
+fn row_of<'a>(rows: &'a [Value], node: &str) -> &'a Value {
+    rows.iter()
+        .find(|row| row["node_id"] == json!(node))
+        .unwrap_or_else(|| panic!("no row for {node} in {rows:?}"))
+}
+
+#[tokio::test]
+async fn the_overview_has_one_row_per_node_with_its_calls_and_the_totals_add_them_up() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, _office) = onboard(&test).await;
+    let (mut node_a, _node_b) = two_nodes_of_one_build(&test, &operator, 1, 2).await;
+    let reply = node_a.get("/api/v1/operator/system/cluster").await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let rows = overview_rows(&reply.body);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let a = row_of(&rows, "node-a");
+    assert_eq!(a["serving"], json!(true));
+    assert_eq!(a["status"], json!("live"));
+    assert_eq!(a["release"], json!("test"));
+    assert_eq!(a["here"]["calls"]["in_progress"], json!(1));
+    let b = row_of(&rows, "node-b");
+    assert_eq!(b["serving"], json!(false));
+    assert_eq!(b["status"], json!("live"), "{b}");
+    assert_eq!(b["release"], json!("test"));
+    assert_eq!(
+        b["schema_version"],
+        json!(siphon_pbx_core::migrate::latest_version())
+    );
+    // What only node-b can say came over the signed hop, not from this node's memory.
+    assert_eq!(b["here"]["calls"]["in_progress"], json!(2), "{b}");
+    let totals = &reply.body["value"]["totals"];
+    assert_eq!(totals["calls_in_progress"], json!(3));
+    assert_eq!(totals["live"], json!(2));
+    assert_eq!(totals["down"], json!(0));
+    assert_eq!(totals["unreachable"], json!(0));
+    assert_eq!(totals["partial"], json!(false));
+    assert_eq!(reply.body["value"]["clustered"], json!(true));
+    assert_eq!(reply.body["value"]["serving_node"], json!("node-a"));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_release_mismatch_between_nodes_is_reported_and_matching_nodes_are_not() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, _office) = onboard(&test).await;
+    let (mut node_a, _node_b) = two_nodes_of_one_build(&test, &operator, 0, 0).await;
+    // The positive control: both nodes run "test", so there is nothing to report.
+    let matching = node_a.get("/api/v1/operator/system/cluster").await;
+    assert_eq!(
+        matching.body["value"]["mismatch"],
+        json!(null),
+        "{}",
+        matching.body
+    );
+    // A third node on another release, as a half-done rolling upgrade leaves one.
+    a_live_member_running(&test, "node-c", "127.0.0.1", "0.9.0").await;
+    let mixed = node_a.get("/api/v1/operator/system/cluster").await;
+    assert_eq!(
+        mixed.body["value"]["mismatch"]["releases"],
+        json!(["0.9.0", "test"]),
+        "{}",
+        mixed.body
+    );
+    assert_eq!(
+        mixed.body["value"]["mismatch"]["schema_versions"],
+        json!([siphon_pbx_core::migrate::latest_version()])
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_live_node_that_does_not_answer_is_unreachable_with_its_reason_and_the_total_is_a_floor()
+{
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, _office) = onboard(&test).await;
+    let (mut node_a, _node_b) = two_nodes_of_one_build(&test, &operator, 1, 2).await;
+    // Live by its heartbeat and listening nowhere.
+    a_live_member(&test, "node-c", "127.0.0.2").await;
+    let reply = node_a.get("/api/v1/operator/system/cluster").await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let rows = overview_rows(&reply.body);
+    let c = row_of(&rows, "node-c");
+    assert_eq!(c["status"], json!("unreachable"), "{c}");
+    assert!(!c["reason"].as_str().expect("a reason").is_empty(), "{c}");
+    assert_eq!(c["here"], json!(null));
+    // The positive control: the node beside it that answers is live and says what it carries.
+    assert_eq!(row_of(&rows, "node-b")["status"], json!("live"));
+    let totals = &reply.body["value"]["totals"];
+    assert_eq!(totals["unreachable"], json!(1));
+    assert_eq!(totals["partial"], json!(true));
+    assert_eq!(totals["calls_in_progress"], json!(3), "only what answered");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_node_whose_heartbeat_went_stale_is_down_and_a_fresh_one_is_not() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, _office) = onboard(&test).await;
+    let (mut node_a, _node_b) = two_nodes_of_one_build(&test, &operator, 0, 0).await;
+    // The control: both beat, so nothing is down.
+    let fresh = node_a.get("/api/v1/operator/system/cluster").await;
+    assert_eq!(
+        fresh.body["value"]["totals"]["down"],
+        json!(0),
+        "{}",
+        fresh.body
+    );
+    assert!(
+        overview_rows(&fresh.body)
+            .iter()
+            .all(|row| row["status"] == json!("live"))
+    );
+    gone_quiet(&test, "node-b").await;
+    let stale = node_a.get("/api/v1/operator/system/cluster").await;
+    let rows = overview_rows(&stale.body);
+    let b = row_of(&rows, "node-b");
+    assert_eq!(b["status"], json!("down"), "{b}");
+    assert_eq!(b["here"], json!(null));
+    assert_eq!(row_of(&rows, "node-a")["status"], json!("live"));
+    assert_eq!(stale.body["value"]["totals"]["down"], json!(1));
+    // A down node is a node that stopped, not one that did not answer.
+    assert_eq!(stale.body["value"]["totals"]["unreachable"], json!(0));
+    // Down nodes sit after the live ones, and a lost node's release is not a half-done upgrade.
+    assert_eq!(rows.last().expect("a row")["node_id"], json!("node-b"));
+    assert_eq!(stale.body["value"]["mismatch"], json!(null));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_single_node_reads_as_it_did_with_its_own_name_added() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    let reply = operator.get("/api/v1/operator/system/cluster").await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let value = &reply.body["value"];
+    assert_eq!(value["clustered"], json!(false));
+    assert_eq!(value["serving_node"], json!(operator.state.node.as_str()));
+    assert_eq!(value["release"], json!("test"));
+    assert_eq!(value["mismatch"], json!(null));
+    let rows = overview_rows(&reply.body);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["serving"], json!(true));
+    // No siphon-sip and no engine here: said so, as a configured-or-not reading and not as a zero.
+    assert_eq!(rows[0]["here"]["sip"]["health"]["configured"], json!(false));
+    assert_eq!(rows[0]["here"]["media"]["configured"], json!(false));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_cluster_overview_is_the_operators_alone() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    // The positive control: the operator reads it.
+    let read = operator.get("/api/v1/operator/system/cluster").await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    let refused = office.get("/api/v1/operator/system/cluster").await;
+    assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.body);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_cluster_request_for_the_overview_that_is_not_a_nodes_is_not_found_and_says_nothing() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, _office) = onboard(&test).await;
+    let node_a = with_its_own_counters(operator.as_a_node("node-a", 0, CLUSTER_NETWORK), 5);
+    a_live_member(&test, "node-a", "127.0.0.1").await;
+    a_live_member(&test, "node-b", "127.0.0.1").await;
+    let cluster = siphon_pbx_api::cluster_router(node_a.state.clone());
+    let target = "/cluster/operator/overview";
+    let ask = |signature: Option<String>| {
+        let mut request = Request::builder().method("GET").uri(target);
+        if let Some(signature) = signature {
+            request = request.header(siphon_pbx_core::cluster_request::HEADER, signature);
+        }
+        connected(request.body(Body::empty()).unwrap())
+    };
+    let key = siphon_pbx_core::cluster_request::RequestKey::derive(
+        node_a.state.master_key.as_deref().expect("a master key"),
+    );
+    let node = |text: &str| siphon_pbx_core::instances::NodeId::parse(text).expect("node id");
+    let now = jiff::Timestamp::now().as_second();
+    let elsewhere = siphon_pbx_core::cluster_request::RequestKey::derive(&MasterKey::new([7; 32]));
+    for (signature, why) in [
+        (None, "unsigned"),
+        (
+            Some(
+                key.sign(
+                    &node("node-b"),
+                    "GET",
+                    "/cluster/operator/logs/sip",
+                    &[],
+                    now,
+                )
+                .expect("signed"),
+            ),
+            "another request's",
+        ),
+        (
+            Some(
+                elsewhere
+                    .sign(&node("node-b"), "GET", target, &[], now)
+                    .expect("signed"),
+            ),
+            "another key's",
+        ),
+        (
+            Some(
+                key.sign(&node("node-a"), "GET", target, &[], now)
+                    .expect("signed"),
+            ),
+            "this node's own",
+        ),
+    ] {
+        let answered = cluster
+            .clone()
+            .oneshot(ask(signature))
+            .await
+            .expect("answered");
+        assert_eq!(answered.status(), StatusCode::NOT_FOUND, "{why}");
+    }
+    // The control: another live member's signature over exactly this request is answered.
+    let genuine = key
+        .sign(&node("node-b"), "GET", target, &[], now)
+        .expect("signed");
+    let answered = cluster
+        .clone()
+        .oneshot(ask(Some(genuine)))
+        .await
+        .expect("answered");
+    assert_eq!(answered.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(answered.into_body(), 1 << 20)
+        .await
+        .expect("a body");
+    let here: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(here["calls"]["in_progress"], json!(5));
+    test.finish().await.expect("cleanup");
+}
+
+/// The cluster overview as the web app reads it, pinned to `web/src/api/cluster-overview.fixture.json`: a
+/// serving node, a node on another release that answered, a node that is live and did not, and one that went
+/// quiet. Timestamps, the schema number and the connection error's wording are fixed so the file is the same
+/// on every run, and the two readings only a configured siphon-sip and engine give are written in the shape
+/// the server gives them (this test stack has neither).
+#[tokio::test]
+async fn the_cluster_overview_is_the_shape_the_web_app_reads() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, _office) = onboard(&test).await;
+    let node_b = with_its_own_counters(operator.as_a_node("node-b", 0, CLUSTER_NETWORK), 2);
+    let port = listening(siphon_pbx_api::cluster_router(node_b.state.clone())).await;
+    let mut node_a = with_its_own_counters(operator.as_a_node("node-a", port, CLUSTER_NETWORK), 1);
+    a_live_member_running(&test, "node-a", "127.0.0.1", "1.0.15").await;
+    a_live_member_running(&test, "node-b", "127.0.0.1", "1.0.14").await;
+    a_live_member_running(&test, "node-c", "127.0.0.2", "1.0.15").await;
+    a_live_member_running(&test, "node-d", "127.0.0.4", "1.0.15").await;
+    gone_quiet(&test, "node-d").await;
+    let mut reply = node_a.get("/api/v1/operator/system/cluster").await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let when = |seconds: i64| {
+        let base: jiff::Timestamp = "2026-12-01T09:00:00Z".parse().expect("timestamp");
+        json!((base + jiff::SignedDuration::from_secs(seconds)).to_string())
+    };
+    let value = reply.body["value"].as_object_mut().expect("an overview");
+    value.insert("read_at".to_owned(), when(3_600));
+    value.insert("release".to_owned(), json!("1.0.15"));
+    // The schema is whatever the newest migration is, which moves with every migration: fixed, so the file
+    // does not go stale each time one is added.
+    value.insert("schema_version".to_owned(), json!(130));
+    value["mismatch"]["schema_versions"] = json!([130]);
+    for row in value["nodes"].as_array_mut().expect("nodes") {
+        let down = row["status"] == json!("down");
+        row["schema_version"] = json!(130);
+        row["started_at"] = when(0);
+        row["last_seen"] = when(if down { 3_000 } else { 3_595 });
+        if row["status"] == json!("unreachable") {
+            row["reason"] = json!("could not connect to the node: connection refused");
+        }
+        if let Some(here) = row["here"].as_object_mut() {
+            here["sip"] = json!({
+                "version": { "configured": true, "unavailable": null, "value": "1.23.3" },
+                "health": { "configured": true, "unavailable": null,
+                            "value": { "status": "ok", "uptime_seconds": 3_599 } },
+                "draining": { "configured": true, "unavailable": null, "value": false },
+            });
+            here["media"] = json!({
+                "configured": true, "unavailable": null,
+                "value": { "alive": true, "ready": true, "draining": false, "series": {} },
+            });
+        }
+    }
+    let expected = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&reply.body).expect("json")
+    );
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api/cluster-overview.fixture.json");
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "web/src/api/cluster-overview.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+    );
+    test.finish().await.expect("cleanup");
+}

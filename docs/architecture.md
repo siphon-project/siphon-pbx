@@ -1147,6 +1147,34 @@ on, and say which node holds each row.
   section), under the cluster key: six routes under `/cluster/operator/system/`, each answering `404` to
   anything that is not another live member's signature over exactly that request.
 
+#### The Overview describes the cluster, not the node that answered
+
+`GET /api/v1/operator/system/cluster` (operator only, answered as a `Reading`) returns one row per node and
+the totals. What is the same whichever node answers is read from the database: the node, its release and
+schema, when it started and last beat, whether it holds the leader lease, and how many trunks it holds a
+running lease on (`trunk_ownership.owned_counts`). What only a node's own process can say is asked of it:
+siphon-sip's release (from its metrics snapshot), health and drain, siphon-rtp's state, and the calls the node
+carries. The node that answers reads itself in-process and asks the others on `/cluster/operator/overview`,
+the signed operator fan-out every System page shares (the cluster key signs the method, path and query and
+body; anything that is not another live member's signature is a `404`).
+
+- **Down** is a node in the registry whose heartbeat stopped and that has no live process: killed or lost, and
+  named for a day. A node that stopped cleanly removes its own row, so it is not listed.
+- **Unreachable** is a node live by its heartbeat that did not answer, with the reason. The row keeps what the
+  database knows of it, `here` is `null`, and `totals.partial` says the call total is a floor.
+- **A mismatch** is reported when the live processes are not all one release and schema, and compares every
+  live process, so an old process draining beside the new one of the same node counts. A down node's release
+  is history and is not part of it.
+- **The header** no longer reads one node's release as the cluster's: with several nodes it states the one
+  release and schema they share, or the mismatch, and names the node that answered. A single node reads as it
+  did, plus its own name.
+- **siphon-rtp's release is not shown.** The engine exposes none over its HTTP listener (its `/metrics` has no
+  build label, and the release is only in a control command siphon-pbx does not send it), so the row carries
+  its state and no version rather than a field that pretends. This is specced upstream (a build-info gauge on the engine's metrics).
+- **The graphs** sum over whatever the configured Prometheus scrapes. The bundled configuration scrapes only
+  the stack it runs in, so on a cluster it draws that node alone until every node is added to it. The panels
+  under the cluster one (siphon-sip, siphon-rtp, siphon-pbx) are the answering node's and say so by name.
+
 #### Logs are read per component, because a shared log volume cannot be built
 
 The obvious arrangement — one volume every container writes its log to — is not implementable. Docker's

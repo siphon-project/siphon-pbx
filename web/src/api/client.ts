@@ -41,6 +41,7 @@ import type {
   ClusterDone,
   Clustered,
   OperatorTrunkRegistration,
+  ClusterOverview,
   BrandAssetKind,
   Branding,
   BrandSettings,
@@ -511,6 +512,9 @@ export const api = {
       sipLog: (query: LogQuery = {}) => get<SipLog>(`/operator/system/sip/log${logQueryString(query)}`),
       media: () => get<MediaSystem>("/operator/system/media"),
       pbx: () => get<PbxSystem>("/operator/system/pbx"),
+      /** Every node of the cluster: release, schema, siphon-sip and siphon-rtp state, uptime, heartbeat,
+       *  leader, trunks owned and calls, with the nodes that are down or did not answer named. */
+      cluster: () => get<Reading<ClusterOverview>>("/operator/system/cluster"),
       /** siphon-pbx's own ring from every node, merged by time. */
       pbxLog: (query: LogQuery = {}) => get<PbxLog>(`/operator/system/pbx/log${logQueryString(query)}`),
       /** The phones' bindings on every node's siphon-sip, each row naming its node. */

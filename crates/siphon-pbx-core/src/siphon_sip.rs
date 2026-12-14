@@ -1109,6 +1109,7 @@ const RATE_LIMIT_BAN_SECS: u32 = 600;
 /// is banned.
 ///
 /// Ten, with siphon-sip's default weight of 3 on a present-but-wrong credential, is four wrong passwords
+/// over TCP or TLS (over UDP siphon-sip counts each as 1, since the source can be forged, so it takes ten)
 /// — enough that an administrator mistyping one while provisioning a handset has room to get it right
 /// (a success resets the count to zero), few enough that credential stuffing stops almost immediately.
 /// The blast radius is now one handset rather than the estate, which is what made this settable at all;

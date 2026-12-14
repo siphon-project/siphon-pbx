@@ -11,14 +11,20 @@
 #   A1  three registering trunks       created through the API with both nodes running: split two and one
 #                                        between the nodes, each carrier holding exactly one contact, from the
 #                                        node the console names as the trunk's owner
+#   O1  the System Overview lists    either node's /operator/system/cluster names both nodes with their release (one
+#       both nodes                    release, so no mismatch banner), both live and each answering for its own
+#                                        calls and siphon-sip; asked through the first node and the second
 #   A2  the second node killed          its siphon-pbx and siphon-sip killed outright (no clean stop, so no
 #                                        de-registration and its membership lapses rather than ends): its
 #                                        trunk is registered from the first node within a lease and a beat,
 #                                        and the console names the first node as its owner
+#       (and O2)                       O2, right after: the killed node is shown as down (its heartbeat lapsed,
+#                                        no live process), never live, while the first node stays live
 #   A3  the second node back            one trunk moves back to it, make before break: the carrier accepts the
 #                                        second node's registration BEFORE the first node sends its
 #                                        de-REGISTER (Expires 0) for its own contact, and the first node does
 #                                        send one. Each node's Contact carries its own rnode token.
+#       (and O3)                       O3, once it is back: both live again, nothing down
 #   B1  201 on the first node calls     202, registered on the second node, is rung over its own registration
 #       202 on the second               by the second node's siphon-sip, and the caller's audio crosses both
 #                                        engines (each engine's own per-leg counters)
@@ -754,6 +760,31 @@ for index in 1 2 3; do
   [ "$(docker logs "${registrar_containers[$((index - 1))]}" 2>&1 | grep -c 'digest=bad' || true)" = 0 ] ||
     fail "carrier $index was sent the wrong credential"
 done
+step "O1: either node's System Overview lists both nodes, on one release, both live"
+cluster_overview() { # <node address>
+  request "$1" pbx.test "$operator_cookies" GET /operator/system/cluster
+}
+for viewer in "$first_address" "$second_address"; do
+  cluster_overview "$viewer" | jq -e --arg first "$first_node" --arg second "$second_node" '
+    .value as $overview
+    | ($overview.nodes | map({node_id, status}) | sort_by(.node_id)) ==
+        [{node_id: $first, status: "live"}, {node_id: $second, status: "live"}]
+    and ($overview.nodes | all(.release != null and .release != "" and .release == $overview.release))
+    and $overview.mismatch == null
+    and $overview.totals.down == 0
+    and $overview.totals.unreachable == 0
+    and ($overview.nodes | all(.here != null))
+  ' >/dev/null || {
+    cluster_overview "$viewer" | jq . >&2
+    fail "the Overview served by $viewer does not list both nodes live on one release, each answering"
+  }
+done
+# Each view says whose it is: the node that answered is named, and it is the one asked.
+[ "$(cluster_overview "$first_address" | jq -r .value.serving_node)" = "$first_node" ] ||
+  fail "the first node's Overview does not name the first node as the one that answered"
+[ "$(cluster_overview "$second_address" | jq -r .value.serving_node)" = "$second_node" ] ||
+  fail "the second node's Overview does not name the second node as the one that answered"
+
 # Which trunk the second node registers, for the steps that take it away and give one back.
 second_trunk="$(estate | awk -v node="$second_node" '$2 == node { print $1 }' | head -n 1)"
 [ -n "$second_trunk" ] || fail "the second node registers no trunk"
@@ -782,6 +813,26 @@ done
 printf '   (registered from the first node %ss after the second was killed)\n' "$taken_over"
 estate | awk -v node="$first_node" '$2 != node { found = 1 } END { exit found }' ||
   fail "a trunk is still owned by the killed node"
+
+step "O2: the killed node is down in the first node's System Overview, and the first node is not"
+node_down=""
+for _ in $(seq 40); do
+  if cluster_overview "$first_address" | jq -e --arg first "$first_node" --arg second "$second_node" '
+    .value.nodes as $nodes
+    | ($nodes | map(select(.node_id == $second)) | .[0].status) == "down"
+    and ($nodes | map(select(.node_id == $first)) | .[0].status) == "live"
+    and ($nodes | map(select(.node_id == $second)) | .[0].here) == null
+    and .value.totals.down == 1
+  ' >/dev/null; then
+    node_down=1
+    break
+  fi
+  sleep 1
+done
+[ -n "$node_down" ] || {
+  cluster_overview "$first_address" | jq . >&2
+  fail "the killed node is not shown as down in the first node's Overview"
+}
 
 step "A3: the second node back; one trunk moves to it, make before break"
 before=()
@@ -908,6 +959,22 @@ if [ "$registrar_mode" = valkey ]; then
 fi
 hops_before="$(metric second "$second_address" 'siphon_pbx_calls_ended_total{outcome="cluster_hop"}')"
 [ -n "$hops_before" ] || fail "the second node serves no hop counter"
+
+step "O3: the second node back, both live again and nothing down"
+node_back=""
+for _ in $(seq 40); do
+  if cluster_overview "$first_address" | jq -e '
+    ([.value.nodes[].status] | unique) == ["live"] and .value.totals.down == 0 and .value.mismatch == null
+  ' >/dev/null; then
+    node_back=1
+    break
+  fi
+  sleep 1
+done
+[ -n "$node_back" ] || {
+  cluster_overview "$first_address" | jq . >&2
+  fail "the Overview does not show both nodes live once the second is back"
+}
 
 step "B1: 201 on the first node calls 202 on the second; the caller's audio crosses both engines"
 first_engine_before="$(engine_log first | wc -l)"
@@ -1224,24 +1291,36 @@ step "B2d: a call the first node owns is listed in the operator's System view an
 # node: the list names the first node as the one that carries the call, and the hang-up goes to that node,
 # which sends the BYEs. Asserted on the wire as B2b does, and on the per-node result the answer carries.
 phone="$(sipp_detached -sf /scenarios/phone_answers_ended_uas.xml \
-  -i "$second_address" -p 5083 -mi "$second_address" -mp 6083 -m 1 -timeout 120s)"
+  -i "$second_address" -p 5081 -mi "$second_address" -mp 6081 -m 1 -timeout 120s)"
 call_id="cluster-system-$(date +%s%N)@example.invalid"
 caller="$(sipp_detached -sf /scenarios/invite_ring_answered_held_uac.xml \
   -i "$first_address" -p 5093 -mi "$first_address" -mp 6093 \
   -s +15550114 -cid_str "$call_id" -m 1 -timeout 100s -timeout_error "$first_address:5060")"
 operator_on() { request "$1" pbx.test "$operator_cookies" "${@:2}"; }
-listed=""
+# Waited for the call to be CONNECTED first, as B2b does, from siphon-pbx's own live calls: the System view lists
+# a call from the moment it rings, and one ended while ringing is refused to the caller with a final response
+# rather than a BYE. The phone is 202's own registered contact (5081), or nothing answers the ring at all.
+connected=""
 for _ in $(seq 80); do
+  connected="$(request "$second_address" office.test "$office_cookies" GET /calls/live |
+    jq -c --arg id "$call_id" --arg node "$first_node" \
+      'first(.calls[] | select(.id == $id and .node == $node and .connected_to == "202")) // empty')"
+  [ -n "$connected" ] && break
+  sleep 0.5
+done
+[ -n "$connected" ] || fail "the call the first node carries was not connected to 202 before the System view ended it"
+listed=""
+for _ in $(seq 20); do
   listed="$(operator_on "$second_address" GET /operator/system/calls |
     jq -c --arg id "$call_id" --arg node "$first_node" \
-      'first(.value[]? | select(.call_id == $id and .node == $node)) // empty')"
+      'first(.value[]? | select(.call_id == $id and .node == $node and .state == "answered")) // empty')"
   [ -n "$listed" ] && break
   sleep 0.5
 done
 if [ -z "$listed" ]; then
   operator_on "$second_address" GET /operator/system/calls >&2 || true
   docker logs "$caller" 2>&1 | tail -n 30 >&2 || true
-  fail "the second node's System view does not list the call the first node carries, labelled with the first node"
+  fail "the second node's System view does not list the call the first node carries, answered and labelled with the first node"
 fi
 printf '   (%s)\n' "$(jq -c '{node, call_id, state}' <<<"$listed")"
 operator_on "$second_address" GET /operator/system/calls |
@@ -1269,8 +1348,10 @@ done
 step "a call is listed and ended from the operator's System view of whichever node is asked: passed"
 
 step "B2e: a source blocked on both nodes is listed by either node and lifted on both from one"
-# A source that presents the wrong digest again and again is blocked by the siphon-sip that saw it (four
-# attempts at the weight a present-but-wrong credential carries reach the threshold of ten). Here the same
+# A source that presents the wrong digest again and again is blocked by the siphon-sip that saw it. Over UDP,
+# where siphon-sip counts each failure as 1 (a UDP source can be forged; the weight of 3 is for a connection-
+# oriented transport), so twelve attempts pass the threshold of ten. Not over TCP: SIPp's TCP socket leaves
+# from 127.0.0.1 whatever address it is given, even with -bind_local, and loopback is never banned. Here the same
 # source is made to fail against BOTH nodes, from an address of its own, so each node holds the block. A source
 # no ban exempts: not a carrier, not in the cluster network, and not the address B3 forges its hops from.
 # The block is provoked by wire behaviour siphon-sip scores itself, so this asserts the console's reading and
@@ -1278,7 +1359,7 @@ step "B2e: a source blocked on both nodes is listed by either node and lifted on
 ban_address="$outside_prefix.10"
 provoke_ban() { # <node address>
   local attempt
-  for attempt in 1 2 3 4 5 6; do
+  for attempt in $(seq 12); do
     printf 'SEQUENTIAL\noffice.test;201;w%s%s\n' "$attempt" "$(date +%s%N)" >"$work/scenarios/register-ban.csv"
     sipp -sf /scenarios/register_uac.xml -inf /scenarios/register-ban.csv -au 201 -ap "not-the-password" \
       -m 1 -timeout 6s -i "$ban_address" -p 5094 "$1:5060" >/dev/null 2>&1 || true
@@ -2483,8 +2564,14 @@ if [ "$registrar_mode" = valkey ]; then
   # rnode token. After a restart, once the trunk source has been read, every recorded binding with its own
   # token that no live entry owns gets an `Expires: 0` REGISTER on its Call-ID and Contact with a higher CSeq,
   # and the carrier's challenge to it is answered from `registrant.http.lookup_url`.
-  trunk_index="$(estate | awk -v node="$second_node" '$2 == node { print $1 }' | head -n 1)"
-  [ -n "$trunk_index" ] || fail "the second node registers no trunk to leave behind"
+  # The trunk that moved in A3, by its index, not "the second node's first trunk": W1's trunk, pinned to the first
+  # node, makes the balancer hand the second node another of the three while W1 runs, so by now the second node
+  # can own two of them, and only the one that moved in A3 has both nodes' rnode tokens recorded.
+  trunk_index="$moved"
+  [ "$(estate | awk -v wanted="$trunk_index" '$1 == wanted { print $2 }')" = "$second_node" ] || {
+    estate >&2
+    fail "the second node no longer owns trunk $trunk_index, the one that moved to it in A3"
+  }
   trunk_id="$(api_call GET /trunks | jq -r --arg name "Carrier $trunk_index" '.[] | select(.name == $name) | .id')"
   [ -n "$trunk_id" ] && [ "$trunk_id" != null ] || fail "carrier $trunk_index's trunk has no id"
   carrier="${registrar_containers[$((trunk_index - 1))]}"

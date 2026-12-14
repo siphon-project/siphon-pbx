@@ -19,6 +19,7 @@ import type {
   Ban,
   Binding,
   Clustered,
+  ClusterOverview,
   LiveCall,
   LogRecord,
   MediaSystem,
@@ -58,6 +59,8 @@ import {
   valueAt,
 } from "../system";
 import { type ClusterLogState, useClusterLog } from "./useClusterLog";
+import { headerNote } from "../clusterOverview";
+import { ClusterPanel } from "./ClusterPanel";
 import { ByLabel, ClusterReads, Line, Metric, Metrics, NodeChip, Reads, State } from "./SystemParts";
 
 /** How often every panel is read again. The same interval the sidebar's live-call light uses, for the same
@@ -94,6 +97,7 @@ export function SystemPage() {
   const [sip, setSip] = useState<SipSystem | null>(null);
   const [media, setMedia] = useState<MediaSystem | null>(null);
   const [pbx, setPbx] = useState<PbxSystem | null>(null);
+  const [cluster, setCluster] = useState<Reading<ClusterOverview> | null>(null);
   const [graphs, setGraphs] = useState<Record<string, Reading<Range>>>({});
   const [registrations, setRegistrations] = useState<Clustered<Binding> | null>(null);
   const [trunkRegistrations, setTrunkRegistrations] =
@@ -125,6 +129,7 @@ export function SystemPage() {
     api.operator.system.sip().then(keep(setSip), () => {});
     api.operator.system.media().then(keep(setMedia), () => {});
     api.operator.system.pbx().then(keep(setPbx), () => {});
+    api.operator.system.cluster().then(keep(setCluster), () => {});
     api.operator.system.registrations().then(keep(setRegistrations), () => {});
     api.operator.system.trunkRegistrations().then(keep(setTrunkRegistrations), () => {});
     api.operator.system.calls().then(keep(setCalls), () => {});
@@ -162,11 +167,16 @@ export function SystemPage() {
     }
   };
 
+  // The panels below describe the node that answered. In a cluster each says so by name, because the
+  // overview above them is the whole cluster and the two must not be read as one.
+  const servingNode =
+    cluster?.value?.clustered === true ? cluster.value.serving_node : undefined;
+
   return (
     <>
       <Topbar
         title="System"
-        note={pbx ? `siphon-pbx ${pbx.release}, schema ${pbx.schema_version}` : undefined}
+        note={headerNote(cluster, pbx)}
         actions={
           <button className="btn" type="button" onClick={load}>
             <Icon name="undo" size={14} strokeWidth={1.8} />
@@ -191,11 +201,19 @@ export function SystemPage() {
 
         {section === "overview" ? (
           <div className="stack">
+            {cluster ? (
+              <Reads
+                reading={cluster}
+                notConfigured={null}
+              >
+                {(overview) => <ClusterPanel cluster={overview} />}
+              </Reads>
+            ) : null}
             <div className="split">
-              <SipPanel sip={sip} />
-              <MediaPanel media={media} />
+              <SipPanel sip={sip} node={servingNode} />
+              <MediaPanel media={media} node={servingNode} />
             </div>
-            <PbxPanel pbx={pbx} />
+            <PbxPanel pbx={pbx} node={servingNode} />
             <div className="card panel stack">
               <div className="panel-head">
                 <h2>Over time</h2>
@@ -212,6 +230,11 @@ export function SystemPage() {
                   ))}
                 </div>
               </div>
+              <span className="faint" style={{ fontSize: 12.5 }}>
+                Each rate is a sum over every siphon-pbx, siphon-sip and siphon-rtp the configured Prometheus
+                scrapes. The bundled configuration scrapes only the stack it runs in, so on a cluster it draws
+                that node alone unless every node is added to it.
+              </span>
               <div className="graphs">
                 {GRAPHS.map((graph) => {
                   const reading = graphs[graph.series];
@@ -701,12 +724,13 @@ function LoadOlder<Detail>({ state }: { state: ClusterLogState<Detail> }) {
 }
 
 /** What siphon-sip says about itself. */
-function SipPanel({ sip }: { sip: SipSystem | null }) {
+function SipPanel({ sip, node }: { sip: SipSystem | null; node?: string }) {
   if (!sip) return <div className="card panel stack"><div className="loading">Loading…</div></div>;
   return (
     <div className="card panel stack">
       <div className="panel-head">
         <h2>siphon-sip</h2>
+        {node ? <OnNode node={node} /> : null}
         <Reads reading={sip.draining} notConfigured={null}>
           {(draining) => (
             <span style={{ marginLeft: "auto" }}>
@@ -779,12 +803,13 @@ function SipPanel({ sip }: { sip: SipSystem | null }) {
 }
 
 /** What the media engine says about itself, and the two things it cannot say. */
-function MediaPanel({ media }: { media: MediaSystem | null }) {
+function MediaPanel({ media, node }: { media: MediaSystem | null; node?: string }) {
   if (!media) return <div className="card panel stack"><div className="loading">Loading…</div></div>;
   return (
     <div className="card panel stack">
       <div className="panel-head">
         <h2>siphon-rtp</h2>
+        {node ? <OnNode node={node} /> : null}
         <Reads reading={media.state} notConfigured={null}>
           {(state) => (
             <span style={{ marginLeft: "auto" }}>
@@ -842,13 +867,14 @@ function MediaPanel({ media }: { media: MediaSystem | null }) {
 }
 
 /** What siphon-pbx says about itself, read from this process rather than over a socket. */
-function PbxPanel({ pbx }: { pbx: PbxSystem | null }) {
+function PbxPanel({ pbx, node }: { pbx: PbxSystem | null; node?: string }) {
   if (!pbx) return <div className="card panel stack"><div className="loading">Loading…</div></div>;
   const ended = pbx.live_calls.ended.filter(([, amount]) => amount > 0);
   return (
     <div className="card panel stack">
       <div className="panel-head">
         <h2>siphon-pbx</h2>
+        {node ? <OnNode node={node} /> : null}
         <span style={{ marginLeft: "auto" }}>
           {!pbx.live_calls.configured ? (
             <State tone="idle">takes no calls</State>
@@ -860,7 +886,11 @@ function PbxPanel({ pbx }: { pbx: PbxSystem | null }) {
         </span>
       </div>
       <Metrics>
-        <Metric label="Calls now" value={count(pbx.live_calls.in_progress)} />
+        <Metric
+          label="Calls now"
+          value={count(pbx.live_calls.in_progress)}
+          note={node ? `on ${node}` : undefined}
+        />
         <Metric label="Calls taken" value={count(pbx.live_calls.started)} note="since this start" />
         <Metric
           label="Failed connects"
@@ -903,50 +933,10 @@ function PbxPanel({ pbx }: { pbx: PbxSystem | null }) {
             </span>
           )}
         </div>
-        <Reads
-          reading={pbx.instances}
-          notConfigured={null}
-        >
-          {(instances) => (
-            <div className="stack-tight">
-              <span className="metric-label">Nodes</span>
-              {instances.map((instance) => (
-                <div key={instance.id} className="list-row">
-                  <Icon name="server" size={15} />
-                  <span className="mono">{instance.node_id}</span>
-                  {instance.leader ? <span className="chip">leader</span> : null}
-                  {instance.cluster_address ? (
-                    <span className="mono faint" title="The address the other nodes reach it at">
-                      {instance.cluster_address}
-                    </span>
-                  ) : null}
-                  <span className="mono faint">{instance.release}</span>
-                  <span className="faint">schema {instance.schema_version}</span>
-                  <span className="faint" style={{ marginLeft: "auto" }}>
-                    started {ago(instance.started_at)}
-                  </span>
-                </div>
-              ))}
-              {instances.length > 0 && !instances.some((instance) => instance.leader) ? (
-                <span className="faint">
-                  No node holds the leader lease yet, so recordings and captures past their window are
-                  not being removed. A node takes it within a heartbeat of the last leader's lease running
-                  out.
-                </span>
-              ) : null}
-              {instances.length > 1 ? (
-                <span className="faint">
-                  More than one is running: an upgrade is in progress, or siphon-pbx runs as several
-                  nodes on one database.
-                </span>
-              ) : null}
-            </div>
-          )}
-        </Reads>
       </div>
       <Reads reading={pbx.counts} notConfigured={null}>
         {(counts) => (
-          <dl className="review">
+          <dl className="review" title="Counted in the shared database, so every node gives the same numbers">
             <dt>Extensions</dt>
             <dd className="mono">{count(counts.extensions)}</dd>
             <dt>Flows</dt>
@@ -963,6 +953,15 @@ function PbxPanel({ pbx }: { pbx: PbxSystem | null }) {
         )}
       </Reads>
     </div>
+  );
+}
+
+/** Which node a panel describes, when there is more than one. */
+function OnNode({ node }: { node: string }) {
+  return (
+    <span className="faint" style={{ fontSize: 12.5 }}>
+      on <span className="mono">{node}</span>
+    </span>
   );
 }
 

@@ -561,6 +561,7 @@ pub const ROUTES: &[Route] = &[
     route("GET", "/operator/system/sip/log", SESSION),
     route("GET", "/operator/system/media", SESSION),
     route("GET", "/operator/system/pbx", SESSION),
+    route("GET", "/operator/system/cluster", SESSION),
     route("GET", "/operator/system/pbx/log", SESSION),
     route("GET", "/operator/system/registrations", SESSION),
     route("DELETE", "/operator/system/registrations", SESSION),

@@ -24,7 +24,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::https::{self, HttpError, Limits, Request};
 
@@ -56,7 +56,7 @@ pub enum EngineError {
 }
 
 /// What the media engine reports about itself at one moment.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EngineState {
     /// `/healthz` answered. It is **always** 200 while the process is alive and never reflects drain, so
     /// this says only that the engine is running.

@@ -71,7 +71,9 @@ without it. Never publish it.
 
 ### `SIPHON_PBX_PROMETHEUS_URL`
 Where the stack's Prometheus is. The operator console's System view reads its rates from it; unset, the
-graphs say they are unavailable.
+graphs say they are unavailable. Each rate is a sum over everything that Prometheus scrapes: the bundled
+`prometheus.telephony.yml` scrapes only the stack it runs in, so on several nodes add every node's exporters to
+it or the graphs describe one node.
 - Default: unset in the binary; `http://prometheus:9090` in `base`. Layers: base (host maps the name).
   Read by: siphon-pbx. On change: siphon-pbx restarts.
 

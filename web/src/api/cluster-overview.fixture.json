@@ -1,0 +1,163 @@
+{
+  "configured": true,
+  "unavailable": null,
+  "value": {
+    "clustered": true,
+    "mismatch": {
+      "releases": [
+        "1.0.14",
+        "1.0.15"
+      ],
+      "schema_versions": [
+        130
+      ]
+    },
+    "nodes": [
+      {
+        "cluster_address": "127.0.0.1",
+        "here": {
+          "calls": {
+            "configured": false,
+            "connected": false,
+            "in_progress": 1
+          },
+          "media": {
+            "configured": true,
+            "unavailable": null,
+            "value": {
+              "alive": true,
+              "draining": false,
+              "ready": true,
+              "series": {}
+            }
+          },
+          "sip": {
+            "draining": {
+              "configured": true,
+              "unavailable": null,
+              "value": false
+            },
+            "health": {
+              "configured": true,
+              "unavailable": null,
+              "value": {
+                "status": "ok",
+                "uptime_seconds": 3599
+              }
+            },
+            "version": {
+              "configured": true,
+              "unavailable": null,
+              "value": "1.23.3"
+            }
+          }
+        },
+        "last_seen": "2026-12-01T09:59:55Z",
+        "leader": false,
+        "node_id": "node-a",
+        "reason": null,
+        "registers_trunks": true,
+        "release": "1.0.15",
+        "schema_version": 130,
+        "serving": true,
+        "started_at": "2026-12-01T09:00:00Z",
+        "status": "live",
+        "trunks_owned": 0
+      },
+      {
+        "cluster_address": "127.0.0.1",
+        "here": {
+          "calls": {
+            "configured": false,
+            "connected": false,
+            "in_progress": 2
+          },
+          "media": {
+            "configured": true,
+            "unavailable": null,
+            "value": {
+              "alive": true,
+              "draining": false,
+              "ready": true,
+              "series": {}
+            }
+          },
+          "sip": {
+            "draining": {
+              "configured": true,
+              "unavailable": null,
+              "value": false
+            },
+            "health": {
+              "configured": true,
+              "unavailable": null,
+              "value": {
+                "status": "ok",
+                "uptime_seconds": 3599
+              }
+            },
+            "version": {
+              "configured": true,
+              "unavailable": null,
+              "value": "1.23.3"
+            }
+          }
+        },
+        "last_seen": "2026-12-01T09:59:55Z",
+        "leader": false,
+        "node_id": "node-b",
+        "reason": null,
+        "registers_trunks": true,
+        "release": "1.0.14",
+        "schema_version": 130,
+        "serving": false,
+        "started_at": "2026-12-01T09:00:00Z",
+        "status": "live",
+        "trunks_owned": 0
+      },
+      {
+        "cluster_address": "127.0.0.2",
+        "here": null,
+        "last_seen": "2026-12-01T09:59:55Z",
+        "leader": false,
+        "node_id": "node-c",
+        "reason": "could not connect to the node: connection refused",
+        "registers_trunks": true,
+        "release": "1.0.15",
+        "schema_version": 130,
+        "serving": false,
+        "started_at": "2026-12-01T09:00:00Z",
+        "status": "unreachable",
+        "trunks_owned": 0
+      },
+      {
+        "cluster_address": "127.0.0.4",
+        "here": null,
+        "last_seen": "2026-12-01T09:50:00Z",
+        "leader": false,
+        "node_id": "node-d",
+        "reason": null,
+        "registers_trunks": true,
+        "release": "1.0.15",
+        "schema_version": 130,
+        "serving": false,
+        "started_at": "2026-12-01T09:00:00Z",
+        "status": "down",
+        "trunks_owned": 0
+      }
+    ],
+    "read_at": "2026-12-01T10:00:00Z",
+    "release": "1.0.15",
+    "schema_version": 130,
+    "serving_node": "node-a",
+    "totals": {
+      "calls_in_progress": 3,
+      "down": 1,
+      "live": 2,
+      "nodes": 4,
+      "partial": true,
+      "trunks_owned": 0,
+      "unreachable": 1
+    }
+  }
+}

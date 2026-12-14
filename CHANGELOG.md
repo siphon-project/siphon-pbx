@@ -6,6 +6,36 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **The System Overview describes the whole cluster.** `GET /operator/system/cluster` gives one row per node
+  (release, schema, siphon-sip version and readiness, siphon-rtp state, uptime, last heartbeat, leader, trunks
+  owned, calls in progress) and cluster totals. A node that stopped beating is shown as down and one that is
+  live but did not answer as unreachable, with the reason; a release or schema difference between nodes is a
+  banner, and the header names the node that answered instead of passing its release off as the cluster's. A
+  single node reads as before, plus its name. siphon-rtp's release is not shown: the engine does not expose it
+  over HTTP.
+
+- **`context.called.routed`: the number the call was routed by.** A carrier that delivers to a registering trunk's
+  contact often writes the registration's username as the Request-URI user, so a voice bot's brief and a Remote
+  announcement endpoint's request named the username in `called.number` and nothing named the number that was rung.
+  `called.routed` is the number the inbound lookup matched (one a flow claims, or one the organisation owns that the
+  call reached its catch-all by), in E.164, and is absent when it matched none. The call's record and the call detail
+  record carry the same value as `dialled_number` and `callee.number`, so the three agree; a call with no routed
+  number keeps the delivered user part there. `called.number` and `called.uri` are unchanged (#576).
+  **A registration identity stands for its trunk's one number.** When the Request-URI user matches no number and
+  no flow, and it is the registration identity of the one trunk at the source address (its registration number when
+  it has one, else its username), and that trunk has exactly one number assigned in the organisation's numbers (a
+  single number, not a block), the call is routed as if that number had been dialled: the flow that claims it runs,
+  else the catch-all as before, and `routed` names it. A trunk with no numbers, a block or several, another user,
+  or an address while a DNS-named trunk host is unresolved, is left as it was.
+
+- **A voice bot's warm-transfer consult is in the call's recording.** When the destination answers the consult,
+  the consult is mixed into the caller's open recording (caller on the left, destination and consult bot on the
+  right, the hold audio left out), so the recording is one part that is true to the clock. It is taken out before
+  the bridge and when a consult ends unbridged. Needs siphon-sip 1.24.0 (siphon-rtp 1.4.0); on an older engine
+  the call carries on as before with the consult out of the recording, and the PBX logs an error.
+
 ### Changed
 
 - **The operator console's System > Logs covers every node of a cluster.** `GET /operator/system/pbx/log` and
@@ -25,30 +55,6 @@ All notable changes to siphon-pbx are documented here. The format follows
   each node did, and an unreachable node is reported as that. `GET /operator/system/registrations`, `/calls` and
   `/bans` keep their fields and add `node`, `nodes` and `unreachable`; the three actions add `nodes` to their
   answer and the first two take an optional `node`. New: `GET /operator/system/trunk-registrations`.
-
-### Added
-
-- **A voice bot's warm-transfer consult is in the call's recording.** When the destination answers the consult,
-  the consult is mixed into the caller's open recording (caller on the left, destination and consult bot on the
-  right, the hold audio left out), so the recording is one part that is true to the clock. It is taken out before
-  the bridge and when a consult ends unbridged. Needs siphon-sip 1.24.0 (siphon-rtp 1.4.0); on an older engine
-  the call carries on as before with the consult out of the recording, and the PBX logs an error.
-
-- **`context.called.routed`: the number the call was routed by.** A carrier that delivers to a registering trunk's
-  contact often writes the registration's username as the Request-URI user, so a voice bot's brief and a Remote
-  announcement endpoint's request named the username in `called.number` and nothing named the number that was rung.
-  `called.routed` is the number the inbound lookup matched (one a flow claims, or one the organisation owns that the
-  call reached its catch-all by), in E.164, and is absent when it matched none. The call's record and the call detail
-  record carry the same value as `dialled_number` and `callee.number`, so the three agree; a call with no routed
-  number keeps the delivered user part there. `called.number` and `called.uri` are unchanged (#576).
-  **A registration identity stands for its trunk's one number.** When the Request-URI user matches no number and
-  no flow, and it is the registration identity of the one trunk at the source address (its registration number when
-  it has one, else its username), and that trunk has exactly one number assigned in the organisation's numbers (a
-  single number, not a block), the call is routed as if that number had been dialled: the flow that claims it runs,
-  else the catch-all as before, and `routed` names it. A trunk with no numbers, a block or several, another user,
-  or an address while a DNS-named trunk host is unresolved, is left as it was.
-
-### Changed
 
 - **siphon-sip 1.24.0 and siphon-control-client 0.19.0.** Brings `record_add_source` and `record_remove_source`,
   which the consult recording above uses.

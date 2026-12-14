@@ -855,6 +855,115 @@ async fn a_node_whose_heartbeat_stopped_is_no_longer_a_member() {
 }
 
 #[tokio::test]
+async fn a_node_that_stopped_beating_is_listed_down_and_a_beating_one_is_not() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let database = &test.database;
+    let lost = node(database, "pbx-node-a").await;
+    let beating = node(database, "pbx-node-b").await;
+    // The control: nothing is down while both beat.
+    assert!(instances::down(database).await.expect("down").is_empty());
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE instances SET last_seen = now() - interval '31 seconds' WHERE id = $1::text::uuid",
+            &[&lost.id],
+        )
+        .await
+        .expect("age the lost node");
+    let down = instances::down(database).await.expect("down");
+    let names: Vec<&str> = down
+        .iter()
+        .map(|instance| instance.node_id.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        ["pbx-node-a"],
+        "the stale node, and not the one beating"
+    );
+    assert!(!down.iter().any(|instance| instance.id == beating.id));
+    assert!(!down[0].leader, "a stale row holds no lease");
+    // A beat brings it back, and it is down no longer.
+    instances::heartbeat(database, &lost, "test", latest_version())
+        .await
+        .expect("beat");
+    assert!(instances::down(database).await.expect("down").is_empty());
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_node_that_restarted_is_not_down_and_a_clean_stop_is_not_down_either() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let database = &test.database;
+    let old_process = node(database, "pbx-node-a").await;
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE instances SET last_seen = now() - interval '1 hour' WHERE id = $1::text::uuid",
+            &[&old_process.id],
+        )
+        .await
+        .expect("age the old process");
+    // The control: with no successor the aged row is a lost node.
+    assert_eq!(instances::down(database).await.expect("down").len(), 1);
+    // The same node id comes back as a new process: a member, so not down whatever the old row says.
+    let _new_process = node(database, "pbx-node-a").await;
+    assert!(instances::down(database).await.expect("down").is_empty());
+    // A process that stopped cleanly removes its row, so it is simply not listed.
+    let stopped = node(database, "pbx-node-c").await;
+    instances::deregister(database, &stopped)
+        .await
+        .expect("deregister");
+    assert!(instances::down(database).await.expect("down").is_empty());
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn trunks_owned_are_counted_per_node_by_a_lease_still_running() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    trunk_node(database, "pbx-node-a").await;
+    trunk_node(database, "pbx-node-b").await;
+    registering_trunks(&test, &tenant, 3).await;
+    assert!(
+        trunk_ownership::owned_counts(database)
+            .await
+            .expect("counts")
+            .is_empty(),
+        "no beat has run, so nobody owns a trunk"
+    );
+    ownership_beat(database, "pbx-node-a").await;
+    ownership_beat(database, "pbx-node-b").await;
+    let counts = trunk_ownership::owned_counts(database)
+        .await
+        .expect("counts");
+    // Three trunks split two and one between two nodes, as the ownership tests above settle them.
+    assert_eq!(counts.get("pbx-node-a"), Some(&2), "{counts:?}");
+    assert_eq!(counts.get("pbx-node-b"), Some(&1), "{counts:?}");
+    // An owner whose lease ran out owns none: the positive control is the count above.
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE trunks SET owner_expires_at = now() - interval '1 second'",
+            &[],
+        )
+        .await
+        .expect("expire every lease");
+    assert!(
+        trunk_ownership::owned_counts(database)
+            .await
+            .expect("counts")
+            .is_empty()
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn each_live_nodes_turn_uris_are_known_and_follow_its_heartbeat() {
     let test = TestDatabase::migrated().await.expect("test database");
     let database = &test.database;

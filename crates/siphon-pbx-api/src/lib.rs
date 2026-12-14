@@ -17,6 +17,7 @@ mod cluster_busy;
 mod cluster_calls;
 mod cluster_logs;
 mod cluster_operator;
+mod cluster_overview;
 mod cluster_queues;
 mod cluster_system;
 mod enrolment_access;
@@ -329,6 +330,10 @@ fn cluster_calls_router() -> Router<AppState> {
         .route(
             "/cluster/operator/system/bans/lift",
             post(cluster_system::lift_ban_here),
+        )
+        .route(
+            "/cluster/operator/overview",
+            get(cluster_overview::overview_here),
         )
         .route("/cluster/calls/live", get(cluster_calls::list_here))
         .route("/cluster/calls/live/end", post(cluster_calls::end_here))
@@ -1104,6 +1109,8 @@ pub fn router(state: AppState) -> Router {
             get(routes::operator_system::media),
         )
         .route("/operator/system/pbx", get(routes::operator_system::pbx))
+        // Every node of the cluster on one page: asked of the others over the signed operator fan-out.
+        .route("/operator/system/cluster", get(cluster_overview::cluster))
         .route(
             "/operator/system/pbx/log",
             get(routes::operator_system::pbx_log),

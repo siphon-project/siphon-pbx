@@ -409,6 +409,53 @@ pub async fn live(database: &Database) -> Result<Vec<Instance>> {
         .collect()
 }
 
+/// The nodes that registered, stopped beating, and have not come back: the latest row of each node that has
+/// no member now, most recently seen first.
+///
+/// What the System view shows as **down**: it is in the registry and stale, which is a node that was killed
+/// or lost, as opposed to one that stopped cleanly ([`deregister`] removes its row, so it is simply not
+/// there) or one that never existed. A row is kept for a day after its last heartbeat (the prune in
+/// [`heartbeat`]), so that is how long a lost node stays named. A node id with a live process is never listed
+/// here, whatever stale rows its earlier processes left behind: a node that restarted is a member.
+pub async fn down(database: &Database) -> Result<Vec<Instance>> {
+    let connection = database.get().await?;
+    let rows = connection
+        .query(
+            &format!(
+                "SELECT DISTINCT ON (instances.node_id)
+                        instances.id::text, instances.node_id, instances.release,
+                        instances.schema_version, instances.started_at, instances.last_seen,
+                        instances.registers_trunks, instances.cluster_address
+                 FROM instances
+                 WHERE NOT ({}) AND instances.node_id NOT IN ({})
+                 ORDER BY instances.node_id, instances.last_seen DESC",
+                is_live("instances"),
+                live_nodes()
+            ),
+            &[],
+        )
+        .await?;
+    let mut lost = rows
+        .iter()
+        .map(|row| {
+            Ok(Instance {
+                id: row.get(0),
+                node_id: row.get(1),
+                release: row.get(2),
+                schema_version: row.get(3),
+                started_at: crate::time::timestamp(row.get::<_, SystemTime>(4))?,
+                last_seen: crate::time::timestamp(row.get::<_, SystemTime>(5))?,
+                // A lease is held by a process that beats, so a stale one holds none.
+                leader: false,
+                registers_trunks: row.get(6),
+                cluster_address: row.get(7),
+            })
+        })
+        .collect::<Result<Vec<Instance>>>()?;
+    lost.sort_by_key(|instance| std::cmp::Reverse(instance.last_seen));
+    Ok(lost)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

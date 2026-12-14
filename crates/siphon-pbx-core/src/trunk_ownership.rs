@@ -689,6 +689,25 @@ pub async fn owns(
     Ok(row.map(|row| row.get::<_, Option<bool>>(0).unwrap_or(false)))
 }
 
+/// How many trunks each node owns now: a lease still running by the database's clock, so a trunk whose
+/// owner stopped renewing it is nobody's here until another node takes it. Keyed by node id; a node owning
+/// none has no entry. What the System view shows as each node's trunks.
+pub async fn owned_counts(database: &Database) -> Result<std::collections::BTreeMap<String, i64>> {
+    let connection = database.get().await?;
+    let rows = connection
+        .query(
+            "SELECT owner_node, count(*) FROM trunks
+             WHERE owner_node IS NOT NULL AND owner_expires_at > now()
+             GROUP BY owner_node",
+            &[],
+        )
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|row| (row.get::<_, String>(0), row.get::<_, i64>(1)))
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
