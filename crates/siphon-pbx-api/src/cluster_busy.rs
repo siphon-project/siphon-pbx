@@ -12,24 +12,37 @@ use siphon_pbx_core::cluster_busy::{BusyFuture, ClusterBusy, ClusterBusyReport, 
 use siphon_pbx_core::offer_claims::OfferClaims;
 
 use crate::AppState;
-use crate::cluster_calls::gather;
+use crate::cluster_calls::{Clock, DeadPeers, gather_remembering, monotonic_clock};
 
 /// Which extensions are on a call or held anywhere in the cluster.
 pub struct ClusterBusyView {
     state: AppState,
     claims: Arc<dyn OfferClaims>,
+    /// The nodes that failed to answer lately. It lives here, not in the live-calls fan-out, so the listing
+    /// people read keeps asking every node, while the queues, which ask before every offer and retry for every
+    /// waiting caller, do not wait out a dead node's deadline each time. The offer claim stays the guard.
+    dead: DeadPeers,
 }
 
 impl ClusterBusyView {
     pub fn new(state: AppState, claims: Arc<dyn OfferClaims>) -> Self {
-        Self { state, claims }
+        Self::with_clock(state, claims, monotonic_clock())
+    }
+
+    /// As [`ClusterBusyView::new`], reading time from `clock`.
+    pub fn with_clock(state: AppState, claims: Arc<dyn OfferClaims>, clock: Clock) -> Self {
+        Self {
+            state,
+            claims,
+            dead: DeadPeers::new(clock),
+        }
     }
 }
 
 impl ClusterBusy for ClusterBusyView {
     fn busy<'a>(&'a self, tenant: &'a TenantId, extensions: &'a [String]) -> BusyFuture<'a> {
         Box::pin(async move {
-            let gathered = gather(&self.state, tenant).await;
+            let gathered = gather_remembering(&self.state, tenant, Some(&self.dead)).await;
             let holds = match self.claims.holds(tenant, extensions).await {
                 Ok(holds) => holds,
                 Err(error) => {

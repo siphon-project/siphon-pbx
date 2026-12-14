@@ -164,8 +164,80 @@ fn others(state: &AppState, peers: &Peers) -> Vec<NodeId> {
     nodes
 }
 
+/// How long a node that failed to answer is left unasked by a caller that remembers it.
+pub const DEAD_PEER_WINDOW: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// A reading of time as the length since some fixed start, which a test moves by hand.
+pub type Clock = std::sync::Arc<dyn Fn() -> std::time::Duration + Send + Sync>;
+
+/// A clock that starts at zero when it is made and follows the machine's monotonic time.
+pub fn monotonic_clock() -> Clock {
+    let start = std::time::Instant::now();
+    std::sync::Arc::new(move || start.elapsed())
+}
+
+/// The nodes that failed to answer a list lately, so a caller that asks on every offer does not wait out the
+/// deadline for the same dead node each time.
+///
+/// A node is remembered for [`DEAD_PEER_WINDOW`] after it fails (timeout, connection error, a status other than
+/// 200, a body that cannot be read) and forgotten the moment it answers. The memory belongs to the caller, not
+/// to [`gather`]: the live-calls listing that people read keeps asking every node and naming the ones that do
+/// not answer.
+pub struct DeadPeers {
+    clock: Clock,
+    failed_at: std::sync::Mutex<std::collections::HashMap<String, std::time::Duration>>,
+}
+
+impl DeadPeers {
+    pub fn new(clock: Clock) -> Self {
+        Self {
+            clock,
+            failed_at: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// Whether `node` failed within the window, and so is not to be asked now.
+    fn is_remembered(&self, node: &str) -> bool {
+        let now = (self.clock)();
+        let Ok(mut failed_at) = self.failed_at.lock() else {
+            return false;
+        };
+        match failed_at.get(node) {
+            Some(at) if now.saturating_sub(*at) < DEAD_PEER_WINDOW => true,
+            Some(_) => {
+                let _ = failed_at.remove(node);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn remember(&self, node: &str) {
+        let now = (self.clock)();
+        if let Ok(mut failed_at) = self.failed_at.lock() {
+            let _ = failed_at.insert(node.to_owned(), now);
+        }
+    }
+
+    fn forget(&self, node: &str) {
+        if let Ok(mut failed_at) = self.failed_at.lock() {
+            let _ = failed_at.remove(node);
+        }
+    }
+}
+
 /// `tenant`'s calls on this node and on every other live member.
 pub async fn gather(state: &AppState, tenant: &TenantId) -> Gathered {
+    gather_remembering(state, tenant, None).await
+}
+
+/// [`gather`], leaving unasked the nodes `dead` remembers (they are still named in `unreachable`) and
+/// updating `dead` with who answered and who did not.
+pub async fn gather_remembering(
+    state: &AppState,
+    tenant: &TenantId,
+    dead: Option<&DeadPeers>,
+) -> Gathered {
     let mut gathered = Gathered {
         calls: state.live_call_registry.list(tenant),
         unreachable: Vec::new(),
@@ -175,6 +247,12 @@ pub async fn gather(state: &AppState, tenant: &TenantId) -> Gathered {
     };
     let target = format!("{LIST_TARGET}?tenant={tenant}");
     for node in others(state, &peers) {
+        if dead.is_some_and(|dead| dead.is_remembered(node.as_str())) {
+            tracing::debug!(%node, "a node that failed to answer lately is not asked again yet");
+            gathered.unreachable.push(node.to_string());
+            continue;
+        }
+        let unreachable_before = gathered.unreachable.len();
         let answer = ask(
             state,
             &peers,
@@ -206,6 +284,13 @@ pub async fn gather(state: &AppState, tenant: &TenantId) -> Gathered {
             Err(reason) => {
                 tracing::warn!(%node, %reason, "a node could not be asked for its live calls");
                 gathered.unreachable.push(node.to_string());
+            }
+        }
+        if let Some(dead) = dead {
+            if gathered.unreachable.len() > unreachable_before {
+                dead.remember(node.as_str());
+            } else {
+                dead.forget(node.as_str());
             }
         }
     }
@@ -449,4 +534,40 @@ pub struct TranslateRefusalOut {
 #[derive(Debug, Default, Serialize)]
 pub struct FailedBodyOut {
     reason: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    fn a_clock_at(seconds: &Arc<AtomicU64>) -> Clock {
+        let seconds = Arc::clone(seconds);
+        Arc::new(move || Duration::from_secs(seconds.load(Ordering::SeqCst)))
+    }
+
+    #[test]
+    fn a_failed_node_is_remembered_for_the_window_and_then_asked_again() {
+        let seconds = Arc::new(AtomicU64::new(100));
+        let dead = DeadPeers::new(a_clock_at(&seconds));
+        assert!(!dead.is_remembered("node-b"), "nothing failed yet");
+        dead.remember("node-b");
+        assert!(dead.is_remembered("node-b"));
+        assert!(!dead.is_remembered("node-c"), "only the failed node");
+        seconds.store(114, Ordering::SeqCst);
+        assert!(dead.is_remembered("node-b"), "still inside the window");
+        seconds.store(115, Ordering::SeqCst);
+        assert!(!dead.is_remembered("node-b"), "the window is over");
+    }
+
+    #[test]
+    fn a_node_that_answers_again_is_forgotten_at_once() {
+        let seconds = Arc::new(AtomicU64::new(0));
+        let dead = DeadPeers::new(a_clock_at(&seconds));
+        dead.remember("node-b");
+        dead.forget("node-b");
+        assert!(!dead.is_remembered("node-b"));
+    }
 }
