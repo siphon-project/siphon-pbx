@@ -635,6 +635,14 @@ def serve_one_call(connection: socket.socket, arguments: argparse.Namespace) -> 
     # Report, then stop speaking, then close — in that order and never the other way round. A socket that
     # closes before the report lands is a bot that went away without answering, which is exactly how the
     # PBX reads it, and the flow would take its unavailable port instead of the decision.
+    if getattr(arguments, "no_report", False):
+        # A bot that is still talking when the PBX ends the conversation: it never reports, and what is read
+        # is whether the engine closes the socket, which is the PBX cutting the call at its limit.
+        seen["report"] = None
+        seen["closed_by_engine"] = wait_for_close(connection, arguments.close_wait_secs, seen)
+        speaking.clear()
+        voice.join(timeout=2)
+        return seen
     if arguments.fail:
         report = {"outcome": "failed", "reason": "the stub bot was told to fail"}
     elif arguments.finish:
@@ -674,6 +682,11 @@ def main() -> int:
     )
     parser.add_argument("--report", default="sales", help="the option to report")
     parser.add_argument("--finish", action="store_true", help="finish without naming an option")
+    parser.add_argument(
+        "--no-report",
+        action="store_true",
+        help="never report: keep talking until the PBX closes the socket at the conversation's limit",
+    )
     parser.add_argument("--fail", action="store_true", help="report that the call cannot be served")
     parser.add_argument("--listen-secs", type=float, default=2.0)
     parser.add_argument("--linger-secs", type=float, default=1.0)

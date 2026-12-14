@@ -982,7 +982,7 @@ pub enum BotReport {
     Chose { option: String },
     /// The conversation ended without naming an option.
     Finished,
-    /// The bot could not serve the call, or reported a failure, or did not report in time.
+    /// The bot could not serve the call, or reported a failure, or the conversation reached its limit.
     Failed { reason: String },
     /// The bot's transfer took the caller to `to`, a destination's name or a number, in `mode`.
     Transferred { to: String, mode: String },
@@ -1289,6 +1289,14 @@ const MAX_REPORTED_OPTION: usize = 40;
 /// How much of a bot's reported failure a call's record keeps. Longer than an option, since a reason is a
 /// sentence, and bounded for the same reason: it is written by the bot.
 const MAX_REPORTED_REASON: usize = 200;
+
+/// Why a voice block ended because its timer ran out. The block's `max_secs` is the longest the conversation
+/// may last, counted from the answer, and a bot still talking when it passes is cut: the reason says so
+/// rather than blaming a bot that was working. The block leaves by `unavailable` all the same, the port a
+/// flow already wires for "the bot did not carry the call to its end".
+fn conversation_limit_reason(timeout_ms: u64) -> String {
+    format!("the conversation reached its {} s limit", timeout_ms / 1000)
+}
 
 /// `text` as a record may repeat it: at most `limit` characters, and with nothing in it that is not
 /// printable.
@@ -4493,10 +4501,7 @@ impl CallExecutor {
                 reason: bounded(reason, MAX_REPORTED_REASON),
             }),
             Event::TimerFired { timer } if Some(*timer) == state.timer => Some(BotReport::Failed {
-                reason: format!(
-                    "the bot did not report within {} s",
-                    state.timeout_ms / 1000
-                ),
+                reason: conversation_limit_reason(state.timeout_ms),
             }),
             _ => None,
         };
@@ -4556,10 +4561,7 @@ impl CallExecutor {
             Event::VoiceUnavailable { reason } => (port::UNAVAILABLE.to_owned(), reason),
             Event::TimerFired { timer } if Some(timer) == state.timer => (
                 port::UNAVAILABLE.to_owned(),
-                format!(
-                    "the bot did not report within {} s",
-                    state.timeout_ms / 1000
-                ),
+                conversation_limit_reason(state.timeout_ms),
             ),
             // Keypresses reach the bot rather than the flow on a leg the bot has taken over, and
             // nothing else that happens to the call is this block's business.

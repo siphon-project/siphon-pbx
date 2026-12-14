@@ -58,6 +58,15 @@ fn to_the_bot() -> Request {
     request(Destination::VoiceBot {
         bot: siphon_pbx_core::VoiceBotId::new(BOT),
         instructions: "Remind them of the appointment.".to_owned(),
+        max_secs: siphon_pbx_core::originate::DEFAULT_CONVERSATION_SECS,
+    })
+}
+
+fn to_the_bot_for(max_secs: u16) -> Request {
+    request(Destination::VoiceBot {
+        bot: siphon_pbx_core::VoiceBotId::new(BOT),
+        instructions: "Remind them of the appointment.".to_owned(),
+        max_secs,
     })
 }
 
@@ -1468,6 +1477,59 @@ async fn a_labelled_call_tells_its_bot_and_its_record_the_label_and_an_unlabelle
     // Beside the instructions, never inside them: the label is not part of what the model is told.
     assert_eq!(brief["instructions"], "Remind them of the appointment.");
     assert_eq!(origination.external_ref.as_deref(), Some("order-1234"));
+}
+
+#[tokio::test]
+async fn a_placed_call_tells_its_bot_the_length_it_may_hold_the_call_for_and_defaults_to_ten_minutes()
+ {
+    // The control first: nobody said, so it is today's ten minutes.
+    let (brief, _) = brief_and_origination_of(to_the_bot()).await;
+    assert_eq!(brief["deadline_secs"], 600);
+    // Beyond what a flow's voice block may be set to, which is why the placed call carries its own limit.
+    let (brief, _) = brief_and_origination_of(to_the_bot_for(14_400)).await;
+    assert_eq!(brief["deadline_secs"], 14_400);
+}
+
+#[tokio::test]
+async fn the_length_a_placed_call_asked_for_is_where_its_conversation_is_cut() {
+    // A bot that never reports is one still talking. With a limit of one second the call is cut there, and
+    // its record says it was the limit, not that the bot failed to report.
+    let harness = harness(
+        FakeResolver::new(Some(outbound(&[FIRST_TRUNK]))),
+        vec![Script::Placed {
+            first: vec![answered()],
+            on_hangup: vec![ended("bye", None)],
+            on_dial_out: Vec::new(),
+            report: None,
+        }],
+    );
+    let (record, _) = harness.run(to_the_bot_for(1)).await;
+    assert!(
+        matches!(
+            &record.outcome,
+            Outcome::FlowError { message, .. }
+                if message.contains("the conversation reached its 1 s limit")
+                    && !message.contains("did not report")
+        ),
+        "{:?}",
+        record.outcome
+    );
+    // The control: a bot that reports in time leaves no limit in the record.
+    let harness = self::harness(
+        FakeResolver::new(Some(outbound(&[FIRST_TRUNK]))),
+        vec![Script::Placed {
+            first: vec![answered()],
+            on_hangup: vec![ended("bye", None)],
+            on_dial_out: Vec::new(),
+            report: Some(VoiceReport::Finished),
+        }],
+    );
+    let (record, _) = harness.run(to_the_bot_for(1)).await;
+    assert!(
+        !matches!(&record.outcome, Outcome::FlowError { .. }),
+        "{:?}",
+        record.outcome
+    );
 }
 
 #[tokio::test]

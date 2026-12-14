@@ -6,8 +6,21 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **A conversation with a voice bot can be set up to four hours.** A voice block's `max_secs` in a flow and
+  `destination.max_secs` on a call placed through the API (only beside `voice_bot`) share one rule: 1 to 14400
+  seconds. A call placed through the API with none keeps 600, and a flow's blocks keep whatever they were saved with
+  (600 was their ceiling). A value outside the range
+  is 422 on the API and a validation error in a flow. Flows already published with 600 or less are unchanged.
+
 ### Fixed
 
+- **A bot call cut at its limit no longer reports that the bot "did not report".** The voice block's time is the
+  longest the conversation may last, counted from the answer, and a bot still talking when it passes is cut; the
+  flow error and the call's trace now say `the conversation reached its N s limit`. The port it leaves by is still
+  `unavailable`, so no flow changes route. The console's hint on the voice block says the same ("Longest
+  conversation").
 - **A queue with callers on both nodes of a cluster no longer rings one agent twice, keeps ringing an agent who is
   on a call on the other node, or skips the agent's wrap-up.** Each node runs its own queue engine for a queue and
   they shared nothing, so both offered the same free agent (the phone got two INVITEs), an agent talking to a

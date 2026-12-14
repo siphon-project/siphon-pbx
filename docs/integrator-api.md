@@ -1135,6 +1135,10 @@ the number form and the number shown, so there is no `from` (a body naming one i
 - `destination`: exactly one of `voice_bot` (one of the organisation's bots, or the one the operator provides to
   every organisation) and `extension` (a number of the organisation; its phones ring first and `to` is called once
   one answers). `instructions` (at most 4000 characters) is only beside `voice_bot`.
+- `destination.max_secs` (optional, only beside `voice_bot`): the longest the bot may hold the call, in seconds
+  from the answer, 1 to 14400 (four hours), 600 when absent. When it is reached the PBX ends the conversation even
+  while the bot is talking, and the call's record says `the conversation reached its N s limit`. Outside the range
+  is 422. A voice block's `max_secs` in a flow has the same range and the same default.
 - `destination.external_ref` (optional, either kind of destination): your own label for the call, 1 to 128
   printable ASCII characters with no space at either end (else 422 naming the rule). It is for finding again what
   you set up before placing the call, and it is **not** part of `instructions`, so it never reaches the model

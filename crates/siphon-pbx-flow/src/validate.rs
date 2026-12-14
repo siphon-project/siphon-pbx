@@ -19,10 +19,24 @@ use crate::numbers::{self, NumberForm};
 
 /// The longest a ring or menu timeout may be configured to, in seconds.
 pub const MAX_RING_SECS: u16 = 600;
-/// The longest a voice block may wait for its bot to report, in seconds. The same ceiling a ring has:
-/// both are "how long a caller is left with one thing happening", and a conversation that has run for
-/// ten minutes without the bot reporting anything is not going to.
-pub const MAX_VOICE_SECS: u16 = 600;
+/// The longest a conversation with a voice bot may be set to last, in seconds, counted from the answer: four
+/// hours. It is the one ceiling for a voice block in a flow and for the `max_secs` of a call placed through
+/// the API, so there is one constant and one rule ([`check_voice_secs`]). Finite on purpose: a bot that never
+/// ends is a call left up with nobody deciding anything, which on a call the organisation pays for is a bill
+/// with no end.
+pub const MAX_VOICE_SECS: u16 = 14_400;
+/// How long a conversation with a voice bot lasts when nobody set it: ten minutes, what a voice block and a
+/// placed call were limited to before the limit could be set.
+pub const DEFAULT_VOICE_SECS: u16 = 600;
+
+/// The rule every conversation length is held to: `asked` seconds is 1 to [`MAX_VOICE_SECS`], or this says
+/// why it is not. Read as a signed integer so a negative or oversized number is refused with the rule.
+pub fn check_voice_secs(asked: i64) -> Result<u16, &'static str> {
+    match u16::try_from(asked) {
+        Ok(seconds) if (1..=MAX_VOICE_SECS).contains(&seconds) => Ok(seconds),
+        _ => Err("a conversation lasts 1 to 14400 seconds (four hours)"),
+    }
+}
 /// The longest a Prepare bot block may keep a caller ringing while the bot gets ready.
 pub const MAX_PREPARE_WAIT_SECS: u16 = 60;
 /// The most characters a voice block's instructions may carry. Generous — it is a system prompt, and a
@@ -1597,12 +1611,12 @@ fn check_instructions(node: &NodeId, instructions: &str, validation: &mut Valida
 }
 
 fn check_voice_timeout(node: &NodeId, max_secs: u16, validation: &mut Validation) {
-    if !(1..=MAX_VOICE_SECS).contains(&max_secs) {
+    if let Err(rule) = check_voice_secs(i64::from(max_secs)) {
         validation.error(
             IssueCode::OutOfRange,
             Some(node),
             None,
-            format!("a voice block waits between 1 and {MAX_VOICE_SECS} seconds"),
+            format!("a voice block's maximum conversation is out of range: {rule}"),
         );
     }
 }

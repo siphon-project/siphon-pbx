@@ -69,11 +69,6 @@ pub const CHANNEL_PREFIX: &str = "pbx-originate-";
 /// How long an extension's phones ring before the call is given up on, when the program did not say.
 const EXTENSION_RING_SECS: u64 = 30;
 
-/// How long a bot may hold a call placed here, at most. The longest a flow's voice block may wait for its
-/// bot, for the same reason: a bot that never reports is a call left up with nobody deciding anything, and
-/// on a call the organisation pays for that is a bill with no end.
-const CONVERSATION_SECS: u64 = siphon_pbx_flow::validate::MAX_VOICE_SECS as u64;
-
 /// How long a call whose control connection dropped waits to be handed back on the next one before it is
 /// written off. siphon-sip holds an application's channels for its reattach grace (rendered at 10 s), so a
 /// little more than that: past it siphon-sip has ended the call itself.
@@ -681,9 +676,15 @@ async fn drive(request: Request, context: &Context, permit: Permit) {
     };
     run.note(asked);
     let ending = match &request.destination {
-        Destination::VoiceBot { bot, instructions } => {
-            run.note(format!("the voice bot {bot} takes it once it is answered"));
-            run.hand_to_a_bot(bot, instructions).await
+        Destination::VoiceBot {
+            bot,
+            instructions,
+            max_secs,
+        } => {
+            run.note(format!(
+                "the voice bot {bot} takes it once it is answered, for at most {max_secs} s"
+            ));
+            run.hand_to_a_bot(bot, instructions, *max_secs).await
         }
         Destination::Extension { number } => {
             run.note(format!(
@@ -865,6 +866,7 @@ impl Run<'_> {
         &mut self,
         bot: &siphon_pbx_core::VoiceBotId,
         instructions: &str,
+        max_secs: u16,
     ) -> Ending {
         let routing = match self.route("").await {
             Ok(routing) => routing,
@@ -930,7 +932,7 @@ impl Run<'_> {
                 call_id: String::new(),
                 instructions: instructions.to_owned(),
                 options: Vec::new(),
-                deadline_secs: u16::try_from(CONVERSATION_SECS).unwrap_or(u16::MAX),
+                deadline_secs: max_secs,
                 media: reached.media,
                 // What the engine runs: the preset under the bot's own settings, which travel with the
                 // originate (see `Placement::bot`).
@@ -983,7 +985,7 @@ impl Run<'_> {
                     media: reached.media,
                     audio: reached.audio,
                     instructions: instructions.to_owned(),
-                    max_secs: u16::try_from(CONVERSATION_SECS).unwrap_or(u16::MAX),
+                    max_secs,
                 },
             };
             let attempt = self

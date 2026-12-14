@@ -158,6 +158,11 @@ pub(crate) struct NewDestination {
     /// What the bot is for on this call. Only beside `voice_bot`.
     #[serde(default)]
     instructions: Option<String>,
+    /// The longest the bot may hold the call, in seconds from the answer: 1 to
+    /// [`originate::MAX_CONVERSATION_SECS`], ten minutes when absent. Only beside `voice_bot`. Read as a
+    /// signed integer so a negative or oversized number is refused with the rule rather than a parse error.
+    #[serde(default)]
+    max_secs: Option<i64>,
     #[serde(default)]
     extension: Option<String>,
     /// The caller's own label for the call, 1 to 128 printable characters ([`originate::check_external_ref`]):
@@ -341,6 +346,12 @@ async fn destination(
                     siphon_pbx_flow::validate::MAX_VOICE_INSTRUCTIONS
                 )));
             }
+            let max_secs = match asked.max_secs {
+                Some(seconds) => {
+                    originate::check_conversation_secs(seconds).map_err(ApiError::invalid)?
+                }
+                None => originate::DEFAULT_CONVERSATION_SECS,
+            };
             let bot = VoiceBotId::new(bot.trim());
             // One of the organisation's own bots, or the one the operator provides to every organisation:
             // the same lookup a voice block's call reaches its bot by, so a bot of another organisation is
@@ -356,9 +367,13 @@ async fn destination(
                     "voice bot not found",
                 ));
             }
-            Ok(Destination::VoiceBot { bot, instructions })
+            Ok(Destination::VoiceBot {
+                bot,
+                instructions,
+                max_secs,
+            })
         }
-        (None, Some(number)) if asked.instructions.is_none() => {
+        (None, Some(number)) if asked.instructions.is_none() && asked.max_secs.is_none() => {
             let number = number.trim().to_owned();
             if extensions::check_number(&number).is_err()
                 || !extensions::exists(&state.database, tenant, &number).await?
@@ -372,7 +387,7 @@ async fn destination(
             Ok(Destination::Extension { number })
         }
         (None, Some(_)) => Err(ApiError::invalid(
-            "instructions are for a voice bot; an extension is a person",
+            "instructions and max_secs are for a voice bot; an extension is a person",
         )),
         _ => Err(ApiError::invalid(
             "the destination is exactly one of voice_bot and extension",

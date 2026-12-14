@@ -38,7 +38,7 @@ use siphon_pbx_flow::ids::{NodeId, PromptId};
 use siphon_pbx_flow::model::{
     Announcement, Block, Edge, Flow, Inbound, Node, Position, RecordCall, VoiceBot, port,
 };
-use siphon_pbx_flow::validate::MAX_VOICE_SECS;
+use siphon_pbx_flow::validate::DEFAULT_VOICE_SECS;
 use tokio_postgres::GenericClient;
 
 use crate::audit::Actor;
@@ -90,7 +90,7 @@ pub fn recording_document(organisation_name: &str, notice: &PromptId) -> Flow {
 }
 
 /// The longest one part of a recorded call may run, in seconds: fifteen minutes. The conversation itself is
-/// held to [`MAX_VOICE_SECS`] (ten minutes), so a part this long holds the whole of what the bot says with
+/// held to [`DEFAULT_VOICE_SECS`] (ten minutes), so a part this long holds the whole of what the bot says with
 /// five minutes to spare for the notice's tail and the bot's own wrap-up, and a call nobody hangs up still
 /// cannot write until the disk is full. Well under the validator's own ceiling for a part.
 pub const RECORDING_MAX_SECS: u32 = 900;
@@ -129,7 +129,7 @@ fn build(organisation_name: &str, notice: Option<&PromptId>) -> Flow {
             Block::VoiceBot(VoiceBot {
                 bot: None,
                 instructions: instructions(organisation_name),
-                max_secs: MAX_VOICE_SECS,
+                max_secs: DEFAULT_VOICE_SECS,
                 destinations: None,
             }),
         )
@@ -1159,7 +1159,7 @@ mod tests {
                 serde_json::to_string(&Block::VoiceBot(VoiceBot {
                     bot: None,
                     instructions: instructions("Example Office"),
-                    max_secs: MAX_VOICE_SECS,
+                    max_secs: DEFAULT_VOICE_SECS,
                     destinations: None,
                 }))
                 .expect("block")
@@ -1413,7 +1413,7 @@ mod tests {
         // The notice is its own announcement step, so the record step plays nothing of its own.
         assert_eq!(record.announcement, None);
         assert_eq!(record.max_secs, RECORDING_MAX_SECS);
-        assert!(RECORDING_MAX_SECS > u32::from(MAX_VOICE_SECS));
+        assert!(RECORDING_MAX_SECS > u32::from(DEFAULT_VOICE_SECS));
         let notice = flow
             .nodes
             .iter()

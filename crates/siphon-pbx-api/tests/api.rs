@@ -26538,6 +26538,8 @@ async fn a_token_that_may_place_calls_asks_for_one_to_its_own_bot_or_extension_a
         siphon_pbx_core::originate::Destination::VoiceBot {
             bot: siphon_pbx_core::VoiceBotId::new(&bot),
             instructions: "Confirm the delivery.".to_owned(),
+            // Nobody said how long, so it is today's ten minutes.
+            max_secs: siphon_pbx_core::originate::DEFAULT_CONVERSATION_SECS,
         }
     );
     // Audited with the token, under the administrator who issued it, the way an operator token's changes
@@ -26547,6 +26549,95 @@ async fn a_token_that_may_place_calls_asks_for_one_to_its_own_bot_or_extension_a
     assert_eq!(log.body[0]["token"], "Backend");
     assert_eq!(log.body[0]["actor_kind"], "user");
     assert_eq!(log.body[0]["actor"], "Alex Morgan");
+
+    // How long the bot may hold the call: the bounds are accepted and reach the placer, and a value outside
+    // them is refused with the rule and places nothing.
+    for (asked_secs, expected) in [(1_i64, 1_u16), (601, 601), (14_400, 14_400)] {
+        let accepted = office
+            .as_a_backend(
+                "POST",
+                "/api/v1/calls",
+                Some(&token),
+                Some(json!({
+                    "to": "+15550100",
+                    "destination": { "voice_bot": bot, "max_secs": asked_secs }
+                })),
+            )
+            .await;
+        assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.body);
+        let asked = placer.asked();
+        assert!(
+            matches!(
+                &asked.last().expect("placed").destination,
+                siphon_pbx_core::originate::Destination::VoiceBot { max_secs, .. } if *max_secs == expected
+            ),
+            "{asked_secs}"
+        );
+    }
+    let placed_so_far = placer.asked().len();
+    for refused_secs in [
+        json!(0),
+        json!(14_401),
+        json!(-5),
+        json!(65_536),
+        json!("600"),
+        json!(1.5),
+    ] {
+        let refused = office
+            .as_a_backend(
+                "POST",
+                "/api/v1/calls",
+                Some(&token),
+                Some(json!({
+                    "to": "+15550100",
+                    "destination": { "voice_bot": bot, "max_secs": refused_secs }
+                })),
+            )
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{refused_secs}: {}",
+            refused.body
+        );
+    }
+    let out_of_range = office
+        .as_a_backend(
+            "POST",
+            "/api/v1/calls",
+            Some(&token),
+            Some(json!({ "to": "+15550100", "destination": { "voice_bot": bot, "max_secs": 14_401 } })),
+        )
+        .await;
+    assert!(
+        out_of_range.body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("1 to 14400")),
+        "{}",
+        out_of_range.body
+    );
+    // An extension is a person: there is no conversation to bound.
+    let for_a_person = office
+        .as_a_backend(
+            "POST",
+            "/api/v1/calls",
+            Some(&token),
+            Some(
+                json!({ "to": "+15550100", "destination": { "extension": "201", "max_secs": 60 } }),
+            ),
+        )
+        .await;
+    assert_eq!(
+        for_a_person.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        for_a_person.body
+    );
+    assert_eq!(
+        placer.asked().len(),
+        placed_so_far,
+        "a refusal places nothing"
+    );
 
     // Its own extension: accepted too.
     let from_desk = office
@@ -26622,8 +26713,12 @@ async fn a_token_that_may_place_calls_asks_for_one_to_its_own_bot_or_extension_a
         theirs_there.body
     );
     let asked = placer.asked();
-    assert_eq!(asked.len(), 3, "only the three accepted calls were placed");
-    assert_eq!(asked[2].tenant.as_str(), other_id);
+    assert_eq!(
+        asked.len(),
+        6,
+        "only the accepted calls were placed: the bot, the three lengths, the desk and the other organisation's own"
+    );
+    assert_eq!(asked[5].tenant.as_str(), other_id);
     test.finish().await.expect("cleanup");
 }
 
@@ -27078,6 +27173,7 @@ mod operator_placed_calls {
             siphon_pbx_core::originate::Destination::VoiceBot {
                 bot: siphon_pbx_core::VoiceBotId::new(&world.bot),
                 instructions: "Confirm the delivery.".to_owned(),
+                max_secs: siphon_pbx_core::originate::DEFAULT_CONVERSATION_SECS,
             }
         );
 

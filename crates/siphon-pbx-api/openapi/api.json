@@ -202,7 +202,7 @@
             }
           },
           "422": {
-            "description": "The body is refused: not JSON of this shape (an unknown field such as `from`, a missing one, a wrong type), a `to` that is not a number, no destination or two, instructions beside an extension, or instructions over 4000 characters.",
+            "description": "The body is refused: not JSON of this shape (an unknown field such as `from`, a missing one, a wrong type), a `to` that is not a number, no destination or two, instructions or `max_secs` beside an extension, a `max_secs` outside 1 to 14400, or instructions over 4000 characters.",
             "content": {
               "application/json": {
                 "schema": {
@@ -12002,6 +12002,11 @@
           "instructions": {
             "type": "string",
             "description": "What the bot is for on this call, at most 4000 characters. Only beside `voice_bot`."
+          },
+          "max_secs": {
+            "type": "integer",
+            "default": 600,
+            "description": "The longest the bot may hold the call, in seconds counted from the answer, 1 to 14400 (four hours); ten minutes when absent. At that point the PBX ends the conversation even while the bot is talking, and the call's record says `the conversation reached its N s limit`. A value outside the range is `422`. Only beside `voice_bot`. It is the same limit, with the same range, as a voice block's `max_secs` in a flow."
           },
           "extension": {
             "type": "string",

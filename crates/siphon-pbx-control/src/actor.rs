@@ -629,7 +629,9 @@ pub struct AdoptedBot {
     pub media: BotMedia,
     pub audio: siphon_pbx_core::voice_bot_audio::AudioSettings,
     pub instructions: String,
-    /// How long the conversation may run before the flow stops waiting for the bot.
+    /// The longest the conversation may last, from the answer: the flow ends it there, whatever the bot is
+    /// saying. The same rule as a voice block's `max_secs` in a flow
+    /// (`validate::check_voice_secs`).
     pub max_secs: u16,
 }
 
@@ -8107,6 +8109,8 @@ impl Calling<'_> {
             destination: siphon_pbx_core::originate::Destination::VoiceBot {
                 bot: bot.clone(),
                 instructions: request.instructions.clone(),
+                // A callback is held as long as a call placed through the API is when nobody says.
+                max_secs: siphon_pbx_core::originate::DEFAULT_CONVERSATION_SECS,
             },
             // A bot's callback carries no label of the caller's.
             external_ref: None,
@@ -26413,7 +26417,7 @@ pub(crate) mod tests {
             record.trace.iter().any(|entry| matches!(
                 &entry.step,
                 siphon_pbx_flow::executor::Step::Left { port, reason }
-                    if port.as_str() == port::UNAVAILABLE && reason.contains("did not report")
+                    if port.as_str() == port::UNAVAILABLE && reason.contains("reached its")
             )),
             "{:#?}",
             record.trace
@@ -26776,6 +26780,7 @@ pub(crate) mod tests {
             siphon_pbx_core::originate::Destination::VoiceBot {
                 bot: siphon_pbx_core::VoiceBotId::new(BOT_ID),
                 instructions: "Call them back about the order.".to_owned(),
+                max_secs: siphon_pbx_core::originate::DEFAULT_CONVERSATION_SECS,
             }
         );
         let record = finished.records.first().expect("the call was recorded");

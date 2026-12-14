@@ -12142,6 +12142,48 @@ invites="$(cat "$work"/carrier/carrier_busy_uas_*_messages.log 2>/dev/null | tr 
   grep -c '^INVITE sip:+15550131' || true)"
 [ "$invites" = 1 ] || fail "the busy number was called $invites times, not once"
 
+# **A conversation cut at the limit the request set.** The same request with `max_secs: 4` to a bot that keeps
+# talking and never reports: the PBX ends the conversation at the limit (the engine closes the bot's socket) and
+# the record says it was the limit, not that the bot failed to report. A request outside 1 to 14400 is refused
+# before anything is placed.
+rm -f "$work"/carrier/carrier_challenges_uas_*_messages.log
+carrier_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" --volume "$work/carrier:/carrier" --workdir /carrier \
+  "$sipp_image" -sf /carrier/carrier_challenges_uas.xml \
+  -i "$stack_address" -p 5093 -mi "$stack_address" -mp 6193 -m 10 -timeout 180s -trace_msg)"
+bot_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+  python /scenarios/stub_bot.py --host "$stack_address" --port "$BOT_PORT" \
+  --pbx "http://$stack_address:8080" --secret "$bot_secret" \
+  --no-report --close-wait-secs 30 --calls 1)"
+listening=""
+for _ in $(seq 40); do
+  if [ "$(said "$bot_container" "is listening on")" -ge 1 ]; then
+    listening=1
+    break
+  fi
+  sleep 0.25
+done
+[ -n "$listening" ] || fail "the stub bot did not start listening"
+refused="$(place_through_the_api +15550130 "$(jq -cn --arg bot "$bot_id" '{voice_bot: $bot, max_secs: 14401}')")"
+[ "$(tail -n 1 <<<"$refused")" = 422 ] || fail "a max_secs past four hours was not refused: $refused"
+placed="$(place_through_the_api +15550130 "$(jq -cn --arg bot "$bot_id" '{voice_bot: $bot, max_secs: 4}')")"
+[ "$(tail -n 1 <<<"$placed")" = 202 ] || fail "the call with a short limit was not accepted: $placed"
+limited_record="$(placed_call_ended "$(head -n 1 <<<"$placed" | jq -r .id)")"
+timeout 40 docker wait "$bot_container" >/dev/null 2>&1 || true
+limited_seen="$(docker logs "$bot_container" 2>&1 | sed -n 's/^served: //p' | tail -n 1)"
+docker rm --force "$bot_container" >/dev/null 2>&1 || true
+bot_container=""
+docker rm --force "$carrier_container" >/dev/null 2>&1 || true
+carrier_container=""
+jq -e '.report == null and .closed_by_engine == true and .audio_frames_in > 25' <<<"$limited_seen" >/dev/null ||
+  fail "the bot was not cut off at the limit while it was still talking: $limited_seen"
+jq -e '.outcome.outcome == "flow_error"
+  and (.outcome.message | contains("the conversation reached its 4 s limit"))
+  and (.outcome.message | contains("did not report") | not)' <<<"$limited_record" >/dev/null ||
+  fail "the call cut at its limit was kept as $limited_record"
+printf '   (a bot still talking was cut at 4 s and the record says the limit)\n'
+
 # The organisation's own outbound flow goes back to the one the rest of this run published.
 api_call PUT /organisation/outbound-flow \
   "$(jq -cn --arg flow "$outbound_flow" '{flow_id: $flow}')" >/dev/null

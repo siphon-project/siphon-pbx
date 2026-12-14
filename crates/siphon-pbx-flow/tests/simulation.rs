@@ -5884,7 +5884,7 @@ fn a_spoken_menu_takes_unavailable_when_the_bot_does_not_report_in_time() {
     // The block's own deadline, not the caller giving up: 30 s after the call arrived.
     assert_eq!(elapsed_ms(&simulation, &scenario), 30_000);
     assert!(
-        left_by(&simulation, port::UNAVAILABLE).contains("within 30 s"),
+        left_by(&simulation, port::UNAVAILABLE).contains("reached its 30 s limit"),
         "{}",
         left_by(&simulation, port::UNAVAILABLE)
     );
@@ -8556,8 +8556,86 @@ fn a_bot_that_never_reports_is_kept_as_having_failed_to_in_time() {
     assert_eq!(
         simulation.voice_bots,
         vec![visit(Some(BotReport::Failed {
-            reason: "the bot did not report within 90 s".to_owned()
+            reason: "the conversation reached its 90 s limit".to_owned()
         }))]
+    );
+}
+
+#[test]
+fn a_bot_still_talking_at_the_limit_ends_the_conversation_and_says_it_was_the_limit() {
+    // A bot that never reports is one still talking: the limit is the conversation's maximum length, so
+    // the reason says that, not that the bot failed to report.
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.bot = Some(BotAnswer::Silent);
+    let simulation = run(bot_flow(600), &scenario);
+    assert_eq!(elapsed_ms(&simulation, &scenario), 600_000);
+    assert_eq!(
+        left_by(&simulation, port::UNAVAILABLE),
+        "the conversation reached its 600 s limit"
+    );
+    assert!(!left_by(&simulation, port::UNAVAILABLE).contains("did not report"));
+}
+
+#[test]
+fn a_voice_block_set_past_ten_minutes_keeps_a_talking_bot_until_its_own_maximum() {
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.bot = Some(BotAnswer::Silent);
+    let simulation = run(bot_flow(1_200), &scenario);
+    // Not cut at 600 s: the call is still the bot's then, and ends at the block's own 1200 s.
+    assert_eq!(elapsed_ms(&simulation, &scenario), 1_200_000);
+    assert_eq!(
+        left_by(&simulation, port::UNAVAILABLE),
+        "the conversation reached its 1200 s limit"
+    );
+    // The control: the default ten minutes still ends at 600 s, on the same scenario.
+    let default = run(bot_flow(600), &scenario);
+    assert_eq!(elapsed_ms(&default, &scenario), 600_000);
+}
+
+#[test]
+fn a_voice_blocks_maximum_conversation_is_one_second_to_four_hours_and_older_flows_stay_valid() {
+    let block = |max_secs| {
+        Block::VoiceBot(VoiceBot {
+            bot: Some(VoiceBotId::from(ASSISTANT)),
+            instructions: "Answer.".to_owned(),
+            max_secs,
+            destinations: None,
+        })
+    };
+    let refused = |max_secs| {
+        let mut build = Build::new();
+        build.node("ask", block(max_secs));
+        build.wire("in", port::NEXT, "ask");
+        let flow = Flow {
+            name: "t".to_owned(),
+            nodes: build.nodes.clone(),
+            edges: build.edges.clone(),
+        };
+        validate(&flow, &directory())
+            .issues
+            .iter()
+            .any(|issue| issue.code == IssueCode::OutOfRange)
+    };
+    // The accepted: the bounds, and what a flow saved under the old ceiling holds (1, 300, 600).
+    for accepted in [1, 300, 600, 601, 14_400] {
+        assert!(!refused(accepted), "{accepted} s");
+    }
+    for out in [0, 14_401, u16::MAX] {
+        assert!(refused(out), "{out} s");
+    }
+}
+
+#[test]
+fn a_bot_that_finishes_before_the_limit_takes_completed_and_not_the_limit() {
+    // The control beside the limit: the same flow and the same maximum, the bot reporting in time.
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.bot = Some(BotAnswer::Finishes { after_ms: 90_000 });
+    let simulation = run(bot_flow(600), &scenario);
+    assert_eq!(elapsed_ms(&simulation, &scenario), 90_000);
+    assert_eq!(ended_at_node(&simulation), "end:bot:completed");
+    assert_eq!(
+        left_by(&simulation, port::COMPLETED),
+        "the conversation ended"
     );
 }
 
