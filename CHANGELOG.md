@@ -6,6 +6,13 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.14] - 2026-12-14
+
+### Not in this release
+
+- Queue ownership across nodes (#560): the FIFO order and the announced positions of callers on different nodes stay per node.
+- A bot transfer into a queue with breakout (#552).
+
 ### Added
 
 - **The operator API can make an organisation's default flow name the operator's bot.** `POST
