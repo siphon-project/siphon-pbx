@@ -40,6 +40,8 @@ a=rtpmap:0 PCMU/8000
   </send>
 
   <recv response="100" optional="true" />
+  <!-- A forwarded call is told so with 181 before the Teams user rings (TS 24.604); the other paths send none. -->
+  <recv response="181" optional="true" />
   <recv response="183" optional="true" />
   <recv response="180" optional="true" />
   <recv response="180" optional="true" />
