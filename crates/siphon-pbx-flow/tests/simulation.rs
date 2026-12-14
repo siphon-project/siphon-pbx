@@ -10363,6 +10363,50 @@ fn an_extension_on_do_not_disturb_reads_as_unavailable_to_an_extension_status_bl
     assert_eq!(ended_at_node(&simulation), "end:status:none_available");
 }
 
+/// A busy extension is state arriving as data: the live directory marks an extension that is on a call on
+/// another node busy, and the block (which stays sans-IO) does not count it as available. Driven through the
+/// executor, because the simulator reads availability from the scenario's phones and never from the
+/// directory. The free extension is the positive control, so the busy answer is told from a block that took
+/// the same port whatever it was told.
+#[test]
+fn an_extension_the_directory_says_is_busy_does_not_count_as_available_to_an_extension_status_block()
+ {
+    use siphon_pbx_flow::directory::ExtensionState;
+    let mut build = Build::new();
+    build
+        .node(
+            "status",
+            Block::ExtensionStatus(ExtensionStatus {
+                extensions: vec![ExtensionId::from("201")],
+                threshold_percent: 50,
+            }),
+        )
+        .wire("in", port::NEXT, "status");
+    let flow = build.finish();
+    let call = || CallInfo {
+        caller_number: "+15550142".to_owned(),
+        caller_withheld: false,
+        caller_name: String::new(),
+        dialled_number: "+15550100".to_owned(),
+    };
+    let start = at(WEDNESDAY_1728);
+    for (state, ended_at) in [
+        (ExtensionState::Available, "end:status:all_available"),
+        (ExtensionState::Busy, "end:status:none_available"),
+        (ExtensionState::Unavailable, "end:status:none_available"),
+    ] {
+        let directory = StaticDirectory::new().with_extension_state("201", state);
+        let (executor, _) = CallExecutor::start(Arc::clone(&flow), call(), start, &directory);
+        assert_eq!(
+            executor.outcome(),
+            Some(&Outcome::HungUp {
+                node: NodeId::from(ended_at)
+            }),
+            "{state:?}"
+        );
+    }
+}
+
 // ── go to flow ──────────────────────────────────────────────────────────────────────────────────────
 
 fn go_to_flow_block(flow: &str) -> Block {

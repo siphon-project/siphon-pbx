@@ -18,21 +18,23 @@
 //! time `none_available` — the same "answers, and the answer means nothing" shape. It now answers from
 //! the registrations, so such a flow routes the way its simulation always said it would.
 //!
-//! **Registered means available, and an agent already on a call is not told apart here.** The three
-//! states the flow crate has are available, busy and unavailable, and what Postgres can answer for is
-//! the third: a binding that has not lapsed. An agent who is on another call is therefore offered the
-//! caller, their phone answers `486 Busy Here`, and the queue reads that as an offer that failed and
-//! rests them for the retry pause before trying the next agent. That is a wasted ring rather than a
-//! wrong one, and it self-corrects; reading "busy" off the dialog-state store instead would be wrong
-//! in a worse direction, because that store holds nothing for an extension nobody is watching and
-//! (P51) nothing for a call the extension itself placed.
+//! **Registered means available, unless the cluster says the extension is on a call.** The three states
+//! the flow crate has are available, busy and unavailable. Postgres answers for the third (a binding that
+//! has not lapsed); **busy comes from [`crate::cluster_busy::ClusterBusy`]**, the one cluster-wide answer
+//! the queues and the voice bot's destination state read as well, so an extension on a call the other node
+//! carries reads busy here too ([`load_with_cluster_busy`]). Reading "busy" off the dialog-state store
+//! instead would be wrong in a worse direction, because that store holds nothing for an extension nobody
+//! is watching and (P51) nothing for a call the extension itself placed. [`load`] is the same snapshot
+//! without the cluster's word, for a reader that must not wait on the other nodes.
 
-use std::collections::HashSet;
+use std::collections::BTreeMap;
+use std::time::Duration;
 
 use siphon_pbx_flow::directory::{ExtensionState, MailboxSettings, StaticDirectory};
 use siphon_pbx_flow::ids::{ExtensionId, MailboxId, PromptId, ToggleId, TrunkId};
 use siphon_pbx_flow::model::FlowDirection;
 
+use crate::cluster_busy::{ClusterBusy, ClusterBusySlot};
 use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::extensions::CallForwarding;
@@ -42,18 +44,107 @@ use crate::{
     voice_bots,
 };
 
-/// Everything a flow can name, as it stands at `now`.
+/// How long a directory load waits for the other nodes to say which extensions are on a call. A call's
+/// setup reads the directory, so an unresponsive node must not hold every call up for the length of a
+/// fan-out; past this the load goes on with what it knows, as [`ClusterBusy`] does for a node it could not
+/// ask.
+const BUSY_DEADLINE: Duration = Duration::from_secs(1);
+
+/// The live state of the organisation's registered extensions.
+#[derive(Debug, Default)]
+pub struct LiveExtensionStates {
+    states: BTreeMap<ExtensionId, ExtensionState>,
+    /// Nodes that did not answer, so what they carry is not in `states`.
+    pub unreachable: Vec<String>,
+}
+
+impl LiveExtensionStates {
+    /// The states `states` names; every other extension is unavailable.
+    pub fn of(states: impl IntoIterator<Item = (ExtensionId, ExtensionState)>) -> Self {
+        Self {
+            states: states.into_iter().collect(),
+            unreachable: Vec::new(),
+        }
+    }
+
+    /// `extension`'s state: available or busy when it is registered, unavailable when it is not.
+    pub fn state_of(&self, extension: &ExtensionId) -> ExtensionState {
+        self.states
+            .get(extension)
+            .copied()
+            .unwrap_or(ExtensionState::Unavailable)
+    }
+}
+
+/// Which of `tenant`'s extensions are registered, and which of those `busy` says are on a call or held.
+///
+/// **The one place an extension's live state is decided**, read by the directory a flow runs against and by
+/// the voice bot's destination state, so the two cannot disagree. Fails open: a cluster that does not answer
+/// within a second leaves the registered extensions available, and says so.
+pub async fn live_extension_states(
+    database: &Database,
+    tenant: &TenantId,
+    busy: &dyn ClusterBusy,
+) -> Result<LiveExtensionStates> {
+    let registered: Vec<String> = registrations::list_extensions(database, tenant)
+        .await?
+        .into_iter()
+        .map(|registration| registration.number.as_str().to_owned())
+        .collect();
+    let report = if registered.is_empty() {
+        crate::cluster_busy::ClusterBusyReport::default()
+    } else {
+        match tokio::time::timeout(BUSY_DEADLINE, busy.busy(tenant, &registered)).await {
+            Ok(report) => report,
+            Err(_) => {
+                tracing::warn!(
+                    organisation = %tenant,
+                    "the cluster did not say which extensions are on a call in time; reading them by \
+                     their registrations alone"
+                );
+                crate::cluster_busy::ClusterBusyReport {
+                    busy: BTreeMap::new(),
+                    unreachable: vec!["the cluster".to_owned()],
+                }
+            }
+        }
+    };
+    let states = registered
+        .into_iter()
+        .map(|number| {
+            let state = if report.busy.contains_key(&number) {
+                ExtensionState::Busy
+            } else {
+                ExtensionState::Available
+            };
+            (ExtensionId::from(number), state)
+        })
+        .collect();
+    Ok(LiveExtensionStates {
+        states,
+        unreachable: report.unreachable,
+    })
+}
+
+/// Everything a flow can name, as it stands at `now`, with no extension read as busy: for a reader that
+/// does not need the cluster's word. [`load_with_cluster_busy`] is the one that asks it.
 pub async fn load(
     database: &Database,
     tenant: &TenantId,
     now: jiff::Timestamp,
 ) -> Result<StaticDirectory> {
+    load_with_cluster_busy(database, tenant, now, &ClusterBusySlot::default()).await
+}
+
+/// [`load`], with an extension that `busy` says is on a call anywhere in the cluster read as busy.
+pub async fn load_with_cluster_busy(
+    database: &Database,
+    tenant: &TenantId,
+    now: jiff::Timestamp,
+    busy: &dyn ClusterBusy,
+) -> Result<StaticDirectory> {
     // Before the one connection is taken, because it needs one of its own.
-    let registered: HashSet<ExtensionId> = registrations::list_extensions(database, tenant)
-        .await?
-        .into_iter()
-        .map(|registration| registration.number)
-        .collect();
+    let live = live_extension_states(database, tenant, busy).await?;
     let connection = database.get().await?;
     let tenant_param = tenant.as_str();
     let mut directory = StaticDirectory::new();
@@ -115,11 +206,7 @@ pub async fn load(
         if forwarding.is_set() {
             directory = directory.with_forwarding(extension.clone(), forwarding);
         }
-        let state = if registered.contains(&extension) {
-            ExtensionState::Available
-        } else {
-            ExtensionState::Unavailable
-        };
+        let state = live.state_of(&extension);
         directory = directory.with_extension_state(extension, state);
     }
     for row in connection
