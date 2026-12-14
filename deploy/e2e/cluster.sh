@@ -41,6 +41,10 @@
 #                                        node) through the second node: available, and not partial. An
 #                                        extension on a call on the other node reading busy is covered by
 #                                        the API tests, not here.
+#   V2  202 on the other node's     a call to 202 held on the SECOND node; a bot on the first node reads its
+#       call reads busy                  destinations and 202 is busy, not partial; after the call ends the
+#                                        same read is available (the control). Flow side: covered by the
+#                                        resolver test, not here.
 #   Q1  one queue, callers on both   a queue of one agent (202, on the second node) with a caller waiting on each
 #       nodes                            node: the agent's phone, which refuses every ring so the queue keeps
 #                                        offering, never has two INVITEs open at once, and was rung more than
@@ -1375,6 +1379,80 @@ printf '   (the bot asked the second node; the call on the first left by %s)\n' 
   "$(jq -r '[.trace[] | select(.node == "ask" and .step == "left")][0].port' <<<"$record")"
 
 step "a voice bot is served whichever node it asks: passed"
+
+# ── V2: an extension on a call the OTHER node carries reads busy to a bot ────────────────────────────────
+
+step "V2: 202 is on a call the second node carries; a bot on the first node reads it busy, and available once the call ends"
+# bot_reads_destinations <label> <sipp port>: one call to the spoken menu on the first node, whose stub bot reads
+# the state of its destinations through the second node; prints what the bot saw. The positive control is the
+# same read with nothing held.
+bot_reads_destinations() {
+  local label="$1" sipp_port="$2" container seen cid="cluster-$1-$(date +%s%N)@example.invalid"
+  container="$(docker run --detach --network host --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+    python /scenarios/stub_bot.py --host "$bot_address" --port "$bot_port" \
+    --pbx "http://$second_address:$port" --secret "$bot_secret" \
+    --report support --destinations --listen-secs 3 --linger-secs 1 --calls 1)"
+  phone_containers+=("$container")
+  local up=""
+  for _ in $(seq 40); do
+    [ "$(docker logs "$container" 2>&1 | grep -c "is listening on" || true)" -ge 1 ] && up=1 && break
+    sleep 0.25
+  done
+  [ -n "$up" ] || fail "the stub bot of $label did not start listening"
+  sipp -sf /scenarios/invite_voice_bot_uac.xml -i "$first_address" -p "$sipp_port" -mi "$first_address" \
+    -mp "$((sipp_port + 1000))" -s +15550112 -cid_str "$cid" -m 1 -timeout 60s \
+    -timeout_error "$first_address:5060" >"$work/sipp-$label.log" 2>&1 || {
+    tail -n 40 "$work/sipp-$label.log" >&2
+    docker logs "$container" 2>&1 | tail -n 20 >&2
+    fail "the call to the spoken menu of $label did not complete"
+  }
+  timeout 30 docker wait "$container" >/dev/null 2>&1 || true
+  seen="$(docker logs "$container" 2>&1 | sed -n 's/^served: //p' | tail -n 1)"
+  [ -n "$seen" ] || fail "the stub bot of $label said nothing about the call it served"
+  printf '%s' "$seen"
+}
+# The held call: the second node runs its flow and rings 202 on its own registration, so the first node, where
+# the bot's session is, knows of it only through the cluster fan-out.
+held_phone="$(sipp_detached -sf /scenarios/phone_answers_ended_uas.xml \
+  -i "$second_address" -p 5081 -mi "$second_address" -mp 6081 -m 1 -timeout 120s)"
+held_call="cluster-v2-held-$(date +%s%N)@example.invalid"
+held_caller="$(sipp_detached -sf /scenarios/invite_ring_answered_held_uac.xml \
+  -i "$second_address" -p 5089 -mi "$second_address" -mp 6089 \
+  -s +15550114 -cid_str "$held_call" -m 1 -timeout 100s -timeout_error "$second_address:5060")"
+listed=""
+for _ in $(seq 80); do
+  listed="$(request "$first_address" office.test "$office_cookies" GET /calls/live |
+    jq -c --arg id "$held_call" --arg node "$second_node" \
+      'first(.calls[] | select(.id == $id and .node == $node and .connected_to == "202")) // empty')"
+  [ -n "$listed" ] && break
+  sleep 0.5
+done
+[ -n "$listed" ] || {
+  docker logs "$held_caller" 2>&1 | tail -n 30 >&2 || true
+  fail "the second node's call to 202 was not listed as connected"
+}
+seen="$(bot_reads_destinations v2-busy 5095)"
+jq -e '.destinations_status == 200 and .destinations.partial == false
+  and .destinations.destinations == [{name: "desk", kind: "extension", state: "busy"}]' <<<"$seen" >/dev/null ||
+  fail "202 is on a call the second node carries, and the bot on the first node read: $seen"
+request "$first_address" office.test "$office_cookies" POST \
+  "/calls/live/$(jq -rn --arg value "$held_call" '$value | @uri')/hang-up" >/dev/null ||
+  fail "the second node's held call was not ended through the first node"
+[ "$(timeout 60 docker wait "$held_caller" 2>/dev/null || echo "did not finish")" = 0 ] ||
+  fail "the held caller on the second node was not sent a BYE"
+phone_passed "$held_phone" "202 is sent a BYE when its call on the second node is ended"
+# The positive control: the same read once the call is over is available, so busy was the call and not a
+# destination that always reads so.
+for _ in $(seq 20); do
+  request "$first_address" office.test "$office_cookies" GET /calls/live |
+    jq -e --arg id "$held_call" '[.calls[] | select(.id == $id)] | length == 0' >/dev/null && break
+  sleep 0.5
+done
+seen="$(bot_reads_destinations v2-free 5097)"
+jq -e '.destinations_status == 200
+  and .destinations.destinations == [{name: "desk", kind: "extension", state: "available"}]' <<<"$seen" >/dev/null ||
+  fail "202 is on no call, and the bot on the first node read: $seen"
+step "a bot reads an extension on the other node's call as busy, and free after it: passed"
 
 # ── T1: a siphon-sip killed outright clears the trunk binding it left, when it restarts ──────────────────
 
