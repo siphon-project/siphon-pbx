@@ -406,6 +406,39 @@ describe("the call log", () => {
     expect(legOutcome("other")).toBe("ended");
   });
 
+  it("shows no inbound leg for a call this PBX placed, and no Call-ID twice", () => {
+    const placedLeg = (sipCallId: string, extension: string | null): CallLeg => ({
+      leg_id: `leg-${sipCallId}`,
+      kind: "branch",
+      sip_call_id: sipCallId,
+      target: "sip:+15550177@carrier.test",
+      aor: null,
+      extension_number: extension,
+      outcome: "answered",
+      code: 200,
+      reason: null,
+      started_at: "2026-09-16T15:27:01Z",
+      ended_at: "2026-09-16T15:27:09Z",
+    });
+    // The call's own Call-ID is the leg the PBX placed, which the record also lists as that leg; the leg the
+    // owning node placed to the carrier is a second Call-ID.
+    const placed = record({
+      origin: "api",
+      sip_call_id: "b2b-hop@192.0.2.10",
+      legs: [placedLeg("b2b-hop@192.0.2.10", null), placedLeg("carrier-leg@192.0.2.11", null)],
+    });
+    const legs = callLegs(placed);
+    expect(legs.map((leg) => leg.direction)).toEqual(["outbound", "outbound"]);
+    expect(legs.map((leg) => leg.sip_call_id)).toEqual(["b2b-hop@192.0.2.10", "carrier-leg@192.0.2.11"]);
+    expect(legs.map((leg) => leg.number)).toEqual([1, 2]);
+    // The positive control: the same legs on a call that arrived over SIP keep the inbound leg first.
+    const rungIn = callLegs(record({ origin: "sip", sip_call_id: "caller@192.0.2.10", legs: placed.legs }));
+    expect(rungIn.map((leg) => leg.direction)).toEqual(["inbound", "outbound", "outbound"]);
+    expect(rungIn[0]?.sip_call_id).toBe("caller@192.0.2.10");
+    // A recording session another PBX sent also arrived: its own Call-ID is the leg.
+    expect(callLegs(record({ origin: "siprec", legs: [] }))).toHaveLength(1);
+  });
+
   it("shows only the leg it arrived on for a call that placed none", () => {
     // Every call that rang nobody, and every call recorded before legs were kept.
     expect(callLegs(record({ legs: [] }))).toHaveLength(1);
