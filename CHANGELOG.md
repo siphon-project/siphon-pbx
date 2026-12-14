@@ -20,6 +20,17 @@ All notable changes to siphon-pbx are documented here. The format follows
 ### Fixed
 
 - **The "acting as" banner no longer lands in the flow editor's block palette.** It was a bare child of the editor grid and got auto-placed into the 220px palette cell; it now has its own full-width row under the editor head (the grace banner too), so the text, countdown and Leave stay on one line and the palette stays whole.
+- **The SIP capture of a call placed through the API is complete for its organisation, and the call detail no longer
+  invents an inbound leg.** A placed call's own Call-ID is the leg this PBX placed, and the carrier leg a trunk's
+  owning node places for it (`outbound_via_owner`) has a Call-ID of its own; neither was claimed for the
+  organisation, so the organisation read two packets of the call and the carrier exchange showed as no
+  organisation's. The originate driver now claims each leg it places as it is created (a claim reaches back only a
+  minute), and the owning node claims the carrier leg of a hop call out for the organisation the hop names. The
+  call detail of a call placed by this PBX (`origin` `api`) lists the legs it placed and no inbound leg, so no
+  Call-ID appears twice. The node that rings a phone for another node's call claims that leg too, for the
+  organisation that has the domain of the address rung (read on that node, so the hop header is unchanged and
+  a node of an older release still accepts it); an address in no organisation's domain is rung as before and
+  not claimed.
 - **A queue with callers on both nodes of a cluster no longer rings one agent twice, keeps ringing an agent who is
   on a call on the other node, or skips the agent's wrap-up.** Each node runs its own queue engine for a queue and
   they shared nothing, so both offered the same free agent (the phone got two INVITEs), an agent talking to a

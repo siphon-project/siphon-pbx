@@ -435,6 +435,16 @@ struct FakeHistory {
     records: Mutex<Vec<(CallRecord, Origination)>>,
     transfers: Mutex<Vec<AuditedTransfer>>,
     originates: Mutex<Vec<AuditedOriginate>>,
+    claims: Mutex<Vec<(TenantId, String)>>,
+}
+
+impl FakeHistory {
+    fn claimed(&self) -> Vec<(TenantId, String)> {
+        self.claims
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
 }
 
 impl CallHistory for FakeHistory {
@@ -537,10 +547,14 @@ impl CallHistory for FakeHistory {
 
     fn claim<'a>(
         &'a self,
-        _tenant: &'a TenantId,
-        _sip_call_id: &'a str,
+        tenant: &'a TenantId,
+        sip_call_id: &'a str,
         _at: jiff::Timestamp,
     ) -> crate::history::ClaimFuture<'a> {
+        self.claims
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((tenant.clone(), sip_call_id.to_owned()));
         Box::pin(async { Ok(true) })
     }
 }
@@ -1144,6 +1158,113 @@ async fn a_placed_call_through_a_trunk_another_node_registers_leaves_via_that_no
             .iter()
             .any(|(name, _)| name == siphon_pbx_core::cluster_hop::HEADER)
     );
+}
+
+/// A placed call has no inbound leg to claim by the caller's Call-ID, but the leg it places is the
+/// organisation's own traffic and is claimed as it is created: a claim reaches back only a minute, so a late
+/// claim would leave the call's capture showing as no organisation's.
+#[tokio::test]
+async fn a_placed_call_claims_the_leg_it_places_for_its_organisation() {
+    let harness = harness(
+        FakeResolver::new(Some(outbound(&[FIRST_TRUNK]))),
+        vec![Script::Placed {
+            first: vec![answered()],
+            on_hangup: vec![ended("bye", None)],
+            on_dial_out: Vec::new(),
+            report: Some(VoiceReport::Finished),
+        }],
+    );
+    let (record, _) = harness.run(to_the_bot()).await;
+    let claimed = harness.history.claimed();
+    assert!(
+        claimed.contains(&(tenant(), record.sip_call_id.clone())),
+        "the placed leg {} is claimed for the organisation: {claimed:?}",
+        record.sip_call_id
+    );
+    // The positive control beside the negative: nothing is claimed for another organisation.
+    assert!(
+        claimed
+            .iter()
+            .all(|(claimed_for, _)| *claimed_for == tenant()),
+        "only the placing organisation claims: {claimed:?}"
+    );
+}
+
+/// A trunk that refuses is a leg that was placed all the same, and its capture is the organisation's.
+#[tokio::test]
+async fn every_leg_a_placed_call_tries_is_claimed_not_only_the_one_that_answers() {
+    let harness = harness(
+        FakeResolver::new(Some(outbound(&[FIRST_TRUNK, SECOND_TRUNK]))),
+        vec![
+            Script::Placed {
+                first: vec![ended("rejected", Some(503))],
+                on_hangup: Vec::new(),
+                on_dial_out: Vec::new(),
+                report: None,
+            },
+            Script::Placed {
+                first: vec![answered()],
+                on_hangup: vec![ended("bye", None)],
+                on_dial_out: Vec::new(),
+                report: Some(VoiceReport::Finished),
+            },
+        ],
+    );
+    harness.run(to_the_bot()).await;
+    let claimed = harness.history.claimed();
+    assert_eq!(
+        claimed.len(),
+        2,
+        "both placed legs are claimed, the refused one too: {claimed:?}"
+    );
+}
+
+/// The extension path: the phone is rung by a placed leg, and the number dialled onto it is a leg of its
+/// own; both are the organisation's.
+#[tokio::test]
+async fn the_legs_of_an_extension_first_call_are_claimed_as_they_appear() {
+    let harness = harness(
+        FakeResolver::new(Some(outbound(&[FIRST_TRUNK]))),
+        vec![Script::Placed {
+            first: vec![
+                branch("phone-1", "sip:201@192.0.2.20:5061", None),
+                branch(
+                    "phone-1",
+                    "sip:201@192.0.2.20:5061",
+                    Some(LegOutcome::Answered),
+                ),
+                answered(),
+            ],
+            on_hangup: vec![ended("bye", None)],
+            on_dial_out: vec![
+                branch("carrier-1", "sip:+15550100@first.carrier.test:5060", None),
+                branch(
+                    "carrier-1",
+                    "sip:+15550100@first.carrier.test:5060",
+                    Some(LegOutcome::Answered),
+                ),
+                Heard::Ended {
+                    reason: "bye".to_owned(),
+                    code: None,
+                    initiator: Some(crate::actor::HangupParty::Callee),
+                },
+            ],
+            report: None,
+        }],
+    );
+    harness.run(from_extension()).await;
+    let claimed: Vec<String> = harness
+        .history
+        .claimed()
+        .into_iter()
+        .map(|(_, call_id)| call_id)
+        .collect();
+    for expected in ["phone-1@siphon", "carrier-1@siphon"] {
+        assert!(
+            claimed.iter().any(|call_id| call_id == expected),
+            "{expected} is claimed: {claimed:?}"
+        );
+    }
 }
 
 #[tokio::test]

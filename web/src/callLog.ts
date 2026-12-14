@@ -257,11 +257,15 @@ export interface Leg {
  *
  * The caller's leg is the call's own Call-ID; each leg the call placed is its own SIP dialog under a
  * Call-ID siphon-sip generated, which is the only way back to that leg's captured traffic.
+ *
+ * A call this PBX placed (`origin` `api`) arrived on nothing: its own Call-ID is the first leg it placed,
+ * which the record lists with the others, so no inbound leg is shown and no Call-ID appears twice.
  */
 export function callLegs(call: CallRecord): Leg[] {
-  const legs: Leg[] = [
-    { number: 1, direction: "inbound", sip_call_id: call.sip_call_id, who: null, outcome: null, code: null },
-  ];
+  const legs: Leg[] =
+    call.origin === "api"
+      ? []
+      : [{ number: 1, direction: "inbound", sip_call_id: call.sip_call_id, who: null, outcome: null, code: null }];
   for (const leg of call.legs) {
     legs.push({
       number: legs.length + 1,
