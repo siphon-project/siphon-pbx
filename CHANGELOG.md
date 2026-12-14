@@ -17,6 +17,14 @@ All notable changes to siphon-pbx are documented here. The format follows
   has expired; the same row holds an agent for the queue's wrap-up across nodes. If a node cannot be asked, the
   offer goes ahead and the claim is the guard. **First come, first served order and announced positions still
   hold per node only**, and wait for the queue ownership fix in 1.0.15 (#560). Dynamic queue login is unchanged.
+- **A node that stopped answering no longer slows every queue offer by 3 seconds.** The cluster-wide busy check
+  before an offer waits up to 3 seconds for each other node, and while a node was still a live member but not
+  answering, every offer and every retry of every waiting caller paid that. A node that failed to answer (timeout,
+  connection error, refusal, unreadable answer) is now left unasked by the queues for 15 seconds, still named as
+  unreachable, and asked again the moment the window passes; one that answers is never skipped. The offer claim
+  remains the guard against ringing an agent twice. The live calls list still asks every node.
+- **Upgrading to 1.0.14 adds migration 0155** (`queue_agent_claims`, expanding): it runs when siphon-pbx starts, and
+  needs nothing done beforehand.
 
 ## [1.0.13] - 2026-12-11
 

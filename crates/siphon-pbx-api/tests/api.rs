@@ -36218,6 +36218,159 @@ async fn the_live_list_says_where_each_calls_translation_stands_and_whether_ther
     test.finish().await.expect("cleanup");
 }
 
+/// A node's cluster port that counts every connection made to it and either never answers or answers every list
+/// with no calls. Returns its port and the count.
+async fn a_counting_peer(answers: bool) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    let counted = Arc::clone(&attempts);
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let _ = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if answers {
+                let mut buffer = [0u8; 4096];
+                let _ = stream.read(&mut buffer).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n[]",
+                    )
+                    .await;
+            } else {
+                held.push(stream);
+            }
+        }
+    });
+    (port, attempts)
+}
+
+/// A busy view on node A of a two-node cluster whose other node, B, is `peer_port`, reading time from `seconds`.
+async fn a_busy_view_towards(
+    test: &TestDatabase,
+    office: &App,
+    peer_port: u16,
+    seconds: &Arc<std::sync::atomic::AtomicU64>,
+) -> siphon_pbx_api::ClusterBusyView {
+    let node_a = office.as_a_node("node-a", peer_port, CLUSTER_NETWORK);
+    a_live_member(test, "node-a", "127.0.0.1").await;
+    a_live_member(test, "node-b", "127.0.0.1").await;
+    let seconds = Arc::clone(seconds);
+    siphon_pbx_api::ClusterBusyView::with_clock(
+        node_a.state.clone(),
+        Arc::new(siphon_pbx_core::offer_claims::DatabaseOfferClaims::new(
+            test.database.clone(),
+            node_a.state.node.clone(),
+        )),
+        Arc::new(move || {
+            std::time::Duration::from_secs(seconds.load(std::sync::atomic::Ordering::SeqCst))
+        }),
+    )
+}
+
+#[tokio::test]
+async fn a_node_that_does_not_answer_is_asked_once_and_not_again_inside_the_window() {
+    use siphon_pbx_core::cluster_busy::ClusterBusy;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, office) = onboard(&test).await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let (port, attempts) = a_counting_peer(false).await;
+    let seconds = Arc::new(AtomicU64::new(1000));
+    let view = a_busy_view_towards(&test, &office, port, &seconds).await;
+    let extensions = vec!["201".to_owned()];
+
+    // The first lookup waits out the deadline on the dead node and names it.
+    let started = std::time::Instant::now();
+    let first = view.busy(&tenant, &extensions).await;
+    assert_eq!(first.unreachable, vec!["node-b".to_owned()]);
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert!(started.elapsed() >= std::time::Duration::from_secs(3));
+
+    // Every lookup after it, inside the window, goes straight to what this node has, and still names it.
+    let started = std::time::Instant::now();
+    for _ in 0..5 {
+        let again = view.busy(&tenant, &extensions).await;
+        assert_eq!(again.unreachable, vec!["node-b".to_owned()]);
+    }
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "the dead node was asked again inside the window"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+
+    // Positive control: once the window is over it is asked again.
+    seconds.store(1015, Ordering::SeqCst);
+    let after = view.busy(&tenant, &extensions).await;
+    assert_eq!(after.unreachable, vec!["node-b".to_owned()]);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_node_that_answers_is_asked_on_every_lookup() {
+    use siphon_pbx_core::cluster_busy::ClusterBusy;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, office) = onboard(&test).await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let (port, attempts) = a_counting_peer(true).await;
+    let seconds = Arc::new(AtomicU64::new(1000));
+    let view = a_busy_view_towards(&test, &office, port, &seconds).await;
+    let extensions = vec!["201".to_owned()];
+    for _ in 0..4 {
+        let report = view.busy(&tenant, &extensions).await;
+        assert!(report.unreachable.is_empty(), "{:?}", report.unreachable);
+    }
+    assert_eq!(attempts.load(Ordering::SeqCst), 4);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_claim_still_refuses_a_second_offer_while_a_dead_node_is_skipped() {
+    use siphon_pbx_core::cluster_busy::ClusterBusy;
+    use siphon_pbx_core::offer_claims::{DatabaseOfferClaims, OfferClaims};
+    use std::sync::atomic::AtomicU64;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, office) = onboard(&test).await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let (port, attempts) = a_counting_peer(false).await;
+    let seconds = Arc::new(AtomicU64::new(1000));
+    let view = a_busy_view_towards(&test, &office, port, &seconds).await;
+    let extensions = vec!["201".to_owned()];
+    let ttl = std::time::Duration::from_secs(30);
+    let node_a = DatabaseOfferClaims::new(
+        test.database.clone(),
+        siphon_pbx_core::instances::NodeId::parse("node-a").expect("a node id"),
+    );
+    let node_b = DatabaseOfferClaims::new(
+        test.database.clone(),
+        siphon_pbx_core::instances::NodeId::parse("node-b").expect("a node id"),
+    );
+
+    // The dead node is remembered by the first lookup; the second skips it.
+    let _ = view.busy(&tenant, &extensions).await;
+    let skipped = view.busy(&tenant, &extensions).await;
+    assert_eq!(skipped.unreachable, vec!["node-b".to_owned()]);
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Both offers pass the busy check, and only one of them gets the agent.
+    assert!(skipped.busy.is_empty());
+    assert!(node_a.claim(&tenant, "201", ttl).await.expect("claim"));
+    assert!(
+        !node_b.claim(&tenant, "201", ttl).await.expect("claim"),
+        "a second node was given an agent the first holds"
+    );
+    // Positive control: the same agent is free to the node once the holder lets go.
+    node_a.release(&tenant, "201").await.expect("release");
+    assert!(node_b.claim(&tenant, "201", ttl).await.expect("claim"));
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn two_nodes_list_each_others_calls_and_a_hang_up_reaches_the_node_that_owns_the_call() {
     use siphon_pbx_core::live_call_registry::{EndReply, LiveCallRegistry};
