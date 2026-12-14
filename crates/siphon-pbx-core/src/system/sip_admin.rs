@@ -280,6 +280,8 @@ enum AdminRequest {
     /// most of them away, which is how a warning scrolls off a page of `info`.
     Logs {
         level: Option<String>,
+        /// siphon-sip's page cursor: only records with a `seq` below this. Absent is the newest page.
+        before: Option<u64>,
     },
     Registrations,
     /// The address of record as siphon-sip printed it in the registration list.
@@ -338,13 +340,16 @@ impl AdminRequest {
             // more than this. A level the operator did not choose is left off rather than sent as a word
             // siphon-sip might not recognise — it rounds an unknown one up to every level, which is the
             // safe direction but not one to rely on.
-            Self::Logs { level } => match level {
-                Some(level) => format!(
-                    "/admin/logs?limit={MAX_LOG_RECORDS}&level={}",
-                    query_value(level)
-                ),
-                None => format!("/admin/logs?limit={MAX_LOG_RECORDS}"),
-            },
+            Self::Logs { level, before } => {
+                let mut path = format!("/admin/logs?limit={MAX_LOG_RECORDS}");
+                if let Some(level) = level {
+                    path.push_str(&format!("&level={}", query_value(level)));
+                }
+                if let Some(before) = before {
+                    path.push_str(&format!("&before={before}"));
+                }
+                path
+            }
             Self::Registrations => "/admin/registrations".to_owned(),
             Self::DropRegistration(aor) => {
                 format!("/admin/registrations/{}", path_segment(aor))
@@ -551,6 +556,12 @@ pub struct Branch {
 /// `fields` is a list of two-element lists rather than an object, so duplicate field names survive.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LogRecord {
+    /// Position in siphon-sip's log, increasing by one per record captured and restarting at 0 with the
+    /// process: the cursor siphon-sip pages backwards by (`before`). It offers no forward cursor, so
+    /// following is a re-read of the newest page that drops what a reader already has by this number.
+    /// Zero from a siphon-sip too old to number its records.
+    #[serde(default)]
+    pub seq: u64,
     /// Milliseconds since the epoch.
     pub timestamp_ms: u64,
     /// `ERROR` or `WARN` from the ring; the stream also carries `INFO` and below.
@@ -936,9 +947,17 @@ impl SipAdmin {
     /// `level` is the lowest severity to return; `None` is every level siphon-sip retained. It is passed to
     /// siphon-sip rather than applied here, so the bounded page is the newest matching records rather than
     /// the newest records that then mostly get discarded.
-    pub async fn retained_log(&self, level: Option<&str>) -> Result<RetainedLog, SipAdminError> {
+    ///
+    /// `before` is siphon-sip's own page cursor: the `seq` of the oldest record already read, so the page is
+    /// the newest matching records below it. `None` is the newest page.
+    pub async fn retained_log(
+        &self,
+        level: Option<&str>,
+        before: Option<u64>,
+    ) -> Result<RetainedLog, SipAdminError> {
         let request = AdminRequest::Logs {
             level: level.map(str::to_owned),
+            before,
         };
         let response = self.send(request.clone()).await?;
         // 404 here is the log tail being off, which is a configuration this siphon-pbx did not render —
@@ -1791,7 +1810,7 @@ mod tests {
         // most of them, which is how a warning scrolls off a page of `info`.
         let body = r#"{"retained":3,"retained_level":"INFO","returned":0,"truncated":false,"streams":0,"records":[]}"#;
         let (client, request) = stub_siphon_sip("200 OK", body).await;
-        client.retained_log(None).await.expect("a page");
+        client.retained_log(None, None).await.expect("a page");
         let seen = request.await.expect("the request the stub read");
         assert!(
             seen.starts_with(&format!(
@@ -1801,7 +1820,10 @@ mod tests {
         );
 
         let (client, request) = stub_siphon_sip("200 OK", body).await;
-        client.retained_log(Some("warn")).await.expect("a page");
+        client
+            .retained_log(Some("warn"), None)
+            .await
+            .expect("a page");
         let seen = request.await.expect("the request the stub read");
         assert!(
             seen.starts_with(&format!(
@@ -1814,11 +1836,38 @@ mod tests {
         // encoding is what stops a value from adding a parameter nobody asked for if one ever could.
         let (client, request) = stub_siphon_sip("200 OK", body).await;
         client
-            .retained_log(Some("warn&limit=99999"))
+            .retained_log(Some("warn&limit=99999"), None)
             .await
             .expect("a page");
         let seen = request.await.expect("the request the stub read");
         assert!(seen.contains("&level=warn%26limit%3D99999 "), "{seen}");
+    }
+
+    #[tokio::test]
+    async fn a_log_read_below_a_cursor_sends_siphon_sips_own_before_and_reads_each_records_seq() {
+        // siphon-sip pages backwards by `before=<seq>` and has no forward cursor, so these are the only
+        // two things this client may send for position; anything else would be a parameter it ignores.
+        let body = r#"{"retained":3,"retained_level":"INFO","returned":2,"truncated":true,"streams":0,"records":[{"seq":41,"timestamp_ms":1759000000000,"level":"WARN","target":"siphon::b2bua","message":"a"},{"seq":42,"timestamp_ms":1759000000001,"level":"WARN","target":"siphon::b2bua","message":"b"}]}"#;
+        let (client, request) = stub_siphon_sip("200 OK", body).await;
+        let page = client
+            .retained_log(Some("warn"), Some(57))
+            .await
+            .expect("a page");
+        let seen = request.await.expect("the request the stub read");
+        assert!(
+            seen.starts_with(&format!(
+                "GET /admin/logs?limit={MAX_LOG_RECORDS}&level=warn&before=57 HTTP/1.1\r\n"
+            )),
+            "{seen}"
+        );
+        assert_eq!(
+            page.records
+                .iter()
+                .map(|record| record.seq)
+                .collect::<Vec<_>>(),
+            vec![41, 42]
+        );
+        assert!(page.truncated);
     }
 
     #[tokio::test]
@@ -1831,7 +1880,10 @@ mod tests {
             r#"{"retained":812,"retained_level":"INFO","returned":0,"truncated":true,"streams":2,"records":[]}"#,
         )
         .await;
-        let page = client.retained_log(Some("warn")).await.expect("a page");
+        let page = client
+            .retained_log(Some("warn"), None)
+            .await
+            .expect("a page");
         assert_eq!(page.retained_level, "INFO");
         assert_eq!(page.retained, 812);
         assert_eq!(page.streams, 2);
@@ -1847,7 +1899,7 @@ mod tests {
             r#"{"retained":0,"retained_level":"WARN","returned":0,"truncated":false,"streams":0,"records":[]}"#,
         )
         .await;
-        let page = client.retained_log(None).await.expect("a page");
+        let page = client.retained_log(None, None).await.expect("a page");
         assert_eq!(page.retained_level, "WARN");
         assert!(!page.truncated);
 
@@ -1855,7 +1907,7 @@ mod tests {
         // because siphon-sip builds this with `json!` and a field it stopped sending must not make the page
         // unreadable.
         let (client, _) = stub_siphon_sip("200 OK", r#"{"records":[]}"#).await;
-        let page = client.retained_log(None).await.expect("a page");
+        let page = client.retained_log(None, None).await.expect("a page");
         assert_eq!(page.retained_level, "WARN");
     }
 
@@ -1921,6 +1973,7 @@ mod tests {
     #[test]
     fn a_log_records_text_is_bounded_before_anything_downstream_sees_it() {
         let record = LogRecord {
+            seq: 1,
             timestamp_ms: 1,
             level: "WARN".to_owned(),
             target: "siphon::transport".to_owned(),
@@ -1950,6 +2003,7 @@ mod tests {
         // Nothing under the limits is touched, so the bound is what cut the record above and not the
         // clamp running on everything.
         let short = LogRecord {
+            seq: 2,
             timestamp_ms: 2,
             level: "ERROR".to_owned(),
             target: "siphon::b2bua".to_owned(),
@@ -2051,6 +2105,7 @@ mod tests {
         let records: Vec<serde_json::Value> = (0..count)
             .map(|index| {
                 serde_json::json!({
+                    "seq": index,
                     "timestamp_ms": 1_759_000_000_000u64 + index as u64,
                     "level": "WARN",
                     "target": "siphon::transport",
@@ -2077,7 +2132,7 @@ mod tests {
         // is the ceiling being applied again to what actually arrived, which is what stops a retain ring
         // several times larger than the page from reaching an operator's browser whole.
         let (client, _) = stub_siphon_sip("200 OK", logs_body_of(MAX_LOG_RECORDS + 20)).await;
-        let page = client.retained_log(None).await.expect("a page");
+        let page = client.retained_log(None, None).await.expect("a page");
         assert_eq!(page.records.len(), MAX_LOG_RECORDS);
         // The newest survived and the oldest went.
         assert_eq!(
@@ -2095,7 +2150,7 @@ mod tests {
         // And a page that fits is handed on whole and NOT marked cut, or "it truncates" would pass for a
         // client that always did.
         let (client, _) = stub_siphon_sip("200 OK", logs_body_of(3)).await;
-        let page = client.retained_log(None).await.expect("a page");
+        let page = client.retained_log(None, None).await.expect("a page");
         assert_eq!(page.records.len(), 3);
         assert!(!page.truncated);
         assert_eq!(

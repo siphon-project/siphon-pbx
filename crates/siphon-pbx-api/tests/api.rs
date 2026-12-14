@@ -156,6 +156,9 @@ impl App {
             media_engine: None,
             prometheus: None,
             log_ring: Arc::default(),
+            operator_dead_peers: Arc::new(siphon_pbx_api::DeadPeers::new(
+                siphon_pbx_api::monotonic_clock(),
+            )),
             // No S-CSCF: an IMS subscription is refused unless a test trusts one.
             isc_sources: Arc::from(Vec::new()),
             // No control plane, so no call can be placed: the tests that place one build it with
@@ -20216,7 +20219,9 @@ async fn every_panel_says_a_component_is_not_configured_rather_than_reporting_ze
     assert!(!media.body["shown"].as_array().expect("shown").is_empty());
 
     let log = operator.get("/api/v1/operator/system/sip/log").await;
-    assert_eq!(log.body["records"]["configured"], json!(false));
+    // No siphon-sip here, so the one node there is says it has none configured and there are no lines.
+    assert_eq!(log.body["nodes"][0]["reading"]["configured"], json!(false));
+    assert_eq!(log.body["records"], json!([]));
     // The honest description of siphon-sip's log travels with it, so no view has to invent one.
     let note = log.body["note"].as_str().expect("a note");
     assert!(note.contains("warnings"), "{note}");
@@ -20235,7 +20240,10 @@ async fn every_panel_says_a_component_is_not_configured_rather_than_reporting_ze
         .get("/api/v1/operator/system/sip/log?level=warn")
         .await;
     assert_eq!(filtered.status, StatusCode::OK, "{}", filtered.body);
-    assert_eq!(filtered.body["records"]["configured"], json!(false));
+    assert_eq!(
+        filtered.body["nodes"][0]["reading"]["configured"],
+        json!(false)
+    );
 
     let series = operator
         .get("/api/v1/operator/system/series/calls_started?hours=1")
@@ -20529,10 +20537,19 @@ async fn siphon_pbxs_own_log_is_read_from_the_ring_and_filtered_by_level_on_the_
     assert_eq!(all.status, StatusCode::OK, "{}", all.body);
     assert_eq!(all.body["records"].as_array().expect("records").len(), 3);
     assert_eq!(
-        all.body["capacity"],
+        all.body["nodes"][0]["reading"]["value"]["capacity"],
         json!(siphon_pbx_core::system::logs::CAPACITY)
     );
-    assert_eq!(all.body["dropped"], json!(0));
+    assert_eq!(
+        all.body["nodes"][0]["reading"]["value"]["dropped"],
+        json!(0)
+    );
+    // A node on its own is labelled with its own id, as a cluster's lines are.
+    assert_eq!(
+        all.body["records"][0]["node"],
+        json!(operator.state.node.as_str())
+    );
+    assert_eq!(all.body["unreachable"], json!([]));
 
     let warnings = operator
         .get("/api/v1/operator/system/pbx/log?level=warn")
@@ -20557,6 +20574,425 @@ async fn siphon_pbxs_own_log_is_read_from_the_ring_and_filtered_by_level_on_the_
             .expect("records")
             .len(),
         3
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// A line in `app`'s own log ring.
+fn log_a_line(app: &App, level: &str, message: &str, timestamp_ms: u64) {
+    app.state
+        .log_ring
+        .push(siphon_pbx_core::system::logs::Incoming {
+            timestamp_ms,
+            level: level.to_owned(),
+            target: "siphon_pbx_api::tests".to_owned(),
+            message: message.to_owned(),
+            call_id: None,
+            fields: Vec::new(),
+        });
+}
+
+/// The messages of a log response, oldest first, each with its node.
+fn lines_of(reply: &Reply) -> Vec<(String, String)> {
+    reply.body["records"]
+        .as_array()
+        .expect("records")
+        .iter()
+        .map(|record| {
+            (
+                record["node"].as_str().expect("node").to_owned(),
+                record["message"].as_str().expect("message").to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// `app` with `ring` as its siphon-pbx log. The router is built from the state, so it is rebuilt with it.
+fn with_log_ring(app: App, ring: Arc<siphon_pbx_core::system::logs::LogRing>) -> App {
+    let mut state = app.state.clone();
+    state.log_ring = ring;
+    App {
+        router: router(state.clone()),
+        state,
+        host: app.host,
+        cookie: app.cookie,
+    }
+}
+
+/// Two nodes on one database: the operator's session at node A, and node B serving its cluster routes on a
+/// loopback port with a log ring of its own. `b_ring` is B's ring.
+async fn two_nodes_with_logs(
+    test: &TestDatabase,
+    operator: &App,
+    b_ring: Arc<siphon_pbx_core::system::logs::LogRing>,
+) -> (App, App) {
+    let node_b = with_log_ring(operator.as_a_node("node-b", 0, CLUSTER_NETWORK), b_ring);
+    let port = listening(siphon_pbx_api::cluster_router(node_b.state.clone())).await;
+    let node_a = with_log_ring(
+        operator.as_a_node("node-a", port, CLUSTER_NETWORK),
+        Arc::new(siphon_pbx_core::system::logs::LogRing::starting_at(
+            1_759_000_000_000,
+        )),
+    );
+    a_live_member(test, "node-a", "127.0.0.1").await;
+    a_live_member(test, "node-b", "127.0.0.1").await;
+    (node_a, node_b)
+}
+
+#[tokio::test]
+async fn the_pbx_log_is_every_nodes_lines_merged_by_time_each_labelled_with_its_node() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, _office) = onboard(&test).await;
+    let b_ring = Arc::new(siphon_pbx_core::system::logs::LogRing::starting_at(
+        1_759_000_050_000,
+    ));
+    let (mut node_a, node_b) = two_nodes_with_logs(&test, &operator, b_ring).await;
+    log_a_line(&node_a, "INFO", "a first", 1_759_000_000_100);
+    log_a_line(&node_b, "WARN", "b second", 1_759_000_000_200);
+    log_a_line(&node_a, "ERROR", "a third", 1_759_000_000_300);
+    log_a_line(&node_b, "INFO", "b fourth", 1_759_000_000_400);
+
+    let merged = node_a.get("/api/v1/operator/system/pbx/log").await;
+    assert_eq!(merged.status, StatusCode::OK, "{}", merged.body);
+    let node = |text: &str, message: &str| (text.to_owned(), message.to_owned());
+    assert_eq!(
+        lines_of(&merged),
+        vec![
+            node("node-a", "a first"),
+            node("node-b", "b second"),
+            node("node-a", "a third"),
+            node("node-b", "b fourth"),
+        ]
+    );
+    assert_eq!(merged.body["unreachable"], json!([]));
+    let named: Vec<&str> = merged.body["nodes"]
+        .as_array()
+        .expect("nodes")
+        .iter()
+        .map(|node| node["node"].as_str().expect("node"))
+        .collect();
+    assert_eq!(named, vec!["node-a", "node-b"]);
+
+    // The same answer from the other node: the operator does not have to know which node served them.
+    let a_port = listening(siphon_pbx_api::cluster_router(node_a.state.clone())).await;
+    let mut node_b_browser = with_log_ring(
+        operator.as_a_node("node-b", a_port, CLUSTER_NETWORK),
+        Arc::clone(&node_b.state.log_ring),
+    );
+    let from_b = node_b_browser.get("/api/v1/operator/system/pbx/log").await;
+    assert_eq!(lines_of(&from_b), lines_of(&merged));
+
+    // The node filter narrows to one node, and the level is applied per node before merging.
+    let only_b = node_a
+        .get("/api/v1/operator/system/pbx/log?node=node-b")
+        .await;
+    assert_eq!(
+        lines_of(&only_b),
+        vec![node("node-b", "b second"), node("node-b", "b fourth")]
+    );
+    let warnings = node_a
+        .get("/api/v1/operator/system/pbx/log?level=warn")
+        .await;
+    assert_eq!(
+        lines_of(&warnings),
+        vec![node("node-b", "b second"), node("node-a", "a third")]
+    );
+    // A node that is not a member is said so rather than answered with an empty log.
+    let stranger = node_a
+        .get("/api/v1/operator/system/pbx/log?node=node-z")
+        .await;
+    assert_eq!(stranger.body["records"], json!([]));
+    assert_eq!(stranger.body["unreachable"][0]["node"], json!("node-z"));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn following_the_pbx_log_returns_only_what_each_node_logged_since_its_own_cursor() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, _office) = onboard(&test).await;
+    let b_ring = Arc::new(siphon_pbx_core::system::logs::LogRing::starting_at(
+        1_759_000_050_000,
+    ));
+    let (mut node_a, node_b) = two_nodes_with_logs(&test, &operator, b_ring).await;
+    log_a_line(&node_a, "INFO", "a old", 1_759_000_000_100);
+    log_a_line(&node_b, "INFO", "b old", 1_759_000_000_200);
+    let first = node_a.get("/api/v1/operator/system/pbx/log").await;
+    let cursor = first.body["newest"].as_str().expect("a cursor").to_owned();
+    assert!(
+        cursor.contains("node-a:1759000000000:0") && cursor.contains("node-b:1759000050000:0"),
+        "{cursor} {}",
+        first.body
+    );
+
+    // Nothing new: an empty answer and the cursor unchanged. The control for what follows.
+    let quiet = node_a
+        .get(&format!("/api/v1/operator/system/pbx/log?after={cursor}"))
+        .await;
+    assert_eq!(lines_of(&quiet), Vec::<(String, String)>::new());
+    assert_eq!(quiet.body["newest"], json!(cursor));
+
+    log_a_line(&node_b, "WARN", "b new", 1_759_000_000_500);
+    log_a_line(&node_a, "WARN", "a new", 1_759_000_000_600);
+    let followed = node_a
+        .get(&format!("/api/v1/operator/system/pbx/log?after={cursor}"))
+        .await;
+    assert_eq!(
+        lines_of(&followed),
+        vec![
+            ("node-b".to_owned(), "b new".to_owned()),
+            ("node-a".to_owned(), "a new".to_owned())
+        ]
+    );
+    let next = followed.body["newest"].as_str().expect("cursor");
+    assert!(
+        next.contains("node-a:1759000000000:1") && next.contains("node-b:1759000050000:1"),
+        "{next}"
+    );
+    let again = node_a
+        .get(&format!("/api/v1/operator/system/pbx/log?after={next}"))
+        .await;
+    assert_eq!(lines_of(&again), Vec::<(String, String)>::new());
+    assert_eq!(again.body["restarted"], json!([]));
+    // Both cursors at once, and one that is not a cursor, are refused.
+    for query in [
+        format!("before={cursor}&after={cursor}"),
+        "after=not-a-cursor".to_owned(),
+        "before=node-a:x:1".to_owned(),
+    ] {
+        let refused = node_a
+            .get(&format!("/api/v1/operator/system/pbx/log?{query}"))
+            .await;
+        assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY, "{query}");
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_node_that_restarted_since_the_cursor_is_started_over_and_said_so() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, _office) = onboard(&test).await;
+    let before_restart = Arc::new(siphon_pbx_core::system::logs::LogRing::starting_at(
+        1_759_000_050_000,
+    ));
+    let (mut node_a, node_b) =
+        two_nodes_with_logs(&test, &operator, Arc::clone(&before_restart)).await;
+    for index in 0..3 {
+        log_a_line(
+            &node_b,
+            "INFO",
+            &format!("b before {index}"),
+            1_759_000_000_000 + index,
+        );
+    }
+    let first = node_a.get("/api/v1/operator/system/pbx/log").await;
+    let cursor = first.body["newest"].as_str().expect("cursor").to_owned();
+    assert!(cursor.contains("node-b:1759000050000:2"), "{cursor}");
+
+    // Node B restarts: a new ring, from seq 0 again, that has logged one line. Its seq (0) is below the
+    // cursor's (2), and its epoch differs. Read as "nothing new" until it overtook 2, that line would be lost.
+    let after_restart = Arc::new(siphon_pbx_core::system::logs::LogRing::starting_at(
+        1_759_000_090_000,
+    ));
+    let (mut node_a, node_b) = two_nodes_with_logs(&test, &operator, after_restart).await;
+    log_a_line(&node_b, "INFO", "b after restart", 1_759_000_095_000);
+    let followed = node_a
+        .get(&format!("/api/v1/operator/system/pbx/log?after={cursor}"))
+        .await;
+    assert_eq!(
+        lines_of(&followed),
+        vec![("node-b".to_owned(), "b after restart".to_owned())]
+    );
+    assert_eq!(followed.body["restarted"], json!(["node-b"]));
+    // The cursor it hands back is in the new run, so the next read is quiet and not "restarted" again.
+    let next = followed.body["newest"].as_str().expect("cursor").to_owned();
+    assert!(next.contains("node-b:1759000090000:0"), "{next}");
+    let quiet = node_a
+        .get(&format!("/api/v1/operator/system/pbx/log?after={next}"))
+        .await;
+    assert_eq!(lines_of(&quiet), Vec::<(String, String)>::new());
+    assert_eq!(quiet.body["restarted"], json!([]));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_node_that_does_not_answer_is_named_in_the_log_and_its_place_is_kept() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, _office) = onboard(&test).await;
+    let b_ring = Arc::new(siphon_pbx_core::system::logs::LogRing::starting_at(
+        1_759_000_050_000,
+    ));
+    let (mut node_a, node_b) = two_nodes_with_logs(&test, &operator, b_ring).await;
+    log_a_line(&node_a, "INFO", "a line", 1_759_000_000_100);
+    log_a_line(&node_b, "INFO", "b line", 1_759_000_000_200);
+    let reachable = node_a.get("/api/v1/operator/system/pbx/log").await;
+    assert_eq!(reachable.body["unreachable"], json!([]));
+    let cursor = reachable.body["newest"]
+        .as_str()
+        .expect("cursor")
+        .to_owned();
+
+    // Node B's cluster address now points at a port nothing listens on.
+    let nothing = {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        listener.local_addr().expect("address").port()
+    };
+    let mut cut_off = with_log_ring(
+        operator.as_a_node("node-a", nothing, CLUSTER_NETWORK),
+        Arc::clone(&node_a.state.log_ring),
+    );
+    let answered = cut_off.get("/api/v1/operator/system/pbx/log").await;
+    assert_eq!(answered.status, StatusCode::OK, "{}", answered.body);
+    // This node's own lines are there, B's are not, and the gap is said rather than left silent.
+    assert_eq!(
+        lines_of(&answered),
+        vec![("node-a".to_owned(), "a line".to_owned())]
+    );
+    assert_eq!(answered.body["unreachable"][0]["node"], json!("node-b"));
+    assert!(
+        answered.body["unreachable"][0]["reason"]
+            .as_str()
+            .is_some_and(|reason| !reason.is_empty()),
+        "{}",
+        answered.body
+    );
+    // Following keeps B's place, so what it logged meanwhile is read once it answers again.
+    let followed = cut_off
+        .get(&format!("/api/v1/operator/system/pbx/log?after={cursor}"))
+        .await;
+    assert!(
+        followed.body["newest"]
+            .as_str()
+            .is_some_and(|next| next.contains("node-b:1759000050000:0")),
+        "{}",
+        followed.body
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_cluster_request_for_the_log_that_is_not_a_nodes_is_not_found_and_reads_nothing() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, _office) = onboard(&test).await;
+    let node_a = operator.as_a_node("node-a", 0, CLUSTER_NETWORK);
+    log_a_line(&node_a, "INFO", "a line", 1_759_000_000_100);
+    a_live_member(&test, "node-a", "127.0.0.1").await;
+    a_live_member(&test, "node-b", "127.0.0.1").await;
+    let cluster = siphon_pbx_api::cluster_router(node_a.state.clone());
+    let key = siphon_pbx_core::cluster_request::RequestKey::derive(
+        node_a.state.master_key.as_deref().expect("a master key"),
+    );
+    let elsewhere = siphon_pbx_core::cluster_request::RequestKey::derive(&MasterKey::new([7; 32]));
+    let node = |text: &str| siphon_pbx_core::instances::NodeId::parse(text).expect("node id");
+    let now = jiff::Timestamp::now().as_second();
+    let target = "/cluster/operator/logs/pbx?level=info";
+    let get = |signature: Option<String>, target: &str| {
+        let mut builder = Request::builder().method("GET").uri(target);
+        if let Some(signature) = signature {
+            builder = builder.header(siphon_pbx_core::cluster_request::HEADER, signature);
+        }
+        connected(builder.body(Body::empty()).unwrap())
+    };
+    let signatures = [
+        None,
+        // Another key, so not a node of this cluster.
+        Some(
+            elsewhere
+                .sign(&node("node-b"), "GET", target, &[], now)
+                .expect("signed"),
+        ),
+        // A node's signature over a different request.
+        Some(
+            key.sign(
+                &node("node-b"),
+                "GET",
+                "/cluster/operator/logs/pbx",
+                &[],
+                now,
+            )
+            .expect("signed"),
+        ),
+        // This node's own name: not another member.
+        Some(
+            key.sign(&node("node-a"), "GET", target, &[], now)
+                .expect("signed"),
+        ),
+        // A name that is no live member.
+        Some(
+            key.sign(&node("node-z"), "GET", target, &[], now)
+                .expect("signed"),
+        ),
+    ];
+    for signature in signatures {
+        for route in ["pbx", "sip"] {
+            let target = target.replace("pbx", route);
+            let answered = cluster
+                .clone()
+                .oneshot(get(signature.clone(), &target))
+                .await
+                .expect("answered");
+            assert_eq!(answered.status(), StatusCode::NOT_FOUND, "{route}");
+        }
+    }
+    // The positive control: another live member's signature over exactly this request is answered, with
+    // the lines the refusals above did not give.
+    let genuine = key
+        .sign(&node("node-b"), "GET", target, &[], now)
+        .expect("signed");
+    let answered = cluster
+        .clone()
+        .oneshot(get(Some(genuine), target))
+        .await
+        .expect("answered");
+    assert_eq!(answered.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(answered.into_body(), 1 << 20)
+        .await
+        .expect("body");
+    let page: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(page["node"], json!("node-a"));
+    assert_eq!(page["records"][0]["message"], json!("a line"));
+    assert_eq!(page["records"][0]["seq"], json!(0));
+    test.finish().await.expect("cleanup");
+}
+
+/// The cluster log as the web app reads it, pinned to `web/src/api/cluster-log.fixture.json`: two nodes' lines
+/// merged, a third member that did not answer, and the cursors. The page's parsing is held to what the server
+/// really sends.
+#[tokio::test]
+async fn the_cluster_log_is_the_shape_the_web_app_reads() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, _office) = onboard(&test).await;
+    let b_ring = Arc::new(siphon_pbx_core::system::logs::LogRing::starting_at(
+        1_759_000_050_000,
+    ));
+    let (node_a, node_b) = two_nodes_with_logs(&test, &operator, b_ring).await;
+    // A third member whose registered address is outside the cluster network, so it is never sent anything
+    // and is reported: the notice the page shows.
+    a_live_member(&test, "node-c", "203.0.113.9").await;
+    log_a_line(&node_a, "INFO", "a registered a phone", 1_759_000_000_100);
+    log_a_line(
+        &node_b,
+        "WARN",
+        "b could not reach a carrier",
+        1_759_000_000_200,
+    );
+    let mut node_a = node_a;
+    let reply = node_a.get("/api/v1/operator/system/pbx/log").await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let expected = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&reply.body).expect("json")
+    );
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api/cluster-log.fixture.json");
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "web/src/api/cluster-log.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
     );
     test.finish().await.expect("cleanup");
 }

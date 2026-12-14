@@ -15,6 +15,8 @@ mod certificates;
 mod client_address;
 mod cluster_busy;
 mod cluster_calls;
+mod cluster_logs;
+mod cluster_operator;
 mod cluster_queues;
 mod enrolment_access;
 mod error;
@@ -54,6 +56,7 @@ use siphon_pbx_core::seal::MasterKey;
 
 pub use client_address::{ClientAddress, FORWARDED_FOR, client_address};
 pub use cluster_busy::ClusterBusyView;
+pub use cluster_calls::{Clock, DeadPeers, monotonic_clock};
 pub use error::ApiError;
 pub use metrics::{Metrics, router as metrics_router};
 pub use openapi::DOCUMENT as OPENAPI_DOCUMENT;
@@ -250,6 +253,10 @@ pub struct AppState {
     /// siphon-pbx's own log, in a bounded ring filled by a `tracing` layer. Always present: it is this
     /// process's own memory and needs nothing configured.
     pub log_ring: Arc<siphon_pbx_core::system::logs::LogRing>,
+    /// The nodes that failed to answer an operator page's question lately (the System logs and whatever else
+    /// asks the other nodes on the operator's behalf), so a page polled every few seconds does not wait out
+    /// a dead node's deadline each time. See `cluster_operator`.
+    pub operator_dead_peers: Arc<DeadPeers>,
     /// The networks the S-CSCFs send from (`isc.trusted_sources`), which is what a message-summary
     /// subscription handed over on ISC is trusted by. Empty means no S-CSCF, and every such subscription
     /// is refused.
@@ -296,6 +303,8 @@ pub struct AppState {
 fn cluster_calls_router() -> Router<AppState> {
     Router::new()
         .route("/cluster/queues/lines", get(cluster_queues::lines_here))
+        .route("/cluster/operator/logs/sip", get(cluster_logs::sip_here))
+        .route("/cluster/operator/logs/pbx", get(cluster_logs::pbx_here))
         .route("/cluster/calls/live", get(cluster_calls::list_here))
         .route("/cluster/calls/live/end", post(cluster_calls::end_here))
         .route(

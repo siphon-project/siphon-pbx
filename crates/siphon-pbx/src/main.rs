@@ -1558,6 +1558,9 @@ async fn serve(
         media_engine,
         prometheus,
         log_ring,
+        operator_dead_peers: Arc::new(siphon_pbx_api::DeadPeers::new(
+            siphon_pbx_api::monotonic_clock(),
+        )),
         isc_sources: config.isc.trusted_networks().into(),
         originate,
         teams: Arc::new(config.teams.clone()),

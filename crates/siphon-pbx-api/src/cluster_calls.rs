@@ -120,6 +120,32 @@ pub(crate) async fn ask(
     body: Vec<u8>,
     deadline: std::time::Duration,
 ) -> Result<https::Response, String> {
+    ask_up_to(
+        state,
+        peers,
+        node,
+        method,
+        target,
+        body,
+        deadline,
+        MAX_RESPONSE_BYTES,
+    )
+    .await
+}
+
+/// [`ask`], reading up to `max_response_bytes` of the answer for a caller whose answers are larger than a
+/// list of calls.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn ask_up_to(
+    state: &AppState,
+    peers: &Peers,
+    node: &NodeId,
+    method: &'static str,
+    target: &str,
+    body: Vec<u8>,
+    deadline: std::time::Duration,
+    max_response_bytes: usize,
+) -> Result<https::Response, String> {
     let forwarding = state
         .voice_forwarding
         .as_deref()
@@ -143,7 +169,7 @@ pub(crate) async fn ask(
         request,
         https::Limits {
             deadline,
-            max_response_bytes: MAX_RESPONSE_BYTES,
+            max_response_bytes,
         },
     )
     .await
@@ -179,9 +205,9 @@ pub fn monotonic_clock() -> Clock {
 /// The nodes that failed to answer a list lately, so a caller that asks on every offer does not wait out the
 /// deadline for the same dead node each time.
 ///
-/// A node is remembered for [`DEAD_PEER_WINDOW`] after it fails (timeout, connection error, a status other than
+/// A node is remembered for `DEAD_PEER_WINDOW` after it fails (timeout, connection error, a status other than
 /// 200, a body that cannot be read) and forgotten the moment it answers. The memory belongs to the caller, not
-/// to [`gather`]: the live-calls listing that people read keeps asking every node and naming the ones that do
+/// to `gather`: the live-calls listing that people read keeps asking every node and naming the ones that do
 /// not answer.
 pub struct DeadPeers {
     clock: Clock,
@@ -231,6 +257,106 @@ pub async fn gather(state: &AppState, tenant: &TenantId) -> Gathered {
     gather_remembering(state, tenant, None).await
 }
 
+/// One request to one peer: what [`ask_others`] sends it.
+pub(crate) struct PeerRequest {
+    /// `GET` or `POST`; the signature covers it.
+    pub method: &'static str,
+    /// Path and query, exactly as signed and sent.
+    pub target: String,
+    /// The JSON body, empty for a `GET`; the signature covers it too.
+    pub body: Vec<u8>,
+}
+
+impl PeerRequest {
+    pub(crate) fn get(target: String) -> Self {
+        Self {
+            method: "GET",
+            target,
+            body: Vec::new(),
+        }
+    }
+}
+
+/// What asking the other live members one request produced: each answer, decoded, under the node that gave
+/// it, and the members that gave none, each with why.
+pub(crate) struct FromOthers<T> {
+    pub answers: Vec<(NodeId, T)>,
+    pub unreachable: Vec<(String, String)>,
+}
+
+/// Ask every other live member the request `request_for` names for it (a member it names none for is not asked,
+/// which is how a reader narrows to one node), leaving unasked the nodes `dead` remembers (they are still named in `unreachable`) and updating `dead` with who
+/// answered and who did not.
+///
+/// A member answers when it says `200` and `decode` can read the body; anything else (no address inside the
+/// cluster network, a timeout, another status, a body that does not decode) is a member that did not answer,
+/// and is named rather than skipped. One implementation of this for every fan-out: the live-calls listing
+/// and the operator's logs ask through it.
+pub(crate) async fn ask_others<T>(
+    state: &AppState,
+    peers: &Peers,
+    dead: Option<&DeadPeers>,
+    request_for: impl Fn(&NodeId) -> Option<PeerRequest>,
+    deadline: std::time::Duration,
+    max_response_bytes: usize,
+    decode: impl Fn(&[u8]) -> Result<T, String>,
+) -> FromOthers<T> {
+    let mut gathered = FromOthers {
+        answers: Vec::new(),
+        unreachable: Vec::new(),
+    };
+    for node in others(state, peers) {
+        let Some(PeerRequest {
+            method,
+            target,
+            body,
+        }) = request_for(&node)
+        else {
+            continue;
+        };
+        if dead.is_some_and(|dead| dead.is_remembered(node.as_str())) {
+            tracing::debug!(%node, "a node that failed to answer lately is not asked again yet");
+            gathered.unreachable.push((
+                node.to_string(),
+                "it did not answer a moment ago, so it was not asked again yet".to_owned(),
+            ));
+            continue;
+        }
+        let answer = ask_up_to(
+            state,
+            peers,
+            &node,
+            method,
+            &target,
+            body,
+            deadline,
+            max_response_bytes,
+        )
+        .await;
+        let decoded = match answer {
+            Ok(response) if response.status == 200 => decode(&response.body),
+            Ok(response) => Err(format!("it answered {}", response.status)),
+            Err(reason) => Err(reason),
+        };
+        match decoded {
+            Ok(answer) => {
+                if let Some(dead) = dead {
+                    dead.forget(node.as_str());
+                }
+                gathered.answers.push((node, answer));
+            }
+            Err(reason) => {
+                tracing::warn!(%node, %reason, %target, "a node could not be asked");
+                if let Some(dead) = dead {
+                    dead.remember(node.as_str());
+                }
+                gathered.unreachable.push((node.to_string(), reason));
+            }
+        }
+    }
+    gathered
+}
+
 /// [`gather`], leaving unasked the nodes `dead` remembers (they are still named in `unreachable`) and
 /// updating `dead` with who answered and who did not.
 pub async fn gather_remembering(
@@ -246,54 +372,28 @@ pub async fn gather_remembering(
         return gathered;
     };
     let target = format!("{LIST_TARGET}?tenant={tenant}");
-    for node in others(state, &peers) {
-        if dead.is_some_and(|dead| dead.is_remembered(node.as_str())) {
-            tracing::debug!(%node, "a node that failed to answer lately is not asked again yet");
-            gathered.unreachable.push(node.to_string());
-            continue;
-        }
-        let unreachable_before = gathered.unreachable.len();
-        let answer = ask(
-            state,
-            &peers,
-            &node,
-            "GET",
-            &target,
-            Vec::new(),
-            LIST_DEADLINE,
-        )
-        .await;
-        match answer {
-            Ok(response) if response.status == 200 => {
-                match serde_json::from_slice::<Vec<LiveCall>>(&response.body) {
-                    // Only what the node says is the organisation's: the request named it, and a node that
-                    // answered with another's calls is not believed.
-                    Ok(calls) => gathered
-                        .calls
-                        .extend(calls.into_iter().filter(|call| &call.tenant == tenant)),
-                    Err(error) => {
-                        tracing::warn!(%node, %error, "a node's live calls could not be read");
-                        gathered.unreachable.push(node.to_string());
-                    }
-                }
-            }
-            Ok(response) => {
-                tracing::warn!(%node, status = response.status, "a node refused to list its live calls");
-                gathered.unreachable.push(node.to_string());
-            }
-            Err(reason) => {
-                tracing::warn!(%node, %reason, "a node could not be asked for its live calls");
-                gathered.unreachable.push(node.to_string());
-            }
-        }
-        if let Some(dead) = dead {
-            if gathered.unreachable.len() > unreachable_before {
-                dead.remember(node.as_str());
-            } else {
-                dead.forget(node.as_str());
-            }
-        }
+    let from_others = ask_others(
+        state,
+        &peers,
+        dead,
+        |_| Some(PeerRequest::get(target.clone())),
+        LIST_DEADLINE,
+        MAX_RESPONSE_BYTES,
+        |body| serde_json::from_slice::<Vec<LiveCall>>(body).map_err(|error| error.to_string()),
+    )
+    .await;
+    for (_, calls) in from_others.answers {
+        // Only what the node says is the organisation's: the request named it, and a node that answered with
+        // another's calls is not believed.
+        gathered
+            .calls
+            .extend(calls.into_iter().filter(|call| &call.tenant == tenant));
     }
+    gathered.unreachable = from_others
+        .unreachable
+        .into_iter()
+        .map(|(node, _)| node)
+        .collect();
     gathered.calls.sort_by(|first, second| {
         first
             .started_at
@@ -416,7 +516,7 @@ pub(crate) async fn from_a_node(
     let from = match RequestKey::derive(master).verify(header, method, target, body, now()) {
         Ok(from) => from,
         Err(reason) => {
-            tracing::warn!(%reason, "a request to the cluster's live-calls routes was not a node's");
+            tracing::warn!(%reason, "a request to a cluster route was not a node's");
             return Err(StatusCode::NOT_FOUND);
         }
     };

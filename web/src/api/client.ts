@@ -105,6 +105,7 @@ import type {
   OutboundFlowState,
   OverrideReset,
   Passkey,
+  LogQuery,
   PbxLog,
   PbxSystem,
   People,
@@ -293,6 +294,17 @@ const post = <T>(path: string, body?: unknown) => request<T>("POST", path, { bod
 const put = <T>(path: string, body?: unknown) => request<T>("PUT", path, { body });
 const remove = (path: string) => request<null>("DELETE", path);
 const segment = encodeURIComponent;
+
+/** The query string of a log read. `after` is sent even when empty: that is "follow from nothing", which is
+ *  not the same as no cursor at all. */
+function logQueryString(query: LogQuery): string {
+  const parts: string[] = [];
+  if (query.level) parts.push(`level=${segment(query.level)}`);
+  if (query.node) parts.push(`node=${segment(query.node)}`);
+  if (query.before) parts.push(`before=${segment(query.before)}`);
+  if (query.after !== undefined) parts.push(`after=${segment(query.after)}`);
+  return parts.length > 0 ? `?${parts.join("&")}` : "";
+}
 
 /** The query string of a delivery list: only what is given. */
 export function cdrDeliveryQuery(query: CdrDeliveryQuery): string {
@@ -491,16 +503,14 @@ export const api = {
        *  kept because it is public API; the panels below supersede what it says. */
       overview: () => get<SystemInfo>("/operator/system"),
       sip: () => get<SipSystem>("/operator/system/sip"),
-      /** siphon-sip's retained warnings. Not scrollback: warnings and errors only, at a fixed size. */
-      /** One page of siphon-sip's retained log, optionally only at `level` or above. The filter is passed on
-       *  to siphon-sip, so the page is the newest records that match rather than the newest of everything. */
-      sipLog: (level?: string) =>
-        get<SipLog>(`/operator/system/sip/log${level ? `?level=${segment(level)}` : ""}`),
+      /** One page of siphon-sip's retained log from every node, merged by time. The `level` is passed on to
+       *  each siphon-sip, so a page is each node's newest records that match rather than the newest of
+       *  everything. Not scrollback: bounded rings, emptied by a restart. */
+      sipLog: (query: LogQuery = {}) => get<SipLog>(`/operator/system/sip/log${logQueryString(query)}`),
       media: () => get<MediaSystem>("/operator/system/media"),
       pbx: () => get<PbxSystem>("/operator/system/pbx"),
-      /** siphon-pbx's own ring, optionally only at `level` or above. */
-      pbxLog: (level?: string) =>
-        get<PbxLog>(`/operator/system/pbx/log${level ? `?level=${segment(level)}` : ""}`),
+      /** siphon-pbx's own ring from every node, merged by time. */
+      pbxLog: (query: LogQuery = {}) => get<PbxLog>(`/operator/system/pbx/log${logQueryString(query)}`),
       registrations: () => get<Reading<Binding[]>>("/operator/system/registrations"),
       /** Remove every contact of one address of record. Hand it the string the list printed: it is
        *  siphon-sip's own normalised key, and nothing is sent to the phone — it finds out at its next

@@ -865,11 +865,14 @@ export interface DatabaseServer {
   in_recovery: boolean;
 }
 
-/** One line of a log, from siphon-sip's ring or from siphon-pbx's own.
+/** One line of a log, from siphon-sip's ring or from siphon-pbx's own, with the node that logged it.
  *
  *  `call_id` and `fields` are absent keys rather than nulls when there is nothing for them, and `fields` is
- *  a list of pairs rather than an object so duplicate names survive. */
+ *  a list of pairs rather than an object so duplicate names survive. `seq` is the line's place in that
+ *  node's own log: meaningful only together with `node`. */
 export interface LogRecord {
+  node: string;
+  seq: number;
   timestamp_ms: number;
   level: string;
   target: string;
@@ -878,35 +881,74 @@ export interface LogRecord {
   fields?: [string, string][];
 }
 
-/** One page of siphon-sip's retained log. Not scrollback: two bounded rings in siphon-sip's own memory,
- *  dropping the oldest as new ones arrive and emptied by a restart. */
-export interface RetainedLog {
-  /** How many records siphon-sip holds across both rings, which is not the length of this page: the page is
-   *  bounded and may be filtered. */
+/** A member of the cluster that did not answer, and why. Said to the operator, never left as a gap. */
+export interface UnreachableNode {
+  node: string;
+  reason: string;
+}
+
+/** One node's reading of its own log, beside its lines: what the node says about the ring it keeps. */
+export interface NodeLogReading<Detail> {
+  node: string;
+  reading: Reading<Detail>;
+}
+
+/** The cluster's log: every node's lines merged by time, oldest first, and what a reader needs to page back
+ *  and to follow. The cursors are opaque: hand them back as `before` and `after` unchanged. */
+export interface ClusterLog<Detail> {
+  records: LogRecord[];
+  /** Each node that answered. */
+  nodes: NodeLogReading<Detail>[];
+  /** Members that did not answer, so their lines are not in `records`. */
+  unreachable: UnreachableNode[];
+  /** Nodes whose log started over (a restart) since the cursor was handed out. */
+  restarted: string[];
+  /** Nodes that may have logged more since the cursor than one page holds, so lines are missing. */
+  gaps: string[];
+  /** The cursor for the page before this one; null when no node has more. */
+  older: string | null;
+  /** The cursor to follow from; null on a page of older lines. */
+  newest: string | null;
+}
+
+/** What a node says about its siphon-sip log besides the lines. */
+export interface SipLogDetail {
+  /** How many records its siphon-sip holds across both rings. */
   retained: number;
-  /** The lowest level siphon-sip kept, in its own upper-case spelling. **Without this an empty page is
+  /** The lowest level it kept, in siphon-sip's own upper-case spelling. **Without this an empty page is
    *  unreadable**: it is what tells "no warnings, which is health" from "nothing was kept". */
   retained_level: string;
   streams: number;
-  records: LogRecord[];
-  /** There are older matching records this page does not hold. */
-  truncated: boolean;
 }
 
-export interface SipLog {
-  records: Reading<RetainedLog>;
+/** What a node says about its siphon-pbx log besides the lines. */
+export interface PbxLogDetail {
+  capacity: number;
+  /** How many records its ring has dropped to make room since that process started. */
+  dropped: number;
+}
+
+/** siphon-sip's retained log across the cluster. Not scrollback: bounded rings in each siphon-sip's own
+ *  memory, dropping the oldest as new ones arrive and emptied by a restart. */
+export interface SipLog extends ClusterLog<SipLogDetail> {
   /** What this log is and is not, carried by the API so no view has to invent a description. */
   note: string;
-  /** How many records siphon-sip is configured to retain across both rings. Not the page size. */
+  /** How many records each siphon-sip is configured to retain across both rings. Not the page size. */
   capacity: number;
 }
 
-/** siphon-pbx's own log ring. */
-export interface PbxLog {
-  records: LogRecord[];
-  capacity: number;
-  /** How many records have been dropped to make room since this process started. */
-  dropped: number;
+/** siphon-pbx's own log ring across the cluster. */
+export type PbxLog = ClusterLog<PbxLogDetail>;
+
+/** What a log read may be narrowed or positioned by. */
+export interface LogQuery {
+  level?: string;
+  /** Only this node's lines. */
+  node?: string;
+  /** A page's `older` cursor: the page before it. */
+  before?: string;
+  /** A page's `newest` cursor, which may be empty: what is new since. */
+  after?: string;
 }
 
 /** One source siphon-sip is holding banned, and for how much longer. */

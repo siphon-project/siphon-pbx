@@ -6,6 +6,17 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **The operator console's System > Logs covers every node of a cluster.** `GET /operator/system/pbx/log` and
+  `/operator/system/sip/log` merge the lines of every live member by time, each labelled with its node, gathered
+  over a signed internal route; a member that does not answer is named in `unreachable` and in the page, never
+  left as a silent gap. The new query parameters `node`, `before` and `after` filter to one node, page back and
+  follow, by a per-node cursor that tells a restarted node's reset sequence from a quiet one. The response shape
+  changed: lines carry `node` and `seq`, the per-node ring details moved under `nodes`, and the console shows a
+  node filter, a follow-live switch and a load-older button. A single node answers as before, labelled with its
+  own id. siphon-pbx's ring gives each line a sequence number (memory bound unchanged).
+
 ### Added
 
 - **A voice bot's warm-transfer consult is in the call's recording.** When the destination answers the consult,

@@ -64,6 +64,10 @@ const MAX_TARGET_CHARS: usize = 200;
 /// because it is what an operator correlates by, and it is absent rather than null when there is none.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct LogRecord {
+    /// Position in this process's log: one more than the record before it, from 0, and never reused. It is
+    /// the cursor a reader pages and follows by, and it restarts at 0 with the process, which is what
+    /// [`LogRing::epoch_ms`] is there to tell apart.
+    pub seq: u64,
     /// Milliseconds since the epoch.
     pub timestamp_ms: u64,
     /// `ERROR` / `WARN` / `INFO` / `DEBUG` / `TRACE`, upper-case, as siphon-sip spells them.
@@ -90,12 +94,42 @@ pub struct Incoming {
 }
 
 /// The ring itself: shared between the `tracing` layer that fills it and the API that reads it.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct LogRing {
     records: Mutex<VecDeque<LogRecord>>,
+    /// The `seq` the next record gets. Taken while the records lock is held, so `seq` order is push order.
+    next_seq: AtomicU64,
     /// How many records have been dropped to make room, ever. Shown, so a reader is never left thinking
     /// the oldest record it can see is the oldest there was.
     dropped: AtomicU64,
+    /// When this ring began, in milliseconds since the epoch: which process's `seq` space a cursor belongs
+    /// to. A restarted process starts again at 0, so a cursor from before it would otherwise read as "no
+    /// new lines" until the new sequence passed the old one, and then as a gap.
+    epoch_ms: i64,
+}
+
+impl Default for LogRing {
+    fn default() -> Self {
+        let epoch_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
+            .unwrap_or(0);
+        Self::starting_at(epoch_ms)
+    }
+}
+
+/// One page of the ring: the newest records that matched, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page {
+    pub records: Vec<LogRecord>,
+    /// There are older matching records this page does not hold.
+    pub older: bool,
+    pub capacity: usize,
+    /// How many records have been dropped to make room since this process started.
+    pub dropped: u64,
+    /// See [`LogRing::epoch_ms`].
+    pub epoch_ms: i64,
 }
 
 /// What the ring holds right now.
@@ -110,6 +144,21 @@ pub struct Recent {
 }
 
 impl LogRing {
+    /// A ring that says it began at `epoch_ms`.
+    pub fn starting_at(epoch_ms: i64) -> Self {
+        Self {
+            records: Mutex::new(VecDeque::new()),
+            next_seq: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            epoch_ms,
+        }
+    }
+
+    /// When this ring began, in milliseconds since the epoch. See the field.
+    pub fn epoch_ms(&self) -> i64 {
+        self.epoch_ms
+    }
+
     /// Add one event, bounding every string on the way in and dropping the oldest record if the ring is
     /// full.
     ///
@@ -118,7 +167,8 @@ impl LogRing {
     pub fn push(&self, event: Incoming) {
         let mut fields = event.fields;
         fields.truncate(MAX_FIELDS);
-        let record = LogRecord {
+        let mut record = LogRecord {
+            seq: 0,
             timestamp_ms: event.timestamp_ms,
             level: clamp(event.level, 16),
             target: clamp(event.target, MAX_TARGET_CHARS),
@@ -134,6 +184,7 @@ impl LogRing {
             records.pop_front();
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
+        record.seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         records.push_back(record);
     }
 
@@ -142,20 +193,36 @@ impl LogRing {
     /// The filter is applied on the way out rather than on the way in, so asking for errors does not
     /// discard everything else: the ring keeps whatever the process's own `RUST_LOG` admitted.
     pub fn recent(&self, at_least: Option<&str>) -> Recent {
+        let page = self.page(at_least, None, CAPACITY);
+        Recent {
+            records: page.records,
+            capacity: page.capacity,
+            dropped: page.dropped,
+        }
+    }
+
+    /// The newest `limit` records at `at_least` severity or above whose `seq` is below `before`, oldest
+    /// first. `before` is the page cursor: the first `seq` of the page already read.
+    pub fn page(&self, at_least: Option<&str>, before: Option<u64>, limit: usize) -> Page {
         let records = self.records();
         let ceiling = at_least.map(rank);
-        let kept = records
+        let mut matching: Vec<LogRecord> = records
             .iter()
+            .filter(|record| before.is_none_or(|before| record.seq < before))
             .filter(|record| match ceiling {
                 Some(ceiling) => rank(&record.level) <= ceiling,
                 None => true,
             })
             .cloned()
             .collect();
-        Recent {
-            records: kept,
+        let over = matching.len().saturating_sub(limit);
+        matching.drain(..over);
+        Page {
+            records: matching,
+            older: over > 0,
             capacity: CAPACITY,
             dropped: self.dropped.load(Ordering::Relaxed),
+            epoch_ms: self.epoch_ms,
         }
     }
 
@@ -397,6 +464,100 @@ mod tests {
         assert!(
             bytes <= ceiling,
             "{bytes} bytes is over the {ceiling} ceiling"
+        );
+    }
+
+    #[test]
+    fn a_records_seq_counts_up_from_zero_and_is_never_reused_after_the_ring_drops_the_oldest() {
+        let ring = LogRing::default();
+        for index in 0..CAPACITY + 10 {
+            ring.push(Incoming {
+                fields: vec![("index".to_owned(), index.to_string())],
+                ..event("INFO", "an event")
+            });
+        }
+        let records = ring.recent(None).records;
+        // The oldest ten went, and the ones that stayed kept the numbers they were given on the way in.
+        assert_eq!(records.first().map(|record| record.seq), Some(10));
+        assert_eq!(
+            records.last().map(|record| record.seq),
+            Some((CAPACITY + 9) as u64)
+        );
+        assert!(
+            records
+                .windows(2)
+                .all(|pair| pair[1].seq == pair[0].seq + 1),
+            "consecutive"
+        );
+    }
+
+    #[test]
+    fn a_page_is_the_newest_matching_records_below_the_cursor_and_says_there_are_older() {
+        let ring = LogRing::default();
+        for index in 0..10 {
+            ring.push(event(
+                if index % 2 == 0 { "INFO" } else { "WARN" },
+                "a line",
+            ));
+        }
+        let newest = ring.page(None, None, 4);
+        assert_eq!(
+            newest
+                .records
+                .iter()
+                .map(|record| record.seq)
+                .collect::<Vec<_>>(),
+            vec![6, 7, 8, 9]
+        );
+        assert!(newest.older);
+        // The cursor is the first seq already read; the page below it is the four before that.
+        let below = ring.page(None, Some(6), 4);
+        assert_eq!(
+            below
+                .records
+                .iter()
+                .map(|record| record.seq)
+                .collect::<Vec<_>>(),
+            vec![2, 3, 4, 5]
+        );
+        assert!(below.older);
+        let last = ring.page(None, Some(2), 4);
+        assert_eq!(
+            last.records
+                .iter()
+                .map(|record| record.seq)
+                .collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+        assert!(!last.older, "nothing is below the first record");
+        // The level is applied before the cut, so the page is the newest warnings and not the newest
+        // records that then mostly get thrown away.
+        let warnings = ring.page(Some("warn"), None, 2);
+        assert_eq!(
+            warnings
+                .records
+                .iter()
+                .map(|record| record.seq)
+                .collect::<Vec<_>>(),
+            vec![7, 9]
+        );
+        assert!(warnings.older);
+    }
+
+    #[test]
+    fn a_ring_says_when_it_began_so_a_cursor_from_another_process_can_be_told_apart() {
+        let first = LogRing::starting_at(1_759_000_000_000);
+        let second = LogRing::starting_at(1_759_000_090_000);
+        first.push(event("INFO", "before the restart"));
+        second.push(event("INFO", "after the restart"));
+        // Both hand out seq 0: the number alone cannot say which process it belongs to.
+        assert_eq!(first.page(None, None, 10).records[0].seq, 0);
+        assert_eq!(second.page(None, None, 10).records[0].seq, 0);
+        assert_eq!(first.page(None, None, 10).epoch_ms, 1_759_000_000_000);
+        assert_ne!(first.epoch_ms(), second.epoch_ms());
+        assert!(
+            LogRing::default().epoch_ms() > 0,
+            "a real ring reads the clock"
         );
     }
 }

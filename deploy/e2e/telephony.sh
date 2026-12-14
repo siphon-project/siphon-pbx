@@ -5568,38 +5568,42 @@ done
 fi
 if step 1 "siphon-sip's retained log and siphon-pbx's own both reach the console, filtered"; then
 sip_log="$(operator_call GET /operator/system/sip/log)"
-jq -e '.records.configured == true and (.records.value.records | type == "array")' <<<"$sip_log" >/dev/null ||
+# One node here, so the cluster log is this node's alone: one reading, nobody unreachable, every line labelled
+# with this node's id.
+jq -e --arg node "$SIPHON_PBX_NODE_ID" '(.nodes | length) == 1 and .nodes[0].node == $node
+  and .nodes[0].reading.configured == true and .unreachable == [] and (.records | type == "array")
+  and all(.records[]; .node == $node)' <<<"$sip_log" >/dev/null ||
   fail "siphon-sip's log did not come back: $sip_log"
 # **It holds more than warnings now, and that is the whole of what `retain_level: info` buys.** Until
 # siphon-sip 1.12.0 this ring was WARN-and-above with no way to widen it, so a call that went perfectly left
 # nothing behind at all. A node this far into the run has certainly logged at info — the handover of every
 # call in it is an info line.
-jq -e 'any(.records.value.records[]; .level == "INFO")' <<<"$sip_log" >/dev/null ||
+jq -e 'any(.records[]; .level == "INFO")' <<<"$sip_log" >/dev/null ||
   fail "siphon-sip's log holds nothing at info, so retain_level did not reach it: $sip_log"
 # And it says which level it kept, which is what makes an EMPTY answer readable rather than ambiguous: there
 # is nothing at that level, as against nothing having been retained at all.
-jq -e '.records.value.retained_level == "INFO"' <<<"$sip_log" >/dev/null ||
+jq -e '.nodes[0].reading.value.retained_level == "INFO"' <<<"$sip_log" >/dev/null ||
   fail "siphon-sip did not report the level it retained: $sip_log"
 # The ceiling is both rings, and the count it reports is its own rather than the length of the page.
-jq -e '.capacity == 4608 and (.records.value.retained | type == "number")' <<<"$sip_log" >/dev/null ||
+jq -e '.capacity == 4608 and (.nodes[0].reading.value.retained | type == "number")' <<<"$sip_log" >/dev/null ||
   fail "siphon-sip's log is not described as the rings it is: $sip_log"
-jq -e '(.records.value.records | length) <= 512' <<<"$sip_log" >/dev/null ||
+jq -e '(.records | length) <= 512' <<<"$sip_log" >/dev/null ||
   fail "siphon-pbx handed on more of siphon-sip's log than one page: $sip_log"
 # The filter reaches siphon-sip, so the warnings can still be read on their own — without this the info
 # lines above would be a regression rather than a feature, because a busy node's warnings would sit under
 # them with no way to isolate them.
 sip_warnings="$(operator_call GET '/operator/system/sip/log?level=warn')"
-jq -e '[.records.value.records[] | select(.level != "WARN" and .level != "ERROR")] | length == 0' \
+jq -e '[.records[] | select(.level != "WARN" and .level != "ERROR")] | length == 0' \
   <<<"$sip_warnings" >/dev/null ||
   fail "a level filter on siphon-sip's log let an info record through: $sip_warnings"
 # The positive control for that: the same request unfiltered still has the info lines, so the filter selected
 # rather than emptied, and there was something for it to exclude.
-jq -e 'any(.records.value.records[]; .level == "INFO")' \
+jq -e 'any(.records[]; .level == "INFO")' \
   <<<"$(operator_call GET /operator/system/sip/log)" >/dev/null ||
   fail "filtering siphon-sip's log consumed the records it filtered out"
 # A warning really is in there, so "no info records" above is a filter working and not an empty ring: this
 # stack logs the TLS-certificate warning at start-up, every run.
-jq -e 'any(.records.value.records[]; .level == "WARN" or .level == "ERROR")' <<<"$sip_warnings" >/dev/null ||
+jq -e 'any(.records[]; .level == "WARN" or .level == "ERROR")' <<<"$sip_warnings" >/dev/null ||
   fail "siphon-sip's filtered log is empty, so the filter proves nothing: $sip_warnings"
 
 pbx_log="$(operator_call GET /operator/system/pbx/log)"
@@ -5609,7 +5613,7 @@ jq -e '.records | length >= 1' <<<"$pbx_log" >/dev/null ||
 jq -e 'any(.records[]; .level == "INFO")' <<<"$pbx_log" >/dev/null ||
   fail "siphon-pbx's own ring holds no info record, so it is not carrying more than warnings: $pbx_log"
 # Bounded by construction, and it says what the bound is rather than leaving a reader to guess.
-jq -e '.capacity == 500 and (.records | length) <= 500' <<<"$pbx_log" >/dev/null ||
+jq -e '.nodes[0].reading.value.capacity == 500 and (.records | length) <= 500' <<<"$pbx_log" >/dev/null ||
   fail "siphon-pbx's log ring is not bounded: $pbx_log"
 # Filtered on the way out, so asking for warnings cannot lose the rest.
 jq -e '[.records[] | select(.level == "INFO")] | length == 0' \

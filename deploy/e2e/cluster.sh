@@ -114,6 +114,13 @@
 #                                        stood down, while the node that holds the trunk keeps refreshing it: the
 #                                        positive control, over the same window, at the same carrier.
 #
+#   L1  a line on each node            the operator's System > Logs, asked of either node, holds a line logged on
+#                                        each node, labelled with its node and in time order; the node filter
+#                                        narrows to one; siphon-sip's log names both nodes
+#   L2  the second node killed         its siphon-pbx killed outright (still a live member for a lease): the first
+#                                        node's log carries an "unreachable" entry naming it and still shows its
+#                                        own lines; once it is back the entry is gone (the control)
+#
 # SIPHON_PBX_E2E_REGISTRAR=valkey runs both nodes with siphon-sip's registrar in one Valkey over TLS, with a
 # password and a private CA (the managed-Valkey shape, through docker-compose.redis.yml); unset or `bundled`
 # keeps each node's in its own stack's Valkey. Everything above runs either way, and the "held by the node it registered on" check of
@@ -1746,6 +1753,79 @@ jq -e '.destinations_status == 200
   and .destinations.destinations == [{name: "desk", kind: "extension", state: "available"}]' <<<"$seen" >/dev/null ||
   fail "202 is on no call, and the bot on the first node read: $seen"
 step "a bot reads an extension on the other node's call as busy, and free after it: passed"
+
+# ── L1, L2: the operator's logs cover every node ────────────────────────────────────────────────────────
+
+step "L1: a line logged on each node is in one System > Logs response from either node, labelled with its node"
+# A request to a cluster route whose signature is not a node's is logged as a warning by the node that
+# received it. Sent to each node's own address, it puts one known line in that node's own ring. (The cluster
+# routes answer 404 to it, which is the point: curl is told that is fine.)
+for address in "$first_address" "$second_address"; do
+  curl --silent --output /dev/null --resolve "pbx.test:$port:$address" \
+    --header "x-siphon-cluster-request: not-a-signature" "http://pbx.test:$port/cluster/operator/logs/pbx" || true
+done
+marker_message="a request to a cluster route was not a node's"
+operator_call_on() { request "$1" pbx.test "$operator_cookies" "${@:2}"; }
+for asked in "$first_address" "$second_address"; do
+  seen=""
+  for _ in $(seq 30); do
+    seen="$(operator_call_on "$asked" GET "/operator/system/pbx/log?level=warn" |
+      jq -c --arg marker "$marker_message" --arg first "$first_node" --arg second "$second_node" '
+        [.records[] | select(.message == $marker) | .node] | unique as $nodes
+        | select($nodes == ([$first, $second] | sort)) | {nodes: $nodes}' || true)"
+    [ -n "$seen" ] && break
+    sleep 1
+  done
+  [ -n "$seen" ] || {
+    operator_call_on "$asked" GET "/operator/system/pbx/log?level=warn" >&2 || true
+    fail "the System log asked of $asked does not hold a line from each node, labelled with its node"
+  }
+  operator_call_on "$asked" GET "/operator/system/pbx/log?level=warn" | jq -e '.unreachable == []' >/dev/null ||
+    fail "the System log asked of $asked says a node is unreachable while both are up"
+  # The merged stream is ordered by time.
+  operator_call_on "$asked" GET "/operator/system/pbx/log" |
+    jq -e '[.records[].timestamp_ms] as $times | $times == ($times | sort)' >/dev/null ||
+    fail "the System log asked of $asked is not in time order"
+done
+# The node filter, and siphon-sip's log, which each node reads from its own siphon-sip: the same two nodes.
+operator_call_on "$first_address" GET "/operator/system/pbx/log?node=$second_node" |
+  jq -e --arg node "$second_node" '(.records | length) > 0 and all(.records[]; .node == $node)' >/dev/null ||
+  fail "the node filter did not narrow the System log to the second node"
+operator_call_on "$second_address" GET /operator/system/sip/log |
+  jq -e --arg first "$first_node" --arg second "$second_node" \
+    '[.nodes[].node] | sort == ([$first, $second] | sort)' >/dev/null ||
+  fail "siphon-sip's System log does not name both nodes"
+step "a line logged on each node is in the System log of either, labelled: passed"
+
+step "L2: the second node's siphon-pbx killed; the first node's System log says it is unreachable and still shows its own lines"
+# Killed outright, so it has not left the cluster: it is still a live member for a lease, which is the window
+# in which a page that covers the cluster must say a node did not answer instead of silently covering less.
+second kill siphon-pbx >/dev/null
+noticed=""
+for _ in $(seq 30); do
+  noticed="$(operator_call_on "$first_address" GET /operator/system/pbx/log |
+    jq -c --arg node "$second_node" --arg first "$first_node" \
+      'select(any(.unreachable[]; .node == $node) and any(.records[]; .node == $first)) | .unreachable' || true)"
+  [ -n "$noticed" ] && break
+  sleep 1
+done
+[ -n "$noticed" ] || {
+  operator_call_on "$first_address" GET /operator/system/pbx/log >&2 || true
+  fail "the System log did not name the killed second node as unreachable"
+}
+printf '   (%s)\n' "$noticed"
+second start siphon-pbx >/dev/null
+wait_until_connected "$second_address"
+# Back, and answered again: the notice goes away once the memory of its failure (15 s) lapses.
+answered=""
+for _ in $(seq 60); do
+  answered="$(operator_call_on "$first_address" GET /operator/system/pbx/log |
+    jq -c 'select(.unreachable == []) | .unreachable' || true)"
+  [ -n "$answered" ] && break
+  sleep 1
+done
+[ -n "$answered" ] || fail "the System log still says the second node is unreachable after it came back"
+step "the System log names a node that does not answer, and stops once it does: passed"
 
 fi # [ -z "$only" ]: everything above is the cluster's own cases; W1 needs none of their state
 

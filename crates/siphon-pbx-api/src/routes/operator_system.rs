@@ -31,14 +31,14 @@ use siphon_pbx_core::live_calls::LiveCallsSnapshot;
 use siphon_pbx_core::migrate::latest_version;
 use siphon_pbx_core::operators::SessionOperator;
 use siphon_pbx_core::system::engine::{EngineState, SHOWN_SERIES};
-use siphon_pbx_core::system::logs::Recent;
 use siphon_pbx_core::system::prometheus::{Range, Series};
 use siphon_pbx_core::system::sip_admin::{
-    ADMIN_LOG_NOTE, Bans, Binding, Done, Health, LiveCall, RetainedLog, SipAdminError,
+    ADMIN_LOG_NOTE, Bans, Binding, Done, Health, LiveCall, SipAdminError,
 };
 use siphon_pbx_core::{counts, db, siphon_sip};
 
 use crate::AppState;
+use crate::cluster_logs::{self, ClusterLog, LogRequest, PbxDetail, SipDetail, Source};
 use crate::error::{ApiError, ApiResult};
 use crate::session::{ApiJson, CurrentOperator};
 
@@ -55,7 +55,7 @@ const MAX_WINDOW_HOURS: u32 = 24 * 7;
 /// missing. `unavailable` carries the reason it could not be read. `value` is present only when it was
 /// read. The three are deliberately separate fields rather than an enum with a tag, because a view that
 /// forgets to handle one of them then shows an empty panel rather than a plausible zero.
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Reading<T> {
     pub configured: bool,
     pub unavailable: Option<String>,
@@ -158,17 +158,24 @@ pub struct PbxSystem {
     pub database_retries: u64,
 }
 
-/// A log, and what kind of log it is.
+/// siphon-sip's log across the cluster, and what kind of log it is.
 #[derive(Debug, Clone, Serialize)]
 pub struct SipLog {
-    pub records: Reading<RetainedLog>,
+    #[serde(flatten)]
+    pub log: ClusterLog<SipDetail>,
     /// What this log is and is not, so nothing has to imply it: two bounded rings in siphon-sip's own
     /// memory, emptied by a restart. It is not scrollback.
     pub note: &'static str,
     /// How many records siphon-sip is configured to retain across both rings, so the view can say what the
-    /// ceiling is rather than guessing. Not the page size: [`RetainedLog::retained`] is what it holds now and
-    /// the page is bounded below both.
+    /// ceiling is rather than guessing. Not the page size.
     pub capacity: usize,
+}
+
+/// siphon-pbx's own log across the cluster.
+#[derive(Debug, Clone, Serialize)]
+pub struct PbxLog {
+    #[serde(flatten)]
+    pub log: ClusterLog<PbxDetail>,
 }
 
 /// Which levels siphon-pbx's own log may be filtered to on the way out.
@@ -179,6 +186,26 @@ pub struct LogQuery {
     /// siphon-sip makes and the safe direction: the other way silently shows an empty log.
     #[serde(default)]
     pub level: Option<String>,
+    /// Only this node's lines. Absent, every node's, merged.
+    #[serde(default)]
+    pub node: Option<String>,
+    /// The `older` cursor of a page already read: the page before it.
+    #[serde(default)]
+    pub before: Option<String>,
+    /// The `newest` cursor of a page already read: what is new since. Empty is "since nothing".
+    #[serde(default)]
+    pub after: Option<String>,
+}
+
+impl LogQuery {
+    fn request(&self) -> Result<LogRequest, ApiError> {
+        LogRequest::parse(
+            self.level.as_deref(),
+            self.node.as_deref(),
+            self.before.as_deref(),
+            self.after.as_deref(),
+        )
+    }
 }
 
 /// How far back a graph looks.
@@ -276,35 +303,44 @@ pub async fn pbx(
     }))
 }
 
-/// One page of siphon-sip's retained log.
+/// One page of siphon-sip's retained log, from every node of the cluster merged by time.
 ///
 /// Takes the same `level` as [`pbx_log`], and for the same reason: siphon-pbx renders `retain_level: info`,
 /// so this log holds the ordinary lines of a call as well as its warnings, and without a filter a busy node's
-/// warnings would sit under them. The filter is passed to siphon-sip rather than applied here, so the page is
-/// the newest records that match.
+/// warnings would sit under them. The filter is passed to each siphon-sip rather than applied here, so each
+/// node's page is its newest records that match. `node`, `before` and `after` are described on
+/// [`crate::cluster_logs`].
 pub async fn sip_log(
     State(state): State<AppState>,
     CurrentOperator(_): CurrentOperator,
     Query(query): Query<LogQuery>,
 ) -> ApiResult<Json<SipLog>> {
-    let records = match &state.sip_admin {
-        Some(admin) => Reading::from(admin.retained_log(query.level.as_deref()).await),
-        None => Reading::not_configured(),
-    };
+    let request = query.request()?;
+    let level = request.level.as_deref();
+    let log = cluster_logs::gather(&state, Source::Sip, &request, |before| {
+        cluster_logs::local_sip(&state, level, before)
+    })
+    .await;
     Ok(Json(SipLog {
-        records,
+        log,
         note: ADMIN_LOG_NOTE,
         capacity: siphon_sip::ADMIN_LOG_WARN_RING + siphon_sip::ADMIN_LOG_RETAIN_RING,
     }))
 }
 
-/// siphon-pbx's own log ring.
+/// siphon-pbx's own log ring, from every node of the cluster merged by time.
 pub async fn pbx_log(
     State(state): State<AppState>,
     CurrentOperator(_): CurrentOperator,
     Query(query): Query<LogQuery>,
-) -> ApiResult<Json<Recent>> {
-    Ok(Json(state.log_ring.recent(query.level.as_deref())))
+) -> ApiResult<Json<PbxLog>> {
+    let request = query.request()?;
+    let level = request.level.as_deref();
+    let log = cluster_logs::gather(&state, Source::Pbx, &request, |before| {
+        std::future::ready(cluster_logs::local_pbx(&state, level, before))
+    })
+    .await;
+    Ok(Json(PbxLog { log }))
 }
 
 /// The sources siphon-sip is currently holding banned.

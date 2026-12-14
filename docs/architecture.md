@@ -1137,6 +1137,31 @@ So each component is read where it genuinely has a surface:
 - **siphon-rtp:** nothing, and the view says so. The only way to change that without a docker socket is a
   logging driver shipping the output off the machine, which is an operator's decision.
 
+#### The logs of a cluster
+
+On a cluster the operator should not have to know which node served the request, so `GET
+/operator/system/pbx/log` and `/operator/system/sip/log` cover **every live member**: the node asked reads its
+own and asks each other member for theirs over a signed internal route (`/cluster/operator/logs/pbx|sip`, signed
+under the key derived from the master key, refused `404` unless from another live member, on the same
+`cluster_operator` fan-out the other operator pages use), then merges the pages into one stream by time. A node
+with no cluster address answers as it always did, labelled with its own node id.
+
+- **Response.** `records` (oldest first, each with `node` and that node's own `seq`), `nodes` (each node's own
+  reading of its log: ring capacity and drops, or siphon-sip's retained level and count), `unreachable` (each
+  member that did not answer, with why: a silent gap is never the answer), `restarted`, `gaps`, and the two
+  cursors `older` and `newest`. The query takes `level` (applied on each node before merging), `node` (only that
+  node), `before=<older>` and `after=<newest>`.
+- **Cursor.** Opaque text, `node:epoch:seq` per node. A node's `seq` counts its own lines from 0 and restarts
+  with its process, so the cursor names the run too: siphon-pbx's ring records when it began; siphon-sip does not
+  number its runs, so the epoch is the start time its uptime implies (five seconds of tolerance). A node whose run
+  or sequence does not match the cursor is reported in `restarted` and started over, never misread as "nothing
+  new" until its new sequence overtakes the old.
+- **Following.** siphon-sip's `/admin/logs` pages backwards (`before=<seq>`, `limit`) and has no forward cursor,
+  so following re-reads each node's newest page and drops what the cursor covers by `seq`; a node that logged more
+  than a page between two reads is listed in `gaps`.
+- **A node that does not answer** is remembered for 15 seconds and not asked again in that window (still named),
+  so a page polled every few seconds does not wait out a dead node's deadline each time.
+
 Separately, **every container's log is now bounded** (10 MiB across 3 files). Nothing bounded them before, on
 a disk that also holds Postgres and the capture.
 

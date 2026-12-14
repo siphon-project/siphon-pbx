@@ -1,0 +1,54 @@
+{
+  "gaps": [],
+  "newest": "node-a:1759000000000:0,node-b:1759000050000:0",
+  "nodes": [
+    {
+      "node": "node-a",
+      "reading": {
+        "configured": true,
+        "unavailable": null,
+        "value": {
+          "capacity": 500,
+          "dropped": 0
+        }
+      }
+    },
+    {
+      "node": "node-b",
+      "reading": {
+        "configured": true,
+        "unavailable": null,
+        "value": {
+          "capacity": 500,
+          "dropped": 0
+        }
+      }
+    }
+  ],
+  "older": null,
+  "records": [
+    {
+      "level": "INFO",
+      "message": "a registered a phone",
+      "node": "node-a",
+      "seq": 0,
+      "target": "siphon_pbx_api::tests",
+      "timestamp_ms": 1759000000100
+    },
+    {
+      "level": "WARN",
+      "message": "b could not reach a carrier",
+      "node": "node-b",
+      "seq": 0,
+      "target": "siphon_pbx_api::tests",
+      "timestamp_ms": 1759000000200
+    }
+  ],
+  "restarted": [],
+  "unreachable": [
+    {
+      "node": "node-c",
+      "reason": "node node-c's cluster address 203.0.113.9 is outside the cluster network, so the bot's credential is not sent there"
+    }
+  ]
+}

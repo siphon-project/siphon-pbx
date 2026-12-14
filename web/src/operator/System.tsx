@@ -22,17 +22,20 @@ import type {
   LogRecord,
   MediaSystem,
   PbxLog,
+  PbxLogDetail,
   PbxSystem,
   Range,
   Reading,
   SeriesName,
   SipLog,
+  SipLogDetail,
   SipSystem,
 } from "../api/types";
 import { Icon, type IconName } from "../components/Icon";
 import { Confirm } from "../components/Modal";
 import { Empty, Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
+import { nodeNames, gapNotice, restartedNotice, unreachableNotice } from "../clusterLog";
 import { ago } from "../format";
 import { intlTag } from "../i18n";
 import {
@@ -48,6 +51,7 @@ import {
   uptime,
   valueAt,
 } from "../system";
+import { type ClusterLogState, useClusterLog } from "./useClusterLog";
 import { ByLabel, Line, Metric, Metrics, Reads, State } from "./SystemParts";
 
 /** How often every panel is read again. The same interval the sidebar's live-call light uses, for the same
@@ -88,9 +92,6 @@ export function SystemPage() {
   const [registrations, setRegistrations] = useState<Reading<Binding[]> | null>(null);
   const [calls, setCalls] = useState<Reading<LiveCall[]> | null>(null);
   const [bans, setBans] = useState<Reading<Bans> | null>(null);
-  const [sipLog, setSipLog] = useState<SipLog | null>(null);
-  const [pbxLog, setPbxLog] = useState<PbxLog | null>(null);
-  const [level, setLevel] = useState("");
   const [confirming, setConfirming] = useState<{
     title: string;
     message: string;
@@ -119,11 +120,6 @@ export function SystemPage() {
     api.operator.system.registrations().then(keep(setRegistrations), () => {});
     api.operator.system.calls().then(keep(setCalls), () => {});
     api.operator.system.bans().then(keep(setBans), () => {});
-    // One level for both logs, because the two panes sit above one another and reading a call means reading
-    // them together. siphon-sip retains info as well as its warnings, so without the filter a busy node's
-    // warnings sit under its ordinary lines.
-    api.operator.system.sipLog(level || undefined).then(keep(setSipLog), () => {});
-    api.operator.system.pbxLog(level || undefined).then(keep(setPbxLog), () => {});
     for (const graph of GRAPHS) {
       api.operator.system.series(graph.series, hours).then(
         (range) => {
@@ -132,7 +128,7 @@ export function SystemPage() {
         () => {},
       );
     }
-  }, [hours, level]);
+  }, [hours]);
 
   useEffect(() => {
     load();
@@ -416,110 +412,7 @@ export function SystemPage() {
           </div>
         ) : null}
 
-        {section === "logs" ? (
-          <div className="stack">
-            {/* One control for both logs. Reading a call means reading them next to each other, and both
-                sides take the same filter, so two of these would only ever be set to the same thing. */}
-            <div className="panel-head">
-              <h2>Logs</h2>
-              <div className="seg" style={{ width: 260, marginLeft: "auto" }}>
-                {[
-                  { value: "", label: "Everything" },
-                  { value: "warn", label: "Warnings" },
-                  { value: "error", label: "Errors" },
-                ].map((choice) => (
-                  <button
-                    key={choice.value}
-                    type="button"
-                    className={level === choice.value ? "on" : ""}
-                    onClick={() => setLevel(choice.value)}
-                  >
-                    {choice.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <div className="card panel stack">
-              <div className="panel-head">
-                <h2>siphon-pbx</h2>
-              </div>
-              {pbxLog ? (
-                <>
-                  <p className="muted" style={{ margin: 0, fontSize: 12.5 }}>
-                    The last {pbxLog.capacity} lines this process logged, held in memory. A restart empties
-                    it, and it holds whatever the process's own log level admits.
-                    {pbxLog.dropped > 0
-                      ? ` ${pbxLog.dropped.toLocaleString(intlTag())} older lines have been dropped to make room.`
-                      : ""}
-                  </p>
-                  <Log records={pbxLog.records} />
-                </>
-              ) : (
-                <div className="loading">Loading…</div>
-              )}
-            </div>
-            <div className="card panel stack">
-              <div className="panel-head">
-                <h2>siphon-sip</h2>
-              </div>
-              {sipLog ? (
-                <>
-                  <p className="muted" style={{ margin: 0, fontSize: 12.5 }}>
-                    {sipLog.note}
-                  </p>
-                  <Reads
-                    reading={sipLog.records}
-                    notConfigured="siphon-sip's admin API is not configured, so its log cannot be read."
-                  >
-                    {(log) => (
-                      <>
-                        {/* Said outright: there are older matching lines this page does not hold. */}
-                        {log.truncated ? (
-                          <div className="notice warn">
-                            <Icon name="warning" />
-                            <span>
-                              siphon-sip is holding {log.retained.toLocaleString(intlTag())} lines, more than
-                              siphon-pbx reads in one page, so the oldest of them are not shown.
-                            </span>
-                          </div>
-                        ) : null}
-                        {/* **The level siphon-sip actually retained, not the one asked for.** An empty pane
-                            says nothing on its own; with this beside it, it says there is nothing at that
-                            level rather than that nothing happened. */}
-                        <span className="faint" style={{ fontSize: 11.5 }}>
-                          siphon-sip is keeping {log.retained_level} and above, up to {sipLog.capacity}{" "}
-                          lines; it holds {log.retained.toLocaleString(intlTag())} now.
-                          {log.streams > 0
-                            ? ` ${log.streams} live tail${log.streams === 1 ? "" : "s"} attached to it right now.`
-                            : ""}
-                        </span>
-                        <Log records={log.records} />
-                      </>
-                    )}
-                  </Reads>
-                </>
-              ) : (
-                <div className="loading">Loading…</div>
-              )}
-            </div>
-            <div className="card panel stack">
-              <div className="panel-head">
-                <h2>siphon-rtp</h2>
-              </div>
-              {/* Stated rather than shown as an empty pane. The media engine writes to stdout and serves no
-                  log over HTTP at all, so there is nothing to read and no setting that would change it. */}
-              <div className="notice info">
-                <Icon name="warning" />
-                <span>
-                  The media engine has no log siphon-pbx can read. It writes to its own output and serves
-                  only metrics and health over HTTP, so its log is wherever the container's output goes.
-                  Reading it here would need a logging driver that ships it off the machine, which is an
-                  operator's decision and not something siphon-pbx arranges.
-                </span>
-              </div>
-            </div>
-          </div>
-        ) : null}
+        {section === "logs" ? <Logs /> : null}
       </div>
       {confirming ? (
         <Confirm
@@ -533,6 +426,195 @@ export function SystemPage() {
         />
       ) : null}
     </>
+  );
+}
+
+/** The logs of every node: siphon-pbx's own and siphon-sip's, each merged across the cluster. */
+function Logs() {
+  // One level, one node and one live switch for both logs, because the two panes sit above one another and
+  // reading a call means reading them together. siphon-sip retains info as well as its warnings, so without
+  // the level a busy node's warnings sit under its ordinary lines.
+  const [level, setLevel] = useState("");
+  const [node, setNode] = useState("");
+  const [live, setLive] = useState(false);
+  const filters = { level, node };
+  const pbxLog = useClusterLog<PbxLogDetail, PbxLog>((query) => api.operator.system.pbxLog(query), filters, live);
+  const sipLog = useClusterLog<SipLogDetail, SipLog>((query) => api.operator.system.sipLog(query), filters, live);
+  // The siphon-sip page's own note and capacity ride on every answer; the first one is enough to show them.
+  const [sipNote, setSipNote] = useState<{ note: string; capacity: number } | null>(null);
+  useEffect(() => {
+    api.operator.system.sipLog({}).then(
+      (page) => setSipNote({ note: page.note, capacity: page.capacity }),
+      () => {},
+    );
+  }, []);
+  // Offered every node either log knows of, so a node that did not answer can still be chosen and shown as
+  // unreachable rather than vanishing from the list.
+  const names = [...new Set([...nodeNames(pbxLog.view), ...nodeNames(sipLog.view), ...(node ? [node] : [])])].sort();
+  return (
+    <div className="stack">
+      <div className="panel-head">
+        <h2>Logs</h2>
+        <div className="row" style={{ marginLeft: "auto", gap: 12, alignItems: "center" }}>
+          {names.length > 1 || node ? (
+            <label className="row" style={{ gap: 6, alignItems: "center", fontSize: 12.5 }}>
+              <span className="muted">Node</span>
+              <select value={node} onChange={(event) => setNode(event.target.value)}>
+                <option value="">All nodes</option>
+                {names.map((name) => (
+                  <option key={name} value={name}>
+                    {name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : null}
+          <label className="row" style={{ gap: 6, alignItems: "center", fontSize: 12.5 }}>
+            <input type="checkbox" checked={live} onChange={(event) => setLive(event.target.checked)} />
+            <span>Follow live</span>
+          </label>
+          <div className="seg" style={{ width: 260 }}>
+            {[
+              { value: "", label: "Everything" },
+              { value: "warn", label: "Warnings" },
+              { value: "error", label: "Errors" },
+            ].map((choice) => (
+              <button
+                key={choice.value}
+                type="button"
+                className={level === choice.value ? "on" : ""}
+                onClick={() => setLevel(choice.value)}
+              >
+                {choice.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+      <div className="card panel stack">
+        <div className="panel-head">
+          <h2>siphon-pbx</h2>
+        </div>
+        {pbxLog.view ? (
+          <>
+            <p className="muted" style={{ margin: 0, fontSize: 12.5 }}>
+              The last {pbxLog.view.nodes[0]?.reading.value?.capacity ?? ""} lines each node's process
+              logged, held in its memory. A restart empties it, and it holds whatever the process's own log
+              level admits.
+            </p>
+            <LogNotices state={pbxLog} />
+            <Log records={pbxLog.view.records} />
+            <LoadOlder state={pbxLog} />
+          </>
+        ) : (
+          <div className="loading">{pbxLog.failed ? "Could not read the log." : "Loading…"}</div>
+        )}
+      </div>
+      <div className="card panel stack">
+        <div className="panel-head">
+          <h2>siphon-sip</h2>
+        </div>
+        {sipLog.view ? (
+          <>
+            {sipNote ? (
+              <p className="muted" style={{ margin: 0, fontSize: 12.5 }}>
+                {sipNote.note}
+              </p>
+            ) : null}
+            <LogNotices state={sipLog} />
+            {/* One line per node: **the level siphon-sip actually retained, not the one asked for.** An
+                empty pane says nothing on its own; with this beside it, it says there is nothing at that
+                level rather than that nothing happened. A node whose siphon-sip could not be read says so
+                here, in its own words. */}
+            {sipLog.view.nodes.map((entry) => (
+              <span key={entry.node} className="faint" style={{ fontSize: 11.5 }}>
+                <b className="mono">{entry.node}</b>:{" "}
+                {entry.reading.configured
+                  ? entry.reading.unavailable !== null
+                    ? `siphon-sip could not be read (${entry.reading.unavailable}).`
+                    : entry.reading.value
+                      ? `keeping ${entry.reading.value.retained_level} and above${
+                          sipNote ? `, up to ${sipNote.capacity} lines` : ""
+                        }; holds ${entry.reading.value.retained.toLocaleString(intlTag())} now.${
+                          entry.reading.value.streams > 0
+                            ? ` ${entry.reading.value.streams} live tail${entry.reading.value.streams === 1 ? "" : "s"} attached.`
+                            : ""
+                        }`
+                      : ""
+                  : "siphon-sip's admin API is not configured, so its log cannot be read."}
+              </span>
+            ))}
+            <Log records={sipLog.view.records} />
+            <LoadOlder state={sipLog} />
+          </>
+        ) : (
+          <div className="loading">{sipLog.failed ? "Could not read the log." : "Loading…"}</div>
+        )}
+      </div>
+      <div className="card panel stack">
+        <div className="panel-head">
+          <h2>siphon-rtp</h2>
+        </div>
+        {/* Stated rather than shown as an empty pane. The media engine writes to stdout and serves no log
+            over HTTP at all, so there is nothing to read and no setting that would change it. */}
+        <div className="notice info">
+          <Icon name="warning" />
+          <span>
+            The media engine has no log siphon-pbx can read. It writes to its own output and serves only
+            metrics and health over HTTP, so its log is wherever the container's output goes. Reading it here
+            would need a logging driver that ships it off the machine, which is an operator's decision and not
+            something siphon-pbx arranges.
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** What a log has to say about the nodes it covers: who did not answer, who restarted, who may have missed
+ *  lines. A node that did not answer is named here, never left as a silent gap in the list. */
+function LogNotices<Detail>({ state }: { state: ClusterLogState<Detail> }) {
+  const view = state.view;
+  if (!view) return null;
+  const restarted = restartedNotice(view.restarted);
+  const gaps = gapNotice(view.gaps);
+  return (
+    <>
+      {view.unreachable.map((entry) => (
+        <div key={entry.node} className="notice warn">
+          <Icon name="warning" />
+          <span>{unreachableNotice(entry)}</span>
+        </div>
+      ))}
+      {restarted ? (
+        <div className="notice info">
+          <Icon name="warning" />
+          <span>{restarted}</span>
+        </div>
+      ) : null}
+      {gaps ? (
+        <div className="notice warn">
+          <Icon name="warning" />
+          <span>{gaps}</span>
+        </div>
+      ) : null}
+      {state.failed ? (
+        <div className="notice warn">
+          <Icon name="warning" />
+          <span>The latest read failed, so what is shown may be behind.</span>
+        </div>
+      ) : null}
+    </>
+  );
+}
+
+/** The button for the page before the oldest line held, when some node has more. */
+function LoadOlder<Detail>({ state }: { state: ClusterLogState<Detail> }) {
+  if (!state.view || state.view.older === null) return null;
+  return (
+    <button type="button" className="btn" disabled={state.loadingOlder} onClick={state.loadOlder}>
+      {state.loadingOlder ? "Loading…" : "Load older lines"}
+    </button>
   );
 }
 
@@ -815,6 +897,7 @@ function Log({ records }: { records: LogRecord[] }) {
         <div key={index} className="log-line">
           <span className="faint mono">{logTime(record.timestamp_ms)}</span>
           <State tone={levelTone(record.level)}>{record.level}</State>
+          <span className="chip mono">{record.node}</span>
           <span className="log-message">{record.message}</span>
           {record.call_id ? <span className="chip mono">{record.call_id}</span> : null}
           {(record.fields ?? []).map(([name, value], at) => (
