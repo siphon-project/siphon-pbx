@@ -123,8 +123,9 @@
 # names the first stack's compose project and the image it builds (siphon-pbx-cluster-e2e unless set); the
 # second stack is that name with `-b`. Needs Docker with Compose 2.24 or newer (`!override`), curl and jq.
 # KEEP=1 leaves both stacks running afterwards.
-# SIPHON_PBX_E2E_RTP_IMAGE=<image> runs both nodes' media engine from that image instead of the pin in
-# deploy/docker-compose.telephony.yml (a compose layer written for the run; the pin itself is untouched).
+# SIPHON_PBX_E2E_RTP_IMAGE=<image> and SIPHON_PBX_E2E_SIP_IMAGE=<image> run both nodes' media engine and siphon-sip
+# from those images instead of the pins in deploy/docker-compose.telephony.yml (a compose layer written for the
+# run; the pins themselves are untouched). SIPHON_PBX_E2E_ONLY=w1 runs W1 alone.
 # SIPHON_PBX_E2E_ARTIFACTS=<dir> gets, pass or fail, each node's siphon-sip, siphon-rtp and siphon-pbx logs and
 # W1's capture of both nodes' SIP and media, for a CI job to upload.
 
@@ -178,7 +179,7 @@ for scenario in register_uac.xml invite_out_nat_uac.xml phone_answers_uas.xml \
   invite_ring_answered_held_uac.xml phone_answers_ended_uas.xml \
   invite_final_uac.xml stub_bot.py invite_voice_bot_uac.xml invite_contact_answered_uac.xml \
   stub_translator.py stub_transcriber.py invite_queue_waits_uac.xml queue_agent_counter.py \
-  invite_transferred_uac.xml carrier_strict_media_uas.xml; do
+  invite_transferred_uac.xml invite_transferred_challenged_uac.xml carrier_strict_media_uas.xml; do
   cp "$here/$scenario" "$work/scenarios/$scenario"
 done
 sipp_image="ctaloi/sipp:latest@sha256:c459f2340443ddcc159227efc798217dbdaad0dbe88b76b78b1a876aa271986a"
@@ -188,13 +189,18 @@ office_cookies="$work/office-cookies"
 layers=(-f "$deploy/docker-compose.yml" -f "$deploy/docker-compose.telephony.yml"
   -f "$deploy/docker-compose.build.yml" -f "$deploy/docker-compose.telephony.build.yml"
   -f "$deploy/docker-compose.host.yml")
-# The media engine's image for this run, when it is not the pin: a layer of its own, so the pin in
-# docker-compose.telephony.yml stays what every other job and a deployment run.
+# The media engine's and the signalling server's images for this run, when they are not the pins: a layer of its
+# own, so the pins in docker-compose.telephony.yml stay what every other job and a deployment run.
 rtp_image="${SIPHON_PBX_E2E_RTP_IMAGE:-}"
-if [ -n "$rtp_image" ]; then
-  printf 'services:\n  siphon-rtp:\n    image: %s\n' "$rtp_image" >"$work/rtp-image.yml"
-  layers+=(-f "$work/rtp-image.yml")
-  printf 'both nodes run siphon-rtp from %s\n' "$rtp_image"
+sip_image="${SIPHON_PBX_E2E_SIP_IMAGE:-}"
+if [ -n "$rtp_image" ] || [ -n "$sip_image" ]; then
+  {
+    printf 'services:\n'
+    [ -z "$rtp_image" ] || printf '  siphon-rtp:\n    image: %s\n' "$rtp_image"
+    [ -z "$sip_image" ] || printf '  siphon-sip:\n    image: %s\n' "$sip_image"
+  } >"$work/engine-images.yml"
+  layers+=(-f "$work/engine-images.yml")
+  printf 'both nodes run siphon-rtp from %s and siphon-sip from %s\n' "${rtp_image:-the pin}" "${sip_image:-the pin}"
 fi
 image="siphon-pbx:$project"
 
@@ -205,6 +211,17 @@ case "$registrar_mode" in
   bundled | valkey) ;;
   *)
     printf 'FAIL: SIPHON_PBX_E2E_REGISTRAR is %s; it is bundled or valkey\n' "$registrar_mode" >&2
+    exit 1
+    ;;
+esac
+# SIPHON_PBX_E2E_ONLY=w1 runs only what W1 needs: both nodes up on one database, an organisation, and W1. It is
+# how W1 is run on a release image older than this branch (the customer's versions), where the cases that
+# follow other releases' behaviour are not the question. W1 itself is the same code, and asserts the same.
+only="${SIPHON_PBX_E2E_ONLY:-}"
+case "$only" in
+  "" | w1) ;;
+  *)
+    printf 'FAIL: SIPHON_PBX_E2E_ONLY is %s; it is empty or w1\n' "$only" >&2
     exit 1
     ;;
 esac
@@ -255,7 +272,9 @@ stack_environment() {
 }
 media_base=$((30000 + $(cksum <<<"$project" | cut -d' ' -f1) % 160 * 16))
 mapfile -t first_environment < <(stack_environment "$first_address" "$first_node" "$media_base")
-mapfile -t second_environment < <(stack_environment "$second_address" "$second_node" "$media_base")
+# Windows of their own: two nodes on one window hand out the same port numbers on their own addresses, which makes
+# a port seen in a capture ambiguous (a node's port and the other's read as one) and hides which engine it is on.
+mapfile -t second_environment < <(stack_environment "$second_address" "$second_node" "$((media_base + 32))")
 
 env "${first_environment[@]}" python3 "$here/image_override.py" --run "$project" \
   --out "$work/image.yml" -- --project-name "$project" "${layers[@]}" || exit 1
@@ -546,6 +565,69 @@ for node in first second; do
     fail "the $node node's siphon-sip did not restore from the Valkey"
 done
 
+# sipp <args...>: a SIPp run on the host's namespace, with the scenarios mounted.
+sipp() { docker run --rm --network host --volume "$work/scenarios:/scenarios:ro" "$sipp_image" "$@"; }
+# sipp_detached <args...>: the same, left running and kept for the finish trap; prints its id.
+sipp_detached() {
+  local container
+  container="$(docker run --detach --network host --volume "$work/scenarios:/scenarios:ro" "$sipp_image" "$@")"
+  phone_containers+=("$container")
+  printf '%s' "$container"
+}
+# phone_passed <container> <what it checked>: the phone's own verdict, from its exit status.
+phone_passed() {
+  local status
+  status="$(timeout 60 docker wait "$1" 2>/dev/null || echo "did not finish")"
+  [ "$status" = 0 ] || {
+    docker logs "$1" 2>&1 | tail -n 40 >&2 || true
+    fail "a phone failed its own checks (exit: $status): $2"
+  }
+}
+# register <node address> <extension> <password> <local port>: a phone registers on that node's siphon-sip.
+register() {
+  printf 'SEQUENTIAL\noffice.test;%s;r%s\n' "$2" "$(date +%s%N)" >"$work/scenarios/register-$2.csv"
+  sipp -sf /scenarios/register_uac.xml -inf "/scenarios/register-$2.csv" -au "$2" -ap "$3" \
+    -m 1 -timeout 30s -i "$1" -p "$4" "$1:5060" >"$work/sipp-register-$2.log" 2>&1 || {
+    tail -n 40 "$work/sipp-register-$2.log" >&2
+    fail "extension $2 did not register on the node at $1"
+  }
+}
+# metric <stack function> <node address> <sample>: one sample from that node's siphon-pbx metrics listener.
+metric() {
+  "$1" exec -T siphon-pbx bash -c \
+    'exec 3<>/dev/tcp/"$1"/9109; printf "GET /metrics HTTP/1.0\r\nHost: metrics\r\n\r\n" >&3; cat <&3' \
+    metrics "$2" | awk -v sample="$3" '$1 == sample {print $2}'
+}
+# engine_log <stack function>: that node's siphon-rtp log without colour escapes.
+engine_log() { "$1" logs --no-color siphon-rtp | sed "s/$(printf '\033')\[[0-9;]*m//g"; }
+# leg_counter <log> <pattern> <counter>: the last value of a counter on the engine's leg lines matching.
+leg_counter() {
+  { printf '%s\n' "$1" | grep -E 'leg="(near|far)"' | grep -E "$2" | grep -o "$3=[0-9]\+" | cut -d= -f2 |
+    tail -n 1; } || true
+}
+
+# engine_session <log> <near remote regex> <far remote regex>: the leg lines of the LAST session whose near leg
+# is the first remote and whose far leg is the second. A leg line carries its session's call_id, so this is
+# one bridge's two legs, never the last line of whichever session happened to end last (a bot's, a hold's).
+# Regexes by environment, because awk -v would read the backslashes in them.
+engine_session() {
+  local log="$1" id
+  id="$(printf '%s\n' "$log" | NEAR="remote=$2( |\$)" FAR="remote=$3" awk '
+    /leg="(near|far)"/ {
+      match($0, /call_id=[^ ]+/)
+      id = substr($0, RSTART, RLENGTH)
+      if ($0 ~ /leg="near"/ && $0 ~ ENVIRON["NEAR"]) near[id] = 1
+      if ($0 ~ /leg="far"/ && $0 ~ ENVIRON["FAR"]) far[id] = 1
+      order[++count] = id
+    }
+    END { for (index_ = count; index_ > 0; index_--) if (near[order[index_]] && far[order[index_]]) { print order[index_]; exit } }')"
+  [ -n "$id" ] || return 0
+  printf '%s\n' "$log" | grep -F -- "$id " | grep -E 'leg="(near|far)"' || true
+}
+
+uri_encoded() { jq -rn --arg value "$1" '$value | @uri'; }
+
+if [ -z "$only" ]; then
 step "three carriers, each verifying its own trunk's digest and keeping the contacts it holds"
 for index in 1 2 3; do
   container="$(docker run --detach --network host --user "$(id -u):$(id -g)" \
@@ -698,66 +780,6 @@ step "both nodes, every trunk registered from exactly one: passed"
 
 # ── B: ringing a phone registered on the other node ──────────────────────────────────────────────────────
 
-# sipp <args...>: a SIPp run on the host's namespace, with the scenarios mounted.
-sipp() { docker run --rm --network host --volume "$work/scenarios:/scenarios:ro" "$sipp_image" "$@"; }
-# sipp_detached <args...>: the same, left running and kept for the finish trap; prints its id.
-sipp_detached() {
-  local container
-  container="$(docker run --detach --network host --volume "$work/scenarios:/scenarios:ro" "$sipp_image" "$@")"
-  phone_containers+=("$container")
-  printf '%s' "$container"
-}
-# phone_passed <container> <what it checked>: the phone's own verdict, from its exit status.
-phone_passed() {
-  local status
-  status="$(timeout 60 docker wait "$1" 2>/dev/null || echo "did not finish")"
-  [ "$status" = 0 ] || {
-    docker logs "$1" 2>&1 | tail -n 40 >&2 || true
-    fail "a phone failed its own checks (exit: $status): $2"
-  }
-}
-# register <node address> <extension> <password> <local port>: a phone registers on that node's siphon-sip.
-register() {
-  printf 'SEQUENTIAL\noffice.test;%s;r%s\n' "$2" "$(date +%s%N)" >"$work/scenarios/register-$2.csv"
-  sipp -sf /scenarios/register_uac.xml -inf "/scenarios/register-$2.csv" -au "$2" -ap "$3" \
-    -m 1 -timeout 30s -i "$1" -p "$4" "$1:5060" >"$work/sipp-register-$2.log" 2>&1 || {
-    tail -n 40 "$work/sipp-register-$2.log" >&2
-    fail "extension $2 did not register on the node at $1"
-  }
-}
-# metric <stack function> <node address> <sample>: one sample from that node's siphon-pbx metrics listener.
-metric() {
-  "$1" exec -T siphon-pbx bash -c \
-    'exec 3<>/dev/tcp/"$1"/9109; printf "GET /metrics HTTP/1.0\r\nHost: metrics\r\n\r\n" >&3; cat <&3' \
-    metrics "$2" | awk -v sample="$3" '$1 == sample {print $2}'
-}
-# engine_log <stack function>: that node's siphon-rtp log without colour escapes.
-engine_log() { "$1" logs --no-color siphon-rtp | sed "s/$(printf '\033')\[[0-9;]*m//g"; }
-# leg_counter <log> <pattern> <counter>: the last value of a counter on the engine's leg lines matching.
-leg_counter() {
-  { printf '%s\n' "$1" | grep -E 'leg="(near|far)"' | grep -E "$2" | grep -o "$3=[0-9]\+" | cut -d= -f2 |
-    tail -n 1; } || true
-}
-
-# engine_session <log> <near remote regex> <far remote regex>: the leg lines of the LAST session whose near leg
-# is the first remote and whose far leg is the second. A leg line carries its session's call_id, so this is
-# one bridge's two legs, never the last line of whichever session happened to end last (a bot's, a hold's).
-# Regexes by environment, because awk -v would read the backslashes in them.
-engine_session() {
-  local log="$1" id
-  id="$(printf '%s\n' "$log" | NEAR="remote=$2( |\$)" FAR="remote=$3" awk '
-    /leg="(near|far)"/ {
-      match($0, /call_id=[^ ]+/)
-      id = substr($0, RSTART, RLENGTH)
-      if ($0 ~ /leg="near"/ && $0 ~ ENVIRON["NEAR"]) near[id] = 1
-      if ($0 ~ /leg="far"/ && $0 ~ ENVIRON["FAR"]) far[id] = 1
-      order[++count] = id
-    }
-    END { for (index_ = count; index_ > 0; index_--) if (near[order[index_]] && far[order[index_]]) { print order[index_]; exit } }')"
-  [ -n "$id" ] || return 0
-  printf '%s\n' "$log" | grep -F -- "$id " | grep -E 'leg="(near|far)"' || true
-}
-
 step "B: 201 registers on the first node, 202 on the second"
 password_201="$(api_call POST /extensions/201/credential | jq -r .password)"
 password_202="$(api_call POST /extensions/202/credential | jq -r .password)"
@@ -843,7 +865,6 @@ printf '   (first engine: caller in %s, to the second node %s; second engine: fr
 [ "${across_in:-0}" -gt 0 ] || fail "the second node's engine received nothing from the first: $second_legs"
 [ "${phone_out:-0}" -gt 0 ] || fail "the second node's engine carried nothing to 202: $second_legs"
 
-uri_encoded() { jq -rn --arg value "$1" '$value | @uri'; }
 # captured <api_call or operator_call> <captures path> <call id> <jq condition over the SIP texts captured for
 # the call>: waits until what that caller reads of the exchange satisfies the condition.
 captured() {
@@ -1660,6 +1681,8 @@ jq -e '.destinations_status == 200
   fail "202 is on no call, and the bot on the first node read: $seen"
 step "a bot reads an extension on the other node's call as busy, and free after it: passed"
 
+fi # [ -z "$only" ]: everything above is the cluster's own cases; W1 needs none of their state
+
 # ── W1: a warm transfer to a number whose trunk the OTHER node owns ──────────────────────────────────────────
 
 step "W1: a recorded call and its bot on the node that does not own the trunk; the bot's warm consult of a number crosses the owner hop"
@@ -1683,8 +1706,14 @@ step "W1: a recorded call and its bot on the node that does not own the trunk; t
 #    owner's controller (cluster.rs call_out) has no recording verb and nothing here renders a recorder for it.
 w_caller_number="+15550160"
 w_destination_number="+15550189"
-w_caller_sip_port=5401
+# The caller is a carrier of its own, at an address no other party of the run has and listed as a trunk with a
+# digest credential: siphon-sip answers a challenge to the bridge's re-INVITE from the credential of the gateway
+# the caller is, which is how the customer's carrier could challenge it (see invite_transferred_challenged_uac.xml).
+w_caller_address="$first_prefix.6"
+w_caller_sip_port=5402
 w_caller_media_port=6401
+w_bot_address="$first_prefix.4"
+w_bot_port=9003
 w_carrier_sip_port=5098
 w_carrier_media_port=6498
 w_hop_text="placing a call out through a trunk this node registers, for another node's call"
@@ -1737,6 +1766,13 @@ done
 api_call GET /trunks | jq -e --arg id "$w_trunk" '.[] | select(.id == $id) | .outbound_via_owner == true' >/dev/null ||
   fail "the strict carrier's trunk does not send its calls out from its owner"
 
+# The caller's own trunk: a gateway at the caller's address and port, digest credential, which neither registers
+# nor sends anything: it is how siphon-sip knows whose challenge it is answering.
+api_call POST /trunks "$(jq -cn --arg host "$w_caller_address" --argjson port "$w_caller_sip_port" '{
+  name: "Carrier C", direction: "both", host: $host, port: $port, transport: "udp", authentication: "digest",
+  username: "trunk-c", password: "the secret of trunk c", realm: "carrier.example", registers: false,
+  source_networks: [($host + "/32")]}')" | jq -e .id >/dev/null || fail "the caller's trunk was not created"
+
 # The consult goes out through the organisation's outbound flow: one trunk, the strict carrier's.
 api_call POST /trunks/numbers "$(jq -cn --arg number "$w_caller_number" '{from: $number}')" >/dev/null ||
   fail "$w_caller_number was not added to the organisation's numbers"
@@ -1759,9 +1795,14 @@ api_call PUT /settings/transfer-destinations "$(jq -cn --arg number "$w_destinat
   destinations: [{name: "desk", description: "A desk outside the office", target: {number: $number},
     modes: ["cold", "warm"]}], allow_any_number: false}')" |
   jq -e '.destinations | length == 1' >/dev/null || fail "the warm transfer destination for the bot was not set"
+# The bot, of this case's own: the same stub the other cases use, on a port of its own.
+w_bot_secret="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+w_bot_id="$(api_call POST /voice-bots "$(jq -cn --arg endpoint "ws://$w_bot_address:$w_bot_port/stream" \
+  --arg secret "$w_bot_secret" '{name: "Warm transfer bot", endpoint: $endpoint, secret: $secret}')" | jq -r .id)"
+[ -n "$w_bot_id" ] && [ "$w_bot_id" != null ] || fail "the voice bot of W1 was not configured"
 # The caller's flow: recorded (a Record step), then the voice bot. The recording is the shape of the report.
 w_flow="$(api_call POST /flows '{"name": "Recorded assistant that transfers warm"}' | jq -r .id)"
-api_call PUT "/flows/$w_flow/draft" "$(jq -cn --arg bot "$bot_id" --arg number "$w_caller_number" '{revision: 1, flow: {
+api_call PUT "/flows/$w_flow/draft" "$(jq -cn --arg bot "$w_bot_id" --arg number "$w_caller_number" '{revision: 1, flow: {
   name: "Recorded assistant that transfers warm",
   nodes: [
     {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: [$number]}},
@@ -1784,8 +1825,8 @@ api_call POST "/flows/$w_flow/publish" '{"revision": 2}' | jq -e '.result == "pu
 
 # The bot serves the caller's connection and the consult's, and accepts the consult. It asks the caller's own node.
 w_bot="$(docker run --detach --network host --volume "$work/scenarios:/scenarios:ro" "$python_image" \
-  python /scenarios/stub_bot.py --host "$bot_address" --port "$bot_port" \
-  --pbx "http://$second_address:$port" --secret "$bot_secret" \
+  python /scenarios/stub_bot.py --host "$w_bot_address" --port "$w_bot_port" \
+  --pbx "http://$second_address:$port" --secret "$w_bot_secret" \
   --finish --listen-secs 2 --linger-secs 1 --calls 2 --consult accept \
   --transfer '[{"destination": "desk", "mode": "warm", "summary": "wants to change an order"}]')"
 phone_containers+=("$w_bot")
@@ -1817,15 +1858,12 @@ w_hop_second_before="$(second logs --no-color siphon-pbx | grep -c -F "$w_hop_te
 w_bridge_first_before="$(sip_log first | grep -c -F "$w_bridge_text" || true)"
 w_bridge_second_before="$(sip_log second | grep -c -F "$w_bridge_text" || true)"
 
-# The caller: a plain-RTP carrier call into the SECOND node, who stays on the call 14 s after the join, which is
-# longer than the audio streamed lasts (12 s), so each direction carries it whole.
-sed 's|<pause milliseconds="4000" />|<pause milliseconds="14000" />|' \
-  "$work/scenarios/invite_transferred_uac.xml" >"$work/scenarios/invite_transferred_long_uac.xml"
-grep -q 'milliseconds="14000"' "$work/scenarios/invite_transferred_long_uac.xml" ||
-  fail "the caller's scenario no longer has the pause W1 stretches"
+# The caller: a plain-RTP carrier call into the SECOND node that challenges the bridge's re-INVITE with 401 and
+# stays on the call 14 s after the join, which is longer than the audio streamed lasts (12 s), so each direction
+# carries it whole.
 w_call_id="cluster-w1-$(date +%s%N)@example.invalid"
-sipp -sf /scenarios/invite_transferred_long_uac.xml -i "$second_address" -p "$w_caller_sip_port" \
-  -mi "$second_address" -mp "$w_caller_media_port" -s "$w_caller_number" -cid_str "$w_call_id" \
+sipp -sf /scenarios/invite_transferred_challenged_uac.xml -i "$w_caller_address" -p "$w_caller_sip_port" \
+  -mi "$w_caller_address" -mp "$w_caller_media_port" -s "$w_caller_number" -cid_str "$w_call_id" \
   -m 1 -timeout 150s -timeout_error "$second_address:5060" >"$work/sipp-w1.log" 2>&1 || {
   tail -n 40 "$work/sipp-w1.log" >&2
   docker logs "$w_bot" 2>&1 | tail -n 20 >&2
@@ -1881,7 +1919,7 @@ w_first_session=""
 for _ in $(seq 60); do
   w_second_legs="$(engine_log second | tail -n +"$((w_second_engine_before + 1))")"
   w_first_legs="$(engine_log first | tail -n +"$((w_first_engine_before + 1))")"
-  w_second_session="$(engine_session "$w_second_legs" "$(escaped "$second_address"):$w_caller_media_port" "$(escaped "$first_address"):")"
+  w_second_session="$(engine_session "$w_second_legs" "$(escaped "$w_caller_address"):$w_caller_media_port" "$(escaped "$first_address"):")"
   w_first_session="$(engine_session "$w_first_legs" "$(escaped "$carrier_address"):$w_carrier_media_port" "$(escaped "$second_address"):")"
   [ -n "$w_second_session" ] && [ -n "$w_first_session" ] && break
   sleep 1
@@ -1893,14 +1931,14 @@ w_tshark() {
   tshark -n -r "$capture_file" -d "udp.port==$w_caller_sip_port,sip" -d "udp.port==$w_carrier_sip_port,sip" \
     -d "udp.port==$w_caller_media_port,rtp" -d "udp.port==$w_carrier_media_port,rtp" "$@" 2>>"$work/w1-tshark-errors.txt"
 }
-w_join_time="$(w_tshark -Y "sip.Method == \"INVITE\" && ip.dst == $second_address && udp.dstport == $w_caller_sip_port" \
+w_join_time="$(w_tshark -Y "sip.Method == \"INVITE\" && ip.dst == $w_caller_address && udp.dstport == $w_caller_sip_port" \
   -T fields -e frame.time_epoch | tail -n 1)"
 w_rtp_to_caller=0
 w_rtp_from_caller=0
 if [ -n "$w_join_time" ]; then
-  w_rtp_to_caller="$(w_tshark -Y "rtp && ip.dst == $second_address && udp.dstport == $w_caller_media_port && frame.time_epoch > $w_join_time" \
+  w_rtp_to_caller="$(w_tshark -Y "rtp && ip.dst == $w_caller_address && udp.dstport == $w_caller_media_port && frame.time_epoch > $w_join_time" \
     -T fields -e frame.number | wc -l | tr -d ' ')"
-  w_rtp_from_caller="$(w_tshark -Y "rtp && ip.src == $second_address && udp.srcport == $w_caller_media_port && frame.time_epoch > $w_join_time" \
+  w_rtp_from_caller="$(w_tshark -Y "rtp && ip.src == $w_caller_address && udp.srcport == $w_caller_media_port && frame.time_epoch > $w_join_time" \
     -T fields -e frame.number | wc -l | tr -d ' ')"
 fi
 
@@ -1921,6 +1959,35 @@ first_caller_in="$(leg_counter "$w_first_session" 'leg="far"' packets_in)"
 first_caller_out="$(leg_counter "$w_first_session" 'leg="far"' packets_out)"
 first_dest_in="$(leg_counter "$w_first_session" 'leg="near"' packets_in)"
 first_dest_out="$(leg_counter "$w_first_session" 'leg="near"' packets_out)"
+# The hop, as the capture has it. The caller's node answers the owner's offer in the ACK of the consult's INVITE
+# (a delayed offer) with the port of the consult's own media endpoint, and the bridge then re-offers the owner
+# from the endpoint of the pair it builds: the port in that re-INVITE has to be a different one, which is what
+# the customer's capture showed (the owner re-offered a new port). The nodes' media windows differ in this run,
+# so a port is one node's alone and cannot be read as the other's.
+w_hop_invites="$(w_tshark -Y "sip.Method == \"INVITE\" && ip.src == $second_address && ip.dst == $first_address && frame contains \"X-Siphon-Cluster\"" \
+  -T fields -e frame.number -e sip.Call-ID -e sdp.media)"
+w_hop_call_id="$(awk -F'\t' 'NR == 1 { print $2 }' <<<"$w_hop_invites")"
+w_hop_answer_port=""
+w_hop_reoffer_port=""
+w_reoffer_time=""
+w_old_endpoint_rtp=0
+w_old_endpoint_last=""
+if [ -n "$w_hop_call_id" ]; then
+  w_hop_answer_port="$(w_tshark -Y "sip.Method == \"ACK\" && ip.src == $second_address && ip.dst == $first_address && sip.Call-ID == \"$w_hop_call_id\" && sdp" \
+    -T fields -e sdp.media | awk 'NR == 1 { print $2 }')"
+  w_reoffer="$(w_tshark -Y "sip.Method == \"INVITE\" && ip.src == $second_address && ip.dst == $first_address && sip.Call-ID == \"$w_hop_call_id\" && sdp" \
+    -T fields -e frame.time_epoch -e sdp.media | awk -F'\t' 'NR == 1 { print }')"
+  w_reoffer_time="$(awk -F'\t' '{ print $1 }' <<<"$w_reoffer")"
+  w_hop_reoffer_port="$(awk -F'\t' '{ print $2 }' <<<"$w_reoffer" | awk '{ print $2 }')"
+fi
+if [[ "$w_hop_answer_port" =~ ^[0-9]+$ && -n "$w_reoffer_time" ]]; then
+  # The consult's old endpoint, still sending toward the owner after the owner was re-offered: the bot's and the
+  # destination's audio of the consult, up to the moment that endpoint is deleted.
+  w_old_endpoint_times="$(w_tshark -Y "udp && ip.src == $second_address && ip.dst == $first_address && udp.srcport == $w_hop_answer_port && frame.time_epoch > $w_reoffer_time" \
+    -T fields -e frame.time_epoch)"
+  w_old_endpoint_rtp="$(grep -c . <<<"$w_old_endpoint_times" || true)"
+  w_old_endpoint_last="$(tail -n 1 <<<"$w_old_endpoint_times")"
+fi
 w_sdp_of() { # <node address>: every INVITE and every 200 carrying SDP that node sent or received, as the capture has them
   w_tshark -Y "(sip.Method == \"INVITE\" || (sip.Status-Code == 200 && sdp)) && ip.addr == $1" \
     -T fields -e frame.number -e frame.time_relative -e ip.src -e udp.srcport -e ip.dst -e udp.dstport \
@@ -1939,30 +2006,48 @@ w_report="$(
     "${first_caller_out:-none}" "${first_dest_in:-none}" "${first_dest_out:-none}"
   printf 'tshark, on the caller'"'"'s media port %s after the join (re-INVITE to it at %s): received %s RTP, sent %s\n' \
     "$w_caller_media_port" "${w_join_time:-never seen}" "$w_rtp_to_caller" "$w_rtp_from_caller"
+  printf 'hop port on the second node: %s in the ACK of the consult (CSeq 1), %s in the re-INVITE at %s\n' \
+    "${w_hop_answer_port:-none}" "${w_hop_reoffer_port:-none}" "${w_reoffer_time:-never seen}"
+  printf 'the consult'"'"'s old endpoint (port %s) sent the owner %s packets after that re-INVITE, the last at %s\n' \
+    "${w_hop_answer_port:-none}" "$w_old_endpoint_rtp" "${w_old_endpoint_last:-never}"
   printf -- '--- the join'"'"'s session, second node engine:\n%s\n' "${w_second_session:-none found}"
   printf -- '--- the join'"'"'s session, first node engine:\n%s\n' "${w_first_session:-none found}"
   for node in second first; do
     address="$(address_of "$([ "$node" = first ] && echo "$first_node" || echo "$second_node")")"
     printf -- '--- INVITEs and 200 with SDP at the %s node (%s): frame, time, from, to, method, CSeq, c=, m=\n' "$node" "$address"
     w_sdp_of "$address"
-    printf -- '--- the %s node'"'"'s siphon-sip on re-INVITEs and bridges:\n' "$node"
-    sip_log "$node" | grep -i -E "re-?invite|bridge" | tail -n 20 || true
+    printf -- '--- the %s node'"'"'s siphon-sip on re-INVITEs, bridges and challenges:\n' "$node"
+    sip_log "$node" | grep -i -E "re-?invite|bridge|in-dialog request challenged" | tail -n 20 || true
+    printf -- '--- the %s node'"'"'s engine: offers, re-offers, answers and every passthrough drop or latch line of the call:\n' "$node"
+    if [ "$node" = first ]; then w_skip="$w_first_engine_before"; else w_skip="$w_second_engine_before"; fi
+    engine_log "$node" | tail -n +"$((w_skip + 1))" |
+      grep -E 'DEBUG passthrough drop|latch|re-offer|answer applied|call created|call finished|verb="(offer|answer|reoffer|delete)"' |
+      cut -c1-420 || true
   done
 )"
 printf '%s\n' "$w_report" >"$work/w1-evidence.txt"
 printf '%s\n' "$w_report"
 
 # 1. The consult really carried NO SDP over the owner hop, and the capture can see SDP on that very dialog.
-w_hop_invites="$(w_tshark -Y "sip.Method == \"INVITE\" && ip.src == $second_address && ip.dst == $first_address && frame contains \"X-Siphon-Cluster\"" \
-  -T fields -e frame.number -e sip.Call-ID -e sdp.media)"
 [ -n "$w_hop_invites" ] || w_fail "the capture holds no INVITE over the owner hop (second node to first with X-Siphon-Cluster)"
-w_hop_call_id="$(awk -F'\t' 'NR == 1 { print $2 }' <<<"$w_hop_invites")"
 [ -z "$(awk -F'\t' 'NR == 1 { print $3 }' <<<"$w_hop_invites")" ] ||
   w_fail "the consult's INVITE over the owner hop carried SDP, so this is not the delayed offer the report has: $w_hop_invites"
 # The control: the same dialog carries SDP in its 200, so an INVITE without it is the INVITE's, not the capture's.
 [ -n "$(w_tshark -Y "sip.Status-Code == 200 && ip.src == $first_address && ip.dst == $second_address && sip.Call-ID == \"$w_hop_call_id\" && sdp" \
   -T fields -e sdp.media)" ] ||
   w_fail "the owner hop's 200 carries no SDP either, so the capture cannot tell a delayed offer from a missing body"
+
+# 1b. The caller's node moved the consult's hop endpoint at the bridge, as the customer's did: the port it
+# re-offers the owner from is not the one it answered the owner with, and the consult's old endpoint went on
+# sending toward the owner for a while after the re-offer (at least 10 packets, 200 ms of 20 ms audio): the
+# window in which the old endpoint and the new one are both sending at the owner, which the 401 beside the
+# bridge's re-INVITE holds open.
+[[ "$w_hop_answer_port" =~ ^[0-9]+$ ]] || w_fail "the capture holds no ACK with SDP for the consult's INVITE over the hop"
+[[ "$w_hop_reoffer_port" =~ ^[0-9]+$ ]] || w_fail "the capture holds no re-INVITE with SDP from the second node over the hop"
+[ "$w_hop_answer_port" != "$w_hop_reoffer_port" ] ||
+  w_fail "the hop endpoint did not move at the bridge: port $w_hop_answer_port in the ACK and in the re-INVITE"
+[ "$w_old_endpoint_rtp" -ge 10 ] ||
+  w_fail "the consult's old endpoint sent the owner only $w_old_endpoint_rtp packets after the re-offer: the window of two senders is not there"
 
 # 2. Media in all four directions on both engines, near the audio streamed.
 for counter in second_caller_in second_caller_out second_dest_in second_dest_out \
@@ -1981,8 +2066,10 @@ done
   w_fail "the caller received $w_rtp_to_caller RTP packets after the join, not $w_minimum to $w_maximum: the destination is not heard"
 
 # Put back what the later steps ran with: the first outbound flow, and the strict carrier's trunk stops registering.
-api_call PUT /organisation/outbound-flow "$(jq -cn --arg flow "$out_flow" '{flow_id: $flow}')" >/dev/null ||
-  fail "the organisation's outbound flow was not put back"
+if [ -n "${out_flow:-}" ]; then
+  api_call PUT /organisation/outbound-flow "$(jq -cn --arg flow "$out_flow" '{flow_id: $flow}')" >/dev/null ||
+    fail "the organisation's outbound flow was not put back"
+fi
 api_call PUT "/trunks/$w_trunk" "$(jq -cn --arg host "$carrier_address" --argjson port "$w_carrier_sip_port" \
   --argjson interval "$registration_interval" '{
   name: "Carrier W", direction: "both", host: $host, port: $port, transport: "udp",
@@ -1992,6 +2079,9 @@ api_call PUT "/trunks/$w_trunk" "$(jq -cn --arg host "$carrier_address" --argjso
 docker rm --force "$w_carrier" >/dev/null 2>&1 || true
 
 step "a warm transfer to a number through another node's trunk carries audio both ways on both engines: passed"
+if [ -n "$only" ]; then
+  exit 0
+fi
 
 # ── T1: a siphon-sip killed outright clears the trunk binding it left, when it restarts ──────────────────
 

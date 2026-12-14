@@ -11,6 +11,11 @@ on:
         required: false
         default: ""
         type: string
+      sip_image:
+        description: "siphon-sip image the two-node cluster job runs both nodes' signalling from (for example ghcr.io/siphon-project/siphon-sip:1.22.4); empty runs the pin in deploy/docker-compose.telephony.yml"
+        required: false
+        default: ""
+        type: string
 
 # Only the latest commit on a ref matters — cancel superseded in-flight runs.
 concurrency:
@@ -772,6 +777,7 @@ jobs:
           SIPHON_PBX_E2E_PREBUILT_IMAGE: siphon-pbx:ci-${{ github.run_id }}-${{ github.run_attempt }}
           SIPHON_PBX_E2E_PROJECT: siphon-pbx-cluster-e2e-${{ github.run_id }}-${{ github.run_attempt }}
           SIPHON_PBX_E2E_RTP_IMAGE: ${{ inputs.rtp_image }}
+          SIPHON_PBX_E2E_SIP_IMAGE: ${{ inputs.sip_image }}
           SIPHON_PBX_E2E_ARTIFACTS: ${{ github.workspace }}/cluster-artifacts
       # Both nodes' siphon-sip, siphon-rtp and siphon-pbx logs and W1's capture of both nodes' SIP and media,
       # pass or fail: what a report on a one-way audio finding is written from.
@@ -825,6 +831,7 @@ jobs:
           SIPHON_PBX_E2E_REGISTRAR: valkey
           SIPHON_PBX_E2E_PROJECT: siphon-pbx-cluster-valkey-e2e-${{ github.run_id }}-${{ github.run_attempt }}
           SIPHON_PBX_E2E_RTP_IMAGE: ${{ inputs.rtp_image }}
+          SIPHON_PBX_E2E_SIP_IMAGE: ${{ inputs.sip_image }}
           SIPHON_PBX_E2E_ARTIFACTS: ${{ github.workspace }}/cluster-valkey-artifacts
       - name: keep both nodes' logs and the media capture
         if: always()

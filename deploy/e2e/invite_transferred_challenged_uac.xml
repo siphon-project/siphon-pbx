@@ -1,0 +1,155 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  A carrier delivering a call that is then transferred away from the party it was connected to, as
+  invite_transferred_uac.xml, with ONE difference that is the whole point: **it challenges the bridge's
+  re-INVITE with 401.** The re-INVITE that moves this party onto the pair the transfer made is first answered
+  401 with a digest challenge, after a pause a carrier's own latency might add, and only the authenticated
+  retry is accepted (200). siphon-sip answers it from the credentials of the gateway this party is, so the
+  bridge forms late: the far party has been re-offered already, and this party's old media is still up for the
+  whole pause. That window is what cluster.sh's W1 is built around.
+
+    -s <number>    the dialled number, the Request-URI's user part
+    -cid_str <id>  the Call-ID
+
+  The retry is REQUIRED, with an Authorization header: a bridge that did not answer the challenge is a call
+  that fell over, and an optional recv would pass it. Audio after the retry is streamed for longer than the
+  audio lasts, so a counter is read over a whole stream.
+-->
+<scenario name="A carrier call that is transferred, its bridge re-INVITE challenged first">
+
+  <send retrans="500">
+    <![CDATA[
+
+INVITE sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>
+Call-ID: [call_id]
+CSeq: 1 INVITE
+Contact: <sip:+15550142@[local_ip]:[local_port];transport=[transport]>
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=caller 53655765 2353687637 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0 101
+a=rtpmap:0 PCMU/8000
+a=rtpmap:101 telephone-event/8000
+a=fmtp:101 0-16
+]]>
+  </send>
+
+  <recv response="100" optional="true" />
+  <recv response="183" optional="true" />
+  <recv response="180" optional="true" />
+
+  <recv response="200" rtd="true" />
+
+  <send>
+    <![CDATA[
+
+ACK sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+[last_Via:]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 1 ACK
+Max-Forwards: 70
+Content-Length: 0
+
+]]>
+  </send>
+
+  <!-- Audio, so the relay has something of this party's to carry across the transfer. -->
+  <nop><action><exec play_pcap_audio="/scenarios/voicemail.pcap" /></action></nop>
+
+  <!-- The transfer moving this party onto the new one: challenged first. -->
+  <recv request="INVITE" timeout="60000" crlf="true" />
+
+  <pause milliseconds="800" />
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 401 Unauthorized
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+WWW-Authenticate: Digest realm="carrier.example", nonce="e2e5c0ffee0123456789", algorithm=MD5, qop="auth"
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv request="ACK" timeout="5000" />
+
+  <!-- The retry: the same re-INVITE, at the next CSeq, carrying the credential. -->
+  <recv request="INVITE" timeout="10000" crlf="true">
+    <action>
+      <ereg regexp="^Digest " search_in="hdr" header="Authorization:" check_it="true" assign_to="retried_with_credentials" />
+      <log message="the bridge's re-INVITE was retried with credentials: [$retried_with_credentials]" />
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:+15550142@[local_ip]:[local_port];transport=[transport]>
+User-Agent: siphon-pbx-e2e
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=caller 53655765 2353687638 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0 101
+a=rtpmap:0 PCMU/8000
+a=rtpmap:101 telephone-event/8000
+a=fmtp:101 0-16
+]]>
+  </send>
+
+  <recv request="ACK" timeout="20000" />
+
+  <!-- More audio, now across the pair the transfer made: this is the stretch the engine's counters for
+       the new session are read over, and the only one that says the transferred call carries sound. -->
+  <nop><action><exec play_pcap_audio="/scenarios/voicemail.pcap" /></action></nop>
+  <pause milliseconds="14000" />
+
+  <!-- This party ends the call, so the teardown — and so the engine's per-leg summary the step reads —
+       is the same whatever the far end does next. -->
+  <send retrans="500">
+    <![CDATA[
+
+BYE sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 2 BYE
+Max-Forwards: 70
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv response="200" />
+
+</scenario>
