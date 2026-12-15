@@ -1270,6 +1270,23 @@ pub(crate) fn input_for(event: &CallEvent, channel: &str) -> Option<CallInput> {
                 None
             }
         },
+        // **A bridge the call asked for was refused**, after the `bridge` verb itself answered: the verb's
+        // reply is only the local action. Both legs are as they were. Carried to the call's own path, where
+        // a warm transfer waiting on its join fails on it; anywhere else it changes nothing.
+        SipEvent::BridgeFailed => match event.bridge_failed() {
+            Some(failed) => Some(CallInput::BridgeFailed {
+                stage: failed.stage.as_str().to_owned(),
+                code: failed.code,
+            }),
+            None => {
+                tracing::error!(
+                    channel,
+                    "a bridge failed and its payload could not be read, so a transfer waiting on it \
+                     would hear nothing"
+                );
+                None
+            }
+        },
         // The caller's own leg went to answered. A dial's answer arrives as `DialAnswered` above,
         // which names the branch that took it; this stays because the caller leg can be answered
         // without a dial — and because the actor ignores whichever of the two arrives second.
@@ -3287,6 +3304,41 @@ mod tests {
         assert_eq!(
             input_for(&relaying, "channel-1"),
             Some(CallInput::MediaSessionReplaced { anchored: false })
+        );
+    }
+
+    /// A refused bridge reaches the call's own path with the stage and status siphon-sip named. Driven
+    /// through `input_for`, with the payload shape the SDK's own tests use for it.
+    #[test]
+    fn a_refused_bridge_reaches_the_call_with_the_stage_and_status() {
+        let kind = SipEvent::from("BridgeFailed");
+        assert_eq!(kind, SipEvent::BridgeFailed, "it is a typed variant");
+        let failed = event(
+            "BridgeFailed",
+            serde_json::json!({
+                "stage": "offering_anchor",
+                "code": 401,
+                "peer_sip_call_id": "peer@example.invalid",
+            }),
+        );
+        assert_eq!(
+            input_for(&failed, "channel-1"),
+            Some(CallInput::BridgeFailed {
+                stage: "offering_anchor".to_owned(),
+                code: Some(401),
+            })
+        );
+        // A status the leg did not give is carried as none, not invented.
+        let silent = event(
+            "BridgeFailed",
+            serde_json::json!({ "stage": "offering_peer" }),
+        );
+        assert_eq!(
+            input_for(&silent, "channel-1"),
+            Some(CallInput::BridgeFailed {
+                stage: "offering_peer".to_owned(),
+                code: None,
+            })
         );
     }
 

@@ -8,6 +8,13 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A voice bot's warm transfer is settled on the bridge's real outcome (#582).** The bridge verb's reply is only
+  the local action; the caller's carrier can still refuse the re-INVITE, which siphon-sip reports as a failed bridge
+  after the verb answered. The transfer used to be answered "completed" at once and the refusal went unread, leaving
+  the call with nothing driving it. It now completes when the caller's bridge forms, and when the bridge fails the
+  destination is hung up, the bot is told the transfer failed with siphon-sip's stage and status, and the caller is
+  given back to the bot. The two-node e2e has a case for it.
+
 - **One-way audio after a voice bot's warm transfer on a cluster (#1026).** When the carrier challenged the bridge
   re-INVITE, the media engine on the node that owns the trunk re-latched to the consult's old hop port and refused
   the new one, so the caller heard nothing. siphon-rtp 1.5.0 bars a port a renegotiation has superseded. The

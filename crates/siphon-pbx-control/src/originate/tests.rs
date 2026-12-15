@@ -3402,7 +3402,11 @@ async fn a_bot_on_a_placed_call_consults_first_and_joins_the_caller_only_if_the_
     scripts.push(placed(vec![answered()]));
     scripts.push(placed(vec![answered()]));
     let harness = harness(resolver, scripts);
-    harness.placer.when_phones_ring(vec![ended("bye", None)]);
+    // The accepted consult's bridge forms, which is what the transfer settles on, and then the far end hangs up.
+    harness.placer.when_phones_ring(vec![
+        Heard::Input(CallInput::MediaSessionReplaced { anchored: true }),
+        ended("bye", None),
+    ]);
     let (record, _, (declined, accepted)) = harness
         .serves(|bot| async move {
             let verdict = |consult: usize, report: VoiceReport| {

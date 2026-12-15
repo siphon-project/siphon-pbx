@@ -53,6 +53,11 @@
 #                                        all four directions on BOTH engines and by tshark at the caller. Built
 #                                        to fail while siphon-rtp latches the old remote on a hop leg's re-INVITE.
 #                                        SIPHON_PBX_E2E_RTP_IMAGE runs it against another siphon-rtp image.
+#   W2  a warm transfer whose bridge   as W1, but the caller is a carrier siphon-sip holds no credential for, so the
+#       is refused                       bridge's re-INVITE is challenged and not retried: siphon-sip reports a failed
+#                                        bridge after the bridge verb answered. The bot must be told the transfer
+#                                        failed with a reason, the destination must be hung up (BYE), and the
+#                                        caller must be back with the bot hearing it, then end the call itself.
 #   Q1  one queue, callers on both   a queue of one agent (202, on the second node) with a caller waiting on each
 #       nodes                            node: the agent's phone, which refuses every ring so the queue keeps
 #                                        offering, never has two INVITEs open at once, and was rung more than
@@ -179,7 +184,8 @@ for scenario in register_uac.xml invite_out_nat_uac.xml phone_answers_uas.xml \
   invite_ring_answered_held_uac.xml phone_answers_ended_uas.xml \
   invite_final_uac.xml stub_bot.py invite_voice_bot_uac.xml invite_contact_answered_uac.xml \
   stub_translator.py stub_transcriber.py invite_queue_waits_uac.xml queue_agent_counter.py \
-  invite_transferred_uac.xml invite_transferred_challenged_uac.xml invite_transferred_unchallenged_uac.xml carrier_strict_media_uas.xml; do
+  invite_transferred_uac.xml invite_transferred_challenged_uac.xml invite_transferred_unchallenged_uac.xml carrier_strict_media_uas.xml \
+  invite_transferred_refused_uac.xml carrier_consult_hung_up_uas.xml; do
   cp "$here/$scenario" "$work/scenarios/$scenario"
 done
 sipp_image="ctaloi/sipp:latest@sha256:c459f2340443ddcc159227efc798217dbdaad0dbe88b76b78b1a876aa271986a"
@@ -2134,6 +2140,98 @@ done
   w_fail "the capture saw the caller send only $w_rtp_from_caller RTP packets after the join (the control for the count below)"
 [ "$w_rtp_to_caller" -ge "$w_minimum" ] && [ "$w_rtp_to_caller" -le "$w_maximum" ] ||
   w_fail "the caller received $w_rtp_to_caller RTP packets after the join, not $w_minimum to $w_maximum: the destination is not heard"
+
+# ── W2: the same warm transfer, but the caller's bridge is REFUSED ─────────────────────────────────────────────
+#
+# The bridge verb's reply is only the local action; the caller's carrier can still refuse the re-INVITE, and
+# siphon-sip then reports BridgeFailed with both legs as they were. Here the caller is a carrier at an address
+# whose trunk has NO credential, so siphon-sip cannot answer the 401 and does not retry. siphon-pbx must settle
+# the transfer on that outcome and not on the verb's reply: the bot hears "failed" with a reason (never
+# "completed"), the destination is hung up, and the caller is given back to the bot. Nothing here is loosened:
+# a missing BYE at the destination, a bot told completed, or a caller the bot cannot hear is the finding.
+step "W2: a warm transfer whose bridge the caller's carrier refuses fails, hangs the destination up and gives the caller back to the bot"
+w2_caller_address="$first_prefix.7"
+w2_caller_sip_port=5403
+w2_caller_media_port=6402
+w2_carrier_messages=/tmp/w2-carrier-messages.log
+# The strict carrier of W1 expects a re-INVITE this case never sends: replaced by one that requires the BYE.
+docker rm --force "$w_carrier" >/dev/null 2>&1 || true
+w2_carrier="$(sipp_detached -sf /scenarios/carrier_consult_hung_up_uas.xml -i "$carrier_address" -p "$w_carrier_sip_port" \
+  -mi "$carrier_address" -mp "$w_carrier_media_port" -aa -m 100000 -timeout 3000s \
+  -trace_msg -message_file "$w2_carrier_messages")"
+# The caller's trunk: a gateway the caller is identified by, with no digest credential.
+api_call POST /trunks "$(jq -cn --arg host "$w2_caller_address" --argjson port "$w2_caller_sip_port" '{
+  name: "Carrier D", direction: "inbound", host: $host, port: $port, transport: "udp", authentication: "ip",
+  source_networks: [($host + "/32")]}')" | jq -e .id >/dev/null || fail "W2's caller trunk was not created"
+w2_caller_trunk_written="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
+w2_gateway_loaded=""
+for _ in $(seq 60); do
+  w2_gateway_loaded="$(sip_log second | sed -n 's/.*\([0-9]\{4\}-[0-9-]*T[0-9:.]*Z\).*admin: gateway source refreshed.*/\1/p' |
+    awk -v after="$w2_caller_trunk_written" '$1 > after' | tail -n 1)"
+  [ -n "$w2_gateway_loaded" ] && break
+  sleep 0.5
+done
+[ -n "$w2_gateway_loaded" ] ||
+  fail "the second node's siphon-sip did not load W2's caller gateway within 30 s of the trunk being written"
+# The bot of W1's port again, one more call: the caller's connection, the consult's, and the caller given back.
+w2_bot="$(docker run --detach --network host --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+  python /scenarios/stub_bot.py --host "$w_bot_address" --port "$w_bot_port" \
+  --pbx "http://$second_address:$port" --secret "$w_bot_secret" \
+  --finish --listen-secs 2 --linger-secs 1 --calls 3 --consult accept \
+  --transfer '[{"destination": "desk", "mode": "warm", "summary": "wants to change an order"}]')"
+phone_containers+=("$w2_bot")
+listening=""
+for _ in $(seq 40); do
+  [ "$(docker logs "$w2_bot" 2>&1 | grep -c "is listening on" || true)" -ge 1 ] && listening=1 && break
+  sleep 0.25
+done
+[ -n "$listening" ] || fail "the stub bot of W2 did not start listening"
+w2_call_id="cluster-w2-$(date +%s%N)@example.invalid"
+sipp -sf /scenarios/invite_transferred_refused_uac.xml -i "$w2_caller_address" -p "$w2_caller_sip_port" \
+  -mi "$w2_caller_address" -mp "$w2_caller_media_port" -s "$w_caller_number" -cid_str "$w2_call_id" \
+  -m 1 -timeout 150s -timeout_error "$second_address:5060" >"$work/sipp-w2.log" 2>&1 || {
+  tail -n 40 "$work/sipp-w2.log" >&2
+  docker logs "$w2_bot" 2>&1 | tail -n 20 >&2
+  docker logs "$w2_carrier" 2>&1 | tail -n 20 >&2
+  fail "W2's caller did not stay up through the refused bridge and end the call with its own BYE answered 200"
+}
+timeout 60 docker wait "$w2_bot" >/dev/null 2>&1 || true
+docker logs "$w2_bot" >"$work/w2-bot.txt" 2>&1 || true
+w2_seen="$(sed -n 's/^served: //p' "$work/w2-bot.txt" | jq -s -c .)"
+# The bot was told the transfer FAILED, with a reason that says why: not completed, and not silence.
+jq -e '[.[] | select(.consult != true and .reattached != true)] | length == 1 and (.[0]
+  | .transfers[0].status == 200 and .transfers[0].body.outcome == "failed"
+  and ((.transfers[0].body.reason // "") | length > 0) and .given_back == true)' \
+  <<<"$w2_seen" >/dev/null || fail "the caller's bot was not told its warm transfer failed with a reason: $w2_seen"
+# Back with the bot on the same session, hearing the caller (the positive control beside the failure above).
+jq -e '[.[] | select(.reattached == true)] | length == 1 and (.[0] | .audio_frames_in > 25
+  and .report == {outcome: "finished"} and .report_status == 204)' <<<"$w2_seen" >/dev/null ||
+  fail "the caller was not given back to the bot, hearing the caller, after the refused bridge: $w2_seen"
+# The destination was hung up: its scenario requires the BYE, and its own message log has it.
+w2_bye=""
+for _ in $(seq 30); do
+  docker cp "$w2_carrier:$w2_carrier_messages" "$work/w2-carrier-messages.log" >/dev/null 2>&1 || true
+  w2_bye="$(grep -c '^BYE sip:' "$work/w2-carrier-messages.log" 2>/dev/null || true)"
+  [ "${w2_bye:-0}" -ge 1 ] && break
+  sleep 1
+done
+[ "${w2_bye:-0}" -ge 1 ] || fail "the destination of the refused bridge was never sent a BYE, so it was left up with nobody"
+# The call is over, not stuck: its record was kept, the transfer is on it as failed and never as completed.
+w2_record=""
+for _ in $(seq 30); do
+  w2_record="$(api_call GET "/calls?call_id=$(uri_encoded "$w2_call_id")" | jq -c '.[0] // empty')"
+  [ -n "$w2_record" ] && break
+  sleep 1
+done
+[ -n "$w2_record" ] || fail "the second node kept no record of the call whose bridge was refused"
+jq -e '(.trace | any(.step == "transfer" and .mode == "warm" and .verdict == "failed"))
+  and (.trace | any(.step == "transfer" and .verdict == "completed") | not)' <<<"$w2_record" >/dev/null ||
+  fail "the call whose bridge was refused was kept as $w2_record"
+# And the second node says why, in its own log: the refused bridge, with siphon-sip's stage and status.
+second logs --no-color siphon-pbx | grep -F "the caller could not be joined to the destination that took the call" >/dev/null ||
+  fail "the second node did not log the refused bridge that failed the transfer"
+docker rm --force "$w2_carrier" >/dev/null 2>&1 || true
+step "W2: passed"
 
 # Put back what the later steps ran with: the first outbound flow, and the strict carrier's trunk stops registering.
 if [ -n "${out_flow:-}" ]; then
