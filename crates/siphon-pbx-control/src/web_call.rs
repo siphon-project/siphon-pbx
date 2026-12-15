@@ -177,6 +177,8 @@ pub async fn serve(
             caller_extension: None,
             ims: None,
             teams: None,
+            // Settled by the token, never by a lookup of the number it dials.
+            routed: None,
             started_at,
         },
         control,

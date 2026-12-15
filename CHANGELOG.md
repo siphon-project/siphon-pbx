@@ -6,6 +6,22 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **`context.called.routed`: the number the call was routed by.** A carrier that delivers to a registering trunk's
+  contact often writes the registration's username as the Request-URI user, so a voice bot's brief and a Remote
+  announcement endpoint's request named the username in `called.number` and nothing named the number that was rung.
+  `called.routed` is the number the inbound lookup matched (one a flow claims, or one the organisation owns that the
+  call reached its catch-all by), in E.164, and is absent when it matched none. The call's record and the call detail
+  record carry the same value as `dialled_number` and `callee.number`, so the three agree; a call with no routed
+  number keeps the delivered user part there. `called.number` and `called.uri` are unchanged (#576).
+  **A registration identity stands for its trunk's one number.** When the Request-URI user matches no number and
+  no flow, and it is the registration identity of the one trunk at the source address (its registration number when
+  it has one, else its username), and that trunk has exactly one number assigned in the organisation's numbers (a
+  single number, not a block), the call is routed as if that number had been dialled: the flow that claims it runs,
+  else the catch-all as before, and `routed` names it. A trunk with no numbers, a block or several, another user,
+  or an address while a DNS-named trunk host is unresolved, is left as it was.
+
 ## [1.0.15] - 2026-12-15
 
 ### Fixed

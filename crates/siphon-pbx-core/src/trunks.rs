@@ -1651,6 +1651,96 @@ pub async fn of_organisation_at(
         .map(|row| (TrunkId::new(only), row.get(0))))
 }
 
+/// The number a call stands for when its Request-URI user is the registration identity of the one trunk it
+/// came over, and that trunk holds exactly one number: E.164, or `None`.
+///
+/// A carrier delivering to a registering trunk's contact often writes the registration's own identity there
+/// (the registration number, else the username) and not a number that was dialled. When that identity is
+/// `user`, **the trunk is exactly one trunk at `address`** (the three sources [`peer_at`] reads, whichever
+/// organisation it belongs to) and **it has exactly one entry in the organisation's numbers, a single
+/// number and not a block**, the call is to that number. Anything else is `None`, and every case of it is
+/// the safe direction: a user that is not the identity, no trunk or two at the address with that identity,
+/// a trunk with no numbers, several, or a block, and an address while a DNS-named host is unresolved (another
+/// trunk with the same identity could be there). The call is then routed exactly as it was before this rule.
+///
+/// The number is read into E.164 by [`siphon_pbx_flow::numbers::delivered_e164`], the one reading of a number
+/// a call delivers; no second normaliser.
+pub async fn sole_number_of_registration_identity(
+    database: &Database,
+    hosts: &trunk_hosts::TrunkHosts,
+    address: IpAddr,
+    now: Timestamp,
+    user: &str,
+) -> Result<Option<String>> {
+    if user.is_empty()
+        || matches!(
+            hosts.peer_at(address, now),
+            trunk_hosts::HostPeer::Unsettled(_)
+        )
+    {
+        return Ok(None);
+    }
+    let host = match address {
+        IpAddr::V4(address) => address.to_string(),
+        IpAddr::V6(address) => format!("[{address}]"),
+    };
+    let connection = database.get().await?;
+    let mut candidates: BTreeSet<String> = connection
+        .query(
+            "SELECT trunks.id::text
+             FROM trunks
+             WHERE coalesce(trunks.registration_user, trunks.username) = $3
+               AND (trunks.host = $1
+                    OR EXISTS (SELECT 1 FROM trunk_source_networks
+                               WHERE trunk_source_networks.tenant_id = trunks.tenant_id
+                                 AND trunk_source_networks.trunk_id = trunks.id
+                                 AND trunk_source_networks.network >>= $2))",
+            &[&host, &address, &user],
+        )
+        .await?
+        .iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect();
+    for (_, named) in hosts.trunks_at(address) {
+        if !is_uuid(named.as_str()) {
+            continue;
+        }
+        if connection
+            .query_opt(
+                "SELECT 1 FROM trunks
+                 WHERE id = $1::text::uuid AND coalesce(registration_user, username) = $2",
+                &[&named.as_str(), &user],
+            )
+            .await?
+            .is_some()
+        {
+            candidates.insert(named.as_str().to_owned());
+        }
+    }
+    let mut candidates = candidates.into_iter();
+    let (Some(trunk), None) = (candidates.next(), candidates.next()) else {
+        return Ok(None);
+    };
+    let rows = connection
+        .query(
+            "SELECT lower(span)::text, (upper(span) - 1)::text FROM organisation_numbers
+             WHERE trunk_id = $1::text::uuid LIMIT 2",
+            &[&trunk],
+        )
+        .await?;
+    let [row] = rows.as_slice() else {
+        return Ok(None);
+    };
+    let (first, last) = (row.get::<_, String>(0), row.get::<_, String>(1));
+    if first != last {
+        return Ok(None);
+    }
+    Ok(siphon_pbx_flow::numbers::delivered_e164(
+        None,
+        &format!("+{first}"),
+    ))
+}
+
 /// A trunk's host as an address, or `None` when it is a DNS name and so names no address here. IPv6 is
 /// stored in brackets, which a parser does not take.
 pub fn host_address(host: &str) -> Option<IpAddr> {

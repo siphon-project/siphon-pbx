@@ -1559,7 +1559,7 @@ below), and, depending on the bot's `context` setting, a `context` object saying
   "organisation": { "id": "<uuid>", "external_ref": "CUST-0042", "name": "Example Office",
                     "time_zone": "Europe/Amsterdam", "locale": "nl" },
   "called": { "number": "+15550100", "national": "15550100",
-              "uri": "sip:+15550100@pbx.example.com;user=phone" },
+              "uri": "sip:+15550100@pbx.example.com;user=phone", "routed": "+15550100" },
   "caller": { "number": "+15550142", "national": "15550142", "display_name": "Test Caller",
               "asserted": "+15550142", "privacy": "none" },
   "direction": "inbound",
@@ -1587,6 +1587,23 @@ below), and, depending on the bot's `context` setting, a `context` object saying
     through its dialling plan; or a run of digits longer than an extension and not starting with `0`, which
     is a carrier's E.164 number with the `+` left off), otherwise as delivered. Absent when the Request-URI
     has no user part.
+  - `called.routed` is the number the call was routed by, in E.164: the number of the organisation that the
+    inbound lookup matched (one a flow claims, named or inside a block, or one the organisation owns that the
+    call reached its catch-all by), read by the same function as `called.number`. It is what to go by when a
+    carrier delivers to a registering trunk's contact and writes the registration's username as the
+    Request-URI user, where `called.number` is that username and `called.uri` the Request-URI exactly as before.
+    **Absent** (never `null`, never empty) when the lookup matched no number: a call that reached a flow by its
+    trunk alone, a call to an extension or a feature code, a call this PBX placed, and a match with no E.164
+    form. A remote announcement endpoint is told the same value in its own `context.called.routed`, and the
+    call's record and call detail record carry it as `dialled_number` (and `callee.number`), so all three agree;
+    a call with no routed number keeps the user part as delivered there. Added within version 1: optional, and
+    `number` and `uri` are unchanged.
+  - **A registration identity stands for its trunk's one number** (resolver, `trunks::sole_number_of_registration_identity`).
+    For a call no registration owns whose Request-URI user matches no number and no flow, and equals the registration
+    identity (registration number when set, else username) of the one trunk at the source address, a trunk holding
+    exactly one number (a block of one counts; a block of several, several numbers or none do not) is called as if
+    that number were dialled: a flow that claims it runs, else the organisation's catch-all, and `called.routed`
+    names it. Every other case routes as before, and an address where a DNS-named trunk host is unresolved is one.
   - `caller.number` and `caller.display_name` are the From header's user part and display name, each absent
     when empty. `caller.number` is read into E.164 exactly as `called.number` is, by the same function, so a
     carrier that leaves the `+` off both delivers neither as bare digits; an extension caller stays as

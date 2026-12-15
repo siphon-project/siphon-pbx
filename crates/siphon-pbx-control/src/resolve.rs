@@ -79,6 +79,13 @@ pub enum Resolution {
         /// What the call came through Microsoft Teams as, when it did: the organisation's derived trunk,
         /// which every Contact the caller is shown has to name. See [`crate::control::TeamsCaller`].
         teams: Option<TeamsCaller>,
+        /// The number the lookup matched, in E.164: a number a stored flow claims (named or inside a block), or
+        /// one the organisation owns that the call reached its catch-all by. `None` when no number was matched:
+        /// a call that reached a flow by its trunk alone, a call to an extension, a feature code, an outbound
+        /// call, one from an S-CSCF or Teams, and a match with no E.164 form (a short number). What a voice
+        /// bot's `called.routed`, a remote announcement's and the call's record all carry, so it is decided here
+        /// once.
+        routed: Option<String>,
     },
     /// No flow claims the number and it is not an extension to ring. How the call ends depends on
     /// who placed it.
@@ -1111,6 +1118,7 @@ impl DatabaseResolver {
                 caller_extension,
                 ims: None,
                 teams: Some(teams_caller.clone()),
+                routed: None,
             }
         };
         // A pickup code found here still meets the Pick up block's own gate, which refuses a Teams caller
@@ -1313,6 +1321,7 @@ impl DatabaseResolver {
                     caller_extension,
                     ims: Some(session),
                     teams: None,
+                    routed: None,
                 })
             }
             SessionCase::Originating => {
@@ -1329,6 +1338,7 @@ impl DatabaseResolver {
                     caller_extension: Some(extension.clone()),
                     ims: Some(session.clone()),
                     teams: None,
+                    routed: None,
                 };
                 // The same lookup a registered phone's dial gets. A pickup code found here still meets the
                 // Pick up block's own gate, which admits only the system's registered phones, so an IMS
@@ -1364,6 +1374,7 @@ impl DatabaseResolver {
                         caller_extension,
                         ims: Some(session.clone()),
                         teams: None,
+                        routed: None,
                     });
                 }
                 if extensions::exists(&self.database, &tenant, number).await? {
@@ -1646,6 +1657,7 @@ impl DatabaseResolver {
                 caller_extension: Some(extension.clone()),
                 ims: None,
                 teams: None,
+                routed: None,
             });
         }
         // An emergency number of the calling phone's own organisation, before any claim: see
@@ -1665,6 +1677,7 @@ impl DatabaseResolver {
                 caller_extension: Some(extension.clone()),
                 ims: None,
                 teams: None,
+                routed: None,
             });
         }
         if let Some(live) = flows::live_for_number(&self.database, number).await? {
@@ -1680,6 +1693,9 @@ impl DatabaseResolver {
                 caller_extension,
                 ims: None,
                 teams: None,
+                // A flow claims the number, named or inside a block, so the dialled number is the claimed one
+                // under either spelling.
+                routed: matched_number(number),
             });
         }
         // No stored flow claims the number.
@@ -1698,6 +1714,7 @@ impl DatabaseResolver {
                 caller_extension: Some(extension.clone()),
                 ims: None,
                 teams: None,
+                routed: None,
             });
         }
         // An extension is rung directly by two kinds of caller only: one of the organisation's own
@@ -1751,6 +1768,43 @@ impl DatabaseResolver {
                 caller_extension: None,
                 ims: None,
                 teams: None,
+                routed: None,
+            });
+        }
+        // **A registering trunk's own identity names its one number.** A carrier delivering to the contact a
+        // trunk registered often writes the registration's identity as the Request-URI user, which no flow
+        // claims. Where that is exactly what it is and the trunk holds exactly one number, the call is to
+        // that number: a flow that claims it runs, else the catch-all below, and `routed` names it. Only for
+        // a call no registration owns (a carrier's), and only after nothing claimed the user as written.
+        // See `trunks::sole_number_of_registration_identity` for every case that is left as it was.
+        let identity_number = match (caller.as_ref(), source.address) {
+            (None, Some(address)) => {
+                trunks::sole_number_of_registration_identity(
+                    &self.database,
+                    &self.trunk_hosts,
+                    address,
+                    now,
+                    number,
+                )
+                .await?
+            }
+            _ => None,
+        };
+        if let Some(stood_for) = identity_number.as_deref()
+            && let Some(live) = flows::live_for_number(&self.database, stood_for).await?
+        {
+            let directory = self.load_directory(&live.tenant, now).await?;
+            return Ok(Resolution::Live {
+                tenant: live.tenant,
+                flow_id: Some(live.flow_id),
+                version: live.version,
+                flow: Arc::new(live.document),
+                directory: Arc::new(directory),
+                caller: origin,
+                caller_extension: None,
+                ims: None,
+                teams: None,
+                routed: matched_number(stood_for),
             });
         }
         // Nothing here answers on that number, so it is a call going out, which we pay for. It is
@@ -1784,7 +1838,7 @@ impl DatabaseResolver {
                 }
                 Some(at) if !at.organisations.is_empty() => {
                     let connection = self.database.get().await?;
-                    numbers::owner(&*connection, number)
+                    numbers::owner(&*connection, identity_number.as_deref().unwrap_or(number))
                         .await?
                         .filter(|owner| at.organisations.contains(owner))
                 }
@@ -1794,6 +1848,15 @@ impl DatabaseResolver {
                 && let Some(live) = flows::live_catch_all(&self.database, &owner).await?
             {
                 let directory = self.load_directory(&live.tenant, now).await?;
+                // Matched only when the number is one the organisation owns: a call that reached its
+                // catch-all by the trunk alone matched no number.
+                let dialled = identity_number.as_deref().unwrap_or(number);
+                let routed =
+                    if numbers::owns(&*self.database.get().await?, &live.tenant, dialled).await? {
+                        matched_number(dialled)
+                    } else {
+                        None
+                    };
                 return Ok(Resolution::Live {
                     tenant: live.tenant,
                     flow_id: Some(live.flow_id),
@@ -1805,6 +1868,7 @@ impl DatabaseResolver {
                     caller_extension: None,
                     ims: None,
                     teams: None,
+                    routed,
                 });
             }
             return Ok(Resolution::Unknown { peer });
@@ -1856,8 +1920,18 @@ impl DatabaseResolver {
             caller_extension: Some(extension),
             ims: None,
             teams: None,
+            routed: None,
         })
     }
+}
+
+/// A number the lookup matched, in E.164, or `None` where it has no E.164 form (a short number, an extension).
+///
+/// Read with the one function a delivered number is read with everywhere (`delivered_e164`), and with no
+/// dialling plan: a number matched here was matched as the digits it was delivered in, either spelling, so
+/// only the leading `+` is ever added.
+fn matched_number(number: &str) -> Option<String> {
+    siphon_pbx_flow::numbers::delivered_e164(None, number)
 }
 
 impl DatabaseResolver {

@@ -1982,6 +1982,272 @@ async fn a_number_of_an_organisations_own_that_no_flow_claims_reaches_its_catch_
     test.finish().await.expect("cleanup");
 }
 
+/// What the lookup says it matched, for a call a carrier delivers.
+fn routed_of(resolution: &Resolution) -> Option<&str> {
+    match resolution {
+        Resolution::Live { routed, .. } => routed.as_deref(),
+        other => panic!("expected a live resolution, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn the_resolution_names_the_number_it_matched_and_none_when_it_matched_none() {
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let resolver = resolver_for(database);
+    carrier_on(
+        database,
+        &operator,
+        &tenant,
+        "Their carrier",
+        "carrier.example.com",
+        &["198.51.100.0/24"],
+    )
+    .await;
+    let carrier = arriving_from("sip:198.51.100.7:5060;transport=udp");
+    publish_claiming(
+        database,
+        &operator,
+        &tenant,
+        "Main line",
+        Inbound {
+            numbers: vec!["+15550100".to_owned()],
+            ..Inbound::default()
+        },
+    )
+    .await;
+    publish_claiming(
+        database,
+        &operator,
+        &tenant,
+        "Everything else",
+        Inbound {
+            catch_all: true,
+            ..Inbound::default()
+        },
+    )
+    .await;
+    let resolve = |dialled: &'static str| {
+        let resolver = &resolver;
+        async move {
+            resolver
+                .resolve(dialled, Some("office.test"), carrier, None, None, now())
+                .await
+                .expect("resolve")
+        }
+    };
+    // A flow claims the number: it is routed by it, whichever spelling the carrier delivered.
+    assert_eq!(routed_of(&resolve("+15550100").await), Some("+15550100"));
+    assert_eq!(routed_of(&resolve("15550100").await), Some("+15550100"));
+    // An owned number no flow claims (the organisation's block, which the test set-up holds) reaches the
+    // catch-all and is the number it was routed by.
+    assert_eq!(routed_of(&resolve("15550198").await), Some("+15550198"));
+    // The control: a registration's username matches no number, so the same catch-all, reached the same
+    // way, says none. Beside the two above this is the lookup's answer and not a default.
+    assert_eq!(routed_of(&resolve("trunk-user").await), None);
+    // And a number the organisation does not own, delivered to the catch-all by the trunk alone.
+    assert_eq!(routed_of(&resolve("+15600199").await), None);
+    // A call to an extension matched no number either.
+    assert_eq!(routed_of(&resolve("202").await), None);
+
+    test.finish().await.expect("cleanup");
+}
+
+/// A digest trunk of `tenant` known by `network`, registering as `username` (or `registration_user`), stored by
+/// the organisation's own administrator (an operator may not store a password): what a call's Request-URI user is compared with. Its id.
+async fn registering_trunk(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    username: &str,
+    registration_user: Option<&str>,
+    network: &str,
+) -> siphon_pbx_core::TrunkId {
+    trunks::create(
+        database,
+        by,
+        SecretAuthority::Granted,
+        tenant,
+        Some(&MasterKey::new([7; 32])),
+        &TrunkSettings {
+            preferred_node: None,
+            outbound_via_owner: Some(false),
+            carries_extensions: false,
+            proxy: None,
+            registration_user: registration_user.map(str::to_owned),
+            name: format!("Trunk {username}"),
+            direction: Direction::Both,
+            host: format!("{username}.example.com"),
+            port: None,
+            transport: Transport::Udp,
+            authentication: Authentication::Digest,
+            carrier_identifies_us_by: Identification::PresentedNumber,
+            diversion_headers: DiversionHeaders::Both,
+            media: TrunkMedia::default(),
+            username: Some(username.to_owned()),
+            password: Some(Password::new("carrier secret for the office")),
+            realm: None,
+            registers: false,
+            registration_interval_secs: None,
+            source_networks: vec![network.to_owned()],
+        },
+    )
+    .await
+    .expect("trunk")
+    .id
+}
+
+async fn assign_numbers(
+    database: &Database,
+    operator: &SessionOperator,
+    tenant: &TenantId,
+    trunk: &siphon_pbx_core::TrunkId,
+    from: &str,
+    to: Option<&str>,
+) {
+    numbers::add(
+        database,
+        Actor::Operator(operator),
+        tenant,
+        &NumberEntry {
+            from: from.to_owned(),
+            to: to.map(str::to_owned),
+            label: None,
+            trunk: Some(trunk.clone()),
+        },
+    )
+    .await
+    .expect("the trunk's number");
+}
+
+#[tokio::test]
+async fn a_registration_identity_stands_for_the_one_number_its_trunk_holds_and_for_nothing_else() {
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let resolver = resolver_for(database);
+    let administrator = SessionUser {
+        user_id: UserId::new("00000000-0000-4000-8000-000000000201"),
+        tenant_id: tenant.clone(),
+        name: "Office Administrator".to_owned(),
+        email: "admin@example.com".to_owned(),
+        role: Role::Admin,
+    };
+    let by = Actor::User(&administrator);
+    let catch_all = publish_claiming(
+        database,
+        &operator,
+        &tenant,
+        "Everything else",
+        Inbound {
+            catch_all: true,
+            ..Inbound::default()
+        },
+    )
+    .await;
+    // One number, and a flow that claims it.
+    let single = registering_trunk(database, by, &tenant, "trunk-a", None, "198.51.100.1/32").await;
+    assign_numbers(database, &operator, &tenant, &single, "+15560101", None).await;
+    let claiming = publish_claiming(
+        database,
+        &operator,
+        &tenant,
+        "Trunk A line",
+        Inbound {
+            numbers: vec!["+15560101".to_owned()],
+            ..Inbound::default()
+        },
+    )
+    .await;
+    // The controls: two numbers, a block and none, each under its own username.
+    let two = registering_trunk(database, by, &tenant, "trunk-b", None, "198.51.100.2/32").await;
+    assign_numbers(database, &operator, &tenant, &two, "+15560102", None).await;
+    assign_numbers(database, &operator, &tenant, &two, "+15560103", None).await;
+    let block = registering_trunk(database, by, &tenant, "trunk-c", None, "198.51.100.3/32").await;
+    assign_numbers(
+        database,
+        &operator,
+        &tenant,
+        &block,
+        "+15560110",
+        Some("+15560119"),
+    )
+    .await;
+    registering_trunk(database, by, &tenant, "trunk-d", None, "198.51.100.4/32").await;
+    // A registration number that is not the username, holding one number no flow claims.
+    let numbered = registering_trunk(
+        database,
+        by,
+        &tenant,
+        "acct-e",
+        Some("15560105"),
+        "198.51.100.5/32",
+    )
+    .await;
+    assign_numbers(database, &operator, &tenant, &numbered, "+15560106", None).await;
+
+    let from = |network: &str| format!("sip:{network}:5060;transport=udp");
+    let resolve = |user: &'static str, network: &'static str| {
+        let resolver = &resolver;
+        let binding = from(network);
+        async move {
+            resolver
+                .resolve(
+                    user,
+                    Some("office.test"),
+                    arriving_from(&binding),
+                    None,
+                    None,
+                    now(),
+                )
+                .await
+                .expect("resolve")
+        }
+    };
+    let flow_of = |resolution: &Resolution| match resolution {
+        Resolution::Live {
+            flow_id: Some(id), ..
+        } => id.clone(),
+        other => panic!("expected a live resolution, got {other:?}"),
+    };
+
+    // The username of a trunk with exactly one number: that number's flow runs, and it is the routed number.
+    let resolution = resolve("trunk-a", "198.51.100.1").await;
+    assert_eq!(flow_of(&resolution), claiming);
+    assert_eq!(routed_of(&resolution), Some("+15560101"));
+    // The same, when the number is dialled as it is: the control that the number itself still routes.
+    let direct = resolve("+15560101", "198.51.100.1").await;
+    assert_eq!(flow_of(&direct), claiming);
+    assert_eq!(routed_of(&direct), Some("+15560101"));
+    // A different user on the single-number trunk: the catch-all, no routed number.
+    let other = resolve("someone-else", "198.51.100.1").await;
+    assert_eq!(flow_of(&other), catch_all);
+    assert_eq!(routed_of(&other), None);
+    // The same username on a trunk with two numbers, with a block, and with none: the catch-all as before.
+    for (user, network) in [
+        ("trunk-b", "198.51.100.2"),
+        ("trunk-c", "198.51.100.3"),
+        ("trunk-d", "198.51.100.4"),
+    ] {
+        let resolution = resolve(user, network).await;
+        assert_eq!(flow_of(&resolution), catch_all, "{user}");
+        assert_eq!(routed_of(&resolution), None, "{user}");
+    }
+    // A trunk's identity is read at its own address only: trunk-a's username from trunk-b's address.
+    let elsewhere = resolve("trunk-a", "198.51.100.2").await;
+    assert_eq!(flow_of(&elsewhere), catch_all);
+    assert_eq!(routed_of(&elsewhere), None);
+    // The registration number is the identity when there is one, so the username no longer is.
+    let by_username = resolve("acct-e", "198.51.100.5").await;
+    assert_eq!(flow_of(&by_username), catch_all);
+    assert_eq!(routed_of(&by_username), None);
+    // Its one number is owned and no flow claims it: the catch-all, and the number it was routed by.
+    let by_number = resolve("15560105", "198.51.100.5").await;
+    assert_eq!(flow_of(&by_number), catch_all);
+    assert_eq!(routed_of(&by_number), Some("+15560106"));
+
+    test.finish().await.expect("cleanup");
+}
+
 async fn own_number(
     database: &Database,
     operator: &SessionOperator,

@@ -850,6 +850,8 @@ pub async fn run_adopted(
             caller_extension: None,
             ims: None,
             teams: None,
+            // A call this PBX placed was routed by no lookup of a number.
+            routed: None,
             started_at,
         },
         control,
@@ -967,169 +969,181 @@ pub async fn run(
     };
     // Every field named, no `..`: what a resolution carries is what the call is set up from, so a field
     // added there has to be answered here rather than quietly dropped. One was, and nothing read it.
-    let (tenant, flow_id, version, flow, directory, caller_origin, caller_extension, ims, teams) =
-        match resolution {
-            Ok(Resolution::Live {
-                tenant,
-                flow_id,
-                version,
-                flow,
-                directory,
-                caller,
-                caller_extension,
-                ims,
-                teams,
-            }) => (
-                tenant,
-                flow_id,
-                version,
-                flow,
-                directory,
-                caller,
-                caller_extension,
-                ims,
-                teams,
-            ),
-            // Nothing for this PBX to do: the session goes back to the S-CSCF as it came. siphon-sip
-            // takes the call over with the `route`, so this actor is done with it either way. A refusal
-            // still has to answer the INVITE, and a 500 lets the S-CSCF's default handling decide.
-            Ok(Resolution::ContinueSession { onward }) => {
-                return match control.continue_session(onward).await {
-                    Ok(()) => {
-                        tracing::info!(sip_call_id, %number, "the call was handed back to the S-CSCF unchanged");
-                        CallSummary {
-                            ending: Ending::ContinuedSession,
-                            final_code: None,
-                            unsupported: Vec::new(),
-                        }
-                    }
-                    Err(VerbError::Gone) => CallSummary {
-                        ending: Ending::EndedBeforeFlow,
+    let (
+        tenant,
+        flow_id,
+        version,
+        flow,
+        directory,
+        caller_origin,
+        caller_extension,
+        ims,
+        teams,
+        routed,
+    ) = match resolution {
+        Ok(Resolution::Live {
+            tenant,
+            flow_id,
+            version,
+            flow,
+            directory,
+            caller,
+            caller_extension,
+            ims,
+            teams,
+            routed,
+        }) => (
+            tenant,
+            flow_id,
+            version,
+            flow,
+            directory,
+            caller,
+            caller_extension,
+            ims,
+            teams,
+            routed,
+        ),
+        // Nothing for this PBX to do: the session goes back to the S-CSCF as it came. siphon-sip
+        // takes the call over with the `route`, so this actor is done with it either way. A refusal
+        // still has to answer the INVITE, and a 500 lets the S-CSCF's default handling decide.
+        Ok(Resolution::ContinueSession { onward }) => {
+            return match control.continue_session(onward).await {
+                Ok(()) => {
+                    tracing::info!(sip_call_id, %number, "the call was handed back to the S-CSCF unchanged");
+                    CallSummary {
+                        ending: Ending::ContinuedSession,
                         final_code: None,
                         unsupported: Vec::new(),
-                    },
-                    Err(error) => {
-                        tracing::error!(sip_call_id, %number, %error, "the call could not be handed back to the S-CSCF; refusing it 500");
-                        refuse(
-                            control,
-                            sip_call_id,
-                            500,
-                            "Server Internal Error",
-                            Ending::LookupFailed,
-                        )
-                        .await
                     }
-                };
-            }
-            Ok(Resolution::IscWithoutReturnRoute) => {
-                return refuse(
-                    control,
-                    sip_call_id,
-                    500,
-                    "Server Internal Error",
-                    Ending::LookupFailed,
-                )
-                .await;
-            }
-            // **403, in both directions.** The service is withdrawn rather than briefly away: a 480 or 503
-            // invites a carrier to retry or fail over to another route that reaches the same refusal, and
-            // tells a phone's user to try again later. A 403 is final and says "not permitted", which is
-            // what a disabled organisation is. The phrase is the standard one, so a stranger dialling the
-            // number learns no more than that it is refused.
-            Ok(Resolution::OrganisationDisabled { tenant }) => {
-                tracing::info!(sip_call_id, %number, organisation = %tenant, "the call is to or from a disabled organisation; refusing it 403");
-                return refuse(
-                    control,
-                    sip_call_id,
-                    403,
-                    "Forbidden",
-                    Ending::OrganisationDisabled,
-                )
-                .await;
-            }
-            // **403, for the reason a disabled organisation's call is:** the organisation does not take calls
-            // from that address, and a carrier or a phone retrying elsewhere reaches the same refusal. At
-            // info, naming the organisation and the address, because this is where an administrator who
-            // denied their own carrier finds out why their calls stopped.
-            Ok(Resolution::AccessRefused { tenant, address }) => {
-                tracing::info!(
-                    sip_call_id,
-                    %number,
-                    organisation = %tenant,
-                    address = address.map(|address| address.to_string()),
-                    "the organisation's own access rules refuse the address this call came from; refusing it 403"
-                );
-                return refuse(
-                    control,
-                    sip_call_id,
-                    403,
-                    "Forbidden",
-                    Ending::AccessRefused,
-                )
-                .await;
-            }
-            // **403, for the reason an organisation's refusal is.** At info, with the address, where the
-            // databases place it and the Call-ID, because this is where an operator who denied a country a
-            // carrier's calls come from finds out why they stopped.
-            Ok(Resolution::GeoRefused {
-                tenant,
-                address,
-                placement,
-                refused_by,
-            }) => {
-                tracing::info!(
-                    sip_call_id,
-                    %number,
-                    organisation = %tenant,
-                    address = address.map(|address| address.to_string()),
-                    country = placement.country_text(),
-                    asn = placement.asn_text(),
-                    refused_by = refused_by.described(),
-                    "the deployment's country and network rules refuse the address this call came from; refusing it 403"
-                );
-                return refuse(control, sip_call_id, 403, "Forbidden", Ending::GeoRefused).await;
-            }
-            Ok(Resolution::Unknown {
-                peer: Peer::Stranger,
-            }) => {
-                warn_unroutable(
-                    services,
-                    source,
-                    sip_call_id,
-                    Some(&number),
-                    "nothing the caller may reach claims the dialled number and the call comes from a source with no relationship to any organisation (a WebSocket client that has neither registered nor presented a web-call token included); dropping it without answering it",
-                );
-                return abandon(control, sip_call_id).await;
-            }
-            Ok(Resolution::Unknown { peer: Peer::Known }) => {
-                warn_unroutable(
-                    services,
-                    source,
-                    sip_call_id,
-                    Some(&number),
-                    "no published flow claims the dialled number; rejecting the call 404",
-                );
-                return refuse(
-                    control,
-                    sip_call_id,
-                    404,
-                    "Not Found",
-                    Ending::UnknownNumber,
-                )
-                .await;
-            }
-            Err(error) => {
-                tracing::error!(sip_call_id, %number, %error, "cannot look up the dialled number's flow; rejecting the call 500");
-                return refuse(
-                    control,
-                    sip_call_id,
-                    500,
-                    "Server Internal Error",
-                    Ending::LookupFailed,
-                )
-                .await;
-            }
-        };
+                }
+                Err(VerbError::Gone) => CallSummary {
+                    ending: Ending::EndedBeforeFlow,
+                    final_code: None,
+                    unsupported: Vec::new(),
+                },
+                Err(error) => {
+                    tracing::error!(sip_call_id, %number, %error, "the call could not be handed back to the S-CSCF; refusing it 500");
+                    refuse(
+                        control,
+                        sip_call_id,
+                        500,
+                        "Server Internal Error",
+                        Ending::LookupFailed,
+                    )
+                    .await
+                }
+            };
+        }
+        Ok(Resolution::IscWithoutReturnRoute) => {
+            return refuse(
+                control,
+                sip_call_id,
+                500,
+                "Server Internal Error",
+                Ending::LookupFailed,
+            )
+            .await;
+        }
+        // **403, in both directions.** The service is withdrawn rather than briefly away: a 480 or 503
+        // invites a carrier to retry or fail over to another route that reaches the same refusal, and
+        // tells a phone's user to try again later. A 403 is final and says "not permitted", which is
+        // what a disabled organisation is. The phrase is the standard one, so a stranger dialling the
+        // number learns no more than that it is refused.
+        Ok(Resolution::OrganisationDisabled { tenant }) => {
+            tracing::info!(sip_call_id, %number, organisation = %tenant, "the call is to or from a disabled organisation; refusing it 403");
+            return refuse(
+                control,
+                sip_call_id,
+                403,
+                "Forbidden",
+                Ending::OrganisationDisabled,
+            )
+            .await;
+        }
+        // **403, for the reason a disabled organisation's call is:** the organisation does not take calls
+        // from that address, and a carrier or a phone retrying elsewhere reaches the same refusal. At
+        // info, naming the organisation and the address, because this is where an administrator who
+        // denied their own carrier finds out why their calls stopped.
+        Ok(Resolution::AccessRefused { tenant, address }) => {
+            tracing::info!(
+                sip_call_id,
+                %number,
+                organisation = %tenant,
+                address = address.map(|address| address.to_string()),
+                "the organisation's own access rules refuse the address this call came from; refusing it 403"
+            );
+            return refuse(
+                control,
+                sip_call_id,
+                403,
+                "Forbidden",
+                Ending::AccessRefused,
+            )
+            .await;
+        }
+        // **403, for the reason an organisation's refusal is.** At info, with the address, where the
+        // databases place it and the Call-ID, because this is where an operator who denied a country a
+        // carrier's calls come from finds out why they stopped.
+        Ok(Resolution::GeoRefused {
+            tenant,
+            address,
+            placement,
+            refused_by,
+        }) => {
+            tracing::info!(
+                sip_call_id,
+                %number,
+                organisation = %tenant,
+                address = address.map(|address| address.to_string()),
+                country = placement.country_text(),
+                asn = placement.asn_text(),
+                refused_by = refused_by.described(),
+                "the deployment's country and network rules refuse the address this call came from; refusing it 403"
+            );
+            return refuse(control, sip_call_id, 403, "Forbidden", Ending::GeoRefused).await;
+        }
+        Ok(Resolution::Unknown {
+            peer: Peer::Stranger,
+        }) => {
+            warn_unroutable(
+                services,
+                source,
+                sip_call_id,
+                Some(&number),
+                "nothing the caller may reach claims the dialled number and the call comes from a source with no relationship to any organisation (a WebSocket client that has neither registered nor presented a web-call token included); dropping it without answering it",
+            );
+            return abandon(control, sip_call_id).await;
+        }
+        Ok(Resolution::Unknown { peer: Peer::Known }) => {
+            warn_unroutable(
+                services,
+                source,
+                sip_call_id,
+                Some(&number),
+                "no published flow claims the dialled number; rejecting the call 404",
+            );
+            return refuse(
+                control,
+                sip_call_id,
+                404,
+                "Not Found",
+                Ending::UnknownNumber,
+            )
+            .await;
+        }
+        Err(error) => {
+            tracing::error!(sip_call_id, %number, %error, "cannot look up the dialled number's flow; rejecting the call 500");
+            return refuse(
+                control,
+                sip_call_id,
+                500,
+                "Server Internal Error",
+                Ending::LookupFailed,
+            )
+            .await;
+        }
+    };
 
     // **The extension's own default, folded into the one fact every leg reads** (`caller_withheld`), so the
     // anonymous From, `Privacy: id` and the kept identity are built by the code that already builds them for a
@@ -1171,6 +1185,7 @@ pub async fn run(
             caller_extension,
             ims,
             teams,
+            routed,
             started_at,
         },
         control,
@@ -1231,6 +1246,10 @@ pub(crate) struct Flight {
     pub(crate) caller_extension: Option<ExtensionId>,
     pub(crate) ims: Option<ImsSession>,
     pub(crate) teams: Option<crate::control::TeamsCaller>,
+    /// The number the inbound lookup matched, in E.164 (see [`Resolution::Live`]). The call's record and its
+    /// live view carry it as the dialled number, and a bot and a remote announcement are told it as
+    /// `called.routed`; `number` stays what the INVITE delivered, which a flow's own conditions read.
+    pub(crate) routed: Option<String>,
     pub(crate) started_at: jiff::Timestamp,
 }
 
@@ -1270,6 +1289,7 @@ pub(crate) async fn run_flow(
         caller_extension,
         ims,
         teams,
+        routed,
         started_at,
     } = flight;
     let sip_call_id = handover.sip_call_id.as_str();
@@ -1331,6 +1351,7 @@ pub(crate) async fn run_flow(
     let call_facts = CallFacts {
         request_uri: handover.call.request_uri.clone(),
         called_number: handover.call.dialled_number.clone(),
+        routed_number: routed.clone(),
         caller_number: handover.call.caller_number.clone(),
         caller_name: handover.call.caller_name.clone(),
         caller_withheld: handover.call.caller_withheld,
@@ -1358,7 +1379,10 @@ pub(crate) async fn run_flow(
         node: services.live_calls.node().to_string(),
         caller_number: handover.call.caller_number.clone(),
         caller_name: handover.call.caller_name.clone(),
-        dialled_number: number.clone(),
+        // The number the call was routed by, where the lookup matched one, so the live view and the record
+        // agree: a carrier that delivers to a registering trunk's contact writes the username as the
+        // Request-URI user, and that is not a number anybody dialled.
+        dialled_number: routed.clone().unwrap_or_else(|| number.clone()),
         caller_extension: caller_extension
             .as_ref()
             .map(|extension| extension.as_str().to_owned()),
@@ -2020,7 +2044,8 @@ pub(crate) async fn run_flow(
     let record = CallRecord {
         tenant,
         sip_call_id: handover.sip_call_id.clone(),
-        dialled_number: number,
+        // The same number the live view shows: the routed one when the lookup matched one, else as delivered.
+        dialled_number: routed.unwrap_or(number),
         caller_number: handover.call.caller_number,
         caller_name: handover.call.caller_name,
         caller_extension,
@@ -12144,6 +12169,8 @@ pub(crate) mod tests {
         forwarding_trunks: Vec<&'static str>,
         /// What the call came through Microsoft Teams as, when the resolution says it did.
         teams: Option<crate::control::TeamsCaller>,
+        /// The number the lookup says it matched, as the real resolver reports it.
+        routed: Option<String>,
         /// Which extensions ring a Teams user, and that user's number. Both the directory snapshot the
         /// call runs against and the reach lookup answer from this one list, as the live directory and
         /// resolver answer from one table.
@@ -12207,6 +12234,7 @@ pub(crate) mod tests {
                 forwardings: Vec::new(),
                 forwarding_trunks: Vec::new(),
                 teams: None,
+                routed: None,
                 teams_lines: Vec::new(),
                 bot_context: BotContext::None,
                 bot_media: BotMedia::EngineTurns,
@@ -12291,6 +12319,12 @@ pub(crate) mod tests {
         /// The Teams user bound to `extension` placed the call: the extension the resolution records.
         fn placed_by_teams_user(mut self, extension: &str) -> Self {
             self.caller_extension = Some(ExtensionId::from(extension));
+            self
+        }
+
+        /// The lookup matched this number (E.164), whatever the INVITE's Request-URI user is.
+        fn with_routed(mut self, routed: &str) -> Self {
+            self.routed = Some(routed.to_owned());
             self
         }
 
@@ -12662,6 +12696,7 @@ pub(crate) mod tests {
                         caller_extension: self.caller_extension.clone(),
                         ims: self.ims.clone(),
                         teams: self.teams.clone(),
+                        routed: self.routed.clone(),
                     }),
                     // A synthesised internal-ring flow: no stored flow, so no id and version 0.
                     Lookup::Synthesised(flow) => Ok(Resolution::Live {
@@ -12674,6 +12709,7 @@ pub(crate) mod tests {
                         caller_extension: self.caller_extension.clone(),
                         ims: self.ims.clone(),
                         teams: self.teams.clone(),
+                        routed: self.routed.clone(),
                     }),
                     Lookup::Unknown => Ok(Resolution::Unknown { peer: Peer::Known }),
                     Lookup::UnknownFromAStranger => Ok(Resolution::Unknown {
@@ -23487,6 +23523,134 @@ pub(crate) mod tests {
         );
         assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::HungUp));
         assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    /// A carrier delivering to a registering trunk's contact writes the registration's username as the
+    /// Request-URI user. The lookup matched the number the trunk owns, and the bot is told it beside the
+    /// username, which it is still told exactly as before.
+    async fn a_carrier_call_to_a_bot_by_a_username(routed: Option<&str>) -> Finished {
+        let mut handover = handover(Some("trunk-user"));
+        handover.call.source_address = Some("192.0.2.10".parse().expect("address"));
+        let mut resolver =
+            FakeResolver::new(Lookup::Live(spoken_menu_flow())).called_in_from_elsewhere();
+        if let Some(routed) = routed {
+            resolver = resolver.with_routed(routed);
+        }
+        run_call_with(
+            resolver,
+            handover,
+            Plan {
+                bot_context: BotContext::Full,
+                ..bot_reporting("sales")
+            },
+            FakeHistory::default(),
+        )
+        .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bot_is_told_the_routed_number_beside_a_request_uri_user_that_is_a_trunk_username() {
+        let finished = a_carrier_call_to_a_bot_by_a_username(Some(NUMBER)).await;
+        let context = the_context(&finished);
+        assert_eq!(context["called"]["routed"], NUMBER);
+        // What integrators read today is unchanged.
+        assert_eq!(context["called"]["number"], "trunk-user");
+        assert_eq!(
+            context["called"]["uri"],
+            "sip:trunk-user@office.test;user=phone"
+        );
+        // The control for the absence below: the same call with nothing matched carries no such key.
+        let unmatched = the_context(&a_carrier_call_to_a_bot_by_a_username(None).await);
+        assert!(unmatched["called"].get("routed").is_none(), "{unmatched}");
+        assert_eq!(unmatched["called"]["number"], "trunk-user");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bot_is_told_the_same_routed_number_when_the_request_uri_user_already_is_the_number()
+    {
+        let mut direct = handover(Some(NUMBER));
+        direct.call.source_address = Some("192.0.2.10".parse().expect("address"));
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(spoken_menu_flow()))
+                .called_in_from_elsewhere()
+                .with_routed(NUMBER),
+            direct,
+            Plan {
+                bot_context: BotContext::Full,
+                ..bot_reporting("sales")
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let context = the_context(&finished);
+        assert_eq!(context["called"]["number"], NUMBER);
+        assert_eq!(context["called"]["routed"], NUMBER);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_remote_announcement_is_told_the_routed_number_beside_a_request_uri_user_that_is_a_trunk_username()
+     {
+        let call = |routed: Option<&str>| {
+            let mut resolver = FakeResolver::new(Lookup::Live(remote_announcement_flow()));
+            if let Some(routed) = routed {
+                resolver = resolver.with_routed(routed);
+            }
+            run_call_with(
+                resolver,
+                handover(Some("trunk-user")),
+                Plan {
+                    remote: RemoteOutcome::Answers(a_wav_file(80)),
+                    remote_context: BotContext::Full,
+                    ..Plan::default()
+                },
+                FakeHistory::default(),
+            )
+        };
+        let matched = call(Some(NUMBER)).await;
+        let [request] = matched.remote_requests.as_slice() else {
+            panic!("expected one request, got {:?}", matched.remote_requests);
+        };
+        assert_eq!(request["context"]["called"]["routed"], NUMBER);
+        assert_eq!(request["context"]["called"]["number"], "trunk-user");
+        // The control: nothing matched, no key (neither null nor empty).
+        let unmatched = call(None).await;
+        let [request] = unmatched.remote_requests.as_slice() else {
+            panic!("expected one request, got {:?}", unmatched.remote_requests);
+        };
+        assert!(
+            request["context"]["called"].get("routed").is_none(),
+            "{request}"
+        );
+        assert_eq!(request["context"]["called"]["number"], "trunk-user");
+    }
+
+    /// The record of the call, and the live view of it, carry the routed number as the dialled one, so the
+    /// call detail record built from the record does too.
+    #[tokio::test(start_paused = true)]
+    async fn the_call_record_dialled_number_is_the_routed_number_beside_a_username_and_a_direct_number()
+     {
+        let recorded = |routed: Option<&'static str>, dialled: &'static str| async move {
+            let mut resolver = FakeResolver::new(Lookup::Live(spoken_menu_flow()));
+            if let Some(routed) = routed {
+                resolver = resolver.with_routed(routed);
+            }
+            let finished = run_call_with(
+                resolver,
+                handover(Some(dialled)),
+                bot_reporting("sales"),
+                FakeHistory::default(),
+            )
+            .await;
+            let [record] = finished.records.as_slice() else {
+                panic!("expected one record, got {:?}", finished.records);
+            };
+            record.dialled_number.clone()
+        };
+        assert_eq!(recorded(Some(NUMBER), "trunk-user").await, NUMBER);
+        // The control: where nothing was matched the record says what the INVITE delivered.
+        assert_eq!(recorded(None, "trunk-user").await, "trunk-user");
+        // And a call whose Request-URI user already is the number reads the same as before.
+        assert_eq!(recorded(Some(NUMBER), NUMBER).await, NUMBER);
     }
 
     #[tokio::test(start_paused = true)]

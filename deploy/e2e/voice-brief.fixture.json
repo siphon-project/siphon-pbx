@@ -19,6 +19,7 @@
     "called": {
       "national": "15550100",
       "number": "+15550100",
+      "routed": "+15550100",
       "uri": "sip:+15550100@pbx.example.com;user=phone"
     },
     "caller": {

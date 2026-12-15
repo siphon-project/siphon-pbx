@@ -178,6 +178,14 @@ pub struct CalledContext {
     pub national: Option<String>,
     /// The Request-URI exactly as it arrived.
     pub uri: String,
+    /// The number the call was routed by, in E.164: the number of the organisation (an owned number, or one a
+    /// flow claims) that the inbound lookup matched. It differs from `number` when a carrier puts something else
+    /// in the Request-URI, a registering trunk's username for one. Absent when the lookup matched no number
+    /// (a call that reached the organisation's catch-all by its trunk alone, a call placed by this PBX, a
+    /// number with no E.164 form such as an extension). Added within version 1: optional, and `number` and
+    /// `uri` are unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routed: Option<String>,
 }
 
 /// Who placed the call.
@@ -231,6 +239,8 @@ pub struct CallFacts {
     pub request_uri: String,
     /// Its user part, as delivered.
     pub called_number: Option<String>,
+    /// The number the inbound lookup matched, in E.164, when it matched one: see [`CalledContext::routed`].
+    pub routed_number: Option<String>,
     /// The From URI's user part, empty when it has none.
     pub caller_number: String,
     /// The From display name, empty when none was sent.
@@ -354,6 +364,7 @@ pub fn build(level: BotContext, facts: &CallFacts, sources: ContextSources) -> O
                     number: called_number,
                     national: called_national,
                     uri: facts.request_uri.clone(),
+                    routed: facts.routed_number.clone(),
                 }),
                 caller: Some(caller),
                 direction: facts.direction,
@@ -495,6 +506,7 @@ mod tests {
         CallFacts {
             request_uri: "sip:05550100@pbx.example.com;user=phone".to_owned(),
             called_number: Some("05550100".to_owned()),
+            routed_number: None,
             caller_number: "+15550142".to_owned(),
             caller_name: "Test Caller".to_owned(),
             caller_withheld: false,
@@ -603,6 +615,7 @@ mod tests {
         let sparse = CallFacts {
             request_uri: "sip:pbx.example.com".to_owned(),
             called_number: None,
+            routed_number: None,
             caller_number: String::new(),
             caller_name: String::new(),
             caller_withheld: false,
@@ -626,6 +639,72 @@ mod tests {
         assert_eq!(context["caller"], serde_json::json!({ "privacy": "none" }));
         assert!(context.get("direction").is_none(), "{context}");
         assert!(context.get("trunk").is_none(), "{context}");
+    }
+
+    /// A carrier that delivers to a registering trunk's contact writes the registration's username as the
+    /// Request-URI user; the number the lookup matched is a different one, and `called.routed` names it.
+    #[test]
+    fn called_routed_names_the_matched_number_beside_a_request_uri_user_that_is_a_trunk_username() {
+        let delivered_to_a_username = CallFacts {
+            request_uri: "sip:trunk-user@node.example.com".to_owned(),
+            called_number: Some("trunk-user".to_owned()),
+            routed_number: Some("+15550100".to_owned()),
+            ..facts()
+        };
+        let context = json(BotContext::Full, &delivered_to_a_username);
+        assert_eq!(context["called"]["routed"], "+15550100");
+        // What integrators read today is exactly what it was.
+        assert_eq!(context["called"]["number"], "trunk-user");
+        assert_eq!(context["called"]["uri"], "sip:trunk-user@node.example.com");
+    }
+
+    #[test]
+    fn called_routed_is_left_out_when_the_lookup_matched_no_number_beside_a_call_that_matched_one()
+    {
+        // The control: the same call with a matched number carries the key, so its absence below is the
+        // lookup's and not the serialiser's.
+        let matched = CallFacts {
+            routed_number: Some("+15550100".to_owned()),
+            ..facts()
+        };
+        assert!(
+            json(BotContext::Full, &matched)["called"]
+                .get("routed")
+                .is_some()
+        );
+        let unmatched = json(BotContext::Full, &facts());
+        assert!(unmatched["called"].get("routed").is_none(), "{unmatched}");
+        assert!(
+            !unmatched.to_string().contains("\"routed\""),
+            "neither null nor empty: {unmatched}"
+        );
+    }
+
+    #[test]
+    fn called_routed_is_the_same_value_when_the_request_uri_user_already_is_the_number() {
+        let direct = CallFacts {
+            request_uri: "sip:+15550100@pbx.example.com;user=phone".to_owned(),
+            called_number: Some("+15550100".to_owned()),
+            routed_number: Some("+15550100".to_owned()),
+            ..facts()
+        };
+        let context = json(BotContext::Full, &direct);
+        assert_eq!(context["called"]["number"], "+15550100");
+        assert_eq!(context["called"]["routed"], "+15550100");
+    }
+
+    #[test]
+    fn called_routed_is_sent_at_full_only() {
+        let matched = CallFacts {
+            routed_number: Some("+15550100".to_owned()),
+            ..facts()
+        };
+        assert!(
+            json(BotContext::Organisation, &matched)
+                .get("called")
+                .is_none()
+        );
+        assert!(build(BotContext::None, &matched, sources()).is_none());
     }
 
     #[test]

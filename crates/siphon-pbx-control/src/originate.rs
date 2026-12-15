@@ -935,6 +935,8 @@ impl Run<'_> {
                     let facts = CallFacts {
                         request_uri: leg.uri.clone(),
                         called_number: Some(routing.number.clone()),
+                        // The number was dialled out as the flow sent it; no inbound lookup matched one.
+                        routed_number: None,
                         caller_number: presented_user(leg).unwrap_or_default(),
                         caller_name: String::new(),
                         caller_withheld: routing.caller_id == CallerId::Withheld,

@@ -3393,7 +3393,8 @@ asked="$(jq -c --arg call "$call_id" 'select(.body.call_id == $call)' "$announce
 jq -e --arg organisation "$organisation" '.path == "/audio" and .signature_ok == true and .timestamp_ok == true and .json_ok == true and .status == 200
   and .body.context.version == 1 and .body.context.organisation.id == $organisation
   and .body.context.called != null and (.body.context.called.uri | length > 0)
-  and (.body.context.called.number == "+15550123" or .body.context.called.number == "15550123")' \
+  and (.body.context.called.number == "+15550123" or .body.context.called.number == "15550123")
+  and .body.context.called.routed == "+15550123"' \
   <<<"$asked" >/dev/null || fail "the PBX's request to the endpoint was not as promised: $asked"
 
 # The endpoint that answers Ogg Opus: the engine plays WAV only, so what the caller hears is the PBX's decode of
@@ -4358,6 +4359,7 @@ jq -e --arg org "$organisation" --arg ref "$external_ref" --arg call "$call_id" 
   and .context.organisation.id == $org and .context.organisation.external_ref == $ref
   and .context.organisation.name == "Example Office" and .context.organisation.locale == "nl"
   and .context.called.number == "+15550110" and .context.called.national == "15550110"
+  and .context.called.routed == "+15550110"
   and (.context.called.uri | startswith("sip:+15550110@"))
   and .context.caller == {number: "+15550142", national: "15550142", display_name: "Test Caller", privacy: "none"}
   and .context.direction == "inbound"' \

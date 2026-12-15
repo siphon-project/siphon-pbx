@@ -13924,6 +13924,7 @@ fn a_full_context(
             number: Some("+15550100".to_owned()),
             national: Some("15550100".to_owned()),
             uri: "sip:+15550100@pbx.example.com;user=phone".to_owned(),
+            routed: Some("+15550100".to_owned()),
         }),
         caller: Some(CallerContext {
             number: Some("+15550142".to_owned()),

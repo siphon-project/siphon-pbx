@@ -60,6 +60,13 @@ record of every other call and from a record frozen before it existed. `version`
 changes meaning; a field may be added within a version, so ignore what you do not know. Times are RFC 3339 in UTC,
 durations are milliseconds.
 
+`dialled_number` (and `callee.number`) is the number the call was routed by, in E.164, when the inbound lookup
+matched one: a carrier that delivers to a registering trunk's contact writes the registration's username as the
+Request-URI user, and the record names the number that was rung, not the username. Where the lookup matched no
+number (an extension, a feature code, a call to a catch-all by its trunk alone, a call placed through the API) it is
+the Request-URI's user part as delivered, as before. The voice bot's brief and a Remote announcement endpoint's
+request carry the same number as `context.called.routed`, beside `called.number`, which stays the user part.
+
 ```json
 {
   "version": 1,
