@@ -8,6 +8,11 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A call pickup settles on the bridge's real outcome (#585).** The `bridge` verb's reply is only the local action,
+  so a refused re-INVITE after it left the caller answered with nobody on the far side while the picking phone was told
+  it had succeeded. The pickup now settles when the picked-up call's bridge forms. When the bridge is refused the picking
+  phone is told the pickup failed, and the caller goes where the stopped ring's own outcome sends it.
+
 - **A voice bot's warm transfer is settled on the bridge's real outcome (#582).** The bridge verb's reply is only
   the local action; the caller's carrier can still refuse the re-INVITE, which siphon-sip reports as a failed bridge
   after the verb answered. The transfer used to be answered "completed" at once and the refusal went unread, leaving
