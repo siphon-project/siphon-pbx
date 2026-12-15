@@ -6,6 +6,19 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **One-way audio after a voice bot's warm transfer on a cluster (#1026).** When the carrier challenged the bridge
+  re-INVITE, the media engine on the node that owns the trunk re-latched to the consult's old hop port and refused
+  the new one, so the caller heard nothing. siphon-rtp 1.5.0 bars a port a renegotiation has superseded. The
+  two-node e2e now runs this transfer with the challenge on and off.
+
+### Changed
+
+- **siphon-rtp 1.5.0.** Besides the fix above, the engine now terminates DTLS-SRTP on both legs of a call between
+  two browsers. Every other profile siphon-pbx renders sets `dtls: off` or names the transport, so its behaviour is
+  unchanged. No end-to-end test covers a browser-to-browser call yet.
+
 ## [1.0.14] - 2026-12-14
 
 ### Not in this release
