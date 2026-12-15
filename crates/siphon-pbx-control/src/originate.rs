@@ -214,6 +214,8 @@ pub(crate) fn originate_media(placement: &Placement) -> Result<OriginateMedia, V
         profile: Some(placement.profile.to_owned()),
         ws_uri: placement.ws_uri.clone(),
         media_flags,
+        // Offerless, as every originate here has gone out: siphon-sip offers the callee's answer onward.
+        offer: None,
     })
 }
 
@@ -263,6 +265,8 @@ impl Placer for LivePlacer {
                 // reaches this one at its cluster address instead. No user of our choosing.
                 contact_host: placement.contact_host.clone(),
                 contact_user: None,
+                // The gateway group's own setting, which is what every originate has had so far.
+                session_modification: None,
             };
             let call = match &placement.target {
                 Target::Uri(uri) => client

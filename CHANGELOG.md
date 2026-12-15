@@ -14,6 +14,11 @@ All notable changes to siphon-pbx are documented here. The format follows
   the bridge and when a consult ends unbridged. Needs siphon-sip 1.24.0 (siphon-rtp 1.4.0); on an older engine
   the call carries on as before with the consult out of the recording, and the PBX logs an error.
 
+### Changed
+
+- **siphon-sip 1.24.0 and siphon-control-client 0.19.0.** Brings `record_add_source` and `record_remove_source`,
+  which the consult recording above uses.
+
 - **`context.called.routed`: the number the call was routed by.** A carrier that delivers to a registering trunk's
   contact often writes the registration's username as the Request-URI user, so a voice bot's brief and a Remote
   announcement endpoint's request named the username in `called.number` and nothing named the number that was rung.

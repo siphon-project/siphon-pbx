@@ -1548,8 +1548,10 @@ fn an_originate_to_a_bot_anchors_with_exactly_the_settings_it_changes() {
             profile,
             ws_uri,
             media_flags,
+            offer,
         } => {
             assert_eq!(profile.as_deref(), Some("bot_turns"));
+            assert!(offer.is_none(), "a bot's originate goes out offerless");
             assert_eq!(ws_uri.as_deref(), Some("ws://127.0.0.1:9101/voice"));
             media_flags.map(|flags| flags.to_json())
         }
