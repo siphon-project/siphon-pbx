@@ -2615,7 +2615,10 @@ if step 1 "a call to the DID without its leading + still reaches the flow that c
 call_id="e2e-noplus-$run@example.invalid"
 place_call 15550100 480 "$call_id"
 record="$(call_record "$call_id")"
-jq -e --arg flow "$hang_up_flow" '.final_code == 480 and .flow_id == $flow and .dialled_number == "15550100"' \
+# The record names the number the call was routed by, in E.164 (#576); the path trace keeps the user part as the
+# carrier delivered it, so the +-less form is still on the record.
+jq -e --arg flow "$hang_up_flow" '.final_code == 480 and .flow_id == $flow and .dialled_number == "+15550100"
+  and ([.trace[]?.reason? // empty] | any(startswith("call to 15550100 ")))' \
   <<<"$record" >/dev/null || fail "the +-less DID was kept as $record"
 
 fi
@@ -7839,8 +7842,11 @@ for dialled in 15550143 +15550147; do
   call_id="e2e-block-$dialled-$run@example.invalid"
   place_call "$dialled" 480 "$call_id"
   record="$(call_record "$call_id")"
+  # One number either way: the record names it in E.164 whichever form arrived (#576), and the path trace keeps
+  # the form the carrier delivered.
   jq -e --arg flow "$block_flow" --arg number "$dialled" \
-    '.final_code == 480 and .flow_id == $flow and .dialled_number == $number' \
+    '.final_code == 480 and .flow_id == $flow and .dialled_number == ("+" + ($number | ltrimstr("+")))
+      and ([.trace[]?.reason? // empty] | any(startswith("call to " + $number + " ")))' \
     <<<"$record" >/dev/null || fail "the number $dialled inside the claimed block was kept as $record"
 done
 # And the numbers either side of the block are still nobody's, which is what stops a block from reading as a
