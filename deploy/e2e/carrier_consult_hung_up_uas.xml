@@ -3,13 +3,15 @@
 
 <!--
   A carrier behind a registering trunk for deploy/e2e/cluster.sh's W2: it takes the trunk's REGISTER, answers a
-  call out, and then REQUIRES the BYE of the consult being hung up. Unlike carrier_strict_media_uas.xml there
-  is no re-INVITE to receive: W2's bridge is refused before the destination is ever re-offered, so the only
-  thing this party hears next is the PBX giving the consult up.
+  call out, and then REQUIRES the BYE of the consult being hung up. siphon-sip's bridge re-offers the peer leg
+  (this party) BEFORE the anchor, so the bridge's re-INVITE reaches this party first and is answered 200; the
+  caller then refuses its own, and any re-offer that puts this leg back is answered the same way. After that the
+  only thing this party must hear is the PBX giving the consult up.
 
     recv REGISTER -> 200
     recv INVITE -> 100 -> 200 (its own offer, or its answer when the INVITE carried an offer) -> recv ACK
-         -> audio -> recv BYE (REQUIRED, the point of the case) -> 200
+         -> audio -> any re-INVITE -> 200 -> recv ACK (optional, repeatable)
+         -> recv BYE (REQUIRED, the point of the case) -> 200
 
   Run with -aa, so siphon-sip's OPTIONS health probe of the gateway is answered, and with a large -m.
 -->
@@ -64,7 +66,9 @@ a=fmtp:101 0-16
   <nop><action><exec play_pcap_audio="/scenarios/voicemail.pcap" /></action></nop>
 
   <!-- The consult given up: the destination is hung up, not left ringing on or talking to nobody. -->
-  <recv request="BYE" timeout="60000" />
+  <label id="waiting" />
+  <recv request="INVITE" optional="true" next="reoffered" />
+  <recv request="BYE" timeout="90000" />
 
   <send>
     <![CDATA[
@@ -81,6 +85,35 @@ Content-Length: 0
   </send>
 
   <nop next="finish" />
+
+  <!-- A re-offer of this leg (the bridge's, or one putting the leg back after the caller refused its own). -->
+  <label id="reoffered" />
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:carrier@[local_ip]:[local_port];transport=[transport]>
+User-Agent: siphon-pbx-e2e-carrier
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=carrier 7261 7261 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0 101
+a=rtpmap:0 PCMU/8000
+a=rtpmap:101 telephone-event/8000
+a=fmtp:101 0-16
+]]>
+  </send>
+  <recv request="ACK" timeout="20000" next="waiting" />
 
   <label id="registered" />
 

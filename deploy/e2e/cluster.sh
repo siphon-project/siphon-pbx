@@ -2187,8 +2187,10 @@ for _ in $(seq 40); do
 done
 [ -n "$listening" ] || fail "the stub bot of W2 did not start listening"
 w2_call_id="cluster-w2-$(date +%s%N)@example.invalid"
+# -aa: the caller is a gateway, which siphon-sip probes with OPTIONS; unanswered, SIPp takes the probe as an
+# unexpected message and aborts the call before the bridge ever reaches it.
 sipp -sf /scenarios/invite_transferred_refused_uac.xml -i "$w2_caller_address" -p "$w2_caller_sip_port" \
-  -mi "$w2_caller_address" -mp "$w2_caller_media_port" -s "$w_caller_number" -cid_str "$w2_call_id" \
+  -mi "$w2_caller_address" -mp "$w2_caller_media_port" -s "$w_caller_number" -cid_str "$w2_call_id" -aa \
   -m 1 -timeout 150s -timeout_error "$second_address:5060" >"$work/sipp-w2.log" 2>&1 || {
   tail -n 40 "$work/sipp-w2.log" >&2
   docker logs "$w2_bot" 2>&1 | tail -n 20 >&2
