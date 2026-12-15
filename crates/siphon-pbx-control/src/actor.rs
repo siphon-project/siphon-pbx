@@ -30029,6 +30029,7 @@ pub(crate) mod tests {
             vec![
                 consult(ConsultInput::Answered),
                 consult(ConsultInput::Accepted),
+                CallInput::MediaSessionReplaced { anchored: true },
                 the_consult_ends_the_call(),
             ],
             Plan::default(),
@@ -30065,7 +30066,82 @@ pub(crate) mod tests {
             finished.verbs
         );
         // It is the caller's own recording the consult went into, and the part is not restarted for it: one
-        // recording started, none stopped before the bridge.
+        // recording started, none stopped before the bridge. After it the part rolls over, because the bridge
+        // replaced the caller's media session; that is the bridge's doing, not the consult's.
+        let before_the_bridge = &finished.verbs[..bridge];
+        assert_eq!(
+            before_the_bridge
+                .iter()
+                .filter(|verb| matches!(verb, Verb::Record))
+                .count(),
+            1,
+            "{:?}",
+            finished.verbs
+        );
+        assert!(
+            !before_the_bridge
+                .iter()
+                .any(|verb| matches!(verb, Verb::StopRecordingOf(_))),
+            "{:?}",
+            finished.verbs
+        );
+        assert!(
+            matches!(
+                &finished.verbs[bridge + 1..],
+                [Verb::StopRecordingOf(_), Verb::Record, ..]
+            ),
+            "the part rolls over once the bridge replaced the session: {:?}",
+            finished.verbs
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_consult_whose_bridge_is_refused_is_off_the_recording_once_and_the_recording_carries_on()
+     {
+        use crate::consult::ConsultInput;
+        // The positive control is the accepted consult above, whose bridge forms: same add, same remove,
+        // and the transfer completes. Here the caller's leg refuses the re-INVITE after the verb answered.
+        let (finished, answer) = warm_call_on(
+            record_bot_then_ring_flow(),
+            vec![
+                consult(ConsultInput::Answered),
+                consult(ConsultInput::Accepted),
+                CallInput::BridgeFailed {
+                    stage: "offering_anchor".to_owned(),
+                    code: Some(401),
+                },
+                the_consult_ends_the_call(),
+            ],
+            Plan::default(),
+            false,
+        )
+        .await;
+        assert_eq!(settled(answer), TransferVerdict::Failed);
+        let channel = finished.consult_placements[0].channel.clone();
+        // Taken off before the bridge was asked for, and neither taken off again nor put back once it failed.
+        assert_eq!(
+            source_verbs(&finished),
+            vec![
+                Verb::AddRecordingSource(
+                    "test-recording".to_owned(),
+                    channel.clone(),
+                    CONSULT_IN_THE_FILE
+                ),
+                Verb::RemoveRecordingSource("test-recording".to_owned(), channel),
+            ],
+            "{:?}",
+            finished.verbs
+        );
+        let remove = position_of(&finished, |verb| {
+            matches!(verb, Verb::RemoveRecordingSource(..))
+        });
+        let bridge = position_of(&finished, |verb| matches!(verb, Verb::Bridge(_)));
+        assert!(
+            remove < bridge,
+            "remove {remove}, bridge {bridge}: {:?}",
+            finished.verbs
+        );
+        // The caller's recording was never stopped or restarted for it.
         assert_eq!(records_started(&finished), 1, "{:?}", finished.verbs);
         assert_eq!(stops_of(&finished), 0, "{:?}", finished.verbs);
     }
@@ -30239,6 +30315,7 @@ pub(crate) mod tests {
             vec![
                 consult(ConsultInput::Answered),
                 consult(ConsultInput::Accepted),
+                CallInput::MediaSessionReplaced { anchored: true },
                 the_consult_ends_the_call(),
             ]
         };
@@ -30260,6 +30337,7 @@ pub(crate) mod tests {
             vec![
                 consult(ConsultInput::Answered),
                 consult(ConsultInput::Accepted),
+                CallInput::MediaSessionReplaced { anchored: true },
                 the_consult_ends_the_call(),
             ]
         };
@@ -30285,6 +30363,7 @@ pub(crate) mod tests {
             vec![
                 consult(ConsultInput::Answered),
                 consult(ConsultInput::Accepted),
+                CallInput::MediaSessionReplaced { anchored: true },
                 the_consult_ends_the_call(),
             ],
             Plan {
