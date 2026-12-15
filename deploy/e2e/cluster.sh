@@ -1818,6 +1818,21 @@ api_call POST /trunks "$(jq -cn --arg host "$w_caller_address" --argjson port "$
   name: "Carrier C", direction: "both", host: $host, port: $port, transport: "udp", authentication: "digest",
   username: "trunk-c", password: "the secret of trunk c", realm: "carrier.example", registers: false,
   source_networks: [($host + "/32")]}')" | jq -e .id >/dev/null || fail "the caller's trunk was not created"
+# The caller reaches the SECOND node, whose siphon-sip answers the caller's challenge from this gateway. The trunk
+# was written through the first node, and the second node's siphon-sip loads gateways at its own next refresh
+# (up to ~10 s later); a call placed before then has its challenge refused ("the peer is no gateway with
+# credentials"), the bridge fails and the caller is left with nothing: a race of this harness, not the case.
+# So wait for a gateway refresh the second node logged after the trunk was written.
+w_caller_trunk_written="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
+w_gateway_loaded=""
+for _ in $(seq 60); do
+  w_gateway_loaded="$(sip_log second | sed -n 's/.*\([0-9]\{4\}-[0-9-]*T[0-9:.]*Z\).*admin: gateway source refreshed.*/\1/p' |
+    awk -v after="$w_caller_trunk_written" '$1 > after' | tail -n 1)"
+  [ -n "$w_gateway_loaded" ] && break
+  sleep 0.5
+done
+[ -n "$w_gateway_loaded" ] ||
+  fail "the second node's siphon-sip did not load the caller's gateway within 30 s of the trunk being written"
 
 # The consult goes out through the organisation's outbound flow: one trunk, the strict carrier's.
 api_call POST /trunks/numbers "$(jq -cn --arg number "$w_caller_number" '{from: $number}')" >/dev/null ||
