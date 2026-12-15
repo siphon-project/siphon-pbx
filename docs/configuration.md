@@ -1241,6 +1241,38 @@ A siphon-sip image for `ims.sh` to run instead of the pinned one.
 and a private CA; `memory` keeps it in memory, and the restart step then shows nothing is kept.
 - Default: `memory`. Read by: `deploy/e2e/cluster.sh`, set per job by CI.
 
+### `SIPHON_PBX_E2E_ONLY`
+`w1` runs only what `cluster.sh`'s W1 case needs (both nodes on one database, an organisation, and W1), for running
+W1 against older release images.
+- Default: unset (every case). Read by: `deploy/e2e/cluster.sh`.
+
+### `SIPHON_PBX_E2E_RTP_IMAGE`
+A siphon-rtp image `cluster.sh` runs on both nodes instead of the pinned one.
+- Default: unset (the pinned image). Read by: `deploy/e2e/cluster.sh`, set from the CI workflow's `rtp_image` input.
+
+### `SIPHON_PBX_E2E_SIP_IMAGE`
+A siphon-sip image `cluster.sh` runs on both nodes instead of the pinned one.
+- Default: unset (the pinned image). Read by: `deploy/e2e/cluster.sh`, set from the CI workflow's `sip_image` input.
+
+### `SIPHON_PBX_E2E_ARTIFACTS`
+A directory `cluster.sh` writes, pass or fail, each node's siphon-sip, siphon-rtp and siphon-pbx logs into, with
+W1's capture of both nodes' SIP and media, for CI to upload.
+- Default: unset (nothing kept). Read by: `deploy/e2e/cluster.sh`, set per job by CI.
+
+### `SIPHON_PBX_E2E_TWO_ADDRESSES`
+`1` gives each `cluster.sh` node a second address for SDP and media, while SIP, the cluster hop and siphon-sip's
+advertised address stay on the first.
+- Default: unset (one address per node). Read by: `deploy/e2e/cluster.sh`.
+
+### `SIPHON_PBX_MEDIA_ADDRESS`
+The second address of a node in the two-address variant: siphon-rtp relays media on it and advertises it in SDP.
+Set by `cluster.sh`, never by hand.
+- Default: none (required by that layer). Read by: `deploy/e2e/docker-compose.two-addresses.yml`.
+
+### `SIPHON_PBX_E2E_W1_CHALLENGE`
+`0` is W1's control: the caller answers the bridge's re-INVITE at once instead of challenging it with 401 first.
+- Default: `1` (challenged). Read by: `deploy/e2e/cluster.sh`.
+
 ### `SIPHON_PBX_E2E_PREBUILT_IMAGE`
 A siphon-pbx image an earlier job already built, which the end-to-end scripts tag as the run's own instead of
 building it again. It must be loaded; a missing one fails the run rather than falling back to a build.
