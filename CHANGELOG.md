@@ -6,6 +6,8 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.15] - 2026-12-15
+
 ### Fixed
 
 - **A call whose trunk is deleted while it ends is still recorded (#586).** The record looked the trunk up inside its insert,
