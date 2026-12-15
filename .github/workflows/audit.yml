@@ -54,3 +54,18 @@ jobs:
       - name: Audit the lockfile
         run: npm audit --omit=dev --package-lock-only
         working-directory: web
+
+  # The build tools (vite, vitest, ...) do not ship, but they run on developer machines and on the CI runner,
+  # and their advisories are mostly dev-server ones. A separate job so a build-tool advisory never reads as a
+  # shipped one. This workflow gates no PR, so a red job here is a report, not a block.
+  web-build-tool-advisories:
+    name: npm audit (web, build tools)
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "22"
+      - name: Audit the lockfile, dev packages included
+        run: npm audit --include=dev --package-lock-only
+        working-directory: web
