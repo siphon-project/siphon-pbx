@@ -388,6 +388,17 @@ stop_capture() {
     capture_started=""
   fi
 }
+# W2's own capture, beside W1's: what the engine sends the caller once the refused bridge has given it back.
+w2_capture_file="$capture_directory/w2.pcap"
+w2_capture_started=""
+stop_w2_capture() {
+  if [ -n "$w2_capture_started" ]; then
+    sudo -n pkill -INT -f "dumpcap .*$w2_capture_file" >/dev/null 2>&1 || true
+    sleep 1
+    sudo -n chown "$(id -u):$(id -g)" "$w2_capture_file" >/dev/null 2>&1 || true
+    w2_capture_started=""
+  fi
+}
 finish() {
   local status=$?
   stop_capture
@@ -418,6 +429,8 @@ finish() {
     done
     cp "$capture_file" "$SIPHON_PBX_E2E_ARTIFACTS/" 2>/dev/null || true
     cp "$work"/w1-*.txt "$work"/sipp-w1*.log "$SIPHON_PBX_E2E_ARTIFACTS/" 2>/dev/null || true
+    stop_w2_capture
+    cp "$w2_capture_file" "$work"/w2-*.txt "$work"/sipp-w2*.log "$SIPHON_PBX_E2E_ARTIFACTS/" 2>/dev/null || true
   fi
   if [ "${KEEP:-0}" != 1 ]; then
     # The second first: it holds the first stack's secrets volume.
@@ -2187,6 +2200,14 @@ for _ in $(seq 40); do
   sleep 0.25
 done
 [ -n "$listening" ] || fail "the stub bot of W2 did not start listening"
+sudo -n dumpcap -q -i lo -f "udp" -F pcap -w "$w2_capture_file" >/dev/null 2>"$work/w2-dumpcap.txt" &
+w2_capture_started=1
+for _ in $(seq 40); do
+  [ -f "$w2_capture_file" ] && break
+  sleep 0.25
+done
+[ -f "$w2_capture_file" ] || fail "dumpcap did not start for W2: $(cat "$work/w2-dumpcap.txt" 2>/dev/null)"
+sleep 1
 w2_call_id="cluster-w2-$(date +%s%N)@example.invalid"
 # -aa: the caller is a gateway, which siphon-sip probes with OPTIONS; unanswered, SIPp takes the probe as an
 # unexpected message and aborts the call before the bridge ever reaches it.
@@ -2206,10 +2227,23 @@ jq -e '[.[] | select(.consult != true and .reattached != true)] | length == 1 an
   | .transfers[0].status == 200 and .transfers[0].body.outcome == "failed"
   and ((.transfers[0].body.reason // "") | length > 0) and .given_back == true)' \
   <<<"$w2_seen" >/dev/null || fail "the caller's bot was not told its warm transfer failed with a reason: $w2_seen"
-# Back with the bot on the same session, hearing the caller (the positive control beside the failure above).
-jq -e '[.[] | select(.reattached == true)] | length == 1 and (.[0] | .audio_frames_in > 25
+# Back with the bot on the same session (the positive control beside the failure above): the bot was attached
+# again and finished, and the caller HEARS it. The direction asserted is engine to caller, not caller to bot,
+# and that is SIPp's doing, not a loosening: SIPp re-aims its RTP at the SDP of any INVITE it receives, the
+# re-INVITE it refused with 401 included, so after the refusal the test caller sends to the bridge's port the
+# engine has already deleted. A real party that refuses an offer keeps its old session (RFC 3261 14.2).
+jq -e '[.[] | select(.reattached == true)] | length == 1 and (.[0] | .audio_frames_out > 25
   and .report == {outcome: "finished"} and .report_status == 204)' <<<"$w2_seen" >/dev/null ||
-  fail "the caller was not given back to the bot, hearing the caller, after the refused bridge: $w2_seen"
+  fail "the caller was not given back to the bot after the refused bridge: $w2_seen"
+stop_w2_capture
+w2_refused_at="$(sip_log second | sed -n 's/.*\([0-9]\{4\}-[0-9-]*T[0-9:.]*Z\).*B2BUA bridge: failed.*/\1/p' | tail -n 1)"
+[ -n "$w2_refused_at" ] || fail "the second node's siphon-sip logged no refused bridge for W2"
+w2_refused_epoch="$(date -u -d "$w2_refused_at" +%s.%N)"
+w2_heard="$(tshark -n -r "$w2_capture_file" -Y "ip.dst == $w2_caller_address && udp.dstport == $w2_caller_media_port \
+  && frame.time_epoch > $w2_refused_epoch" -T fields -e frame.number 2>"$work/w2-tshark-errors.txt" | wc -l | tr -d ' ')"
+printf '   (W2: %s RTP packets reached the caller after the bridge was refused at %s)\n' "$w2_heard" "$w2_refused_at"
+[ "$w2_heard" -gt 25 ] ||
+  fail "the caller heard nothing after the refused bridge gave it back to the bot ($w2_heard packets)"
 # The destination was hung up: its scenario requires the BYE, and its own message log has it.
 w2_bye=""
 for _ in $(seq 30); do
