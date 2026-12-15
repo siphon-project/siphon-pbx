@@ -30022,6 +30022,93 @@ fn call_with(tenant: &TenantId, sip_call_id: &str, details: calls::CallDetails) 
 }
 
 #[tokio::test]
+async fn a_database_error_says_what_postgres_said_not_just_db_error() {
+    let (test, _, _) = set_up().await;
+    let connection = test.database.get().await.expect("connection");
+    let refused = connection
+        .execute(
+            "INSERT INTO calls (id, tenant_id) VALUES (gen_random_uuid(), gen_random_uuid())",
+            &[],
+        )
+        .await
+        .expect_err("a call of no organisation is refused");
+    let said = siphon_pbx_core::Error::Database(refused).to_string();
+    assert!(said.starts_with("database error: "), "{said}");
+    assert!(said.contains("violates"), "the server's message: {said}");
+    assert!(said.contains("(23"), "the SQLSTATE: {said}");
+    assert_ne!(said, "database error: db error");
+}
+
+#[tokio::test]
+async fn a_call_whose_trunk_is_deleted_while_it_is_recorded_is_still_recorded_with_no_trunk() {
+    use siphon_pbx_core::calls::CallDetails;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let carrier = trunks::create(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        None,
+        &ip_trunk("Carrier", &[]),
+    )
+    .await
+    .expect("trunk");
+    let node = siphon_pbx_core::instances::NodeId::default();
+    let viewer = Viewer::Everything(tenant.clone());
+    let over = |trunk: &TrunkId| CallDetails {
+        inbound_trunk: Some(trunk.clone()),
+        ..Default::default()
+    };
+
+    // The positive control: a call over a trunk that stays is recorded against it.
+    calls::record(
+        database,
+        &node,
+        &call_with(&tenant, "kept-trunk@siphon", over(&carrier.id)),
+    )
+    .await
+    .expect("recorded over a kept trunk");
+    let kept = calls::by_sip_call_id(database, &viewer, "kept-trunk@siphon")
+        .await
+        .expect("read");
+    assert_eq!(kept.len(), 1, "the call over a kept trunk: {kept:?}");
+    assert_eq!(kept[0].trunk_id.as_deref(), Some(carrier.id.as_str()));
+
+    // An administrator deletes the trunk and has not committed when the call over it ends and is recorded.
+    let mut connection = database.get().await.expect("connection");
+    let transaction = connection.transaction().await.expect("transaction");
+    let deleted = transaction
+        .execute(
+            "DELETE FROM trunks WHERE id = $1::text::uuid",
+            &[&carrier.id.as_str()],
+        )
+        .await
+        .expect("deleting");
+    assert_eq!(deleted, 1, "the trunk is being deleted");
+    let recording = tokio::spawn({
+        let database = database.clone();
+        let node = node.clone();
+        let call = call_with(&tenant, "gone-trunk@siphon", over(&carrier.id));
+        async move { calls::record(&database, &node, &call).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    transaction.commit().await.expect("deleted");
+    recording
+        .await
+        .expect("the record task")
+        .expect("a call whose trunk went away while it was recorded is still recorded");
+    let gone = calls::by_sip_call_id(database, &viewer, "gone-trunk@siphon")
+        .await
+        .expect("read");
+    assert_eq!(gone.len(), 1, "the call over a deleted trunk: {gone:?}");
+    assert_eq!(gone[0].trunk_id, None);
+}
+
+#[tokio::test]
 async fn a_call_keeps_the_facts_a_recordings_receiver_needs_and_reads_each_back() {
     use siphon_pbx_core::calls::{CallDetails, CallVoiceBot, EndedBy};
     use siphon_pbx_core::voice_bots::{self, PrivateNetworks};

@@ -774,6 +774,33 @@ async fn insert_row(
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
     let voice_bots = stored_voice_bots(&transaction, row.tenant, &row.details.voice_bots).await?;
+    // The trunk and the API token a call names are looked up and KEY SHARE locked before the insert, not in a
+    // subselect inside it: a subselect still sees a row whose delete is in flight, and the foreign key check
+    // then waits for that delete and fails, losing the whole record. The lock waits the delete out and finds
+    // no row if it committed, so the call is recorded with no trunk, as ON DELETE SET NULL would have left it;
+    // and once held, it keeps a delete from landing between this lookup and the insert's check.
+    let trunk: Option<String> = match trunk {
+        Some(trunk) => transaction
+            .query_opt(
+                "SELECT id::text FROM trunks WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid
+                 FOR KEY SHARE",
+                &[&row.tenant.as_str(), &trunk],
+            )
+            .await?
+            .map(|found| found.get(0)),
+        None => None,
+    };
+    let token: Option<String> = match token {
+        Some(token) if is_uuid(token) => transaction
+            .query_opt(
+                "SELECT id::text FROM api_tokens WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid
+                 FOR KEY SHARE",
+                &[&row.tenant.as_str(), &token],
+            )
+            .await?
+            .map(|found| found.get(0)),
+        _ => None,
+    };
     let id: String = transaction
         .query_one(
             "INSERT INTO calls (id, tenant_id, sip_call_id, dialled_number, caller_number, caller_name,
@@ -785,9 +812,7 @@ async fn insert_row(
                                 linked_call_id, placed_by_operator, external_ref)
              VALUES (coalesce($14::text::uuid, gen_random_uuid()), $1::text::uuid, $2, $3, $4, $5,
                      $6::text::uuid, $7, $8, $9, $10, $11::text::jsonb, $12::text::jsonb, $13,
-                     (SELECT id FROM api_tokens WHERE tenant_id = $1::text::uuid AND id = $15::text::uuid),
-                     $16,
-                     (SELECT id FROM trunks WHERE tenant_id = $1::text::uuid AND id = $17::text::uuid),
+                     $15::text::uuid, $16, $17::text::uuid,
                      $18, $19, $20, $21, $22, $23::text::jsonb, $24::text::jsonb,
                      $25::text::uuid, $26, $27, $28, $29::text::inet, $30, $31, $32,
                      $33::text::uuid, $34, $35)

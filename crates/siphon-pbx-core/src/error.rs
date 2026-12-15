@@ -3,8 +3,9 @@
 /// What went wrong in a core operation.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// Postgres failed or could not be reached.
-    #[error("database error: {0}")]
+    /// Postgres failed or could not be reached. Said with what Postgres said: the client's own text for a
+    /// server error is the bare "db error", which names neither the statement's fault nor the constraint.
+    #[error("database error: {}", described(.0))]
     Database(#[from] tokio_postgres::Error),
     /// The thing asked for does not exist (for this tenant).
     #[error("{0} not found")]
@@ -178,6 +179,21 @@ pub(crate) fn is_exclusion_violation(error: &tokio_postgres::Error) -> bool {
     error
         .code()
         .is_some_and(|code| code.code() == EXCLUSION_VIOLATION)
+}
+
+/// A Postgres error as a line for a log: the server's message, detail and constraint where it gave them.
+fn described(error: &tokio_postgres::Error) -> String {
+    match error.as_db_error() {
+        Some(database) => {
+            let mut text = format!("{} ({})", database.message(), database.code().code());
+            if let Some(detail) = database.detail() {
+                text.push_str(": ");
+                text.push_str(detail);
+            }
+            text
+        }
+        None => error.to_string(),
+    }
 }
 
 /// Turn a unique violation into a [`Error::Conflict`] with `message`; pass anything else through.

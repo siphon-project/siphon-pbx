@@ -8,6 +8,12 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A call whose trunk is deleted while it ends is still recorded (#586).** The record looked the trunk up inside its insert,
+  which still saw a trunk whose delete was in flight; the foreign key check then failed and the whole record was lost,
+  so the call had no history or CDR and its organisation counted it as in progress until the claim aged out. The trunk
+  (and the API token) are now locked before the insert, and a call whose trunk is gone is recorded with no trunk. A
+  database error in the log now carries what Postgres said rather than the bare "db error".
+
 - **A call pickup settles on the bridge's real outcome (#585).** The `bridge` verb's reply is only the local action,
   so a refused re-INVITE after it left the caller answered with nobody on the far side while the picking phone was told
   it had succeeded. The pickup now settles when the picked-up call's bridge forms. When the bridge is refused the picking
