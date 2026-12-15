@@ -11,9 +11,10 @@
     -cid_str <id>  the Call-ID
 
   This party does NOT expect a retry. After the 401 it streams audio again (what the bot hears once it has
-  the caller back) and stays up for 12 s. A re-INVITE in that stretch (the caller being re-anchored) is
-  answered 200 like any other; none arriving is fine. It then ends the call with its own BYE and requires
-  the 200.
+  the caller back) and stays up. A re-INVITE meanwhile (the caller being re-anchored) is answered 200 like
+  any other; none arriving is fine. The bot it is given back to finishes, the flow hangs up, and this party
+  REQUIRES that BYE, on its own dialog, and answers it 200: the dialog survived the refused bridge and the
+  call was ended rather than left up with nothing driving it.
 -->
 <scenario name="A carrier call that is transferred, its bridge re-INVITE challenged and never retried">
 
@@ -93,8 +94,24 @@ Content-Length: 0
   <!-- No retry arrives: the bridge failed. Audio again, for the bot the caller is given back to. -->
   <nop><action><exec play_pcap_audio="/scenarios/voicemail.pcap" /></action></nop>
 
-  <!-- Up for 12 s. A re-INVITE meanwhile is answered; silence is the ordinary case and goes on to the BYE. -->
-  <recv request="INVITE" timeout="12000" ontimeout="ending" next="reinvited" />
+  <!-- Up until the flow ends the call. A re-INVITE meanwhile is answered; none is the ordinary case. -->
+  <label id="waiting" />
+  <recv request="INVITE" optional="true" next="reinvited" />
+  <recv request="BYE" timeout="60000" />
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+  <nop next="done" />
 
   <label id="reinvited" />
 
@@ -124,26 +141,8 @@ a=fmtp:101 0-16
 ]]>
   </send>
 
-  <recv request="ACK" timeout="5000" />
-  <pause milliseconds="6000" />
+  <recv request="ACK" timeout="5000" next="waiting" />
 
-  <label id="ending" />
-
-  <send retrans="500">
-    <![CDATA[
-
-BYE sip:[service]@[remote_ip]:[remote_port] SIP/2.0
-Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
-From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
-To: <sip:[service]@[remote_ip]>[peer_tag_param]
-Call-ID: [call_id]
-CSeq: 3 BYE
-Max-Forwards: 70
-Content-Length: 0
-
-]]>
-  </send>
-
-  <recv response="200" />
+  <label id="done" />
 
 </scenario>

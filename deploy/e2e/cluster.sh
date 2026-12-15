@@ -57,7 +57,8 @@
 #       is refused                       bridge's re-INVITE is challenged and not retried: siphon-sip reports a failed
 #                                        bridge after the bridge verb answered. The bot must be told the transfer
 #                                        failed with a reason, the destination must be hung up (BYE), and the
-#                                        caller must be back with the bot hearing it, then end the call itself.
+#                                        caller must be back with the bot hearing it, and get the BYE on its own
+#                                        dialog once the bot finishes and the flow ends the call.
 #   Q1  one queue, callers on both   a queue of one agent (202, on the second node) with a caller waiting on each
 #       nodes                            node: the agent's phone, which refuses every ring so the queue keeps
 #                                        offering, never has two INVITEs open at once, and was rung more than
@@ -2195,7 +2196,7 @@ sipp -sf /scenarios/invite_transferred_refused_uac.xml -i "$w2_caller_address" -
   tail -n 40 "$work/sipp-w2.log" >&2
   docker logs "$w2_bot" 2>&1 | tail -n 20 >&2
   docker logs "$w2_carrier" 2>&1 | tail -n 20 >&2
-  fail "W2's caller did not stay up through the refused bridge and end the call with its own BYE answered 200"
+  fail "W2's caller did not stay up through the refused bridge and get the flow's BYE on its own dialog"
 }
 timeout 60 docker wait "$w2_bot" >/dev/null 2>&1 || true
 docker logs "$w2_bot" >"$work/w2-bot.txt" 2>&1 || true
