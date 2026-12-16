@@ -184,6 +184,14 @@ def media_of(sdp):
     }
 
 
+def is_a_delayed_offer(message):
+    """Whether `message` is a new call's INVITE without an offer, which Direct Routing refuses ("doesn't
+    support Delayed Offer Invite (Invite without SDP)"). A re-INVITE inside a dialog, which has a To tag, is
+    not a new call."""
+    to = header(message, "To") or ""
+    return media_of(body_of(message)) is None and ";tag=" not in to
+
+
 def sdp(address, port, inline, tag="1"):
     """An offer or an answer of SDES-SRTP audio, G.711 and telephone events, as Teams' media processors
     make one: no ICE, since media bypass is not used."""
@@ -404,6 +412,16 @@ def serve(arguments):
                     to = "%s;tag=ms%s" % (header(message, "To"), secrets.token_hex(4))
                     connection.send(response(message, "100 Trying"))
                     called = user_of(uri)
+                    if is_a_delayed_offer(message):
+                        # Direct Routing "doesn't support Delayed Offer Invite (Invite without SDP)". A call
+                        # that reaches Teams only because this fake answered an offerless INVITE would pass
+                        # here and fail against Microsoft, so a new call without an offer is refused. The
+                        # response code is this fake's choice (488, RFC 3261 section 21.4.26); Microsoft's
+                        # own is not documented.
+                        log({"event": "delayed_offer_refused", "call_id": header(message, "Call-ID"),
+                             "uri": uri})
+                        connection.send(response(message, "488 Not Acceptable Here", to=to))
+                        continue
                     if called in arguments.refuse:
                         # Before any 101-199: this proxy reached nobody, so a dial may try the next.
                         connection.send(response(message, "503 Service Unavailable", to=to))

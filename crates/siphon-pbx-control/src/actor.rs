@@ -45,7 +45,7 @@ use crate::media_intent::{self, MediaIntents, Workspace};
 use crate::prepare::{BotPreparation, CancelRequest, PrepareRequest, Prepared};
 use crate::prompts::PromptSource;
 use crate::recordings::{self, Recordings};
-use crate::resolve::{FlowResolver, Peer, Resolution, TeamsReach};
+use crate::resolve::{FlowResolver, Peer, Resolution, TeamsLookup};
 use crate::unroutable::{self, UnroutableCalls};
 
 mod consult_recording;
@@ -2460,6 +2460,23 @@ impl LiveFacts {
     }
 }
 
+/// Where a warm transfer's consult is placed and what its leg presents, before it is placed.
+struct ConsultDestination {
+    target: crate::originate::Target,
+    extension: Option<ExtensionId>,
+    profile: &'static str,
+    from: Option<String>,
+    from_display: Option<String>,
+    p_asserted_identity: Option<String>,
+    next_hop: Option<String>,
+    headers: Vec<(String, String)>,
+    contact_host: Option<String>,
+    /// The engine offers in the INVITE: a Teams user refuses one without SDP.
+    early_offer: bool,
+    /// The account of the trunk a consult to a number goes through, when it has one.
+    credentials: Option<siphon_pbx_core::trunks::DigestAccount>,
+}
+
 /// A warm transfer's consult: its own leg, placed on this call's control connection, and the consult
 /// session its bot reports on.
 struct ActiveConsult {
@@ -3541,6 +3558,37 @@ impl Calling<'_> {
                 asked: crate::transfer::Asked::ToExtension(extension.clone()),
             })
         };
+        // An extension bound to a Teams user is reached through Microsoft, as a ring reaches it: its
+        // registrar address has no contact. The Teams user is shown the party being handed over, withheld
+        // when that party is the caller and asked to be.
+        let withheld = survivor.0 == self.caller_number && self.call_facts.caller_withheld;
+        match crate::resolve::teams_leg(
+            services.resolver.as_ref(),
+            tenant,
+            extension.as_str(),
+            &survivor.0,
+            &survivor.1,
+            withheld,
+        )
+        .await
+        {
+            TeamsLookup::NotBound => {}
+            TeamsLookup::Leg(leg) => {
+                return self
+                    .transfer_to_teams(leg, extension, survivor, asking, services)
+                    .await;
+            }
+            TeamsLookup::Unreachable(why) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    extension = extension.as_str(),
+                    referring_extension = asking.map(ExtensionId::as_str),
+                    why,
+                    "a transfer names an extension bound to a Microsoft Teams user who cannot be reached"
+                );
+                return unplaced();
+            }
+        }
         let Some(domain) = services.resolver.sip_domain(tenant).await.ok().flatten() else {
             tracing::warn!(
                 sip_call_id = self.sip_call_id,
@@ -3605,6 +3653,51 @@ impl Calling<'_> {
                     "the transfer to an extension could not be placed"
                 );
                 unplaced()
+            }
+        }
+    }
+
+    /// Carry out a transfer to an extension bound to a Teams user, on `leg`: siphon-sip dials the Teams user
+    /// through Microsoft's first proxy and hands the party that stays over when they answer. The media profile
+    /// follows where that party came from, as a transfer out's does ([`Self::transfer_out`]).
+    async fn transfer_to_teams(
+        &mut self,
+        leg: TeamsLeg,
+        extension: &ExtensionId,
+        survivor: &(String, String),
+        asking: Option<&ExtensionId>,
+        services: &Services,
+    ) -> Option<crate::transfer::Refusal> {
+        let target = leg.first_hop().uri.clone();
+        match self
+            .control
+            .accept_refer_to_teams(leg, self.caller_origin)
+            .await
+        {
+            Ok(()) => {
+                if !self.caller_number.is_empty() && survivor.0 == self.caller_number {
+                    self.transferred_to = Some(extension.as_str().to_owned());
+                }
+                self.open_a_transfer_leg(
+                    target,
+                    None,
+                    Some(extension.as_str().to_owned()),
+                    services.clock.now(),
+                );
+                None
+            }
+            Err(error) => {
+                tracing::info!(
+                    sip_call_id = self.sip_call_id,
+                    extension = extension.as_str(),
+                    referring_extension = asking.map(ExtensionId::as_str),
+                    target,
+                    %error,
+                    "the transfer to an extension bound to a Microsoft Teams user could not be placed"
+                );
+                Some(crate::transfer::Refusal::NotPlaced {
+                    asked: crate::transfer::Asked::ToExtension(extension.clone()),
+                })
             }
         }
     }
@@ -4712,52 +4805,28 @@ impl Calling<'_> {
     ) -> Vec<(RingTarget, ExtensionId)> {
         let mut rung = Vec::with_capacity(extensions.len());
         for extension in extensions {
-            match services
-                .resolver
-                .teams_reach(tenant, extension.as_str())
-                .await
+            match crate::resolve::teams_leg(
+                services.resolver.as_ref(),
+                tenant,
+                extension.as_str(),
+                &self.caller_number,
+                &self.caller_name,
+                self.call_facts.caller_withheld,
+            )
+            .await
             {
-                Ok(TeamsReach::Reach(destination)) => {
-                    let presented = PresentedCaller::at(
-                        &self.caller_number,
-                        &self.caller_name,
-                        &destination.contact_host,
-                    );
-                    match TeamsLeg::new(
-                        &destination.number,
-                        &destination.proxies,
-                        &destination.contact_host,
-                        presented,
-                        destination.verify_server,
-                    )
-                    .map(|leg| leg.withholding_the_caller(self.call_facts.caller_withheld))
-                    {
-                        Some(leg) => rung.push((RingTarget::Teams(leg), extension.clone())),
-                        None => tracing::error!(
-                            sip_call_id = self.sip_call_id,
-                            extension = extension.as_str(),
-                            "an extension bound to a Microsoft Teams user cannot be rung: no Microsoft \
-                             proxy is configured"
-                        ),
-                    }
-                }
-                Ok(TeamsReach::Unreachable(why)) => tracing::error!(
+                TeamsLookup::Leg(leg) => rung.push((RingTarget::Teams(leg), extension.clone())),
+                TeamsLookup::Unreachable(why) => tracing::error!(
                     sip_call_id = self.sip_call_id,
                     extension = extension.as_str(),
                     why,
                     "an extension bound to a Microsoft Teams user cannot be rung"
                 ),
-                Ok(TeamsReach::NotBound) => tracing::warn!(
+                TeamsLookup::NotBound => tracing::warn!(
                     sip_call_id = self.sip_call_id,
                     extension = extension.as_str(),
                     "the extension's Teams user was unbound while this call was under way; it is not \
                      rung"
-                ),
-                Err(error) => tracing::error!(
-                    sip_call_id = self.sip_call_id,
-                    extension = extension.as_str(),
-                    %error,
-                    "an extension's Teams user could not be read; it is not rung"
                 ),
             }
         }
@@ -7652,6 +7721,167 @@ impl Calling<'_> {
         found
     }
 
+    /// Where a warm transfer's consult goes and what it presents, as the consult would be placed by a call
+    /// placed through the API: an extension bound to a Teams user through Microsoft, any other extension at
+    /// every phone registered for it, over the flow each registered on, and a number through the first of the
+    /// outbound flow's trunks that resolves, built by the same leg a call out uses. `Err` says why there is
+    /// nowhere to place it.
+    async fn consult_destination(
+        &mut self,
+        target: &siphon_pbx_flow::executor::ConsultTarget,
+        media: BotMedia,
+        domain: Option<&str>,
+        services: &Services,
+        tenant: &TenantId,
+    ) -> Result<ConsultDestination, String> {
+        use siphon_pbx_flow::executor::ConsultTarget;
+        let (
+            placement_target,
+            extension,
+            profile,
+            from,
+            from_display,
+            pai,
+            next_hop,
+            headers,
+            contact_host,
+            early_offer,
+            credentials,
+        ) = match target {
+            // An extension bound to a Teams user is reached through Microsoft's first proxy, as a ring of
+            // several people reaches one, with an offer the engine makes itself: Direct Routing refuses an
+            // INVITE without SDP, and a consult has no party of its own to offer from.
+            ConsultTarget::Extension { extension } => match crate::resolve::teams_leg(
+                services.resolver.as_ref(),
+                tenant,
+                extension.as_str(),
+                &self.caller_number,
+                &self.caller_name,
+                self.call_facts.caller_withheld,
+            )
+            .await
+            {
+                TeamsLookup::Unreachable(why) => {
+                    return Err(format!(
+                        "the destination is bound to a Microsoft Teams user who cannot be reached: {why}"
+                    ));
+                }
+                TeamsLookup::Leg(leg) => {
+                    let identity = leg.identity();
+                    let hop = leg.first_hop();
+                    (
+                        crate::originate::Target::Uri(hop.uri.clone()),
+                        Some(extension.clone()),
+                        siphon_pbx_core::siphon_sip::teams_voice_bot_profile_name(media),
+                        identity.from,
+                        identity.from_display,
+                        identity.p_asserted_identity,
+                        Some(hop.next_hop.clone()),
+                        identity.headers,
+                        Some(leg.contact_host().to_owned()),
+                        true,
+                        None,
+                    )
+                }
+                TeamsLookup::NotBound => {
+                    let Some(domain) = domain else {
+                        return Err(
+                            "the organisation has no SIP domain, so its extensions cannot be rung"
+                                .to_owned(),
+                        );
+                    };
+                    let aor = match services
+                        .resolver
+                        .registered_aor(tenant, extension.as_str())
+                        .await
+                    {
+                        Ok(Some(aor)) => aor,
+                        Ok(None) => format!("sip:{extension}@{domain}"),
+                        Err(error) => {
+                            return Err(format!(
+                                "the destination's registration could not be read: {error}"
+                            ));
+                        }
+                    };
+                    // The phone is shown the caller it is being asked about, at the organisation's domain.
+                    let shown = self.presented_caller(domain);
+                    (
+                        crate::originate::Target::Aor(aor),
+                        Some(extension.clone()),
+                        siphon_pbx_core::siphon_sip::voice_bot_profile_name(media, true),
+                        shown.as_ref().map(|shown| shown.uri.clone()),
+                        shown.map(|_| {
+                            if self.caller_name.is_empty() {
+                                self.caller_number.clone()
+                            } else {
+                                self.caller_name.clone()
+                            }
+                        }),
+                        None,
+                        None,
+                        Vec::new(),
+                        None,
+                        false,
+                        None,
+                    )
+                }
+            },
+            ConsultTarget::Number {
+                trunks,
+                number,
+                caller_id,
+            } => {
+                let leg = self
+                    .first_consult_leg_through(
+                        trunks,
+                        number,
+                        caller_id,
+                        services,
+                        tenant,
+                        domain,
+                    )
+                    .await;
+                let Some(leg) = leg else {
+                    return Err("no trunk the outbound flow names can be reached".to_owned());
+                };
+                if trunks.len() > 1 {
+                    tracing::info!(
+                        sip_call_id = self.sip_call_id,
+                        trunks = trunks.len(),
+                        "a warm transfer's consult is placed through the first trunk that resolves, not \
+                             hunted across the rest"
+                    );
+                }
+                (
+                    crate::originate::Target::Uri(leg.uri.clone()),
+                    None,
+                    siphon_pbx_core::siphon_sip::voice_bot_profile_name(media, false),
+                    leg.from.clone(),
+                    None,
+                    leg.p_asserted_identity.clone(),
+                    Some(leg.next_hop.clone()),
+                    leg.headers.clone(),
+                    leg.relay.as_ref().map(|relay| relay.contact_host.clone()),
+                    false,
+                    leg.credentials.clone(),
+                )
+            }
+        };
+        Ok(ConsultDestination {
+            target: placement_target,
+            extension,
+            profile,
+            from,
+            from_display,
+            p_asserted_identity: pai,
+            next_hop,
+            headers,
+            contact_host,
+            early_offer,
+            credentials,
+        })
+    }
+
     /// Place a warm transfer's consult: call the destination on a leg of its own, answered by the caller's
     /// bot on a new consult session, which is told the summary and the caller facts its context setting
     /// allows, and no destinations.
@@ -7667,7 +7897,7 @@ impl Calling<'_> {
         tenant: &TenantId,
     ) -> Result<(), (siphon_pbx_flow::executor::TransferVerdict, String)> {
         use siphon_pbx_core::calls::{LegEnd, LegOutcome, LegRecord};
-        use siphon_pbx_flow::executor::{ConsultTarget, TransferVerdict};
+        use siphon_pbx_flow::executor::TransferVerdict;
         let failed = |reason: String| (TransferVerdict::Failed, reason);
         let Some(voice) = self.voice.as_ref() else {
             return Err(failed(
@@ -7717,107 +7947,26 @@ impl Calling<'_> {
             }
         };
         let timeout_secs = timeout_ms.div_ceil(1000).max(1);
-        // Where the leg goes, as the consult would be placed by a call placed through the API: an extension
-        // at every phone registered for it, over the flow each registered on; a number through the first of
-        // the outbound flow's trunks that resolves, built by the same leg a call out uses.
-        let (
-            placement_target,
+        let ConsultDestination {
+            target: placement_target,
             extension,
             profile,
             from,
             from_display,
-            pai,
+            p_asserted_identity: pai,
             next_hop,
             headers,
             contact_host,
+            early_offer,
             credentials,
-        ) = match &target {
-            ConsultTarget::Extension { extension } => {
-                let Some(domain) = domain.as_deref() else {
-                    return Err(failed(
-                        "the organisation has no SIP domain, so its extensions cannot be rung"
-                            .to_owned(),
-                    ));
-                };
-                let aor = match services
-                    .resolver
-                    .registered_aor(tenant, extension.as_str())
-                    .await
-                {
-                    Ok(Some(aor)) => aor,
-                    Ok(None) => format!("sip:{extension}@{domain}"),
-                    Err(error) => {
-                        return Err(failed(format!(
-                            "the destination's registration could not be read: {error}"
-                        )));
-                    }
-                };
-                // The phone is shown the caller it is being asked about, at the organisation's domain.
-                let shown = self.presented_caller(domain);
-                (
-                    crate::originate::Target::Aor(aor),
-                    Some(extension.clone()),
-                    siphon_pbx_core::siphon_sip::voice_bot_profile_name(reached.media, true),
-                    shown.as_ref().map(|shown| shown.uri.clone()),
-                    shown.map(|_| {
-                        if self.caller_name.is_empty() {
-                            self.caller_number.clone()
-                        } else {
-                            self.caller_name.clone()
-                        }
-                    }),
-                    None,
-                    None,
-                    Vec::new(),
-                    None,
-                    None,
-                )
-            }
-            ConsultTarget::Number {
-                trunks,
-                number,
-                caller_id,
-            } => {
-                let leg = self
-                    .first_consult_leg_through(
-                        trunks,
-                        number,
-                        caller_id,
-                        services,
-                        tenant,
-                        domain.as_deref(),
-                    )
-                    .await;
-                let Some(leg) = leg else {
-                    return Err(failed(
-                        "no trunk the outbound flow names can be reached".to_owned(),
-                    ));
-                };
-                if trunks.len() > 1 {
-                    tracing::info!(
-                        sip_call_id = self.sip_call_id,
-                        trunks = trunks.len(),
-                        "a warm transfer's consult is placed through the first trunk that resolves, not \
-                             hunted across the rest"
-                    );
-                }
-                (
-                    crate::originate::Target::Uri(leg.uri.clone()),
-                    None,
-                    siphon_pbx_core::siphon_sip::voice_bot_profile_name(reached.media, false),
-                    leg.from.clone(),
-                    None,
-                    leg.p_asserted_identity.clone(),
-                    Some(leg.next_hop.clone()),
-                    leg.headers.clone(),
-                    leg.relay.as_ref().map(|relay| relay.contact_host.clone()),
-                    leg.credentials.clone(),
-                )
-            }
-        };
+        } = self
+            .consult_destination(&target, reached.media, domain.as_deref(), services, tenant)
+            .await
+            .map_err(failed)?;
         let target_text = match &placement_target {
             crate::originate::Target::Uri(uri) | crate::originate::Target::Aor(uri) => uri.clone(),
         };
+        let rung_at_an_aor = matches!(placement_target, crate::originate::Target::Aor(_));
         let brief = SessionBrief {
             external_ref: self.external_ref.clone(),
             // Named once siphon-sip has placed the leg.
@@ -7867,6 +8016,7 @@ impl Calling<'_> {
             contact_host,
             // A consult is placed to one of our own phones or another node, never to WhatsApp.
             whatsapp: false,
+            early_offer,
         };
         let started_at = services.clock.now();
         let placed = match services.placer.place(placement).await {
@@ -7917,7 +8067,8 @@ impl Calling<'_> {
             leg_id: channel.clone(),
             sip_call_id: sip_call_id.clone(),
             target: target_text.clone(),
-            aor: matches!(target, ConsultTarget::Extension { .. }).then(|| target_text.clone()),
+            // An address-of-record only when the phones were rung at one: a Teams user is a URI.
+            aor: rung_at_an_aor.then(|| target_text.clone()),
             extension_number: extension.as_ref().map(|e| e.as_str().to_owned()),
             started_at,
             ended: None,
@@ -10746,6 +10897,7 @@ pub(crate) mod tests {
         /// trunk, the request URI, the `From` and the asserted number — and a transfer that invented
         /// any of them would be the second dial plan this feature exists not to be.
         AcceptReferOut(OutboundLeg, CallerOrigin),
+        AcceptReferToTeams(TeamsLeg, CallerOrigin),
         /// A copy of the call's audio started, to this address. The address is carried because the
         /// session token is in it, and the same token either side of a bridge is what makes the two
         /// stretches one transcript rather than two.
@@ -11574,6 +11726,12 @@ pub(crate) mod tests {
 
         fn accept_refer_out(&self, leg: OutboundLeg, survivor: CallerOrigin) -> VerbFuture<'_> {
             self.record(Verb::AcceptReferOut(leg, survivor));
+            let result = self.accept_refer.clone();
+            Box::pin(async move { result })
+        }
+
+        fn accept_refer_to_teams(&self, leg: TeamsLeg, survivor: CallerOrigin) -> VerbFuture<'_> {
+            self.record(Verb::AcceptReferToTeams(leg, survivor));
             let result = self.accept_refer.clone();
             Box::pin(async move { result })
         }
@@ -13275,13 +13433,15 @@ pub(crate) mod tests {
                 .iter()
                 .find(|(bound, _)| *bound == extension)
             {
-                Some((_, number)) => TeamsReach::Reach(crate::resolve::TeamsDestination {
-                    number: (*number).to_owned(),
-                    contact_host: TEAMS_TRUNK.to_owned(),
-                    proxies: teams_proxies(),
-                    verify_server: false,
-                }),
-                None => TeamsReach::NotBound,
+                Some((_, number)) => {
+                    crate::resolve::TeamsReach::Reach(crate::resolve::TeamsDestination {
+                        number: (*number).to_owned(),
+                        contact_host: TEAMS_TRUNK.to_owned(),
+                        proxies: teams_proxies(),
+                        verify_server: false,
+                    })
+                }
+                None => crate::resolve::TeamsReach::NotBound,
             };
             Box::pin(async move { Ok(reach) })
         }
@@ -17636,6 +17796,9 @@ pub(crate) mod tests {
             self.did("accept_refer")
         }
         fn accept_refer_out(&self, _leg: OutboundLeg, _survivor: CallerOrigin) -> VerbFuture<'_> {
+            self.did("accept_refer")
+        }
+        fn accept_refer_to_teams(&self, _leg: TeamsLeg, _survivor: CallerOrigin) -> VerbFuture<'_> {
             self.did("accept_refer")
         }
         fn detach_bot(&self) -> VerbFuture<'_> {
@@ -22622,6 +22785,60 @@ pub(crate) mod tests {
         assert_eq!(
             aor, "sip:202@office.test:5061",
             "the registrar's own address-of-record is the only form that reaches a phone on TLS"
+        );
+    }
+
+    /// A transfer to an extension bound to a Teams user goes to the Teams user through Microsoft's first
+    /// proxy, presenting the organisation's derived trunk, and never to the registrar address, which has no
+    /// contact for it. The positive control is the same transfer to the same extension unbound: it rings
+    /// the registrar address and nothing goes to Microsoft, so the Teams arm is what the binding decides.
+    #[tokio::test]
+    async fn a_transfer_to_a_teams_bound_extension_reaches_the_teams_user_through_microsoft() {
+        let teams = transferred(
+            FakeResolver::new(Lookup::Live(ring_flow()))
+                .placed_by("201")
+                .with_teams_lines(&[("202", TEAMS_USER_202)]),
+            "sip:202@office.test",
+        )
+        .await;
+        let placed: Vec<(TeamsLeg, CallerOrigin)> = teams
+            .verbs
+            .iter()
+            .filter_map(|verb| match verb {
+                Verb::AcceptReferToTeams(leg, survivor) => Some((leg.clone(), *survivor)),
+                _ => None,
+            })
+            .collect();
+        let [(leg, survivor)] = placed.as_slice() else {
+            panic!("expected one transfer to Teams, got {:?}", teams.verbs);
+        };
+        assert_eq!(leg.number(), TEAMS_USER_202);
+        assert_eq!(
+            leg.first_hop().uri,
+            format!("sip:{TEAMS_USER_202}@{TEAMS_PROXY};user=phone")
+        );
+        assert_eq!(
+            leg.first_hop().next_hop,
+            format!("sip:{TEAMS_PROXY}:5061;transport=tls")
+        );
+        assert_eq!(leg.contact_host(), TEAMS_TRUNK);
+        assert_eq!(*survivor, CallerOrigin::RegisteredPhone);
+        assert!(transfers_to_a_phone(&teams).is_empty(), "{:?}", teams.verbs);
+        assert!(declines(&teams).is_empty(), "{:?}", teams.verbs);
+
+        let phone = transferred(
+            FakeResolver::new(Lookup::Live(ring_flow())).placed_by("201"),
+            "sip:202@office.test",
+        )
+        .await;
+        assert_eq!(transfers_to_a_phone(&phone).len(), 1, "{:?}", phone.verbs);
+        assert!(
+            !phone
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::AcceptReferToTeams(..))),
+            "{:?}",
+            phone.verbs
         );
     }
 
@@ -30852,6 +31069,94 @@ pub(crate) mod tests {
                 Verb::PlayLooping(_) | Verb::PlayToneLooping(_) | Verb::Stop
             )),
             "{verbs:?}"
+        );
+    }
+
+    /// A bot's warm transfer to an extension bound to a Teams user places its consult through Microsoft's
+    /// first proxy, with the organisation's derived trunk as its Contact host, the Teams bot profile and an
+    /// early offer the engine makes, since Direct Routing refuses an INVITE without SDP. The positive control
+    /// is the same transfer with the extension unbound: its consult rings the registrar address, offerless,
+    /// on the plain bot profile.
+    #[tokio::test(start_paused = true)]
+    async fn a_warm_transfer_consults_a_teams_bound_extension_through_microsoft_with_an_early_offer()
+     {
+        use crate::consult::ConsultInput;
+        let after_consult = || {
+            vec![
+                consult(ConsultInput::Answered),
+                consult(ConsultInput::Accepted),
+                CallInput::MediaSessionReplaced { anchored: true },
+                CallInput::Ended {
+                    reason: "bye".to_owned(),
+                    code: None,
+                    initiator: None,
+                },
+            ]
+        };
+        let (after_bot, answer) = bot_transferring(named("manager"), TransferMode::Warm);
+        let teams = run_call_with(
+            FakeResolver::new(Lookup::Live(conversation_flow()))
+                .with_teams_lines(&[("204", TEAMS_USER_202)]),
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                after_bot,
+                transfer_settings: destinations_holding(
+                    false,
+                    siphon_pbx_flow::hold::HoldAudio::Prompt {
+                        prompt: PromptId::from("hold"),
+                    },
+                ),
+                after_consult: after_consult(),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            settled(answer.await.expect("the bot was answered")),
+            TransferVerdict::Completed
+        );
+        let [placement] = teams.consult_placements.as_slice() else {
+            panic!("expected one consult, got {:?}", teams.consult_placements);
+        };
+        assert_eq!(
+            placement.target,
+            crate::originate::Target::Uri(format!("sip:{TEAMS_USER_202}@{TEAMS_PROXY};user=phone"))
+        );
+        assert_eq!(
+            placement.next_hop.as_deref(),
+            Some(format!("sip:{TEAMS_PROXY}:5061;transport=tls").as_str())
+        );
+        assert_eq!(placement.contact_host.as_deref(), Some(TEAMS_TRUNK));
+        assert_eq!(
+            placement.profile,
+            siphon_pbx_core::siphon_sip::teams_voice_bot_profile_name(BotMedia::EngineTurns)
+        );
+        assert!(placement.early_offer);
+        // The caller is shown and asserted at the derived trunk, which is the name Microsoft knows.
+        let shown = format!("sip:+15550142@{TEAMS_TRUNK}");
+        assert_eq!(placement.from.as_deref(), Some(shown.as_str()));
+        assert_eq!(
+            placement.p_asserted_identity.as_deref(),
+            Some(shown.as_str())
+        );
+        assert!(placement.ws_uri.is_some(), "the consult is still the bot's");
+
+        let (phone, _) = warm_call(after_consult(), Plan::default()).await;
+        let [placement] = phone.consult_placements.as_slice() else {
+            panic!("expected one consult, got {:?}", phone.consult_placements);
+        };
+        assert_eq!(
+            placement.target,
+            crate::originate::Target::Aor("sip:204@office.test".to_owned())
+        );
+        assert!(!placement.early_offer);
+        assert!(placement.next_hop.is_none());
+        assert!(placement.contact_host.is_none());
+        assert_eq!(
+            placement.profile,
+            siphon_pbx_core::siphon_sip::voice_bot_profile_name(BotMedia::EngineTurns, true)
         );
     }
 

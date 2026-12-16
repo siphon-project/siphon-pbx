@@ -48,7 +48,8 @@ use siphon_pbx_core::originate::{
     Destination, Limits, Originate, Permit, Refusal, Request, Requester,
 };
 use siphon_pbx_core::siphon_sip::{
-    ANCHOR_PROFILE, PHONE_ANCHOR_PROFILE, voice_bot_profile_name, whatsapp_voice_bot_profile_name,
+    ANCHOR_PROFILE, PHONE_ANCHOR_PROFILE, TEAMS_ANCHOR_PROFILE, voice_bot_profile_name,
+    whatsapp_voice_bot_profile_name,
 };
 use siphon_pbx_core::voice_sessions::{SessionBrief, SessionOwner, SessionToken};
 use siphon_pbx_flow::executor::{Outcome, Step, TraceEntry};
@@ -123,6 +124,10 @@ pub struct Placement {
     /// barred per leg, and is offered with the engine making the INVITE's offer (Meta refuses an INVITE
     /// without SDP).
     pub whatsapp: bool,
+    /// Have the media engine make the INVITE's offer itself, from the profile's `offer` half (siphon-sip
+    /// 1.24.0, `offer: "early"`), for a callee that refuses an INVITE without SDP: a Microsoft Teams user,
+    /// since Direct Routing does. Every other leg goes out offerless, as every originate here always has.
+    pub early_offer: bool,
 }
 
 /// What a placed call says about itself, in order.
@@ -225,10 +230,10 @@ pub(crate) fn originate_media(placement: &Placement) -> Result<OriginateMedia, V
         profile: Some(placement.profile.to_owned()),
         ws_uri: placement.ws_uri.clone(),
         media_flags,
-        // Offerless, as every originate here has gone out: siphon-sip offers the callee's answer onward. A
-        // call to WhatsApp is the exception: Meta refuses an INVITE without SDP, so the engine makes the offer.
-        offer: placement
-            .whatsapp
+        // Offerless, as every originate here has gone out: siphon-sip offers the callee's answer onward. The
+        // engine makes the offer for a callee that refuses an INVITE without SDP: a WhatsApp user (Meta) and a
+        // Microsoft Teams user (Direct Routing), from the profile's offer half.
+        offer: (placement.whatsapp || placement.early_offer)
             .then_some(siphon_control_client::DialOffer::Early),
     })
 }
@@ -1147,6 +1152,7 @@ impl Run<'_> {
                 timeout_secs: routing.ring_secs,
                 contact_host: leg.relay.as_ref().map(|relay| relay.contact_host.clone()),
                 whatsapp: leg.whatsapp,
+                early_offer: false,
             };
             let adoption = Adoption {
                 // Named once siphon-sip has placed the call and said what its Call-ID is.
@@ -1263,6 +1269,7 @@ impl Run<'_> {
                 timeout_secs: routing.ring_secs,
                 contact_host: leg.relay.as_ref().map(|relay| relay.contact_host.clone()),
                 whatsapp: leg.whatsapp,
+                early_offer: false,
             };
             let adoption = Adoption {
                 // Named once siphon-sip has placed the call and said what its Call-ID is.
@@ -1623,52 +1630,55 @@ impl Run<'_> {
             Ok(routing) => routing,
             Err(ending) => return ending,
         };
-        let domain = match services.resolver.sip_domain(self.tenant()).await {
-            Ok(Some(domain)) => domain,
-            Ok(None) => {
-                return Ending::failed(
-                    "the organisation has no SIP domain, so its extensions cannot be rung",
-                );
-            }
-            Err(error) => {
+        // An extension bound to a Teams user is rung through Microsoft, as a ring reaches it: its registrar
+        // address has no contact. The Teams user is shown the number they are about to be put through to.
+        let teams = crate::resolve::teams_leg(
+            services.resolver.as_ref(),
+            self.tenant(),
+            extension,
+            &self.request.to,
+            "",
+            false,
+        )
+        .await;
+        let (placement, rung_at, origin) = match teams {
+            crate::resolve::TeamsLookup::Unreachable(why) => {
                 return Ending::failed(format!(
-                    "the organisation's SIP domain could not be read: {error}"
+                    "the extension is bound to a Microsoft Teams user who cannot be reached: {why}"
                 ));
             }
-        };
-        let aor = match services
-            .resolver
-            .registered_aor(self.tenant(), extension)
-            .await
-        {
-            Ok(Some(aor)) => aor,
-            Ok(None) => format!("sip:{extension}@{domain}"),
-            Err(error) => {
-                return Ending::failed(format!(
-                    "the extension's registration could not be read: {error}"
-                ));
+            crate::resolve::TeamsLookup::Leg(leg) => {
+                let channel = self.next_channel();
+                let identity = leg.identity();
+                let hop = leg.first_hop();
+                let placement = Placement {
+                    channel,
+                    target: Target::Uri(hop.uri.clone()),
+                    profile: TEAMS_ANCHOR_PROFILE,
+                    ws_uri: None,
+                    bot: None,
+                    from: identity.from,
+                    from_display: identity.from_display,
+                    p_asserted_identity: identity.p_asserted_identity,
+                    next_hop: Some(hop.next_hop.clone()),
+                    credentials: None,
+                    headers: identity.headers,
+                    timeout_secs: EXTENSION_RING_SECS,
+                    contact_host: Some(leg.contact_host().to_owned()),
+                    // Direct Routing refuses an INVITE without SDP, and this leg has nobody to offer from.
+                    early_offer: true,
+                    whatsapp: false,
+                };
+                // Microsoft's media processors signal the address their media leaves, so the number is
+                // dialled as for a caller that is not one of our phones: no source hint.
+                (placement, hop.uri.clone(), CallerOrigin::Elsewhere)
             }
+            crate::resolve::TeamsLookup::NotBound => match self.phone_placement(extension).await {
+                Ok(placed) => placed,
+                Err(ending) => return ending,
+            },
         };
-        let channel = self.next_channel();
-        // The phone is shown the number it is about to be put through to, at the organisation's own domain,
-        // so its display and its call log name the party rather than this PBX.
-        let shown = crate::control::PresentedCaller::at(&self.request.to, "", &domain);
-        let placement = Placement {
-            channel: channel.clone(),
-            target: Target::Aor(aor.clone()),
-            profile: PHONE_ANCHOR_PROFILE,
-            ws_uri: None,
-            bot: None,
-            from: shown.as_ref().map(|shown| shown.uri.clone()),
-            from_display: shown.map(|_| self.request.to.clone()),
-            p_asserted_identity: None,
-            next_hop: None,
-            credentials: None,
-            headers: Vec::new(),
-            timeout_secs: EXTENSION_RING_SECS,
-            contact_host: None,
-            whatsapp: false,
-        };
+        let channel = placement.channel.clone();
         self.context.reattachments.own(&channel);
         let mut placed = match self.context.placer.place(placement).await {
             Ok(placed) => placed,
@@ -1691,12 +1701,71 @@ impl Run<'_> {
         self.sip_call_id.clone_from(&placed.sip_call_id);
         self.claim_leg(&placed.sip_call_id).await;
         let ending = self
-            .extension_then_number(&mut placed, &channel, extension, &aor, &routing)
+            .extension_then_number(&mut placed, &channel, extension, &rung_at, &routing, origin)
             .await;
         self.context.reattachments.release(&channel);
         ending
     }
 
+    /// The placement that rings `extension`'s own phones, at its address-of-record, with the address it is
+    /// rung at and the origin the number is then dialled for.
+    async fn phone_placement(
+        &mut self,
+        extension: &str,
+    ) -> Result<(Placement, String, CallerOrigin), Ending> {
+        let services = &self.context.services;
+        let domain = match services.resolver.sip_domain(self.tenant()).await {
+            Ok(Some(domain)) => domain,
+            Ok(None) => {
+                return Err(Ending::failed(
+                    "the organisation has no SIP domain, so its extensions cannot be rung",
+                ));
+            }
+            Err(error) => {
+                return Err(Ending::failed(format!(
+                    "the organisation's SIP domain could not be read: {error}"
+                )));
+            }
+        };
+        let aor = match services
+            .resolver
+            .registered_aor(self.tenant(), extension)
+            .await
+        {
+            Ok(Some(aor)) => aor,
+            Ok(None) => format!("sip:{extension}@{domain}"),
+            Err(error) => {
+                return Err(Ending::failed(format!(
+                    "the extension's registration could not be read: {error}"
+                )));
+            }
+        };
+        let channel = self.next_channel();
+        // The phone is shown the number it is about to be put through to, at the organisation's own domain,
+        // so its display and its call log name the party rather than this PBX.
+        let shown = crate::control::PresentedCaller::at(&self.request.to, "", &domain);
+        let placement = Placement {
+            channel,
+            target: Target::Aor(aor.clone()),
+            profile: PHONE_ANCHOR_PROFILE,
+            ws_uri: None,
+            bot: None,
+            from: shown.as_ref().map(|shown| shown.uri.clone()),
+            from_display: shown.map(|_| self.request.to.clone()),
+            p_asserted_identity: None,
+            next_hop: None,
+            credentials: None,
+            headers: Vec::new(),
+            timeout_secs: EXTENSION_RING_SECS,
+            contact_host: None,
+            whatsapp: false,
+            early_offer: false,
+        };
+        Ok((placement, aor, CallerOrigin::RegisteredPhone))
+    }
+
+    /// Wait for the extension to answer, then dial the number onto it. `origin` is what the extension's leg
+    /// is to the dial: one of our phones, which takes the source hint, or a Teams user, which does not.
     async fn extension_then_number(
         &mut self,
         placed: &mut Placed,
@@ -1704,6 +1773,7 @@ impl Run<'_> {
         extension: &str,
         aor: &str,
         routing: &Routing,
+        origin: CallerOrigin,
     ) -> Ending {
         let number = routing.number.clone();
         let mut extension_answered = false;
@@ -1879,7 +1949,7 @@ impl Run<'_> {
                     .control
                     .dial_out(
                         legs,
-                        CallerOrigin::RegisteredPhone,
+                        origin,
                         routing.ring_secs * 1000,
                         WhenAnswered::BridgeOntoTheCallersAnchor,
                     )

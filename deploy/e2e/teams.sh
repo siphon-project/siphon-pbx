@@ -43,8 +43,12 @@
 #                                  advertising another address), every request toward Microsoft's proxy for a
 #                                  call (INVITE, ACK and BYE) has a top Via under the SBC's domain, a Contact
 #                                  on the Teams port and a connection with the SBC certificate: for a direct
-#                                  dial, a queue's offer, a ring group and a forward,
+#                                  dial, a queue's offer, a ring group, a forward, a desk phone's transfer,
+#                                  a call placed through the API and a voice bot's warm-transfer consult,
 #                                  each to a Teams user (teams_fake.identity_fault)
+#   a delayed offer              the fake refuses a new INVITE without SDP (488), as Direct Routing does, so
+#                                  a placed call and a bot's consult reach the Teams user only with the
+#                                  early offer the engine makes; none is refused over the run
 #   an unknown derived trunk     404
 #   an unbound Teams number      404, and the carrier sees nothing (the positive control is the call out)
 #   a source outside Microsoft's no final response at all: the same INVITE that rings the colleague is a
@@ -867,5 +871,184 @@ record="$(call_record "teams-forward-$run@example.invalid")"
 jq -e --arg flow "$forward_flow" '.flow_id == $flow' <<<"$record" >/dev/null ||
   fail "the forwarded call was kept as $record"
 assert_identity "a call forwarded to a Teams user" "$forward_mark"
+
+step "a call transferred to a Teams user rings Microsoft as the SBC, ACK and BYE included"
+# Three parties, as telephony.sh's transfer step: a carrier caller that stays, a registered phone that
+# answers and REFERs, and the Teams user the REFER names, rung by the transfer itself.
+sipp_network() { in_the_stack; }
+phone_passed() { # <container> <what the phone was there to check>
+  local status
+  status="$(timeout 60 docker wait "$1" 2>/dev/null || echo "did not finish")"
+  if [ "$status" != 0 ]; then
+    docker logs "$1" 2>&1 | tail -n 40 >&2 || true
+    docker rm --force "$1" >/dev/null 2>&1 || true
+    fail "a rung phone failed its own checks (exit: $status): $2"
+  fi
+}
+transfer_from="$(api_call GET /extensions |
+  jq -r '[.[].number | select(test("^[0-9]+$")) | tonumber] | if length == 0 then empty else max + 1 end')"
+[ -n "$transfer_from" ] || fail "no numeric extension to derive the transferring phone's from"
+api_call POST /extensions "$(jq -cn --arg number "$transfer_from" \
+  '{number: $number, name: ("Transfer " + $number), voicemail: false}')" >/dev/null
+transfer_password="$(api_call POST "/extensions/$transfer_from/credential" | jq -r .password)"
+cp "$here/register_uac.xml" "$work/scenarios/register_uac.xml"
+printf 'SEQUENTIAL\n%s;%s;r%s\n' office.test "$transfer_from" "$(date +%s%N)" >"$work/scenarios/register.csv"
+mkdir "$work/register-trace"
+chmod 777 "$work/register-trace"
+docker run --rm $(in_the_stack) --volume "$work/scenarios:/scenarios:ro" \
+  --volume "$work/register-trace:/trace" --workdir /trace "$sipp_image" \
+  -sf /scenarios/register_uac.xml -inf /scenarios/register.csv -au "$transfer_from" -ap "$transfer_password" \
+  -m 1 -timeout 30s -i "$stack_address" -p 5100 "$stack_address:5060" \
+  -trace_msg -message_file /trace/messages.log >"$work/sipp-register-$transfer_from.log" 2>&1 || {
+  cat "$work/register-trace/messages.log" >>"$work/sipp-register-$transfer_from.log" 2>/dev/null || true
+  tail -n 40 "$work/sipp-register-$transfer_from.log" >&2
+  fail "the transferring phone did not register"
+}
+transfer_flow="$(publish_flow "$(jq -cn --arg extension "$transfer_from" '{
+  name: "Transfer line to Teams",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550153"]}},
+    {id: "desk", position: {x: 200, y: 0}, block: {type: "ring_extension",
+      extension: $extension, timeout_secs: 30}},
+    {id: "bye", position: {x: 400, y: 0}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "desk"},
+    {from: "desk", port: "no_answer", to: "bye"},
+    {from: "desk", port: "busy", to: "bye"},
+    {from: "desk", port: "unavailable", to: "bye"}
+  ]}')")"
+cp "$here/invite_transferred_uac.xml" "$work/scenarios/invite_transferred_uac.xml"
+sed -e "s#REFER_TARGET#sip:201@office.test#" -e 's#EXPECTED_SIPFRAG#SIP/2\\.0 200#' \
+  "$here/phone_transfers_uas.xml" >"$work/scenarios/phone_transfers_to_teams_uas.xml"
+transferor_container="$(docker run --detach $(in_the_stack) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_transfers_to_teams_uas.xml \
+  -i "$stack_address" -p 5100 -mi "$stack_address" -mp 6170 -m 1 -timeout 180s)"
+transfer_mark="$(identity_mark)"
+transfer_call="teams-transfer-$run@example.invalid"
+docker run --rm $(in_the_stack) --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_transferred_uac.xml -i "$stack_address" -p 5102 -mi "$stack_address" -mp 6178 \
+  -s +15550153 -cid_str "$transfer_call" -m 1 -timeout 180s -timeout_error "$stack_address:5060" \
+  >"$work/sipp-$transfer_call.log" 2>&1 || {
+  tail -n 40 "$work/sipp-$transfer_call.log" >&2
+  docker logs "$transferor_container" 2>&1 | tail -n 40 >&2
+  docker rm --force "$transferor_container" >/dev/null 2>&1 || true
+  fail "the party that stays on a call transferred to a Teams user was not moved onto the Teams user"
+}
+phone_passed "$transferor_container" "the phone that transferred its call to a Teams user"
+docker rm --force "$transferor_container" >/dev/null 2>&1 || true
+assert_identity "a call transferred to a Teams user" "$transfer_mark"
+
+step "a call placed through the API reaches a Teams user as the SBC, ACK and BYE included"
+# The extension takes the placed call: it is rung first and the number once it answers. A Teams-bound
+# extension is rung through Microsoft; the carrier is the number's far end, and ends the call from the
+# console, which is the BYE both legs wait for.
+docker rm --force "$carrier_container" >/dev/null 2>&1 || true
+cp "$here/carrier_answers_bridged_uas.xml" "$work/scenarios/carrier_answers_bridged_uas.xml"
+carrier_container="$(docker run --detach $(in_the_stack) --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/carrier_answers_bridged_uas.xml -i "$stack_address" -p 5090 -mi "$stack_address" -mp 6090 \
+  -m 10 -timeout 120s)"
+originate_token="$(api_call POST /tokens '{"name": "Backend", "scopes": ["calls:originate"]}' | jq -r .token)"
+[ -n "$originate_token" ] && [ "$originate_token" != null ] || fail "no token that may place calls was issued"
+originate_mark="$(identity_mark)"
+placed="$(curl --silent --show-error --resolve "office.test:$port:$stack_address" \
+  --header "authorization: Bearer $originate_token" --header "content-type: application/json" \
+  --data '{"to": "+15550118", "destination": {"extension": "201"}}' \
+  --write-out '\n%{http_code}' "http://office.test:$port/api/v1/calls")"
+[ "$(tail -n 1 <<<"$placed")" = 202 ] || fail "the call to a Teams user was not accepted: $placed"
+placed_live=""
+for _ in $(seq 60); do
+  placed_live="$(api_call GET /calls/live |
+    jq -c 'first(.calls[] | select(.direction == "outbound" and .dialled_number == "+15550118")) // empty')"
+  [ -n "$placed_live" ] && break
+  sleep 0.5
+done
+[ -n "$placed_live" ] || {
+  api_call GET /calls/live >&2 || true
+  docker logs "$carrier_container" 2>&1 | tail -n 30 >&2 || true
+  fail "the call placed to a Teams user is not among the organisation's live calls"
+}
+api_call POST "/calls/live/$(jq -rn --arg id "$(jq -r .id <<<"$placed_live")" '$id | @uri')/hang-up" >/dev/null ||
+  fail "the call placed to a Teams user was not ended through the API"
+assert_identity "a call placed through the API to a Teams user" "$originate_mark"
+
+step "a voice bot's warm transfer consults a Teams user as the SBC with an early offer, and joins the caller"
+# The bot asks for `support`, which is extension 201, bound to the Teams user +15550101. The consult is placed
+# to Microsoft with an offer the engine makes itself: the fake refuses an INVITE without SDP, as Direct Routing
+# does, so the consult reaching the Teams user at all is the proof. The stub bot plays both roles (the caller's
+# bot holding its transfer open, the consult's bot that hears the Teams user and accepts), as in telephony.sh.
+BOT_PORT=9101
+bot_secret="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+cp "$here/stub_bot.py" "$work/scenarios/stub_bot.py"
+bot_stored="$(api_call POST /voice-bots "$(jq -cn --arg endpoint "ws://$stack_address:$BOT_PORT/stream" \
+  --arg secret "$bot_secret" '{name: "Assistant", endpoint: $endpoint, secret: $secret}')")"
+bot_id="$(jq -r .id <<<"$bot_stored")"
+[ -n "$bot_id" ] && [ "$bot_id" != null ] || fail "the voice bot was not configured: $bot_stored"
+api_call PUT /settings/transfer-destinations '{
+  "destinations": [{"name": "support", "description": "Problems with something already bought",
+    "target": {"extension": "201"}, "modes": ["cold", "warm"]}],
+  "allow_any_number": false}' | jq -e '(.destinations | length) == 1' >/dev/null ||
+  fail "the organisation's transfer destinations were not set"
+publish_flow "$(jq -cn --arg bot "$bot_id" '{
+  name: "Bot that consults Teams",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550154"]}},
+    {id: "talk", position: {x: 200, y: 0}, block: {type: "voice_bot", bot: $bot,
+      instructions: "Help the caller, and hand them on to support if they ask.", max_secs: 60}},
+    {id: "done", position: {x: 400, y: 0}, block: {type: "hang_up"}},
+    {id: "no-bot", position: {x: 400, y: 100}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "talk"},
+    {from: "talk", port: "completed", to: "done"},
+    {from: "talk", port: "unavailable", to: "no-bot"}
+  ]}')" >/dev/null
+bot_container="$(docker run --detach $(in_the_stack) --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+  python /scenarios/stub_bot.py --host "$stack_address" --port "$BOT_PORT" \
+  --pbx "http://$stack_address:8080" --secret "$bot_secret" \
+  --finish --listen-secs 2 --linger-secs 1 --calls 2 --consult accept \
+  --transfer '[{"destination": "support", "mode": "warm", "summary": "wants to change an order"}]')"
+listening=""
+for _ in $(seq 40); do
+  if [ "$(docker logs "$bot_container" 2>&1 | grep -c -F "is listening on" || true)" -ge 1 ]; then
+    listening=1
+    break
+  fi
+  sleep 0.25
+done
+[ -n "$listening" ] || fail "the stub bot did not start listening"
+consult_mark="$(identity_mark)"
+consult_call="teams-consult-$run@example.invalid"
+docker run --rm $(in_the_stack) --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_transferred_uac.xml -i "$stack_address" -p 5104 -mi "$stack_address" -mp 6182 \
+  -s +15550154 -cid_str "$consult_call" -m 1 -timeout 120s -timeout_error "$stack_address:5060" \
+  >"$work/sipp-$consult_call.log" 2>&1 || {
+  tail -n 40 "$work/sipp-$consult_call.log" >&2
+  docker logs "$bot_container" 2>&1 | tail -n 20 >&2
+  proxy_log '[.[] | select(.event == "delayed_offer_refused")]' >&2 || true
+  docker rm --force "$bot_container" >/dev/null 2>&1 || true
+  fail "a voice bot's warm transfer to a Teams user did not join the caller to them"
+}
+timeout 120 docker wait "$bot_container" >/dev/null 2>&1 || true
+docker logs "$bot_container" >"$work/bot-$consult_call.log" 2>&1 || true
+docker rm --force "$bot_container" >/dev/null 2>&1 || true
+seen="$(sed -n 's/^served: //p' "$work/bot-$consult_call.log" | jq -s -c .)"
+# The consult's bot heard the Teams user (the fake talks SRTP for four seconds) and accepted on a session of
+# its own; the caller's bot was told the transfer completed.
+jq -e '[.[] | select(.consult == true)] | length == 1 and (.[0] | .brief.kind == "consult"
+  and .report == {outcome: "accept"} and .audio_frames_in > 25)' <<<"$seen" >/dev/null ||
+  fail "the consult's bot did not hear and accept the Teams user: $seen"
+jq -e '[.[] | select(.consult != true and .reattached != true)] | length == 1
+  and (.[0] | .transfers[0].body == {outcome: "completed"})' <<<"$seen" >/dev/null ||
+  fail "the caller's bot was not told its warm transfer to a Teams user completed: $seen"
+record="$(call_record "$consult_call")"
+jq -e '.outcome == {outcome: "transferred", to: "support", mode: "warm"}
+  and (.legs | any(.extension_number == "201"))' <<<"$record" >/dev/null ||
+  fail "the call a bot transferred warm to a Teams user was kept as $record"
+# The consult's INVITE carried an offer: it was answered, and the fake refused none of this call's INVITEs.
+jq -e '[.[] | select(.event == "delayed_offer_refused")] | length == 0' <<<"$(proxy_log '.')" >/dev/null ||
+  fail "an INVITE without SDP reached Microsoft's proxy: $(proxy_log '[.[] | select(.event == "delayed_offer_refused")]')"
+assert_identity "a voice bot's consult to a Teams user" "$consult_mark"
 
 step "all Teams steps passed"

@@ -554,6 +554,13 @@ pub trait CallControl: Send + Sync + 'static {
     /// One leg, not a hunt: the control plane's transfer takes a single target, so a flow naming
     /// several trunks is tried at the first that resolves. The caller says so in its log.
     fn accept_refer_out(&self, leg: OutboundLeg, survivor: CallerOrigin) -> VerbFuture<'_>;
+    /// Carry out the transfer a phone asked for to an extension bound to a Microsoft Teams user: the new
+    /// leg goes to the Teams user through Microsoft's first proxy, as a ring of several people reaches one
+    /// (see [`TeamsLeg`]), with the organisation's derived trunk as the Contact host Microsoft finds the
+    /// customer tenant by, the leg's own identity ([`TeamsLeg::identity`]) and the Teams media profile picked
+    /// by where the party that stays came from. The extension's registrar address has no contact for it,
+    /// which is why [`Self::accept_refer_to_aor`] cannot serve it.
+    fn accept_refer_to_teams(&self, leg: TeamsLeg, survivor: CallerOrigin) -> VerbFuture<'_>;
     /// Take the bot off the call and put the caller back on the media engine's own pipeline, so prompts,
     /// keypresses, recording and a dial work on it again.
     ///
@@ -880,6 +887,36 @@ impl TeamsLeg {
     pub fn verify_server(&self) -> bool {
         self.verify_server
     }
+
+    /// Who the leg presents to Microsoft, whichever verb places it: a ring's dial target, a transfer's new
+    /// leg, a placed call's or a consult's originate. The caller in `From` and asserted in
+    /// `P-Asserted-Identity` with the same URI (the carrier trunk is created with `-ForwardPAI $true`); a
+    /// withheld caller anonymous in `From`, the real number kept in `P-Asserted-Identity`, and `Privacy: id`
+    /// (RFC 3323, RFC 3325 §9.3), which is how Direct Routing takes an anonymous call.
+    pub fn identity(&self) -> TeamsIdentity {
+        let mut identity = TeamsIdentity::default();
+        if let Some(caller) = self.presented() {
+            identity.from = Some(caller.uri.clone());
+            identity.from_display = Some(caller.display.clone());
+            identity.p_asserted_identity = Some(caller.uri.clone());
+        }
+        if self.caller_withheld {
+            let anonymous = PresentedCaller::withheld();
+            identity.from = Some(anonymous.uri);
+            identity.from_display = Some(anonymous.display);
+            identity.headers = vec![("Privacy".to_owned(), "id".to_owned())];
+        }
+        identity
+    }
+}
+
+/// What a leg toward a Teams user presents: see [`TeamsLeg::identity`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TeamsIdentity {
+    pub from: Option<String>,
+    pub from_display: Option<String>,
+    pub p_asserted_identity: Option<String>,
+    pub headers: Vec<(String, String)>,
 }
 
 /// A caller that came in through Microsoft Teams Direct Routing: what this PBX presents back to it.

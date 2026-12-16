@@ -100,6 +100,24 @@ class Reading(unittest.TestCase):
         to = teams_fake.header(ringing, "To")
         self.assertEqual(teams_fake.header(teams_fake.response(request, "200 OK", to=to), "To"), to)
 
+    def test_a_new_call_without_an_offer_is_a_delayed_offer_and_one_with_an_offer_or_a_dialog_is_not(self):
+        head = "\r\n".join([
+            "INVITE sip:+15550101@192.0.2.4;user=phone SIP/2.0",
+            "Via: SIP/2.0/TLS 192.0.2.1:5068;branch=z9hG4bK1",
+            "From: <sip:+15550142@office.sbc.example.test>;tag=a",
+            "To: <sip:+15550101@192.0.2.4;user=phone>",
+            "Call-ID: c1",
+            "CSeq: 1 INVITE",
+        ])
+        offerless = head + "\r\nContent-Length: 0\r\n\r\n"
+        offer = teams_fake.sdp("192.0.2.4", 46000, "a" * 40)
+        offered = head + "\r\nContent-Type: application/sdp\r\nContent-Length: %d\r\n\r\n%s" % (len(offer), offer)
+        in_dialog = offerless.replace("user=phone>\r\n", "user=phone>;tag=ms1\r\n", 1)
+        self.assertTrue(teams_fake.is_a_delayed_offer(offerless))
+        self.assertFalse(teams_fake.is_a_delayed_offer(offered))
+        self.assertIn(";tag=ms1", teams_fake.header(in_dialog, "To"))
+        self.assertFalse(teams_fake.is_a_delayed_offer(in_dialog))
+
 
 BASE = "sbc.example.test"
 DERIVED = "office.sbc.example.test"

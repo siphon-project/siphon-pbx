@@ -158,6 +158,16 @@ All notable changes to siphon-pbx are documented here. The format follows
   trunks and decide trunk ownership again. A node that cannot be reached is logged and catches up at its next
   heartbeat as before; the save never waits for it.
 
+- **A transfer, a placed call and a voice bot's consult reach an extension bound to a Teams user.** They rang
+  the extension's registrar address, where a Teams-bound extension has no contact, so a desk phone's blind
+  transfer to one was declined, a call placed through the API from one failed, and a bot's warm transfer to
+  one could not place its consult. All three now go to the Teams user through Microsoft's first proxy,
+  presenting the organisation's derived trunk. The placed call and the consult carry an offer the media
+  engine makes itself (`offer: "early"`, siphon-sip 1.24.0), since Direct Routing refuses an INVITE without
+  SDP; a Teams SBC renders four more media profiles for them (`teams_anchor` and three Teams voice-bot
+  profiles). The Teams e2e covers all three again, against a fake that now refuses a delayed offer
+  (#571, #572, #573).
+
 ## [1.0.17] - 2026-12-16
 
 ### Fixed

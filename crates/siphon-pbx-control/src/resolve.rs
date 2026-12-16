@@ -285,6 +285,57 @@ pub struct TeamsDestination {
     pub verify_server: bool,
 }
 
+/// An extension's Teams user as a leg to place, or why there is none: [`teams_leg`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TeamsLookup {
+    /// The extension has no Teams user: it is reached at its phones.
+    NotBound,
+    /// The extension is reached through Microsoft, on this leg.
+    Leg(crate::control::TeamsLeg),
+    /// The extension is bound to a Teams user who cannot be reached, for this reason. Nobody is rung: not
+    /// a phone nobody set up for it either.
+    Unreachable(String),
+}
+
+/// The leg that reaches `extension`'s Teams user, showing them `shown_number` (named `shown_name`) as the
+/// caller, withheld when `withheld` says so. The one way every verb that reaches an extension finds out it
+/// is bound to Teams and builds the leg: a ring, a desk phone's transfer, a bot's consult, a call placed
+/// through the API. Asked before the extension's registrar address is, because a Teams-bound extension has
+/// no contact there.
+pub async fn teams_leg(
+    resolver: &dyn FlowResolver,
+    tenant: &TenantId,
+    extension: &str,
+    shown_number: &str,
+    shown_name: &str,
+    withheld: bool,
+) -> TeamsLookup {
+    match resolver.teams_reach(tenant, extension).await {
+        Ok(TeamsReach::NotBound) => TeamsLookup::NotBound,
+        Ok(TeamsReach::Unreachable(why)) => TeamsLookup::Unreachable(why.to_owned()),
+        Ok(TeamsReach::Reach(destination)) => {
+            let presented = crate::control::PresentedCaller::at(
+                shown_number,
+                shown_name,
+                &destination.contact_host,
+            );
+            match crate::control::TeamsLeg::new(
+                &destination.number,
+                &destination.proxies,
+                &destination.contact_host,
+                presented,
+                destination.verify_server,
+            ) {
+                Some(leg) => TeamsLookup::Leg(leg.withholding_the_caller(withheld)),
+                None => TeamsLookup::Unreachable("no Microsoft proxy is configured".to_owned()),
+            }
+        }
+        Err(error) => {
+            TeamsLookup::Unreachable(format!("its Teams user could not be read: {error}"))
+        }
+    }
+}
+
 /// An extension's way into Microsoft Teams, once it has been looked up.
 pub type TeamsReachFuture<'a> =
     Pin<Box<dyn Future<Output = Result<TeamsReach, siphon_pbx_core::Error>> + Send + 'a>>;

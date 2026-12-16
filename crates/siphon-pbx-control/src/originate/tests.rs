@@ -13,7 +13,7 @@ use siphon_pbx_flow::numbers::{NumberForm, NumberPlan};
 
 use super::*;
 use crate::clock::Clock;
-use crate::control::{ImsLeg, PresentedCaller, RecordingFuture, RingTarget, VerbFuture};
+use crate::control::{ImsLeg, PresentedCaller, RecordingFuture, RingTarget, TeamsLeg, VerbFuture};
 use crate::history::CallHistory;
 use crate::resolve::FlowResolver;
 use crate::resolve::{
@@ -169,9 +169,26 @@ struct FakeResolver {
     accounts: Vec<(&'static str, siphon_pbx_core::trunks::DigestAccount)>,
     /// Trunks whose password will not open, which the resolver answers with an error.
     unopenable: Vec<&'static str>,
+    /// The one extension bound to a Teams user, and how Teams reaches them. None unless a test says.
+    teams: Option<(&'static str, crate::resolve::TeamsDestination)>,
 }
 
 impl FakeResolver {
+    /// Extension `extension` is bound to the Teams user `number`, reached through Microsoft's first proxy
+    /// at the organisation's derived trunk.
+    fn with_teams_user(mut self, extension: &'static str, number: &str) -> Self {
+        self.teams = Some((
+            extension,
+            crate::resolve::TeamsDestination {
+                number: number.to_owned(),
+                contact_host: "office.sbc.example.test".to_owned(),
+                proxies: vec![("sip.pstnhub.microsoft.com".to_owned(), 5061)],
+                verify_server: false,
+            },
+        ));
+        self
+    }
+
     fn new(outbound: Option<Flow>) -> Self {
         Self {
             outbound,
@@ -186,6 +203,7 @@ impl FakeResolver {
             leaves_from: crate::resolve::LeavesFrom::Here,
             accounts: Vec::new(),
             unopenable: Vec::new(),
+            teams: None,
         }
     }
 
@@ -308,10 +326,16 @@ impl FlowResolver for FakeResolver {
     fn teams_reach<'a>(
         &'a self,
         _tenant: &'a TenantId,
-        _extension: &'a str,
+        extension: &'a str,
     ) -> crate::resolve::TeamsReachFuture<'a> {
-        // A placed call rings an extension's registered phones; it never asks how Teams reaches one.
-        Box::pin(async { Ok(crate::resolve::TeamsReach::NotBound) })
+        // Every extension rings its phones, unless a test bound one to a Teams user.
+        let reach = match self.teams.as_ref() {
+            Some((bound, destination)) if *bound == extension => {
+                crate::resolve::TeamsReach::Reach(destination.clone())
+            }
+            _ => crate::resolve::TeamsReach::NotBound,
+        };
+        Box::pin(async move { Ok(reach) })
     }
 
     fn peer<'a>(
@@ -938,6 +962,9 @@ impl CallControl for FakeControl {
     }
     fn accept_refer_out(&self, _leg: OutboundLeg, _survivor: CallerOrigin) -> VerbFuture<'_> {
         self.other("accept_refer_out")
+    }
+    fn accept_refer_to_teams(&self, _leg: TeamsLeg, _survivor: CallerOrigin) -> VerbFuture<'_> {
+        self.other("accept_refer_to_teams")
     }
     fn detach_bot(&self) -> VerbFuture<'_> {
         self.other("detach_bot")
@@ -1605,6 +1632,7 @@ fn an_originate_to_a_bot_anchors_with_exactly_the_settings_it_changes() {
         timeout_secs: 30,
         contact_host: None,
         whatsapp: false,
+        early_offer: false,
     };
     let flags_of = |media: OriginateMedia| match media {
         OriginateMedia::Anchor {
@@ -2067,6 +2095,107 @@ async fn another_organisations_bot_is_not_reached_and_nothing_is_placed() {
     assert_eq!(record.tenant, TenantId::new(OTHER_TENANT));
 }
 
+/// A call placed from an extension bound to a Teams user rings the Teams user through Microsoft's first
+/// proxy, with an early offer from the Teams anchor profile (Direct Routing refuses an INVITE without SDP)
+/// and the organisation's derived trunk as the Contact host, and dials the number onto them once they
+/// answer as a party that takes no source hint. Its positive control is the test below: the same call from
+/// an unbound extension rings the registrar address, offerless.
+#[tokio::test]
+async fn a_teams_bound_extension_is_rung_through_microsoft_first_and_the_number_dialled_onto_it() {
+    let harness = harness(
+        FakeResolver::new(Some(outbound(&[FIRST_TRUNK]))).with_teams_user("201", "+15550101"),
+        vec![Script::Placed {
+            first: vec![answered()],
+            on_hangup: vec![ended("bye", None)],
+            on_dial_out: vec![
+                branch("carrier-1", "sip:+15550100@first.carrier.test:5060", None),
+                branch(
+                    "carrier-1",
+                    "sip:+15550100@first.carrier.test:5060",
+                    Some(LegOutcome::Answered),
+                ),
+                Heard::Ended {
+                    reason: "bye".to_owned(),
+                    code: None,
+                    initiator: Some(crate::actor::HangupParty::Callee),
+                },
+            ],
+            report: None,
+        }],
+    );
+    let (record, _) = harness.run(from_extension()).await;
+    let placements = harness.placer.placements();
+    let [placement] = placements.as_slice() else {
+        panic!("expected one placement, got {placements:?}");
+    };
+    assert_eq!(
+        placement.target,
+        Target::Uri("sip:+15550101@sip.pstnhub.microsoft.com;user=phone".to_owned())
+    );
+    assert_eq!(
+        placement.next_hop.as_deref(),
+        Some("sip:sip.pstnhub.microsoft.com:5061;transport=tls")
+    );
+    assert_eq!(
+        placement.contact_host.as_deref(),
+        Some("office.sbc.example.test")
+    );
+    assert_eq!(placement.profile, TEAMS_ANCHOR_PROFILE);
+    assert!(placement.early_offer);
+    // Shown the number they are about to be put through to, at the name Microsoft knows.
+    assert_eq!(
+        placement.from.as_deref(),
+        Some("sip:+15550100@office.sbc.example.test")
+    );
+    assert_eq!(
+        placement.p_asserted_identity.as_deref(),
+        Some("sip:+15550100@office.sbc.example.test")
+    );
+    assert_eq!(
+        harness.placer.verbs(),
+        vec![Verb::DialOut {
+            uris: vec!["sip:+15550100@first.carrier.test:5060".to_owned()],
+            caller: CallerOrigin::Elsewhere,
+            when_answered: WhenAnswered::BridgeOntoTheCallersAnchor,
+        }],
+        "the number is dialled onto the answered Teams user, who takes no source hint"
+    );
+    assert_eq!(
+        record.outcome,
+        Outcome::DialledOut {
+            number: "+15550100".to_owned()
+        }
+    );
+}
+
+#[test]
+fn an_early_offer_placement_asks_the_engine_to_offer_and_every_other_goes_out_offerless() {
+    let placement = |early_offer: bool| Placement {
+        channel: "pbx-originate-1".to_owned(),
+        target: Target::Uri("sip:+15550101@sip.pstnhub.microsoft.com;user=phone".to_owned()),
+        profile: TEAMS_ANCHOR_PROFILE,
+        ws_uri: None,
+        bot: None,
+        from: None,
+        from_display: None,
+        p_asserted_identity: None,
+        next_hop: None,
+        headers: Vec::new(),
+        timeout_secs: 30,
+        contact_host: None,
+        early_offer,
+    };
+    let offer_of = |placement: &Placement| match originate_media(placement) {
+        Ok(OriginateMedia::Anchor { offer, .. }) => offer,
+        other => panic!("expected an anchor, got {other:?}"),
+    };
+    assert_eq!(
+        offer_of(&placement(true)),
+        Some(siphon_control_client::DialOffer::Early)
+    );
+    assert_eq!(offer_of(&placement(false)), None);
+}
+
 #[tokio::test]
 async fn an_extension_is_rung_first_and_the_number_is_dialled_onto_it_once_it_answers() {
     let harness = harness(
@@ -2119,6 +2248,11 @@ async fn an_extension_is_rung_first_and_the_number_is_dialled_onto_it_once_it_an
     );
     assert_eq!(placements[0].profile, PHONE_ANCHOR_PROFILE);
     assert_eq!(placements[0].ws_uri, None);
+    assert!(
+        !placements[0].early_offer,
+        "a phone is rung offerless, as every originate was"
+    );
+    assert_eq!(placements[0].contact_host, None);
     assert_eq!(
         placements[0].from.as_deref(),
         Some("sip:+15550100@office.test"),

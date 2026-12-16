@@ -814,12 +814,16 @@ can belong to a Teams user, and calls go both ways. Transfers through Teams do n
   longer carries, so a default of verification would refuse every call. The bundle has to hold whatever root
   Microsoft's chain ends at when it is deployed, and be updated if Microsoft moves to another. Unset, the
   connection is encrypted and not authenticated, as before, and siphon-pbx says so once at start.
+- **A transfer, a placed call and a bot's consult reach a Teams-bound extension too.** A desk phone's blind
+  transfer to one hands the party that stays to the Teams user through Microsoft's first proxy
+  (`accept_refer` naming the derived trunk as `contact_host`, siphon-sip 1.24.0), offered that party's own
+  media. A call placed through the API from one rings the Teams user first, and a voice bot's warm transfer
+  to one places its consult there: both are an `originate` with `offer: "early"`, the engine making the
+  SDES-SRTP offer from the `offer` half of `teams_anchor` or of the Teams bot profiles, because Direct
+  Routing refuses an INVITE without SDP and these legs have no caller to offer from. One proxy, not the
+  hunt a ring of one Teams user makes: these verbs take a single target.
 - **Known limits.**
-  - Transfers: a REFER from a Teams leg is declined `603` at once. A desk phone's blind transfer to a
-    Teams-bound extension is declined at once too: the transfer rings the extension's registrar address,
-    where it has no contact.
-  - A call placed through the API to a Teams-bound extension is refused for the same reason: the placed
-    call rings the registrar address first.
+  - Transfers: a REFER from a Teams leg is declined `603` at once.
   - Pickup from Teams: a Teams user may dial the organisation's feature codes, but a Pick up block reached
     from a call that came in from Teams takes its `failed` port and asks no ringing call, for the same
     reason a transfer is declined. The other way works: a call ringing a Teams-bound extension is in the

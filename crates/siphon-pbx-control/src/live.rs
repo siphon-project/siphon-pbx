@@ -488,6 +488,21 @@ impl CallControl for LiveCall {
         })
     }
 
+    fn accept_refer_to_teams(&self, leg: TeamsLeg, survivor: CallerOrigin) -> VerbFuture<'_> {
+        Box::pin(async move {
+            let hop = leg.first_hop();
+            self.call
+                .accept_refer_dialling(
+                    Some(&TransferTarget::Uri(hop.uri.clone())),
+                    Some(TERMINATE),
+                    Some(teams_profile(survivor)),
+                    &transfer_dial_to_teams(&leg),
+                )
+                .await
+                .map_err(verb_error)
+        })
+    }
+
     fn detach_bot(&self) -> VerbFuture<'_> {
         Box::pin(async move {
             self.call
@@ -629,6 +644,24 @@ fn transfer_dial_to_a_carrier(leg: &OutboundLeg) -> TransferDial {
         from: leg.from.clone(),
         p_asserted_identity: leg.p_asserted_identity.clone(),
         headers: leg.headers.clone(),
+        ..TransferDial::default()
+    }
+}
+
+/// How a transfer's new leg reaches a Teams user: through Microsoft's first proxy, presenting the
+/// organisation's derived trunk as the Contact host (siphon-sip 1.24.0 takes `contact_host` on
+/// `accept_refer`), with the leg's own identity. The transfer carries the party that stays's own offer, as
+/// a connecting dial does, so no early offer is asked for. The proxy's certificate is checked by the gateway
+/// row the next hop resolves to, as an originate's is.
+fn transfer_dial_to_teams(leg: &TeamsLeg) -> TransferDial {
+    let identity = leg.identity();
+    TransferDial {
+        next_hop: Some(leg.first_hop().next_hop.clone()),
+        from: identity.from,
+        from_display: identity.from_display,
+        p_asserted_identity: identity.p_asserted_identity,
+        headers: identity.headers,
+        contact_host: Some(leg.contact_host().to_owned()),
         ..TransferDial::default()
     }
 }
@@ -1803,18 +1836,18 @@ fn teams_target(
         "profile": teams_profile(caller),
         "reroute_after_progress": false,
     });
-    if let Some(caller) = leg.presented() {
-        target["from"] = serde_json::json!(caller.uri);
-        target["from_display"] = serde_json::json!(caller.display);
-        target["p_asserted_identity"] = serde_json::json!(caller.uri);
+    let identity = leg.identity();
+    if let Some(from) = identity.from {
+        target["from"] = serde_json::json!(from);
     }
-    // Direct Routing takes an anonymous call the standard way: the From anonymous, the real number kept in
-    // P-Asserted-Identity, and `Privacy: id` (RFC 3323, RFC 3325 §9.3).
-    if leg.caller_withheld() {
-        let anonymous = PresentedCaller::withheld();
-        target["from"] = serde_json::json!(anonymous.uri);
-        target["from_display"] = serde_json::json!(anonymous.display);
-        target["headers"] = serde_json::json!({ "Privacy": "id" });
+    if let Some(display) = identity.from_display {
+        target["from_display"] = serde_json::json!(display);
+    }
+    if let Some(asserted) = identity.p_asserted_identity {
+        target["p_asserted_identity"] = serde_json::json!(asserted);
+    }
+    if !identity.headers.is_empty() {
+        target["headers"] = header_object(&identity.headers);
     }
     if when_answered != WhenAnswered::ConnectTheWaitingCaller {
         target["offer"] = serde_json::json!("early");
@@ -4622,6 +4655,49 @@ mod tests {
 
     fn teams_user(number: &str) -> RingTarget {
         teams_leg(number, false)
+    }
+
+    /// A transfer's new leg to a Teams user goes through Microsoft's first proxy, presents the derived
+    /// trunk as the Contact host, and shows the party handed over as a ring would, anonymous with
+    /// `Privacy: id` when that party asked to be withheld.
+    #[test]
+    fn a_transfer_to_a_teams_user_goes_through_microsoft_as_the_derived_trunk() {
+        let leg = |withheld: bool| {
+            TeamsLeg::new(
+                "+15550101",
+                &microsoft(),
+                TRUNK,
+                PresentedCaller::at("+15550142", "Test Caller", TRUNK),
+                false,
+            )
+            .expect("three proxies")
+            .withholding_the_caller(withheld)
+        };
+        assert_eq!(
+            transfer_dial_to_teams(&leg(false)),
+            TransferDial {
+                next_hop: Some("sip:sip.pstnhub.microsoft.com:5061;transport=tls".to_owned()),
+                from: Some("sip:+15550142@office.sbc.example.test".to_owned()),
+                from_display: Some("Test Caller".to_owned()),
+                p_asserted_identity: Some("sip:+15550142@office.sbc.example.test".to_owned()),
+                contact_host: Some(TRUNK.to_owned()),
+                ..TransferDial::default()
+            }
+        );
+        let withheld = transfer_dial_to_teams(&leg(true));
+        let anonymous = PresentedCaller::withheld();
+        assert_eq!(withheld.from, Some(anonymous.uri));
+        assert_eq!(withheld.from_display, Some(anonymous.display));
+        assert_eq!(
+            withheld.p_asserted_identity.as_deref(),
+            Some("sip:+15550142@office.sbc.example.test"),
+            "the real number stays asserted to the trusted next hop"
+        );
+        assert_eq!(
+            withheld.headers,
+            vec![("Privacy".to_owned(), "id".to_owned())]
+        );
+        assert_eq!(withheld.contact_host.as_deref(), Some(TRUNK));
     }
 
     /// The `dial` target toward `number` through `proxy` (`sip`, `sip2`, `sip3`), as a connecting ring from
