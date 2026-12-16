@@ -820,7 +820,8 @@ can belong to a Teams user, and calls go both ways. Transfers through Teams do n
   media. A call placed through the API from one rings the Teams user first, and a voice bot's warm transfer
   to one places its consult there: both are an `originate` with `offer: "early"`, the engine making the
   SDES-SRTP offer from the `answer` half of `teams_anchor` or of the Teams bot profiles, because Direct
-  Routing refuses an INVITE without SDP and these legs have no caller to offer from. One proxy, not the
+  Routing refuses an INVITE without SDP and these legs have no caller to offer from. Their `offer` half is
+  SDES-SRTP too, since joining the consult to the caller re-offers the leg from it. One proxy, not the
   hunt a ring of one Teams user makes: these verbs take a single target.
 - **Known limits.**
   - Transfers: a REFER from a Teams leg is declined `603` at once.

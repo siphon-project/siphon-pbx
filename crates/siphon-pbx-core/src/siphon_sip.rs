@@ -293,10 +293,10 @@ pub const PHONE_TO_TEAMS_PROFILE: &str = "phone_to_teams";
 pub const TEAMS_TO_TRUNK_PROFILE: &str = "teams_to_trunk";
 
 /// The single leg a call placed through the API rings a Teams-bound extension on: [`ANCHOR_PROFILE`] with
-/// SDES-SRTP on its `answer` half. The leg is an `originate` with `offer: "early"`, because Direct Routing
-/// refuses an INVITE without SDP, and siphon-sip has the engine make that offer from the `answer` half, as it
-/// makes an offerless originate's answer (siphon-sip 1.24.0). The `offer` half is the plain anchor's. Rendered
-/// only when the deployment is a Teams SBC.
+/// SDES-SRTP on both halves. The leg is an `originate` with `offer: "early"`, because Direct Routing refuses an
+/// INVITE without SDP, and siphon-sip has the engine make that offer from the `answer` half, as it makes an
+/// offerless originate's answer (siphon-sip 1.24.0); a bridge that later joins the leg re-offers it from the
+/// `offer` half. Rendered only when the deployment is a Teams SBC.
 pub const TEAMS_ANCHOR_PROFILE: &str = "teams_anchor";
 
 /// [`VOICE_BOT_PROFILE`] for a voice bot's warm-transfer consult to a Teams user, the engine's early offer
@@ -308,8 +308,9 @@ pub const TEAMS_VOICE_BOT_BOT_TURNS_PROFILE: &str = "teams_voice_bot_bot_turns";
 pub const TEAMS_VOICE_BOT_RAW_PROFILE: &str = "teams_voice_bot_raw";
 
 /// The rendered profile a voice bot's consult to a Teams user is placed with, one per media setting of the
-/// bot: the bot profile a consult to anyone else takes, with its `answer` half SDES-SRTP, because the consult
-/// is an `originate` with an early offer made by the engine from that half. Rendered by the same Teams-only
+/// bot: the bot profile a consult to anyone else takes, with both halves SDES-SRTP, because the consult is an
+/// `originate` with an early offer made by the engine from the `answer` half, and joining the caller re-offers
+/// it from the `offer` half. Rendered by the same Teams-only
 /// arm of the renderer that writes [`TEAMS_PROFILE`], so a name this answers is a profile siphon-sip has on
 /// every deployment that can reach Teams at all.
 pub fn teams_voice_bot_profile_name(media: BotMedia) -> &'static str {
@@ -3287,14 +3288,18 @@ fn media_profiles(
     profiles
 }
 
-/// `profile` with SDES-SRTP on its `answer` half: siphon-sip has the engine make an `originate`'s early offer
-/// (`offer: "early"`) from the answer half, as it makes an offerless originate's answer from it (read in
-/// siphon-sip 1.24.0, `make_engine_offer` in `dispatcher/b2bua/originate_engine_offer.rs`). It is how a
-/// single leg placed to a Teams user is offered what Direct Routing takes, with everything else about the
-/// leg left as it is. See [`TEAMS_ANCHOR_PROFILE`] and [`teams_voice_bot_profile_name`].
+/// `profile` with SDES-SRTP on both halves, for a leg to a Teams user, where every SDP this side sends has to be
+/// SRTP. siphon-sip has the engine make an `originate`'s early offer (`offer: "early"`) from the `answer` half, as
+/// it makes an offerless originate's answer from it (`make_engine_offer` in `dispatcher/b2bua/originate_engine_offer.rs`),
+/// and re-offers the leg from the `offer` half when a bridge joins it to a caller (the warm transfer's join).
+/// Read in siphon-sip 1.24.0. Everything else about the leg is left as it is. See [`TEAMS_ANCHOR_PROFILE`] and
+/// [`teams_voice_bot_profile_name`].
 fn offering_srtp(profile: MediaProfile) -> MediaProfile {
     MediaProfile {
-        offer: profile.offer,
+        offer: NgFlags {
+            transport_protocol: Some("RTP/SAVP"),
+            ..profile.offer
+        },
         answer: NgFlags {
             transport_protocol: Some("RTP/SAVP"),
             ..profile.answer
@@ -7192,40 +7197,46 @@ mod tests {
     fn a_teams_sbc_renders_an_srtp_early_offer_for_a_placed_call_and_a_bots_consult() {
         let config = rendered_as_teams_sbc();
         let profiles = &config["media"]["profiles"];
-        // The single leg a placed call rings a Teams user on: the anchor, with SDES-SRTP on the answer half,
-        // which is the half siphon-sip has the engine make an originate's early offer from, and nothing else
-        // changed from the plain anchor.
+        // `half` of `profile` without its transport, to compare with the plain profile it is made from.
+        let without_transport = |profile: &serde_json::Value, half: &str| {
+            let mut half = profile[half].clone();
+            if let Some(fields) = half.as_object_mut() {
+                fields.remove("transport_protocol");
+            }
+            half
+        };
+        // The single leg a placed call rings a Teams user on: the anchor, with SDES-SRTP on the answer half the
+        // engine makes the early offer from and on the offer half a later bridge re-offers from, and nothing
+        // else changed from the plain anchor.
         let plain = &profiles[ANCHOR_PROFILE];
         let teams = &profiles[TEAMS_ANCHOR_PROFILE];
-        assert_eq!(text(&teams["answer"]["transport_protocol"]), "RTP/SAVP");
-        assert!(plain["answer"]["transport_protocol"].is_null());
-        assert_eq!(teams["offer"], plain["offer"]);
-        let mut answer = teams["answer"].clone();
-        if let Some(half) = answer.as_object_mut() {
-            half.remove("transport_protocol");
+        for half in ["offer", "answer"] {
+            assert_eq!(
+                text(&teams[half]["transport_protocol"]),
+                "RTP/SAVP",
+                "{half}"
+            );
+            assert!(plain[half]["transport_protocol"].is_null(), "{half}");
+            assert_eq!(without_transport(teams, half), plain[half], "{half}");
         }
-        assert_eq!(answer, plain["answer"]);
-        // A bot's consult to a Teams user, one per media setting of the bot: the plain bot profile with the
-        // answer half SDES-SRTP, every bot knob kept.
+        // A bot's consult to a Teams user, one per media setting of the bot: the plain bot profile with both
+        // halves SDES-SRTP, every bot knob kept.
         for media in BotMedia::ALL {
             let bot = &profiles[voice_bot_profile_name(media, false)];
             let name = teams_voice_bot_profile_name(media);
             let teams = &profiles[name];
-            assert_eq!(
-                text(&teams["answer"]["transport_protocol"]),
-                "RTP/SAVP",
-                "{name}"
-            );
-            assert!(
-                bot["answer"]["transport_protocol"].is_null(),
-                "{name}: the plain bot profile offers plain RTP"
-            );
-            assert_eq!(teams["offer"], bot["offer"], "{name}");
-            let mut answer = teams["answer"].clone();
-            if let Some(half) = answer.as_object_mut() {
-                half.remove("transport_protocol");
+            for half in ["offer", "answer"] {
+                assert_eq!(
+                    text(&teams[half]["transport_protocol"]),
+                    "RTP/SAVP",
+                    "{name} {half}"
+                );
+                assert!(
+                    bot[half]["transport_protocol"].is_null(),
+                    "{name} {half}: the plain bot profile stays plain RTP"
+                );
+                assert_eq!(without_transport(teams, half), bot[half], "{name} {half}");
             }
-            assert_eq!(answer, bot["answer"], "{name}");
         }
         // None of them is rendered without Teams: siphon-sip would refuse nothing, but a profile nobody can
         // name is a profile nobody reviews.
