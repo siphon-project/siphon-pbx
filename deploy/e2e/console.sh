@@ -184,7 +184,9 @@ assert_session() {
   # Each page: settled, the app rendered into its root, no error card, no script error.
   jq -e '.steps | all(.settled and .rendered and (.errors == []))' "$document" >/dev/null ||
     fail "$name: a page did not settle and render cleanly: $(jq -c '[.steps[] | {step, settled, rendered, errors}]' "$document")"
-  jq -e '.steps | all((.text | test("cannot be reached|could not start|Cannot read properties"; "i")) | not)' \
+  # The start-up card by its exact titles and the exception it showed: a page's own wording (the flow editor's
+  # "They cannot be reached" port) is not one.
+  jq -e '.steps | all((.text | test("The PBX cannot be reached|The console could not start|Cannot read properties")) | not)' \
     "$document" >/dev/null ||
     fail "$name: a page shows an error card: $(jq -c '[.steps[] | {step, text: .text[0:160]}]' "$document")"
   # The base the server wrote into the page: none at the root, the prefix under the proxy.
