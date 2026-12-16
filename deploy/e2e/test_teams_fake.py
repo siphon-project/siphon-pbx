@@ -131,6 +131,22 @@ def request(via_host, contact_host, contact_port="5068", method="INVITE"):
     )
 
 
+class Reinvite(unittest.TestCase):
+    def test_an_invite_inside_a_dialog_is_a_reinvite_and_a_new_call_is_not(self):
+        inside = "INVITE sip:192.0.2.4:5096 SIP/2.0\r\nTo: <sip:+15550101@192.0.2.4>;tag=ms0a1b2c3d\r\n\r\n"
+        new_call = "INVITE sip:+15550101@192.0.2.4 SIP/2.0\r\nTo: <sip:+15550101@192.0.2.4>\r\n\r\n"
+        self.assertTrue(teams_fake.is_a_reinvite(inside))
+        self.assertFalse(teams_fake.is_a_reinvite(new_call))
+
+    def test_a_response_inside_the_dialog_keeps_the_one_to_tag_it_has(self):
+        inside = ("INVITE sip:192.0.2.4:5096 SIP/2.0\r\nVia: SIP/2.0/TLS 192.0.2.1\r\nFrom: <sip:a@x>;tag=a\r\n"
+                  "To: <sip:+15550101@192.0.2.4>;tag=ms0a1b2c3d\r\nCall-ID: c\r\nCSeq: 2 INVITE\r\n\r\n")
+        answered = teams_fake.response(inside, "200 OK")
+        to = [line for line in answered.split("\r\n") if line.startswith("To:")][0]
+        self.assertEqual(to.count(";tag="), 1)
+        self.assertIn(";tag=ms0a1b2c3d", to)
+
+
 class IdentityFault(unittest.TestCase):
     def check(self, message, certificate=BASE):
         return teams_fake.identity_fault(message, certificate, BASE, "5068")

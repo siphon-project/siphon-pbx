@@ -192,6 +192,12 @@ def is_a_delayed_offer(message):
     return media_of(body_of(message)) is None and ";tag=" not in to
 
 
+def is_a_reinvite(message):
+    """Whether `message` is an INVITE inside a dialog this side already answered: its To carries our tag
+    (RFC 3261 section 12.2.1.1). It is answered in that dialog, never as a new call."""
+    return ";tag=" in (header(message, "To") or "")
+
+
 def sdp(address, port, inline, tag="1"):
     """An offer or an answer of SDES-SRTP audio, G.711 and telephone events, as Teams' media processors
     make one: no ICE, since media bypass is not used."""
@@ -406,6 +412,23 @@ def serve(arguments):
                                              ['Reason: Q.850;cause=63;text="%s"' % refusal]))
                 elif method == "OPTIONS":
                     connection.send(response(message, "200 OK"))
+                elif method == "INVITE" and is_a_reinvite(message):
+                    # A re-INVITE (a bridge, a hold, a refresh): answered in the dialog it belongs to, with
+                    # the To unchanged and the media this side already has, as Microsoft keeps its session.
+                    contact = "Contact: <sip:%s:%s;transport=tls>" % (host, port)
+                    offer = media_of(body_of(message))
+                    with calls_lock:
+                        entry = calls.get(header(message, "Call-ID")) or \
+                            late_offers.get(header(message, "Call-ID"))
+                    media = entry[0] if isinstance(entry, tuple) else entry
+                    log({"event": "reinvite", "call_id": header(message, "Call-ID"),
+                         "known": media is not None})
+                    if media is None:
+                        connection.send(response(message, "481 Call/Transaction Does Not Exist"))
+                        continue
+                    answer = sdp(host, media.port, media.inline,
+                                 offer["crypto_tag"] if offer and offer["crypto_tag"] else "1")
+                    connection.send(response(message, "200 OK", [contact], body=answer))
                 elif method == "INVITE":
                     offer = media_of(body_of(message))
                     contact = "Contact: <sip:%s:%s;transport=tls>" % (host, port)
