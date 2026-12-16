@@ -1,5 +1,6 @@
 // What the UI starts with: the site siphon-pbx says this host is, and the link that was opened.
 
+import { ApiError } from "./api/client";
 import type { Status } from "./api/types";
 
 export type Start =
@@ -59,4 +60,13 @@ export function startFor(status: Status, location: URL): Start {
       return token ? { kind: "invite", token } : { kind: "organisation" };
     }
   }
+}
+
+/** What the app says when it could not start: that the PBX cannot be reached only when the request never got an
+ *  answer, since anything else (a fault in the app itself, an answer it could not read) is not the server being
+ *  down, and saying so sends whoever reads it to look in the wrong place. */
+export function startFailure(error: unknown): { title: string; message: string } {
+  const message = error instanceof Error ? error.message : String(error);
+  if (error instanceof ApiError && error.code === "network") return { title: "The PBX cannot be reached", message };
+  return { title: "The console could not start", message };
 }

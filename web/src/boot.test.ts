@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { organisationBrand } from "./api/brandingFixture";
 import type { Status } from "./api/types";
-import { startFor } from "./boot";
+import { ApiError } from "./api/client";
+import { brandTokens, STOCK_BRAND } from "./brand";
+import { startFailure, startFor } from "./boot";
 
 const brand = organisationBrand;
 const operator = (setup_required: boolean): Extract<Status, { site: "operator" }> => ({
@@ -117,5 +119,21 @@ describe("what the UI starts with", () => {
     expect(startFor(organisation, at("/setup"))).toEqual({ kind: "organisation" });
     expect(startFor(organisation, at("/setup?invite="))).toEqual({ kind: "organisation" });
     expect(startFor(organisation, at("/flows?invite=0f3a"))).toEqual({ kind: "organisation" });
+  });
+});
+
+describe("when the app cannot start", () => {
+  it("says the PBX cannot be reached only when the request got no answer", () => {
+    const network = new ApiError(0, "network", "The PBX cannot be reached", new TypeError("Failed to fetch"));
+    expect(startFailure(network).title).toBe("The PBX cannot be reached");
+    // A fault in the app itself is not the server being down.
+    const fault = new TypeError("Cannot read properties of undefined (reading 'radius')");
+    expect(startFailure(fault)).toEqual({ title: "The console could not start", message: fault.message });
+    expect(startFailure(new ApiError(500, "internal", "boom", null)).title).toBe("The console could not start");
+  });
+
+  it("shows the stock brand for a status without one instead of failing", () => {
+    expect(brandTokens(undefined)).toEqual(brandTokens(STOCK_BRAND));
+    expect(brandTokens(undefined)["--radius-md"]).toBe("10px");
   });
 });

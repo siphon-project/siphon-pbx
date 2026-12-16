@@ -1,5 +1,8 @@
 // Where the app is served from. A deployment behind a proxy that gives it a path (`/pbx/`) has the server write
-// that path into the page as its `<base>`, so `document.baseURI` is the one place it is read from. Everything
+// that path into the page as its `<base>`, and that element is the one place it is read from. Served at the root
+// the page has no `<base>`, and the base is `/`. Never `document.baseURI`: with no `<base>` that is the page's
+// own URL, which follows the router, so on `/calls` the base would become `/calls/` and every API request and
+// link would go under it. Everything
 // the app writes as a root path (`/api/v1/...`, `/flows/3`) is put under it here, and a path read back from the
 // address bar has it taken off, so the pages and the router still see root paths. With no base, `/`, both are
 // the identity.
@@ -15,9 +18,13 @@ export function baseOf(baseURI: string): string {
   return path.endsWith("/") ? path : `${path}/`;
 }
 
-/** The base of this page: `/` where there is no document (a test, a worker). */
+/** The base of this page: the path of the `<base>` the server wrote, and `/` where it wrote none (served at the
+ *  root) or there is no document (a test, a worker). */
 export function currentBase(): string {
-  return typeof document === "undefined" ? "/" : baseOf(document.baseURI);
+  if (typeof document === "undefined") return "/";
+  const href = document.querySelector("base")?.getAttribute("href");
+  if (!href) return "/";
+  return baseOf(new URL(href, document.URL).href);
 }
 
 /** `path` (`/api/v1/status`, `/flows/3?x=1`) under `base`. An address that is not a root path is left alone. */

@@ -9,9 +9,23 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-/** A page whose `<base>` is `base`, as the server writes it under a proxy's path prefix. */
+/** A page at `path` whose `<base>` is `base`, as the server writes it under a proxy's path prefix, or with no
+ *  `<base>` at all (`null`), as at the root. `baseURI` is what a browser reports: the base when there is one,
+ *  the page's own URL when there is none. */
+function page(path: string, base: string | null) {
+  const url = `https://example.com${path}`;
+  vi.stubGlobal("document", {
+    URL: url,
+    baseURI: base === null ? url : `https://example.com${base}`,
+    querySelector: (selector: string) =>
+      selector === "base" && base !== null ? { getAttribute: (name: string) => (name === "href" ? base : null) } : null,
+  });
+}
+
+/** A page whose `<base>` is `base`, as the server writes it under a proxy's path prefix; `/` is the root, which
+ *  the server writes no `<base>` for. */
 function pageAt(base: string) {
-  vi.stubGlobal("document", { baseURI: `https://example.com${base}` });
+  page(base, base === "/" ? null : base);
 }
 
 describe("baseOf", () => {
@@ -23,6 +37,28 @@ describe("baseOf", () => {
 
   it("is the root with no document", () => {
     expect(currentBase()).toBe("/");
+  });
+});
+
+describe("currentBase", () => {
+  it("is the root on a deep page served at the root, whatever the address bar says", () => {
+    // Served at the root the page has no <base>, so the browser's baseURI is the page's own URL. Reading the base
+    // from it made /organisations the base, and the next link doubled it.
+    page("/organisations", null);
+    expect(currentBase()).toBe("/");
+    page("/organisations/7d1c3e9a-5b2f-4c8d-9e6a-1f0b2c3d4e5f/numbers", null);
+    expect(currentBase()).toBe("/");
+    expect(appUrl("/organisations/7d1c")).toBe("/organisations/7d1c");
+    expect(appUrl("/api/v1/status")).toBe("/api/v1/status");
+  });
+
+  it("is the <base> the server wrote under a prefix, on a deep page too", () => {
+    page("/pbx/organisations/7d1c3e9a-5b2f-4c8d-9e6a-1f0b2c3d4e5f", "/pbx/");
+    expect(currentBase()).toBe("/pbx/");
+    expect(appUrl("/organisations/7d1c")).toBe("/pbx/organisations/7d1c");
+    expect(appPath("/pbx/organisations/7d1c")).toBe("/organisations/7d1c");
+    page("/api/cores/0f3c/pbx/flows/3", "/api/cores/0f3c/pbx/");
+    expect(currentBase()).toBe("/api/cores/0f3c/pbx/");
   });
 });
 

@@ -70,8 +70,11 @@ export function brandAssetUrl(kind: BrandAssetKind, revision: number): string {
  *  The corners and the typefaces are written out for every brand, the stock ones included, so a brand that
  *  goes back to them replaces what the server wrote into the page, and a preview shows its own. */
 export function brandTokens(
-  brand: Pick<StatusBrand, "accent" | "accent_dark" | "gradient_start" | "gradient_end" | "radius" | "assets">,
+  given: Pick<StatusBrand, "accent" | "accent_dark" | "gradient_start" | "gradient_end" | "radius" | "assets"> | undefined,
 ): Record<string, string> {
+  // A status without a brand (an answer that was not the API's) shows the stock brand rather than failing the
+  // whole app on a colour.
+  const brand = given ?? STOCK_BRAND;
   const radius = RADIUS_PRESETS[brand.radius] ?? RADIUS_PRESETS.default;
   return {
     "--brand-accent": brand.accent,
@@ -186,7 +189,8 @@ function applyToDocument(brand: StatusBrand): void {
 }
 
 /** The brand from now on, for every component that shows it, the tokens and the title. */
-export function setBrand(brand: StatusBrand): void {
+export function setBrand(given: StatusBrand | undefined): void {
+  const brand = given ?? STOCK_BRAND;
   current = brand;
   applyToDocument(brand);
   for (const listener of listeners) listener();

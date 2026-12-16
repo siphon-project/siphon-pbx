@@ -8,7 +8,7 @@ import { ApiError, api, whenEnrolmentRequired, whenUnauthorized } from "./api/cl
 import { appPath, appUrl } from "./base";
 import { afterSessionRefused } from "./sessionEnded";
 import type { Me, Operator, OperatorMe, SecondFactorRequirement, SignInMethods } from "./api/types";
-import { startFor } from "./boot";
+import { startFailure, startFor } from "./boot";
 import { setBrand, useBrand } from "./brand";
 import { Brand } from "./components/Brand";
 import { EnrolmentRequired } from "./components/EnrolmentRequired";
@@ -67,7 +67,7 @@ import { setViewing } from "./view";
 
 type Boot =
   | { state: "loading" }
-  | { state: "unreachable"; message: string }
+  | { state: "unreachable"; title: string; message: string }
   | { state: "unknown-site" }
   | { state: "organisation-disabled" }
   | { state: "access-refused"; byDeployment: boolean }
@@ -239,7 +239,7 @@ export function App() {
         }
       }
     } catch (error) {
-      setBoot({ state: "unreachable", message: error instanceof Error ? error.message : String(error) });
+      setBoot({ state: "unreachable", ...startFailure(error) });
     }
   }, [enter]);
 
@@ -294,7 +294,7 @@ export function App() {
       body = (
         <div className="center">
           <div className="card auth-card stack">
-            <h1 style={{ fontSize: 18 }}>The PBX cannot be reached</h1>
+            <h1 style={{ fontSize: 18 }}>{boot.title}</h1>
             <p className="muted" style={{ margin: 0 }}>
               {boot.message}
             </p>

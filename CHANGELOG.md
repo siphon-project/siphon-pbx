@@ -6,6 +6,18 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.17] - 2026-12-16
+
+### Fixed
+
+- **The console works again on a deployment served at the root.** Since 1.0.14 the web app read where it is
+  served from out of `document.baseURI`, which, with no `<base>` in the page, is the page's own URL. Any deep link
+  (`/calls`) or the first click (an organisation in the operator's list) made that path the base, so API requests
+  went under it, got the app's HTML back, and the app failed with "The PBX cannot be reached". The base is now
+  read only from the `<base>` the server writes under a path prefix, and is `/` without one; a deployment under a
+  prefix behaves as before. A start-up fault that is not a failed request now says the console could not start
+  instead of claiming the PBX is down, and a status without a brand shows the stock brand.
+
 ## [1.0.16] - 2026-12-16
 
 ### Added
