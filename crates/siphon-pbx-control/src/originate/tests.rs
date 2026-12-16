@@ -676,6 +676,8 @@ impl Clock for FrozenClock {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Verb {
     Hangup,
+    /// A hang-up carrying this `Reason`, as an end from the console sends.
+    HangupWithReason(&'static str),
     DialOut {
         uris: Vec<String>,
         caller: CallerOrigin,
@@ -846,8 +848,10 @@ impl CallControl for FakeControl {
         self.say(self.on_hangup.clone());
         Box::pin(async { Ok(()) })
     }
-    fn hangup_with_reason(&self, _reason: &'static str) -> VerbFuture<'_> {
-        self.other("hangup_with_reason")
+    fn hangup_with_reason(&self, reason: &'static str) -> VerbFuture<'_> {
+        self.did(Verb::HangupWithReason(reason));
+        self.say(self.on_hangup.clone());
+        Box::pin(async { Ok(()) })
     }
     fn reject(&self, _code: u16, _phrase: &'static str) -> VerbFuture<'_> {
         self.other("reject")
@@ -1280,6 +1284,10 @@ impl Harness {
             "the bot's session was closed"
         );
         assert_eq!(self.reattachments.live(), 0, "the channel was let go of");
+        assert!(
+            self.context.services.live_calls.is_empty(),
+            "the call was taken off the live calls list"
+        );
         let mut records = self
             .history
             .records
@@ -4161,4 +4169,127 @@ fn an_originate_to_whatsapp_is_barred_credentialed_and_offered_early_and_a_carri
         super::originate_media(&plain),
         Ok(OriginateMedia::Anchor { offer: None, .. })
     ));
+}
+
+/// The live calls list entry for the placed call, once `ready` says it is in the state a test wants.
+async fn listed_when(
+    harness: &Harness,
+    ready: impl Fn(&siphon_pbx_core::live_call_registry::LiveCall) -> bool,
+) -> siphon_pbx_core::live_call_registry::LiveCall {
+    for _ in 0..200 {
+        if let Some(call) = harness
+            .context
+            .services
+            .live_calls
+            .list(&tenant())
+            .into_iter()
+            .find(|call| ready(call))
+        {
+            return call;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!(
+        "the placed call was never listed as expected: {:?}",
+        harness.context.services.live_calls.list(&tenant())
+    );
+}
+
+#[tokio::test]
+async fn a_call_placed_to_an_extension_is_listed_live_while_it_rings_and_once_the_number_answers() {
+    let harness = harness(
+        FakeResolver::new(Some(outbound(&[FIRST_TRUNK]))),
+        vec![Script::Placed {
+            // The extension rings and nobody has answered yet: nothing is said until the test lets it be.
+            first: Vec::new(),
+            on_hangup: vec![ended("bye", None)],
+            on_dial_out: Vec::new(),
+            report: None,
+        }],
+    );
+    let ringing = async {
+        let call = listed_when(&harness, |call| !call.ringing.is_empty()).await;
+        assert_eq!(call.ringing, vec!["201".to_owned()]);
+        assert_eq!(call.caller_extension.as_deref(), Some("201"));
+        assert_eq!(call.dialled_number, "+15550100");
+        assert_eq!(call.direction, "outbound");
+        assert_eq!(call.answered_at, None);
+        // The control: the same call is visible to the organisation's console, which ends it.
+        harness
+            .context
+            .services
+            .live_calls
+            .end(&tenant(), &call.id, "Ada")
+            .await
+            .expect("the console ends the call");
+        call.id
+    };
+    let ((record, _), listed_id) = tokio::join!(harness.run(from_extension()), ringing);
+    // Listed under the Call-ID its record is filed under, so the live list and the call log name one call.
+    assert_eq!(listed_id, record.sip_call_id);
+    assert!(
+        harness.placer.verbs().contains(&Verb::HangupWithReason(
+            crate::actor::ENDED_FROM_THE_CONSOLE
+        )),
+        "{:?}",
+        harness.placer.verbs()
+    );
+    assert!(
+        notes(&record).contains(&"ended by Ada".to_owned()),
+        "{:?}",
+        notes(&record)
+    );
+    assert_eq!(record.details.ended_by, Some(EndedBy::Flow));
+}
+
+#[tokio::test]
+async fn a_placed_call_whose_number_answered_is_listed_as_answered_and_ended_from_the_console() {
+    let harness = harness(
+        FakeResolver::new(Some(outbound(&[FIRST_TRUNK]))),
+        vec![Script::Placed {
+            first: vec![answered()],
+            on_hangup: vec![ended("bye", None)],
+            on_dial_out: vec![branch(
+                "carrier-1",
+                "sip:+15550100@first.carrier.test:5060",
+                Some(LegOutcome::Answered),
+            )],
+            report: None,
+        }],
+    );
+    let answered_then_ended = async {
+        let call = listed_when(&harness, |call| call.answered_at.is_some()).await;
+        // Nobody of ours is ringing once the extension took it and the number answered.
+        assert!(call.ringing.is_empty(), "{call:?}");
+        harness
+            .context
+            .services
+            .live_calls
+            .end(&tenant(), &call.id, "Ada")
+            .await
+            .expect("the console ends the call");
+        call.id
+    };
+    let ((record, _), listed_id) = tokio::join!(harness.run(from_extension()), answered_then_ended);
+    assert_eq!(
+        record.outcome,
+        Outcome::DialledOut {
+            number: "+15550100".to_owned()
+        }
+    );
+    assert!(
+        notes(&record).contains(&"ended by Ada".to_owned()),
+        "{:?}",
+        notes(&record)
+    );
+    // A request for a call that is gone is told so, not answered as done.
+    assert_eq!(
+        harness
+            .context
+            .services
+            .live_calls
+            .end(&tenant(), &listed_id, "Ada")
+            .await,
+        Err(siphon_pbx_core::live_call_registry::EndError::NotFound)
+    );
 }

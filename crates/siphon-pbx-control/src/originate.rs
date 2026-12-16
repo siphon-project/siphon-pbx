@@ -673,6 +673,8 @@ struct Run<'a> {
     /// The Call-ID the record is filed under: the leg that reached the far end, or the channel when none did.
     sip_call_id: String,
     flow_id: Option<siphon_pbx_core::FlowId>,
+    /// The name of the flow the call was routed by, for the live calls list.
+    flow_name: String,
     version: i32,
     caller_number: String,
     caller_extension: Option<ExtensionId>,
@@ -705,6 +707,7 @@ async fn drive(request: Request, context: &Context, permit: Permit) {
         trunk: None,
         sip_call_id: format!("{CHANNEL_PREFIX}{}", request.call_id),
         flow_id: None,
+        flow_name: String::new(),
         version: 0,
         caller_number: String::new(),
         caller_extension: None,
@@ -848,6 +851,7 @@ impl Run<'_> {
             }
         };
         self.flow_id = Some(flow.flow_id.clone());
+        self.flow_name.clone_from(&flow.flow.name);
         self.version = flow.version;
         // Refused before the flow is asked, whatever the flow would do: a program placing a call to the
         // emergency services, on a line a person may then not be on, is not something any flow should be
@@ -1782,10 +1786,20 @@ impl Run<'_> {
         // In the order the control plane named them, so the record reads in ring order.
         let mut branches: Vec<LegRecord> = Vec::new();
         let mut outside_failure: Option<Ending> = None;
+        // Listed among the organisation's live calls for as long as this runs, as a call in a flow is, so it
+        // can be seen and ended from the console; the guard takes it off the list on every way out.
+        let mut shown = self.shown_live(extension, &number);
+        let (live, mut asks) = self.context.services.live_calls.register(shown.clone());
+        let mut ended_from_the_console: Option<String> = None;
         loop {
-            let heard = match placed.events.recv().await {
-                Some(heard) => heard,
-                None => Heard::Lost,
+            let heard = tokio::select! {
+                heard = placed.events.recv() => heard.unwrap_or(Heard::Lost),
+                Some(ask) = asks.recv() => {
+                    if let Some(by) = self.answer_a_live_request(placed.control.as_ref(), ask).await {
+                        ended_from_the_console = Some(by);
+                    }
+                    continue;
+                }
             };
             match heard {
                 Heard::Input(CallInput::Branch(branch)) => {
@@ -1832,6 +1846,8 @@ impl Run<'_> {
                                 self.note(format!(
                                     "{number} answered and is connected to extension {extension}"
                                 ));
+                                shown.answered_at = self.answered_at;
+                                live.publish(shown.clone());
                             } else if !extension_answered {
                                 extension_answered = true;
                             }
@@ -1871,6 +1887,11 @@ impl Run<'_> {
                     initiator,
                 } => {
                     self.note_the_end(&reason, code, initiator);
+                    if let Some(by) = ended_from_the_console.take() {
+                        // As a call in a flow records it: this PBX ended it, and the path says who asked.
+                        self.ended_by = Some(EndedBy::Flow);
+                        self.note(format!("ended by {by}"));
+                    }
                     let at = self.now();
                     for leg in &mut branches {
                         if leg.ended.is_none() {
@@ -1939,6 +1960,9 @@ impl Run<'_> {
             }
             if extension_answered && !dialling {
                 dialling = true;
+                // The extension took it: nothing of ours is ringing now, the number is.
+                shown.ringing.clear();
+                live.publish(shown.clone());
                 self.note(format!(
                     "extension {extension} answered ({aor}); dialling {number}"
                 ));
@@ -1961,6 +1985,86 @@ impl Run<'_> {
                     )));
                     hang_up(placed.control.as_ref(), channel).await;
                 }
+            }
+        }
+    }
+
+    /// What the live calls list shows of a call placed from `extension` to `number` while its extension is
+    /// rung: the extension as the caller and as the one ringing, the number as dialled, outbound.
+    fn shown_live(
+        &self,
+        extension: &str,
+        number: &str,
+    ) -> siphon_pbx_core::live_call_registry::LiveCall {
+        siphon_pbx_core::live_call_registry::LiveCall {
+            id: self.sip_call_id.clone(),
+            tenant: self.tenant().clone(),
+            node: self.context.services.live_calls.node().to_string(),
+            caller_number: self.caller_number.clone(),
+            caller_name: String::new(),
+            dialled_number: number.to_owned(),
+            caller_extension: Some(extension.to_owned()),
+            direction: FlowDirection::Outbound.as_str().to_owned(),
+            flow_id: self.flow_id.as_ref().map(|id| id.as_str().to_owned()),
+            flow_name: self.flow_name.clone(),
+            flow_version: self.version,
+            block: None,
+            ringing: vec![extension.to_owned()],
+            connected_to: None,
+            started_at: self.started_at,
+            answered_at: None,
+            translation: siphon_pbx_core::live_call_registry::TranslationState::Off,
+        }
+    }
+
+    /// Answer what the console asked of this call. An end is carried out as a call in a flow carries it out,
+    /// with the same `Reason` on the BYE, and returns who asked once the hang-up was sent. A translation is
+    /// refused: this driver holds no flow to put a translator on the call.
+    async fn answer_a_live_request(
+        &mut self,
+        control: &dyn CallControl,
+        ask: siphon_pbx_core::live_call_registry::LiveRequest,
+    ) -> Option<String> {
+        use siphon_pbx_core::live_call_registry::{
+            EndReply, LiveRequest, TranslationRefusal, TranslationReply,
+        };
+        match ask {
+            LiveRequest::End(request) => {
+                let (reply, ended) = match control
+                    .hangup_with_reason(crate::actor::ENDED_FROM_THE_CONSOLE)
+                    .await
+                {
+                    Ok(()) => {
+                        tracing::info!(
+                            sip_call_id = self.sip_call_id,
+                            by = request.by,
+                            "a call placed through the API was ended from the console"
+                        );
+                        (EndReply::Ended, Some(request.by.clone()))
+                    }
+                    Err(VerbError::Gone) => (EndReply::AlreadyGone, None),
+                    Err(error) => {
+                        tracing::error!(
+                            sip_call_id = self.sip_call_id,
+                            by = request.by,
+                            %error,
+                            "a call placed through the API could not be ended from the console; it carries on"
+                        );
+                        (EndReply::Failed(error.to_string()), None)
+                    }
+                };
+                let _ = request.reply.send(reply);
+                ended
+            }
+            LiveRequest::Translation(request) => {
+                let _ = request
+                    .reply
+                    .send(TranslationReply::Refused(TranslationRefusal::Failed {
+                        reason:
+                            "a call placed through the API to an extension cannot be translated"
+                                .to_owned(),
+                    }));
+                None
             }
         }
     }

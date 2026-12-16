@@ -62,7 +62,8 @@ const UNSOLICITED: &str = "unsolicited";
 /// The `Reason` header (RFC 3326) on the BYE every leg of a call gets when an administrator ends it from
 /// the console, so the far end's log says the call was ended on purpose: Q.850 cause 16, normal clearing,
 /// with text that names no one. Who ended it is on the call's record and in the audit log, not on the wire.
-const ENDED_FROM_THE_CONSOLE: &str = "Q.850;cause=16;text=\"Call ended by an administrator\"";
+pub(crate) const ENDED_FROM_THE_CONSOLE: &str =
+    "Q.850;cause=16;text=\"Call ended by an administrator\"";
 
 /// How many inputs may wait for a call's actor before the sender has to wait too.
 pub const MAILBOX_DEPTH: usize = 64;

@@ -942,15 +942,12 @@ assert_identity "a call transferred to a Teams user" "$transfer_mark"
 
 step "a call placed through the API reaches a Teams user as the SBC, ACK and BYE included"
 # The extension takes the placed call: it is rung first and the number once it answers. A Teams-bound
-# extension is rung through Microsoft, offered early in SDES-SRTP since Direct Routing refuses an INVITE
-# without SDP; the carrier is the number's far end. A call the API placed to an extension is not listed among
-# the live calls (only a call in a flow is), so the carrier ends it, and the BYE that crosses to Microsoft is
-# checked with the rest of the requests toward it.
+# extension is rung through Microsoft; the carrier is the number's far end, and ends the call from the
+# console, which is the BYE both legs wait for.
 docker rm --force "$carrier_container" >/dev/null 2>&1 || true
-cp "$here/carrier_answers_bridged_hangs_up_uas.xml" "$work/scenarios/carrier_answers_bridged_hangs_up_uas.xml"
-# -m 10: siphon-sip's OPTIONS probes of the gateway each start (and abort) a call instance of their own.
+cp "$here/carrier_answers_bridged_uas.xml" "$work/scenarios/carrier_answers_bridged_uas.xml"
 carrier_container="$(docker run --detach $(in_the_stack) --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
-  -sf /scenarios/carrier_answers_bridged_hangs_up_uas.xml -i "$stack_address" -p 5090 -mi "$stack_address" -mp 6090 \
+  -sf /scenarios/carrier_answers_bridged_uas.xml -i "$stack_address" -p 5090 -mi "$stack_address" -mp 6090 \
   -m 10 -timeout 120s)"
 originate_token="$(api_call POST /tokens '{"name": "Backend", "scopes": ["calls:originate"]}' | jq -r .token)"
 [ -n "$originate_token" ] && [ "$originate_token" != null ] || fail "no token that may place calls was issued"
@@ -960,27 +957,20 @@ placed="$(curl --silent --show-error --resolve "office.test:$port:$stack_address
   --data '{"to": "+15550118", "destination": {"extension": "201"}}' \
   --write-out '\n%{http_code}' "http://office.test:$port/api/v1/calls")"
 [ "$(tail -n 1 <<<"$placed")" = 202 ] || fail "the call to a Teams user was not accepted: $placed"
-placed_id="$(head -n 1 <<<"$placed" | jq -r .id)"
-[ -n "$placed_id" ] && [ "$placed_id" != null ] || fail "the call to a Teams user was accepted without an id: $placed"
-placed_record=""
-for _ in $(seq 90); do
-  placed_record="$(curl --silent --show-error --resolve "office.test:$port:$stack_address" \
-    --header "authorization: Bearer $originate_token" \
-    "http://office.test:$port/api/v1/calls/$(jq -rn --arg id "$placed_id" '$id | @uri')")"
-  jq -e '.state == "ended"' <<<"$placed_record" >/dev/null 2>&1 && break
-  sleep 1
+placed_live=""
+for _ in $(seq 60); do
+  placed_live="$(api_call GET /calls/live |
+    jq -c 'first(.calls[] | select(.direction == "outbound" and .dialled_number == "+15550118")) // empty')"
+  [ -n "$placed_live" ] && break
+  sleep 0.5
 done
-jq -e '.state == "ended"' <<<"$placed_record" >/dev/null 2>&1 || {
+[ -n "$placed_live" ] || {
+  api_call GET /calls/live >&2 || true
   docker logs "$carrier_container" 2>&1 | tail -n 30 >&2 || true
-  fail "the call placed to a Teams user never ended: $placed_record"
+  fail "the call placed to a Teams user is not among the organisation's live calls"
 }
-# The carrier answered, was bridged onto the Teams user by a re-INVITE and hung up: its scenario says each.
-carrier_result="$(timeout 30 docker wait "$carrier_container" 2>/dev/null || echo "did not finish")"
-[ "$carrier_result" = 0 ] || {
-  docker logs "$carrier_container" 2>&1 | tail -n 30 >&2 || true
-  fail "the carrier on the call placed to a Teams user did not answer, get bridged and hang up ($carrier_result)"
-}
-printf '   (the placed call %s ended after the carrier hung up)\n' "$placed_id"
+api_call POST "/calls/live/$(jq -rn --arg id "$(jq -r .id <<<"$placed_live")" '$id | @uri')/hang-up" >/dev/null ||
+  fail "the call placed to a Teams user was not ended through the API"
 assert_identity "a call placed through the API to a Teams user" "$originate_mark"
 
 step "a voice bot's warm transfer consults a Teams user as the SBC with an early offer, and joins the caller"

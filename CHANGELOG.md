@@ -158,6 +158,14 @@ All notable changes to siphon-pbx are documented here. The format follows
   trunks and decide trunk ownership again. A node that cannot be reached is logged and catches up at its next
   heartbeat as before; the save never waits for it.
 
+- **A call placed through the API to an extension is listed among the live calls and can be ended there.** Only
+  calls running a flow were listed, so a call `POST /calls` placed with an extension destination could be neither
+  seen in the console's Live calls nor hung up from it while it rang the extension or was connected to the number.
+  It is now listed from the moment the extension is rung (the extension as the caller and as ringing, the number as
+  dialled, outbound), shows as answered once the number answers, and is ended from the console as any live call is,
+  with the same `Reason` on the BYE and "ended by" on its record. Switching translation on for one is refused: no
+  flow is there to put a translator on the call.
+
 - **A transfer, a placed call and a voice bot's consult reach an extension bound to a Teams user.** They rang
   the extension's registrar address, where a Teams-bound extension has no contact, so a desk phone's blind
   transfer to one was declined, a call placed through the API from one failed, and a bot's warm transfer to
