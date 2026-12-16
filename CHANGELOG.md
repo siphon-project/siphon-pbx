@@ -6,6 +6,12 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **siphon-sip 1.24.1.** siphon-sip now retransmits its own 2xx to a re-INVITE it answers (a re-offer, a leg whose
+  session may not be modified, an offerless refresh) until the ACK arrives (RFC 3261 section 13.3.1.4), so a lost
+  2xx no longer leaves the far end's re-INVITE unanswered. No API change; the control client stays 0.19.0.
+
 ### Fixed
 
 - **A trunk saved on one node applies on every node at once.** The node that saved it already told its own
