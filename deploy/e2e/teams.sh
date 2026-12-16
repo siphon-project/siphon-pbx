@@ -939,6 +939,39 @@ docker run --rm $(in_the_stack) --volume "$work/scenarios:/scenarios:ro" "$sipp_
 phone_passed "$transferor_container" "the phone that transferred its call to a Teams user"
 docker rm --force "$transferor_container" >/dev/null 2>&1 || true
 assert_identity "a call transferred to a Teams user" "$transfer_mark"
+# And the audio crossed after the re-INVITE that moved the caller onto the Teams user, both ways. The
+# leg the transfer placed is its own engine call, named by the Call-ID of the INVITE Microsoft got: the
+# fake proves the SRTP half (it sent, and what it received authenticated), and that engine call's per-leg
+# summary proves the carrier half, each leg having taken media in and sent it out.
+transfer_leg="$(jq -r . <<<"$(proxy_log "[.[] | select(.event == \"request\" and .method != \"OPTIONS\")]
+  [$transfer_mark:] | map(select(.method == \"INVITE\"))[0].call_id")")"
+[ -n "$transfer_leg" ] && [ "$transfer_leg" != null ] || fail "no INVITE to Teams for the transferred call"
+transfer_media=null
+for _ in $(seq 15); do
+  transfer_media="$(proxy_log "[.[] | select(.event == \"media\" and .call_id == \"$transfer_leg\")][0]")"
+  [ "$transfer_media" != null ] && break
+  sleep 1
+done
+jq -e '.authenticated > 0 and .sent > 0' <<<"$transfer_media" >/dev/null ||
+  fail "SRTP did not flow both ways between the engine and the Teams user a call was transferred to: \
+$transfer_media"
+transfer_legs=""
+for _ in $(seq 30); do
+  transfer_legs="$(engine_log | grep -F "call_id=$transfer_leg " | grep -E 'leg="(near|far)"' || true)"
+  [[ "$transfer_legs" == *leg=\"far\"* ]] && break
+  sleep 1
+done
+for transfer_side in near far; do
+  for counter in packets_in packets_out; do
+    value="$(leg_field "$transfer_legs" "$transfer_side" "$counter")"
+    [ -n "$value" ] && [ "$value" -gt 0 ] ||
+      fail "the transferred call's $transfer_side leg has $counter ${value:-missing}: $transfer_legs"
+  done
+done
+printf '   (Teams sent %s and authenticated %s; the engine legs: near in %s out %s, far in %s out %s)\n' \
+  "$(jq -r .sent <<<"$transfer_media")" "$(jq -r .authenticated <<<"$transfer_media")" \
+  "$(leg_field "$transfer_legs" near packets_in)" "$(leg_field "$transfer_legs" near packets_out)" \
+  "$(leg_field "$transfer_legs" far packets_in)" "$(leg_field "$transfer_legs" far packets_out)"
 
 step "a call placed through the API reaches a Teams user as the SBC, ACK and BYE included"
 # The extension takes the placed call: it is rung first and the number once it answers. A Teams-bound
