@@ -6,6 +6,8 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.16] - 2026-12-16
+
 ### Added
 
 - **The System Overview describes the whole cluster.** `GET /operator/system/cluster` gives one row per node
