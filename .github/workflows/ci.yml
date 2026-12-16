@@ -695,6 +695,31 @@ jobs:
         if: always()
         run: deploy/e2e/teardown.sh siphon-pbx-browser-turns-e2e-${{ github.run_id }}-${{ github.run_attempt }}
 
+  # The web console in headless Chromium at the paths people reach it by: a deep link, then a click, served at the
+  # root and under a trusted proxy's path prefix, from the one build. The browser is driven over the DevTools
+  # protocol on a pipe by Python's standard library, so no driver and no package comes with it. A release that read
+  # the app's base from the page's own address made every deep link and the first click break the console while
+  # the browser phone run, which starts at the root, stayed green; deploy/e2e/console.sh says what is asserted.
+  console:
+    name: web console (Chromium, deep links, path prefix)
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
+    timeout-minutes: 45
+    needs: image
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: siphon-pbx-image
+      - name: load the image
+        run: gunzip --stdout siphon-pbx-image.tar.gz | docker load
+      - run: deploy/e2e/console.sh
+        env:
+          SIPHON_PBX_E2E_PREBUILT_IMAGE: siphon-pbx:ci-${{ github.run_id }}-${{ github.run_attempt }}
+          SIPHON_PBX_E2E_PROJECT: siphon-pbx-console-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: tear the stack down
+        if: always()
+        run: deploy/e2e/teardown.sh siphon-pbx-console-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+
   # The same stack in the shape the deployment runs: every service on the host's own network namespace,
   # nothing published. Worth its own job rather than a variant of the one above: the shape that ships is
   # the shape that should be tested, and the two differ in exactly the places a deployment goes wrong —
@@ -930,6 +955,7 @@ jobs:
         tls-turns-acme,
         browser,
         browser-turns-only,
+        console,
         mcp-client,
       ]
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
