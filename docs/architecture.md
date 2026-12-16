@@ -819,7 +819,7 @@ can belong to a Teams user, and calls go both ways. Transfers through Teams do n
   (`accept_refer` naming the derived trunk as `contact_host`, siphon-sip 1.24.0), offered that party's own
   media. A call placed through the API from one rings the Teams user first, and a voice bot's warm transfer
   to one places its consult there: both are an `originate` with `offer: "early"`, the engine making the
-  SDES-SRTP offer from the `offer` half of `teams_anchor` or of the Teams bot profiles, because Direct
+  SDES-SRTP offer from the `answer` half of `teams_anchor` or of the Teams bot profiles, because Direct
   Routing refuses an INVITE without SDP and these legs have no caller to offer from. One proxy, not the
   hunt a ring of one Teams user makes: these verbs take a single target.
 - **Known limits.**
