@@ -20,6 +20,7 @@ mod cluster_operator;
 mod cluster_overview;
 mod cluster_queues;
 mod cluster_system;
+mod cluster_trunks;
 mod enrolment_access;
 mod error;
 mod forwarded_prefix;
@@ -330,6 +331,10 @@ fn cluster_calls_router() -> Router<AppState> {
         .route(
             "/cluster/operator/system/bans/lift",
             post(cluster_system::lift_ban_here),
+        )
+        .route(
+            "/cluster/operator/trunks/changed",
+            post(cluster_trunks::changed_here),
         )
         .route(
             "/cluster/operator/overview",

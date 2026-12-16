@@ -6,6 +6,16 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **A trunk saved on one node applies on every node at once.** The node that saved it already told its own
+  siphon-sip straight away, but every other node's siphon-sip read the change only at that node's next heartbeat,
+  up to about ten seconds later; in that window a call there could not use the trunk's credential (a challenge to
+  an in-dialog request from the carrier was refused as coming from no gateway with credentials). A trunk write now
+  also asks every other live node, over the signed node-to-node route, to resolve the trunk hosts, re-read the
+  trunks and decide trunk ownership again. A node that cannot be reached is logged and catches up at its next
+  heartbeat as before; the save never waits for it.
+
 ## [1.0.17] - 2026-12-16
 
 ### Fixed

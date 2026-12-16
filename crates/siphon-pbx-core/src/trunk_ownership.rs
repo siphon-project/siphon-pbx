@@ -44,8 +44,9 @@
 //!
 //! [`keep_owned`] beats on the heartbeat and whenever a trunk is saved, and asks this node's own siphon-sip
 //! to re-read what it is served whenever what this node serves, or any trunk, changed
-//! ([`crate::system::refresh`]). A node never asks another node's siphon-sip anything: every node learns of a
-//! change made on another at its own next beat.
+//! ([`crate::system::refresh`]). A node never asks another node's siphon-sip anything. A trunk saved on one
+//! node is announced to every other live node, which then beats early and asks its own siphon-sip; a node
+//! that missed the announcement learns of the change at its own next beat.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;

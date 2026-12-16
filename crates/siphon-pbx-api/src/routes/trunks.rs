@@ -44,12 +44,13 @@ fn no_store() -> [(HeaderName, HeaderValue); 1] {
 /// the trunks and carriers siphon-pbx serves it ([`siphon_pbx_core::system::refresh`]), and this node to
 /// decide again now which trunks it registers, so a trunk that started registering is taken at once rather
 /// than at the next heartbeat (that beat refreshes siphon-sip again if it changed what this node serves).
-/// Nudges, so none of them can block the save or fail it. One function, so the console's routes and the
-/// operator's cannot drift apart.
+/// Nudges, so none of them can block the save or fail it. Every other live node is asked for the same nudges
+/// in the background ([`crate::cluster_trunks`]), so the trunk applies cluster-wide within a request's time
+/// rather than at each node's next heartbeat. One function, so the console's routes and the operator's
+/// cannot drift apart.
 fn changed(state: &AppState) {
-    state.trunk_hosts.resolve_soon();
-    state.provisioning_refresh.refresh_soon();
-    state.trunk_ownership.beat_soon();
+    crate::cluster_trunks::nudge_here(state);
+    crate::cluster_trunks::announce(state);
 }
 
 /// The organisation's trunks, by name. Whether each has a password, never the password.

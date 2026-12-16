@@ -52417,6 +52417,125 @@ async fn a_cluster_request_for_the_system_view_that_is_not_a_nodes_is_not_found_
     cluster.test.finish().await.expect("cleanup");
 }
 
+// ---- A trunk saved on one node reaches every node at once ----
+
+/// `app` with trunk nudges of its own, so a test can tell which node was asked to read the trunks.
+fn with_its_own_nudges(mut app: App) -> App {
+    app.state.trunk_hosts = Arc::default();
+    app.state.provisioning_refresh = Arc::default();
+    app.state.trunk_ownership = Arc::default();
+    app.router = router(app.state.clone());
+    app
+}
+
+/// Wait up to five seconds for `node` to have been asked to refresh, and say how often it was.
+async fn refreshes_asked_of(node: &App) -> u64 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while node.state.provisioning_refresh.raised() == 0 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    node.state.provisioning_refresh.raised()
+}
+
+#[tokio::test]
+async fn a_trunk_saved_on_one_node_asks_every_other_node_to_read_the_trunks_now() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, office) = onboard(&test).await;
+    let node_b = with_its_own_nudges(office.as_a_node("node-b", 0, CLUSTER_NETWORK));
+    let port = listening(siphon_pbx_api::cluster_router(node_b.state.clone())).await;
+    let mut node_a = with_its_own_nudges(office.as_a_node("node-a", port, CLUSTER_NETWORK));
+    a_live_member(&test, "node-a", "127.0.0.1").await;
+    a_live_member(&test, "node-b", "127.0.0.1").await;
+    // Nothing has changed yet, so neither node has been asked anything.
+    assert_eq!(node_a.state.provisioning_refresh.raised(), 0);
+    assert_eq!(node_b.state.provisioning_refresh.raised(), 0);
+
+    let created = node_a
+        .json(
+            "POST",
+            "/api/v1/trunks",
+            json!({
+                "name": "Carrier",
+                "direction": "both",
+                "host": "carrier.example",
+                "transport": "udp",
+                "authentication": "ip",
+                "source_networks": ["198.51.100.0/24"]
+            }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    // The node that saved it nudges itself at once.
+    assert_eq!(node_a.state.provisioning_refresh.raised(), 1);
+    assert_eq!(node_a.state.trunk_ownership.asked(), 1);
+    // The other node is told over the signed route, well before its own ten-second heartbeat.
+    assert_eq!(refreshes_asked_of(&node_b).await, 1);
+    assert_eq!(node_b.state.trunk_ownership.asked(), 1);
+    // And it does not announce the change back: one save is one round, not an echo between the nodes.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(node_a.state.provisioning_refresh.raised(), 1);
+    assert_eq!(node_b.state.provisioning_refresh.raised(), 1);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_trunk_change_announced_by_anything_but_another_node_is_not_found_and_nudges_nothing() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, office) = onboard(&test).await;
+    let node_b = with_its_own_nudges(office.as_a_node("node-b", 0, CLUSTER_NETWORK));
+    a_live_member(&test, "node-a", "127.0.0.1").await;
+    a_live_member(&test, "node-b", "127.0.0.1").await;
+    let router = siphon_pbx_api::cluster_router(node_b.state.clone());
+    let key = siphon_pbx_core::cluster_request::RequestKey::derive(
+        node_b.state.master_key.as_deref().expect("a master key"),
+    );
+    let now = jiff::Timestamp::now().as_second();
+    let target = "/cluster/operator/trunks/changed";
+    let sign = |from: &str, over: &[u8]| {
+        key.sign(
+            &siphon_pbx_core::instances::NodeId::parse(from).expect("node id"),
+            "POST",
+            target,
+            over,
+            now,
+        )
+        .expect("signed")
+    };
+    let ask = |signature: Option<String>| {
+        let mut builder = Request::builder().method("POST").uri(target);
+        if let Some(signature) = signature {
+            builder = builder.header(siphon_pbx_core::cluster_request::HEADER, signature);
+        }
+        connected(builder.body(Body::empty()).unwrap())
+    };
+    // Unsigned, signed over another body, signed by this very node, and signed by a node that is not a member.
+    for signature in [
+        None,
+        Some(sign("node-a", b"{}")),
+        Some(sign("node-b", b"")),
+        Some(sign("node-z", b"")),
+    ] {
+        let answered = router
+            .clone()
+            .oneshot(ask(signature))
+            .await
+            .expect("answered");
+        assert_eq!(answered.status(), StatusCode::NOT_FOUND);
+    }
+    assert_eq!(node_b.state.provisioning_refresh.raised(), 0);
+    assert_eq!(node_b.state.trunk_ownership.asked(), 0);
+    // The control: another live member's signature over exactly this request is answered and nudges.
+    let answered = router
+        .clone()
+        .oneshot(ask(Some(sign("node-a", b""))))
+        .await
+        .expect("answered");
+    assert_eq!(answered.status(), StatusCode::OK);
+    assert_eq!(node_b.state.provisioning_refresh.raised(), 1);
+    assert_eq!(node_b.state.trunk_ownership.asked(), 1);
+    test.finish().await.expect("cleanup");
+}
+
 // ---- The System Overview describes the whole cluster ----
 
 /// A member of the registry running `release`, reached at `address`.
