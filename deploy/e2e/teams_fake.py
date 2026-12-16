@@ -299,11 +299,22 @@ class Media:
         self.received = 0
         self.authenticated = 0
         self.sources = set()
+        self.lock = threading.Lock()
+        self.remote = None
+        self.theirs = None
+
+    def follow(self, remote):
+        """Take a re-offer (media_of of it): send to its address from now on and authenticate under its key.
+        A re-offer may change both (RFC 3264 section 8, RFC 4568 section 7.1.4), as a consult's join does when
+        it moves the leg onto the caller's engine call."""
+        with self.lock:
+            self.remote = remote
+            self.theirs = srtp.Context(remote["inline"]) if remote.get("inline") else None
 
     def run(self, remote, seconds):
         """Send for `seconds` to `remote` (media_of of the other side's SDP), counting what comes back."""
         ours = srtp.Context(self.inline)
-        theirs = srtp.Context(remote["inline"]) if remote.get("inline") else None
+        self.follow(remote)
         ssrc = secrets.randbits(32)
         self.sock.settimeout(0.005)
         deadline = time.monotonic() + seconds
@@ -311,6 +322,8 @@ class Media:
         sequence = secrets.randbelow(1000)
         while time.monotonic() < deadline:
             now = time.monotonic()
+            with self.lock:
+                remote, theirs = self.remote, self.theirs
             if now >= next_send:
                 packet = srtp.rtp_packet(sequence, sequence * 160, ssrc, PCMU_SILENCE,
                                          remote["payload_type"])
@@ -414,7 +427,8 @@ def serve(arguments):
                     connection.send(response(message, "200 OK"))
                 elif method == "INVITE" and is_a_reinvite(message):
                     # A re-INVITE (a bridge, a hold, a refresh): answered in the dialog it belongs to, with
-                    # the To unchanged and the media this side already has, as Microsoft keeps its session.
+                    # the To unchanged and this side's own port and key, as Microsoft keeps its session; the
+                    # media follows the re-offer's address and key.
                     contact = "Contact: <sip:%s:%s;transport=tls>" % (host, port)
                     offer = media_of(body_of(message))
                     with calls_lock:
@@ -426,6 +440,8 @@ def serve(arguments):
                     if media is None:
                         connection.send(response(message, "481 Call/Transaction Does Not Exist"))
                         continue
+                    if offer and isinstance(entry, tuple):
+                        media.follow(offer)
                     answer = sdp(host, media.port, media.inline,
                                  offer["crypto_tag"] if offer and offer["crypto_tag"] else "1")
                     connection.send(response(message, "200 OK", [contact], body=answer))

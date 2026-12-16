@@ -1069,9 +1069,15 @@ docker rm --force "$bot_container" >/dev/null 2>&1 || true
 seen="$(sed -n 's/^served: //p' "$work/bot-$consult_call.log" | jq -s -c .)"
 # The consult's bot heard the Teams user (the fake talks SRTP for four seconds) and accepted on a session of
 # its own; the caller's bot was told the transfer completed.
-jq -e '[.[] | select(.consult == true)] | length == 1 and (.[0] | .brief.kind == "consult"
-  and .report == {outcome: "accept"} and .audio_frames_in > 25)' <<<"$seen" >/dev/null ||
+if ! jq -e '[.[] | select(.consult == true)] | length == 1 and (.[0] | .brief.kind == "consult"
+  and .report == {outcome: "accept"} and .audio_frames_in > 25)' <<<"$seen" >/dev/null; then
+  # What the engine carried on the consult leg: whether the Teams user's SRTP arrived, and was refused or
+  # passed on, is what tells a fault in the engine from one in the fake.
+  consult_leg="$(jq -r '[.[] | select(.consult == true)][0].call_id // empty' <<<"$seen")"
+  sleep 2
+  [ -n "$consult_leg" ] && engine_log | grep -F "call_id=$consult_leg " | grep -F 'siphon_rtp::cdr' >&2
   fail "the consult's bot did not hear and accept the Teams user: $seen"
+fi
 jq -e '[.[] | select(.consult != true and .reattached != true)] | length == 1
   and (.[0] | .transfers[0].body == {outcome: "completed"})' <<<"$seen" >/dev/null ||
   fail "the caller's bot was not told its warm transfer to a Teams user completed: $seen"

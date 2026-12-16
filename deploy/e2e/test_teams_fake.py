@@ -1,7 +1,11 @@
 """The pure parts of teams_fake.py: what it reads off a message, which teams.sh asserts on."""
 
+import socket
+import threading
+import time
 import unittest
 
+import srtp
 import teams_fake
 
 
@@ -145,6 +149,41 @@ class Reinvite(unittest.TestCase):
         to = [line for line in answered.split("\r\n") if line.startswith("To:")][0]
         self.assertEqual(to.count(";tag="), 1)
         self.assertIn(";tag=ms0a1b2c3d", to)
+
+    def test_a_re_offer_moves_the_media_to_its_address_and_key(self):
+        # The join of a consult re-offers the Teams leg from another engine call: a new port and a new
+        # a=crypto key (RFC 4568 section 7.1.4). The fake has to send there and check SRTP under that key,
+        # or it reports the media after the join as failing authentication.
+        first, second = socket.socket(socket.AF_INET, socket.SOCK_DGRAM), \
+            socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        for engine in (first, second):
+            engine.bind(("127.0.0.1", 0))
+            engine.settimeout(0.05)
+        first_key, second_key = teams_fake.new_inline(), teams_fake.new_inline()
+        media = teams_fake.Media("127.0.0.1")
+        running = threading.Thread(target=media.run, args=(
+            {"address": "127.0.0.1", "port": first.getsockname()[1], "payload_type": 0, "inline": first_key},
+            1.0))
+        running.start()
+        time.sleep(0.2)
+        media.follow({"address": "127.0.0.1", "port": second.getsockname()[1], "payload_type": 0,
+                      "inline": second_key})
+        before = media.authenticated
+        engine_key = srtp.Context(second_key)
+        heard = 0
+        for sequence in range(20):
+            second.sendto(engine_key.protect(srtp.rtp_packet(sequence, sequence * 160, 7, b"\xff" * 160, 0)),
+                          ("127.0.0.1", media.port))
+            try:
+                second.recvfrom(4096)
+                heard += 1
+            except socket.timeout:
+                pass
+        running.join()
+        first.close()
+        second.close()
+        self.assertGreater(heard, 0)
+        self.assertGreaterEqual(media.authenticated - before, 15)
 
 
 class IdentityFault(unittest.TestCase):
