@@ -891,9 +891,9 @@ routed in this change: a call to a WhatsApp user is not placed yet.
   networks is never a WhatsApp call: the same INVITE is an ordinary call from anywhere, and a number that no
   flow claims is not answered at all. The deployment's address rules still apply first.
 - **Media.** SDES-SRTP with Opus and telephone events on Meta's leg (`whatsapp`, which also answers a prompt, a
-  menu, voicemail and a queue). A ring of a phone, a browser, a trunk or Teams, a forward, a call out and a
+  menu, voicemail and a queue). A ring of a phone (on this node or another), a browser or Teams, and a
   transfer each have a WhatsApp variant of the profile (`whatsapp_to_phone`, `whatsapp_to_browser`,
-  `whatsapp_to_trunk`, `whatsapp_to_trunk_srtp`, `whatsapp_to_teams`, `whatsapp_voice_bot`): the same far side as
+  `whatsapp_to_trunk` (the plain-RTP hop to a phone on another node), `whatsapp_to_teams`, `whatsapp_voice_bot`): the same far side as
   for any other caller, with Meta's half in SRTP and Opus, so the engine transcodes to the G.711 of a desk
   phone. They are rendered only when WhatsApp is on.
 - **Meta is never sent a re-INVITE or an UPDATE.** The `whatsapp` gateway group is `session_modification:
@@ -901,9 +901,17 @@ routed in this change: a call to a WhatsApp user is not placed yet.
   transfer by a phone re-anchors the media without touching Meta. A transfer keeps the caller a WhatsApp
   caller, so the transfer target is offered the WhatsApp variant of its profile. `whatsapp.sh` fails if the fake
   Meta ever receives either request.
-- **Not enforced yet: no breakout to the PSTN.** A WhatsApp call may be forwarded or transferred out through a
-  trunk, which the terms of the service do not allow. This change does not stop it. That restriction is a later
-  change, so an administrator should not publish a flow that sends a WhatsApp call to a trunk.
+- **No breakout to the PSTN.** The terms of the service do not allow bridging a WhatsApp call to the telephone
+  network, so a WhatsApp call is never given a leg to an outside line. It is refused where a carrier leg is built
+  (`outbound_leg`), which every path to a carrier goes through: the dial-out block and its hunt, a forward or
+  follow-me to a number, a phone's transfer to an outside number, a bot's cold or warm transfer to a number (a
+  bot's REFER to a number is refused too, as it would send the caller's side there), and the hop to the node
+  that owns a trunk (nothing is signed). The origin is the call's, so a transfer that hands the WhatsApp caller
+  to someone else does not change it. The refusal is the same as when no trunk can be reached: the dial-out
+  takes its no-route port and a forward its unavailable port, so a flow can end in a phone or voicemail instead;
+  a phone's transfer is answered `480 Transfer Target Unavailable`, and a bot's is refused
+  (`whatsapp_no_breakout`) with the caller left with the bot. Each refusal is logged with the call. Phones,
+  browsers, Teams users, bots, rings, queues and every other call are unaffected.
 - **Known limits.** `whatsapp.sh` holds the deployment to the shape its fake gives Meta's address, Request-URI
   and offer, and Meta's real INVITE is to be confirmed in a trial. A WhatsApp caller cannot use the pickup and
   transfer feature codes, as a caller that came in over a trunk cannot.

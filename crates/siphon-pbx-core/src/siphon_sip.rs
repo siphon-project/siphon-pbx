@@ -348,10 +348,12 @@ pub const WHATSAPP_PROFILE: &str = "whatsapp";
 pub const WHATSAPP_TO_PHONE_PROFILE: &str = "whatsapp_to_phone";
 /// A call from WhatsApp ringing a browser: Opus and WebRTC toward the browser, SDES-SRTP toward Meta.
 pub const WHATSAPP_TO_BROWSER_PROFILE: &str = "whatsapp_to_browser";
-/// A call from WhatsApp out through a carrier that takes plain RTP. See [`TRUNK_PROFILE`].
+/// A call from WhatsApp on a leg that faces plain RTP and signals the address its media really leaves: the
+/// hop to a phone registered on another node, whose engine faces the phone. See [`TRUNK_PROFILE`].
+///
+/// **Never a carrier**: a call from WhatsApp is not bridged to an outside line (`outbound_leg` refuses it),
+/// so there is no WhatsApp profile for a carrier, plain or SRTP.
 pub const WHATSAPP_TO_TRUNK_PROFILE: &str = "whatsapp_to_trunk";
-/// A call from WhatsApp out through a carrier that takes SDES-SRTP. See [`TRUNK_SRTP_PROFILE`].
-pub const WHATSAPP_TO_TRUNK_SRTP_PROFILE: &str = "whatsapp_to_trunk_srtp";
 /// A call from WhatsApp to a Microsoft Teams user, rendered only when the deployment is both a Teams SBC and
 /// takes WhatsApp calls. See [`TEAMS_PROFILE`].
 pub const WHATSAPP_TO_TEAMS_PROFILE: &str = "whatsapp_to_teams";
@@ -3054,10 +3056,6 @@ fn media_profiles(teams: bool, whatsapp: bool) -> BTreeMap<&'static str, MediaPr
             (
                 WHATSAPP_TO_TRUNK_PROFILE,
                 whatsapp_dial_profile("RTP/AVP", None, false),
-            ),
-            (
-                WHATSAPP_TO_TRUNK_SRTP_PROFILE,
-                whatsapp_dial_profile("RTP/SAVP", None, false),
             ),
         ]);
         for media in BotMedia::ALL {
@@ -6175,12 +6173,11 @@ mod tests {
     }
 
     /// Every profile that faces Meta, with the half that does.
-    const WHATSAPP_FACING: [(&str, &str); 9] = [
+    const WHATSAPP_FACING: [(&str, &str); 8] = [
         (WHATSAPP_PROFILE, "answer"),
         (WHATSAPP_TO_PHONE_PROFILE, "answer"),
         (WHATSAPP_TO_BROWSER_PROFILE, "answer"),
         (WHATSAPP_TO_TRUNK_PROFILE, "answer"),
-        (WHATSAPP_TO_TRUNK_SRTP_PROFILE, "answer"),
         (WHATSAPP_TO_TEAMS_PROFILE, "answer"),
         (WHATSAPP_VOICE_BOT_PROFILE, "answer"),
         (WHATSAPP_VOICE_BOT_BOT_TURNS_PROFILE, "answer"),
@@ -6209,10 +6206,10 @@ mod tests {
         }
         let both = whatsapp_and_teams();
         assert!(!both["media"]["profiles"][WHATSAPP_TO_TEAMS_PROFILE].is_null());
-        // Eight without Teams: the anchor, four dials and three bots.
+        // Seven without Teams: the anchor, three dials and three bots.
         assert_eq!(
             profile_names(&with).len(),
-            profile_names(&without).len() + 8
+            profile_names(&without).len() + 7
         );
         assert_eq!(profile_names(&both).len(), profile_names(&with).len() + 5);
     }
@@ -6290,7 +6287,6 @@ mod tests {
         for name in [
             WHATSAPP_TO_PHONE_PROFILE,
             WHATSAPP_TO_TRUNK_PROFILE,
-            WHATSAPP_TO_TRUNK_SRTP_PROFILE,
             WHATSAPP_TO_TEAMS_PROFILE,
         ] {
             assert_eq!(
@@ -6302,20 +6298,18 @@ mod tests {
     }
 
     #[test]
-    fn a_whatsapp_caller_out_through_a_carrier_offers_the_carrier_what_it_takes_and_no_hint_on_either_half()
+    fn a_whatsapp_caller_toward_another_nodes_engine_offers_plain_rtp_and_no_hint_on_either_half_and_no_carrier_profile_exists()
      {
         let config = rendered_with_whatsapp();
         let profiles = &config["media"]["profiles"];
-        for (name, transport) in [
-            (WHATSAPP_TO_TRUNK_PROFILE, "RTP/AVP"),
-            (WHATSAPP_TO_TRUNK_SRTP_PROFILE, "RTP/SAVP"),
-        ] {
-            let profile = &profiles[name];
-            assert_eq!(text(&profile["offer"]["transport_protocol"]), transport);
-            assert!(profile["offer"]["received_from"].is_null(), "{name}");
-            assert!(profile["answer"]["received_from"].is_null(), "{name}");
-            assert!(profile["answer"]["flags"].is_null(), "{name}: no gate flag");
-        }
+        // A WhatsApp call is never bridged to a carrier, so no carrier profile (SRTP or otherwise) is rendered.
+        assert!(profiles["whatsapp_to_trunk_srtp"].is_null());
+        let (name, transport) = (WHATSAPP_TO_TRUNK_PROFILE, "RTP/AVP");
+        let profile = &profiles[name];
+        assert_eq!(text(&profile["offer"]["transport_protocol"]), transport);
+        assert!(profile["offer"]["received_from"].is_null(), "{name}");
+        assert!(profile["answer"]["received_from"].is_null(), "{name}");
+        assert!(profile["answer"]["flags"].is_null(), "{name}: no gate flag");
     }
 
     #[test]

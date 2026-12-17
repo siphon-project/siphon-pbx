@@ -945,6 +945,9 @@ pub enum CallerOrigin {
     Elsewhere,
 }
 
+/// Why a leg to an outside line is refused for a WhatsApp call, as it is logged and as a refusal names it.
+pub const WHATSAPP_NO_BREAKOUT: &str = "a WhatsApp call may not leave through an outside line";
+
 impl CallerOrigin {
     /// Whether the caller's own leg is a WebRTC browser leg: a registered browser, or a web call. What the
     /// media profile is chosen by, and nothing else: it says nothing of what the caller may do.
@@ -956,6 +959,15 @@ impl CallerOrigin {
     /// nothing else: it says nothing of what the caller may do.
     pub fn is_whatsapp(self) -> bool {
         matches!(self, Self::WhatsApp)
+    }
+
+    /// Whether a call from this caller may be bridged to a line outside the organisation: a carrier
+    /// trunk, an IMS breakout, a number a REFER sends the caller's side to. **False for a WhatsApp
+    /// caller**, whose call Meta's terms keep off the public telephone network. Asked at the one place a
+    /// carrier leg is built (`outbound_leg`) and for a bot's REFER to a number, and it
+    /// follows the call's origin, which a transfer does not change.
+    pub fn may_leave_through_an_outside_line(self) -> bool {
+        !self.is_whatsapp()
     }
 
     /// Whether the caller is one of the organisation's own registered clients, a desk phone or a browser.

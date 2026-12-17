@@ -3822,6 +3822,7 @@ impl Calling<'_> {
             {
                 Ok(Some(route)) => {
                     match outbound_leg(
+                        self.caller_origin,
                         &number_out,
                         route,
                         &caller_id,
@@ -3845,9 +3846,9 @@ impl Calling<'_> {
                         Err(reason) => tracing::warn!(
                             sip_call_id = self.sip_call_id,
                             trunk = trunk.as_str(),
+                            origin = ?self.caller_origin,
                             reason,
-                            "a transfer out's trunk sends its calls out from the node that owns it, \
-                             and that node cannot be reached; skipping it"
+                            "a transfer out cannot be placed through this trunk; skipping it"
                         ),
                     }
                 }
@@ -5587,6 +5588,7 @@ impl Calling<'_> {
                         .await
                     {
                         Ok(Some(route)) => match outbound_leg(
+                            self.caller_origin,
                             &number,
                             route,
                             &caller_id,
@@ -5601,9 +5603,9 @@ impl Calling<'_> {
                             Err(reason) => tracing::warn!(
                                 sip_call_id = self.sip_call_id,
                                 trunk = trunk.as_str(),
+                                origin = ?self.caller_origin,
                                 reason,
-                                "a dial out's trunk sends its calls out from the node that owns it, and \
-                                 that node cannot be reached; skipping it"
+                                "a dial out cannot be placed through this trunk; skipping it"
                             ),
                         },
                         // A trunk a flow still names but storage no longer has is one route gone,
@@ -5890,6 +5892,7 @@ impl Calling<'_> {
                                 let which = route.diversion_headers;
                                 let carrier = hostname_of(&route.next_hop).to_owned();
                                 let mut leg = match outbound_leg(
+                                    self.caller_origin,
                                     &number,
                                     route,
                                     &caller_id,
@@ -5901,9 +5904,9 @@ impl Calling<'_> {
                                         tracing::warn!(
                                             sip_call_id = self.sip_call_id,
                                             trunk = trunk.as_str(),
+                                            origin = ?self.caller_origin,
                                             reason,
-                                            "a divert's trunk sends its calls out from the node that \
-                                             owns it, and that node cannot be reached; skipping it"
+                                            "a divert cannot be placed through this trunk; skipping it"
                                         );
                                         continue;
                                     }
@@ -7622,16 +7625,27 @@ impl Calling<'_> {
                         .await
                     {
                         Ok(Some(route)) => {
-                            if let Ok(built) = outbound_leg(
+                            match outbound_leg(
+                                self.caller_origin,
                                 number,
                                 route,
                                 caller_id,
                                 &self.caller_number,
                                 domain.as_deref(),
                             ) {
-                                self.note_trunk(&built, trunk);
-                                leg = Some(built);
-                                break;
+                                Ok(built) => {
+                                    self.note_trunk(&built, trunk);
+                                    leg = Some(built);
+                                    break;
+                                }
+                                Err(reason) => tracing::warn!(
+                                    sip_call_id = self.sip_call_id,
+                                    trunk = trunk.as_str(),
+                                    origin = ?self.caller_origin,
+                                    reason,
+                                    "a warm transfer's consult cannot be placed through this trunk; \
+                                     skipping it"
+                                ),
                             }
                         }
                         Ok(None) => {}
@@ -8237,6 +8251,17 @@ impl Calling<'_> {
                     0,
                     None,
                 )
+            }
+            (crate::bot_transfer::Authorised::Number(..), _)
+                if !self.caller_origin.may_leave_through_an_outside_line() =>
+            {
+                // Every mode: a cold and a warm transfer would build a carrier leg, which is refused
+                // again where it is built, and a REFER builds none and would still send the caller's side
+                // to an outside number.
+                return refused(
+                    "whatsapp_no_breakout",
+                    crate::control::WHATSAPP_NO_BREAKOUT.to_owned(),
+                );
             }
             (crate::bot_transfer::Authorised::Number(number, presented), mode) => {
                 // Through the organisation's own outbound flow, as a phone dialling it would be: which
@@ -9473,13 +9498,24 @@ fn hostname_of(next_hop: &str) -> &str {
 /// caller-ID decision signed into the hop so the owning node places exactly this leg. Its carrier media is
 /// plain RTP, because what it faces is the other node's engine, which faces the carrier. One that can leave
 /// from no node the carrier would accept it from is no leg at all: `Err` says why, and the caller skips it.
+///
+/// **A WhatsApp call gets no leg to a carrier, ever** ([`CallerOrigin::may_leave_through_an_outside_line`]):
+/// `origin` is the call's own, and the same `Err` makes each caller take the port it takes when no trunk
+/// can be reached.
 pub(crate) fn outbound_leg(
+    origin: CallerOrigin,
     number: &str,
     route: crate::resolve::TrunkRoute,
     caller_id: &CallerId,
     caller_number: &str,
     local_domain: Option<&str>,
 ) -> Result<OutboundLeg, &'static str> {
+    // **The one place a call to an outside line is refused for a WhatsApp caller.** Every carrier leg of
+    // a call is built here (a dial out, a hunt, a forward, a transfer out, a bot's consult, the hop to the
+    // node that owns a trunk), so the origin is asked once, before anything is signed or addressed.
+    if !origin.may_leave_through_an_outside_line() {
+        return Err(crate::control::WHATSAPP_NO_BREAKOUT);
+    }
     let host = host_of(&route.next_hop).to_owned();
     let hostname = hostname_of(&route.next_hop).to_owned();
     let presented = presented_number(caller_id, caller_number, route.presented_number.as_deref())
@@ -9959,6 +9995,7 @@ pub(crate) mod tests {
         // A carrier looks its source up by the From user, and an account name is not a number: one
         // answered "404 No network found for src number" to a From carrying the account.
         let leg = outbound_leg(
+            CallerOrigin::Elsewhere,
             "+15550100",
             carrier_route(),
             &CallerId::Fixed {
@@ -9984,6 +10021,7 @@ pub(crate) mod tests {
     fn a_trunk_with_a_proxy_names_its_domain_in_the_request_uri_and_sends_the_invite_to_the_proxy()
     {
         let leg = outbound_leg(
+            CallerOrigin::Elsewhere,
             "+15550100",
             crate::resolve::TrunkRoute {
                 proxy_hop: Some("sip:sbc.example.com:5060;transport=udp".to_owned()),
@@ -9999,6 +10037,7 @@ pub(crate) mod tests {
         assert_eq!(leg.from.as_deref(), Some("sip:account@carrier.test"));
         // The control: the same route without a proxy goes to the domain.
         let direct = outbound_leg(
+            CallerOrigin::Elsewhere,
             "+15550100",
             carrier_route_keyed_on_the_account(),
             &CallerId::Caller,
@@ -10012,6 +10051,7 @@ pub(crate) mod tests {
     #[test]
     fn a_call_out_presenting_the_caller_names_the_extensions_own_number() {
         let leg = outbound_leg(
+            CallerOrigin::Elsewhere,
             "+15550100",
             carrier_route(),
             &CallerId::Caller,
@@ -10028,6 +10068,7 @@ pub(crate) mod tests {
         // number matches no endpoint there, so the INVITE is challenged however correct the digest is.
         // The number still has to reach the called party, which is what the assertion is for.
         let leg = outbound_leg(
+            CallerOrigin::Elsewhere,
             "+15550100",
             carrier_route_keyed_on_the_account(),
             &CallerId::Fixed {
@@ -10052,6 +10093,7 @@ pub(crate) mod tests {
         // the setting cannot change.
         for route in [carrier_route(), carrier_route_keyed_on_the_account()] {
             let leg = outbound_leg(
+                CallerOrigin::Elsewhere,
                 "+15550100",
                 route,
                 &CallerId::Trunk,
@@ -10075,6 +10117,7 @@ pub(crate) mod tests {
             ..carrier_route_keyed_on_the_account()
         };
         let leg = outbound_leg(
+            CallerOrigin::Elsewhere,
             "+15550100",
             route,
             &CallerId::Fixed {
@@ -10092,6 +10135,7 @@ pub(crate) mod tests {
         // The flow asked for the trunk's own identity, so there is no number of ours to name and the
         // account is all there is. Named at the carrier, which is where that account lives.
         let leg = outbound_leg(
+            CallerOrigin::Elsewhere,
             "+15550100",
             carrier_route(),
             &CallerId::Trunk,
@@ -10111,6 +10155,7 @@ pub(crate) mod tests {
             ..carrier_route()
         };
         let leg = outbound_leg(
+            CallerOrigin::Elsewhere,
             "+15550100",
             with_a_number(),
             &CallerId::Trunk,
@@ -10127,6 +10172,7 @@ pub(crate) mod tests {
         );
         // A carrier keyed on the account still sees the account in From, with the number asserted beside it.
         let keyed = outbound_leg(
+            CallerOrigin::Elsewhere,
             "+15550100",
             crate::resolve::TrunkRoute {
                 proxy_hop: None,
@@ -10145,6 +10191,7 @@ pub(crate) mod tests {
         );
         // The positive control: with none set, the same call presents nothing of ours, as it always did.
         let bare = outbound_leg(
+            CallerOrigin::Elsewhere,
             "+15550100",
             carrier_route(),
             &CallerId::Trunk,
@@ -10155,6 +10202,7 @@ pub(crate) mod tests {
         assert_eq!(bare.p_asserted_identity, None);
         // And the flow's own choices beat the trunk's: a fixed number is shown, withheld shows none.
         let fixed = outbound_leg(
+            CallerOrigin::Elsewhere,
             "+15550100",
             with_a_number(),
             &CallerId::Fixed {
@@ -10169,6 +10217,7 @@ pub(crate) mod tests {
             Some("sip:+15550123@office.test")
         );
         let withheld = outbound_leg(
+            CallerOrigin::Elsewhere,
             "+15550100",
             with_a_number(),
             &CallerId::Withheld,
@@ -10194,6 +10243,7 @@ pub(crate) mod tests {
             ..carrier_route()
         };
         let leg = outbound_leg(
+            CallerOrigin::Elsewhere,
             "+15550100",
             route,
             &CallerId::Trunk,
@@ -10207,6 +10257,7 @@ pub(crate) mod tests {
     #[test]
     fn an_organisation_with_no_sip_domain_names_its_number_at_the_carrier() {
         let leg = outbound_leg(
+            CallerOrigin::Elsewhere,
             "+15550100",
             carrier_route(),
             &CallerId::Fixed {
@@ -10222,6 +10273,7 @@ pub(crate) mod tests {
     #[test]
     fn a_withheld_caller_asks_the_carrier_to_withhold_and_presents_no_number() {
         let leg = outbound_leg(
+            CallerOrigin::Elsewhere,
             "+15550100",
             carrier_route(),
             &CallerId::Withheld,
@@ -22267,6 +22319,307 @@ pub(crate) mod tests {
         );
     }
 
+    // ── a WhatsApp call is never bridged to an outside line ───────────────────────────────────────
+
+    /// A call out whose no-route port rings a phone of the organisation: where a refused carrier leg is
+    /// seen to lead, which a flow that simply hangs up could not show.
+    fn call_out_falling_back_to_a_desk(trunks: &[&str]) -> Flow {
+        flow(
+            vec![
+                node(
+                    "carrier",
+                    Block::DialOut(DialOut {
+                        trunks: trunks.iter().map(|trunk| TrunkId::from(*trunk)).collect(),
+                        every_outbound_trunk: false,
+                        number: NumberForm::AsDialled,
+                        caller_id: CallerId::Trunk,
+                        ring_secs: 20,
+                    }),
+                ),
+                node(
+                    "desk",
+                    Block::RingExtension(siphon_pbx_flow::model::RingExtension {
+                        extension: ExtensionId::from("204"),
+                        timeout_secs: 20,
+                    }),
+                ),
+                node("bye", Block::HangUp),
+            ],
+            vec![
+                edge("inbound", port::NEXT, "carrier"),
+                edge("carrier", port::NO_ANSWER, "bye"),
+                edge("carrier", port::BUSY, "bye"),
+                edge("carrier", port::REJECTED, "bye"),
+                edge("carrier", port::NO_ROUTE, "desk"),
+                edge("desk", port::NO_ANSWER, "bye"),
+                edge("desk", port::BUSY, "bye"),
+                edge("desk", port::UNAVAILABLE, "bye"),
+            ],
+        )
+    }
+
+    /// Whether a call went on to ring the desk its failure port leads to.
+    fn rang_the_desk(finished: &Finished) -> bool {
+        finished
+            .dials
+            .iter()
+            .any(|aors| aors == &["sip:204@office.test".to_owned()])
+    }
+
+    /// The same inbound forwarded to a number, whose unavailable port rings the desk.
+    fn divert_out_falling_back_to_a_desk(trunks: &[&str]) -> Flow {
+        flow(
+            vec![
+                node(
+                    "fwd",
+                    Block::Divert(siphon_pbx_flow::model::Divert {
+                        target: siphon_pbx_flow::model::DivertTarget::Number(
+                            siphon_pbx_flow::model::DivertToNumber {
+                                number: "+15550188".to_owned(),
+                                trunks: trunks.iter().map(|trunk| TrunkId::from(*trunk)).collect(),
+                                send_as: NumberForm::AsDialled,
+                                caller_id: CallerId::Caller,
+                            },
+                        ),
+                        reason: siphon_pbx_flow::model::DivertReason::Unconditional,
+                        ring_secs: 25,
+                    }),
+                ),
+                node(
+                    "desk",
+                    Block::RingExtension(siphon_pbx_flow::model::RingExtension {
+                        extension: ExtensionId::from("204"),
+                        timeout_secs: 20,
+                    }),
+                ),
+                node("bye", Block::HangUp),
+            ],
+            vec![
+                edge("inbound", port::NEXT, "fwd"),
+                edge("fwd", port::NO_ANSWER, "bye"),
+                edge("fwd", port::BUSY, "bye"),
+                edge("fwd", port::UNAVAILABLE, "desk"),
+                edge("desk", port::NO_ANSWER, "bye"),
+                edge("desk", port::BUSY, "bye"),
+                edge("desk", port::UNAVAILABLE, "bye"),
+            ],
+        )
+    }
+
+    async fn run_with_a_ring_nobody_answers(resolver: FakeResolver) -> Finished {
+        run_call_with(
+            resolver,
+            handover(Some(NUMBER)),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await
+    }
+
+    /// **A call out of a WhatsApp call reaches no carrier and takes the no-route port**, where the same
+    /// flow for a carrier's caller places the leg: the pair is the test, so it cannot pass against a
+    /// release that places nothing for anyone.
+    #[tokio::test]
+    async fn a_dial_out_for_a_whatsapp_caller_takes_the_no_route_port_where_a_carriers_caller_dials()
+     {
+        let flow = || call_out_falling_back_to_a_desk(&["carrier"]);
+        let whatsapp = run_with_a_ring_nobody_answers(
+            FakeResolver::new(Lookup::Live(flow())).called_in_over_whatsapp(),
+        )
+        .await;
+        assert!(whatsapp.dials_out.is_empty(), "{:?}", whatsapp.dials_out);
+        assert!(rang_the_desk(&whatsapp), "{:?}", whatsapp.verbs);
+
+        let carrier = run_with_a_ring_nobody_answers(
+            FakeResolver::new(Lookup::Live(flow())).called_in_from_elsewhere(),
+        )
+        .await;
+        assert_eq!(carrier.dials_out.len(), 1, "{:?}", carrier.verbs);
+        assert!(!rang_the_desk(&carrier), "{:?}", carrier.verbs);
+    }
+
+    /// A hunt down several trunks places none of them for a WhatsApp call, and all of them for another.
+    #[tokio::test]
+    async fn a_hunt_down_several_trunks_places_none_of_them_for_a_whatsapp_caller() {
+        let flow = || call_out_falling_back_to_a_desk(&["carrier", "backup"]);
+        let whatsapp = run_with_a_ring_nobody_answers(
+            FakeResolver::new(Lookup::Live(flow())).called_in_over_whatsapp(),
+        )
+        .await;
+        assert!(whatsapp.dials_out.is_empty(), "{:?}", whatsapp.dials_out);
+        assert!(rang_the_desk(&whatsapp));
+
+        let carrier = run_with_a_ring_nobody_answers(
+            FakeResolver::new(Lookup::Live(flow())).called_in_from_elsewhere(),
+        )
+        .await;
+        let [legs] = carrier.dials_out.as_slice() else {
+            panic!("one dial: {:?}", carrier.dials_out);
+        };
+        assert_eq!(legs.len(), 2, "both trunks are hunted: {legs:?}");
+    }
+
+    /// Forwarding or following a call to an outside number is the same refusal, on the divert's
+    /// unavailable port.
+    #[tokio::test]
+    async fn a_forward_to_an_outside_number_is_unavailable_for_a_whatsapp_caller_and_dials_for_another()
+     {
+        let flow = || divert_out_falling_back_to_a_desk(&["carrier"]);
+        let whatsapp = run_with_a_ring_nobody_answers(
+            FakeResolver::new(Lookup::Live(flow())).called_in_over_whatsapp(),
+        )
+        .await;
+        assert!(whatsapp.dials_out.is_empty(), "{:?}", whatsapp.dials_out);
+        assert!(rang_the_desk(&whatsapp), "{:?}", whatsapp.verbs);
+
+        let carrier = run_with_a_ring_nobody_answers(
+            FakeResolver::new(Lookup::Live(flow())).called_in_from_elsewhere(),
+        )
+        .await;
+        assert_eq!(carrier.dials_out.len(), 1, "{:?}", carrier.verbs);
+        assert!(!rang_the_desk(&carrier));
+    }
+
+    /// A phone that answered a WhatsApp call may not hand it to an outside number: the transfer is
+    /// refused out loud (`480`) and no leg is placed. The same transfer of a carrier's call is placed.
+    #[tokio::test]
+    async fn a_phone_may_not_transfer_a_whatsapp_call_to_an_outside_number_but_may_transfer_another()
+     {
+        let transfer = |resolver: FakeResolver| {
+            transferred_by(
+                resolver.placing_calls_out_through(dial_out_flow(CallerId::Trunk)),
+                pressed_transfer_from_the_leg("leg-1", "sip:+15550199@office.test"),
+                Plan::default(),
+            )
+        };
+        let whatsapp =
+            transfer(FakeResolver::new(Lookup::Live(ring_flow())).called_in_over_whatsapp()).await;
+        assert!(
+            transfers_out(&whatsapp).is_empty(),
+            "no leg to a carrier: {:?}",
+            whatsapp.verbs
+        );
+        assert_eq!(
+            declines(&whatsapp),
+            vec![(480, "Transfer Target Unavailable")],
+            "{:?}",
+            whatsapp.verbs
+        );
+
+        let carrier =
+            transfer(FakeResolver::new(Lookup::Live(ring_flow())).called_in_from_elsewhere()).await;
+        let placed = transfers_out(&carrier);
+        assert_eq!(placed.len(), 1, "{:?}", carrier.verbs);
+        assert_eq!(placed[0].1, CallerOrigin::Elsewhere);
+        assert!(declines(&carrier).is_empty(), "{:?}", declines(&carrier));
+    }
+
+    /// **The call's origin decides, not the leg that asked.** The caller's own REFER on a call from WhatsApp
+    /// is the other way the transfer is asked, and is refused as well.
+    #[tokio::test]
+    async fn the_whatsapp_callers_own_refer_to_an_outside_number_is_refused_too() {
+        let finished = transferred_by(
+            FakeResolver::new(Lookup::Live(ring_flow()))
+                .called_in_over_whatsapp()
+                .placing_calls_out_through(dial_out_flow(CallerId::Trunk)),
+            pressed_transfer("sip:+15550199@office.test"),
+            Plan::default(),
+        )
+        .await;
+        assert!(transfers_out(&finished).is_empty(), "{:?}", finished.verbs);
+        assert!(
+            !declines(&finished).is_empty(),
+            "a transfer is answered: {:?}",
+            finished.verbs
+        );
+    }
+
+    /// The transfer destinations of a bot for each way a number can be reached.
+    fn destinations_with_a_number_in_every_mode()
+    -> Option<siphon_pbx_core::transfer_destinations::ForATransfer> {
+        let mut settings = destinations(true);
+        if let Some(settings) = settings.as_mut() {
+            settings.destinations.push(TransferDestination {
+                name: "outside".into(),
+                description: "Somebody outside".to_owned(),
+                target: TransferTarget::Number("+15550199".to_owned()),
+                modes: vec![TransferMode::Cold, TransferMode::Warm, TransferMode::Refer],
+                caller_id: None,
+            });
+        }
+        settings
+    }
+
+    /// A voice bot asking for a transfer to an outside number, in each mode, is refused for a WhatsApp call
+    /// (`whatsapp_no_breakout`, so the bot is told it failed and the caller stays with it) and places
+    /// nothing; the same request for a carrier's call is carried out.
+    #[tokio::test(start_paused = true)]
+    async fn a_bots_transfer_to_an_outside_number_is_refused_for_a_whatsapp_caller_in_every_mode() {
+        for mode in [TransferMode::Cold, TransferMode::Warm, TransferMode::Refer] {
+            let run = |resolver: FakeResolver| {
+                let (after_bot, answer) = bot_transferring(named("outside"), mode);
+                let call = run_call_with(
+                    resolver.placing_calls_out_through(dial_out_flow(CallerId::Trunk)),
+                    handover(Some(NUMBER)),
+                    Plan {
+                        voice_bots: vec![(BOT_ID, BOT)],
+                        after_bot,
+                        transfer_settings: destinations_with_a_number_in_every_mode(),
+                        ring: Some(RingResult::NoAnswer),
+                        ..Plan::default()
+                    },
+                    FakeHistory::default(),
+                );
+                async move { (call.await, answer.await.expect("answered")) }
+            };
+            let (whatsapp, answer) =
+                run(FakeResolver::new(Lookup::Live(conversation_flow())).called_in_over_whatsapp())
+                    .await;
+            assert_eq!(refused_with(answer), "whatsapp_no_breakout", "{mode:?}");
+            assert!(
+                whatsapp.dials_out.is_empty(),
+                "{mode:?}: {:?}",
+                whatsapp.dials_out
+            );
+            assert!(
+                !whatsapp
+                    .verbs
+                    .iter()
+                    .any(|verb| matches!(verb, Verb::Refer(..))),
+                "{mode:?}: nothing is sent to the caller's side: {:?}",
+                whatsapp.verbs
+            );
+            assert!(whatsapp.consult_placements.is_empty(), "{mode:?}");
+            assert_eq!(whatsapp.live_voice_sessions, 0, "{mode:?}");
+
+            let (carrier, answer) = run(
+                FakeResolver::new(Lookup::Live(conversation_flow())).called_in_from_elsewhere()
+            )
+            .await;
+            match answer {
+                TransferAnswer::Refused { code, .. } => {
+                    panic!("{mode:?}: a carrier's call is not refused: {code}")
+                }
+                TransferAnswer::Settled { .. } => {}
+            }
+            match mode {
+                TransferMode::Cold => {
+                    assert_eq!(carrier.dials_out.len(), 1, "{mode:?}: {:?}", carrier.verbs)
+                }
+                TransferMode::Warm => assert_eq!(
+                    carrier.consult_placements.len(),
+                    1,
+                    "{mode:?}: {:?}",
+                    carrier.verbs
+                ),
+                _ => {}
+            }
+        }
+    }
+
     /// An attended transfer is still refused, and told apart from both the carried-out blind one and
     /// from an unentitled party.
     ///
@@ -26776,6 +27129,48 @@ pub(crate) mod tests {
             })
     }
 
+    /// **No hop is signed for a WhatsApp call**, so no other node can be made to place it: the origin is
+    /// refused before the owner is consulted. A carrier's caller through the same route gets its hop.
+    #[test]
+    fn a_trunk_another_node_owns_is_no_way_out_for_a_whatsapp_call() {
+        let route = || crate::resolve::TrunkRoute {
+            proxy_hop: None,
+            leaves_from: owned_by_node_a("trunk-1"),
+            ..carrier_route()
+        };
+        let refused = outbound_leg(
+            CallerOrigin::WhatsApp,
+            "+15550100",
+            route(),
+            &CallerId::Trunk,
+            "201",
+            Some("office.test"),
+        );
+        assert_eq!(refused, Err(crate::control::WHATSAPP_NO_BREAKOUT));
+        // The same for a trunk that leaves from here: the refusal is of the origin, not of the route.
+        assert_eq!(
+            outbound_leg(
+                CallerOrigin::WhatsApp,
+                "+15550100",
+                carrier_route(),
+                &CallerId::Trunk,
+                "201",
+                None,
+            ),
+            Err(crate::control::WHATSAPP_NO_BREAKOUT)
+        );
+        let carrier = outbound_leg(
+            CallerOrigin::Elsewhere,
+            "+15550100",
+            route(),
+            &CallerId::Trunk,
+            "201",
+            Some("office.test"),
+        )
+        .expect("a leg");
+        assert!(hop_of(&carrier).is_some());
+    }
+
     /// A trunk owned by another node gets the same leg a call out from here would, sent to that node with
     /// the number and the caller-ID decision signed into the hop, facing that node's engine with plain RTP.
     /// The same trunk left here is the positive control: no hop, the carrier's own next hop.
@@ -26785,6 +27180,7 @@ pub(crate) mod tests {
             number: "+15550123".to_owned(),
         };
         let here = outbound_leg(
+            CallerOrigin::Elsewhere,
             "+15550100",
             carrier_route(),
             &caller_id,
@@ -26797,6 +27193,7 @@ pub(crate) mod tests {
         assert!(hop_of(&here).is_none());
 
         let relayed = outbound_leg(
+            CallerOrigin::Elsewhere,
             "+15550100",
             crate::resolve::TrunkRoute {
                 proxy_hop: None,
@@ -26846,6 +27243,7 @@ pub(crate) mod tests {
     fn a_trunks_own_number_is_signed_into_the_hop_and_a_trunk_with_none_signs_none() {
         let relayed = |presented_number: Option<&str>| {
             outbound_leg(
+                CallerOrigin::Elsewhere,
                 "+15550100",
                 crate::resolve::TrunkRoute {
                     proxy_hop: None,
@@ -26898,7 +27296,14 @@ pub(crate) mod tests {
             ..carrier_route()
         };
         assert_eq!(
-            outbound_leg("+15550100", route, &CallerId::Trunk, "201", None),
+            outbound_leg(
+                CallerOrigin::Elsewhere,
+                "+15550100",
+                route,
+                &CallerId::Trunk,
+                "201",
+                None
+            ),
             Err("no node owns the trunk now")
         );
     }
@@ -26911,6 +27316,7 @@ pub(crate) mod tests {
     #[test]
     fn an_extension_with_no_caller_id_is_shown_as_the_trunks_account_where_it_has_one() {
         let with_account = outbound_leg(
+            CallerOrigin::Elsewhere,
             "+15550100",
             carrier_route(),
             &CallerId::Trunk,
@@ -26925,6 +27331,7 @@ pub(crate) mod tests {
         assert_eq!(with_account.p_asserted_identity, None);
 
         let by_address = outbound_leg(
+            CallerOrigin::Elsewhere,
             "+15550100",
             crate::resolve::TrunkRoute {
                 proxy_hop: None,
@@ -26959,6 +27366,7 @@ pub(crate) mod tests {
                 (CallerId::Withheld, "201"),
             ] {
                 let direct = outbound_leg(
+                    CallerOrigin::Elsewhere,
                     "+15550100",
                     route.clone(),
                     &caller_id,
@@ -26967,6 +27375,7 @@ pub(crate) mod tests {
                 )
                 .expect("a leg");
                 let relayed = outbound_leg(
+                    CallerOrigin::Elsewhere,
                     "+15550100",
                     crate::resolve::TrunkRoute {
                         proxy_hop: None,
@@ -26984,6 +27393,7 @@ pub(crate) mod tests {
                     panic!("a trunk hop");
                 };
                 let at_the_owner = outbound_leg(
+                    CallerOrigin::Elsewhere,
                     &call.number,
                     route.clone(),
                     &caller_id_of(&call),

@@ -206,6 +206,8 @@ async fn call_out(
     // The caller's own number is not needed: the calling node settled the presented number already, and
     // signed it.
     let mut leg = match crate::actor::outbound_leg(
+        // Placed for another node's call, which refused a WhatsApp one before it signed this hop.
+        CallerOrigin::Elsewhere,
         &call.number,
         route,
         &caller_id,

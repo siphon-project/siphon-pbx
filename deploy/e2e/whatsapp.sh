@@ -25,6 +25,13 @@
 #   e  the same INVITE to the bound number from an address outside Meta's networks   not a WhatsApp call: the
 #                                   resolver's WhatsApp log line is written for (a) and not for this one, so the
 #                                   networks are what decide, with (a) as the positive control
+#   f  a bound number whose flow dials an outside number through a trunk   the carrier (carrier_recorder.py,
+#                                   in the stack's namespace) receives NO INVITE, the dial-out takes its
+#                                   no-route port and the flow's fallback rings a phone, which hears the
+#                                   call (not dropped, not hung up), and the refusal is logged with the call
+#   g  the identical flow, number and INVITE from a configured inbound trunk instead of from Meta   the
+#                                   carrier receives exactly one INVITE: the positive control for (f), so
+#                                   (f) is the origin deciding and not a trunk that cannot be reached
 #
 # It runs the stack for real, so it runs in CI; locally it needs Docker with Compose 2.24 or newer, curl, jq
 # and openssl. Everything the stack publishes goes to loopback. SIPHON_PBX_E2E_PROJECT names the compose
@@ -32,7 +39,8 @@
 #
 # What it does NOT prove, and cannot: that Meta's own INVITE has this shape (its Request-URI, the number's
 # form, its offer), or that Meta accepts this certificate. Those are for a trial against Meta. And a call
-# transferred or forwarded to the PSTN is not refused for a WhatsApp caller yet (a later change).
+# transferred (blind, by a phone) or by a bot to the PSTN is refused for a WhatsApp caller too, but only the
+# dial-out path is proven here: the other paths are proven against the control plane's own test harness.
 
 set -euo pipefail
 
@@ -75,6 +83,8 @@ https_port=""
 business_number=+442079460120
 unbound_number=+442079460121
 transfer_target=203
+breakout_number=+442079460122
+carrier_port=5090
 sip_domain=sip.office.test
 
 work="$(mktemp -d)"
@@ -187,6 +197,28 @@ line_to() { jq -cn --arg number "$1" --arg extension "$2" '{
     {from: "ring", port: "no_answer", to: "bye"},
     {from: "ring", port: "busy", to: "bye"},
     {from: "ring", port: "unavailable", to: "bye"}
+  ]}'; }
+
+# line_through_a_trunk <number> <trunk> <fallback extension>: a flow that dials the number it was called on out
+# through the trunk, and rings the extension when no trunk can be reached.
+line_through_a_trunk() { jq -cn --arg number "$1" --arg trunk "$2" --arg extension "$3" '{
+  name: ("Outside line " + $number),
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: [$number]}},
+    {id: "carrier", position: {x: 200, y: 0}, block: {type: "dial_out", trunks: [$trunk],
+      number: {form: "as_dialled"}, caller_id: {from: "trunk"}, ring_secs: 20}},
+    {id: "fallback", position: {x: 400, y: 0}, block: {type: "ring_extension", extension: $extension, timeout_secs: 15}},
+    {id: "bye", position: {x: 600, y: 0}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "carrier"},
+    {from: "carrier", port: "no_answer", to: "bye"},
+    {from: "carrier", port: "busy", to: "bye"},
+    {from: "carrier", port: "rejected", to: "bye"},
+    {from: "carrier", port: "no_route", to: "fallback"},
+    {from: "fallback", port: "no_answer", to: "bye"},
+    {from: "fallback", port: "busy", to: "bye"},
+    {from: "fallback", port: "unavailable", to: "bye"}
   ]}'; }
 
 call_record() {
@@ -464,5 +496,58 @@ jq -e --arg address "$stranger_address" '.handshake == "verified" and .source ==
   fail "a call from outside Meta's networks was resolved as a WhatsApp call"
 printf '   (the stranger ended with %s; no WhatsApp resolution, where (a) from %s made exactly one)\n' \
   "$(result e '{final, ended}')" "$(result a .source)"
+
+# ── f ──────────────────────────────────────────────────────────────────────────────────────────────────────
+
+step "f: a WhatsApp call's flow dials an outside number through a trunk: the carrier is sent nothing, the fallback rings"
+carrier_log="$work/out/carrier.log"
+: >"$carrier_log"
+carrier_container="$(in_namespace --detach "$python_image" python /e2e/carrier_recorder.py \
+  --port "$carrier_port" --log /out/carrier.log)"
+helpers="$helpers $carrier_container"
+wait_logged "$carrier_container" '^LISTENING' "the recording carrier did not start"
+outside_trunk="$(api_call POST /trunks "$(jq -cn --arg host "$netns_address" --argjson port "$carrier_port" '{
+  name: "Recording carrier", direction: "outbound", host: $host, port: $port, transport: "udp",
+  authentication: "ip", source_networks: [$host]}')" | jq -r .id)"
+[ -n "$outside_trunk" ] && [ "$outside_trunk" != null ] || fail "the recording carrier's trunk was not created"
+outside_flow="$(publish_flow "$(line_through_a_trunk "$breakout_number" "$outside_trunk" 203)")"
+api_call PUT "/whatsapp/numbers/$(uri_encoded "$breakout_number")" | jq -e --arg number "$breakout_number" \
+  '.number == $number' >/dev/null || fail "the second number was not bound"
+phone 203 "$password_203" 25
+phone_f="$phone_container"
+meta_call f "$breakout_number" 6
+phone_json="$(phone_summary "$phone_f")"
+[ "$(result f .final)" = 200 ] ||
+  fail "the call was not answered by the fallback the no-route port leads to: $(result f '{statuses, final, ended}')"
+jq -e '.authenticated > 20 and .sent > 20' <<<"$phone_json" >/dev/null ||
+  fail "the fallback phone did not carry the call both ways: $phone_json"
+[ "$(grep -c '^INVITE' "$carrier_log" || true)" = 0 ] ||
+  fail "a WhatsApp call reached a carrier: $(cat "$carrier_log")"
+compose logs --no-color --no-log-prefix siphon-pbx 2>&1 | grep -q 'a WhatsApp call may not leave through an outside line' ||
+  fail "siphon-pbx did not log the refusal of the breakout"
+api_call GET /calls | jq -e --arg flow "$outside_flow" 'map(select(.flow_id == $flow and .outcome.outcome == "answered"
+  and .outcome.by == "203")) | length >= 1' >/dev/null || fail "no answered call by 203 on the outside-line flow: $(api_call GET /calls)"
+printf '   (the carrier log is empty; the fallback phone heard %s authenticated packets)\n' "$(jq .authenticated <<<"$phone_json")"
+
+# ── g ──────────────────────────────────────────────────────────────────────────────────────────────────────
+
+step "g: the same INVITE from a configured inbound trunk instead of Meta does reach the carrier, once"
+api_call POST /trunks "$(jq -cn --arg host "$stranger_address" --argjson port "$carrier_port" '{
+  name: "Inbound carrier", direction: "inbound", host: $host, port: $port, transport: "udp",
+  authentication: "ip", source_networks: [$host]}')" | jq -e '.id' >/dev/null || fail "the inbound trunk was not created"
+docker run --rm --network "$stack_network" --ip "$stranger_address" --volume "$here:/e2e:ro" \
+  --volume "$work/out:/out" --volume "$root:/fake/root.crt:ro" --label "com.docker.compose.project=$project" \
+  --label com.docker.compose.service=whatsapp-fake "$python_image" \
+  python /e2e/whatsapp_fake.py --target "$caddy_address:5061" --sni "$sip_domain" --ca /fake/root.crt \
+  --number "$breakout_number" --call-id "wa-g-$(date +%s)@fake.invalid" --talk 2 --wait 30 --result /out/g.json \
+  >"$work/fake-g.log" 2>&1 || { tail -n 20 "$work/fake-g.log" >&2; fail "the trunk caller's call did not run"; }
+reached="0"
+for _ in $(seq 20); do
+  reached="$(grep -c '^INVITE' "$carrier_log" || true)"
+  [ "$reached" -ge 1 ] && break
+  sleep 1
+done
+[ "$reached" = 1 ] || fail "the carrier received $reached INVITEs from the trunk caller, not one: $(cat "$carrier_log")"
+printf '   (the carrier received: %s)\n' "$(grep '^INVITE' "$carrier_log")"
 
 step "all WhatsApp steps passed"

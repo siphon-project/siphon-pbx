@@ -20,7 +20,15 @@ All notable changes to siphon-pbx are documented here. The format follows
   variant of every media profile for what rings, forwards or transfers it. Meta receives no re-INVITE or UPDATE
   for a hold, resume or blind transfer. A number nobody binds is `404`, and a source outside the networks is never a
   WhatsApp call. An owned number that takes WhatsApp calls cannot be removed until it is unbound. Calls toward a
-  WhatsApp user are not placed yet, and a WhatsApp call is not yet refused a breakout to the PSTN.
+  WhatsApp user are not placed yet.
+- **A WhatsApp call never leaves through an outside line.** Meta's terms do not allow bridging a WhatsApp call to
+  the telephone network, so no leg to a carrier is built for one: a call out, a hunt, a forward, a phone's transfer to
+  an outside number, a bot's cold, warm or REFER transfer to a number, and the hop to another node's trunk. The
+  step takes the port it takes when no trunk can be reached (no route, unavailable), so the flow carries on, to a
+  phone or voicemail; a phone's transfer is answered `480` and a bot's is refused (`whatsapp_no_breakout`), the
+  caller staying where they are. Phones, browsers, Teams users, bots, rings and queues are unaffected, and so is
+  every call that did not come from WhatsApp. The carrier profile pair for WhatsApp callers is gone
+  (`whatsapp_to_trunk_srtp`).
 - **ICE servers for a provisioned extension.** `POST /operator/organisations/{organisation}/extensions/{number}/ice-servers`
   (operator token scope `extensions:credentials`) answers the same `{"ice_servers": [...]}` as the signed-in user's
   route, with a short-lived TURN credential tagged with the extension and `turns:` URIs on the organisation's own

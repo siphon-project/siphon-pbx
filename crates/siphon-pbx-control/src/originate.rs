@@ -856,6 +856,8 @@ impl Run<'_> {
                 .await
             {
                 Ok(Some(route)) => match crate::actor::outbound_leg(
+                    // An extension's phone is answered first and the number dialled beside it: no WhatsApp party.
+                    CallerOrigin::RegisteredPhone,
                     &number,
                     route,
                     &caller_id,

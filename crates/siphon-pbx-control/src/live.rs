@@ -377,6 +377,9 @@ impl CallControl for LiveCall {
         when_answered: WhenAnswered,
     ) -> VerbFuture<'_> {
         Box::pin(async move {
+            // Legs built by [`crate::actor::outbound_leg`] are never a WhatsApp caller's, so this is the
+            // adapter refusing what no caller of it can send, rather than choosing media for it.
+            refuse_a_breakout(caller, &legs)?;
             let mut arguments = outbound_arguments(
                 &legs,
                 caller,
@@ -470,6 +473,7 @@ impl CallControl for LiveCall {
 
     fn accept_refer_out(&self, leg: OutboundLeg, survivor: CallerOrigin) -> VerbFuture<'_> {
         Box::pin(async move {
+            refuse_a_breakout(survivor, std::slice::from_ref(&leg))?;
             let profile = outbound_profile(survivor, leg.carrier_media, self.teams.get().is_some());
             self.call
                 .accept_refer_dialling(
@@ -2052,7 +2056,7 @@ fn outbound_profile(
     use siphon_pbx_core::siphon_sip::{
         BROWSER_TO_TRUNK_PROFILE, BROWSER_TO_TRUNK_SRTP_PROFILE, PHONE_TO_TRUNK_PROFILE,
         PHONE_TO_TRUNK_SRTP_PROFILE, TEAMS_PROFILE, TEAMS_TO_TRUNK_PROFILE, TRUNK_PROFILE,
-        TRUNK_SRTP_PROFILE, WHATSAPP_TO_TRUNK_PROFILE, WHATSAPP_TO_TRUNK_SRTP_PROFILE,
+        TRUNK_SRTP_PROFILE, WHATSAPP_TO_TRUNK_PROFILE,
     };
     match (teams_caller, caller, carrier) {
         (true, _, trunks::CarrierMedia::Plain) => TEAMS_TO_TRUNK_PROFILE,
@@ -2073,10 +2077,9 @@ fn outbound_profile(
             CallerOrigin::RegisteredBrowser | CallerOrigin::WebCall,
             trunks::CarrierMedia::Srtp,
         ) => BROWSER_TO_TRUNK_SRTP_PROFILE,
-        (false, CallerOrigin::WhatsApp, trunks::CarrierMedia::Plain) => WHATSAPP_TO_TRUNK_PROFILE,
-        (false, CallerOrigin::WhatsApp, trunks::CarrierMedia::Srtp) => {
-            WHATSAPP_TO_TRUNK_SRTP_PROFILE
-        }
+        // Only the hop to a phone on another node reaches here for a WhatsApp caller, which faces plain
+        // RTP; a leg to a carrier is refused before any profile is chosen ([`refuse_a_breakout`]).
+        (false, CallerOrigin::WhatsApp, _) => WHATSAPP_TO_TRUNK_PROFILE,
         (false, CallerOrigin::Elsewhere, trunks::CarrierMedia::Plain) => TRUNK_PROFILE,
         (false, CallerOrigin::Elsewhere, trunks::CarrierMedia::Srtp) => TRUNK_SRTP_PROFILE,
     }
@@ -2115,6 +2118,23 @@ fn carrier_media_of(legs: &[OutboundLeg]) -> trunks::CarrierMedia {
         );
     }
     first.carrier_media
+}
+
+/// A WhatsApp caller's call is not placed to a carrier, whatever built the legs. The relay legs of a hunt
+/// that leaves from another node are carrier calls as well, so they are no exception.
+fn refuse_a_breakout(caller: CallerOrigin, legs: &[OutboundLeg]) -> Result<(), VerbError> {
+    if caller.may_leave_through_an_outside_line() || legs.is_empty() {
+        return Ok(());
+    }
+    tracing::error!(
+        legs = legs.len(),
+        "{}; refusing the dial rather than choosing media for it",
+        crate::control::WHATSAPP_NO_BREAKOUT
+    );
+    Err(VerbError::Refused {
+        code: "whatsapp_no_breakout".to_owned(),
+        message: crate::control::WHATSAPP_NO_BREAKOUT.to_owned(),
+    })
 }
 
 fn outbound_arguments(
@@ -5169,7 +5189,7 @@ mod tests {
     fn a_whatsapp_caller_is_answered_rung_transferred_and_dialled_out_under_profiles_of_its_own() {
         use siphon_pbx_core::siphon_sip::{
             WHATSAPP_PROFILE, WHATSAPP_TO_BROWSER_PROFILE, WHATSAPP_TO_PHONE_PROFILE,
-            WHATSAPP_TO_TEAMS_PROFILE, WHATSAPP_TO_TRUNK_PROFILE, WHATSAPP_TO_TRUNK_SRTP_PROFILE,
+            WHATSAPP_TO_TEAMS_PROFILE, WHATSAPP_TO_TRUNK_PROFILE,
             WHATSAPP_VOICE_BOT_BOT_TURNS_PROFILE, WHATSAPP_VOICE_BOT_PROFILE,
             WHATSAPP_VOICE_BOT_RAW_PROFILE,
         };
@@ -5225,10 +5245,6 @@ mod tests {
             outbound_profile(whatsapp, trunks::CarrierMedia::Plain, false),
             WHATSAPP_TO_TRUNK_PROFILE
         );
-        assert_eq!(
-            outbound_profile(whatsapp, trunks::CarrierMedia::Srtp, false),
-            WHATSAPP_TO_TRUNK_SRTP_PROFILE
-        );
         // The positive control: the same sites for anybody else do not name one of these.
         for other in [
             CallerOrigin::Elsewhere,
@@ -5245,6 +5261,33 @@ mod tests {
             ] {
                 assert!(!name.starts_with("whatsapp"), "{other:?} named {name}");
             }
+        }
+    }
+
+    #[test]
+    fn the_adapter_refuses_to_dial_a_carrier_for_a_whatsapp_caller_and_not_for_anyone_else() {
+        let leg = OutboundLeg {
+            uri: "sip:+15550100@carrier.test".to_owned(),
+            from: None,
+            p_asserted_identity: None,
+            headers: Vec::new(),
+            carrier_media: trunks::CarrierMedia::Plain,
+            next_hop: "sip:carrier.test:5060".to_owned(),
+            relay: None,
+        };
+        let legs = [leg];
+        assert!(matches!(
+            refuse_a_breakout(CallerOrigin::WhatsApp, &legs),
+            Err(VerbError::Refused { ref code, .. }) if code == "whatsapp_no_breakout"
+        ));
+        // The positive control: every other origin is let through to the carrier.
+        for other in [
+            CallerOrigin::Elsewhere,
+            CallerOrigin::RegisteredPhone,
+            CallerOrigin::RegisteredBrowser,
+            CallerOrigin::WebCall,
+        ] {
+            assert!(refuse_a_breakout(other, &legs).is_ok(), "{other:?}");
         }
     }
 
@@ -5281,9 +5324,12 @@ mod tests {
         for media in BotMedia::ALL {
             named.push(bot_profile(whatsapp, media));
         }
-        for carrier in [trunks::CarrierMedia::Plain, trunks::CarrierMedia::Srtp] {
-            named.push(outbound_profile(whatsapp, carrier, false));
-        }
+        // The hop to a phone on another node, the one place a WhatsApp caller meets this function.
+        named.push(outbound_profile(
+            whatsapp,
+            trunks::CarrierMedia::Plain,
+            false,
+        ));
         for when in [
             WhenAnswered::ConnectTheWaitingCaller,
             WhenAnswered::BridgeOntoTheCallersAnchor,
