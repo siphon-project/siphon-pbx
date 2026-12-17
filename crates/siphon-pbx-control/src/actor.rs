@@ -26077,9 +26077,15 @@ pub(crate) mod tests {
 
     /// A ring hop whose address-of-record belongs to `tenant`, or to no organisation this node can name.
     fn a_hop_for(tenant: Option<TenantId>) -> FakeResolver {
+        a_hop_registered_as(tenant, false)
+    }
+
+    /// As [`a_hop_for`], for an address-of-record whose live contacts here are all browsers' or not.
+    fn a_hop_registered_as(tenant: Option<TenantId>, browser_only: bool) -> FakeResolver {
         let mut resolver = FakeResolver::new(Lookup::Live(ring_flow()));
         resolver.hop = Some(crate::resolve::HopVerdict::Ring {
             aor: HOP_AOR.to_owned(),
+            browser_only,
             tenant,
             from: siphon_pbx_core::instances::NodeId::parse("node-a").expect("node"),
             contact_host: Some("198.51.100.2".to_owned()),
@@ -26225,6 +26231,42 @@ pub(crate) mod tests {
         assert_eq!(
             finished.hop_legs[0].1[0].extension_number.as_deref(),
             Some("202")
+        );
+    }
+
+    /// The ring a hop starts reads what is registered here as a ring this node starts for its own call does:
+    /// an address-of-record held by browsers alone is rung as a browser, so the dial names the media a
+    /// browser takes. The control is the same hop for an address-of-record that is not browser-only, which
+    /// is still rung as a phone: without it the assertion could pass for any hop.
+    #[tokio::test]
+    async fn a_hop_for_a_browsers_address_rings_it_as_a_browser_and_a_phones_as_a_phone() {
+        let dialled = |browser_only| async move {
+            let finished = run_call_with(
+                a_hop_registered_as(Some(TenantId::new(ORGANISATION)), browser_only),
+                hop_handover(),
+                Plan {
+                    ring: Some(RingResult::Answered),
+                    ..Plan::default()
+                },
+                FakeHistory::default(),
+            )
+            .await;
+            finished
+                .verbs
+                .iter()
+                .filter_map(|verb| match verb {
+                    Verb::Dial(targets, ..) => Some(targets.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            dialled(true).await,
+            vec![vec![RingTarget::Browser(HOP_AOR.to_owned())]]
+        );
+        assert_eq!(
+            dialled(false).await,
+            vec![vec![RingTarget::Aor(HOP_AOR.to_owned())]]
         );
     }
 

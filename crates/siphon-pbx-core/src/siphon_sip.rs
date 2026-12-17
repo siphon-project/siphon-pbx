@@ -2088,6 +2088,12 @@ struct MediaProfile {
 /// offered, and an SDES-SRTP phone keeps SRTP instead of being downgraded to plaintext RTP.
 #[derive(Serialize)]
 struct NgFlags {
+    /// `auto` makes the half WebRTC toward a contact that registered over WebSocket and leaves it as
+    /// written toward every other, which is how one ring reaches a browser and a desk phone of the same
+    /// address-of-record with one profile (siphon-sip's `webrtc: auto`). `None` is a half that is always
+    /// as written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    webrtc: Option<&'static str>,
     ice: &'static str,
     /// `None` leaves the role to the media engine, which is what a browser leg wants: the engine takes
     /// `active` when it answers a browser's `actpass` (RFC 5763 §5) and offers `actpass` itself.
@@ -2247,6 +2253,7 @@ impl NgFlags {
     /// the type cannot arrive switched on where nobody asked for it — which for a canceller or a
     /// detector would change what every existing leg sounds like.
     const QUIET: Self = Self {
+        webrtc: None,
         ice: "remove",
         dtls: Some("off"),
         replace: Vec::new(),
@@ -2355,6 +2362,18 @@ fn voice_bot_media_profile(media: BotMedia, caller_source_hint: bool) -> MediaPr
             answer: flags(caller_source_hint),
         },
     }
+}
+
+/// `profile` with its `offer` half, the one that faces each contact an address-of-record is rung at,
+/// marked `webrtc: auto`: a contact that registered over WebSocket is offered the WebRTC form of the half,
+/// every other contact the half as written.
+///
+/// A ring dials an address-of-record under one profile, and the registrar may hold a browser and a desk
+/// phone under it. Without this a browser beside a phone, or a browser rung by another node's hop (which
+/// cannot say what it is), was offered the desk phone's SDES-SRTP and refused it.
+fn contacts_resolved_per_transport(mut profile: MediaProfile) -> MediaProfile {
+    profile.offer.webrtc = Some("auto");
+    profile
 }
 
 /// A call dialled toward `transport`, anchored at siphon-rtp so the relay owns the addresses and the
@@ -2815,12 +2834,12 @@ fn media_profiles(teams: bool) -> BTreeMap<&'static str, MediaProfile> {
         ),
         (
             PHONE_PROFILE,
-            bridged_profile(
+            contacts_resolved_per_transport(bridged_profile(
                 "RTP/SAVP",
                 Some(PHONE_GATE),
                 PHONE_RECEIVED_FROM,
                 PHONE_RECEIVED_FROM,
-            ),
+            )),
         ),
         // A browser on one leg: the other leg keeps the plain profile its own party needs. All of them are
         // rendered always, for the reason the bot profiles are (below): siphon-sip does not reload a
@@ -2828,7 +2847,11 @@ fn media_profiles(teams: bool) -> BTreeMap<&'static str, MediaProfile> {
         (BROWSER_ANCHOR_PROFILE, browser_anchor_profile()),
         (
             BROWSER_TO_PHONE_PROFILE,
-            browser_dial_profile("RTP/SAVP", Some(PHONE_GATE), PHONE_RECEIVED_FROM),
+            contacts_resolved_per_transport(browser_dial_profile(
+                "RTP/SAVP",
+                Some(PHONE_GATE),
+                PHONE_RECEIVED_FROM,
+            )),
         ),
         (
             BROWSER_TO_TRUNK_PROFILE,
@@ -7020,6 +7043,46 @@ mod tests {
                 assert!(
                     profiles[name]["answer"]["codec"]["transcode"].is_null(),
                     "{name}"
+                );
+            }
+        }
+    }
+
+    /// A ring of one address-of-record reaches a browser and a desk phone under one profile, so the half
+    /// that faces the contacts is resolved per contact by siphon-sip. Only the two profiles a phone-or-
+    /// browser ring is dialled with carry it, and only on that half: the half that faces the caller stays
+    /// as written, and every other profile (a trunk's, which has no contact to resolve) carries none.
+    #[test]
+    fn only_the_phone_rings_resolve_their_contacts_per_transport_and_only_toward_the_contacts() {
+        let config = rendered();
+        let profiles = &config["media"]["profiles"];
+        let resolved = [PHONE_PROFILE, BROWSER_TO_PHONE_PROFILE];
+        for name in resolved {
+            assert_eq!(
+                text(&profiles[name]["offer"]["webrtc"]),
+                "auto",
+                "{name}: the half toward each contact"
+            );
+            assert!(
+                profiles[name]["answer"]["webrtc"].is_null(),
+                "{name}: the half toward the caller is as written"
+            );
+        }
+        // The plain halves are untouched, which is what a desk phone is offered.
+        assert_eq!(
+            text(&profiles[PHONE_PROFILE]["offer"]["transport_protocol"]),
+            "RTP/SAVP"
+        );
+        // The control: nothing else is resolved, or the assertion above would hold for every profile.
+        let profile_names = profiles.as_object().expect("profiles").keys();
+        for name in profile_names {
+            if resolved.contains(&name.as_str()) {
+                continue;
+            }
+            for half in ["offer", "answer"] {
+                assert!(
+                    profiles[name.as_str()][half]["webrtc"].is_null(),
+                    "{name} {half}"
                 );
             }
         }

@@ -384,6 +384,31 @@ pub async fn bindings_by_node(
         .collect())
 }
 
+/// Whether **every** live binding `node` holds under `aor` is a browser's, the same question
+/// [`bindings_by_node`] answers for each address-of-record it lists, asked for one the caller already
+/// has: the address-of-record a hop names. `false` when nothing is registered under it, which leaves the
+/// ring to find that out as a ring does.
+pub async fn browser_only_here(database: &Database, node: &str, aor: &str) -> Result<bool> {
+    let connection = database.get().await?;
+    let allowed = registration_allowed("registrations");
+    let row = connection
+        .query_opt(
+            &format!(
+                "SELECT bool_and(registrations.contact {browser}
+                                 OR coalesce(registrations.source, '') {browser})
+                 FROM extension_registrations AS registrations
+                 WHERE registrations.node_id = $1 AND registrations.aor = $2
+                   AND registrations.expires_at > now() AND {allowed}",
+                browser = BROWSER_URI_SQL
+            ),
+            &[&node, &aor],
+        )
+        .await?;
+    Ok(row
+        .and_then(|row| row.get::<_, Option<bool>>(0))
+        .unwrap_or(false))
+}
+
 /// Which extension holds the connection a request arrived on, from the source the registrar recorded
 /// for its binding (`sip:<ip>:<port>;transport=<proto>`), on any live node.
 ///

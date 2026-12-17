@@ -282,6 +282,10 @@ pub enum HopVerdict {
     /// A live member asked this node to ring the phones registered here at `aor`.
     Ring {
         aor: String,
+        /// Whether every live contact registered here under `aor` is a browser's, read here as a ring this
+        /// node starts reads it ([`siphon_pbx_core::registrations::NodeBinding::browser_only`]): the hop
+        /// names an address-of-record and nothing about what is registered under it.
+        browser_only: bool,
         /// The organisation whose SIP domain the address-of-record is in, read here: the hop header does not
         /// carry it, and a header with another field would be refused by a node of an older release during a
         /// rolling upgrade. `None` when no organisation has that domain; the phone is rung all the same, and
@@ -2182,11 +2186,10 @@ impl FlowResolver for DatabaseResolver {
                     if binding.node == self.cluster.node.as_str() {
                         // Every contact a browser's: the ring offers it what a browser takes. Any other
                         // mix is rung as a phone, and `RingTarget::Browser` says why.
-                        Some(if binding.browser_only {
-                            RingTarget::Browser(binding.aor)
-                        } else {
-                            RingTarget::Aor(binding.aor)
-                        })
+                        Some(RingTarget::registered_here(
+                            binding.aor,
+                            binding.browser_only,
+                        ))
                     } else {
                         self.cluster.node_target(
                             &binding.aor,
@@ -2219,6 +2222,12 @@ impl FlowResolver for DatabaseResolver {
             match hop.kind {
                 siphon_pbx_core::cluster_hop::HopKind::Extension { aor } => Ok(HopVerdict::Ring {
                     tenant: self.tenant_of_address(&aor).await?,
+                    browser_only: registrations::browser_only_here(
+                        &self.database,
+                        self.cluster.node.as_str(),
+                        &aor,
+                    )
+                    .await?,
                     aor,
                     from: hop.from,
                     contact_host: self.cluster.address.map(|address| address.to_string()),

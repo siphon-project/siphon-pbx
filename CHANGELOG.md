@@ -40,6 +40,14 @@ All notable changes to siphon-pbx are documented here. The format follows
   organisation's context. The label now travels with the call, so each of those briefs has it at the top level and
   each announcement request has `external_ref` beside `call_id`. A call that was not placed with a label has none,
   as before.
+- **A browser extension rings when the call comes from another node.** A call on one node that rang a browser
+  registered on a second node offered the browser a desk phone's SDES-SRTP (no DTLS fingerprint, no ICE), which
+  the browser refuses with 488. The node serving the ring now reads what is registered under the address as a ring
+  it starts itself does, through one shared function, so a browser gets the browser form and a desk phone or a TLS
+  phone keeps its own. The phone profiles now also resolve each contact by its transport (siphon-sip
+  `webrtc: auto`), so an extension with a browser and a desk phone rung together gives each its own form, on the
+  same node as well as through another. Changing the rendered profiles restarts siphon-sip once on upgrade.
+
 - **A trunk saved on one node applies on every node at once.** The node that saved it already told its own
   siphon-sip straight away, but every other node's siphon-sip read the change only at that node's next heartbeat,
   up to about ten seconds later; in that window a call there could not use the trunk's credential (a challenge to

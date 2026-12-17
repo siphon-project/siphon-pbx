@@ -74,13 +74,14 @@ pub async fn serve(
         }
         verdict = services.resolver.classify_hop(header, source, services.clock.now()) => verdict,
     };
-    let (aor, tenant, from, contact_host) = match verdict {
+    let (aor, browser_only, tenant, from, contact_host) = match verdict {
         Ok(HopVerdict::Ring {
             aor,
+            browser_only,
             tenant,
             from,
             contact_host,
-        }) => (aor, tenant, from, contact_host),
+        }) => (aor, browser_only, tenant, from, contact_host),
         Ok(HopVerdict::CallOut(placing)) => {
             return call_out(*placing, handover, control, mailbox, services).await;
         }
@@ -129,8 +130,9 @@ pub async fn serve(
         display: handover.call.caller_name.clone(),
     });
     // The one target the hop's signature covers. Never a binding found any other way: that is what keeps a
-    // hop from being forwarded on.
-    let targets = vec![RingTarget::Aor(aor.clone())];
+    // hop from being forwarded on. Only how it is offered media is read from what is registered here, as a
+    // ring this node starts reads it, so a browser is not offered a desk phone's SDES-SRTP.
+    let targets = vec![RingTarget::registered_here(aor.clone(), browser_only)];
     match control
         .dial(
             targets,

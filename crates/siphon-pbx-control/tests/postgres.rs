@@ -1356,6 +1356,20 @@ async fn an_extension_reached_only_by_browsers_is_rung_as_one_and_a_mixed_one_as
             .expect("targets"),
         vec![RingTarget::Aor("sip:204@office.test".to_owned())]
     );
+    // What a hop served here reads for the address it names is the same answer, so a browser rung for
+    // another node's call is offered what a browser takes and a mixed or phone-only address is not.
+    let here = node.as_str();
+    let hop_reads = |aor: &'static str| async move {
+        registrations::browser_only_here(database, here, aor)
+            .await
+            .expect("read")
+    };
+    assert!(hop_reads("sip:203@office.test").await);
+    assert!(!hop_reads("sip:204@office.test").await, "browser and phone");
+    assert!(
+        !hop_reads("sip:299@office.test").await,
+        "nothing registered"
+    );
     test.finish().await.expect("cleanup");
 }
 
@@ -5681,6 +5695,7 @@ async fn a_phone_on_another_node_is_rung_with_a_hop_that_node_accepts_only_from_
             .expect("verdict"),
         HopVerdict::Ring {
             aor: "sip:202@office.test:5061".to_owned(),
+            browser_only: false,
             tenant: Some(tenant.clone()),
             from: node_a.clone(),
             contact_host: Some("198.51.100.3".to_owned()),
@@ -5701,6 +5716,7 @@ async fn a_phone_on_another_node_is_rung_with_a_hop_that_node_accepts_only_from_
             .expect("verdict"),
         HopVerdict::Ring {
             aor: "sip:202@elsewhere.test".to_owned(),
+            browser_only: false,
             tenant: None,
             from: node_a.clone(),
             contact_host: Some("198.51.100.3".to_owned()),

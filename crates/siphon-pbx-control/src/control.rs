@@ -658,6 +658,17 @@ pub enum RingTarget {
 }
 
 impl RingTarget {
+    /// The target for an address-of-record registered on **this** node, by whether every live contact
+    /// under it is a browser's. The one place that decides it, so a ring this node starts for its own call
+    /// and one it serves for another node's hop offer a browser the same media.
+    pub fn registered_here(aor: String, browser_only: bool) -> Self {
+        if browser_only {
+            Self::Browser(aor)
+        } else {
+            Self::Aor(aor)
+        }
+    }
+
     /// What the control plane will name the branch by: the address-of-record for a registered phone, and
     /// the Request-URI for an IMS line or a Teams user (through the first of Microsoft's proxies). How an
     /// answering branch is traced back to the extension it rang.

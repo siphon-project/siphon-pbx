@@ -4898,6 +4898,35 @@ mod tests {
         assert_eq!(arguments["targets"][1]["profile"], TO_BROWSER_PROFILE);
     }
 
+    /// The ring a node serves for another node's hop is built from `RingTarget::registered_here` with the
+    /// caller `Elsewhere`, the same function the node's own ring is built from. A browser's address is
+    /// dialled under the browser form and a phone's under the phone profile (whose contacts siphon-sip
+    /// resolves per transport, so a browser beside a desk phone is offered each its own).
+    #[test]
+    fn a_ring_served_for_a_hop_offers_a_browser_the_browser_form_and_a_phone_the_phones() {
+        use siphon_pbx_core::siphon_sip::{PHONE_PROFILE, TO_BROWSER_PROFILE};
+        let served = |browser_only| {
+            ring(
+                &[RingTarget::registered_here(
+                    "sip:201@office.test".to_owned(),
+                    browser_only,
+                )],
+                WhenAnswered::ConnectTheWaitingCaller,
+                CallerOrigin::Elsewhere,
+            )
+        };
+        assert_eq!(served(true)["profile"], TO_BROWSER_PROFILE);
+        // The control: the same hop for an address that is not a browser's keeps the phone profile.
+        assert_eq!(served(false)["profile"], PHONE_PROFILE);
+        // And it is what the node's own ring of the same address is dialled with.
+        let own = ring(
+            &[browser("sip:201@office.test")],
+            WhenAnswered::ConnectTheWaitingCaller,
+            CallerOrigin::Elsewhere,
+        );
+        assert_eq!(served(true), own);
+    }
+
     #[test]
     fn a_browser_calling_a_phone_rings_it_under_the_browser_to_phone_profile() {
         use siphon_pbx_core::siphon_sip::{BROWSER_TO_PHONE_PROFILE, PHONE_PROFILE};
