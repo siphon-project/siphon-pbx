@@ -1038,12 +1038,16 @@ authenticated.
 
 ## WhatsApp Business Calling
 
+The `whatsapp` layer (`docker-compose.whatsapp.yml`) turns these on, and it goes on top of the `tls` layer, which
+provides the listener Meta connects to: it publishes no port and mounts no certificate of its own, and without
+the TLS layer siphon-pbx refuses to start. Without the layer they are unset and nothing about the deployment
+changes.
+
 WhatsApp calls reach the deployment from Meta's SIP edge. Meta connects to the deployment's public SIP TLS
 listener (the TLS proxy's, on 5061) with the certificate that listener already serves, which must be publicly
 trusted. Meta does no mutual TLS, so there is no listener, port or client certificate of its own. Key the
 number's media with SDES on Meta's side (the number's calling settings); this release routes no WhatsApp call
-yet, it makes the deployment ready for one. Without `SIPHON_PBX_WHATSAPP_SIGNALLING_NETWORKS` these are unset and
-nothing about the deployment changes.
+yet, it makes the deployment ready for one.
 
 siphon-sip is rendered with a `whatsapp` gateway group that sends no re-INVITE or UPDATE toward Meta (Meta fails a
 call on either): no session timer runs on that leg, a hold or re-offer from the other side is answered locally,
@@ -1057,13 +1061,13 @@ trusted, and exempt from the abuse controls. Meta publishes these and changes th
 them and keeps them current; a range that does not parse, or `/0`, stops the start. Setting it turns WhatsApp on,
 and then `SIPHON_PBX_PROXY_DIR` (the TLS proxy) must be set too. Not available with
 `SIPHON_PBX_SINGLE_ORGANISATION`.
-- Default: unset (off). Read by: siphon-pbx and init-telephony. On change: siphon-pbx restarts and siphon-sip
-  re-render.
+- Default: unset (off); required in whatsapp. Layers: whatsapp. Read by: siphon-pbx and init-telephony. On change:
+  siphon-pbx restarts and siphon-sip re-render.
 
 ### `SIPHON_PBX_WHATSAPP_PROXY`
 Meta's SIP host as `host:port`, reached over TLS: the destination of the `whatsapp` group. Overridden only to
 point a test at a fake.
-- Default: `wa.meta.vc:5061`. Read by: siphon-pbx and init-telephony. On change: siphon-sip re-render.
+- Default: `wa.meta.vc:5061`. Layers: whatsapp. Read by: siphon-pbx and init-telephony. On change: siphon-sip re-render.
 
 ## IMS (ISC)
 

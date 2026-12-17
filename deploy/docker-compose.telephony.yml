@@ -10,6 +10,9 @@
 # Microsoft Teams Direct Routing is a layer of its own, docker-compose.teams.yml: without it no Teams
 # setting is passed to any service here, so a deployment that is not an SBC is unchanged.
 #
+# WhatsApp Business Calling is a layer of its own too, docker-compose.whatsapp.yml, on top of the TLS layer
+# (Meta connects to the TLS proxy's listener): without it no WhatsApp setting is passed to any service here.
+#
 # Media ports are published as a bounded UDP window, and the engine is told to allocate from exactly
 # that window (--port-min/--port-max). Without it the engine takes OS-ephemeral ports, which nothing
 # publishes, and a relayed call carries no audio in either direction: a relay only forwards what it

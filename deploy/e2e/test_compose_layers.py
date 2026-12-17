@@ -46,6 +46,7 @@ HOST = ["docker-compose.host.yml"]
 TLS_HOST = ["docker-compose.tls-host.yml"]
 VOICE_HOST = ["docker-compose.voice-host.yml"]
 TEAMS = ["docker-compose.teams.yml"]
+WHATSAPP = ["docker-compose.whatsapp.yml"]
 CDR = ["docker-compose.cdr.yml"]
 KERNEL_FIREWALL = ["docker-compose.kernel-firewall.yml"]
 TURN = ["docker-compose.turn.yml"]
@@ -63,6 +64,7 @@ PUBLISHED = {
     "telephony+voice+tls": BASE + VOICE + TLS,
     "telephony+teams": BASE + TEAMS,
     "telephony+teams+tls": BASE + TEAMS + TLS,
+    "telephony+tls+whatsapp": BASE + TLS + WHATSAPP,
     "telephony+turn": BASE + TURN,
     "telephony+tls+turn": BASE + TLS + TURN,
     "telephony+tls+turn+turns": BASE + TLS + TURN + TURNS,
@@ -75,6 +77,7 @@ HOST_NAMESPACE = {
     "telephony+voice+host": BASE + VOICE + HOST + VOICE_HOST,
     "telephony+voice+tls+host": BASE + VOICE + TLS + HOST + TLS_HOST + VOICE_HOST,
     "telephony+teams+host": BASE + TEAMS + HOST,
+    "telephony+tls+whatsapp+host": BASE + TLS + WHATSAPP + HOST + TLS_HOST,
     "telephony+turn+host": BASE + HOST + TURN + TURN_HOST,
     "telephony+tls+turn+turns+host": BASE + TLS + HOST + TLS_HOST + TURN + TURN_HOST + TURNS + TURNS_HOST,
     "telephony+tls+turns-only+host": BASE + TLS + HOST + TLS_HOST + TURNS_ONLY + TURNS_ONLY_HOST,
@@ -89,6 +92,10 @@ TEAMS_VARIABLES = [
     "SIPHON_PBX_TEAMS_PROXIES",
     "SIPHON_PBX_TEAMS_BIND",
 ]
+WHATSAPP_VARIABLES = [
+    "SIPHON_PBX_WHATSAPP_SIGNALLING_NETWORKS",
+    "SIPHON_PBX_WHATSAPP_PROXY",
+]
 # Documentation values for the Teams layer, which refuses to load without the first two.
 TEAMS_CERTIFICATE_DIR = "/etc/letsencrypt/live/sbc.example.com"
 
@@ -99,6 +106,7 @@ LAYER_ENVIRONMENT = {
     "SIPHON_PBX_PUBLIC_URL": "https://pbx.example.com",
     "SIPHON_PBX_TEAMS_SBC_FQDN": "sbc.example.com",
     "SIPHON_PBX_TEAMS_CERTIFICATE_DIR": TEAMS_CERTIFICATE_DIR,
+    "SIPHON_PBX_WHATSAPP_SIGNALLING_NETWORKS": "192.0.2.0/24,2001:db8::/32",
 }
 
 HAVE_DOCKER = shutil.which("docker") is not None
@@ -115,7 +123,7 @@ def config(files, extra=None):
     command += ["config", "--format", "json"]
     environment = dict(os.environ)
     # The rest of the Teams variables are cleared, so a caller's own cannot change what is asserted.
-    for name in TEAMS_VARIABLES:
+    for name in TEAMS_VARIABLES + WHATSAPP_VARIABLES:
         environment.pop(name, None)
     environment.update(LAYER_ENVIRONMENT)
     environment.update(extra or {})
@@ -659,6 +667,48 @@ class Layers(unittest.TestCase):
             for volume in services["siphon-sip"].get("volumes") or []
         ]
         self.assertIn((TEAMS_CERTIFICATE_DIR, TEAMS_CERTIFICATE_DIR, True), mounts)
+
+    def test_no_service_hears_of_whatsapp_without_the_whatsapp_layer(self):
+        for label, files in {**PUBLISHED, **HOST_NAMESPACE}.items():
+            if "whatsapp" in label:
+                continue
+            project = self.load(label, files)
+            for name, service in project["services"].items():
+                with self.subTest(layers=label, service=name):
+                    environment = service.get("environment") or {}
+                    self.assertFalse(
+                        [variable for variable in environment if variable.startswith("SIPHON_PBX_WHATSAPP_")]
+                    )
+
+    def test_the_whatsapp_layer_configures_both_readers_and_publishes_and_mounts_nothing(self):
+        # The positive control for the test above: with the layer, both readers get the same settings.
+        project = self.load("telephony+tls+whatsapp", BASE + TLS + WHATSAPP)
+        without = self.load("telephony+tls", BASE + TLS)
+        for name in ["init-telephony", "siphon-pbx"]:
+            environment = project["services"][name]["environment"]
+            with self.subTest(service=name):
+                self.assertEqual(
+                    environment["SIPHON_PBX_WHATSAPP_SIGNALLING_NETWORKS"], "192.0.2.0/24,2001:db8::/32"
+                )
+                self.assertEqual(environment["SIPHON_PBX_WHATSAPP_PROXY"], "")
+                # Both readers know the TLS proxy, which the configuration requires of WhatsApp.
+                self.assertEqual(environment["SIPHON_PBX_PROXY_DIR"], "/proxy")
+        # Meta uses the TLS layer's listener: no port and no mount of its own.
+        for name in ["telephony-net", "siphon-sip", "caddy"]:
+            with self.subTest(service=name):
+                self.assertEqual(
+                    project["services"][name].get("ports"), without["services"][name].get("ports")
+                )
+                self.assertEqual(
+                    project["services"][name].get("volumes"), without["services"][name].get("volumes")
+                )
+
+    def test_the_whatsapp_layer_refuses_to_load_without_meta_s_networks(self):
+        status, _, stderr = config(
+            BASE + TLS + WHATSAPP, {"SIPHON_PBX_WHATSAPP_SIGNALLING_NETWORKS": ""}
+        )
+        self.assertNotEqual(status, 0)
+        self.assertIn("SIPHON_PBX_WHATSAPP_SIGNALLING_NETWORKS", stderr)
 
     def test_the_host_layer_after_the_teams_layer_publishes_no_teams_port(self):
         # There siphon-sip binds the Teams port on the machine itself, so a publication would have Docker's

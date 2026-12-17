@@ -1,0 +1,42 @@
+# WhatsApp Business Calling: an opt-in layer that makes this deployment take calls from Meta's SIP edge.
+#
+# **It requires the TLS layer.** Meta connects to the deployment's public SIP TLS listener, which is the TLS
+# proxy's (docker-compose.tls.yml, port 5061) with the certificate it already serves, so this layer
+# publishes no port and mounts no certificate of its own. Without the TLS layer siphon-pbx refuses to start,
+# naming SIPHON_PBX_PROXY_DIR. Add it after the telephony and TLS layers, and before the host layers when
+# there are any:
+#
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.telephony.yml:docker-compose.tls.yml:docker-compose.whatsapp.yml
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.telephony.yml:docker-compose.tls.yml:docker-compose.whatsapp.yml:docker-compose.host.yml:docker-compose.tls-host.yml
+#
+# **What this layer does, and only this.** It tells init-telephony and siphon-pbx Meta's settings, so
+# siphon-sip is rendered with a static `whatsapp` gateway group (Meta's SIP host, no health probe, and
+# `session_modification: barred` because Meta fails a call on any re-INVITE or UPDATE) and Meta's signalling
+# networks exempt from the abuse controls. No call is routed to or from WhatsApp by this layer alone. Without
+# it the stack is exactly what it was.
+#
+#   SIPHON_PBX_WHATSAPP_SIGNALLING_NETWORKS  comma-separated CIDRs Meta's SIP edge sends from, as Meta
+#                                    publishes them. Required here: Meta changes them, so the operator keeps
+#                                    them current.
+#   SIPHON_PBX_WHATSAPP_PROXY        Meta's SIP host as host:port, default wa.meta.vc:5061. Only a test sets it.
+#
+# Key the business number's media with SDES on Meta's side. docs/configuration.md has the rest.
+#
+# **Adding this layer to a running stack restarts siphon-sip** (its configuration changes), which drops every
+# registration until each phone refreshes. Announce it.
+
+services:
+  # init-telephony reads the same configuration siphon-pbx does, and that configuration refuses WhatsApp
+  # without the TLS proxy's directory, so it is named here as the TLS layer names it for siphon-pbx. Nothing
+  # in init-telephony uses the directory: only the check reads it.
+  init-telephony:
+    environment:
+      SIPHON_PBX_WHATSAPP_SIGNALLING_NETWORKS: ${SIPHON_PBX_WHATSAPP_SIGNALLING_NETWORKS:?set SIPHON_PBX_WHATSAPP_SIGNALLING_NETWORKS to the networks Meta sends from, or leave this layer out}
+      SIPHON_PBX_WHATSAPP_PROXY: ${SIPHON_PBX_WHATSAPP_PROXY:-}
+      SIPHON_PBX_PROXY_DIR: /proxy
+
+  # The same settings, checked at start as init-telephony checks them, so the two cannot be configured apart.
+  siphon-pbx:
+    environment:
+      SIPHON_PBX_WHATSAPP_SIGNALLING_NETWORKS: ${SIPHON_PBX_WHATSAPP_SIGNALLING_NETWORKS:?set SIPHON_PBX_WHATSAPP_SIGNALLING_NETWORKS to the networks Meta sends from, or leave this layer out}
+      SIPHON_PBX_WHATSAPP_PROXY: ${SIPHON_PBX_WHATSAPP_PROXY:-}
