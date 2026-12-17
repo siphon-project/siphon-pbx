@@ -10,6 +10,7 @@ use siphon_pbx_core::error::Error;
 use siphon_pbx_core::extensions::{
     self, CallForwarding, Extension, ExtensionUpdate, NewExtension, Written,
 };
+use siphon_pbx_core::hostnames;
 use siphon_pbx_core::ims_registrations::{self, LineRegistrations};
 use siphon_pbx_core::mailboxes::{self, Mailbox};
 use siphon_pbx_core::operator_tokens::Scope;
@@ -20,8 +21,9 @@ use siphon_pbx_core::{FlowId, TenantId, UserId};
 use siphon_pbx_flow::ids::ExtensionId;
 
 use super::operator::organisation_id;
+use super::webrtc::IceServers;
 use crate::AppState;
-use crate::error::ApiResult;
+use crate::error::{ApiError, ApiResult};
 use crate::operator_access;
 use crate::section;
 use crate::session::{Acting, ApiJson, CurrentOperator, Destroying, HandlingASecret, MembersToo};
@@ -638,6 +640,47 @@ pub async fn operator_issue_credential(
     state.credential_cache.changed();
     tracing::info!(organisation = %tenant, operator = %operator.operator_id, extension = %issued.username, "SIP credential issued by the operator");
     Ok((StatusCode::CREATED, no_store(), Json(issued)))
+}
+
+/// The ICE servers a provisioned phone asks for before it places a call, with an `extensions:credentials`
+/// token: the same `{"ice_servers": [...]}` as the signed-in user's `GET /webrtc/ice-servers`, minted by the
+/// same function, with the `turns:` URIs on the organisation's first hostname.
+///
+/// The TURN credential is tagged `ext-<organisation id>-<extension number>`, so siphon-rtp's logs say whose
+/// allocation a relay is. It cannot collide with a user's `m-<user id>` or a web call's `wc-<id>`, and the
+/// organisation id keeps two organisations' extension `201` apart. It is a bearer secret until it expires, so
+/// it is never cached, and a phone asks again before each call. Empty without a configured relay. An unknown
+/// extension, or one of another organisation, is 404.
+pub async fn operator_ice_servers(
+    State(state): State<AppState>,
+    CurrentOperator(_operator): CurrentOperator,
+    Path((id, number)): Path<(String, String)>,
+) -> ApiResult<impl IntoResponse> {
+    let tenant = organisation(&state, &id).await?;
+    let number = ExtensionId::from(number);
+    extensions::get(&state.database, &tenant, &number).await?;
+    if state.turn.is_none() {
+        return Ok((no_store(), Json(IceServers::default())));
+    }
+    let Some(host) = hostnames::list(&state.database, &tenant)
+        .await?
+        .into_iter()
+        .next()
+    else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "no_hostname",
+            "the organisation has no hostname, so there is no address for a phone to reach a relay on",
+        ));
+    };
+    let ice_servers = super::webrtc::relay_ice_servers(
+        &state,
+        &format!("ext-{tenant}-{number}"),
+        host.as_str(),
+        jiff::Timestamp::now(),
+    )
+    .await?;
+    Ok((no_store(), Json(IceServers { ice_servers })))
 }
 
 /// Take an organisation's extension's credential away, with an `extensions:credentials` token: its phone can no

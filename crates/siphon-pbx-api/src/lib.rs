@@ -777,6 +777,10 @@ pub fn router(state: AppState) -> Router {
             post(routes::extensions::operator_issue_credential)
                 .delete(routes::extensions::operator_revoke_credential),
         )
+        .route(
+            "/operator/organisations/{id}/extensions/{number}/ice-servers",
+            post(routes::extensions::operator_ice_servers),
+        )
         // An organisation's numbers, which a provisioning system leads to the organisation's flows: a number, or
         // a block of consecutive numbers, is added to a flow's live version as a new published version. And the
         // default flow, which hands every call to the deployment's voice bot. Written into the organisation's own

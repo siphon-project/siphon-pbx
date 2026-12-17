@@ -353,6 +353,11 @@ pub const ROUTES: &[Route] = &[
         "/operator/organisations/{id}/extensions/{number}/credential",
         EXTENSIONS_CREDENTIALS,
     ),
+    route(
+        "POST",
+        "/operator/organisations/{id}/extensions/{number}/ice-servers",
+        EXTENSIONS_CREDENTIALS,
+    ),
     // Its numbers, which lead to its flows, and the default flow. A number or a block is added to the live
     // version of a flow the request names as a new published version, so `numbers:write` reaches no other part
     // of a flow; applying the default flow or the default outbound flow writes one flow of a fixed shape, which

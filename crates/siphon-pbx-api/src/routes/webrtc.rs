@@ -27,9 +27,30 @@ fn no_store() -> [(HeaderName, HeaderValue); 1] {
 }
 
 /// The answer: the entries of a browser's `iceServers`.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct IceServers {
     pub ice_servers: Vec<IceServer>,
+}
+
+/// The ICE servers a credential tagged `tag` reaches: one entry per distinct set of URIs among the live
+/// nodes, with `turns:` URIs on `host`. Empty without a configured relay. The one place a TURN credential is
+/// minted for an answer, shared by the signed-in user's route, a web call's token and an extension's.
+pub(crate) async fn relay_ice_servers(
+    state: &AppState,
+    tag: &str,
+    host: &str,
+    now: jiff::Timestamp,
+) -> ApiResult<Vec<IceServer>> {
+    let Some(turn) = state.turn.as_deref() else {
+        return Ok(Vec::new());
+    };
+    let node_uris = instances::live_turn_uris(&state.database).await?;
+    Ok(turn.ice_servers(
+        &node_uris,
+        tag,
+        now,
+        (host, state.public_address.effective_port()),
+    ))
 }
 
 /// The ICE servers for the signed-in user: one entry per distinct set of URIs among the live nodes.
@@ -38,20 +59,12 @@ pub async fn ice_servers(
     SignedIn(user): SignedIn,
     RequestHost(host): RequestHost,
 ) -> ApiResult<impl IntoResponse> {
-    let Some(turn) = state.turn.as_deref() else {
-        return Ok((
-            no_store(),
-            Json(IceServers {
-                ice_servers: Vec::new(),
-            }),
-        ));
-    };
-    let node_uris = instances::live_turn_uris(&state.database).await?;
-    let ice_servers = turn.ice_servers(
-        &node_uris,
+    let ice_servers = relay_ice_servers(
+        &state,
         &format!("m-{}", user.user_id),
+        host.as_str(),
         jiff::Timestamp::now(),
-        (host.as_str(), state.public_address.effective_port()),
-    );
+    )
+    .await?;
     Ok((no_store(), Json(IceServers { ice_servers })))
 }

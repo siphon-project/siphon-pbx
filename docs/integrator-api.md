@@ -698,6 +698,25 @@ Scope `extensions:credentials`. Revoke the credential: the phone can no longer r
 - 404 `not_found`: no such organisation, extension, or **credential**, which includes one already revoked:
   repeating a revoke answers 404, and the way to be idempotent is to treat that 404 as done.
 
+### `POST /operator/organisations/{organisation}/extensions/{number}/ice-servers`
+
+Scope `extensions:credentials` (and only that). The ICE servers a phone needs to set up a call through the
+deployment's TURN relay. No body. The answer is the same `{"ice_servers": [...]}` as the signed-in user's
+`GET /api/v1/webrtc/ice-servers`.
+
+```json
+{ "ice_servers": [ { "urls": ["turn:192.0.2.10:3478"], "username": "1767225600:ext-<organisation id>-201", "credential": "..." } ] }
+```
+
+- **200** with `Cache-Control: no-store`. Without a configured relay the list is empty.
+- The credential is short-lived: its `username` starts with the expiry (Unix seconds), and the relay refuses it
+  after that. **Ask again before each call** rather than keeping one.
+- The username is `<expiry>:ext-<organisation id>-<extension number>`, so the relay's logs say which extension an
+  allocation belongs to. It cannot be mistaken for a user's (`m-...`) or a web call's (`wc-...`).
+- `turns:` URIs use the organisation's first hostname.
+- 403 `missing_scope`. 404 `not_found`: no such organisation, or no such extension in it.
+- 409 `no_hostname`: a relay is configured and the organisation has no hostname.
+
 **What `extensions:credentials` governs.** A credential is a secret: whoever can issue one can register a phone as
 that extension and place and receive its calls. The server therefore decides it **twice**: the route table asks
 for `extensions:credentials`, and the write asks again, from how the request was authenticated. An operator signed

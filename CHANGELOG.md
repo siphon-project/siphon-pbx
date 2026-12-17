@@ -14,6 +14,11 @@ All notable changes to siphon-pbx are documented here. The format follows
   re-INVITE or UPDATE, with no health probe, and Meta's ranges join the abuse-control exemptions. It needs the TLS
   proxy and is refused with a single organisation. Compose deployments turn it on with the new
   `docker-compose.whatsapp.yml` layer, on top of the TLS layer. No call is routed to or from WhatsApp yet.
+- **ICE servers for a provisioned extension.** `POST /operator/organisations/{organisation}/extensions/{number}/ice-servers`
+  (operator token scope `extensions:credentials`) answers the same `{"ice_servers": [...]}` as the signed-in user's
+  route, with a short-lived TURN credential tagged with the extension and `turns:` URIs on the organisation's own
+  hostname. The list is empty when no relay is configured, and an unknown extension is a 404.
+
 ### Changed
 
 - **siphon-sip 1.24.1.** siphon-sip now retransmits its own 2xx to a re-INVITE it answers (a re-offer, a leg whose

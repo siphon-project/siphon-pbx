@@ -43197,6 +43197,15 @@ async fn every_answer_of_an_operator_route_fits_the_schema_the_document_gives_it
     .await;
     api.call(
         &mut operator,
+        "POST",
+        &format!("{extensions}/{{number}}/ice-servers"),
+        &number("301"),
+        None,
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
         "PUT",
         &format!("{by_id}/ims-lines/{{extension}}"),
         &[("id", &id), ("extension", "301")],
@@ -52905,5 +52914,226 @@ async fn the_cluster_overview_is_the_shape_the_web_app_reads() {
         actual == expected,
         "web/src/api/cluster-overview.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
     );
+    test.finish().await.expect("cleanup");
+}
+
+/// The path of an organisation's extension's ICE servers, which a provisioned phone asks before it calls.
+fn extension_ice_servers_path(organisation: &str, number: &str) -> String {
+    format!("{}/ice-servers", extension_path(organisation, number))
+}
+
+#[tokio::test]
+async fn an_extensions_ice_servers_are_an_empty_list_without_a_relay_and_never_cached() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (writer, _) =
+        operator_token(&mut operator, "Extension writer", &["extensions:write"]).await;
+    let (credentials, _) =
+        operator_token(&mut operator, "Credentials", &["extensions:credentials"]).await;
+    let made = operator
+        .as_a_program(
+            "PUT",
+            &extension_path(&id, "361"),
+            &writer,
+            Some(json!({ "name": "Desk", "voicemail": false })),
+        )
+        .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+    // A node with a relay URI, but no secret here: nothing can be minted, so the answer is empty.
+    register_node_with_relay(&test, "node-a", &["turn:192.0.2.10:3478"]).await;
+    let answer = operator
+        .as_a_program(
+            "POST",
+            &extension_ice_servers_path(&id, "361"),
+            &credentials,
+            None,
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    assert_eq!(answer.body, json!({ "ice_servers": [] }));
+    assert_eq!(answer.cache_control.as_deref(), Some("no-store"));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_extensions_ice_servers_are_the_relays_under_a_short_credential_tagged_with_the_extension_on_the_organisations_hostname()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (writer, _) =
+        operator_token(&mut operator, "Extension writer", &["extensions:write"]).await;
+    let (credentials, _) =
+        operator_token(&mut operator, "Credentials", &["extensions:credentials"]).await;
+    for number in ["361", "362"] {
+        let made = operator
+            .as_a_program(
+                "PUT",
+                &extension_path(&id, number),
+                &writer,
+                Some(json!({ "name": "Desk", "voicemail": false })),
+            )
+            .await;
+        assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+    }
+    // One node with a plain relay, one that hands out turns: on the host the answer is given on.
+    register_node_with_relay(&test, "node-a", &["turn:192.0.2.10:3478"]).await;
+    let turns = siphon_pbx_core::turn_config::TurnConfig {
+        tls: true,
+        ..siphon_pbx_core::turn_config::TurnConfig::default()
+    }
+    .effective_uris();
+    let turns: Vec<&str> = turns.iter().map(String::as_str).collect();
+    register_node_with_relay(&test, "node-b", &turns).await;
+    let mut operator = operator.with_a_turn_relay("static-auth-secret", 600);
+
+    let before = jiff::Timestamp::now().as_second();
+    let answer = operator
+        .as_a_program(
+            "POST",
+            &extension_ice_servers_path(&id, "361"),
+            &credentials,
+            None,
+        )
+        .await;
+    let after = jiff::Timestamp::now().as_second();
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    assert_eq!(answer.cache_control.as_deref(), Some("no-store"));
+    let servers = answer.body["ice_servers"].as_array().expect("a list");
+    let urls: Vec<_> = servers
+        .iter()
+        .map(|server| server["urls"].clone())
+        .collect();
+    assert!(urls.contains(&json!(["turn:192.0.2.10:3478"])), "{urls:?}");
+    // The organisation's own hostname, not the operator's host the request was sent to.
+    let port = operator.state.public_address.effective_port();
+    assert!(
+        urls.contains(&json!([format!("turns:office.test:{port}?transport=tcp")])),
+        "{urls:?}"
+    );
+    let username = servers[0]["username"].as_str().expect("a username");
+    let (expiry, tag) = username.split_once(':').expect("expiry:tag");
+    assert_eq!(tag, format!("ext-{id}-361"));
+    let expiry: i64 = expiry.parse().expect("an expiry");
+    assert!((before + 600..=after + 600).contains(&expiry), "{expiry}");
+    let expected = siphon_pbx_core::turn_credentials::credential_for(
+        &siphon_pbx_core::turn_credentials::TurnSecret::new("static-auth-secret")
+            .expect("a secret"),
+        u64::try_from(expiry).expect("positive"),
+        tag,
+    );
+    assert_eq!(servers[0]["credential"], json!(expected.credential));
+    // Another extension has a credential of its own.
+    let other = operator
+        .as_a_program(
+            "POST",
+            &extension_ice_servers_path(&id, "362"),
+            &credentials,
+            None,
+        )
+        .await;
+    assert_ne!(
+        other.body["ice_servers"][0]["username"],
+        servers[0]["username"]
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_extensions_ice_servers_need_the_credentials_scope() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (writer, _) =
+        operator_token(&mut operator, "Extension writer", &["extensions:write"]).await;
+    let (reader, _) = operator_token(&mut operator, "Extension reader", &["extensions:read"]).await;
+    let (credentials, _) =
+        operator_token(&mut operator, "Credentials", &["extensions:credentials"]).await;
+    let made = operator
+        .as_a_program(
+            "PUT",
+            &extension_path(&id, "361"),
+            &writer,
+            Some(json!({ "name": "Desk", "voicemail": false })),
+        )
+        .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+    register_node_with_relay(&test, "node-a", &["turn:192.0.2.10:3478"]).await;
+    let mut operator = operator.with_a_turn_relay("static-auth-secret", 600);
+    let path = extension_ice_servers_path(&id, "361");
+    for token in [&writer, &reader] {
+        let refused = operator.as_a_program("POST", &path, token, None).await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+        assert_eq!(error_code(&refused), "missing_scope");
+        assert!(
+            refused.body.get("ice_servers").is_none(),
+            "{}",
+            refused.body
+        );
+    }
+    // THE POSITIVE CONTROL: the same request with the scope is answered with a credential.
+    let allowed = operator
+        .as_a_program("POST", &path, &credentials, None)
+        .await;
+    assert_eq!(allowed.status, StatusCode::OK, "{}", allowed.body);
+    assert!(
+        allowed.body["ice_servers"]
+            .as_array()
+            .is_some_and(|servers| !servers.is_empty()),
+        "{}",
+        allowed.body
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_extensions_ice_servers_are_not_found_for_an_unknown_extension_or_another_organisations()
+{
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (other_id, _) = create_organisation(
+        &mut operator,
+        "Other Office",
+        "other.test",
+        "boss@example.com",
+    )
+    .await;
+    let (writer, _) =
+        operator_token(&mut operator, "Extension writer", &["extensions:write"]).await;
+    let (credentials, _) =
+        operator_token(&mut operator, "Credentials", &["extensions:credentials"]).await;
+    let made = operator
+        .as_a_program(
+            "PUT",
+            &extension_path(&id, "361"),
+            &writer,
+            Some(json!({ "name": "Desk", "voicemail": false })),
+        )
+        .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+    register_node_with_relay(&test, "node-a", &["turn:192.0.2.10:3478"]).await;
+    let mut operator = operator.with_a_turn_relay("static-auth-secret", 600);
+    // The control: the extension of its own organisation is answered.
+    let found = operator
+        .as_a_program(
+            "POST",
+            &extension_ice_servers_path(&id, "361"),
+            &credentials,
+            None,
+        )
+        .await;
+    assert_eq!(found.status, StatusCode::OK, "{}", found.body);
+    for path in [
+        extension_ice_servers_path(&id, "399"),
+        extension_ice_servers_path(&other_id, "361"),
+    ] {
+        let missing = operator
+            .as_a_program("POST", &path, &credentials, None)
+            .await;
+        assert_eq!(missing.status, StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(error_code(&missing), "not_found", "{path}");
+    }
     test.finish().await.expect("cleanup");
 }

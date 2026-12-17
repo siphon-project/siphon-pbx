@@ -30,7 +30,7 @@ use siphon_pbx_core::hostnames::{self, Hostname};
 use siphon_pbx_core::operators::SessionOperator;
 use siphon_pbx_core::turn_credentials::IceServer;
 use siphon_pbx_core::web_calls::{self, DefaultFlow, Issuance, Limits, NewWebCall, Target};
-use siphon_pbx_core::{FlowId, TenantId, instances, tenants};
+use siphon_pbx_core::{FlowId, TenantId, tenants};
 
 use super::extensions::organisation;
 use super::placed_calls::token_with;
@@ -248,18 +248,9 @@ async fn issue(
     if let Err(error) = audited {
         tracing::error!(organisation = %tenant, web_call = issued.id, %error, "a web-call token was issued and could not be audited");
     }
-    let ice_servers = match state.turn.as_deref() {
-        Some(turn) => {
-            let node_uris = instances::live_turn_uris(&state.database).await?;
-            turn.ice_servers(
-                &node_uris,
-                &format!("wc-{}", issued.id),
-                now,
-                (host.as_str(), state.public_address.effective_port()),
-            )
-        }
-        None => Vec::new(),
-    };
+    let ice_servers =
+        super::webrtc::relay_ice_servers(state, &format!("wc-{}", issued.id), host.as_str(), now)
+            .await?;
     Ok((
         StatusCode::CREATED,
         no_store(),

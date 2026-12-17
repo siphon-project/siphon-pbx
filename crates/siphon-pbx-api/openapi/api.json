@@ -1637,6 +1637,70 @@
         }
       }
     },
+    "/operator/organisations/{id}/extensions/{number}/ice-servers": {
+      "post": {
+        "summary": "A short-lived TURN credential for the extension's phone, as ICE servers",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "post_operator_organisations_id_extensions_number_ice_servers",
+        "security": [
+          {
+            "operatorToken": [
+              "extensions:credentials"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "number",
+            "in": "path",
+            "required": true,
+            "description": "The extension's number.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The ICE servers; an empty list when the deployment has no relay. Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IceServers"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
     "/operator/organisations/{id}/extensions/{number}/credential": {
       "post": {
         "summary": "Issue the extension's SIP credential, or rotate it",
@@ -10091,6 +10155,41 @@
           "expires_at",
           "link",
           "emailed"
+        ],
+        "additionalProperties": false
+      },
+      "IceServers": {
+        "type": "object",
+        "properties": {
+          "ice_servers": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "urls": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "username": {
+                  "type": "string"
+                },
+                "credential": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "credential",
+                "urls",
+                "username"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "ice_servers"
         ],
         "additionalProperties": false
       },
