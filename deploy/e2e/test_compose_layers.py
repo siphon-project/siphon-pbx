@@ -703,6 +703,34 @@ class Layers(unittest.TestCase):
                     project["services"][name].get("volumes"), without["services"][name].get("volumes")
                 )
 
+    def test_the_stack_whatsapp_sh_runs_loads_with_meta_s_networks_on_the_stacks_own_subnet(self):
+        # The shape deploy/e2e/whatsapp.sh starts: the build layers on top of telephony, TLS and WhatsApp,
+        # the stack's network on a subnet of its own, Meta's networks the range Docker allocates from in it.
+        environment = {
+            "SIPHON_PBX_NETWORK_SUBNET": "10.150.1.0/24",
+            "SIPHON_PBX_NETWORK_IP_RANGE": "10.150.1.128/25",
+            "SIPHON_PBX_TLS_PROXY_ADDRESS": "10.150.1.10",
+            "SIPHON_PBX_WHATSAPP_SIGNALLING_NETWORKS": "10.150.1.128/25",
+            "SIPHON_PBX_WHATSAPP_PROXY": "127.0.0.1:5099",
+        }
+        project = self.load(
+            "whatsapp.sh", with_builds(BASE + TLS + WHATSAPP), environment
+        )
+        for name in ["init-telephony", "siphon-pbx"]:
+            with self.subTest(service=name):
+                variables = project["services"][name]["environment"]
+                self.assertEqual(variables["SIPHON_PBX_WHATSAPP_SIGNALLING_NETWORKS"], "10.150.1.128/25")
+                self.assertEqual(variables["SIPHON_PBX_WHATSAPP_PROXY"], "127.0.0.1:5099")
+        # The proxy keeps the address outside Meta's range, which is what makes it not Meta.
+        self.assertEqual(
+            project["services"]["caddy"]["networks"]["default"]["ipv4_address"], "10.150.1.10"
+        )
+
+    def test_the_teardown_sweeps_the_whatsapp_e2e_projects_a_killed_run_leaves_behind(self):
+        script = (Path(__file__).parent / "teardown.sh").read_text()
+        self.assertIn('"$prefix"-whatsapp-e2e-*', script)
+        self.assertIn('"$prefix"-whatsapp-e2e |', script)
+
     def test_the_whatsapp_layer_refuses_to_load_without_meta_s_networks(self):
         status, _, stderr = config(
             BASE + TLS + WHATSAPP, {"SIPHON_PBX_WHATSAPP_SIGNALLING_NETWORKS": ""}
