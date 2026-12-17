@@ -53040,6 +53040,56 @@ async fn an_extensions_ice_servers_are_the_relays_under_a_short_credential_tagge
     test.finish().await.expect("cleanup");
 }
 
+/// An organisation with no hostname has no address a phone could reach a relay on, so with a relay configured
+/// the answer is a 409 rather than a list of unusable URIs. The positive control is
+/// `an_extensions_ice_servers_are_the_relays_under_a_short_credential_tagged_with_the_extension_on_the_organisations_hostname`
+/// above: the same route, relay and token answer 200 once the organisation has a hostname.
+#[tokio::test]
+async fn an_extensions_ice_servers_are_refused_when_the_organisation_has_no_hostname() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    let created = operator
+        .json(
+            "POST",
+            "/api/v1/operator/organisations",
+            json!({ "name": "No Address", "time_zone": "Europe/Amsterdam", "dialling_plan": a_plan() }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let id = created.body["id"].as_str().expect("an id").to_owned();
+    let (writer, _) =
+        operator_token(&mut operator, "Extension writer", &["extensions:write"]).await;
+    let (credentials, _) =
+        operator_token(&mut operator, "Credentials", &["extensions:credentials"]).await;
+    let made = operator
+        .as_a_program(
+            "PUT",
+            &extension_path(&id, "361"),
+            &writer,
+            Some(json!({ "name": "Desk", "voicemail": false })),
+        )
+        .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+    register_node_with_relay(&test, "node-a", &["turn:192.0.2.10:3478"]).await;
+    let mut operator = operator.with_a_turn_relay("static-auth-secret", 600);
+    let refused = operator
+        .as_a_program(
+            "POST",
+            &extension_ice_servers_path(&id, "361"),
+            &credentials,
+            None,
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    assert_eq!(error_code(&refused), "no_hostname");
+    assert!(
+        refused.body.get("ice_servers").is_none(),
+        "{}",
+        refused.body
+    );
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn an_extensions_ice_servers_need_the_credentials_scope() {
     let test = TestDatabase::migrated().await.expect("test database");
