@@ -72,6 +72,7 @@ use siphon_pbx_core::voicemail;
 use siphon_pbx_core::voicemail_email;
 use siphon_pbx_core::wav;
 use siphon_pbx_core::webauthn::Refusal;
+use siphon_pbx_core::whatsapp;
 use siphon_pbx_core::{
     AiModelId, AiProviderId, AiVoiceId, ApiTokenId, FlowId, PasskeyId, TenantId, TrunkId, UserId,
     base64url, directory, instances, leader, password, prompts, queues, sessions, sip_credentials,
@@ -1950,7 +1951,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
             108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
             125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141,
-            142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
+            142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157,
         ]
     );
     drop(connection);
@@ -4024,7 +4025,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123,
                 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
                 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
-                156,
+                156, 157,
             ]
         );
     }
@@ -43703,7 +43704,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
             105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
             122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138,
             139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
-            156,
+            156, 157,
         ]
     );
     drop(connection);
@@ -44106,7 +44107,8 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
         vec![
             106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
             123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
-            140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156
+            140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
+            157
         ]
     );
     assert_eq!(report.schema_version, latest_version());
@@ -52067,4 +52069,228 @@ async fn the_operators_trunk_registrations_span_organisations_and_leave_out_a_no
     );
     drop(connection);
     test.finish().await.expect("cleanup");
+}
+
+/// A number is one an organisation has bound for WhatsApp only if it owns it, and only one organisation has
+/// it. The positive control is the bind of an owned number, which is read back by the number a call to it
+/// names and listed; every refusal is distinguishable from it because the same call succeeds for the owner.
+#[tokio::test]
+async fn a_whatsapp_number_must_be_owned_and_belongs_to_one_organisation() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let by = Actor::Operator(&operator);
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
+        .await
+        .expect("second organisation");
+    let entry = |from: &str, to: Option<&str>| NumberEntry {
+        from: from.to_owned(),
+        to: to.map(str::to_owned),
+        label: None,
+        trunk: None,
+    };
+    numbers::add(
+        database,
+        by,
+        &tenant,
+        &entry("+15550100120", Some("+15550100129")),
+    )
+    .await
+    .expect("a block");
+    numbers::add(database, by, &other, &entry("+15550100140", None))
+        .await
+        .expect("the other organisation's number");
+
+    // The control: a number inside the organisation's block is bound, listed and found by what a call names.
+    let bound = whatsapp::bind(database, by, &tenant, "+1-555-010-0123")
+        .await
+        .expect("an owned number binds");
+    assert_eq!(bound.number, "+15550100123");
+    let listed = whatsapp::list(database, &tenant).await.expect("list");
+    assert_eq!(
+        listed.iter().map(|n| n.number.as_str()).collect::<Vec<_>>(),
+        vec!["+15550100123"]
+    );
+    for delivered in ["15550100123", "+15550100123"] {
+        assert_eq!(
+            whatsapp::by_number(database, delivered)
+                .await
+                .expect("lookup")
+                .as_ref(),
+            Some(&tenant),
+            "{delivered}"
+        );
+    }
+    // Binding it again is accepted and records nothing more.
+    let again = whatsapp::bind(database, by, &tenant, "+15550100123")
+        .await
+        .expect("idempotent");
+    assert_eq!(again.created_at, bound.created_at);
+    let log = audit::list(database, AuditScope::Tenant(&tenant), None, 50)
+        .await
+        .expect("audit log");
+    assert_eq!(
+        log.iter()
+            .filter(|entry| entry.action == "whatsapp_number.bound")
+            .count(),
+        1
+    );
+
+    // A number nobody owns, one another organisation owns, and one that is no number are all refused.
+    for refused in ["+15550100130", "+15550100140", "201", "tel:+15550100123"] {
+        let result = whatsapp::bind(database, by, &tenant, refused).await;
+        assert!(
+            matches!(result, Err(Error::Invalid(_))),
+            "{refused}: {result:?}"
+        );
+    }
+    // The other organisation cannot take the number the first holds: it does not own it. Owned numbers are
+    // unique system-wide, so that is also what keeps one number from two organisations.
+    let taken = whatsapp::bind(database, by, &other, "+15550100123").await;
+    assert!(matches!(taken, Err(Error::Invalid(_))), "{taken:?}");
+    assert_eq!(
+        whatsapp::by_number(database, "+15550100140")
+            .await
+            .expect("lookup"),
+        None,
+        "an owned number that is not bound is nobody's WhatsApp call"
+    );
+    whatsapp::bind(database, by, &other, "+15550100140")
+        .await
+        .expect("the other organisation binds its own");
+    assert_eq!(
+        whatsapp::by_number(database, "+15550100140")
+            .await
+            .expect("lookup")
+            .as_ref(),
+        Some(&other)
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// A number an organisation takes WhatsApp calls on cannot be removed from its own numbers, so a binding
+/// never outlives the ownership it rests on; the same removal succeeds once the number is unbound.
+#[tokio::test]
+async fn an_owned_number_that_takes_whatsapp_calls_cannot_be_removed_and_unbinding_frees_it() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let by = Actor::Operator(&operator);
+    let single = numbers::add(
+        database,
+        by,
+        &tenant,
+        &NumberEntry {
+            from: "+15550100123".to_owned(),
+            to: None,
+            label: None,
+            trunk: None,
+        },
+    )
+    .await
+    .expect("a number");
+    whatsapp::bind(database, by, &tenant, "+15550100123")
+        .await
+        .expect("bind");
+    let held = numbers::list(&*database.get().await.expect("connection"), &tenant)
+        .await
+        .expect("list")
+        .len();
+    let refused = numbers::remove(database, by, &tenant, &single.id).await;
+    assert!(
+        matches!(&refused, Err(Error::Conflict(message)) if message.contains("WhatsApp")),
+        "{refused:?}"
+    );
+    assert_eq!(
+        numbers::list(&*database.get().await.expect("connection"), &tenant)
+            .await
+            .expect("list")
+            .len(),
+        held,
+        "the refused removal left the number in place"
+    );
+    // The control: once unbound, the same removal goes through.
+    whatsapp::unbind(database, by, &tenant, "+15550100123")
+        .await
+        .expect("unbind");
+    assert_eq!(
+        whatsapp::by_number(database, "+15550100123")
+            .await
+            .expect("lookup"),
+        None
+    );
+    numbers::remove(database, by, &tenant, &single.id)
+        .await
+        .expect("removal after the unbind");
+    let again = whatsapp::unbind(database, by, &tenant, "+15550100123").await;
+    assert!(matches!(again, Err(Error::NotFound(_))), "{again:?}");
+    let log = audit::list(database, AuditScope::Tenant(&tenant), None, 50)
+        .await
+        .expect("audit log");
+    for action in ["whatsapp_number.bound", "whatsapp_number.unbound"] {
+        assert_eq!(
+            log.iter().filter(|entry| entry.action == action).count(),
+            1,
+            "{action}"
+        );
+    }
+    test.finish().await.expect("cleanup");
+}
+
+/// Deleting an organisation takes its WhatsApp numbers with it, and the table refuses a number that is
+/// not E.164 whatever wrote it.
+#[tokio::test]
+async fn deleting_an_organisation_takes_its_whatsapp_numbers_and_the_table_checks_the_shape() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let by = Actor::Operator(&operator);
+    numbers::add(
+        database,
+        by,
+        &tenant,
+        &NumberEntry {
+            from: "+15550100123".to_owned(),
+            to: None,
+            label: None,
+            trunk: None,
+        },
+    )
+    .await
+    .expect("a number");
+    whatsapp::bind(database, by, &tenant, "+15550100123")
+        .await
+        .expect("bind");
+    let connection = database.get().await.expect("connection");
+    let malformed = connection
+        .execute(
+            "INSERT INTO whatsapp_numbers (number, tenant_id) VALUES ('15550100124', $1::text::uuid)",
+            &[&tenant.as_str()],
+        )
+        .await;
+    assert!(malformed.is_err(), "a number without its plus was stored");
+    connection
+        .execute(
+            "DELETE FROM tenants WHERE id = $1::text::uuid",
+            &[&tenant.as_str()],
+        )
+        .await
+        .expect("delete the organisation");
+    assert_eq!(
+        whatsapp::by_number(database, "+15550100123")
+            .await
+            .expect("lookup"),
+        None
+    );
+    drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_whatsapp_numbers_migration_is_expanding() {
+    let migration = MIGRATIONS
+        .iter()
+        .find(|migration| migration.version == 157)
+        .expect("migration 157");
+    assert_eq!(migration.compatible_from, 156, "0157 is expanding");
 }

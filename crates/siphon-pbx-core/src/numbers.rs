@@ -385,7 +385,8 @@ async fn record_cleared(
 }
 
 /// Remove an entry. Refused while a live flow claims a number the organisation would no longer own, or an
-/// extension uses one of its numbers as its outbound caller ID; the message says which.
+/// extension uses one of its numbers as its outbound caller ID, or the organisation takes WhatsApp calls on
+/// one; the message says which.
 pub async fn remove(
     database: &Database,
     by: Actor<'_>,
@@ -494,6 +495,13 @@ async fn ensure_nothing_stranded(
             return Err(Error::Conflict(format!(
                 "{caller_id} is the outbound caller ID of extension {}; change that first",
                 row.get::<_, String>(0)
+            )));
+        }
+    }
+    for number in crate::whatsapp::within(client, tenant, first, last).await? {
+        if remaining.owns(&number) == Some(false) {
+            return Err(Error::Conflict(format!(
+                "{number} takes WhatsApp calls; stop that under WhatsApp first"
             )));
         }
     }
