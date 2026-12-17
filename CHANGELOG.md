@@ -6,6 +6,13 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **A deployment-level WhatsApp setting.** `SIPHON_PBX_WHATSAPP_SIGNALLING_NETWORKS` (Meta's published ranges) turns
+  it on, and `SIPHON_PBX_WHATSAPP_PROXY` names Meta's SIP host (default `wa.meta.vc:5061`). siphon-sip is rendered
+  with a static `whatsapp` gateway group whose `session_modification` is `barred`, since Meta fails a call on any
+  re-INVITE or UPDATE, with no health probe, and Meta's ranges join the abuse-control exemptions. It needs the TLS
+  proxy and is refused with a single organisation. No call is routed to or from WhatsApp yet.
 ### Changed
 
 - **siphon-sip 1.24.1.** siphon-sip now retransmits its own 2xx to a re-INVITE it answers (a re-offer, a leg whose

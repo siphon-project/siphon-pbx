@@ -40,13 +40,13 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 
 use siphon_pbx_core::branding::{DEFAULT_SIP_PRODUCT, check_sip_product};
-use siphon_pbx_core::config::{DEFAULT_CONTROL_APP, RedisConfig, TeamsConfig};
+use siphon_pbx_core::config::{DEFAULT_CONTROL_APP, RedisConfig, TeamsConfig, WhatsAppConfig};
 use siphon_pbx_core::instances::NodeId;
 use siphon_pbx_core::logging::{LOG_FORMAT_VARIABLE, LogFormat};
 use siphon_pbx_core::siphon_sip::{
     CdrCollector, CdrSettings, DIGEST_ALGORITHMS_VARIABLE, REDIS_CA_FILE_PREFIX, RegistrarStore,
-    TEAMS_CERTIFICATE_FILE, TEAMS_PRIVATE_KEY_FILE, TeamsSbc, Telephony, parse_digest_algorithms,
-    redis_ca_file_name, render,
+    TEAMS_CERTIFICATE_FILE, TEAMS_PRIVATE_KEY_FILE, TeamsSbc, Telephony, WhatsAppGateway,
+    parse_digest_algorithms, redis_ca_file_name, render,
 };
 
 /// Where siphon-sip takes SIP, and serves the metrics the stack's Prometheus scrapes: every interface of
@@ -458,6 +458,7 @@ pub fn init(
     isc_application_server: bool,
     node_id: &NodeId,
     teams: &TeamsConfig,
+    whatsapp: &WhatsAppConfig,
     cluster_address: Option<IpAddr>,
     redis: &RedisConfig,
     log_shipping: &LogShipping,
@@ -539,6 +540,7 @@ pub fn init(
         isc_application_server,
         node_id: node_id.clone(),
         teams: teams_sbc(namespace, teams),
+        whatsapp: whatsapp_gateway(whatsapp),
         cluster_listen: cluster_listen(&namespace.sip_bind, cluster_address),
         registrar_store: registrar_store(redis, config_directory)?,
         // The one definition the call-taking half imports from, so siphon-sip records SIPREC sessions
@@ -661,6 +663,26 @@ pub fn teams_sbc(namespace: &Namespace, teams: &TeamsConfig) -> Option<TeamsSbc>
             .server_ca
             .as_ref()
             .map(|bundle| bundle.display().to_string()),
+    })
+}
+
+/// The WhatsApp gateway siphon-sip is rendered with, or `None` when the deployment does not take WhatsApp
+/// calls (no signalling network named). There is no listener or certificate here: Meta connects to the
+/// deployment's public SIP TLS listener, which the phones' TLS already goes through. The configuration was
+/// checked when it was loaded, so an enabled one names a proxy; one built by hand without one renders
+/// nothing rather than a destination siphon-sip would refuse.
+pub fn whatsapp_gateway(whatsapp: &WhatsAppConfig) -> Option<WhatsAppGateway> {
+    if !whatsapp.is_enabled() {
+        return None;
+    }
+    let proxy = whatsapp.proxy()?;
+    Some(WhatsAppGateway {
+        proxy: format!("{}:{}", proxy.host, proxy.port),
+        signalling_networks: whatsapp
+            .signalling_networks()
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
     })
 }
 
@@ -1174,6 +1196,7 @@ mod tests {
                 false,
                 &NodeId::default(),
                 &TeamsConfig::default(),
+                &WhatsAppConfig::default(),
                 None,
                 &RedisConfig::default(),
                 &LogShipping::default(),
@@ -1204,6 +1227,7 @@ mod tests {
             false,
             &NodeId::parse("node-a").expect("valid"),
             &TeamsConfig::default(),
+            &WhatsAppConfig::default(),
             None,
             redis,
             &LogShipping::default(),
@@ -1387,6 +1411,7 @@ mod tests {
             false,
             &node,
             &TeamsConfig::default(),
+            &WhatsAppConfig::default(),
             None,
             &RedisConfig::default(),
             &LogShipping::default(),
@@ -1448,6 +1473,7 @@ mod tests {
                 false,
                 &NodeId::default(),
                 &TeamsConfig::default(),
+                &WhatsAppConfig::default(),
                 cluster,
                 &RedisConfig::default(),
                 &LogShipping::default(),
@@ -1519,6 +1545,7 @@ mod tests {
             isc_application_server: false,
             node_id: NodeId::default(),
             teams: None,
+            whatsapp: None,
             cluster_listen: None,
             registrar_store: None,
             recordings_dir: "/recordings".to_owned(),
@@ -1535,6 +1562,53 @@ mod tests {
             certificate_dir: Some(std::path::PathBuf::from("/etc/siphon/teams")),
             ..TeamsConfig::default()
         }
+    }
+
+    #[test]
+    fn whatsapp_reaches_the_rendered_file_as_a_barred_group_and_exempt_networks() {
+        let whatsapp = WhatsAppConfig {
+            signalling_networks: vec!["192.0.2.0/24".to_owned(), "2001:db8::/32".to_owned()],
+            proxy: "wa.meta.vc:5061".to_owned(),
+        };
+        let scratch = Scratch::new("whatsapp").with_secrets();
+        init(
+            &scratch.secrets(),
+            &scratch.config(),
+            &Namespace::from_environment(),
+            "192.0.2.10",
+            proxy_cidrs(),
+            Vec::new(),
+            None,
+            false,
+            None,
+            false,
+            &NodeId::default(),
+            &TeamsConfig::default(),
+            &whatsapp,
+            None,
+            &RedisConfig::default(),
+            &LogShipping::default(),
+        )
+        .expect("init");
+        let expected = render(&Telephony {
+            whatsapp: whatsapp_gateway(&whatsapp),
+            ..rendered_telephony()
+        })
+        .expect("render");
+        assert_eq!(scratch.written(), expected);
+        let written = scratch.written();
+        assert!(
+            written.contains("session_modification: barred"),
+            "{written}"
+        );
+        assert!(
+            written.contains("sip:wa.meta.vc:5061;transport=tls"),
+            "{written}"
+        );
+        // The positive control: the same settings with WhatsApp off render neither.
+        assert_eq!(whatsapp_gateway(&WhatsAppConfig::default()), None);
+        let off = render(&rendered_telephony()).expect("render");
+        assert!(!off.contains("session_modification"), "{off}");
     }
 
     #[test]
@@ -1555,6 +1629,7 @@ mod tests {
             false,
             &NodeId::default(),
             &teams_config(),
+            &WhatsAppConfig::default(),
             None,
             &RedisConfig::default(),
             &LogShipping::default(),
@@ -1606,6 +1681,7 @@ mod tests {
             false,
             &NodeId::default(),
             &teams_config(),
+            &WhatsAppConfig::default(),
             None,
             &RedisConfig::default(),
             &LogShipping::default(),
@@ -1938,6 +2014,7 @@ mod tests {
                 sbc_fqdn: None,
                 ..teams_config()
             },
+            &WhatsAppConfig::default(),
             None,
             &RedisConfig::default(),
             &LogShipping::default(),
@@ -1967,6 +2044,7 @@ mod tests {
             false,
             &NodeId::default(),
             &TeamsConfig::default(),
+            &WhatsAppConfig::default(),
             None,
             &RedisConfig::default(),
             &LogShipping::default(),
@@ -2000,6 +2078,7 @@ mod tests {
             false,
             &NodeId::default(),
             &TeamsConfig::default(),
+            &WhatsAppConfig::default(),
             None,
             &RedisConfig::default(),
             &LogShipping::default(),
@@ -2041,6 +2120,7 @@ mod tests {
             false,
             &NodeId::default(),
             &TeamsConfig::default(),
+            &WhatsAppConfig::default(),
             None,
             &RedisConfig::default(),
             &LogShipping::default(),
@@ -2081,6 +2161,7 @@ mod tests {
                 false,
                 &NodeId::default(),
                 &TeamsConfig::default(),
+                &WhatsAppConfig::default(),
                 None,
                 &RedisConfig::default(),
                 &LogShipping::default(),
@@ -2254,6 +2335,7 @@ mod tests {
             false,
             &NodeId::default(),
             &TeamsConfig::default(),
+            &WhatsAppConfig::default(),
             None,
             &RedisConfig::default(),
             log_shipping,
@@ -2354,6 +2436,7 @@ mod tests {
             true,
             &NodeId::default(),
             &TeamsConfig::default(),
+            &WhatsAppConfig::default(),
             None,
             &RedisConfig::default(),
             &LogShipping::default(),
@@ -2388,6 +2471,7 @@ mod tests {
             false,
             &NodeId::default(),
             &TeamsConfig::default(),
+            &WhatsAppConfig::default(),
             None,
             &RedisConfig::default(),
             &LogShipping::default(),
@@ -2417,6 +2501,7 @@ mod tests {
             false,
             &NodeId::default(),
             &TeamsConfig::default(),
+            &WhatsAppConfig::default(),
             None,
             &RedisConfig::default(),
             &LogShipping::default(),
@@ -2545,6 +2630,7 @@ mod tests {
             false,
             &NodeId::default(),
             &TeamsConfig::default(),
+            &WhatsAppConfig::default(),
             None,
             &RedisConfig::default(),
             &LogShipping::default(),
@@ -2627,6 +2713,7 @@ mod tests {
             false,
             &NodeId::default(),
             &TeamsConfig::default(),
+            &WhatsAppConfig::default(),
             None,
             &RedisConfig::default(),
             &LogShipping::default(),
@@ -2807,6 +2894,7 @@ mod tests {
             false,
             &NodeId::default(),
             &TeamsConfig::default(),
+            &WhatsAppConfig::default(),
             None,
             &RedisConfig::default(),
             &LogShipping::default(),
@@ -2839,6 +2927,7 @@ mod tests {
             false,
             &NodeId::default(),
             &TeamsConfig::default(),
+            &WhatsAppConfig::default(),
             None,
             &RedisConfig::default(),
             &LogShipping::default(),
@@ -2903,6 +2992,7 @@ mod tests {
                 false,
                 &NodeId::default(),
                 &TeamsConfig::default(),
+                &WhatsAppConfig::default(),
                 None,
                 &RedisConfig::default(),
                 &LogShipping::default(),
@@ -2923,6 +3013,7 @@ mod tests {
                 false,
                 &NodeId::default(),
                 &TeamsConfig::default(),
+                &WhatsAppConfig::default(),
                 None,
                 &RedisConfig::default(),
                 &LogShipping::default(),
@@ -2945,6 +3036,7 @@ mod tests {
                 false,
                 &NodeId::default(),
                 &TeamsConfig::default(),
+                &WhatsAppConfig::default(),
                 None,
                 &RedisConfig::default(),
                 &LogShipping::default(),
@@ -2966,6 +3058,7 @@ mod tests {
                 false,
                 &NodeId::default(),
                 &TeamsConfig::default(),
+                &WhatsAppConfig::default(),
                 None,
                 &RedisConfig::default(),
                 &LogShipping::default(),
@@ -2998,6 +3091,7 @@ mod tests {
             false,
             &NodeId::default(),
             &TeamsConfig::default(),
+            &WhatsAppConfig::default(),
             None,
             &RedisConfig::default(),
             &LogShipping::default(),
@@ -3025,6 +3119,7 @@ mod tests {
                     false,
                     &NodeId::default(),
                     &TeamsConfig::default(),
+                    &WhatsAppConfig::default(),
                     None,
                     &RedisConfig::default(),
                     &LogShipping::default(),
@@ -3052,6 +3147,7 @@ mod tests {
             false,
             &NodeId::default(),
             &TeamsConfig::default(),
+            &WhatsAppConfig::default(),
             None,
             &RedisConfig::default(),
             &LogShipping::default(),

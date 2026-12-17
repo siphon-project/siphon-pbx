@@ -300,6 +300,10 @@ pub struct Config {
     /// is named; nothing about a deployment without one changes.
     #[serde(default)]
     pub teams: TeamsConfig,
+    /// The deployment as a WhatsApp Business Calling endpoint. Off, as it is by default, until Meta's
+    /// signalling networks are named; nothing about a deployment without them changes.
+    #[serde(default)]
+    pub whatsapp: WhatsAppConfig,
     /// Where a remote announcement's endpoint may be, beyond the public internet. Both settings are the
     /// operator's alone: an organisation types the endpoint's address, so it cannot be the one to say
     /// which networks that address may reach.
@@ -632,6 +636,88 @@ impl TeamsConfig {
                     environment::TEAMS_PROXIES
                 )));
             }
+        }
+        Ok(())
+    }
+}
+
+/// Meta's SIP host for the WhatsApp Business Calling API: where a call toward a WhatsApp user is sent, over
+/// TLS. Meta's own published name, a protocol constant like the Teams proxies, not an example.
+pub const WHATSAPP_PROXY: &str = "wa.meta.vc:5061";
+
+/// The gateway group siphon-sip is given Meta's SIP host as. A trunk's group is its id, a UUID, and
+/// [`TEAMS_GATEWAY_GROUP`] is `teams`, so this name cannot collide with either.
+pub const WHATSAPP_GATEWAY_GROUP: &str = "whatsapp";
+
+/// The deployment as a WhatsApp Business Calling endpoint. Meta connects to the deployment's public SIP
+/// TLS listener (the TLS proxy's, with a publicly trusted certificate: Meta does no mutual TLS), so there
+/// is no listener or certificate of its own here.
+///
+/// **Enabled exactly when [`WhatsAppConfig::signalling_networks`] is not empty.** Meta sends every business
+/// number's calls from one shared set of published ranges, so recognising it is a deployment-level fact, as
+/// [`TeamsConfig::signalling_networks`] is, and the operator supplies the ranges because Meta changes them.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WhatsAppConfig {
+    /// The networks Meta's SIP edge sends from: where a call counts as coming from WhatsApp, trusted, and
+    /// exempt from the abuse controls. Empty, as it is by default, WhatsApp is off.
+    #[serde(default)]
+    pub signalling_networks: Vec<String>,
+    /// Meta's SIP host as `host:port`, reached over TLS. Overridden only to point a test at a fake.
+    #[serde(default = "default_whatsapp_proxy")]
+    pub proxy: String,
+}
+
+impl Default for WhatsAppConfig {
+    fn default() -> Self {
+        Self {
+            signalling_networks: Vec::new(),
+            proxy: default_whatsapp_proxy(),
+        }
+    }
+}
+
+fn default_whatsapp_proxy() -> String {
+    WHATSAPP_PROXY.to_owned()
+}
+
+impl WhatsAppConfig {
+    /// Whether WhatsApp is enabled at all: at least one signalling network is named.
+    pub fn is_enabled(&self) -> bool {
+        !self.signalling_networks.is_empty()
+    }
+
+    /// The signalling networks. Every entry was checked when the configuration was loaded, so one that
+    /// does not parse cannot occur here; one that somehow did would trust nobody rather than somebody
+    /// nobody named.
+    pub fn signalling_networks(&self) -> Vec<crate::trunks::SourceNetwork> {
+        self.signalling_networks
+            .iter()
+            .filter_map(|network| {
+                crate::trunks::SourceNetwork::parse_deployment_network(network).ok()
+            })
+            .collect()
+    }
+
+    /// Meta's SIP host, checked when the configuration was loaded.
+    pub fn proxy(&self) -> Option<TeamsProxy> {
+        TeamsProxy::parse(&self.proxy).ok()
+    }
+
+    fn check(&self) -> Result<(), ConfigError> {
+        for network in &self.signalling_networks {
+            if let Err(error) = crate::trunks::SourceNetwork::parse_deployment_network(network) {
+                return Err(ConfigError::Invalid(format!(
+                    "{}: {error}",
+                    environment::WHATSAPP_SIGNALLING_NETWORKS
+                )));
+            }
+        }
+        if let Err(reason) = TeamsProxy::parse(&self.proxy) {
+            return Err(ConfigError::Invalid(format!(
+                "{}: {reason}",
+                environment::WHATSAPP_PROXY
+            )));
         }
         Ok(())
     }
@@ -1209,6 +1295,7 @@ impl Default for Config {
             cluster_address: None,
             cluster_network: Vec::new(),
             teams: TeamsConfig::default(),
+            whatsapp: WhatsAppConfig::default(),
             remote_announcements: RemoteAnnouncementsConfig::default(),
             second_factor: SecondFactorConfig::default(),
             security: SecurityConfig::default(),
@@ -1383,6 +1470,11 @@ pub mod environment {
     /// The authorities Microsoft's proxies' certificates chain to; set, they are verified. See
     /// `TeamsConfig::server_ca`.
     pub const TEAMS_SERVER_CA: &str = "SIPHON_PBX_TEAMS_SERVER_CA";
+    /// Comma-separated networks Meta's SIP edge sends from; set, the deployment takes WhatsApp calls. See
+    /// `WhatsAppConfig::signalling_networks`.
+    pub const WHATSAPP_SIGNALLING_NETWORKS: &str = "SIPHON_PBX_WHATSAPP_SIGNALLING_NETWORKS";
+    /// Meta's SIP host as `host:port`. See `WhatsAppConfig::proxy`.
+    pub const WHATSAPP_PROXY: &str = "SIPHON_PBX_WHATSAPP_PROXY";
     /// Comma-separated networks of the proxies whose `X-Forwarded-For` is believed. Blank keeps the
     /// default. See `Config::trusted_proxies`.
     pub const TRUSTED_PROXIES: &str = "SIPHON_PBX_TRUSTED_PROXIES";
@@ -1733,6 +1825,17 @@ impl Config {
         {
             config.teams.server_ca = Some(PathBuf::from(bundle.trim()));
         }
+        if let Some(networks) = lookup(environment::WHATSAPP_SIGNALLING_NETWORKS)
+            .as_deref()
+            .and_then(listed)
+        {
+            config.whatsapp.signalling_networks = networks;
+        }
+        if let Some(proxy) =
+            lookup(environment::WHATSAPP_PROXY).filter(|proxy| !proxy.trim().is_empty())
+        {
+            config.whatsapp.proxy = proxy.trim().to_owned();
+        }
         if let Some(proxies) = lookup(environment::TRUSTED_PROXIES)
             .as_deref()
             .and_then(listed)
@@ -1857,6 +1960,7 @@ impl Config {
             }
         }
         self.teams.check()?;
+        self.check_whatsapp()?;
         self.xcap.check()?;
         self.check_single_organisation()?;
         // Refused rather than dropped: a typo dropped would leave the embedding page showing a refused frame,
@@ -2009,6 +2113,21 @@ impl Config {
         Ok(Some((sources, secret)))
     }
 
+    /// WhatsApp's own settings, and the listener Meta connects to: the deployment's public SIP TLS
+    /// listener, which is the TLS proxy's. Without the proxy there is none, and Meta, which connects only
+    /// over TLS, could never reach the deployment.
+    fn check_whatsapp(&self) -> Result<(), ConfigError> {
+        self.whatsapp.check()?;
+        if self.whatsapp.is_enabled() && self.proxy_dir.is_none() {
+            return Err(ConfigError::Invalid(format!(
+                "{} is set, so {} must name the TLS proxy's directory: Meta connects to the deployment's public SIP TLS listener, which is the proxy's, and there is none without it",
+                environment::WHATSAPP_SIGNALLING_NETWORKS,
+                environment::PROXY_DIR
+            )));
+        }
+        Ok(())
+    }
+
     fn check_single_organisation(&self) -> Result<(), ConfigError> {
         let Some(reference) = &self.single_organisation else {
             return Ok(());
@@ -2027,6 +2146,13 @@ impl Config {
                 "teams.sbc_fqdn",
                 environment::TEAMS_SBC_FQDN,
                 "Microsoft Teams Direct Routing needs a certificate and a subdomain for each organisation's hostname, and this mode gives the organisation none",
+            );
+        }
+        if self.whatsapp.is_enabled() {
+            return refuse(
+                "whatsapp.signalling_networks",
+                environment::WHATSAPP_SIGNALLING_NETWORKS,
+                "WhatsApp numbers belong to organisations, and this mode has one organisation to bind them to, with no hostnames of its own",
             );
         }
         if self.proxy_dir.is_some() {
@@ -3911,6 +4037,126 @@ mod tests {
             };
             assert!(message.contains(variable), "{variable}={value}: {message}");
         }
+    }
+
+    #[test]
+    fn whatsapp_is_off_unless_networks_are_named_and_then_defaults_to_metas_host() {
+        // Blank, as an unset compose variable arrives, is unset.
+        for variables in [
+            vec![],
+            vec![
+                (environment::WHATSAPP_SIGNALLING_NETWORKS, ""),
+                (environment::WHATSAPP_PROXY, ""),
+            ],
+            vec![(environment::WHATSAPP_SIGNALLING_NETWORKS, " , ")],
+        ] {
+            let config = Config::load(None, environment(&variables)).expect("loads");
+            assert!(!config.whatsapp.is_enabled(), "{variables:?}");
+            assert_eq!(config.whatsapp, WhatsAppConfig::default(), "{variables:?}");
+        }
+        let config = Config::load(None, environment(&whatsapp_enabled())).expect("loads");
+        assert!(config.whatsapp.is_enabled());
+        assert_eq!(config.whatsapp.proxy, "wa.meta.vc:5061");
+        assert_eq!(
+            config.whatsapp.proxy(),
+            Some(TeamsProxy {
+                host: "wa.meta.vc".to_owned(),
+                port: 5061,
+            })
+        );
+        assert_eq!(
+            config
+                .whatsapp
+                .signalling_networks()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            vec!["192.0.2.0/24", "2001:db8::/32"]
+        );
+    }
+
+    fn whatsapp_enabled() -> Vec<(&'static str, &'static str)> {
+        vec![
+            (
+                environment::WHATSAPP_SIGNALLING_NETWORKS,
+                "192.0.2.0/24, 2001:db8::/32",
+            ),
+            (environment::PROXY_DIR, "/proxy"),
+        ]
+    }
+
+    #[test]
+    fn every_whatsapp_setting_comes_from_the_environment() {
+        let mut variables = whatsapp_enabled();
+        variables.push((environment::WHATSAPP_PROXY, "[::1]:15061"));
+        let config = Config::load(None, environment(&variables)).expect("loads");
+        assert_eq!(
+            config.whatsapp.proxy(),
+            Some(TeamsProxy {
+                host: "[::1]".to_owned(),
+                port: 15061,
+            })
+        );
+        assert_eq!(config.whatsapp.signalling_networks.len(), 2);
+    }
+
+    #[test]
+    fn a_whatsapp_setting_that_cannot_be_honoured_is_refused_naming_its_variable() {
+        // The positive control: these alone are a working configuration.
+        assert!(Config::load(None, environment(&whatsapp_enabled())).is_ok());
+
+        for (variable, value) in [
+            (environment::WHATSAPP_SIGNALLING_NETWORKS, "192.0.2.1/24"),
+            (environment::WHATSAPP_SIGNALLING_NETWORKS, "0.0.0.0/0"),
+            (environment::WHATSAPP_SIGNALLING_NETWORKS, "not-a-network"),
+            (environment::WHATSAPP_PROXY, "wa.meta.vc"),
+            (environment::WHATSAPP_PROXY, "wa meta:5061"),
+            (environment::WHATSAPP_PROXY, "wa.meta.vc:0"),
+        ] {
+            let mut variables = whatsapp_enabled();
+            variables.retain(|(name, _)| *name != variable);
+            variables.push((variable, value));
+            let message = match Config::load(None, environment(&variables)) {
+                Ok(_) => panic!("{variable}={value} was accepted"),
+                Err(error) => error.to_string(),
+            };
+            assert!(message.contains(variable), "{variable}={value}: {message}");
+        }
+    }
+
+    #[test]
+    fn whatsapp_needs_the_public_tls_listener_which_is_the_proxys() {
+        let mut variables = whatsapp_enabled();
+        variables.retain(|(name, _)| *name != environment::PROXY_DIR);
+        let message = Config::load(None, environment(&variables))
+            .expect_err("no proxy")
+            .to_string();
+        assert!(message.contains(environment::PROXY_DIR), "{message}");
+        // The positive control: the proxy alone, with WhatsApp off, is as valid as ever.
+        assert!(Config::load(None, environment(&[(environment::PROXY_DIR, "/proxy")])).is_ok());
+    }
+
+    #[test]
+    fn whatsapp_is_refused_in_single_organisation_mode_naming_both_variables() {
+        // Called directly: through `load` the proxy WhatsApp needs is refused in this mode first, so the
+        // WhatsApp refusal itself is only reachable on a configuration built by hand.
+        let mut config = Config::load(None, environment(&[])).expect("loads");
+        config.single_organisation = Some("install-0042".to_owned());
+        // The positive control: the mode without WhatsApp passes this check.
+        assert!(config.check_single_organisation().is_ok());
+        config.whatsapp.signalling_networks = vec!["192.0.2.0/24".to_owned()];
+        let message = config
+            .check_single_organisation()
+            .expect_err("refused")
+            .to_string();
+        assert!(
+            message.contains(environment::WHATSAPP_SIGNALLING_NETWORKS),
+            "{message}"
+        );
+        assert!(
+            message.contains(environment::SINGLE_ORGANISATION),
+            "{message}"
+        );
     }
 
     #[test]

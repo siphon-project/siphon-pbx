@@ -362,6 +362,23 @@ pub struct TeamsSbc {
     pub server_ca: Option<String>,
 }
 
+/// The gateway group Meta's SIP host is rendered as, statically: siphon-sip's http gateway rows cannot carry
+/// `session_modification`, and the http reconcile never touches a static group. A trunk's group is its id, a
+/// UUID, and [`TEAMS_GATEWAY_GROUP`](crate::config::TEAMS_GATEWAY_GROUP) is `teams`, so this name cannot
+/// collide with either.
+pub const WHATSAPP_GATEWAY_GROUP: &str = crate::config::WHATSAPP_GATEWAY_GROUP;
+
+/// The deployment as a WhatsApp Business Calling endpoint, as siphon-sip has to be told it. Meta connects to
+/// the listener the phones' TLS goes through, so there is no listener or certificate here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WhatsAppGateway {
+    /// Meta's SIP host as `host:port`, reached over TLS: the group's one destination.
+    pub proxy: String,
+    /// The networks Meta's SIP edge sends from, as CIDRs: the group's `source_networks`, so a call from
+    /// them is a call from WhatsApp, and exempt from the abuse controls.
+    pub signalling_networks: Vec<String>,
+}
+
 /// What siphon-pbx sets in siphon-sip's configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Telephony {
@@ -534,6 +551,9 @@ pub struct Telephony {
     /// The deployment as a Microsoft Teams Direct Routing SBC, when it is one. `None` renders exactly the
     /// file a PBX without Teams always had. See [`TeamsSbc`].
     pub teams: Option<TeamsSbc>,
+    /// The deployment as a WhatsApp Business Calling endpoint, when it is one. `None` renders exactly the
+    /// file a PBX without WhatsApp always had. See [`WhatsAppGateway`].
+    pub whatsapp: Option<WhatsAppGateway>,
     /// An extra SIP-over-TCP listener on the address the other siphon-pbx nodes reach this one at, when
     /// SIP binds a single address that is not that one: where another node's signed hop arrives (see
     /// `cluster_hop`). An address and a port. `None` renders exactly the file a single node always had,
@@ -795,6 +815,14 @@ pub enum RenderError {
         "the Teams signalling network \"{value}\" is not a usable CIDR: siphon-sip would drop it from its exemptions without a word, so Microsoft's proxies would be scored like strangers"
     )]
     TeamsNetwork { value: String },
+    #[error(
+        "the WhatsApp signalling network \"{value}\" is not a usable CIDR: siphon-sip would drop it from its exemptions without a word, so Meta would be scored like a stranger"
+    )]
+    WhatsAppNetwork { value: String },
+    #[error(
+        "the WhatsApp proxy {value:?} is not a host and port siphon-sip can dial over TLS: {reason}"
+    )]
+    WhatsAppProxy { value: String, reason: String },
     #[error("{variable}: {reason}", variable = DIGEST_ALGORITHMS_VARIABLE)]
     DigestAlgorithms { reason: String },
 }
@@ -1871,7 +1899,35 @@ struct ServerIdentity<'a> {
 #[derive(Serialize)]
 struct Gateway<'a> {
     backend: &'static str,
-    http: GatewaySource<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    http: Option<GatewaySource<'a>>,
+    /// Static groups, which the http source's reconcile never touches: the ones a gateway row cannot
+    /// describe. Empty renders no key.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    groups: Vec<GatewayGroup<'a>>,
+}
+
+/// Meta's SIP host as a static gateway group: `session_modification: barred` because Meta fails a call on
+/// any re-INVITE or UPDATE, and no probe because its edge does not answer OPTIONS, so probing would only
+/// flap the destination down.
+#[derive(Serialize)]
+struct GatewayGroup<'a> {
+    name: &'static str,
+    algorithm: &'static str,
+    session_modification: &'static str,
+    probe: GatewayProbe,
+    source_networks: &'a [String],
+    destinations: Vec<GatewayDestination>,
+}
+
+#[derive(Serialize)]
+struct GatewayProbe {
+    enabled: bool,
+}
+
+#[derive(Serialize)]
+struct GatewayDestination {
+    uri: String,
 }
 
 #[derive(Serialize)]
@@ -2838,6 +2894,41 @@ pub fn rendered_profile_names(teams: bool) -> Vec<&'static str> {
     media_profiles(teams).into_keys().collect()
 }
 
+/// The `gateway:` block: the http source for the carriers a call may be placed out through, when there is a
+/// token to serve them with, and Meta's SIP host as a static group when the deployment takes WhatsApp calls.
+/// With neither there is no block, and no call can be placed out. WhatsApp without the source renders the
+/// static group alone, under the backend that reads nothing else.
+fn gateway(telephony: &Telephony) -> Option<Gateway<'_>> {
+    let http = telephony.gateway_url.as_ref().map(|url| GatewaySource {
+        url: url.clone(),
+        refresh_secs: PROVISIONING_REFRESH_SECS,
+        timeout_ms: PROVISIONING_TIMEOUT_MS,
+        auth_header: &telephony.internal_auth_header,
+    });
+    let groups: Vec<GatewayGroup<'_>> = telephony
+        .whatsapp
+        .iter()
+        .map(|whatsapp| GatewayGroup {
+            name: WHATSAPP_GATEWAY_GROUP,
+            algorithm: "weighted",
+            session_modification: "barred",
+            probe: GatewayProbe { enabled: false },
+            source_networks: &whatsapp.signalling_networks,
+            destinations: vec![GatewayDestination {
+                uri: format!("sip:{};transport=tls", whatsapp.proxy),
+            }],
+        })
+        .collect();
+    if http.is_none() && groups.is_empty() {
+        return None;
+    }
+    Some(Gateway {
+        backend: if http.is_some() { "http" } else { "static" },
+        http,
+        groups,
+    })
+}
+
 /// Render siphon-sip's configuration.
 #[allow(clippy::too_many_lines)] // renders one document: a section per listener and feature, in file order
 pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
@@ -3012,6 +3103,25 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
             }
         }
     }
+    // Meta's ranges after Microsoft's, for the same reason, and refused rather than dropped for the same one.
+    if let Some(whatsapp) = &telephony.whatsapp {
+        if let Err(reason) = crate::config::TeamsProxy::parse(&whatsapp.proxy) {
+            return Err(RenderError::WhatsAppProxy {
+                value: whatsapp.proxy.clone(),
+                reason,
+            });
+        }
+        for cidr in &whatsapp.signalling_networks {
+            if !is_usable_cidr(cidr) {
+                return Err(RenderError::WhatsAppNetwork {
+                    value: cidr.clone(),
+                });
+            }
+            if !exempt_networks.contains(&cidr.as_str()) {
+                exempt_networks.push(cidr);
+            }
+        }
+    }
     // Another node's hop arrives over TCP, at the node's cluster address. A listener siphon-sip cannot bind
     // ends the process, so a value that is not a socket address is refused here; one equal to the SIP
     // listener is not rendered twice, which siphon-sip would refuse as a second bind of one address.
@@ -3121,15 +3231,7 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
             instance_id: telephony.node_id.as_str(),
         },
         registrant,
-        gateway: telephony.gateway_url.as_ref().map(|url| Gateway {
-            backend: "http",
-            http: GatewaySource {
-                url: url.clone(),
-                refresh_secs: PROVISIONING_REFRESH_SECS,
-                timeout_ms: PROVISIONING_TIMEOUT_MS,
-                auth_header: &telephony.internal_auth_header,
-            },
-        }),
+        gateway: gateway(telephony),
         control: Control {
             listen: &telephony.control_listen,
             apps: vec![ControlApp {
@@ -3301,6 +3403,7 @@ mod tests {
             isc_application_server: false,
             node_id: crate::instances::NodeId::default(),
             teams: None,
+            whatsapp: None,
             cluster_listen: None,
             registrar_store: None,
             recordings_dir: "/recordings".to_owned(),
@@ -5751,6 +5854,127 @@ mod tests {
             ]
         );
         assert_eq!(trusted_cidrs(&config), vec!["192.0.2.7/32"]);
+    }
+
+    /// The same settings for a deployment that takes WhatsApp calls.
+    fn telephony_with_whatsapp() -> Telephony {
+        Telephony {
+            whatsapp: Some(WhatsAppGateway {
+                proxy: "wa.meta.vc:5061".to_owned(),
+                signalling_networks: vec!["192.0.2.0/24".to_owned(), "2001:db8::/32".to_owned()],
+            }),
+            ..telephony()
+        }
+    }
+
+    fn rendered_with_whatsapp() -> Value {
+        let text =
+            render(&telephony_with_whatsapp()).unwrap_or_else(|error| panic!("render: {error}"));
+        serde_saphyr::from_str(&text).unwrap_or_else(|error| panic!("not YAML: {error}\n{text}"))
+    }
+
+    #[test]
+    fn a_deployment_without_whatsapp_renders_no_static_gateway_group_and_the_same_exemptions() {
+        let config = rendered();
+        assert!(config["gateway"].get("groups").is_none());
+        assert_eq!(text(&config["gateway"]["backend"]), "http");
+        assert_eq!(trusted_cidrs(&config), vec!["192.0.2.7/32"]);
+    }
+
+    #[test]
+    fn whatsapp_renders_a_static_barred_group_with_no_probe_beside_the_http_source() {
+        let config = rendered_with_whatsapp();
+        let gateway = &config["gateway"];
+        // The http source is untouched: the trunks and Teams are still read from it.
+        assert_eq!(text(&gateway["backend"]), "http");
+        assert_eq!(
+            text(&gateway["http"]["url"]),
+            "http://127.0.0.1:9109/internal/gateways"
+        );
+        assert_eq!(
+            gateway["groups"],
+            serde_json::json!([{
+                "name": "whatsapp",
+                "algorithm": "weighted",
+                "session_modification": "barred",
+                "probe": { "enabled": false },
+                "source_networks": ["192.0.2.0/24", "2001:db8::/32"],
+                "destinations": [{ "uri": "sip:wa.meta.vc:5061;transport=tls" }],
+            }])
+        );
+    }
+
+    #[test]
+    fn the_whatsapp_destination_follows_the_configured_proxy() {
+        let mut telephony = telephony_with_whatsapp();
+        if let Some(whatsapp) = telephony.whatsapp.as_mut() {
+            whatsapp.proxy = "[::1]:15061".to_owned();
+        }
+        let text = render(&telephony).unwrap_or_else(|error| panic!("render: {error}"));
+        let config: Value = serde_saphyr::from_str(&text).expect("yaml");
+        assert_eq!(
+            config["gateway"]["groups"][0]["destinations"][0]["uri"],
+            "sip:[::1]:15061;transport=tls"
+        );
+    }
+
+    #[test]
+    fn whatsapp_without_the_http_source_renders_the_static_group_alone() {
+        let telephony = Telephony {
+            gateway_url: None,
+            ..telephony_with_whatsapp()
+        };
+        let text = render(&telephony).unwrap_or_else(|error| panic!("render: {error}"));
+        let config: Value = serde_saphyr::from_str(&text).expect("yaml");
+        assert_eq!(config["gateway"]["backend"], "static");
+        assert!(config["gateway"].get("http").is_none());
+        assert_eq!(config["gateway"]["groups"][0]["name"], "whatsapp");
+    }
+
+    #[test]
+    fn metas_networks_are_exempt_from_the_abuse_controls_after_the_proxy_and_the_trunks() {
+        let telephony = Telephony {
+            trunk_networks: vec!["198.51.100.0/24".to_owned()],
+            ..telephony_with_whatsapp()
+        };
+        let text = render(&telephony).unwrap_or_else(|error| panic!("render: {error}"));
+        let config: Value = serde_saphyr::from_str(&text).expect("yaml");
+        assert_eq!(
+            trusted_cidrs(&config),
+            vec![
+                "192.0.2.7/32",
+                "198.51.100.0/24",
+                "192.0.2.0/24",
+                "2001:db8::/32"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_whatsapp_network_or_proxy_siphon_sip_could_not_use_is_refused_not_dropped() {
+        for network in ["192.0.2.0", "192.0.2.0/0", "192.0.2.0/33", "garbage/8"] {
+            let mut telephony = telephony_with_whatsapp();
+            if let Some(whatsapp) = telephony.whatsapp.as_mut() {
+                whatsapp.signalling_networks.push(network.to_owned());
+            }
+            assert!(
+                matches!(
+                    render(&telephony),
+                    Err(RenderError::WhatsAppNetwork { ref value }) if value == network
+                ),
+                "{network}"
+            );
+        }
+        for proxy in ["wa.meta.vc", "wa.meta.vc:0", "a b:5061"] {
+            let mut telephony = telephony_with_whatsapp();
+            if let Some(whatsapp) = telephony.whatsapp.as_mut() {
+                whatsapp.proxy = proxy.to_owned();
+            }
+            assert!(
+                matches!(render(&telephony), Err(RenderError::WhatsAppProxy { .. })),
+                "{proxy}"
+            );
+        }
     }
 
     #[test]
