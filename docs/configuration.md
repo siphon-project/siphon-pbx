@@ -1050,9 +1050,9 @@ number's media with SDES on Meta's side (the number's calling settings). An orga
 then binds each business number to WhatsApp under Integrations in the console (or
 `PUT /api/v1/whatsapp/numbers/{number}`); a call from Meta to a bound number runs the flow that claims the number,
 else the organisation's catch-all, and a number nobody has bound is answered `404`. Calls toward a WhatsApp user
-are not placed yet. A WhatsApp call is never bridged to an outside line (a carrier trunk or an IMS breakout): a dial-out,
+are not placed yet. A WhatsApp call is never bridged to an outside line (a carrier trunk): a dial-out,
 forward or transfer to an outside number takes its no-route or unavailable port, so the flow should end in a phone
-or voicemail there.
+or voicemail there. An extension's own IMS line is the user's handset, not an outside line, so it still rings.
 
 siphon-sip is rendered with a `whatsapp` gateway group that sends no re-INVITE or UPDATE toward Meta (Meta fails a
 call on either): no session timer runs on that leg, a hold or re-offer from the other side is answered locally,

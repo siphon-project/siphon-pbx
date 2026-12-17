@@ -962,7 +962,8 @@ impl CallerOrigin {
     }
 
     /// Whether a call from this caller may be bridged to a line outside the organisation: a carrier
-    /// trunk, an IMS breakout, a number a REFER sends the caller's side to. **False for a WhatsApp
+    /// trunk, a number a REFER sends the caller's side to (an extension's own IMS line is its user's handset,
+    /// not an outside line, and is not asked about). **False for a WhatsApp
     /// caller**, whose call Meta's terms keep off the public telephone network. Asked at the one place a
     /// carrier leg is built (`outbound_leg`) and for a bot's REFER to a number, and it
     /// follows the call's origin, which a transfer does not change.
