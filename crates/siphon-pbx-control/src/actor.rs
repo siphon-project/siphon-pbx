@@ -17566,13 +17566,8 @@ pub(crate) mod tests {
         }
     }
 
-    #[allow(clippy::too_many_lines)] // the one harness every call test is driven through
-    async fn run_call_with(
-        mut resolver: FakeResolver,
-        handover: Handover,
-        plan: Plan,
-        history: FakeHistory,
-    ) -> Finished {
+    /// What a plan says about the organisation rather than the call, set on the resolver that answers for it.
+    fn organisation_from_plan(resolver: &mut FakeResolver, plan: &Plan) {
         // Where the bots are belongs to the organisation rather than to the call, but a test says it once
         // in its plan beside what a bot then does.
         if !plan.voice_bots.is_empty() {
@@ -17585,6 +17580,29 @@ pub(crate) mod tests {
         if plan.transfer_settings.is_some() {
             resolver.transfer_settings = plan.transfer_settings.clone();
         }
+    }
+
+    /// The originator of [`run_call_with`], under the plan's caps.
+    fn originator_for(plan: &Plan) -> FakeOriginator {
+        FakeOriginator {
+            limits: siphon_pbx_core::originate::Limits::new(
+                plan.call_limit.unwrap_or(5),
+                plan.calls_per_minute.unwrap_or(100),
+                Duration::from_secs(60),
+            ),
+            placed: Mutex::new(Vec::new()),
+            permits: Mutex::new(Vec::new()),
+            connected: !plan.originator_disconnected,
+        }
+    }
+
+    async fn run_call_with(
+        mut resolver: FakeResolver,
+        handover: Handover,
+        plan: Plan,
+        history: FakeHistory,
+    ) -> Finished {
+        organisation_from_plan(&mut resolver, &plan);
         let context_asks = Arc::clone(&resolver.context_asks);
         let placed_flow = flow_placed_with(&plan, &resolver);
         let history = Arc::new(history);
@@ -17608,16 +17626,7 @@ pub(crate) mod tests {
         // The originator a bot's request for a call back reaches: it records what it is asked to place, and
         // holds each call's place under the organisation's cap, which the one `Limits` also counts for a
         // transfer to a number.
-        let originator = Arc::new(FakeOriginator {
-            limits: siphon_pbx_core::originate::Limits::new(
-                plan.call_limit.unwrap_or(5),
-                plan.calls_per_minute.unwrap_or(100),
-                Duration::from_secs(60),
-            ),
-            placed: Mutex::new(Vec::new()),
-            permits: Mutex::new(Vec::new()),
-            connected: !plan.originator_disconnected,
-        });
+        let originator = Arc::new(originator_for(&plan));
         let originate_slot = Arc::new(crate::originate::OriginateSlot::default());
         if !plan.no_originator {
             originate_slot
