@@ -807,6 +807,11 @@ pub fn router(state: AppState) -> Router {
             "/operator/organisations/{id}/default-outbound-flow",
             post(routes::numbers::operator_apply_default_outbound_flow),
         )
+        .route(
+            "/operator/organisations/{id}/default-placed-flow",
+            post(routes::default_placed_flow::operator_apply)
+                .put(routes::default_placed_flow::operator_amend),
+        )
         // Replacing the flow that answers the catch-all with the default-flow template, as a new version.
         .route(
             "/operator/organisations/{id}/default-flow/replace",

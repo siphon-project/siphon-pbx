@@ -982,6 +982,17 @@ pub fn refusal_message(validation: &Validation) -> String {
     format!("the flow would not validate: {}", errors.join("; "))
 }
 
+/// [`Error::DraftPending`] when `draft` is not `live`: publishing a change to the live version would publish or
+/// replace the administrator's unpublished edits. The one check every amendment of a live version makes.
+pub(crate) fn refuse_pending_draft(name: &str, draft: &Flow, live: &Flow) -> Result<()> {
+    if draft != live {
+        return Err(Error::DraftPending(format!(
+            "the flow \u{201c}{name}\u{201d} has changes that are not published, and publishing this would publish or replace them; publish or discard them first"
+        )));
+    }
+    Ok(())
+}
+
 /// Change what a flow's inbound block claims, as one new published version, in one transaction.
 ///
 /// **It edits the live version, not the draft**, and refuses to when the two differ ([`Error::DraftPending`]):
@@ -1060,11 +1071,7 @@ pub async fn amend_inbound(
     {
         return Err(Error::NoDeploymentVoiceBot);
     }
-    if draft != live {
-        return Err(Error::DraftPending(format!(
-            "the flow \u{201c}{name}\u{201d} has changes that are not published, and publishing this would publish or replace them; publish or discard them first"
-        )));
-    }
+    refuse_pending_draft(&name, &draft, &live)?;
     let stored = to_stored("flow", &amended)?;
     transaction
         .execute(

@@ -404,6 +404,17 @@ pub const ROUTES: &[Route] = &[
         "/operator/organisations/{id}/default-outbound-flow",
         FLOWS_WRITE,
     ),
+    // The flow the organisation's placed calls run, made and amended: `flows:write`, as the other default flows.
+    route(
+        "POST",
+        "/operator/organisations/{id}/default-placed-flow",
+        FLOWS_WRITE,
+    ),
+    route(
+        "PUT",
+        "/operator/organisations/{id}/default-placed-flow",
+        FLOWS_WRITE,
+    ),
     // The numbers it owns, which a flow may claim only from, so `numbers:write` can make a number claimable
     // and `numbers:read` can read the list.
     route(

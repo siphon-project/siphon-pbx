@@ -81,7 +81,7 @@ A response to every route in this document carries `Cache-Control: no-store`.
 | `extensions:credentials` | Issuing, rotating and revoking the SIP credential of an extension. It opens the two credential routes and nothing else; it does not read or write extensions, so a system that provisions phones holds it **beside** `extensions:write`. |
 | `numbers:read` | `GET` of an organisation's numbers: every number, block of numbers and catch-all its live flows claim, and the flow each leads to; and `GET` of the numbers the organisation **owns**. |
 | `numbers:write` | Making an organisation the **owner** of a number or a block of numbers, and taking one away; and attaching a number or a block of numbers to one of the organisation's flows, and detaching it. Each attach or detach is a new published version of that flow. It reads and edits nothing else of a flow. |
-| `flows:write` | Applying the default flow and the default outbound flow to an organisation. It writes no other flow. |
+| `flows:write` | Applying the default flow, the default outbound flow and the flow its placed calls run to an organisation. It writes no other flow. |
 | `calls:web` | Asking for a [web-call token](#web-calls) for an organisation, and reading back what became of one. It costs the organisation calls, so no other scope implies it. The organisation's limits on web calls are read with `organisations:read` and set with `organisations:write`. |
 | `calls:originate` | [Placing a call](#placed-calls) for an organisation, and reading back what became of one. It costs the organisation calls, so no other scope implies it, and it is not an organisation API token's `calls:originate`: it opens only the two operator routes. |
 | `prompts:read` | `GET` of an organisation's [prompts](#prompts) and of a prompt's audio. What a prompt holds is what callers are played, so no other scope implies it. |
@@ -1040,6 +1040,60 @@ The body chooses what the carrier is sent; `{}` takes both defaults:
 
 Two requests at once leave one flow: the second is answered 409 `flow_exists`.
 
+### `POST /operator/organisations/{organisation}/default-placed-flow`
+
+Scope `flows:write`. **Give the organisation the flow its placed calls run**, so that a call you place for it is
+recorded: an outbound flow, published, that on the answer plays an optional announcement, starts the recording,
+then hands the call to a voice bot. A call placed with `destination.voice_bot` runs no flow and is not recorded; a
+call placed with `destination.flow` naming this flow is. The recording follows the same rules as the default
+flow's: the record step plays nothing itself, and if the engine cannot record, the call is still handed to the bot.
+
+```json
+{ "voice_bot": "operator", "announcement": "5b0c3f7e-2a4d-4e0f-9a4b-1c2d3e4f5a6b", "max_secs": 900, "name": "Calls we place" }
+```
+
+| Field | Default | |
+| --- | --- | --- |
+| `voice_bot` | required | `operator` (the bot the deployment provides) or the id of one of the organisation's own bots. |
+| `announcement` | none | The id of one of the organisation's prompts (upload one with `prompts:write`), played before the recording starts. |
+| `max_secs` | `600` | The longest the conversation may last, 1 to 14400. |
+| `name` | `Calls we place` | The flow's name, at most 80 characters. **An organisation keeps one flow per name**, so a second one, for another bot, is made by giving another `name`. |
+
+```json
+{ "flow_id": "2f4a6c8e-1b3d-4e5f-8a7b-9c0d1e2f3a4b", "flow_name": "Calls we place" }
+```
+
+- **201** and the answer: the flow was created and published.
+- 403 `missing_scope`: the token lacks `flows:write`.
+- 404 `not_found`: no such organisation.
+- 409 `flow_exists`: the organisation already has a flow of that name. The answer carries its id as
+  `error.flow_id`, so an integrator that lost the id finds it again without `flows:read`. Nothing is written.
+- 409 `no_deployment_voice_bot`: `operator` was asked for and the deployment has no voice bot.
+- 422 `invalid`: the message begins with the field that is wrong: `voice_bot` (not `operator` and not a bot of the
+  organisation), `announcement` (not a prompt of the organisation), `max_secs` (outside 1 to 14400) or `name`
+  (empty, or over 80 characters). A body naming a field the route does not take, or no `voice_bot`, is 422
+  `bad_request`.
+
+`PUT` on the same path **sets the flow of that name to the body** (the same fields, `voice_bot` required and the
+other settings back at their defaults when left out), as a new published version: **201** `{ "flow_id", "flow_name",
+"live_version" }`, or **200** with nothing written when the live version already is that. The version it replaces
+stays as it was, and a call that entered it keeps it. The flow is made again from the body, so another edit made to
+its live version in the console and published (a block, a cable) does not survive. 409 `draft_pending` when the
+flow has changes nobody published, which this would otherwise replace; publish or discard them first (decided after
+the 200 check, so a repeat of a request already applied is still answered). 404 when the organisation has no flow
+of that name; the other refusals are the `POST`'s. It is audited as
+`flow.placed_call_flow_set`.
+
+To place a call onto it, send the flow's id as the destination, with your own label if you want one:
+
+```json
+{ "to": "+15550100", "destination": { "flow": "2f4a6c8e-1b3d-4e5f-8a7b-9c0d1e2f3a4b", "external_ref": "order-1234" } }
+```
+
+to [`POST /operator/organisations/{organisation}/calls`](#post-operatororganisationsorganisationcalls). The bot
+is the flow's, so `instructions` and `max_secs` are not sent beside a `flow`; the `external_ref` reaches the bot in
+its brief.
+
 ### Effects of a write
 
 Every change to a flow is one published version, written in the organisation's audit log as the operator with the
@@ -1047,7 +1101,7 @@ token's name, and a call that enters the flow afterwards enters that version; a 
 version it entered on. An attach or detach writes `flow.published` (`<flow> version <n>`) and
 `flow.number_attached`, `flow.number_detached`, `flow.number_range_attached` or `flow.number_range_detached`
 (`<number or from-to> on <flow>`); applying the default flow writes `flow.created` and `flow.published`, and
-applying the default outbound flow writes those and `organisation.outbound_flow_set`. A request
+applying the default outbound flow writes those and `organisation.outbound_flow_set`, and making the flow placed calls run writes `flow.created` and `flow.published`. A request
 that changed nothing (a 200, a 404) and a refused one write nothing in the organisation's log; a refusal for a
 missing scope is in the deployment's own log. What a number leads to is read by calls from the moment the request
 is answered: nothing is restarted.

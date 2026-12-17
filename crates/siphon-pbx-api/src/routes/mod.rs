@@ -11,6 +11,7 @@ pub mod carrier_networks;
 pub mod cdr_delivery;
 pub mod cdrs;
 pub mod copilot;
+pub mod default_placed_flow;
 pub mod directory;
 pub mod extensions;
 pub mod feature_codes;

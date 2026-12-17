@@ -1136,6 +1136,174 @@
         }
       }
     },
+    "/operator/organisations/{id}/default-placed-flow": {
+      "post": {
+        "summary": "Give the organisation the flow its placed calls run",
+        "description": "Makes and publishes an outbound flow: once the number answers, an optional announcement (`announcement`, a prompt of the organisation), then the recording, then a voice bot (`voice_bot`, `operator` or the id of one of the organisation's bots), with the conversation limited to `max_secs` (1 to 14400, 600 when absent). A call placed with `destination.flow` naming it runs these steps; a call placed with `destination.voice_bot` runs no flow and is not recorded. If the engine cannot record, the call is still handed to the bot. The flow is named `Calls we place` unless `name` says another, so an organisation can keep one per bot. 409 `flow_exists`, carrying `flow_id`, when the organisation has a flow of that name: treat it as done, or amend it with PUT. 409 `no_deployment_voice_bot` when `operator` is asked for and the deployment has none. 422 `invalid` for a wrong `voice_bot`, `announcement`, `max_secs` or `name`, the message beginning with the field.",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "post_operator_organisations_id_default_placed_flow",
+        "security": [
+          {
+            "operatorToken": [
+              "flows:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DefaultPlacedFlowRequest"
+              },
+              "example": {
+                "voice_bot": "operator",
+                "announcement": "5b0c3f7e-2a4d-4e0f-9a4b-1c2d3e4f5a6b",
+                "max_secs": 900
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created and published. Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DefaultFlow"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "put": {
+        "summary": "Change the flow the organisation's placed calls run",
+        "description": "Sets the organisation's flow of this name (`Calls we place` when `name` is absent) to the body, which names every setting as the POST does, as a new published version; the version it replaces stays as it was and a call that entered it keeps it. The flow is made again from the body, so another edit made to its live version in the console and published does not survive, 201 with the new version; 200 and no new version when the live version already is that. 409 `draft_pending` when the flow has unpublished changes, which this would replace. 404 when the organisation has no flow of that name; the other refusals are the POST's.",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "put_operator_organisations_id_default_placed_flow",
+        "security": [
+          {
+            "operatorToken": [
+              "flows:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DefaultPlacedFlowRequest"
+              },
+              "example": {
+                "voice_bot": "operator",
+                "announcement": "5b0c3f7e-2a4d-4e0f-9a4b-1c2d3e4f5a6b",
+                "max_secs": 900
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The live version already was that; nothing was written. Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DefaultPlacedFlowAmended"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "A new version carrying the change is live. Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DefaultPlacedFlowAmended"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
     "/operator/organisations/{id}/dialling-plan": {
       "get": {
         "summary": "Read the dialling plan",
@@ -12575,6 +12743,60 @@
         },
         "required": [
           "confirm"
+        ],
+        "additionalProperties": false
+      },
+      "DefaultPlacedFlowRequest": {
+        "type": "object",
+        "properties": {
+          "voice_bot": {
+            "type": "string",
+            "description": "`operator` (the bot the deployment provides) or the id of one of the organisation's own bots."
+          },
+          "announcement": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The id of one of the organisation's prompts, played before the recording starts. Absent or null: none."
+          },
+          "max_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The longest the conversation may last, in seconds: 1 to 14400. 600 when absent."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The flow's name, at most 80 characters, which is also what tells an organisation's flows of this kind apart. `Calls we place` when absent."
+          }
+        },
+        "required": [
+          "voice_bot"
+        ],
+        "additionalProperties": false
+      },
+      "DefaultPlacedFlowAmended": {
+        "type": "object",
+        "properties": {
+          "flow_id": {
+            "type": "string"
+          },
+          "flow_name": {
+            "type": "string"
+          },
+          "live_version": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "flow_id",
+          "flow_name",
+          "live_version"
         ],
         "additionalProperties": false
       },

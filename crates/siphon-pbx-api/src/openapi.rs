@@ -365,6 +365,10 @@ mod tests {
             ("POST", "/operator/organisations/{id}/default-outbound-flow") => {
                 reads_as::<siphon_pbx_core::default_outbound_flow::DefaultOutboundFlow>
             }
+            ("POST", "/operator/organisations/{id}/default-placed-flow")
+            | ("PUT", "/operator/organisations/{id}/default-placed-flow") => {
+                reads_as::<siphon_pbx_core::default_placed_flow::PlacedFlowRequest>
+            }
             ("POST", "/calls") => reads_as::<placed_calls::NewCall>,
             ("POST", "/operator/organisations/{id}/calls") => reads_as::<placed_calls::NewCall>,
             ("POST", "/calls/live/{id}/translation") => {

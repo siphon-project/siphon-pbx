@@ -3663,9 +3663,13 @@ async fn a_call_placed_with_a_flow_announces_records_and_then_hands_the_answered
 
 /// What the flow's voice block told its bot while the call was up, for a call placed with `request`.
 async fn the_flows_voice_brief_for(request: Request) -> serde_json::Value {
+    the_voice_brief_of(announce_record_bot(60), request).await.0
+}
+
+/// What `flow`'s voice block told its bot for a call placed with `request`, and the verbs the call was given.
+async fn the_voice_brief_of(flow: Flow, request: Request) -> (serde_json::Value, Vec<Verb>) {
     let harness = harness(
-        FakeResolver::new(Some(outbound(&[FIRST_TRUNK])))
-            .with_the_flow_to_run(announce_record_bot(60)),
+        FakeResolver::new(Some(outbound(&[FIRST_TRUNK]))).with_the_flow_to_run(flow),
         vec![Script::Placed {
             first: vec![answered()],
             on_hangup: vec![ended("bye", None)],
@@ -3682,7 +3686,10 @@ async fn the_flows_voice_brief_for(request: Request) -> serde_json::Value {
         .first()
         .cloned()
         .expect("the flow's voice block took the call");
-    serde_json::to_value(brief).expect("json")
+    (
+        serde_json::to_value(brief).expect("json"),
+        harness.placer.verbs(),
+    )
 }
 
 #[tokio::test]
@@ -3696,6 +3703,35 @@ async fn a_call_placed_with_a_flow_and_a_label_tells_the_flows_voice_block_bot_t
     assert_eq!(brief["instructions"], "Confirm the delivery window.");
     // The control: the same flow placed with no label says none, never null and never an empty string.
     let brief = the_flows_voice_brief_for(to_the_flow()).await;
+    assert!(brief.get("external_ref").is_none(), "{brief}");
+}
+
+#[tokio::test]
+async fn a_call_placed_onto_the_default_placed_flow_announces_records_and_briefs_the_bot_with_its_label()
+ {
+    let flow = siphon_pbx_core::default_placed_flow::build(
+        &siphon_pbx_core::default_placed_flow::DefaultPlacedFlow {
+            name: "Calls we place".to_owned(),
+            voice_bot: siphon_pbx_flow::ids::VoiceBotId::from(BOT),
+            announcement: Some(siphon_pbx_flow::ids::PromptId::from("calls-are-recorded")),
+            max_secs: 60,
+        },
+    );
+    let (brief, verbs) = the_voice_brief_of(
+        flow.clone(),
+        Request {
+            external_ref: Some("order-1234".to_owned()),
+            ..to_the_flow()
+        },
+    )
+    .await;
+    assert_eq!(brief["external_ref"], "order-1234", "{brief}");
+    let played = position_of(&verbs, "play").expect("the announcement was played");
+    let recorded = position_of(&verbs, "record_start").expect("the recording was started");
+    let handed = position_of(&verbs, "attach_bot").expect("the bot was attached");
+    assert!(played < recorded && recorded < handed, "{verbs:?}");
+    // The control: with no label the brief says none.
+    let (brief, _) = the_voice_brief_of(flow, to_the_flow()).await;
     assert!(brief.get("external_ref").is_none(), "{brief}");
 }
 

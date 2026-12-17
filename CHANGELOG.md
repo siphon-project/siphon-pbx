@@ -18,6 +18,13 @@ All notable changes to siphon-pbx are documented here. The format follows
   (operator token scope `extensions:credentials`) answers the same `{"ice_servers": [...]}` as the signed-in user's
   route, with a short-lived TURN credential tagged with the extension and `turns:` URIs on the organisation's own
   hostname. The list is empty when no relay is configured, and an unknown extension is a 404.
+- **A flow for the calls an organisation places, from the operator API.** `POST /operator/organisations/{id}/default-placed-flow`
+  (scope `flows:write`) makes and publishes an outbound flow: an optional announcement (`announcement`, a prompt of the
+  organisation), the recording, then a voice bot (`voice_bot`, `operator` or one of the organisation's bots, limited to
+  `max_secs`, 600 when absent), so a call placed with `destination.flow` is recorded without anybody drawing the flow in the
+  console. `name` keeps one such flow per bot (`Calls we place` when absent); a name that is taken answers 409 `flow_exists`
+  with the existing `flow_id`. `PUT` on the same path sets the flow of a name to a new body as a new published version.
+  Each wrong field is a 422 that begins with its name.
 
 ### Changed
 
