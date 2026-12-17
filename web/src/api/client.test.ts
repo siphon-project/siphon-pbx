@@ -3,6 +3,7 @@ import { ApiError, api, whenUnauthorized } from "./client";
 import templateFixture from "./default-flow-template.fixture.json";
 import iceServersFixture from "./ice-servers.fixture.json";
 import teamsFixture from "./teams.fixture.json";
+import whatsappFixture from "./whatsapp.fixture.json";
 import originsFixture from "./websocket-origins.fixture.json";
 import type { Prompt } from "./types";
 
@@ -146,6 +147,32 @@ describe("the Teams API", () => {
       body: JSON.stringify({ number: "+15550101" }),
       credentials: "same-origin",
     });
+  });
+
+  it("binds and unbinds a WhatsApp number at its own path, the plus escaped", async () => {
+    const fetch = vi.fn<(url: string, init: RequestInit) => Promise<Response>>(
+      async (url) =>
+        new Response(
+          JSON.stringify(url.endsWith("/whatsapp") ? whatsappFixture : whatsappFixture.numbers[0]),
+          { status: 200 },
+        ),
+    );
+    vi.stubGlobal("fetch", fetch);
+
+    const connection = await api.whatsapp.get();
+    expect(connection.numbers).toHaveLength(2);
+    await expect(api.whatsapp.bind("+442079460120")).resolves.toEqual(whatsappFixture.numbers[0]);
+    expect(fetch).toHaveBeenLastCalledWith("/api/v1/whatsapp/numbers/%2B442079460120", {
+      method: "PUT",
+      headers: { "X-Requested-With": "siphon-pbx", "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+      credentials: "same-origin",
+    });
+    await api.whatsapp.unbind("+442079460120");
+    expect(fetch).toHaveBeenLastCalledWith(
+      "/api/v1/whatsapp/numbers/%2B442079460120",
+      expect.objectContaining({ method: "DELETE" }),
+    );
   });
 
   it("clears an organisation's label with a DELETE at the operator address", async () => {

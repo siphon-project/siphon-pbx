@@ -23,7 +23,7 @@
 //! | [`FeatureCodes`] | `/feature-codes*` |
 //! | [`Trunks`]       | `/trunks*` |
 //! | [`Settings`]     | `/organisation`, `/organisation/default-locale`, `/organisation/dialling-plan(s)`, `/organisation/outbound-flow`, `/organisation/websocket-origins`, `/system`, `/mail*` |
-//! | [`Integrations`] | `/teams*`, `/settings/transfer-destinations` |
+//! | [`Integrations`] | `/teams*`, `/whatsapp*`, `/settings/transfer-destinations` |
 //! | [`DataSharing`]  | `/ai/*`, `/voice-bots*`, `/voice-runtime`, `/provided-voice-bot`, `/provided-announcement-endpoint`, `/voice-bot-*`, `/announcement-endpoints*`, `/transcriber`, `/translator`, `/recording-delivery*`, `/recording-deliveries*`, `/cdr-delivery*`, `/cdr-deliveries*`, `/siprec` |
 //! | [`AdminOnly`]    | `/users*`, `/tokens*`, `/settings/access*`, `/audit`, `/captures*`, `/identity-provider`, and the permission groups themselves |
 //!

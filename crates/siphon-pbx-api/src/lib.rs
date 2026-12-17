@@ -275,6 +275,9 @@ pub struct AppState {
     /// same value the rendered listener comes from, never rebuilt here. `None` when the deployment is not a
     /// Teams SBC.
     pub teams_listener: Option<Arc<str>>,
+    /// The deployment as a WhatsApp Business Calling endpoint: whether Meta's networks are named, which is
+    /// what lets an organisation bind a number to take WhatsApp calls. Off by default.
+    pub whatsapp: Arc<siphon_pbx_core::config::WhatsAppConfig>,
     /// The node this process runs as. `/internal/registrants` serves its siphon-sip the trunks this node
     /// owns and nothing else.
     pub node: siphon_pbx_core::instances::NodeId,
@@ -1326,6 +1329,13 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/teams/lines/{number}",
             put(routes::teams::bind).delete(routes::teams::unbind),
+        )
+        // The numbers the organisation takes WhatsApp Business Calling calls on, bound by its administrator
+        // from the numbers it owns.
+        .route("/whatsapp", get(routes::whatsapp::connection))
+        .route(
+            "/whatsapp/numbers/{number}",
+            put(routes::whatsapp::bind).delete(routes::whatsapp::unbind),
         )
         .route(
             "/trunks",

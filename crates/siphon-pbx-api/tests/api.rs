@@ -167,6 +167,8 @@ impl App {
             // Not a Teams SBC: the gateway route serves the trunks alone unless a test makes it one.
             teams: Arc::default(),
             teams_listener: None,
+            // Takes no WhatsApp calls unless a test makes it.
+            whatsapp: Arc::default(),
             // The default node, as a single-node deployment runs. It has decided nothing about its trunks
             // until a test beats for it (`beat_for_trunks`), exactly as the binary has not before its
             // first beat.
@@ -187,6 +189,23 @@ impl App {
             state,
             host: host.to_owned(),
             cookie: None,
+        }
+    }
+
+    /// The same browser, at a server that takes WhatsApp Business Calling calls from Meta's networks.
+    fn as_taking_whatsapp(&self) -> Self {
+        let state = AppState {
+            whatsapp: Arc::new(siphon_pbx_core::config::WhatsAppConfig {
+                signalling_networks: vec!["192.0.2.0/24".to_owned()],
+                ..siphon_pbx_core::config::WhatsAppConfig::default()
+            }),
+            ..self.state.clone()
+        };
+        Self {
+            router: router(state.clone()),
+            state,
+            host: self.host.clone(),
+            cookie: self.cookie.clone(),
         }
     }
 
@@ -16687,7 +16706,7 @@ fn route_section(path: &str) -> &'static str {
             "settings",
         ),
         (
-            &["/teams", "/settings/transfer-destinations"],
+            &["/teams", "/whatsapp", "/settings/transfer-destinations"],
             "integrations",
         ),
         (
@@ -24671,6 +24690,171 @@ async fn an_administrator_binds_their_own_extensions_to_teams_users_once_connect
     let again = office.delete(line_201).await;
     assert_eq!(again.status, StatusCode::NOT_FOUND, "{}", again.body);
     assert_eq!(office.get("/api/v1/teams").await.body["lines"], json!([]));
+    test.finish().await.expect("cleanup");
+}
+
+/// **An administrator binds the numbers the organisation owns to take WhatsApp calls, once the deployment
+/// takes them.**
+///
+/// Each refusal is beside the request succeeding: a deployment that takes no WhatsApp calls refuses the
+/// number the one that does accepts, a number the organisation does not own is refused beside the one it
+/// does, a member is refused the path the administrator then uses, and removing the number from the
+/// organisation's list is refused while it takes calls and goes through once it is unbound. An operator
+/// acting as the organisation may bind and unbind, recorded against them.
+///
+/// What `GET /whatsapp` answers is pinned to `web/src/api/whatsapp.fixture.json`, which the web app's tests
+/// read (the timestamps are fixed there). Regenerate with SIPHON_PBX_WRITE_FIXTURES=1.
+#[tokio::test]
+async fn an_administrator_binds_their_own_numbers_to_take_whatsapp_calls_once_the_deployment_does()
+{
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut plain_operator, plain_office) = onboard(&test).await;
+    let mut office = plain_office.as_taking_whatsapp();
+    let mut without = plain_office.at("office.test");
+    without.cookie = plain_office.cookie.clone();
+    let office_id = tenant_of(&test, "office.test").await;
+    let number = "/api/v1/whatsapp/numbers/+442079460120";
+
+    let added = office
+        .json(
+            "POST",
+            "/api/v1/trunks/numbers",
+            json!({ "from": "+442079460120" }),
+        )
+        .await;
+    assert_eq!(added.status, StatusCode::CREATED, "{}", added.body);
+    let entry = added.body["id"].as_str().expect("an id").to_owned();
+
+    // The deployment that takes no WhatsApp calls says so, and refuses the number the other accepts.
+    let off = without.get("/api/v1/whatsapp").await;
+    assert_eq!(off.status, StatusCode::OK, "{}", off.body);
+    assert_eq!(off.body["enabled"], json!(false));
+    assert_eq!(off.body["numbers"], json!([]));
+    let refused = without.json("PUT", number, json!({})).await;
+    assert_eq!(
+        (refused.status, error_code(&refused)),
+        (StatusCode::CONFLICT, "whatsapp_not_enabled"),
+        "{}",
+        refused.body
+    );
+
+    // A number the organisation does not own, and one that is no number, are refused beside the owned one.
+    for (path, why) in [
+        ("/api/v1/whatsapp/numbers/+442079460121", "not owned"),
+        ("/api/v1/whatsapp/numbers/201", "not a number"),
+    ] {
+        let reply = office.json("PUT", path, json!({})).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{why}: {}",
+            reply.body
+        );
+    }
+
+    // A member is refused the very request the administrator then makes.
+    let mut member = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+    let as_member = member.json("PUT", number, json!({})).await;
+    assert_eq!(
+        (as_member.status, error_code(&as_member)),
+        (StatusCode::FORBIDDEN, "section_required"),
+        "{}",
+        as_member.body
+    );
+    let read_as_member = member.get("/api/v1/whatsapp").await;
+    assert_eq!(
+        (read_as_member.status, error_code(&read_as_member)),
+        (StatusCode::FORBIDDEN, "section_required")
+    );
+
+    let bound = office.json("PUT", number, json!({})).await;
+    assert_eq!(bound.status, StatusCode::OK, "{}", bound.body);
+    assert_eq!(bound.body["number"], json!("+442079460120"));
+    let again = office.json("PUT", number, json!({})).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    assert_eq!(again.body, bound.body, "binding it again changes nothing");
+
+    // The number it takes calls on cannot be removed from the organisation's own, until it is unbound.
+    let removal = format!("/api/v1/trunks/numbers/{entry}");
+    let held = office.delete(&removal).await;
+    assert_eq!(held.status, StatusCode::CONFLICT, "{}", held.body);
+    assert!(held.body.to_string().contains("WhatsApp"), "{}", held.body);
+
+    // An operator acting as the organisation may bind and unbind, recorded against them.
+    let id = organisation_id(&mut plain_operator, "office.test").await;
+    let entered = enter_as_the_operator(&mut plain_operator, &id, "office.test").await;
+    let mut inside = entered.as_taking_whatsapp();
+    let extra = inside
+        .json(
+            "POST",
+            "/api/v1/trunks/numbers",
+            json!({ "from": "+442079460121" }),
+        )
+        .await;
+    assert_eq!(extra.status, StatusCode::CREATED, "{}", extra.body);
+    let by_operator = inside
+        .json("PUT", "/api/v1/whatsapp/numbers/+442079460121", json!({}))
+        .await;
+    assert_eq!(by_operator.status, StatusCode::OK, "{}", by_operator.body);
+    let log = office.get("/api/v1/audit").await;
+    assert!(
+        log.body.as_array().expect("a log").iter().any(|entry| {
+            entry["action"] == "whatsapp_number.bound"
+                && entry["subject"] == "+442079460121"
+                && entry["actor_kind"] == "operator"
+        }),
+        "{}",
+        log.body
+    );
+    let _ = office_id;
+
+    let connection = office.get("/api/v1/whatsapp").await;
+    assert_eq!(connection.status, StatusCode::OK, "{}", connection.body);
+    assert_eq!(connection.body["enabled"], json!(true));
+    assert_eq!(connection.body["port"], json!(5061));
+    let listed: Vec<&str> = connection.body["numbers"]
+        .as_array()
+        .expect("numbers")
+        .iter()
+        .map(|entry| entry["number"].as_str().expect("a number"))
+        .collect();
+    assert_eq!(listed, vec!["+442079460120", "+442079460121"]);
+    let mut pinned = connection.body.clone();
+    for entry in pinned["numbers"].as_array_mut().expect("numbers") {
+        entry["created_at"] = json!("2026-01-01T00:00:00Z");
+    }
+    let expected = format!("{}\n", serde_json::to_string_pretty(&pinned).expect("json"));
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api/whatsapp.fixture.json");
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "web/src/api/whatsapp.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+    );
+
+    let unbound = office.delete(number).await;
+    assert_eq!(unbound.status, StatusCode::NO_CONTENT, "{}", unbound.body);
+    let again = office.delete(number).await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND, "{}", again.body);
+    let released = office.delete(&removal).await;
+    assert_eq!(
+        released.status,
+        StatusCode::NO_CONTENT,
+        "the removal goes through once the number is unbound: {}",
+        released.body
+    );
+    let by_operator = inside
+        .delete("/api/v1/whatsapp/numbers/+442079460121")
+        .await;
+    assert_eq!(
+        by_operator.status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        by_operator.body
+    );
     test.finish().await.expect("cleanup");
 }
 

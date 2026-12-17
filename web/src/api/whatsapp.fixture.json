@@ -1,0 +1,18 @@
+{
+  "enabled": true,
+  "hostnames": [
+    "office.test"
+  ],
+  "numbers": [
+    {
+      "created_at": "2026-01-01T00:00:00Z",
+      "number": "+442079460120"
+    },
+    {
+      "created_at": "2026-01-01T00:00:00Z",
+      "number": "+442079460121"
+    }
+  ],
+  "port": 5061,
+  "sip_domain": null
+}

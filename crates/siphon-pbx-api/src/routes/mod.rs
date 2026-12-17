@@ -58,3 +58,4 @@ pub mod voice_recording;
 pub mod web_calls;
 pub mod webrtc;
 pub mod websocket_origins;
+pub mod whatsapp;

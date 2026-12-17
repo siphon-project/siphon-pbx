@@ -1569,6 +1569,7 @@ async fn serve(
         isc_sources: config.isc.trusted_networks().into(),
         originate,
         teams: Arc::new(config.teams.clone()),
+        whatsapp: Arc::new(config.whatsapp.clone()),
         // The one the rendered siphon-sip file binds, from the same function and the same environment.
         teams_listener: telephony::teams_sbc(
             &telephony::Namespace::from_environment(),

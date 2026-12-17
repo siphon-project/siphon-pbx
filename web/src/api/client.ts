@@ -147,6 +147,8 @@ import type {
   TeamsConnection,
   TeamsDeployment,
   TeamsLine,
+  WhatsAppConnection,
+  WhatsAppNumber,
   Toggle,
   TranscriberSettings,
   TranscriberSettingsRead,
@@ -919,6 +921,15 @@ export const api = {
     get: () => get<TeamsConnection>("/teams"),
     bind: (extension: string, number: string) => put<TeamsLine>(`/teams/lines/${segment(extension)}`, { number }),
     unbind: (extension: string) => remove(`/teams/lines/${segment(extension)}`),
+  },
+
+  /** The numbers the organisation takes WhatsApp Business Calling calls on, bound from the numbers it owns.
+   *  Binding is refused (409 `whatsapp_not_enabled`) on a deployment that takes no WhatsApp calls, and (422)
+   *  for a number the organisation does not own. */
+  whatsapp: {
+    get: () => get<WhatsAppConnection>("/whatsapp"),
+    bind: (number: string) => put<WhatsAppNumber>(`/whatsapp/numbers/${segment(number)}`, {}),
+    unbind: (number: string) => remove(`/whatsapp/numbers/${segment(number)}`),
   },
 
   /** The organisation's API tokens, which programs use to reach its MCP endpoint. */

@@ -669,6 +669,26 @@ export interface TeamsConnection extends TeamsDeployment {
   lines: TeamsLine[];
 }
 
+/** A number the organisation takes WhatsApp Business Calling calls on. */
+export interface WhatsAppNumber {
+  /** The business number, E.164: `+` and digits. */
+  number: string;
+  created_at: string;
+}
+
+/** An organisation's WhatsApp connection (`GET /whatsapp`). */
+export interface WhatsAppConnection {
+  /** Whether the deployment takes WhatsApp calls at all: Meta's networks are configured. */
+  enabled: boolean;
+  /** The port of the SIP TLS listener Meta is pointed at. */
+  port: number;
+  /** The organisation's hostnames, which the listener has a certificate for, the first first. */
+  hostnames: string[];
+  /** The organisation's SIP domain, when it has one. */
+  sip_domain: string | null;
+  numbers: WhatsAppNumber[];
+}
+
 /** An extension reached through an IMS core: the public identity the S-CSCF hands its calls over for. */
 export interface ImsLine {
   extension: string;
