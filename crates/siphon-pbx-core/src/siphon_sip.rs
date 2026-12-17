@@ -2649,17 +2649,25 @@ fn whatsapp_voice_bot_profile(media: BotMedia) -> MediaProfile {
 
 /// A call from WhatsApp toward a party that is not a browser: the dialled party is offered
 /// `dialled_transport` and [`BROWSER_FAR_SIDE_CODECS`], Meta is answered as Meta takes it.
+///
+/// The far-side codecs are named as `transcode` targets as well as the whitelist. Meta offers Opus alone,
+/// so a whitelist by itself would remove every codec, and the engine never empties the list: it would keep
+/// Opus and offer it to a party that cannot take it. Named as targets, the engine adds them in their
+/// place and transcodes the Opus. A browser's own call does not need this, since a browser offers G.711
+/// beside Opus.
 fn whatsapp_dial_profile(
     dialled_transport: &'static str,
     gate: Option<&'static str>,
     dialled_source_hint: bool,
 ) -> MediaProfile {
-    far_side_dial_profile(
+    let mut profile = far_side_dial_profile(
         dialled_transport,
         gate,
         dialled_source_hint,
         faced_at_whatsapp,
-    )
+    );
+    profile.offer.codec.transcode = BROWSER_FAR_SIDE_CODECS.to_vec();
+    profile
 }
 
 /// A ring toward a browser from a WhatsApp caller: the browser is offered what a browser takes (Opus added
@@ -6253,10 +6261,44 @@ mod tests {
             to_phone["offer"]["codec"]["offer"],
             serde_json::json!(["G722", "PCMA", "PCMU"])
         );
-        // The negative control: the browser's own profile toward a phone differs in the caller half alone.
+        // Meta offers Opus alone, so the phone's codecs must be added as transcode targets: a whitelist by
+        // itself leaves the engine keeping the Opus it may not remove, which no desk phone answers.
+        assert_eq!(
+            to_phone["offer"]["codec"]["transcode"],
+            serde_json::json!(["G722", "PCMA", "PCMU"])
+        );
+        // The control: a browser's own call toward a phone needs no targets, since a browser offers G.711
+        // beside Opus, and otherwise the two differ in the caller half alone.
         let browser = &profiles[BROWSER_TO_PHONE_PROFILE];
-        assert_eq!(to_phone["offer"], browser["offer"]);
+        assert!(browser["offer"]["codec"]["transcode"].is_null());
+        assert_eq!(
+            to_phone["offer"]["transport_protocol"],
+            browser["offer"]["transport_protocol"]
+        );
+        assert_eq!(
+            to_phone["offer"]["codec"]["offer"],
+            browser["offer"]["codec"]["offer"]
+        );
         assert_ne!(to_phone["answer"], browser["answer"]);
+    }
+
+    #[test]
+    fn every_whatsapp_call_toward_a_party_that_cannot_take_opus_names_its_codecs_as_transcode_targets()
+     {
+        let config = whatsapp_and_teams();
+        let profiles = &config["media"]["profiles"];
+        for name in [
+            WHATSAPP_TO_PHONE_PROFILE,
+            WHATSAPP_TO_TRUNK_PROFILE,
+            WHATSAPP_TO_TRUNK_SRTP_PROFILE,
+            WHATSAPP_TO_TEAMS_PROFILE,
+        ] {
+            assert_eq!(
+                profiles[name]["offer"]["codec"]["transcode"],
+                serde_json::json!(["G722", "PCMA", "PCMU"]),
+                "{name}"
+            );
+        }
     }
 
     #[test]
