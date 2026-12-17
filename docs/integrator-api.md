@@ -1263,7 +1263,10 @@ the number form and the number shown, so there is no `from` (a body naming one i
   you set up before placing the call, and it is **not** part of `instructions`, so it never reaches the model
   unless the bot puts it there. It comes back in the [bot's session brief](#what-the-bot-session-sees-for-a-placed-call),
   in the call's record (the `GET` below, and the call history) and in the call detail record
-  ([`external_ref`](call-detail-records.md#the-record)). A call without one has no such key anywhere.
+  ([`external_ref`](call-detail-records.md#the-record)). A call without one has no such key anywhere. For a `flow`
+  destination it stays with the call from the answer to its end: the brief of every Voice bot block and every
+  Prepare bot block the flow reaches carries it, as `external_ref` at the top level, and so does every request a
+  Remote announcement block makes to its endpoint, as `external_ref` beside `call_id` and outside `context`.
 
 **202** `{ "id": "<uuid>", "state": "in_progress" }` as soon as the call is accepted; the call is placed afterwards.
 The call counts against the **organisation's** limits on calls placed through the API (5 up at once and 20 a minute

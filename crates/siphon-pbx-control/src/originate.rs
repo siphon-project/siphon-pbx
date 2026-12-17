@@ -1019,6 +1019,7 @@ impl Run<'_> {
                     .requested_by
                     .linked_call_id()
                     .map(str::to_owned),
+                external_ref: self.request.external_ref.clone(),
                 run: AdoptedRun::Bot(AdoptedBot {
                     bot: siphon_pbx_flow::ids::VoiceBotId::from(bot.as_str()),
                     token: token.clone(),
@@ -1132,6 +1133,7 @@ impl Run<'_> {
                     .requested_by
                     .linked_call_id()
                     .map(str::to_owned),
+                external_ref: self.request.external_ref.clone(),
                 run: AdoptedRun::Flow(AdoptedFlow {
                     flow_id: to_run.flow_id.clone(),
                     version: to_run.version,

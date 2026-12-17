@@ -1807,7 +1807,10 @@ does, asks the named endpoint for audio, and plays it. Ports: `next` when the au
 organisation when the call reaches the block, so one deleted since the call began takes `unavailable`.
 
 - **What leaves the machine:** one signed HTTPS POST per call to the endpoint:
-  `{call_id, context?}`. `call_id` is the SIP Call-ID. `context` is built exactly as a voice bot's is, at the
+  `{call_id, external_ref?, context?}`. `call_id` is the SIP Call-ID. `external_ref` is the caller's own label for a
+  call placed through the API with a flow (`destination.external_ref`), at the top level beside `call_id`, and is
+  left out for a call that rang in or was placed with none; it is never the organisation's own `external_ref`,
+  which stays inside `context.organisation`. `context` is built exactly as a voice bot's is, at the
   endpoint's own level (`none` leaves the key out entirely and reads nothing; `organisation` is the
   organisation alone; `full` adds the number called, the caller and the direction, and a withheld caller stays
   withheld), but without the organisation's transfer destinations, since an endpoint transfers nobody. No call

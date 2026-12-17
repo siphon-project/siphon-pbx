@@ -601,6 +601,8 @@ pub async fn probe(
 ) -> TestOutcome {
     let request = AnnouncementRequest {
         call_id,
+        // A test request is for no placed call, so it names no label.
+        external_ref: None,
         context: test_context(reached.context, organisation),
     };
     let Some(signing_secret) = &reached.signing_secret else {

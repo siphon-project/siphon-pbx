@@ -51,6 +51,11 @@ pub const MAX_URL_LENGTH: usize = 2048;
 pub struct AnnouncementRequest {
     /// The SIP Call-ID, so the endpoint's logs can be lined up with the PBX's.
     pub call_id: String,
+    /// The caller's own label for a call placed through the API (`destination.external_ref`), so the endpoint
+    /// can tie the audio to the order the call was placed for. Left out for a call that was not placed, and
+    /// never the organisation's own `external_ref`, which stays inside `context`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_ref: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context: Option<CallContext>,
 }
@@ -211,6 +216,7 @@ mod tests {
     fn request() -> AnnouncementRequest {
         AnnouncementRequest {
             call_id: "b2b-1@example.invalid".to_owned(),
+            external_ref: None,
             context: None,
         }
     }
@@ -244,6 +250,18 @@ mod tests {
         assert_eq!(
             serde_json::to_value(request()).expect("json"),
             serde_json::json!({"call_id": "b2b-1@example.invalid"})
+        );
+    }
+
+    #[test]
+    fn a_placed_calls_label_is_named_at_the_top_beside_the_call_id() {
+        let placed = AnnouncementRequest {
+            external_ref: Some("order-1234".to_owned()),
+            ..request()
+        };
+        assert_eq!(
+            serde_json::to_value(placed).expect("json"),
+            serde_json::json!({"call_id": "b2b-1@example.invalid", "external_ref": "order-1234"})
         );
     }
 

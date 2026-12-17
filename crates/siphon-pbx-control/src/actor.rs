@@ -690,6 +690,10 @@ pub struct Adoption {
     pub call_id: String,
     /// The root call this call was itself placed on behalf of, when it was.
     pub linked_call_id: Option<String>,
+    /// The caller's own label for the call (`destination.external_ref`), which every voice bot brief and
+    /// remote announcement request on the call carries beside what the PBX tells them. `None` when the
+    /// placement gave none.
+    pub external_ref: Option<String>,
 }
 
 pub(crate) struct Adopted<'a> {
@@ -700,6 +704,7 @@ pub(crate) struct Adopted<'a> {
     end: &'a mut Option<AdoptedEnd>,
     call_id: String,
     linked_call_id: Option<String>,
+    external_ref: Option<String>,
 }
 
 /// What siphon-sip's `StasisEnd` said about why a call ended.
@@ -804,6 +809,7 @@ pub async fn run_adopted(
         run,
         call_id,
         linked_call_id,
+        external_ref,
     } = adoption;
     let (bot, flow, directory, flow_id, version) = match run {
         AdoptedRun::Bot(bot) => {
@@ -874,6 +880,7 @@ pub async fn run_adopted(
             end: &mut end,
             call_id,
             linked_call_id,
+            external_ref,
         }),
     )
     .await;
@@ -1277,13 +1284,14 @@ pub(crate) async fn run_flow(
     services: &Services,
     adopted: Option<Adopted<'_>>,
 ) -> CallSummary {
-    let (adopted_bot, adopted_end, adopted_ids) = match adopted {
+    let (adopted_bot, adopted_end, adopted_ids, external_ref) = match adopted {
         Some(adopted) => (
             adopted.bot,
             Some(adopted.end),
             Some((adopted.call_id, adopted.linked_call_id)),
+            adopted.external_ref,
         ),
-        None => (None, None, None),
+        None => (None, None, None, None),
     };
     // A call this PBX placed that runs a flow of the organisation: no bot holds it, and its far end has already
     // answered, so the flow starts on an answered call whose audio the engine anchors.
@@ -1426,6 +1434,7 @@ pub(crate) async fn run_flow(
         transferred_to: None,
         call_id,
         linked_call_id,
+        external_ref,
         left_the_organisation: false,
         transfer_leg: None,
         transfer_legs_opened: 0,
@@ -2157,6 +2166,10 @@ struct Calling<'a> {
     /// The root call this call was itself placed on behalf of, when it was: a call this PBX placed for a voice
     /// bot's callback. `None` for a call that rang in.
     linked_call_id: Option<String>,
+    /// The caller's label for a call this PBX placed (`destination.external_ref`), carried into every voice bot
+    /// brief and remote announcement request the call's flow makes. `None` for a call that rang in: a label is
+    /// never made up for one.
+    external_ref: Option<String>,
     /// Whether the call went, or tried to go, out of the organisation: a dial out, a divert or a transfer
     /// to a number, which leave through a trunk or an IMS line's breakout. What tells an extension's call to
     /// a carrier from its call to a colleague, a queue or a feature code.
@@ -6487,7 +6500,7 @@ impl Calling<'_> {
             },
         };
         let brief = SessionBrief {
-            external_ref: None,
+            external_ref: self.external_ref.clone(),
             call_id: self.sip_call_id.to_owned(),
             instructions,
             // Both halves: the word to report, and what it covers. Sending the word alone was a bug —
@@ -6800,7 +6813,7 @@ impl Calling<'_> {
         // What the bot can be told now. The instructions, the options and the deadline are the Voice bot
         // block's, which has not run: it fills them in when it takes the call.
         let brief = SessionBrief {
-            external_ref: None,
+            external_ref: self.external_ref.clone(),
             call_id: self.sip_call_id.to_owned(),
             instructions: String::new(),
             options: Vec::new(),
@@ -7235,6 +7248,7 @@ impl Calling<'_> {
         };
         let request = siphon_pbx_core::remote_audio::AnnouncementRequest {
             call_id: self.sip_call_id.to_owned(),
+            external_ref: self.external_ref.clone(),
             context,
         };
         let received = match services.announcements.audio(&reached, &request).await {
@@ -7659,7 +7673,7 @@ impl Calling<'_> {
             crate::originate::Target::Uri(uri) | crate::originate::Target::Aor(uri) => uri.clone(),
         };
         let brief = SessionBrief {
-            external_ref: None,
+            external_ref: self.external_ref.clone(),
             // Named once siphon-sip has placed the leg.
             call_id: String::new(),
             instructions: crate::consult::instructions(&said_to(&to)),
@@ -9878,6 +9892,7 @@ pub(crate) mod tests {
                 script: PrepareScript::default(),
                 inputs,
                 prepares: Mutex::new(Vec::new()),
+                briefs: Mutex::new(Vec::new()),
                 cancels: Mutex::new(Vec::new()),
             }),
             live_calls: Arc::new(LiveCallRegistry::new(
@@ -10432,6 +10447,9 @@ pub(crate) mod tests {
         forwarding_notice: Option<VerbError>,
         /// What a voice bot does when a Prepare bot block tells it about the call.
         prepare: PrepareScript,
+        /// The call is one this PBX placed with a flow, handed to that flow once answered, and the caller's
+        /// own label for it is this (`destination.external_ref`). `None` is a call that rang in.
+        placed_label: Option<&'static str>,
         play: Option<VerbError>,
         reject: Option<VerbError>,
         drop_call: Option<VerbError>,
@@ -10613,6 +10631,8 @@ pub(crate) mod tests {
         script: PrepareScript,
         inputs: mpsc::Sender<CallInput>,
         prepares: Mutex<Vec<PrepareRequest>>,
+        /// What the session each prepare opened says to the bot, read as the bot reads it.
+        briefs: Mutex<Vec<SessionBrief>>,
         cancels: Mutex<Vec<CancelRequest>>,
     }
 
@@ -10622,6 +10642,16 @@ pub(crate) mod tests {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(request.clone());
+            let owner = SessionOwner {
+                tenant: request.tenant.clone(),
+                bot: request.bot.clone(),
+            };
+            if let Ok(brief) = self.sessions.brief(&request.session, &owner) {
+                self.briefs
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(brief);
+            }
             Box::pin(async move {
                 if let Some(reason) = self.script.post_fails {
                     return Err(reason.to_owned());
@@ -17359,6 +17389,8 @@ pub(crate) mod tests {
         audited_originates: Vec<(TenantId, String, String)>,
         /// Every time a bot was told about the call before it was answered.
         prepares: Vec<PrepareRequest>,
+        /// What the session of each of those said to the bot, read as the bot reads it.
+        prepared_briefs: Vec<SessionBrief>,
         /// Every time a bot was told the call is not coming.
         cancels: Vec<CancelRequest>,
     }
@@ -17476,6 +17508,65 @@ pub(crate) mod tests {
         }
     }
 
+    /// The flow a call placed with a flow runs, and the directory its blocks resolve against, as the placer reads
+    /// them from the resolver. `None` for a call that rang in.
+    fn flow_placed_with(
+        plan: &Plan,
+        resolver: &FakeResolver,
+    ) -> Option<(Arc<Flow>, Arc<StaticDirectory>)> {
+        match (&plan.placed_label, &resolver.lookup) {
+            (Some(_), Lookup::Live(flow)) => {
+                Some((Arc::new(flow.clone()), Arc::new(resolver.directory())))
+            }
+            (Some(_), _) => panic!("a placed call runs a live flow"),
+            (None, _) => None,
+        }
+    }
+
+    /// Drive `flow` as a call this PBX placed with it, adopted the way the placer hands it over, carrying the
+    /// caller's `label`.
+    #[allow(clippy::too_many_arguments)] // the pieces of one call's harness, each from its own fixture
+    async fn run_as_placed(
+        label: &str,
+        flow: Arc<Flow>,
+        directory: Arc<StaticDirectory>,
+        handover: &Handover,
+        control: &FakeControl,
+        mailbox: mpsc::Receiver<CallInput>,
+        sender: &mpsc::Sender<CallInput>,
+        services: &Services,
+    ) -> CallSummary {
+        let end = run_adopted(
+            Adoption {
+                sip_call_id: handover.sip_call_id.clone(),
+                tenant: TenantId::new(TENANT),
+                number: NUMBER.to_owned(),
+                request_uri: handover.call.request_uri.clone(),
+                caller_withheld: false,
+                call_id: "placed-1".to_owned(),
+                linked_call_id: None,
+                external_ref: Some(label.to_owned()),
+                run: AdoptedRun::Flow(AdoptedFlow {
+                    flow_id: FlowId::new(FLOW),
+                    version: 3,
+                    flow,
+                    directory,
+                }),
+            },
+            control,
+            mailbox,
+            sender.clone(),
+            services,
+        )
+        .await;
+        CallSummary {
+            ending: Ending::Flow(FlowEnding::FlowError),
+            final_code: end.final_code,
+            unsupported: Vec::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)] // the one harness every call test is driven through
     async fn run_call_with(
         mut resolver: FakeResolver,
         handover: Handover,
@@ -17495,6 +17586,7 @@ pub(crate) mod tests {
             resolver.transfer_settings = plan.transfer_settings.clone();
         }
         let context_asks = Arc::clone(&resolver.context_asks);
+        let placed_flow = flow_placed_with(&plan, &resolver);
         let history = Arc::new(history);
         let prompts = Arc::new(FakePrompts::default());
         // Held open for the whole call: a closed mailbox means siphon-sip went away.
@@ -17630,6 +17722,7 @@ pub(crate) mod tests {
             script: plan.prepare.clone(),
             inputs: sender.clone(),
             prepares: Mutex::new(Vec::new()),
+            briefs: Mutex::new(Vec::new()),
             cancels: Mutex::new(Vec::new()),
         });
         let services = Services {
@@ -17696,7 +17789,15 @@ pub(crate) mod tests {
             })
         });
         let switching = spawn_console_translation(&plan, &live_calls, &sender, &handover);
-        let summary = run(handover, &control, mailbox, sender.clone(), &services).await;
+        let summary = match (plan.placed_label, placed_flow) {
+            (Some(label), Some((flow, directory))) => {
+                run_as_placed(
+                    label, flow, directory, &handover, &control, mailbox, &sender, &services,
+                )
+                .await
+            }
+            _ => run(handover, &control, mailbox, sender.clone(), &services).await,
+        };
         let switched = joined(switching).await.unwrap_or_default();
         let console_end = joined(console).await;
         drop(sender);
@@ -17786,6 +17887,11 @@ pub(crate) mod tests {
             audited_transfers,
             prepares: preparation
                 .prepares
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            prepared_briefs: preparation
+                .briefs
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone(),
@@ -22590,6 +22696,51 @@ pub(crate) mod tests {
         flow
     }
 
+    /// A call this PBX placed with a flow keeps the caller's label for the whole call: the session a Prepare bot
+    /// block opens carries it, and so does the voice block's brief that takes that session over. The control
+    /// is the same flow on a call that rang in, whose briefs carry no label.
+    #[tokio::test(start_paused = true)]
+    async fn a_placed_calls_prepare_and_voice_briefs_carry_the_callers_label_and_an_inbound_calls_do_not()
+     {
+        let call = |placed_label: Option<&'static str>| {
+            run_call(
+                Lookup::Live(prepare_then_voice_bot_flow(true, BOT_ID, BOT_ID, 10)),
+                handover(Some(NUMBER)),
+                Plan {
+                    placed_label,
+                    ..bot_ready_after_200_ms(None)
+                },
+                FakeHistory::default(),
+            )
+        };
+        let placed = call(Some("order-1234")).await;
+        let [prepared] = placed.prepared_briefs.as_slice() else {
+            panic!(
+                "expected one prepare brief, got {:?}",
+                placed.prepared_briefs
+            );
+        };
+        assert_eq!(prepared.external_ref.as_deref(), Some("order-1234"));
+        let [spoken] = placed.briefs.as_slice() else {
+            panic!("expected one voice brief, got {:?}", placed.briefs);
+        };
+        assert_eq!(spoken.external_ref.as_deref(), Some("order-1234"));
+        assert_eq!(spoken.instructions, "Greet the caller by name.");
+
+        let rang_in = call(None).await;
+        let [prepared] = rang_in.prepared_briefs.as_slice() else {
+            panic!(
+                "expected one prepare brief, got {:?}",
+                rang_in.prepared_briefs
+            );
+        };
+        assert_eq!(prepared.external_ref, None);
+        let [spoken] = rang_in.briefs.as_slice() else {
+            panic!("expected one voice brief, got {:?}", rang_in.briefs);
+        };
+        assert_eq!(spoken.external_ref, None);
+    }
+
     /// A plan whose bot is configured, takes the post and says it is ready after 200 ms, naming `connect`.
     fn bot_ready_after_200_ms(connect: Option<&'static str>) -> Plan {
         Plan {
@@ -23752,6 +23903,58 @@ pub(crate) mod tests {
             "{request}"
         );
         assert_eq!(request["context"]["called"]["number"], "trunk-user");
+    }
+
+    /// A call this PBX placed with a flow: the caller's label is told to a remote announcement's endpoint at
+    /// the top of the request, beside the call id and not inside the organisation's own context. Its controls
+    /// are the same flow on a call that rang in, which has no label to tell, and the organisation's own
+    /// `external_ref`, which is the same in both and stays where it was.
+    #[tokio::test(start_paused = true)]
+    async fn a_remote_announcement_on_a_placed_call_is_told_the_callers_label_beside_the_context() {
+        let call = |placed_label: Option<&'static str>| {
+            run_call_with(
+                FakeResolver::new(Lookup::Live(remote_announcement_flow())),
+                handover(Some(NUMBER)),
+                Plan {
+                    remote: RemoteOutcome::Answers(a_wav_file(80)),
+                    remote_context: BotContext::Full,
+                    placed_label,
+                    ..Plan::default()
+                },
+                FakeHistory::default(),
+            )
+        };
+        let placed = call(Some("order-1234")).await;
+        let [request] = placed.remote_requests.as_slice() else {
+            panic!("expected one request, got {:?}", placed.remote_requests);
+        };
+        assert_eq!(request["external_ref"], "order-1234", "{request}");
+        assert_eq!(request["call_id"], handover(Some(NUMBER)).sip_call_id);
+        // The announcement was fetched and played, so the label did not cost the call its audio.
+        assert!(
+            placed
+                .verbs
+                .contains(&Verb::Play("/prompts/remote/0.wav".to_owned())),
+            "{:?}",
+            placed.verbs
+        );
+        // The control: a call that rang in has no label, so the key is absent (neither null nor empty).
+        let rang_in = call(None).await;
+        let [unlabelled] = rang_in.remote_requests.as_slice() else {
+            panic!("expected one request, got {:?}", rang_in.remote_requests);
+        };
+        assert!(unlabelled.get("external_ref").is_none(), "{unlabelled}");
+        // The organisation's own half of the context is the same either way, its own `external_ref` included.
+        assert_eq!(
+            request["context"]["organisation"],
+            unlabelled["context"]["organisation"]
+        );
+        assert!(
+            request["context"]["organisation"]["external_ref"]
+                .as_str()
+                .is_some_and(|label| label.starts_with("ref-")),
+            "{request}"
+        );
     }
 
     /// The record of the call, and the live view of it, carry the routed number as the dialled one, so the

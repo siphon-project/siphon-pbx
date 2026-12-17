@@ -27,6 +27,12 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A call placed with a flow keeps its `external_ref` inside that flow.** The label given as
+  `destination.external_ref` reached only the call's record when the destination was a flow: the voice bot and
+  Prepare bot blocks of that flow briefed their bot without it, and a Remote announcement request carried only the
+  organisation's context. The label now travels with the call, so each of those briefs has it at the top level and
+  each announcement request has `external_ref` beside `call_id`. A call that was not placed with a label has none,
+  as before.
 - **A trunk saved on one node applies on every node at once.** The node that saved it already told its own
   siphon-sip straight away, but every other node's siphon-sip read the change only at that node's next heartbeat,
   up to about ten seconds later; in that window a call there could not use the trunk's credential (a challenge to

@@ -702,6 +702,9 @@ struct FakeControl {
     plays_finish: bool,
     /// The address each bot attached to the call was dialled at, in order.
     attached: Arc<Mutex<Vec<String>>>,
+    /// The sessions a bot's brief is read from the moment the engine dials it, and what each said.
+    voice_sessions: Arc<siphon_pbx_core::voice_sessions::VoiceSessions>,
+    attached_briefs: Arc<Mutex<Vec<siphon_pbx_core::voice_sessions::SessionBrief>>>,
 }
 
 impl FakeControl {
@@ -856,9 +859,21 @@ impl CallControl for FakeControl {
     fn attach_bot(
         &self,
         _caller: CallerOrigin,
-        _bot: crate::control::BotLeg,
+        bot: crate::control::BotLeg,
         ws_uri: String,
     ) -> VerbFuture<'_> {
+        if let Some((_, token)) = ws_uri.split_once("session=") {
+            let owner = SessionOwner {
+                tenant: tenant(),
+                bot: siphon_pbx_core::VoiceBotId::new(bot.bot.as_str()),
+            };
+            if let Ok(brief) = self.voice_sessions.brief(&SessionToken::new(token), &owner) {
+                self.attached_briefs
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(brief);
+            }
+        }
         self.attached
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -926,6 +941,9 @@ struct FakePlacer {
     plays_finish: AtomicBool,
     /// The address each bot attached to a call placed from here was dialled at.
     attached: Arc<Mutex<Vec<String>>>,
+    /// What the session of each bot attached to a call placed from here said to it, read as the bot reads it
+    /// the moment the engine dials it.
+    attached_briefs: Arc<Mutex<Vec<siphon_pbx_core::voice_sessions::SessionBrief>>>,
 }
 
 impl FakePlacer {
@@ -944,7 +962,15 @@ impl FakePlacer {
             presented: Arc::default(),
             plays_finish: AtomicBool::new(false),
             attached: Arc::default(),
+            attached_briefs: Arc::default(),
         }
+    }
+
+    /// The briefs read at each attach, filling as calls placed from here attach their bots.
+    fn briefs_read_at_attach(
+        &self,
+    ) -> Arc<Mutex<Vec<siphon_pbx_core::voice_sessions::SessionBrief>>> {
+        Arc::clone(&self.attached_briefs)
     }
 
     /// Calls placed from here say `heard` once phones are rung beside their bot.
@@ -1039,6 +1065,8 @@ impl Placer for FakePlacer {
                         on_refer,
                         plays_finish,
                         attached: Arc::clone(&attached),
+                        voice_sessions: Arc::clone(&self.voice_sessions),
+                        attached_briefs: Arc::clone(&self.attached_briefs),
                     };
                     control.say(first);
                     if let (Some(report), None) = (report.clone(), session_of(&placement)) {
@@ -2196,6 +2224,8 @@ async fn a_call_whose_connection_drops_carries_on_when_it_is_handed_back() {
             let control = FakeControl {
                 plays_finish: false,
                 attached: Arc::default(),
+                voice_sessions: Arc::default(),
+                attached_briefs: Arc::default(),
                 presented: Arc::default(),
                 verbs: Arc::clone(&hand_back_verbs),
                 events: sender.clone(),
@@ -2266,6 +2296,8 @@ fn a_channel_this_process_does_not_own_is_refused_and_one_it_does_is_kept() {
             control: Box::new(FakeControl {
                 plays_finish: false,
                 attached: Arc::default(),
+                voice_sessions: Arc::default(),
+                attached_briefs: Arc::default(),
                 presented: Arc::default(),
                 verbs: Arc::default(),
                 events: sender,
@@ -2311,6 +2343,8 @@ async fn a_call_placed_before_a_restart_is_hung_up_when_handed_back_and_one_stil
             control: Box::new(FakeControl {
                 plays_finish: false,
                 attached: Arc::default(),
+                voice_sessions: Arc::default(),
+                attached_briefs: Arc::default(),
                 presented: Arc::default(),
                 verbs: Arc::clone(&verbs),
                 events: sender,
@@ -3345,6 +3379,8 @@ async fn a_transfer_asked_after_the_call_was_handed_back_is_placed_on_its_new_ha
             let control = FakeControl {
                 plays_finish: false,
                 attached: Arc::default(),
+                voice_sessions: Arc::default(),
+                attached_briefs: Arc::default(),
                 presented: Arc::default(),
                 verbs: Arc::clone(&handle_verbs),
                 events: sender,
@@ -3623,6 +3659,44 @@ async fn a_call_placed_with_a_flow_announces_records_and_then_hands_the_answered
     assert_eq!(record.flow_id, Some(FlowId::new(NAMED_FLOW)));
     assert_eq!(record.flow_version, 7);
     assert_eq!(record.details.voice_bots.len(), 1);
+}
+
+/// What the flow's voice block told its bot while the call was up, for a call placed with `request`.
+async fn the_flows_voice_brief_for(request: Request) -> serde_json::Value {
+    let harness = harness(
+        FakeResolver::new(Some(outbound(&[FIRST_TRUNK])))
+            .with_the_flow_to_run(announce_record_bot(60)),
+        vec![Script::Placed {
+            first: vec![answered()],
+            on_hangup: vec![ended("bye", None)],
+            on_dial_out: Vec::new(),
+            report: Some(VoiceReport::Finished),
+        }],
+    );
+    harness.placer.plays_finish.store(true, Ordering::Relaxed);
+    let briefs = harness.placer.briefs_read_at_attach();
+    harness.run(request).await;
+    let brief = briefs
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .first()
+        .cloned()
+        .expect("the flow's voice block took the call");
+    serde_json::to_value(brief).expect("json")
+}
+
+#[tokio::test]
+async fn a_call_placed_with_a_flow_and_a_label_tells_the_flows_voice_block_bot_the_label() {
+    let brief = the_flows_voice_brief_for(Request {
+        external_ref: Some("order-1234".to_owned()),
+        ..to_the_flow()
+    })
+    .await;
+    assert_eq!(brief["external_ref"], "order-1234", "{brief}");
+    assert_eq!(brief["instructions"], "Confirm the delivery window.");
+    // The control: the same flow placed with no label says none, never null and never an empty string.
+    let brief = the_flows_voice_brief_for(to_the_flow()).await;
+    assert!(brief.get("external_ref").is_none(), "{brief}");
 }
 
 #[tokio::test]
