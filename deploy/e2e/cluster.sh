@@ -72,6 +72,16 @@
 #                                        failed with a reason, the destination must be hung up (BYE), and the
 #                                        caller must be back with the bot hearing it, and get the BYE on its own
 #                                        dialog once the bot finishes and the flow ends the call.
+#   W3  a bot's COLD transfer, five    the caller and a voice bot on the node that does not own the trunk; the bot
+#       times, through the other        asks for a COLD transfer to a number, which leaves through the other node's
+#       node's trunk                     trunk over the owner hop to a strict carrier, five calls in a row. Guards
+#                                        siphon-rtp's far leg latching onto a superseded port: for each call the
+#                                        owner's far leg must have packets in and out and drop at most a tenth of
+#                                        what it received, the legs of the caller's node count both ways, and the
+#                                        carrier and the caller hear RTP (tshark). Whether the re-offer reached the
+#                                        owner's engine before the first packet of the far leg (the order the fault
+#                                        needs) is counted and printed; a run where it never did passes loudly
+#                                        as not having exercised the fault.
 #   Q1  one queue, callers on both   a queue of one agent (202, on the second node) with a caller waiting on each
 #       nodes                            node: the agent's phone, which refuses every ring so the queue keeps
 #                                        offering, never has two INVITEs open at once, and was rung more than
@@ -419,9 +429,21 @@ stop_w2_capture() {
     w2_capture_started=""
   fi
 }
+# W3's own capture, beside W2's: five transfers' media in one file, read per call by its time window.
+w3_capture_file="$capture_directory/w3.pcap"
+w3_capture_started=""
+stop_w3_capture() {
+  if [ -n "$w3_capture_started" ]; then
+    sudo -n pkill -INT -f "dumpcap .*$w3_capture_file" >/dev/null 2>&1 || true
+    sleep 1
+    sudo -n chown "$(id -u):$(id -g)" "$w3_capture_file" >/dev/null 2>&1 || true
+    w3_capture_started=""
+  fi
+}
 finish() {
   local status=$?
   stop_capture
+  stop_w3_capture
   for container in "${phone_containers[@]}"; do
     docker logs "$container" >"$work/phone-$container.log" 2>&1 || true
     docker rm --force "$container" >/dev/null 2>&1 || true
@@ -451,6 +473,7 @@ finish() {
     cp "$work"/w1-*.txt "$work"/sipp-w1*.log "$SIPHON_PBX_E2E_ARTIFACTS/" 2>/dev/null || true
     stop_w2_capture
     cp "$w2_capture_file" "$work"/w2-*.txt "$work"/sipp-w2*.log "$SIPHON_PBX_E2E_ARTIFACTS/" 2>/dev/null || true
+    cp "$w3_capture_file" "$work"/w3-*.txt "$work"/sipp-w3*.log "$SIPHON_PBX_E2E_ARTIFACTS/" 2>/dev/null || true
   fi
   if [ "${KEEP:-0}" != 1 ]; then
     # The second first: it holds the first stack's secrets volume.
@@ -2543,6 +2566,227 @@ second logs --no-color siphon-pbx | grep -F "the caller could not be joined to t
   fail "the second node did not log the refused bridge that failed the transfer"
 docker rm --force "$w2_carrier" >/dev/null 2>&1 || true
 step "W2: passed"
+
+# ── W3: a voice bot's COLD transfer out through the other node's trunk, five times (siphon-rtp #654) ───────────
+#
+# The caller and the bot are on the second node, the trunk is the first node's (outbound_via_owner), so the
+# transfer's leg is placed over the owner hop and the first node's engine anchors the carrier. During the
+# transfer a short-lived engine leg of the second node sends a few packets to the owner's engine from one port,
+# then a re-offer moves the second node's side to another. When that re-offer reached the owner's engine BEFORE
+# the first packet from the old port, siphon-rtp (up to 1.5.0) latched the far leg onto the superseded port: it
+# dropped everything from the new one and sent its audio to the old one. The ordering is a race, so the call is
+# placed five times, and each is held to its own numbers: the owner's far leg must receive and send, and drop at
+# most a tenth of what it received (in the good order about a dozen packets are dropped, in the bad one nearly
+# all of them). The order itself is read from the owner's engine log and counted: a run in which no call had the
+# bad order passes, but says so, because then it did not exercise the fault.
+step "W3: a bot's cold transfer to a number out through the other node's trunk, five calls; the owner's far leg must not latch a superseded port"
+w3_calls=5
+w3_number="+15550162"
+w3_minimum=50
+w3_summary_lines=""
+# w3_fail <what>: the per-call numbers so far, then the failure.
+w3_fail() {
+  printf '%s\n' "$w3_summary_lines" >&2
+  fail "$*"
+}
+# The strict carrier again (W2 removed it): one instance per call on the trunk's port.
+w3_carrier="$(sipp_detached -sf /scenarios/carrier_strict_media_uas.xml -i "$carrier_address" -p "$w_carrier_sip_port" \
+  -mi "$carrier_address" -mp "$w_carrier_media_port" -aa -m 100000 -timeout 3000s)"
+# The caller's flow: the voice bot, and nothing before it. The bot may hand the caller on cold to "desk" (W1 set
+# that destination for both modes), which is a number reached through W1's outbound flow and the strict carrier.
+w3_flow="$(api_call POST /flows '{"name": "Assistant that transfers cold"}' | jq -r .id)"
+api_call PUT "/flows/$w3_flow/draft" "$(jq -cn --arg bot "$w_bot_id" --arg number "$w3_number" '{revision: 1, flow: {
+  name: "Assistant that transfers cold",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: [$number]}},
+    {id: "talk", position: {x: 200, y: 0}, block: {type: "voice_bot", bot: $bot,
+      instructions: "Help the caller, and hand them on to the desk if they ask.", max_secs: 90}},
+    {id: "done", position: {x: 400, y: 0}, block: {type: "hang_up"}},
+    {id: "no-bot", position: {x: 400, y: 100}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "talk"},
+    {from: "talk", port: "completed", to: "done"},
+    {from: "talk", port: "unavailable", to: "no-bot"}
+  ]}}')" | jq -e '.validation.issues == []' >/dev/null || fail "the cold transfer flow does not validate"
+api_call POST "/flows/$w3_flow/publish" '{"revision": 2}' | jq -e '.result == "published"' >/dev/null ||
+  fail "the cold transfer flow was not published"
+
+sudo -n dumpcap -q -i lo -f "udp" -F pcap -w "$w3_capture_file" >/dev/null 2>"$work/w3-dumpcap.txt" &
+w3_capture_started=1
+for _ in $(seq 40); do
+  [ -f "$w3_capture_file" ] && break
+  sleep 0.25
+done
+[ -f "$w3_capture_file" ] || fail "dumpcap did not start for W3: $(cat "$work/w3-dumpcap.txt" 2>/dev/null)"
+sleep 1
+
+w3_ordered=0
+w3_unobserved=0
+w3_drops=""
+w3_windows=()
+for repeat in $(seq "$w3_calls"); do
+  w3_bot="$(docker run --detach --network host --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+    python /scenarios/stub_bot.py --host "$w_bot_address" --port "$w_bot_port" \
+    --pbx "http://$second_address:$port" --secret "$w_bot_secret" \
+    --finish --listen-secs 2 --linger-secs 1 --calls 1 \
+    --transfer '[{"destination": "desk", "mode": "cold", "summary": "wants to change an order"}]')"
+  phone_containers+=("$w3_bot")
+  listening=""
+  for _ in $(seq 40); do
+    [ "$(docker logs "$w3_bot" 2>&1 | grep -c "is listening on" || true)" -ge 1 ] && listening=1 && break
+    sleep 0.25
+  done
+  [ -n "$listening" ] || w3_fail "the stub bot of W3 call $repeat did not start listening"
+
+  w3_first_engine_before="$(engine_log first | wc -l)"
+  w3_second_engine_before="$(engine_log second | wc -l)"
+  w3_hop_first_before="$(first logs --no-color siphon-pbx | grep -c -F "$w_hop_text" || true)"
+  w3_hop_second_before="$(second logs --no-color siphon-pbx | grep -c -F "$w_hop_text" || true)"
+
+  # A carrier call into the SECOND node: the bot answers, asks for the cold transfer, and the caller is moved
+  # onto the carrier (the scenario answers the re-INVITE that moves it) and ends the call 4 s later.
+  w3_call_id="cluster-w3-$repeat-$(date +%s%N)@example.invalid"
+  w3_started="$(date +%s.%N)"
+  sipp -sf /scenarios/invite_transferred_uac.xml -i "$w_caller_address" -p "$w_caller_sip_port" \
+    -mi "$w_caller_address" -mp "$w_caller_media_port" -s "$w3_number" -cid_str "$w3_call_id" -aa \
+    -m 1 -timeout 150s -timeout_error "$second_address:5060" >"$work/sipp-w3-$repeat.log" 2>&1 || {
+    tail -n 40 "$work/sipp-w3-$repeat.log" >&2
+    docker logs "$w3_bot" 2>&1 | tail -n 20 >&2
+    docker logs "$w3_carrier" 2>&1 | tail -n 20 >&2
+    w3_fail "W3 call $repeat: the caller was not moved onto the strict carrier by the bot's cold transfer"
+  }
+  w3_ended="$(date +%s.%N)"
+  w3_windows+=("$w3_started $w3_ended")
+  timeout 60 docker wait "$w3_bot" >/dev/null 2>&1 || true
+  docker logs "$w3_bot" >"$work/w3-bot-$repeat.txt" 2>&1 || true
+  w3_seen="$(sed -n 's/^served: //p' "$work/w3-bot-$repeat.txt" | jq -s -c .)"
+  jq -e 'length == 1 and (.[0] | .transfers[0].status == 200 and .transfers[0].body.outcome == "completed"
+    and .closed_by_engine == true)' <<<"$w3_seen" >/dev/null ||
+    w3_fail "W3 call $repeat: the bot was not told its cold transfer completed: $w3_seen"
+  w3_record=""
+  for _ in $(seq 30); do
+    w3_record="$(api_call GET "/calls?call_id=$(uri_encoded "$w3_call_id")" | jq -c '.[0] // empty')"
+    [ -n "$w3_record" ] && break
+    sleep 1
+  done
+  [ -n "$w3_record" ] || w3_fail "W3 call $repeat: the second node kept no record of the call"
+  jq -e '.outcome == {outcome: "transferred", to: "desk", mode: "cold"}
+    and (.trace | any(.step == "transfer" and .mode == "cold" and .verdict == "completed"))' \
+    <<<"$w3_record" >/dev/null || w3_fail "W3 call $repeat: the call was kept as $w3_record"
+  # The transfer crossed the owner hop: placed out by the first node, never by the caller's.
+  w3_hop_first=$(($(first logs --no-color siphon-pbx | grep -c -F "$w_hop_text" || true) - w3_hop_first_before))
+  w3_hop_second=$(($(second logs --no-color siphon-pbx | grep -c -F "$w_hop_text" || true) - w3_hop_second_before))
+  [ "$w3_hop_first" -ge 1 ] ||
+    w3_fail "W3 call $repeat: the first node, which owns the trunk, never logged placing a call out for another node's call"
+  [ "$w3_hop_second" = 0 ] ||
+    w3_fail "W3 call $repeat: the second node, which does not own the trunk, placed the call out itself ($w3_hop_second)"
+
+  # This call's two sessions: the second node's (caller to the owner's engine) and the owner's (the second
+  # node's engine to the carrier), each once its far leg has reported its summary.
+  w3_second_session=""
+  w3_first_session=""
+  w3_far_in=""
+  w3_far_dropped=""
+  for _ in $(seq 60); do
+    w3_first_legs="$(engine_log first | tail -n +"$((w3_first_engine_before + 1))")"
+    w3_second_legs="$(engine_log second | tail -n +"$((w3_second_engine_before + 1))")"
+    w3_second_session="$(engine_session "$w3_second_legs" "$(escaped "$w_caller_address"):$w_caller_media_port" "$(escaped "$first_media_address"):")"
+    w3_first_session="$(engine_session "$w3_first_legs" "$(escaped "$carrier_address"):$w_carrier_media_port" "$(escaped "$second_media_address"):")"
+    w3_far_in="$(leg_counter "$w3_first_session" 'leg="far"' packets_in)"
+    w3_far_dropped="$(leg_counter "$w3_first_session" 'leg="far"' packets_dropped)"
+    [ -n "$w3_second_session" ] && [ -n "$w3_far_in" ] && [ -n "$w3_far_dropped" ] && break
+    sleep 1
+  done
+  [ -n "$w3_first_session" ] ||
+    w3_fail "W3 call $repeat: the first node's engine reported no session between the carrier and the second node's engine"
+  [ -n "$w3_second_session" ] ||
+    w3_fail "W3 call $repeat: the second node's engine reported no session between the caller and the first node's engine"
+  w3_far_out="$(leg_counter "$w3_first_session" 'leg="far"' packets_out)"
+  for counter in w3_far_in w3_far_out w3_far_dropped; do
+    [[ "${!counter}" =~ ^[0-9]+$ ]] || w3_fail "W3 call $repeat: no $counter on the owner's far leg line: $w3_first_session"
+  done
+  w3_drop_text="$w3_far_dropped/$w3_far_in"
+  w3_drops="$w3_drops $w3_drop_text"
+
+  # The order the fault needs: the re-offer of the far leg logged before that leg's first packet ("media started").
+  w3_id="$(printf '%s\n' "$w3_first_session" | grep -o 'call_id=[^ ]*' | sed -n '1p')"
+  w3_reoffer_line="$(printf '%s\n' "$w3_first_legs" | grep -n -F -- "$w3_id " | grep -F 're-offer' |
+    grep -F 'offered_by="far"' | sed -n '1s/:.*//p' || true)"
+  w3_started_line="$(printf '%s\n' "$w3_first_legs" | grep -n -F -- "$w3_id " | grep -F 'media started' |
+    grep -F 'leg=Far' | sed -n '1s/:.*//p' || true)"
+  if [[ "$w3_reoffer_line" =~ ^[0-9]+$ && "$w3_started_line" =~ ^[0-9]+$ ]]; then
+    if [ "$w3_reoffer_line" -lt "$w3_started_line" ]; then
+      w3_order="re-offer BEFORE media started (the order of the fault)"
+      w3_ordered=$((w3_ordered + 1))
+    else
+      w3_order="media started before the re-offer"
+    fi
+  else
+    w3_order="order not observed (re-offer line ${w3_reoffer_line:-absent}, media started line ${w3_started_line:-absent})"
+    w3_unobserved=$((w3_unobserved + 1))
+  fi
+  w3_summary_lines="$w3_summary_lines
+W3 call $repeat ($w3_id): far leg in $w3_far_in out $w3_far_out dropped $w3_far_dropped; $w3_order"
+  printf '   (W3 call %s: owner far leg in %s, out %s, dropped %s; %s)\n' \
+    "$repeat" "$w3_far_in" "$w3_far_out" "$w3_far_dropped" "$w3_order"
+  [ "$w3_far_in" -gt 0 ] || w3_fail "W3 call $repeat: the owner's far leg received nothing"
+  [ "$w3_far_out" -gt 0 ] || w3_fail "W3 call $repeat: the owner's far leg sent nothing"
+  [ $((w3_far_dropped * 10)) -le "$w3_far_in" ] ||
+    w3_fail "W3 call $repeat: the owner's far leg dropped $w3_far_dropped of the $w3_far_in packets it received, more than a tenth: it latched a superseded port (siphon-rtp #654)"
+
+  # Audio both ways on the legs of both engines, the way W1 counts: the owner's carrier leg is `near` and the
+  # hop `far`; on the caller's node the caller is `near` and the hop `far`.
+  for check in "second_caller_in second near packets_in" "second_caller_out second near packets_out" \
+    "second_hop_in second far packets_in" "second_hop_out second far packets_out" \
+    "first_carrier_in first near packets_in" "first_carrier_out first near packets_out"; do
+    read -r label node leg counter <<<"$check"
+    if [ "$node" = second ]; then session="$w3_second_session"; else session="$w3_first_session"; fi
+    value="$(leg_counter "$session" "leg=\"$leg\"" "$counter")"
+    [[ "$value" =~ ^[0-9]+$ ]] || w3_fail "W3 call $repeat: no $label on the engine's leg lines of the call's session"
+    [ "$value" -ge "$w3_minimum" ] ||
+      w3_fail "W3 call $repeat: $label is $value, under $w3_minimum packets: the call does not carry audio both ways"
+  done
+  docker rm --force "$w3_bot" >/dev/null 2>&1 || true
+done
+stop_w3_capture
+docker rm --force "$w3_carrier" >/dev/null 2>&1 || true
+
+# What Wireshark saw of each call, from the capture: the carrier received RTP, and the caller heard it after
+# the join (the control beside it: the caller sent audio too, so silence is the carrier's, not the capture's).
+w3_tshark() {
+  tshark -n -r "$w3_capture_file" -d "udp.port==$w_caller_sip_port,sip" -d "udp.port==$w_carrier_sip_port,sip" \
+    -d "udp.port==$w_caller_media_port,rtp" -d "udp.port==$w_carrier_media_port,rtp" "$@" 2>>"$work/w3-tshark-errors.txt"
+}
+for repeat in $(seq "$w3_calls"); do
+  read -r window_start window_end <<<"${w3_windows[$((repeat - 1))]}"
+  within="frame.time_epoch >= $window_start && frame.time_epoch <= $window_end"
+  join_time="$(w3_tshark -Y "sip.Method == \"INVITE\" && ip.dst == $w_caller_address && udp.dstport == $w_caller_sip_port && $within" \
+    -T fields -e frame.time_epoch | tail -n 1)"
+  [ -n "$join_time" ] || w3_fail "W3 call $repeat: the capture holds no re-INVITE to the caller, so there is no join to count after"
+  to_carrier="$(w3_tshark -Y "rtp && ip.dst == $carrier_address && udp.dstport == $w_carrier_media_port && $within" \
+    -T fields -e frame.number | wc -l | tr -d ' ')"
+  to_caller="$(w3_tshark -Y "rtp && ip.dst == $w_caller_address && udp.dstport == $w_caller_media_port && frame.time_epoch > $join_time && frame.time_epoch <= $window_end" \
+    -T fields -e frame.number | wc -l | tr -d ' ')"
+  from_caller="$(w3_tshark -Y "rtp && ip.src == $w_caller_address && udp.srcport == $w_caller_media_port && frame.time_epoch > $join_time && frame.time_epoch <= $window_end" \
+    -T fields -e frame.number | wc -l | tr -d ' ')"
+  printf '   (W3 call %s, tshark: the carrier received %s RTP; after the join the caller received %s and sent %s)\n' \
+    "$repeat" "$to_carrier" "$to_caller" "$from_caller"
+  [ "$from_caller" -ge "$w3_minimum" ] ||
+    w3_fail "W3 call $repeat: the capture saw the caller send only $from_caller RTP packets after the join (the control for the counts around it)"
+  [ "$to_carrier" -ge "$w3_minimum" ] ||
+    w3_fail "W3 call $repeat: the carrier received only $to_carrier RTP packets: the caller is not heard by the destination"
+  [ "$to_caller" -ge "$w3_minimum" ] ||
+    w3_fail "W3 call $repeat: the caller received only $to_caller RTP packets after the join: the destination is not heard"
+done
+
+printf 'W3: %s transfers, re-offer before first packet in %s of %s, far-leg drops/in:%s\n' \
+  "$w3_calls" "$w3_ordered" "$w3_calls" "$w3_drops"
+if [ "$w3_ordered" = 0 ]; then
+  printf '!!! W3: THE ORDERING siphon-rtp #654 NEEDS (the re-offer reaching the owner'"'"'s engine before the far leg'"'"'s first packet) WAS NOT HIT IN THIS RUN (%s of %s calls had no readable order). THIS PASS DOES NOT PROVE THE FIX.\n' \
+    "$w3_unobserved" "$w3_calls"
+fi
+step "W3: passed"
 
 # Put back what the later steps ran with: the first outbound flow, and the strict carrier's trunk stops registering.
 if [ -n "${out_flow:-}" ]; then
