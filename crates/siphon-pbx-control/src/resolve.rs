@@ -1299,6 +1299,11 @@ impl DatabaseResolver {
             return Ok(Resolution::Unknown { peer: Peer::Known });
         };
         let directory = self.load_directory(&live.tenant, now).await?;
+        tracing::info!(
+            organisation = %live.tenant,
+            number = dialled,
+            "a call from WhatsApp resolved to the organisation's flow"
+        );
         Ok(Resolution::Live {
             tenant: live.tenant,
             flow_id: Some(live.flow_id),

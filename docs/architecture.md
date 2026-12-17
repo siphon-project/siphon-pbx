@@ -870,6 +870,44 @@ To confirm on a Microsoft 365 trial tenant before release: that Microsoft's INVI
 FQDN as its Request-URI host, that a Let's Encrypt certificate and the two names above are accepted, and
 Microsoft's real SDP.
 
+### With WhatsApp Business Calling
+
+siphon-pbx can take calls from WhatsApp users on an organisation's business numbers. Only inbound calls are
+routed in this change: a call to a WhatsApp user is not placed yet.
+
+- **One listener for every organisation, the number tells them apart.** Meta connects to the deployment's
+  public SIP TLS listener (the TLS proxy's, on 5061, with the certificate it already serves) from the ranges
+  in `SIPHON_PBX_WHATSAPP_SIGNALLING_NETWORKS`, and sends every business number's calls from the same
+  ranges. The proxy passes the caller's address on (PROXY protocol), so siphon-pbx sees Meta's address, not the
+  proxy's. The Request-URI's number is therefore the only thing that says which organisation a call is for.
+- **Bound numbers.** An organisation's administrator binds one of its owned numbers to WhatsApp
+  (`whatsapp_numbers`, migration 0157). The number is unique across the deployment, since it is the only key,
+  and it has to be an owned number of the organisation, checked in the same transaction as the bind. An owned
+  number that takes WhatsApp calls cannot be removed until it is unbound, and deleting the organisation takes
+  its bindings with it. The table holds no credential: Meta does not authenticate with a password.
+- **A call from WhatsApp.** A source inside the configured networks, to a bound number. The call is that
+  organisation's: the flow that claims the number, else the organisation's catch-all flow, runs with the
+  WhatsApp origin. A number nobody has bound is refused `404`, even when a flow claims it. A source outside the
+  networks is never a WhatsApp call: the same INVITE is an ordinary call from anywhere, and a number that no
+  flow claims is not answered at all. The deployment's address rules still apply first.
+- **Media.** SDES-SRTP with Opus and telephone events on Meta's leg (`whatsapp`, which also answers a prompt, a
+  menu, voicemail and a queue). A ring of a phone, a browser, a trunk or Teams, a forward, a call out and a
+  transfer each have a WhatsApp variant of the profile (`whatsapp_to_phone`, `whatsapp_to_browser`,
+  `whatsapp_to_trunk`, `whatsapp_to_trunk_srtp`, `whatsapp_to_teams`, `whatsapp_voice_bot`): the same far side as
+  for any other caller, with Meta's half in SRTP and Opus, so the engine transcodes to the G.711 of a desk
+  phone. They are rendered only when WhatsApp is on.
+- **Meta is never sent a re-INVITE or an UPDATE.** The `whatsapp` gateway group is `session_modification:
+  barred`, so a phone's hold or resume is answered locally and the media moves in the engine, and a blind
+  transfer by a phone re-anchors the media without touching Meta. A transfer keeps the caller a WhatsApp
+  caller, so the transfer target is offered the WhatsApp variant of its profile. `whatsapp.sh` fails if the fake
+  Meta ever receives either request.
+- **Not enforced yet: no breakout to the PSTN.** A WhatsApp call may be forwarded or transferred out through a
+  trunk, which the terms of the service do not allow. This change does not stop it. That restriction is a later
+  change, so an administrator should not publish a flow that sends a WhatsApp call to a trunk.
+- **Known limits.** `whatsapp.sh` holds the deployment to the shape its fake gives Meta's address, Request-URI
+  and offer, and Meta's real INVITE is to be confirmed in a trial. A WhatsApp caller cannot use the pickup and
+  transfer feature codes, as a caller that came in over a trunk cannot.
+
 ### What siphon-sip still needs
 
 siphon-sip 1.9.0 takes calls and registrations with no routing script and anchors a handed-over call's

@@ -1046,8 +1046,11 @@ changes.
 WhatsApp calls reach the deployment from Meta's SIP edge. Meta connects to the deployment's public SIP TLS
 listener (the TLS proxy's, on 5061) with the certificate that listener already serves, which must be publicly
 trusted. Meta does no mutual TLS, so there is no listener, port or client certificate of its own. Key the
-number's media with SDES on Meta's side (the number's calling settings); this release routes no WhatsApp call
-yet, it makes the deployment ready for one.
+number's media with SDES on Meta's side (the number's calling settings). An organisation's administrator
+then binds each business number to WhatsApp under Integrations in the console (or
+`PUT /api/v1/whatsapp/numbers/{number}`); a call from Meta to a bound number runs the flow that claims the number,
+else the organisation's catch-all, and a number nobody has bound is answered `404`. Calls toward a WhatsApp user
+are not placed yet.
 
 siphon-sip is rendered with a `whatsapp` gateway group that sends no re-INVITE or UPDATE toward Meta (Meta fails a
 call on either): no session timer runs on that leg, a hold or re-offer from the other side is answered locally,

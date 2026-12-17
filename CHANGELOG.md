@@ -13,7 +13,14 @@ All notable changes to siphon-pbx are documented here. The format follows
   with a static `whatsapp` gateway group whose `session_modification` is `barred`, since Meta fails a call on any
   re-INVITE or UPDATE, with no health probe, and Meta's ranges join the abuse-control exemptions. It needs the TLS
   proxy and is refused with a single organisation. Compose deployments turn it on with the new
-  `docker-compose.whatsapp.yml` layer, on top of the TLS layer. No call is routed to or from WhatsApp yet.
+  `docker-compose.whatsapp.yml` layer, on top of the TLS layer.
+- **Inbound WhatsApp calls.** An organisation binds its owned numbers to WhatsApp (`PUT /whatsapp/numbers/{number}`,
+  the WhatsApp page under Integrations; migration 0157). A call from Meta's networks to a bound number runs the
+  flow that claims it, else the organisation's catch-all, with SDES-SRTP and Opus on Meta's leg and a WhatsApp
+  variant of every media profile for what rings, forwards or transfers it. Meta receives no re-INVITE or UPDATE
+  for a hold, resume or blind transfer. A number nobody binds is `404`, and a source outside the networks is never a
+  WhatsApp call. An owned number that takes WhatsApp calls cannot be removed until it is unbound. Calls toward a
+  WhatsApp user are not placed yet, and a WhatsApp call is not yet refused a breakout to the PSTN.
 - **ICE servers for a provisioned extension.** `POST /operator/organisations/{organisation}/extensions/{number}/ice-servers`
   (operator token scope `extensions:credentials`) answers the same `{"ice_servers": [...]}` as the signed-in user's
   route, with a short-lived TURN credential tagged with the extension and `turns:` URIs on the organisation's own
