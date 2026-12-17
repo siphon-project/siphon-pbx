@@ -214,6 +214,30 @@ class Steps(unittest.TestCase):
                 console_run.parse_step(text)
 
 
+def step_record(failures, navigation_error=None):
+    return {
+        "requests": [{"path": "/api/v1/x", "failed": failure} for failure in failures],
+        "navigation_error": navigation_error,
+    }
+
+
+class NetworkChange(unittest.TestCase):
+    def test_a_step_whose_only_failures_are_network_changes_is_lost_to_one(self):
+        record = step_record([None, "net::ERR_NETWORK_CHANGED", "net::ERR_NETWORK_CHANGED"])
+        self.assertTrue(console_run.lost_to_a_network_change(record))
+        self.assertTrue(console_run.lost_to_a_network_change(step_record([], "net::ERR_NETWORK_CHANGED")))
+
+    def test_a_clean_step_is_not_retried(self):
+        self.assertFalse(console_run.lost_to_a_network_change(step_record([None, None])))
+        self.assertFalse(console_run.lost_to_a_network_change(step_record([])))
+
+    def test_any_other_failure_beside_a_network_change_is_a_real_fault(self):
+        for other in ("net::ERR_CONNECTION_REFUSED", "net::ERR_ABORTED", "net::ERR_EMPTY_RESPONSE"):
+            record = step_record(["net::ERR_NETWORK_CHANGED", other])
+            self.assertFalse(console_run.lost_to_a_network_change(record), other)
+            self.assertFalse(console_run.lost_to_a_network_change(step_record([], other)), other)
+
+
 JAR = (
     "# Netscape HTTP Cookie File\n"
     "\n"

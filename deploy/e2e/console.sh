@@ -170,7 +170,7 @@ browser_session() {
     >"$work/$name.log" 2>&1 || true
   sed -n 's/^RESULT //p' "$work/$name.log" >"$work/$name.json"
   [ -s "$work/$name.json" ] || fail "the browser session $name produced no result"
-  printf '%s: %s\n' "$name" "$(jq -c '[.steps[] | {step, path: .location.path}]' "$work/$name.json")"
+  printf '%s: %s\n' "$name" "$(jq -c '[.steps[] | {step, path: .location.path, network_changed_retries}]' "$work/$name.json")"
 }
 
 # assert_session <name> <prefix> <base> <steps>: what has to hold of every page of a session, whichever path it

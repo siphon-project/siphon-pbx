@@ -48,6 +48,12 @@ QUIET_SECONDS = 2.0
 SETTLE_TIMEOUT = 40.0
 ROOT_TIMEOUT = 40.0
 CLICK_TIMEOUT = 10.0
+# How many more times a deep link is opened when the only thing that went wrong was the host's network changing
+# under the browser. The browser shares the host's network (console.sh), and on a runner that other jobs share,
+# their containers add and remove bridges while this one runs; Chromium aborts every request in flight on any such
+# change with this error, which says nothing about the console.
+NETWORK_CHANGED = "net::ERR_NETWORK_CHANGED"
+NETWORK_CHANGED_RETRIES = 2
 
 
 # ── the pipe: NUL-terminated JSON messages ────────────────────────────────────────────────────────────────────
@@ -217,6 +223,17 @@ def script_errors(events):
 
 
 # ── the steps and the cookie ──────────────────────────────────────────────────────────────────────────────────
+
+
+def lost_to_a_network_change(record):
+    """Whether a step's record shows a request Chromium aborted because the host's network changed, and no
+    failure of any other kind: only then is opening the page again a fair retry rather than a second chance for a
+    real fault."""
+    failures = [request["failed"] for request in record["requests"] if request["failed"] is not None]
+    navigation = record.get("navigation_error")
+    if navigation is not None:
+        failures.append(navigation)
+    return bool(failures) and all(failure == NETWORK_CHANGED for failure in failures)
 
 
 def parse_step(text):
@@ -432,7 +449,16 @@ def run_session(arguments, work):
             for number, (kind, argument) in enumerate(steps, 1):
                 text = "%s:%s" % (kind, argument)
                 handler = tab.goto if kind == "goto" else tab.click
-                document["steps"].append(handler(text, argument))
+                record = handler(text, argument)
+                # A deep link is opened again, the way a reload does, when a network change alone spoiled it. A
+                # click is never repeated: the page it started from is gone, so a second one would test another thing.
+                retries = 0
+                while kind == "goto" and retries < NETWORK_CHANGED_RETRIES and lost_to_a_network_change(record):
+                    retries += 1
+                    print("STEP %d %s: the host's network changed under it, opening it again" % (number, text), flush=True)
+                    record = handler(text, argument)
+                record["network_changed_retries"] = retries
+                document["steps"].append(record)
                 print("STEP %d %s -> %s" % (number, text, document["steps"][-1]["location"]["path"]), flush=True)
             try:
                 devtools.call("Browser.close", timeout=10)
