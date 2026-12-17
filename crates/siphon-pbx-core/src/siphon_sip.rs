@@ -330,6 +330,49 @@ pub fn browser_voice_bot_profile_name(media: BotMedia) -> &'static str {
     }
 }
 
+/// The anchored answer of a caller that came through WhatsApp Business Calling, rendered only when the
+/// deployment takes WhatsApp calls ([`Telephony::whatsapp`]).
+///
+/// Meta's half is SDES-SRTP (`RTP/SAVP`) with Opus and telephone-event and nothing else, no ICE and no DTLS,
+/// which is the keying WhatsApp calling is set to (SDES) on Meta's side. No source hint: Meta's media
+/// servers send from the address their SDP names, and their SIP arrives from other hosts, so the signalling
+/// address would be a wrong guess where the SDP is a fact. The same judgement a carrier gets.
+///
+/// **Opus on the Meta half is a property of the leg**, as it is for a browser: toward anything that is not
+/// Opus (a desk phone's G.722 or G.711, a carrier's) the engine transcodes, and the profiles below that
+/// face such a party say so.
+pub const WHATSAPP_PROFILE: &str = "whatsapp";
+/// A call from WhatsApp ringing one of the organisation's own phones: Meta answered as [`WHATSAPP_PROFILE`]
+/// does, the phone offered exactly what [`PHONE_PROFILE`] offers it (SDES-SRTP and the phone's own source
+/// gate) and G.722 or G.711 only, so the engine transcodes the Opus.
+pub const WHATSAPP_TO_PHONE_PROFILE: &str = "whatsapp_to_phone";
+/// A call from WhatsApp ringing a browser: Opus and WebRTC toward the browser, SDES-SRTP toward Meta.
+pub const WHATSAPP_TO_BROWSER_PROFILE: &str = "whatsapp_to_browser";
+/// A call from WhatsApp out through a carrier that takes plain RTP. See [`TRUNK_PROFILE`].
+pub const WHATSAPP_TO_TRUNK_PROFILE: &str = "whatsapp_to_trunk";
+/// A call from WhatsApp out through a carrier that takes SDES-SRTP. See [`TRUNK_SRTP_PROFILE`].
+pub const WHATSAPP_TO_TRUNK_SRTP_PROFILE: &str = "whatsapp_to_trunk_srtp";
+/// A call from WhatsApp to a Microsoft Teams user, rendered only when the deployment is both a Teams SBC and
+/// takes WhatsApp calls. See [`TEAMS_PROFILE`].
+pub const WHATSAPP_TO_TEAMS_PROFILE: &str = "whatsapp_to_teams";
+/// [`VOICE_BOT_PROFILE`] for a WhatsApp caller. See [`whatsapp_voice_bot_profile_name`].
+pub const WHATSAPP_VOICE_BOT_PROFILE: &str = "whatsapp_voice_bot";
+/// [`VOICE_BOT_BOT_TURNS_PROFILE`] for a WhatsApp caller.
+pub const WHATSAPP_VOICE_BOT_BOT_TURNS_PROFILE: &str = "whatsapp_voice_bot_bot_turns";
+/// [`VOICE_BOT_RAW_PROFILE`] for a WhatsApp caller.
+pub const WHATSAPP_VOICE_BOT_RAW_PROFILE: &str = "whatsapp_voice_bot_raw";
+
+/// The rendered profile a WhatsApp caller's leg is handed to a bot with, one per media setting of the bot.
+/// The WhatsApp twin of [`browser_voice_bot_profile_name`], rendered by the same walk, so a name this
+/// answers is always a profile siphon-sip was started with.
+pub fn whatsapp_voice_bot_profile_name(media: BotMedia) -> &'static str {
+    match media {
+        BotMedia::EngineTurns => WHATSAPP_VOICE_BOT_PROFILE,
+        BotMedia::BotTurns => WHATSAPP_VOICE_BOT_BOT_TURNS_PROFILE,
+        BotMedia::Raw => WHATSAPP_VOICE_BOT_RAW_PROFILE,
+    }
+}
+
 /// Where siphon-sip finds the Teams SBC certificate inside the directory the operator names
 /// (`config::TeamsConfig::certificate_dir`): the names certbot writes into a `live/<name>` directory.
 pub const TEAMS_CERTIFICATE_FILE: &str = "fullchain.pem";
@@ -2518,15 +2561,17 @@ fn browser_voice_bot_profile(media: BotMedia) -> MediaProfile {
     }
 }
 
-/// A call a browser placed, toward a party that is not a browser: the dialled party is offered
-/// `dialled_transport` and [`BROWSER_FAR_SIDE_CODECS`], the browser is answered as a browser takes it.
+/// A call placed by a caller whose own leg is faced by `face_caller`, toward a party that is not a browser:
+/// the dialled party is offered `dialled_transport` and [`BROWSER_FAR_SIDE_CODECS`], the caller is answered
+/// as `face_caller` shapes it.
 ///
 /// `gate` and `dialled_source_hint` are the dialled party's, and sit on the `answer` half, which is where the
-/// engine reads them for it (see [`MediaProfile`]). The caller's own half takes no hint.
-fn browser_dial_profile(
+/// engine reads them for it (see the private `MediaProfile`). The caller's own half takes no hint.
+fn far_side_dial_profile(
     dialled_transport: &'static str,
     gate: Option<&'static str>,
     dialled_source_hint: bool,
+    face_caller: impl FnOnce(NgFlags) -> NgFlags,
 ) -> MediaProfile {
     let replace = vec!["origin", "session-connection"];
     MediaProfile {
@@ -2539,15 +2584,94 @@ fn browser_dial_profile(
             },
             ..NgFlags::QUIET
         },
-        answer: faced_at_browser(
-            NgFlags {
-                replace,
-                flags: gate.into_iter().collect(),
-                received_from: dialled_source_hint,
-                ..NgFlags::QUIET
-            },
-            false,
-        ),
+        answer: face_caller(NgFlags {
+            replace,
+            flags: gate.into_iter().collect(),
+            received_from: dialled_source_hint,
+            ..NgFlags::QUIET
+        }),
+    }
+}
+
+/// A call a browser placed, toward a party that is not a browser. See [`far_side_dial_profile`].
+fn browser_dial_profile(
+    dialled_transport: &'static str,
+    gate: Option<&'static str>,
+    dialled_source_hint: bool,
+) -> MediaProfile {
+    far_side_dial_profile(dialled_transport, gate, dialled_source_hint, |flags| {
+        faced_at_browser(flags, false)
+    })
+}
+
+/// The transport Meta takes: SDES-SRTP over UDP, which is what WhatsApp calling is keyed with when SDES is
+/// chosen on Meta's side. DTLS-SRTP is the other choice there and is not offered.
+const WHATSAPP_TRANSPORT: &str = "RTP/SAVP";
+
+/// The codecs Meta's leg carries, in preference order: Opus, which is what WhatsApp calls run, and the
+/// telephone-event that carries a caller's keypad tones. Read by siphon-rtp as rtpengine's `codec-offer`, a
+/// whitelist, so nothing else is ever offered toward Meta and the engine transcodes whatever the other leg
+/// runs.
+const WHATSAPP_CODECS: [&str; 2] = ["opus", "telephone-event"];
+
+/// `flags` re-faced at Meta: SDES-SRTP, no ICE and no DTLS (what `flags` already strips), Opus and
+/// telephone-event. Overlays the half rather than building one, as [`faced_at_browser`] does, so whatever
+/// else the half carries (a bot's wire rate, the other party's gate and hint) is kept.
+fn faced_at_whatsapp(flags: NgFlags) -> NgFlags {
+    NgFlags {
+        transport_protocol: Some(WHATSAPP_TRANSPORT),
+        codec: CodecFlags {
+            offer: WHATSAPP_CODECS.to_vec(),
+            transcode: Vec::new(),
+        },
+        ..flags
+    }
+}
+
+/// The single anchored leg of a WhatsApp caller: [`anchor_profile`] with its caller faced at Meta, and no
+/// source hint, for the reason [`WHATSAPP_PROFILE`] gives.
+fn whatsapp_anchor_profile() -> MediaProfile {
+    let plain = anchor_profile(false);
+    MediaProfile {
+        offer: plain.offer,
+        answer: faced_at_whatsapp(plain.answer),
+    }
+}
+
+/// A leg a voice bot has taken over, for a WhatsApp caller. See [`voice_bot_media_profile`].
+fn whatsapp_voice_bot_profile(media: BotMedia) -> MediaProfile {
+    let plain = voice_bot_media_profile(media, false);
+    MediaProfile {
+        offer: plain.offer,
+        answer: faced_at_whatsapp(plain.answer),
+    }
+}
+
+/// A call from WhatsApp toward a party that is not a browser: the dialled party is offered
+/// `dialled_transport` and [`BROWSER_FAR_SIDE_CODECS`], Meta is answered as Meta takes it.
+fn whatsapp_dial_profile(
+    dialled_transport: &'static str,
+    gate: Option<&'static str>,
+    dialled_source_hint: bool,
+) -> MediaProfile {
+    far_side_dial_profile(
+        dialled_transport,
+        gate,
+        dialled_source_hint,
+        faced_at_whatsapp,
+    )
+}
+
+/// A ring toward a browser from a WhatsApp caller: the browser is offered what a browser takes (Opus added
+/// even when Meta's offer is all there is) and Meta is answered as it takes it. Neither takes a hint.
+fn whatsapp_to_browser_profile() -> MediaProfile {
+    let flags = || NgFlags {
+        replace: vec!["origin", "session-connection"],
+        ..NgFlags::QUIET
+    };
+    MediaProfile {
+        offer: faced_at_browser(flags(), true),
+        answer: faced_at_whatsapp(flags()),
     }
 }
 
@@ -2798,9 +2922,10 @@ fn cdr_block(settings: &CdrSettings) -> Result<Cdr<'_>, RenderError> {
 }
 
 /// Every media profile this release renders, by name. `teams` adds the ones a Teams SBC deployment dials
-/// with. A function of its own so the names the control plane answers with can be checked against the
+/// with, `whatsapp` the ones a WhatsApp caller is answered and rung with, and both together the one that
+/// rings a Teams user from a WhatsApp caller. A function of its own so the names the control plane answers with can be checked against the
 /// names rendered by walking this, not a second list.
-fn media_profiles(teams: bool) -> BTreeMap<&'static str, MediaProfile> {
+fn media_profiles(teams: bool, whatsapp: bool) -> BTreeMap<&'static str, MediaProfile> {
     let mut profiles = BTreeMap::from([
         (ANCHOR_PROFILE, anchor_profile(false)),
         // The same anchor for a caller that is one of our own phones: it takes the hint, because
@@ -2908,13 +3033,45 @@ fn media_profiles(teams: bool) -> BTreeMap<&'static str, MediaProfile> {
             (TEAMS_TO_TRUNK_PROFILE, dial_profile("RTP/AVP", None, false)),
         ]);
     }
+    if whatsapp {
+        profiles.extend([
+            (WHATSAPP_PROFILE, whatsapp_anchor_profile()),
+            // Toward one of our phones the dialled half is exactly `PHONE_PROFILE`'s: SDES-SRTP, the
+            // phone's gate and its source hint. The Meta half is the only thing that differs.
+            (
+                WHATSAPP_TO_PHONE_PROFILE,
+                whatsapp_dial_profile("RTP/SAVP", Some(PHONE_GATE), PHONE_RECEIVED_FROM),
+            ),
+            (WHATSAPP_TO_BROWSER_PROFILE, whatsapp_to_browser_profile()),
+            (
+                WHATSAPP_TO_TRUNK_PROFILE,
+                whatsapp_dial_profile("RTP/AVP", None, false),
+            ),
+            (
+                WHATSAPP_TO_TRUNK_SRTP_PROFILE,
+                whatsapp_dial_profile("RTP/SAVP", None, false),
+            ),
+        ]);
+        for media in BotMedia::ALL {
+            profiles.insert(
+                whatsapp_voice_bot_profile_name(media),
+                whatsapp_voice_bot_profile(media),
+            );
+        }
+        if teams {
+            profiles.insert(
+                WHATSAPP_TO_TEAMS_PROFILE,
+                whatsapp_dial_profile("RTP/SAVP", None, false),
+            );
+        }
+    }
     profiles
 }
 
 /// The names of the profiles the private `media_profiles` renders: what siphon-sip is started with, and so the only
 /// names a `profile` argument may carry.
-pub fn rendered_profile_names(teams: bool) -> Vec<&'static str> {
-    media_profiles(teams).into_keys().collect()
+pub fn rendered_profile_names(teams: bool, whatsapp: bool) -> Vec<&'static str> {
+    media_profiles(teams, whatsapp).into_keys().collect()
 }
 
 /// The `gateway:` block: the http source for the carriers a call may be placed out through, when there is a
@@ -3192,7 +3349,7 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
         tls.client_private_key = Some(&teams.private_key);
         tls.server_ca = teams.server_ca.as_deref();
     }
-    let profiles = media_profiles(telephony.teams.is_some());
+    let profiles = media_profiles(telephony.teams.is_some(), telephony.whatsapp.is_some());
     let registrant = telephony.registrant_url.as_ref().map(|url| Registrant {
         backend: "http",
         http: RegistrantSource {
@@ -5998,6 +6155,165 @@ mod tests {
                 "{proxy}"
             );
         }
+    }
+
+    fn whatsapp_and_teams() -> Value {
+        let telephony = Telephony {
+            teams: telephony_as_teams_sbc().teams,
+            ..telephony_with_whatsapp()
+        };
+        let text = render(&telephony).unwrap_or_else(|error| panic!("render: {error}"));
+        yaml_value(&text)
+    }
+
+    /// Every profile that faces Meta, with the half that does.
+    const WHATSAPP_FACING: [(&str, &str); 9] = [
+        (WHATSAPP_PROFILE, "answer"),
+        (WHATSAPP_TO_PHONE_PROFILE, "answer"),
+        (WHATSAPP_TO_BROWSER_PROFILE, "answer"),
+        (WHATSAPP_TO_TRUNK_PROFILE, "answer"),
+        (WHATSAPP_TO_TRUNK_SRTP_PROFILE, "answer"),
+        (WHATSAPP_TO_TEAMS_PROFILE, "answer"),
+        (WHATSAPP_VOICE_BOT_PROFILE, "answer"),
+        (WHATSAPP_VOICE_BOT_BOT_TURNS_PROFILE, "answer"),
+        (WHATSAPP_VOICE_BOT_RAW_PROFILE, "answer"),
+    ];
+
+    #[test]
+    fn only_a_deployment_that_takes_whatsapp_renders_the_profiles_a_whatsapp_caller_has() {
+        let without = rendered();
+        let with = rendered_with_whatsapp();
+        for (name, _) in WHATSAPP_FACING {
+            assert!(without["media"]["profiles"][name].is_null(), "{name}");
+            // The Teams one needs a Teams SBC as well: nothing rings a Teams user without one.
+            assert_eq!(
+                with["media"]["profiles"][name].is_null(),
+                name == WHATSAPP_TO_TEAMS_PROFILE,
+                "{name}"
+            );
+        }
+        // Everything a deployment without WhatsApp has is still there, and the same.
+        for name in profile_names(&without) {
+            assert_eq!(
+                with["media"]["profiles"][name], without["media"]["profiles"][name],
+                "{name}"
+            );
+        }
+        let both = whatsapp_and_teams();
+        assert!(!both["media"]["profiles"][WHATSAPP_TO_TEAMS_PROFILE].is_null());
+        // Eight without Teams: the anchor, four dials and three bots.
+        assert_eq!(
+            profile_names(&with).len(),
+            profile_names(&without).len() + 8
+        );
+        assert_eq!(profile_names(&both).len(), profile_names(&with).len() + 5);
+    }
+
+    #[test]
+    fn meta_is_answered_sdes_srtp_with_opus_and_telephone_event_and_no_hint_on_every_profile_that_faces_it()
+     {
+        let config = whatsapp_and_teams();
+        let profiles = &config["media"]["profiles"];
+        for (name, half) in WHATSAPP_FACING {
+            let facing = &profiles[name][half];
+            assert_eq!(text(&facing["transport_protocol"]), "RTP/SAVP", "{name}");
+            assert_eq!(text(&facing["ice"]), "remove", "{name}");
+            assert_eq!(text(&facing["dtls"]), "off", "{name}");
+            assert_eq!(
+                facing["codec"]["offer"],
+                serde_json::json!(["opus", "telephone-event"]),
+                "{name}: nothing but Opus and telephone-event is ever offered toward Meta"
+            );
+            assert!(facing["codec"]["transcode"].is_null(), "{name}");
+            assert!(facing["rtcp_mux"].is_null(), "{name}");
+        }
+        // A WhatsApp caller is anchored without any source hint: Meta signals the address its media leaves.
+        assert!(profiles[WHATSAPP_PROFILE]["answer"]["received_from"].is_null());
+    }
+
+    #[test]
+    fn a_whatsapp_caller_ringing_a_phone_offers_the_phone_exactly_what_the_phone_profile_does() {
+        let config = rendered_with_whatsapp();
+        let profiles = &config["media"]["profiles"];
+        let to_phone = &profiles[WHATSAPP_TO_PHONE_PROFILE];
+        let phone = &profiles[PHONE_PROFILE];
+        // The phone's own source gate and hint travel on the `answer` half for the dialled party, and its
+        // SDES-SRTP is the transport it is offered; its codecs are G.722 and G.711 and the engine transcodes.
+        assert_eq!(text(&to_phone["offer"]["transport_protocol"]), "RTP/SAVP");
+        assert_eq!(
+            text(&to_phone["offer"]["transport_protocol"]),
+            text(&phone["offer"]["transport_protocol"])
+        );
+        assert_eq!(to_phone["answer"]["flags"], phone["answer"]["flags"]);
+        assert_eq!(
+            to_phone["answer"]["received_from"],
+            phone["answer"]["received_from"]
+        );
+        assert_eq!(
+            to_phone["offer"]["codec"]["offer"],
+            serde_json::json!(["G722", "PCMA", "PCMU"])
+        );
+        // The negative control: the browser's own profile toward a phone differs in the caller half alone.
+        let browser = &profiles[BROWSER_TO_PHONE_PROFILE];
+        assert_eq!(to_phone["offer"], browser["offer"]);
+        assert_ne!(to_phone["answer"], browser["answer"]);
+    }
+
+    #[test]
+    fn a_whatsapp_caller_out_through_a_carrier_offers_the_carrier_what_it_takes_and_no_hint_on_either_half()
+     {
+        let config = rendered_with_whatsapp();
+        let profiles = &config["media"]["profiles"];
+        for (name, transport) in [
+            (WHATSAPP_TO_TRUNK_PROFILE, "RTP/AVP"),
+            (WHATSAPP_TO_TRUNK_SRTP_PROFILE, "RTP/SAVP"),
+        ] {
+            let profile = &profiles[name];
+            assert_eq!(text(&profile["offer"]["transport_protocol"]), transport);
+            assert!(profile["offer"]["received_from"].is_null(), "{name}");
+            assert!(profile["answer"]["received_from"].is_null(), "{name}");
+            assert!(profile["answer"]["flags"].is_null(), "{name}: no gate flag");
+        }
+    }
+
+    #[test]
+    fn a_whatsapp_voice_bot_keeps_everything_that_makes_the_bot_work_and_changes_only_the_meta_leg()
+    {
+        let config = rendered_with_whatsapp();
+        let profiles = &config["media"]["profiles"];
+        for media in BotMedia::ALL {
+            let plain = &profiles[voice_bot_profile_name(media, false)];
+            let whatsapp = &profiles[whatsapp_voice_bot_profile_name(media)];
+            assert_eq!(whatsapp["offer"], plain["offer"], "{media:?}");
+            for field in [
+                "flags",
+                "replace",
+                "noise_suppression",
+                "echo_cancellation",
+                "ws_vad",
+                "ws_barge_in",
+                "ws_vad_engine",
+                "ws_sample_rate",
+            ] {
+                assert_eq!(
+                    whatsapp["answer"][field], plain["answer"][field],
+                    "{media:?} {field}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_whatsapp_caller_ringing_a_browser_is_sdes_toward_meta_and_webrtc_toward_the_browser() {
+        let config = rendered_with_whatsapp();
+        let profile = &config["media"]["profiles"][WHATSAPP_TO_BROWSER_PROFILE];
+        assert_eq!(
+            text(&profile["offer"]["transport_protocol"]),
+            "UDP/TLS/RTP/SAVPF"
+        );
+        assert_eq!(text(&profile["offer"]["ice"]), "force");
+        assert_eq!(text(&profile["answer"]["transport_protocol"]), "RTP/SAVP");
+        assert_eq!(text(&profile["answer"]["ice"]), "remove");
     }
 
     #[test]

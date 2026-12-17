@@ -192,9 +192,10 @@ impl CallControl for Reattachable {
         &self,
         aor: String,
         presented: Option<PresentedCaller>,
+        survivor: CallerOrigin,
     ) -> VerbFuture<'_> {
         let handle = self.handle();
-        Box::pin(async move { handle.accept_refer_to_aor(aor, presented).await })
+        Box::pin(async move { handle.accept_refer_to_aor(aor, presented, survivor).await })
     }
     fn accept_refer_out(&self, leg: OutboundLeg, survivor: CallerOrigin) -> VerbFuture<'_> {
         let handle = self.handle();
@@ -283,7 +284,12 @@ mod tests {
         ) -> VerbFuture<'_> {
             Box::pin(async { Ok(()) })
         }
-        fn accept_refer_to_aor(&self, _: String, _: Option<PresentedCaller>) -> VerbFuture<'_> {
+        fn accept_refer_to_aor(
+            &self,
+            _: String,
+            _: Option<PresentedCaller>,
+            _: CallerOrigin,
+        ) -> VerbFuture<'_> {
             Box::pin(async { Ok(()) })
         }
         unused! {

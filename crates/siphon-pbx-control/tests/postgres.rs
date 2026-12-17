@@ -8602,3 +8602,300 @@ async fn the_hold_a_warm_transfer_resolves_follows_the_settings_and_the_dialling
     assert_eq!(held().await, ringback("ringback_uk"));
     test.finish().await.expect("cleanup");
 }
+
+// ── calls from WhatsApp ─────────────────────────────────────────────────────────────────────────────
+
+/// An address in the networks the deployment names as Meta's, and one that is not. Both documentation
+/// addresses, so the same source is a WhatsApp call or a stranger's by the configured network alone.
+const META: &str = "sip:192.0.2.10:5061;transport=tls";
+const NOT_META: &str = "sip:198.51.100.7:5061;transport=tls";
+const BUSINESS_NUMBER: &str = "+15550123";
+
+fn whatsapp_resolver(database: &Database) -> DatabaseResolver {
+    resolver_for(database).with_whatsapp(siphon_pbx_control::resolve::WhatsAppPolicy {
+        trusted: vec![
+            siphon_pbx_core::trunks::SourceNetwork::parse_deployment_network("192.0.2.0/24")
+                .expect("network"),
+        ],
+    })
+}
+
+async fn bind_whatsapp(
+    database: &Database,
+    operator: &SessionOperator,
+    tenant: &TenantId,
+    number: &str,
+) {
+    siphon_pbx_core::whatsapp::bind(database, Actor::Operator(operator), tenant, number)
+        .await
+        .expect("bind a WhatsApp number");
+}
+
+/// A WhatsApp call lands in the flow that claims the bound number, as a call from the WhatsApp origin, with
+/// no extension of ours as its caller. The control is the same call from an address outside Meta's
+/// networks, which is no WhatsApp call: it is a stranger, owed nothing, and never reaches the flow.
+#[tokio::test]
+async fn a_whatsapp_call_reaches_the_flow_that_claims_the_bound_number_and_only_from_metas_networks()
+ {
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let resolver = whatsapp_resolver(database);
+    let claiming = publish_claiming(
+        database,
+        &operator,
+        &tenant,
+        "Support line",
+        Inbound {
+            numbers: vec![BUSINESS_NUMBER.to_owned()],
+            ..Inbound::default()
+        },
+    )
+    .await;
+    bind_whatsapp(database, &operator, &tenant, BUSINESS_NUMBER).await;
+
+    for delivered in ["15550123", "+15550123"] {
+        let resolution = resolver
+            .resolve(
+                delivered,
+                Some("pbx.example.test"),
+                arriving_from(META),
+                None,
+                None,
+                now(),
+            )
+            .await
+            .expect("resolve");
+        assert!(
+            matches!(
+                &resolution,
+                Resolution::Live {
+                    tenant: resolved,
+                    flow_id: Some(id),
+                    caller: CallerOrigin::WhatsApp,
+                    caller_extension: None,
+                    teams: None,
+                    ims: None,
+                    ..
+                } if resolved == &tenant && id == &claiming
+            ),
+            "{delivered}: {resolution:?}"
+        );
+        assert_eq!(routed_of(&resolution), Some(BUSINESS_NUMBER), "{delivered}");
+    }
+    // The same call from anywhere else is no WhatsApp call: a number a flow claims is reached by anyone, as
+    // any claimed number is, but as a plain caller and not as WhatsApp, so none of Meta's media is applied
+    // to it; and a number nobody claims is a stranger's drop.
+    let outside = resolver
+        .resolve(
+            BUSINESS_NUMBER,
+            Some("pbx.example.test"),
+            arriving_from(NOT_META),
+            None,
+            None,
+            now(),
+        )
+        .await
+        .expect("resolve");
+    assert!(
+        matches!(
+            &outside,
+            Resolution::Live {
+                flow_id: Some(id),
+                caller: CallerOrigin::Elsewhere,
+                ..
+            } if id == &claiming
+        ),
+        "{outside:?}"
+    );
+    unknown_to_a_stranger(
+        &resolver
+            .resolve(
+                "+15550199",
+                Some("pbx.example.test"),
+                arriving_from(NOT_META),
+                None,
+                None,
+                now(),
+            )
+            .await
+            .expect("resolve"),
+    );
+    // With no network named at all, even Meta's own address is no WhatsApp call.
+    assert!(matches!(
+        resolver_for(database)
+            .resolve(
+                BUSINESS_NUMBER,
+                None,
+                arriving_from(META),
+                None,
+                None,
+                now()
+            )
+            .await
+            .expect("resolve"),
+        Resolution::Live {
+            caller: CallerOrigin::Elsewhere,
+            ..
+        }
+    ));
+    test.finish().await.expect("cleanup");
+}
+
+/// A number nobody bound is Meta's 404 even when a flow claims it (the binding is what makes the number a
+/// WhatsApp number), and a bound number nothing answers on falls to the organisation's catch-all and, with
+/// none, to a 404. A call to a number that is no business number is a 404 as well.
+#[tokio::test]
+async fn a_whatsapp_call_to_a_number_nobody_bound_or_nothing_answers_is_refused_and_a_catch_all_takes_the_rest()
+ {
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let resolver = whatsapp_resolver(database);
+    publish_claiming(
+        database,
+        &operator,
+        &tenant,
+        "Support line",
+        Inbound {
+            numbers: vec![BUSINESS_NUMBER.to_owned()],
+            ..Inbound::default()
+        },
+    )
+    .await;
+    let resolve = |number: &'static str| {
+        resolver.resolve(number, None, arriving_from(META), None, None, now())
+    };
+    // Claimed by a flow and owned, but never bound for WhatsApp.
+    unknown_to_a_peer(&resolve(BUSINESS_NUMBER).await.expect("resolve"));
+    // Bound, and now it is the flow's.
+    bind_whatsapp(database, &operator, &tenant, BUSINESS_NUMBER).await;
+    assert!(matches!(
+        resolve(BUSINESS_NUMBER).await.expect("resolve"),
+        Resolution::Live {
+            caller: CallerOrigin::WhatsApp,
+            ..
+        }
+    ));
+    // Owned and bound but claimed by no flow, with no catch-all: refused.
+    bind_whatsapp(database, &operator, &tenant, "+15550124").await;
+    unknown_to_a_peer(&resolve("+15550124").await.expect("resolve"));
+    let catch_all = publish_claiming(
+        database,
+        &operator,
+        &tenant,
+        "Everything else",
+        Inbound {
+            catch_all: true,
+            ..Inbound::default()
+        },
+    )
+    .await;
+    let resolution = resolve("+15550124").await.expect("resolve");
+    assert!(
+        matches!(
+            &resolution,
+            Resolution::Live { flow_id: Some(id), caller: CallerOrigin::WhatsApp, .. } if id == &catch_all
+        ),
+        "{resolution:?}"
+    );
+    assert_eq!(routed_of(&resolution), Some("+15550124"));
+    // The catch-all takes only a bound number: an owned number nobody bound is still refused, and so are
+    // an extension, a feature code and a name, none of which is a business number.
+    for refused in ["+15550199", "202", "*72", "support"] {
+        unknown_to_a_peer(&resolve(refused).await.expect("resolve"));
+    }
+    // A WhatsApp caller is no registered phone: an extension number does not ring and nothing goes out.
+    test.finish().await.expect("cleanup");
+}
+
+/// The organisation's own access rules and the deployment's gate apply to a WhatsApp call as to any other
+/// that lands in the organisation: a rule denying Meta's network refuses it, and a call to another
+/// organisation's number is read against that organisation's rules alone.
+#[tokio::test]
+async fn a_whatsapp_call_is_judged_by_the_access_rules_of_the_organisation_it_reached() {
+    use siphon_pbx_core::access_rules::{self, AccessRules, NewAccessRule, RuleAction};
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let resolver = whatsapp_resolver(database).with_access_rules(Arc::new(
+        AccessRules::with_lifetime(std::time::Duration::ZERO),
+    ));
+    let other = tenants::create(
+        database,
+        &operator,
+        &Organisation {
+            name: "Other Office".to_owned(),
+            time_zone: ZoneName::new("Europe/Amsterdam").expect("zone"),
+        },
+        &a_plan(),
+    )
+    .await
+    .expect("organisation");
+    give_numbers(database, &other, 15560177, 15560177).await;
+    for (whose, number) in [(&tenant, BUSINESS_NUMBER), (&other, "+15560177")] {
+        publish_claiming(
+            database,
+            &operator,
+            whose,
+            "Line",
+            Inbound {
+                numbers: vec![number.to_owned()],
+                ..Inbound::default()
+            },
+        )
+        .await;
+        bind_whatsapp(database, &operator, whose, number).await;
+    }
+    let resolve = |number: &'static str| {
+        resolver.resolve(number, None, arriving_from(META), None, None, now())
+    };
+    assert!(matches!(
+        resolve(BUSINESS_NUMBER).await.expect("resolve"),
+        Resolution::Live { .. }
+    ));
+    access_rules::add(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        &NewAccessRule {
+            action: RuleAction::Deny,
+            network: "192.0.2.0/24".to_owned(),
+            note: "a test".to_owned(),
+        },
+        "203.0.113.9".parse().expect("address"),
+    )
+    .await
+    .expect("rule");
+    let refused = resolve(BUSINESS_NUMBER).await.expect("resolve");
+    assert!(
+        matches!(&refused, Resolution::AccessRefused { tenant: whose, .. } if whose == &tenant),
+        "{refused:?}"
+    );
+    // The other organisation set no rule, so the same source still reaches its number.
+    let reached = resolve("+15560177").await.expect("resolve");
+    assert!(
+        matches!(&reached, Resolution::Live { tenant: whose, caller: CallerOrigin::WhatsApp, .. } if whose == &other),
+        "{reached:?}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// A call from Meta that dials no number is owed a response, as any known peer's is.
+#[tokio::test]
+async fn metas_networks_are_a_known_peer_and_anyone_elses_are_not() {
+    let (test, _tenant, _operator) = set_up().await;
+    let resolver = whatsapp_resolver(&test.database);
+    assert_eq!(
+        resolver
+            .peer(arriving_from(META), now())
+            .await
+            .expect("peer"),
+        Peer::Known
+    );
+    assert_eq!(
+        resolver
+            .peer(arriving_from(NOT_META), now())
+            .await
+            .expect("peer"),
+        Peer::Stranger
+    );
+    test.finish().await.expect("cleanup");
+}

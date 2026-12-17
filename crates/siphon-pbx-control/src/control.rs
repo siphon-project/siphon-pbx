@@ -535,6 +535,7 @@ pub trait CallControl: Send + Sync + 'static {
         &self,
         aor: String,
         presented: Option<PresentedCaller>,
+        survivor: CallerOrigin,
     ) -> VerbFuture<'_>;
     /// Carry out the transfer a phone asked for by placing the call out through `leg`, and hand the
     /// call's other party to it.
@@ -546,8 +547,8 @@ pub trait CallControl: Send + Sync + 'static {
     /// what it shows is left to siphon-sip, which without them would build the new leg from the
     /// referring phone's own INVITE and present that phone's extension to the carrier.
     ///
-    /// `survivor` is where the party that **stays** came from, and it picks the media profile exactly
-    /// as it does for a call out: the pairing the transfer creates has that party on one side and the
+    /// `survivor` (here and on [`Self::accept_refer_to_aor`]) is where the party that **stays** came from, and
+    /// it picks the media profile exactly as it does for a call out: the pairing the transfer creates has that party on one side and the
     /// carrier on the other, and one of our own phones signals a LAN address it never sends from.
     ///
     /// One leg, not a hunt: the control plane's transfer takes a single target, so a flow naming
@@ -934,6 +935,12 @@ pub enum CallerOrigin {
     /// reserved for a registered phone (placing a call out, a feature code, a transfer it asks for) is open
     /// to it. The token let it reach the flow it names and nothing else.
     WebCall,
+    /// A WhatsApp user calling a business number the organisation has bound, from Meta's networks
+    /// (`siphon_pbx_core::whatsapp`). Its media is Meta's: SDES-SRTP with Opus ([`Self::is_whatsapp`] says
+    /// so, and the media profile is chosen by it), and the leg faces a siphon-sip gateway group that bars
+    /// every re-INVITE toward it. It is not one of the organisation's own clients, so [`Self::is_registered`]
+    /// is false and nothing reserved for a registered phone is open to it.
+    WhatsApp,
     /// Anywhere else: a carrier delivering a call, or one that a flow forwards on, most of all.
     Elsewhere,
 }
@@ -943,6 +950,12 @@ impl CallerOrigin {
     /// media profile is chosen by, and nothing else: it says nothing of what the caller may do.
     pub fn is_browser(self) -> bool {
         matches!(self, Self::RegisteredBrowser | Self::WebCall)
+    }
+
+    /// Whether the caller's own leg is Meta's: a WhatsApp user. What the media profile is chosen by, and
+    /// nothing else: it says nothing of what the caller may do.
+    pub fn is_whatsapp(self) -> bool {
+        matches!(self, Self::WhatsApp)
     }
 
     /// Whether the caller is one of the organisation's own registered clients, a desk phone or a browser.

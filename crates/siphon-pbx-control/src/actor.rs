@@ -3554,7 +3554,7 @@ impl Calling<'_> {
         let presented = PresentedCaller::at(&survivor.0, &survivor.1, &domain);
         match self
             .control
-            .accept_refer_to_aor(aor.clone(), presented)
+            .accept_refer_to_aor(aor.clone(), presented, self.caller_origin)
             .await
         {
             Ok(()) => {
@@ -10353,7 +10353,7 @@ pub(crate) mod tests {
         /// and who that phone is shown as calling. Both are carried because both are the feature: the
         /// address-of-record is the only form that reaches a phone registered over TLS behind a proxy,
         /// and the presented caller is the party being handed over rather than the referrer.
-        AcceptReferToAor(String, Option<PresentedCaller>),
+        AcceptReferToAor(String, Option<PresentedCaller>, CallerOrigin),
         /// A transfer carried out to a number outside the organisation: the leg as the adapter built it
         /// from the organisation's own outbound flow, and where the party that stays came from. The
         /// whole leg is carried because every field of it is a decision the outbound flow made — the
@@ -11174,8 +11174,9 @@ pub(crate) mod tests {
             &self,
             aor: String,
             presented: Option<PresentedCaller>,
+            survivor: CallerOrigin,
         ) -> VerbFuture<'_> {
-            self.record(Verb::AcceptReferToAor(aor, presented));
+            self.record(Verb::AcceptReferToAor(aor, presented, survivor));
             let result = self.accept_refer.clone();
             Box::pin(async move { result })
         }
@@ -12572,6 +12573,12 @@ pub(crate) mod tests {
         /// carrier delivering it, which a flow may divert straight back out.
         fn called_in_from_elsewhere(mut self) -> Self {
             self.caller = CallerOrigin::Elsewhere;
+            self
+        }
+
+        /// The call came in from a WhatsApp user, over Meta's networks.
+        fn called_in_over_whatsapp(mut self) -> Self {
+            self.caller = CallerOrigin::WhatsApp;
             self
         }
 
@@ -17128,6 +17135,7 @@ pub(crate) mod tests {
             &self,
             _aor: String,
             _presented: Option<PresentedCaller>,
+            _survivor: CallerOrigin,
         ) -> VerbFuture<'_> {
             self.did("accept_refer")
         }
@@ -21899,7 +21907,7 @@ pub(crate) mod tests {
             .verbs
             .iter()
             .filter_map(|verb| match verb {
-                Verb::AcceptReferToAor(aor, presented) => Some((aor.clone(), presented.clone())),
+                Verb::AcceptReferToAor(aor, presented, _) => Some((aor.clone(), presented.clone())),
                 _ => None,
             })
             .collect()
@@ -22058,6 +22066,47 @@ pub(crate) mod tests {
             "a leg this call cannot name an extension for must not transfer: {:?}",
             carrier_leg.verbs
         );
+    }
+
+    /// A WhatsApp caller answered by one of the organisation's phones, which hands the call on: the
+    /// transfer is carried out in place, and the party that stays is named a WhatsApp caller, which is what
+    /// picks Meta's half of the new pairing instead of the phone profile's. The positive control sits
+    /// beside it: the same transfer for a carrier's caller names the carrier's origin.
+    #[tokio::test]
+    async fn a_whatsapp_caller_handed_on_by_the_phone_that_answered_stays_a_whatsapp_caller_in_the_transfer()
+     {
+        let transfer_of = |resolver: FakeResolver| async move {
+            transferred_by(
+                resolver,
+                pressed_transfer_from_the_leg("leg-1", "sip:202@office.test"),
+                Plan::default(),
+            )
+            .await
+        };
+        let survivors = |finished: &Finished| -> Vec<CallerOrigin> {
+            finished
+                .verbs
+                .iter()
+                .filter_map(|verb| match verb {
+                    Verb::AcceptReferToAor(_, _, survivor) => Some(*survivor),
+                    _ => None,
+                })
+                .collect()
+        };
+        let whatsapp =
+            transfer_of(FakeResolver::new(Lookup::Live(ring_flow())).called_in_over_whatsapp())
+                .await;
+        let carrier =
+            transfer_of(FakeResolver::new(Lookup::Live(ring_flow())).called_in_from_elsewhere())
+                .await;
+        assert_eq!(
+            survivors(&whatsapp),
+            vec![CallerOrigin::WhatsApp],
+            "{:?}",
+            whatsapp.verbs
+        );
+        assert_eq!(survivors(&carrier), vec![CallerOrigin::Elsewhere]);
+        assert!(declines(&whatsapp).is_empty(), "{:?}", declines(&whatsapp));
     }
 
     /// A transfer to an extension rings the address-of-record the **registrar** keyed the phone under.

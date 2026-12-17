@@ -25,7 +25,7 @@ use siphon_pbx_core::voice_bot_media::BotMedia;
 use siphon_pbx_core::voice_bots::VoiceRuntime;
 use siphon_pbx_core::{
     FlowId, TenantId, TrunkId, VoiceBotId, directory, extensions, feature_codes, flows, numbers,
-    organisation, registrations, teams, tenants, trunks, voice_bots,
+    organisation, registrations, teams, tenants, trunks, voice_bots, whatsapp,
 };
 use siphon_pbx_flow::directory::{Directory, StaticDirectory};
 use siphon_pbx_flow::ids::{ExtensionId, NodeId, PortId};
@@ -197,6 +197,31 @@ impl TeamsPolicy {
         self.sbc_fqdn
             .as_deref()
             .map(|base| format!("{label}.{base}"))
+    }
+}
+
+/// The deployment as a WhatsApp Business Calling endpoint, as the call path needs it: off unless Meta's
+/// networks are named.
+#[derive(Debug, Clone, Default)]
+pub struct WhatsAppPolicy {
+    /// The networks Meta's SIP edge sends from. The whole of the trust in a call from WhatsApp: the number in
+    /// its Request-URI is a header anybody can write, and says only which organisation's number it is once
+    /// the source is Meta's.
+    pub trusted: Vec<trunks::SourceNetwork>,
+}
+
+impl WhatsAppPolicy {
+    /// From the process configuration.
+    pub fn from_config(config: &siphon_pbx_core::config::WhatsAppConfig) -> Self {
+        Self {
+            trusted: config.signalling_networks(),
+        }
+    }
+
+    /// Whether a call from `address` is one Meta delivered. A call whose source the handover did not give
+    /// is not: the trust is in the address, and there is none to check.
+    fn is_from_meta(&self, address: Option<std::net::IpAddr>) -> bool {
+        address.is_some_and(|address| self.trusted.iter().any(|network| network.contains(address)))
     }
 }
 
@@ -907,6 +932,8 @@ pub struct DatabaseResolver {
     isc: IscPolicy,
     /// The deployment as a Microsoft Teams SBC; off by default.
     teams: TeamsPolicy,
+    /// The deployment as a WhatsApp Business Calling endpoint; off by default.
+    whatsapp: WhatsAppPolicy,
     /// This node among the others on its database; a single node by default.
     cluster: Arc<ClusterPolicy>,
     /// Each organisation's own access rules, as this process keeps them. Shared with the API in a running
@@ -935,6 +962,7 @@ impl DatabaseResolver {
             voice_runtime,
             isc,
             teams: TeamsPolicy::default(),
+            whatsapp: WhatsAppPolicy::default(),
             cluster: Arc::new(ClusterPolicy::alone(
                 siphon_pbx_core::instances::NodeId::default(),
             )),
@@ -983,6 +1011,12 @@ impl DatabaseResolver {
     /// The same resolver on a deployment that is a Microsoft Teams Direct Routing SBC.
     pub fn with_teams(mut self, teams: TeamsPolicy) -> Self {
         self.teams = teams;
+        self
+    }
+
+    /// The same resolver on a deployment that takes WhatsApp Business Calling calls.
+    pub fn with_whatsapp(mut self, whatsapp: WhatsAppPolicy) -> Self {
+        self.whatsapp = whatsapp;
         self
     }
 
@@ -1203,6 +1237,80 @@ impl DatabaseResolver {
             tenant,
             Some(extension),
         ))
+    }
+
+    /// A call from WhatsApp: from one of Meta's networks, to a business number.
+    ///
+    /// **Both halves are required**, as for Teams: the source alone does not say which organisation, and the
+    /// Request-URI number alone is the sender's to write, so from anywhere else it counts for nothing
+    /// ([`FlowResolver::resolve`] never gets here for such a call) and the call is routed as any other is.
+    ///
+    /// **The number names the organisation, and only a number an organisation has bound does**
+    /// (`whatsapp::by_number`). It is then read as a call in to that number is everywhere else: the flow that
+    /// claims it, else the organisation's catch-all, because a business number with no flow behind it is
+    /// answered like a carrier's DID with none. A number nobody bound, a number that is none, and a bound
+    /// number nothing answers on are refused 404 and never routed on: Meta is a known peer, so it is owed the
+    /// final response rather than silence, and this branch never places a call out (a WhatsApp caller is no
+    /// registered phone, so nothing here reaches an outbound flow).
+    async fn resolve_whatsapp(
+        &self,
+        number: &str,
+        now: Timestamp,
+    ) -> Result<Resolution, siphon_pbx_core::Error> {
+        let Some(dialled) = whatsapp::delivered_number(number) else {
+            tracing::warn!(
+                number,
+                "a call from WhatsApp names a number that is no business number; refusing it 404"
+            );
+            return Ok(Resolution::Unknown { peer: Peer::Known });
+        };
+        let Some(tenant) = whatsapp::by_number(&self.database, &dialled).await? else {
+            tracing::warn!(
+                number = dialled,
+                "a call from WhatsApp names a number no organisation takes WhatsApp calls on; refusing \
+                 it 404"
+            );
+            return Ok(Resolution::Unknown { peer: Peer::Known });
+        };
+        let live = match flows::live_for_number(&self.database, &dialled).await? {
+            Some(claimed) if claimed.tenant == tenant => Some(claimed),
+            Some(claimed) => {
+                // Numbers are unique across the deployment and a flow may claim only its own
+                // organisation's, so a claim by another is a corrupt state. Refused rather than run: the
+                // call is this organisation's by its binding, and the other's flow must not take it.
+                tracing::error!(
+                    number = dialled,
+                    organisation = %tenant,
+                    claimed_by = %claimed.tenant,
+                    "a flow of another organisation claims a number an organisation takes WhatsApp calls \
+                     on; refusing the call 404"
+                );
+                return Ok(Resolution::Unknown { peer: Peer::Known });
+            }
+            None => flows::live_catch_all(&self.database, &tenant).await?,
+        };
+        let Some(live) = live else {
+            tracing::info!(
+                organisation = %tenant,
+                number = dialled,
+                "a call from WhatsApp reached a number no flow of the organisation answers on and the \
+                 organisation has no catch-all; refusing it 404"
+            );
+            return Ok(Resolution::Unknown { peer: Peer::Known });
+        };
+        let directory = self.load_directory(&live.tenant, now).await?;
+        Ok(Resolution::Live {
+            tenant: live.tenant,
+            flow_id: Some(live.flow_id),
+            version: live.version,
+            flow: Arc::new(live.document),
+            directory: Arc::new(directory),
+            caller: CallerOrigin::WhatsApp,
+            caller_extension: None,
+            ims: None,
+            teams: None,
+            routed: matched_number(&dialled),
+        })
     }
 
     /// A call an S-CSCF handed over: the served user says which organisation and extension it is for,
@@ -1560,6 +1668,12 @@ impl DatabaseResolver {
             return self
                 .resolve_teams(number, label, asserted_caller, now)
                 .await;
+        }
+        // ── A call from WhatsApp: from one of Meta's networks, to a business number. Before the trunk path
+        // and everything that reads who is registered: Meta's networks are trusted for this and for nothing
+        // else, and a call from them is never one of an organisation's phones or carriers.
+        if self.whatsapp.is_from_meta(source.address) {
+            return self.resolve_whatsapp(number, now).await;
         }
         // ── A call an S-CSCF handed over on ISC, settled before anything reads the source.
         //
@@ -2106,6 +2220,11 @@ impl FlowResolver for DatabaseResolver {
                     .await?
                     .is_some()
             {
+                return Ok(Peer::Known);
+            }
+            // Meta is a peer this deployment was told to expect, so a call of its that reaches no flow is
+            // owed the final response and not silence.
+            if self.whatsapp.is_from_meta(source.address) {
                 return Ok(Peer::Known);
             }
             // A call that dials no number cannot reach a flow at all, so which organisation its source

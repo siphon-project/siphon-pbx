@@ -10,8 +10,8 @@ use siphon_control_client::{
     Call, CallEvent, ControlError, ControlErrorCode, PlayOptions, PlaySource,
 };
 use siphon_pbx_core::siphon_sip::{
-    ANCHOR_PROFILE, BROWSER_ANCHOR_PROFILE, PHONE_ANCHOR_PROFILE, browser_voice_bot_profile_name,
-    voice_bot_profile_name,
+    ANCHOR_PROFILE, BROWSER_ANCHOR_PROFILE, PHONE_ANCHOR_PROFILE, WHATSAPP_PROFILE,
+    browser_voice_bot_profile_name, voice_bot_profile_name, whatsapp_voice_bot_profile_name,
 };
 use siphon_pbx_core::voice_bot_media::BotMedia;
 use tokio::sync::mpsc;
@@ -453,13 +453,14 @@ impl CallControl for LiveCall {
         &self,
         aor: String,
         presented: Option<PresentedCaller>,
+        survivor: CallerOrigin,
     ) -> VerbFuture<'_> {
         Box::pin(async move {
             self.call
                 .accept_refer_dialling(
                     Some(&TransferTarget::Aor(aor)),
                     Some(TERMINATE),
-                    Some(siphon_pbx_core::siphon_sip::PHONE_PROFILE),
+                    Some(transfer_to_phone_profile(survivor)),
                     &transfer_dial_to_a_phone(presented.as_ref()),
                 )
                 .await
@@ -1390,6 +1391,9 @@ fn anchor_profile(caller: CallerOrigin) -> &'static str {
         // A browser's leg is ICE-lite and DTLS-SRTP, and ICE is what verifies its address, so it takes no
         // source hint; see [`siphon_pbx_core::siphon_sip::BROWSER_ANCHOR_PROFILE`].
         CallerOrigin::RegisteredBrowser | CallerOrigin::WebCall => BROWSER_ANCHOR_PROFILE,
+        // Meta's leg is SDES-SRTP with Opus and takes no hint; see
+        // [`siphon_pbx_core::siphon_sip::WHATSAPP_PROFILE`].
+        CallerOrigin::WhatsApp => WHATSAPP_PROFILE,
         CallerOrigin::Elsewhere => ANCHOR_PROFILE,
     }
 }
@@ -1416,6 +1420,7 @@ fn bot_profile(caller: CallerOrigin, media: BotMedia) -> &'static str {
         CallerOrigin::RegisteredBrowser | CallerOrigin::WebCall => {
             browser_voice_bot_profile_name(media)
         }
+        CallerOrigin::WhatsApp => whatsapp_voice_bot_profile_name(media),
         CallerOrigin::RegisteredPhone => voice_bot_profile_name(media, true),
         CallerOrigin::Elsewhere => voice_bot_profile_name(media, false),
     }
@@ -1692,6 +1697,7 @@ fn ring_profile(
     when_answered: WhenAnswered,
     caller: CallerOrigin,
 ) -> Option<&'static str> {
+    use siphon_pbx_core::siphon_sip::{WHATSAPP_TO_PHONE_PROFILE, WHATSAPP_TO_TRUNK_PROFILE};
     let all = |kind: fn(&RingTarget) -> bool| !targets.is_empty() && targets.iter().all(kind);
     if all(|target| matches!(target, RingTarget::Teams(_))) {
         return Some(teams_profile(caller));
@@ -1705,21 +1711,27 @@ fn ring_profile(
         (false, _) if caller.is_browser() => {
             Some(siphon_pbx_core::siphon_sip::BROWSER_TO_PHONE_PROFILE)
         }
+        // Meta's half is Opus over SDES and the phone's is what [`PHONE_PROFILE`] offers it.
+        (false, _) if caller.is_whatsapp() => Some(WHATSAPP_TO_PHONE_PROFILE),
         (false, _) => Some(siphon_pbx_core::siphon_sip::PHONE_PROFILE),
         (true, WhenAnswered::ConnectTheWaitingCaller) => None,
+        // An IMS leg signals an address its media really leaves, plain RTP: the carrier's shape.
+        (true, _) if caller.is_whatsapp() => Some(WHATSAPP_TO_TRUNK_PROFILE),
         (true, _) => Some(siphon_pbx_core::siphon_sip::TRUNK_PROFILE),
     }
 }
 
 /// The media profile toward a browser that is rung, by who is calling it: a browser calling another is
-/// WebRTC on both legs, one of our phones takes the source hint on its own leg, and anyone else (a carrier,
-/// a Teams user) is answered in the transport it offered.
+/// WebRTC on both legs, a WhatsApp user is answered as Meta takes it, one of our phones takes the source hint
+/// on its own leg, and anyone else (a carrier, a Teams user) is answered in the transport it offered.
 fn browser_callee_profile(caller: CallerOrigin) -> &'static str {
     use siphon_pbx_core::siphon_sip::{
         BROWSER_TO_BROWSER_PROFILE, PHONE_TO_BROWSER_PROFILE, TO_BROWSER_PROFILE,
+        WHATSAPP_TO_BROWSER_PROFILE,
     };
     match caller {
         CallerOrigin::RegisteredBrowser | CallerOrigin::WebCall => BROWSER_TO_BROWSER_PROFILE,
+        CallerOrigin::WhatsApp => WHATSAPP_TO_BROWSER_PROFILE,
         CallerOrigin::RegisteredPhone => PHONE_TO_BROWSER_PROFILE,
         CallerOrigin::Elsewhere => TO_BROWSER_PROFILE,
     }
@@ -1732,10 +1744,11 @@ fn browser_callee_profile(caller: CallerOrigin) -> &'static str {
 /// and signal the address their media leaves.
 fn teams_profile(caller: CallerOrigin) -> &'static str {
     use siphon_pbx_core::siphon_sip::{
-        BROWSER_TO_TEAMS_PROFILE, PHONE_TO_TEAMS_PROFILE, TEAMS_PROFILE,
+        BROWSER_TO_TEAMS_PROFILE, PHONE_TO_TEAMS_PROFILE, TEAMS_PROFILE, WHATSAPP_TO_TEAMS_PROFILE,
     };
     match caller {
         CallerOrigin::RegisteredBrowser | CallerOrigin::WebCall => BROWSER_TO_TEAMS_PROFILE,
+        CallerOrigin::WhatsApp => WHATSAPP_TO_TEAMS_PROFILE,
         CallerOrigin::RegisteredPhone => PHONE_TO_TEAMS_PROFILE,
         CallerOrigin::Elsewhere => TEAMS_PROFILE,
     }
@@ -1998,6 +2011,17 @@ fn header_object(headers: &[(String, String)]) -> serde_json::Value {
 /// each, and presenting the wrong one leaves the carrier challenging the INVITE however correct the
 /// digest is. siphon-sip resolves a target's identity against the dial's field by field, and injects
 /// the asserted identity after the header policy, so a preset that strips `P-*` cannot drop it.
+/// The media profile a transfer to a phone of the organisation is dialled with: the phone's own, and Meta's
+/// half toward the phone when the party that stays is a WhatsApp caller, so the engine transcodes its Opus
+/// for the new phone and the transfer never asks Meta to renegotiate anything.
+fn transfer_to_phone_profile(survivor: CallerOrigin) -> &'static str {
+    if survivor.is_whatsapp() {
+        siphon_pbx_core::siphon_sip::WHATSAPP_TO_PHONE_PROFILE
+    } else {
+        siphon_pbx_core::siphon_sip::PHONE_PROFILE
+    }
+}
+
 /// The media profile a call out is dialled with: one axis per party.
 ///
 /// **The two inputs are independent, and keeping them that way is the whole point.** The carrier's half
@@ -2017,6 +2041,9 @@ fn header_object(headers: &[(String, String)]) -> serde_json::Value {
 /// answered in the transport it offered (SDES-SRTP) instead. Through a plain carrier that is
 /// [`siphon_pbx_core::siphon_sip::TEAMS_TO_TRUNK_PROFILE`]; through one that takes SRTP it is
 /// [`siphon_pbx_core::siphon_sip::TEAMS_PROFILE`], which is that shape field for field.
+///
+/// **A WhatsApp caller is answered as Meta takes it** (SDES-SRTP with Opus, the engine transcoding toward
+/// the carrier's G.711), so it has a pair of its own beside the browser's.
 fn outbound_profile(
     caller: CallerOrigin,
     carrier: trunks::CarrierMedia,
@@ -2025,7 +2052,7 @@ fn outbound_profile(
     use siphon_pbx_core::siphon_sip::{
         BROWSER_TO_TRUNK_PROFILE, BROWSER_TO_TRUNK_SRTP_PROFILE, PHONE_TO_TRUNK_PROFILE,
         PHONE_TO_TRUNK_SRTP_PROFILE, TEAMS_PROFILE, TEAMS_TO_TRUNK_PROFILE, TRUNK_PROFILE,
-        TRUNK_SRTP_PROFILE,
+        TRUNK_SRTP_PROFILE, WHATSAPP_TO_TRUNK_PROFILE, WHATSAPP_TO_TRUNK_SRTP_PROFILE,
     };
     match (teams_caller, caller, carrier) {
         (true, _, trunks::CarrierMedia::Plain) => TEAMS_TO_TRUNK_PROFILE,
@@ -2046,6 +2073,10 @@ fn outbound_profile(
             CallerOrigin::RegisteredBrowser | CallerOrigin::WebCall,
             trunks::CarrierMedia::Srtp,
         ) => BROWSER_TO_TRUNK_SRTP_PROFILE,
+        (false, CallerOrigin::WhatsApp, trunks::CarrierMedia::Plain) => WHATSAPP_TO_TRUNK_PROFILE,
+        (false, CallerOrigin::WhatsApp, trunks::CarrierMedia::Srtp) => {
+            WHATSAPP_TO_TRUNK_SRTP_PROFILE
+        }
         (false, CallerOrigin::Elsewhere, trunks::CarrierMedia::Plain) => TRUNK_PROFILE,
         (false, CallerOrigin::Elsewhere, trunks::CarrierMedia::Srtp) => TRUNK_SRTP_PROFILE,
     }
@@ -5090,7 +5121,7 @@ mod tests {
         // every such call on the wire ("siphon-sip refuses a profile it was not started with"). Walked
         // from the choosing functions, not from a list written beside them.
         let rendered: std::collections::BTreeSet<&str> =
-            siphon_pbx_core::siphon_sip::rendered_profile_names(true)
+            siphon_pbx_core::siphon_sip::rendered_profile_names(true, true)
                 .into_iter()
                 .collect();
         let mut named = vec![anchor_profile(CallerOrigin::RegisteredBrowser)];
@@ -5129,5 +5160,154 @@ mod tests {
                 "{name} is named here and not rendered"
             );
         }
+    }
+
+    /// A WhatsApp caller's every path through the live adapter names a WhatsApp profile, each of which is
+    /// asserted by name here (not derived from the function under test) and is one siphon-sip is started
+    /// with.
+    #[test]
+    fn a_whatsapp_caller_is_answered_rung_transferred_and_dialled_out_under_profiles_of_its_own() {
+        use siphon_pbx_core::siphon_sip::{
+            WHATSAPP_PROFILE, WHATSAPP_TO_BROWSER_PROFILE, WHATSAPP_TO_PHONE_PROFILE,
+            WHATSAPP_TO_TEAMS_PROFILE, WHATSAPP_TO_TRUNK_PROFILE, WHATSAPP_TO_TRUNK_SRTP_PROFILE,
+            WHATSAPP_VOICE_BOT_BOT_TURNS_PROFILE, WHATSAPP_VOICE_BOT_PROFILE,
+            WHATSAPP_VOICE_BOT_RAW_PROFILE,
+        };
+        let whatsapp = CallerOrigin::WhatsApp;
+        // An anchored answer: a prompt, a menu, voicemail, a queue's wait.
+        assert_eq!(anchor_profile(whatsapp), WHATSAPP_PROFILE);
+        // A voice bot, by its own media setting, on the answer and on the attach.
+        for (media, expected) in [
+            (BotMedia::EngineTurns, WHATSAPP_VOICE_BOT_PROFILE),
+            (BotMedia::BotTurns, WHATSAPP_VOICE_BOT_BOT_TURNS_PROFILE),
+            (BotMedia::Raw, WHATSAPP_VOICE_BOT_RAW_PROFILE),
+        ] {
+            assert_eq!(bot_profile(whatsapp, media), expected, "{media:?}");
+            assert_eq!(
+                bot_bridge_arguments(whatsapp, media, "wss://bot.example.test/stream")["profile"],
+                expected,
+                "{media:?}"
+            );
+        }
+        // A ring: an extension, a group, a queue's offer all dial phones registered here.
+        let ring_from = |targets: &[RingTarget], when| ring_profile(targets, when, whatsapp);
+        for when in [
+            WhenAnswered::ConnectTheWaitingCaller,
+            WhenAnswered::BridgeOntoTheCallersAnchor,
+        ] {
+            assert_eq!(
+                ring_from(&[aor("sip:201@office.test")], when),
+                Some(WHATSAPP_TO_PHONE_PROFILE)
+            );
+            assert_eq!(
+                ring_from(&[browser("sip:201@office.test")], when),
+                Some(WHATSAPP_TO_BROWSER_PROFILE)
+            );
+            assert_eq!(
+                ring_from(&[teams_user("+15550101")], when),
+                Some(WHATSAPP_TO_TEAMS_PROFILE)
+            );
+        }
+        // A phone and a browser at once: the dial's own profile is the phone's, the browser names its own.
+        let mixed = ring(
+            &[aor("sip:201@office.test"), browser("sip:202@office.test")],
+            WhenAnswered::BridgeOntoTheCallersAnchor,
+            whatsapp,
+        );
+        assert_eq!(mixed["profile"], WHATSAPP_TO_PHONE_PROFILE);
+        assert_eq!(mixed["targets"][1]["profile"], WHATSAPP_TO_BROWSER_PROFILE);
+        // A transfer to a phone, and a call out (or a forward) through a carrier, by what the carrier takes.
+        assert_eq!(
+            transfer_to_phone_profile(whatsapp),
+            WHATSAPP_TO_PHONE_PROFILE
+        );
+        assert_eq!(
+            outbound_profile(whatsapp, trunks::CarrierMedia::Plain, false),
+            WHATSAPP_TO_TRUNK_PROFILE
+        );
+        assert_eq!(
+            outbound_profile(whatsapp, trunks::CarrierMedia::Srtp, false),
+            WHATSAPP_TO_TRUNK_SRTP_PROFILE
+        );
+        // The positive control: the same sites for anybody else do not name one of these.
+        for other in [
+            CallerOrigin::Elsewhere,
+            CallerOrigin::RegisteredPhone,
+            CallerOrigin::RegisteredBrowser,
+        ] {
+            for name in [
+                anchor_profile(other),
+                bot_profile(other, BotMedia::EngineTurns),
+                transfer_to_phone_profile(other),
+                outbound_profile(other, trunks::CarrierMedia::Plain, false),
+                teams_profile(other),
+                browser_callee_profile(other),
+            ] {
+                assert!(!name.starts_with("whatsapp"), "{other:?} named {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_whatsapp_caller_is_neither_a_registered_client_nor_a_browser() {
+        assert!(CallerOrigin::WhatsApp.is_whatsapp());
+        assert!(!CallerOrigin::WhatsApp.is_registered());
+        assert!(!CallerOrigin::WhatsApp.is_browser());
+        for other in [
+            CallerOrigin::Elsewhere,
+            CallerOrigin::RegisteredPhone,
+            CallerOrigin::RegisteredBrowser,
+            CallerOrigin::WebCall,
+        ] {
+            assert!(!other.is_whatsapp(), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn every_profile_a_whatsapp_origin_can_name_is_one_siphon_sip_is_started_with() {
+        // Walked from the choosing functions, as the browser's walk is. A WhatsApp caller and a Teams SBC
+        // are both on, the only deployment where every one of them is reachable.
+        let rendered: std::collections::BTreeSet<&str> =
+            siphon_pbx_core::siphon_sip::rendered_profile_names(true, true)
+                .into_iter()
+                .collect();
+        let whatsapp = CallerOrigin::WhatsApp;
+        let mut named = vec![
+            anchor_profile(whatsapp),
+            transfer_to_phone_profile(whatsapp),
+            teams_profile(whatsapp),
+            browser_callee_profile(whatsapp),
+        ];
+        for media in BotMedia::ALL {
+            named.push(bot_profile(whatsapp, media));
+        }
+        for carrier in [trunks::CarrierMedia::Plain, trunks::CarrierMedia::Srtp] {
+            named.push(outbound_profile(whatsapp, carrier, false));
+        }
+        for when in [
+            WhenAnswered::ConnectTheWaitingCaller,
+            WhenAnswered::BridgeOntoTheCallersAnchor,
+        ] {
+            for targets in [
+                vec![aor("sip:201@office.test")],
+                vec![browser("sip:201@office.test")],
+                vec![teams_user("+15550101")],
+            ] {
+                named.extend(ring_profile(&targets, when, whatsapp));
+            }
+        }
+        for name in named {
+            assert!(
+                rendered.contains(name),
+                "{name} is named here and not rendered"
+            );
+        }
+        // And a deployment without WhatsApp renders none of what this origin names: a WhatsApp caller can
+        // only exist where it is on.
+        let without: std::collections::BTreeSet<&str> =
+            siphon_pbx_core::siphon_sip::rendered_profile_names(true, false)
+                .into_iter()
+                .collect();
+        assert!(!without.contains(siphon_pbx_core::siphon_sip::WHATSAPP_PROFILE));
     }
 }
