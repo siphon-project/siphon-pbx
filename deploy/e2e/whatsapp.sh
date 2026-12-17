@@ -373,7 +373,7 @@ jq -e --arg network "$network_prefix." '.handshake == "verified" and (.source | 
 [ "$(result a '.in_dialog_requests | length')" = 0 ] ||
   fail "Meta received a re-INVITE or UPDATE: $(result a .in_dialog_requests)"
 jq -e '.answer.transport == "RTP/SAVP" and .answer.suite == "AES_CM_128_HMAC_SHA1_80" and (.answer.inline | length) > 0
-  and .answer.payload_type == 111 and .answer_rtpmap["111"] == "opus/48000/2"' "$work/out/a.json" >/dev/null ||
+  and .answer.payload_type == 111 and (.answer_rtpmap["111"] | ascii_downcase) == "opus/48000/2"' "$work/out/a.json" >/dev/null ||
   fail "the answer to Meta was not SDES-SRTP with Opus first: $(result a '{answer, answer_rtpmap}')"
 jq -e '.media.authenticated > 20 and .media.sent > 20 and .media.payload_types == [111]' "$work/out/a.json" >/dev/null ||
   fail "SRTP did not authenticate at the fake, as Opus: $(result a .media)"
