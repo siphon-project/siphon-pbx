@@ -235,6 +235,10 @@ def main():
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
     raw = socket.create_connection((arguments.host, arguments.port), timeout=10)
+    # Without TCP_NODELAY the 200 sent right after the 180 waits behind Nagle for siphon-sip's delayed ACK (~40 ms)
+    # while this phone already sends SRTP, and the engine drops those first packets: the answer carrying their key
+    # has not reached it yet. teams_fake.py does the same for the same reason.
+    raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     connection = Connection(context.wrap_socket(raw, server_hostname=arguments.sni))
     connection.sock.settimeout(20)
     try:
