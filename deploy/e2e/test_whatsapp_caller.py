@@ -56,5 +56,17 @@ class WaitForFile(unittest.TestCase):
             self.assertGreaterEqual(now[0], 2.0)
 
 
+class AimedAt(unittest.TestCase):
+    def test_a_media_host_replaces_the_address_and_keeps_the_port(self):
+        answer = {"address": "127.0.0.1", "port": 30710, "inline": "key"}
+        aimed = whatsapp_caller.aimed_at(answer, "192.0.2.10")
+        self.assertEqual((aimed["address"], aimed["port"], aimed["inline"]), ("192.0.2.10", 30710, "key"))
+        self.assertEqual(answer["address"], "127.0.0.1")
+
+    def test_without_a_media_host_the_answer_is_used_as_it_came(self):
+        answer = {"address": "127.0.0.1", "port": 30710}
+        self.assertIs(whatsapp_caller.aimed_at(answer, None), answer)
+
+
 if __name__ == "__main__":
     unittest.main()

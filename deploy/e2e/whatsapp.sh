@@ -354,6 +354,11 @@ caddy_address="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{p
   "$caddy_container" | grep -m 1 '\.')"
 stack_network="$(docker inspect --format '{{range $name, $_ := .NetworkSettings.Networks}}{{println $name}}{{end}}' \
   "$caddy_container" | grep -m 1 .)"
+# The namespace's own address on that network: where a phone in the namespace is seen to signal from through the
+# proxy, and so the one address its media must leave from too (see whatsapp_call).
+namespace_address="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{println .IPAddress}}{{end}}' \
+  "$netns" | grep -m 1 '\.')"
+[ -n "$namespace_address" ] || fail "the stack's namespace has no address on its network"
 netns_address="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{println .IPAddress}}{{end}}' \
   "$netns" | grep -m 1 '\.')"
 [ -n "$caddy_address" ] && [ -n "$stack_network" ] && [ -n "$netns_address" ] ||
@@ -618,7 +623,10 @@ wait_logged "$meta_container" '^LISTENING' "the fake Meta edge did not start"
 meta_events() { jq -s -c "$1" "$meta_log"; }
 
 # whatsapp_call <name> <talk seconds>: extension 202 calls $callee_number; the phone's own summary is
-# $work/out/<name>.json. The phone registers with a Contact port of its own, and calls only once siphon-pbx's
+# $work/out/<name>.json. Its media goes to the engine at the namespace's address rather than the loopback one
+# the stack advertises, so it leaves from the address its signalling reached siphon-sip from, as a real phone's
+# does: a call out from one of our phones gates the phone's leg to exactly that address (phone_to_trunk's
+# rule), and from loopback every packet would be refused. The phone registers with a Contact port of its own, and calls only once siphon-pbx's
 # API shows that binding: siphon-pbx learns a registration asynchronously, and until it has, a call on that
 # connection is not yet extension 202's. A real phone registers long before it calls; this one would not.
 whatsapp_call() {
@@ -627,7 +635,7 @@ whatsapp_call() {
   rm -f "$work/out/go-$name"
   in_namespace --rm "$python_image" python /e2e/whatsapp_caller.py --host "$caddy_address" --port 5061 \
     --sni "$sip_domain" --user 202 --realm "$sip_domain" --password "$password_202" --number "$callee_number" \
-    --contact-port "$contact_port" --go-file "/out/go-$name" \
+    --contact-port "$contact_port" --go-file "/out/go-$name" --media-host "$namespace_address" \
     --talk-seconds "$talk" --wait 40 >"$work/caller-$name.log" 2>&1 &
   caller_pid=$!
   for _ in $(seq 60); do

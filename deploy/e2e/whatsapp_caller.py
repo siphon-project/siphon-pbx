@@ -138,7 +138,7 @@ def place_call(connection, arguments, contact):
         summary["answer"] = None
         return summary
     print("ANSWERED %d" % payload_type, flush=True)
-    media.start(answer, payload_type)
+    media.start(aimed_at(answer, arguments.media_host), payload_type)
     summary["answer_transport"] = answer["transport"]
     summary["answer_payload_types"] = answer["payload_types"]
     ends = time.monotonic() + arguments.talk_seconds
@@ -167,6 +167,13 @@ def place_call(connection, arguments, contact):
     summary.update(media.summary())
     summary["ended_by"] = ended_by
     return summary
+
+
+def aimed_at(answer, media_host):
+    """The answer with its address replaced by `media_host` (its port kept), or unchanged without one."""
+    if not media_host:
+        return answer
+    return dict(answer, address=media_host)
 
 
 def wait_for_file(path, seconds, clock=time.monotonic, sleep=time.sleep):
@@ -198,6 +205,9 @@ def main():
                              "registration asynchronously, and a call on a binding it has not stored yet is not "
                              "yet the extension's")
     parser.add_argument("--go-wait", type=float, default=30.0, help="seconds to wait for --go-file")
+    parser.add_argument("--media-host", default=None,
+                        help="send media to this address instead of the answer's, keeping its port: for a phone "
+                             "whose media must leave the address its signalling did")
     arguments = parser.parse_args()
 
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
