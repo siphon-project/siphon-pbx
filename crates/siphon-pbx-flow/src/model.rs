@@ -32,6 +32,9 @@ pub mod port {
     pub const READY_RECORD: &str = "ready_record";
     pub const COMPLETED: &str = "completed";
     pub const FAILOVER: &str = "failover";
+    /// A voice block's bot put the caller in a queue and the queue's wait ran out (or its failover fired). Optional:
+    /// undrawn, the call leaves the block by `unavailable`.
+    pub const QUEUE_FAILOVER: &str = "queue_failover";
     pub const BREAKOUT: &str = "breakout";
     pub const EMERGENCY: &str = "emergency";
     pub const INTERNAL: &str = "internal";

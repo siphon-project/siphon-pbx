@@ -12110,3 +12110,372 @@ fn a_dial_out_to_whatsapp_names_no_trunk_so_no_trunk_can_go_stale_under_it() {
             .is_empty()
     );
 }
+
+// ── a voice bot's transfer into a queue ─────────────────────────────────────────────────────────────
+
+fn into_queue(queue: &str, breakout_key: Option<char>) -> TransferLeg {
+    TransferLeg::Queue {
+        queue: QueueId::from(queue),
+        breakout_key,
+    }
+}
+
+/// A conversation whose `queue_failover` port is drawn to a hang-up of its own, as the flow of a version that
+/// published it is stored. The port is not one the validator lists yet, hence the flow is taken as stored.
+fn bot_flow_drawing_queue_failover() -> Arc<Flow> {
+    let mut build = Build::new();
+    build.node("bot", voice_bot(300));
+    build.node("overflow", Block::HangUp);
+    build.wire("in", port::NEXT, "bot");
+    build.wire("bot", port::QUEUE_FAILOVER, "overflow");
+    build.finish_as_stored()
+}
+
+/// Both queue agents are busy, so a caller waits the queue's whole 60 s unless something else ends the wait.
+fn nobody_free() -> Scenario {
+    with_phones(
+        scenario(WEDNESDAY_1728),
+        &[
+            ("201", phone(PhoneState::Busy, None)),
+            ("202", phone(PhoneState::Busy, None)),
+        ],
+    )
+}
+
+fn issued_count(simulation: &Simulation, wanted: &Command) -> usize {
+    simulation
+        .commands
+        .iter()
+        .filter(|timed| &timed.command == wanted)
+        .count()
+}
+
+#[test]
+fn a_bots_transfer_to_a_queue_takes_the_caller_off_the_bot_and_is_answered_queued_at_once() {
+    let mut scenario = nobody_free();
+    scenario.bot = transfers(5_000, into_queue("sales_q", None), None);
+    let simulation = run(bot_flow(300), &scenario);
+    // Queued is the first and, until the wait ends, the only answer the request gets.
+    assert_eq!(verdicts(&simulation)[0], TransferVerdict::Queued);
+    let queued = simulation
+        .commands
+        .iter()
+        .find(|timed| {
+            matches!(
+                timed.command,
+                Command::AnswerTransfer {
+                    verdict: TransferVerdict::Queued,
+                    ..
+                }
+            )
+        })
+        .expect("answered queued");
+    assert_eq!(
+        queued.at.duration_since(scenario.start).as_millis(),
+        5_000,
+        "answered when the caller was placed, not when the wait ended"
+    );
+    // The bot lets go of the caller, who is then in the queue, in that order.
+    let order: Vec<&Command> = simulation
+        .commands
+        .iter()
+        .map(|timed| &timed.command)
+        .filter(|command| matches!(command, Command::DetachVoiceBot | Command::JoinQueue { .. }))
+        .collect();
+    assert_eq!(
+        order,
+        vec![
+            &Command::DetachVoiceBot,
+            &Command::JoinQueue {
+                queue: QueueId::from("sales_q")
+            }
+        ]
+    );
+}
+
+#[test]
+fn a_queued_transfer_an_agent_answers_is_completed_and_the_bots_session_ends() {
+    let mut scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Available, Some(3_000)))],
+    );
+    scenario.bot = transfers(5_000, into_queue("sales_q", Some('0')), None);
+    let simulation = run(bot_flow(300), &scenario);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::Transferred {
+            to: "support".to_owned(),
+            mode: "cold".to_owned()
+        }
+    );
+    assert_eq!(
+        verdicts(&simulation),
+        vec![TransferVerdict::Queued, TransferVerdict::Completed]
+    );
+    assert!(issued(&simulation, |command| command == &Command::StopVoiceBot));
+    // No new socket, and the queue is not left a second time: the agent has the caller.
+    assert!(!issued(&simulation, |command| command == &Command::ReattachVoiceBot));
+    assert!(!issued(&simulation, |command| command == &Command::LeaveQueue));
+    assert_eq!(
+        left_by(&simulation, port::TRANSFERRED),
+        "transferred to support"
+    );
+    assert_eq!(
+        recorded_transfers(&simulation),
+        vec![(
+            "support".to_owned(),
+            "cold".to_owned(),
+            TransferVerdict::Completed
+        )]
+    );
+}
+
+#[test]
+fn a_queued_transfer_whose_wait_runs_out_leaves_the_block_by_queue_failover() {
+    let mut scenario = nobody_free();
+    scenario.bot = transfers(5_000, into_queue("sales_q", None), None);
+    let simulation = run(bot_flow_drawing_queue_failover(), &scenario);
+    assert_eq!(ended_at_node(&simulation), "overflow");
+    // 5 s into the call, plus the queue's own 60 s.
+    assert_eq!(elapsed_ms(&simulation, &scenario), 65_000);
+    assert_eq!(
+        verdicts(&simulation),
+        vec![TransferVerdict::Queued, TransferVerdict::Failover]
+    );
+    assert!(issued(&simulation, |command| command == &Command::StopVoiceBot));
+    assert_eq!(
+        left_by(&simulation, port::QUEUE_FAILOVER),
+        "the queue sent the caller to its failover: waited the maximum time"
+    );
+    // Not a transfer that took the caller, so the call is not the `transferred` exit.
+    assert!(
+        !simulation
+            .trace
+            .iter()
+            .any(|entry| matches!(&entry.step, Step::Left { port: left, .. } if left.as_str() == port::TRANSFERRED))
+    );
+}
+
+#[test]
+fn a_queued_transfer_whose_queue_fails_over_at_once_takes_the_same_port() {
+    // `strict_q` takes nobody while nobody staffs it (no phone is registered): the failover is not a wait that ran
+    // out.
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.bot = transfers(5_000, into_queue("strict_q", None), None);
+    let simulation = run(bot_flow_drawing_queue_failover(), &scenario);
+    assert_eq!(ended_at_node(&simulation), "overflow");
+    assert_eq!(elapsed_ms(&simulation, &scenario), 5_000);
+    assert_eq!(
+        left_by(&simulation, port::QUEUE_FAILOVER),
+        "the queue sent the caller to its failover: nobody is staffing the queue"
+    );
+}
+
+#[test]
+fn an_undrawn_queue_failover_leaves_by_unavailable_instead_of_hanging_the_call() {
+    let mut scenario = nobody_free();
+    scenario.bot = transfers(5_000, into_queue("sales_q", None), None);
+    // The flow draws no `queue_failover`, as every flow published before the port existed.
+    let simulation = run(bot_flow(300), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:bot:unavailable");
+    assert_eq!(elapsed_ms(&simulation, &scenario), 65_000);
+    let reason = left_by(&simulation, port::UNAVAILABLE);
+    assert!(
+        reason.contains("queue_failover is not connected"),
+        "{reason}"
+    );
+    // The control is the drawn flow above: the same call, the same wait, a different exit.
+    let drawn = run(bot_flow_drawing_queue_failover(), &scenario);
+    assert_eq!(ended_at_node(&drawn), "overflow");
+}
+
+#[test]
+fn a_spoken_menus_queued_transfer_fails_over_the_same_way() {
+    let mut build = Build::new();
+    build.node("ask", spoken_menu(&["sales", "support"], 300));
+    build.node("overflow", Block::HangUp);
+    build.wire("in", port::NEXT, "ask");
+    build.wire("ask", port::QUEUE_FAILOVER, "overflow");
+    let flow = build.finish_as_stored();
+    let mut scenario = nobody_free();
+    scenario.bot = transfers(2_000, into_queue("sales_q", None), None);
+    let simulation = run(flow, &scenario);
+    assert_eq!(ended_at_node(&simulation), "overflow");
+}
+
+#[test]
+fn the_breakout_key_gives_the_caller_back_to_the_bot_which_goes_on_with_them() {
+    let scenario = with_keys(nobody_free(), &[(20_000, '0')]);
+    let mut scenario = scenario;
+    scenario.bot = transfers(
+        5_000,
+        into_queue("sales_q", Some('0')),
+        Some(BotAnswer::Finishes { after_ms: 2_000 }),
+    );
+    let simulation = run(bot_flow_drawing_queue_failover(), &scenario);
+    assert_eq!(
+        verdicts(&simulation),
+        vec![TransferVerdict::Queued, TransferVerdict::Breakout]
+    );
+    assert_eq!(
+        issued_count(&simulation, &Command::LeaveQueue),
+        1,
+        "the caller leaves the queue exactly once"
+    );
+    assert_eq!(issued_count(&simulation, &Command::ReattachVoiceBot), 1);
+    // The bot has the caller again and finishes the conversation: the block's `completed`, not a failover.
+    assert_eq!(ended_at_node(&simulation), "end:bot:completed");
+    assert_eq!(elapsed_ms(&simulation, &scenario), 22_000);
+    assert_eq!(
+        recorded_transfers(&simulation),
+        vec![(
+            "support".to_owned(),
+            "cold".to_owned(),
+            TransferVerdict::Breakout
+        )]
+    );
+}
+
+#[test]
+fn only_the_destinations_own_breakout_key_leaves_the_queue() {
+    // The positive control is the test above: the same call with the right key leaves at once.
+    let mut wrong_key = with_keys(nobody_free(), &[(20_000, '5')]);
+    wrong_key.bot = transfers(5_000, into_queue("sales_q", Some('0')), None);
+    let simulation = run(bot_flow_drawing_queue_failover(), &wrong_key);
+    assert_eq!(ended_at_node(&simulation), "overflow");
+    assert!(!issued(&simulation, |command| command == &Command::ReattachVoiceBot));
+    // A destination with no breakout key has none: even `0` is only a key.
+    let mut no_key = with_keys(nobody_free(), &[(20_000, '0')]);
+    no_key.bot = transfers(5_000, into_queue("sales_q", None), None);
+    let simulation = run(bot_flow_drawing_queue_failover(), &no_key);
+    assert_eq!(ended_at_node(&simulation), "overflow");
+    assert!(!issued(&simulation, |command| command == &Command::ReattachVoiceBot));
+}
+
+#[test]
+fn a_caller_who_hangs_up_while_queued_leaves_the_queue_and_the_bot_is_stopped() {
+    let mut scenario = nobody_free();
+    scenario.caller_hangs_up_at_ms = Some(30_000);
+    scenario.bot = transfers(5_000, into_queue("sales_q", None), None);
+    let simulation = run(bot_flow(300), &scenario);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::CallerHungUp {
+            node: Some(NodeId::from("bot"))
+        }
+    );
+    assert_eq!(issued_count(&simulation, &Command::LeaveQueue), 1);
+    assert!(issued(&simulation, |command| command == &Command::StopVoiceBot));
+    // The queue engine itself dropped the waiter: nothing is offered to a call that is over.
+    assert!(
+        simulation
+            .queue_actions
+            .iter()
+            .all(|timed| !matches!(timed.action, QueueAction::Connect { .. }))
+    );
+}
+
+/// A bot that has asked for a queued transfer, driven by hand.
+fn queued_by_hand(breakout_key: Option<char>) -> (CallExecutor, StaticDirectory, Timestamp) {
+    let flow = bot_flow(300);
+    let start = at(WEDNESDAY_1728);
+    let call = CallInfo {
+        caller_number: "+15550142".to_owned(),
+        caller_name: String::new(),
+        dialled_number: "+15550100".to_owned(),
+        caller_withheld: false,
+    };
+    let directory = directory();
+    let (mut executor, _) = CallExecutor::start(flow, call, start, &directory);
+    let started = executor.handle(
+        start,
+        Event::VoiceTransferRequested {
+            to: "support".to_owned(),
+            leg: into_queue("sales_q", breakout_key),
+            timeout_ms: TRANSFER_RING_MS,
+        },
+        &directory,
+    );
+    assert!(
+        started.contains(&Command::AnswerTransfer {
+            verdict: TransferVerdict::Queued,
+            reason: None
+        }),
+        "{started:?}"
+    );
+    (executor, directory, start)
+}
+
+#[test]
+fn a_bot_that_went_away_while_the_caller_waits_has_nobody_to_take_them_back() {
+    let (mut executor, directory, start) = queued_by_hand(Some('0'));
+    let gone = executor.handle(
+        start,
+        Event::VoiceUnavailable {
+            reason: "the bot closed its connection".to_owned(),
+        },
+        &directory,
+    );
+    assert!(gone.is_empty(), "the wait goes on: {gone:?}");
+    let pressed = executor.handle(start, Event::Digit { key: '0' }, &directory);
+    assert!(pressed.contains(&Command::LeaveQueue), "{pressed:?}");
+    assert!(!pressed.contains(&Command::ReattachVoiceBot), "{pressed:?}");
+    assert!(pressed.contains(&Command::StopVoiceBot));
+    assert_eq!(
+        executor.outcome(),
+        Some(&Outcome::HungUp {
+            node: NodeId::from("end:bot:unavailable")
+        })
+    );
+    // The control: with the bot still there the same key hands the caller back.
+    let (mut present, directory, start) = queued_by_hand(Some('0'));
+    let back = present.handle(start, Event::Digit { key: '0' }, &directory);
+    assert!(back.contains(&Command::ReattachVoiceBot), "{back:?}");
+    assert!(!present.is_finished());
+}
+
+#[test]
+fn a_second_transfer_while_the_caller_waits_is_noted_and_changes_nothing() {
+    let (mut executor, directory, start) = queued_by_hand(None);
+    let again = executor.handle(
+        start,
+        Event::VoiceTransferRequested {
+            to: "support".to_owned(),
+            leg: ring_201(),
+            timeout_ms: TRANSFER_RING_MS,
+        },
+        &directory,
+    );
+    assert!(again.is_empty(), "{again:?}");
+    assert!(!executor.is_finished());
+    // And what the bot says while it waits does not move the call either.
+    let finished = executor.handle(start, Event::VoiceFinished, &directory);
+    assert!(finished.is_empty(), "{finished:?}");
+    assert!(!executor.is_finished());
+}
+
+#[test]
+fn a_breakout_gives_the_bot_a_fresh_deadline_and_the_wait_no_longer_runs() {
+    let (mut executor, directory, start) = queued_by_hand(Some('#'));
+    let back = executor.handle(start, Event::Digit { key: '#' }, &directory);
+    assert!(
+        back.iter().any(|command| matches!(
+            command,
+            Command::StartTimer {
+                after_ms: 300_000,
+                ..
+            }
+        )),
+        "{back:?}"
+    );
+    // A late failover from the queue it already left changes nothing: the bot has the caller.
+    let late = executor.handle(
+        start,
+        Event::QueueFailover {
+            reason: siphon_pbx_flow::queue::FailoverReason::MaxWait,
+        },
+        &directory,
+    );
+    assert!(late.is_empty(), "{late:?}");
+    assert!(!executor.is_finished());
+}

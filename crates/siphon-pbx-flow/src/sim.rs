@@ -1015,10 +1015,16 @@ impl<'scenario> World<'scenario> {
                     );
                 }
                 // A transfer that did not happen leaves the caller with the bot, which carries on as the
-                // scenario says it does after one.
+                // scenario says it does after one. A caller waiting in a queue is not with the bot yet (`Queued`),
+                // and one the queue failed over has left it for good (`Failover`): neither lets the bot carry on.
+                // A breakout gives the caller back, so it does.
                 Command::AnswerTransfer { verdict, .. } => {
-                    if *verdict != TransferVerdict::Completed
-                        && let Some(then) = self.bot_after_transfer.take()
+                    if !matches!(
+                        verdict,
+                        TransferVerdict::Completed
+                            | TransferVerdict::Queued
+                            | TransferVerdict::Failover
+                    ) && let Some(then) = self.bot_after_transfer.take()
                     {
                         let timeout_ms = self.bot_timeout_ms;
                         self.bot_does(now, Some(&then), timeout_ms)?;

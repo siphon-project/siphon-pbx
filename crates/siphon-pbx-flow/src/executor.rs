@@ -226,13 +226,22 @@ pub enum TransferLeg {
         #[serde(default, alias = "hold_prompt")]
         hold: HoldAudio,
     },
+    /// Take the caller off the bot and put them in `queue` (a cold transfer to a queue). The request is answered
+    /// [`TransferVerdict::Queued`] at once and the bot's session stays open while the caller waits: an agent
+    /// answering is a completed transfer, the wait running out leaves the block by `queue_failover`, and
+    /// `breakout_key`, pressed while waiting, gives the caller back to the same bot.
+    Queue {
+        queue: QueueId,
+        #[serde(default)]
+        breakout_key: Option<char>,
+    },
 }
 
 impl TransferLeg {
     /// The mode the transfer is in, as the bot asked for it and as the record keeps it.
     pub fn mode(&self) -> &'static str {
         match self {
-            Self::Ring { .. } | Self::DialOut { .. } => "cold",
+            Self::Ring { .. } | Self::DialOut { .. } | Self::Queue { .. } => "cold",
             Self::Refer { .. } => "refer",
             Self::Consult { .. } => "warm",
         }
@@ -255,6 +264,13 @@ pub enum TransferVerdict {
     Refused,
     /// The transfer could not be carried out for any other reason.
     Failed,
+    /// The caller is waiting in the queue the bot sent them to. The answer to a transfer to a queue, given as soon
+    /// as the caller is placed; the transfer is settled later by `Completed`, `Breakout`, `Failover` or `Failed`.
+    Queued,
+    /// The caller pressed the queue's breakout key, left the queue and is back with the bot.
+    Breakout,
+    /// The queue's wait ran out (or its failover fired) and the call left the voice block.
+    Failover,
 }
 
 impl TransferVerdict {
@@ -267,6 +283,9 @@ impl TransferVerdict {
             Self::Busy => "busy",
             Self::Refused => "refused",
             Self::Failed => "failed",
+            Self::Queued => "queued",
+            Self::Breakout => "breakout",
+            Self::Failover => "failover",
         }
     }
 }
@@ -1255,6 +1274,10 @@ enum TransferKind {
     DialOut,
     Refer,
     Warm,
+    /// The caller waits in a queue, off the bot, which keeps its session. `breakout` is the key that ends the wait.
+    Queue {
+        breakout: Option<char>,
+    },
 }
 
 impl TransferKind {
@@ -1263,6 +1286,7 @@ impl TransferKind {
             Self::Ring | Self::DialOut => "cold",
             Self::Refer => "refer",
             Self::Warm => "warm",
+            Self::Queue { .. } => "cold",
         }
     }
 }
@@ -1276,6 +1300,10 @@ enum TransferSettled {
         verdict: TransferVerdict,
         reason: String,
     },
+    /// A queued transfer's caller pressed the breakout key.
+    BrokeOut { key: char },
+    /// A queued transfer's queue sent the caller to its failover.
+    FailedOver { reason: String },
 }
 
 /// What a voice block wants of its bot, read off the block as the report arrives.
@@ -4105,6 +4133,28 @@ impl CallExecutor {
                 });
                 (TransferKind::DialOut, None)
             }
+            // The caller leaves the bot and waits in the queue, which has its own clock (its maximum wait), so
+            // no timer is armed here: the queue's failover is the end of the wait. The bot keeps its session,
+            // and the answer is given now, before anything is settled, because the request cannot be held
+            // open for a wait that may last two hours.
+            TransferLeg::Queue {
+                queue,
+                breakout_key,
+            } => {
+                out.push(Command::DetachVoiceBot);
+                self.bot_holds_the_audio = false;
+                out.push(Command::JoinQueue { queue });
+                out.push(Command::AnswerTransfer {
+                    verdict: TransferVerdict::Queued,
+                    reason: None,
+                });
+                (
+                    TransferKind::Queue {
+                        breakout: breakout_key,
+                    },
+                    None,
+                )
+            }
             TransferLeg::Refer { to } => {
                 out.push(Command::Refer { to });
                 (
@@ -4324,6 +4374,22 @@ impl CallExecutor {
                     )
                 }
             }
+            // An agent answered: the caller is bridged to them and the bot's session ends, as a warm transfer that
+            // the destination took.
+            (TransferKind::Queue { .. }, Event::QueueConnected { by }) => {
+                TransferSettled::Completed { by: Some(by) }
+            }
+            (TransferKind::Queue { .. }, Event::QueueFailover { reason }) => {
+                TransferSettled::FailedOver {
+                    reason: reason.to_string(),
+                }
+            }
+            (
+                TransferKind::Queue {
+                    breakout: Some(wanted),
+                },
+                Event::Digit { key },
+            ) if key == wanted => TransferSettled::BrokeOut { key },
             (TransferKind::Refer, Event::ReferCompleted) => TransferSettled::Completed { by: None },
             (TransferKind::Refer, Event::ReferFailed { verdict, reason }) => {
                 TransferSettled::NotCompleted { verdict, reason }
@@ -4401,62 +4467,13 @@ impl CallExecutor {
         let consult = transfer.consult.as_ref().map(ConsultInFlight::record);
         match settled {
             TransferSettled::Completed { by } => {
-                out.push(Command::AnswerTransfer {
-                    verdict: TransferVerdict::Completed,
-                    reason: None,
-                });
-                // The session closes: the caller is with the destination, and a late report from the
-                // bot must name nothing.
-                out.push(Command::StopVoiceBot);
-                self.bot_holds_the_audio = false;
-                self.record(
-                    now,
-                    Some(&state.node),
-                    Step::Transfer {
-                        to: transfer.to.clone(),
-                        mode: mode.to_owned(),
-                        verdict: TransferVerdict::Completed,
-                        reason: None,
-                        consult,
-                    },
-                );
-                // Left by `transferred`, which leads nowhere: the call is no longer the flow's. The
-                // validator refuses a cable from it, so there is nothing here to follow.
-                self.record(
-                    now,
-                    Some(&state.node),
-                    Step::Left {
-                        port: PortId::from(port::TRANSFERRED),
-                        reason: format!("transferred to {}", said(&transfer.to)),
-                    },
-                );
-                self.report_bot(BotReport::Transferred {
-                    to: transfer.to.clone(),
-                    mode: mode.to_owned(),
-                });
-                let outcome = Outcome::Transferred {
-                    to: transfer.to,
-                    mode: mode.to_owned(),
-                };
-                match transfer.kind {
-                    // The caller is talking to the destination through this PBX, as a ring that was
-                    // answered is: the flow parks, and the call's end closes it.
-                    TransferKind::Ring | TransferKind::DialOut | TransferKind::Warm => {
-                        if let Some(extension) = by {
-                            self.record(now, None, Step::Connected { extension });
-                        }
-                        self.outcome = Some(outcome);
-                        self.phase = Phase::Connected;
-                    }
-                    // The caller's side placed the call itself, so there is nothing left of it here
-                    // but a leg to an empty bot: it is ended rather than left for the far side to.
-                    TransferKind::Refer => {
-                        out.push(Command::Hangup {
-                            cause: HangupCause::Normal,
-                        });
-                        self.finish(outcome, now);
-                    }
-                }
+                self.transfer_completed(&state, transfer, by, now, out);
+            }
+            TransferSettled::FailedOver { reason } => {
+                self.queue_failed_over(&state, transfer, reason, now, directory, out);
+            }
+            TransferSettled::BrokeOut { key } => {
+                self.queue_broke_out(state, transfer, key, now, directory, out);
             }
             TransferSettled::NotCompleted { verdict, reason } => {
                 // A warm transfer that did not go through leaves the caller on hold with the bot away, so
@@ -4501,6 +4518,203 @@ impl CallExecutor {
                 }
             }
         }
+    }
+
+    /// A transfer took the caller: the destination answered, so the bot's session closes and the call is the
+    /// transferred party's, not the flow's.
+    fn transfer_completed(
+        &mut self,
+        state: &VoiceState,
+        transfer: TransferInFlight,
+        by: Option<ExtensionId>,
+        now: Timestamp,
+        out: &mut Vec<Command>,
+    ) {
+        let mode = transfer.kind.mode();
+        let consult = transfer.consult.as_ref().map(ConsultInFlight::record);
+        out.push(Command::AnswerTransfer {
+            verdict: TransferVerdict::Completed,
+            reason: None,
+        });
+        // The session closes: the caller is with the destination, and a late report from the
+        // bot must name nothing.
+        out.push(Command::StopVoiceBot);
+        self.bot_holds_the_audio = false;
+        self.record(
+            now,
+            Some(&state.node),
+            Step::Transfer {
+                to: transfer.to.clone(),
+                mode: mode.to_owned(),
+                verdict: TransferVerdict::Completed,
+                reason: None,
+                consult,
+            },
+        );
+        // Left by `transferred`, which leads nowhere: the call is no longer the flow's. The
+        // validator refuses a cable from it, so there is nothing here to follow.
+        self.record(
+            now,
+            Some(&state.node),
+            Step::Left {
+                port: PortId::from(port::TRANSFERRED),
+                reason: format!("transferred to {}", said(&transfer.to)),
+            },
+        );
+        self.report_bot(BotReport::Transferred {
+            to: transfer.to.clone(),
+            mode: mode.to_owned(),
+        });
+        let outcome = Outcome::Transferred {
+            to: transfer.to,
+            mode: mode.to_owned(),
+        };
+        match transfer.kind {
+            // The caller is talking to the destination through this PBX, as a ring that was
+            // answered is: the flow parks, and the call's end closes it.
+            TransferKind::Ring
+            | TransferKind::DialOut
+            | TransferKind::Warm
+            | TransferKind::Queue { .. } => {
+                if let Some(extension) = by {
+                    self.record(now, None, Step::Connected { extension });
+                }
+                self.outcome = Some(outcome);
+                self.phase = Phase::Connected;
+            }
+            // The caller's side placed the call itself, so there is nothing left of it here
+            // but a leg to an empty bot: it is ended rather than left for the far side to.
+            TransferKind::Refer => {
+                out.push(Command::Hangup {
+                    cause: HangupCause::Normal,
+                });
+                self.finish(outcome, now);
+            }
+        }
+    }
+
+    /// A queued transfer's queue sent the caller to its failover (its wait ran out, or nobody staffs it).
+    ///
+    /// The bot's session ends: it is told the verdict `failover` and told to stop. The call leaves the block by
+    /// the port the flow draws for it, or by `unavailable` where it draws none, so an undrawn port is never a
+    /// caller with nothing driving the call.
+    fn queue_failed_over(
+        &mut self,
+        state: &VoiceState,
+        transfer: TransferInFlight,
+        reason: String,
+        now: Timestamp,
+        directory: &dyn Directory,
+        out: &mut Vec<Command>,
+    ) {
+        out.push(Command::AnswerTransfer {
+            verdict: TransferVerdict::Failover,
+            reason: Some(reason.clone()),
+        });
+        out.push(Command::StopVoiceBot);
+        self.record(
+            now,
+            Some(&state.node),
+            Step::Transfer {
+                to: transfer.to,
+                mode: transfer.kind.mode().to_owned(),
+                verdict: TransferVerdict::Failover,
+                reason: Some(reason.clone()),
+                consult: None,
+            },
+        );
+        self.report_bot(BotReport::Failed {
+            reason: bounded(
+                &format!("the queue sent the caller to its failover: {reason}"),
+                MAX_REPORTED_REASON,
+            ),
+        });
+        let drawn = self
+            .flow
+            .next(&state.node, &PortId::from(port::QUEUE_FAILOVER))
+            .is_some();
+        if drawn {
+            self.exit(
+                &state.node,
+                port::QUEUE_FAILOVER,
+                format!("the queue sent the caller to its failover: {reason}"),
+                now,
+                directory,
+                out,
+            );
+        } else {
+            self.exit(
+                &state.node,
+                port::UNAVAILABLE,
+                format!(
+                    "the queue sent the caller to its failover ({reason}) and queue_failover is not \
+                     connected"
+                ),
+                now,
+                directory,
+                out,
+            );
+        }
+    }
+
+    /// A queued transfer's caller pressed the key that leaves the queue.
+    ///
+    /// With the bot still there they are given back to it on the session it has, and it goes on with the same
+    /// caller under a fresh deadline of the block's whole length; with none, there is nobody to give them to and
+    /// the block takes its `unavailable` port, as for a warm transfer that fails.
+    fn queue_broke_out(
+        &mut self,
+        mut state: VoiceState,
+        transfer: TransferInFlight,
+        key: char,
+        now: Timestamp,
+        directory: &dyn Directory,
+        out: &mut Vec<Command>,
+    ) {
+        out.push(Command::LeaveQueue);
+        let reason = format!("pressed {key}");
+        let mode = transfer.kind.mode().to_owned();
+        if let Some(gone) = transfer.bot_gone {
+            out.push(Command::AnswerTransfer {
+                verdict: TransferVerdict::Failed,
+                reason: Some(format!(
+                    "the bot went away, so there was nobody to give the caller back to: {gone}"
+                )),
+            });
+            out.push(Command::StopVoiceBot);
+            self.record(
+                now,
+                Some(&state.node),
+                Step::Transfer {
+                    to: transfer.to,
+                    mode,
+                    verdict: TransferVerdict::Failed,
+                    reason: Some(reason),
+                    consult: None,
+                },
+            );
+            self.exit(&state.node, port::UNAVAILABLE, gone, now, directory, out);
+            return;
+        }
+        out.push(Command::ReattachVoiceBot);
+        self.bot_holds_the_audio = true;
+        out.push(Command::AnswerTransfer {
+            verdict: TransferVerdict::Breakout,
+            reason: Some(reason.clone()),
+        });
+        self.record(
+            now,
+            Some(&state.node),
+            Step::Transfer {
+                to: transfer.to,
+                mode,
+                verdict: TransferVerdict::Breakout,
+                reason: Some(reason),
+                consult: None,
+            },
+        );
+        state.timer = Some(self.start_timer(state.timeout_ms, out));
+        self.phase = Phase::Voice(state);
     }
 
     /// What the block a bot is serving wants of it, read off the flow as its report arrives rather
@@ -5176,6 +5390,10 @@ impl CallExecutor {
         // about a caller who is gone, would be a call nobody drives.
         if transfer.kind == TransferKind::Warm {
             out.push(Command::HangUpConsult);
+        }
+        // A caller waiting in a queue is taken out of it, or the queue would go on offering a call that is over.
+        if matches!(transfer.kind, TransferKind::Queue { .. }) {
+            out.push(Command::LeaveQueue);
         }
         out.push(Command::AnswerTransfer {
             verdict: TransferVerdict::Failed,
