@@ -3003,14 +3003,144 @@ async fn a_carrier_known_only_by_a_name_is_owed_a_response_until_its_addresses_a
 }
 
 #[tokio::test]
+async fn trunks_sharing_one_carrier_host_each_route_with_their_own_account_and_an_address_trunk_with_none()
+ {
+    // The leg of a trunk answers the carrier's challenge with that trunk's own account: two trunks at one
+    // carrier host and port, each with its own username, password and realm, must not be answered with each
+    // other's. The password is sealed to its row, so opening it here is also the proof the route reads the
+    // right row's account.
+    let (test, tenant, _operator) = set_up().await;
+    let database = &test.database;
+    let key = MasterKey::new([7; 32]);
+    let with_key = resolver_for(database).with_master_key(Some(Arc::new(MasterKey::new([7; 32]))));
+    let without_key = resolver_for(database);
+    let administrator = SessionUser {
+        user_id: UserId::new("00000000-0000-4000-8000-000000000201"),
+        tenant_id: tenant.clone(),
+        name: "Office Administrator".to_owned(),
+        email: "admin@example.com".to_owned(),
+        role: Role::Admin,
+    };
+    let settings = |name: &str, username: Option<&str>, realm: Option<&str>, networks: &[&str]| {
+        TrunkSettings {
+            preferred_node: None,
+            outbound_via_owner: Some(false),
+            carries_extensions: false,
+            proxy: None,
+            registration_user: None,
+            name: name.to_owned(),
+            direction: Direction::Outbound,
+            host: "carrier.example.com".to_owned(),
+            port: None,
+            transport: Transport::Udp,
+            authentication: if username.is_some() {
+                Authentication::Digest
+            } else {
+                Authentication::Ip
+            },
+            carrier_identifies_us_by: if username.is_some() {
+                Identification::TrunkAccount
+            } else {
+                Identification::PresentedNumber
+            },
+            diversion_headers: DiversionHeaders::Both,
+            media: TrunkMedia::default(),
+            username: username.map(str::to_owned),
+            password: username.map(|name| Password::new(format!("{name}-secret"))),
+            realm: realm.map(str::to_owned),
+            registers: false,
+            registration_interval_secs: None,
+            source_networks: networks
+                .iter()
+                .map(|network| (*network).to_owned())
+                .collect(),
+        }
+    };
+    let create = async |settings: TrunkSettings| {
+        trunks::create(
+            database,
+            Actor::User(&administrator),
+            SecretAuthority::Granted,
+            &tenant,
+            Some(&key),
+            &settings,
+        )
+        .await
+        .expect("trunk")
+    };
+    let first = create(settings("First", Some("first-account"), None, &[])).await;
+    let second = create(settings(
+        "Second",
+        Some("second-account"),
+        Some("carrier.example.com"),
+        &[],
+    ))
+    .await;
+    let by_address = create(settings("By address", None, None, &["198.51.100.0/25"])).await;
+    let route_of = async |resolver: &siphon_pbx_control::resolve::DatabaseResolver,
+                          id: &siphon_pbx_core::TrunkId| {
+        resolver
+            .trunk_route(&tenant, id.as_str(), now())
+            .await
+            .map(|route| route.expect("a trunk that exists"))
+    };
+
+    let first_route = route_of(&with_key, &first.id).await.expect("route");
+    let second_route = route_of(&with_key, &second.id).await.expect("route");
+    assert_eq!(
+        first_route.next_hop, second_route.next_hop,
+        "one carrier host"
+    );
+    let first_account = first_route.credentials.expect("a digest trunk's account");
+    assert_eq!(first_account.username, "first-account");
+    assert_eq!(first_account.password, "first-account-secret");
+    assert_eq!(
+        first_account.realm, None,
+        "a realm only where the trunk stores one"
+    );
+    let second_account = second_route.credentials.expect("a digest trunk's account");
+    assert_eq!(second_account.username, "second-account");
+    assert_eq!(second_account.password, "second-account-secret");
+    assert_eq!(second_account.realm.as_deref(), Some("carrier.example.com"));
+
+    // An address trunk answers no challenge, and needs no key to say so.
+    assert_eq!(
+        route_of(&with_key, &by_address.id)
+            .await
+            .expect("route")
+            .credentials,
+        None
+    );
+    assert_eq!(
+        route_of(&without_key, &by_address.id)
+            .await
+            .expect("an address trunk opens nothing")
+            .credentials,
+        None
+    );
+    // A digest trunk's password cannot be opened with no key, and the route is an error rather than a leg
+    // without its account.
+    assert!(
+        route_of(&without_key, &first.id).await.is_err(),
+        "a digest trunk with no master key is not routable"
+    );
+    // The same trunk under a key that did not seal it is unreadable as well, not another account.
+    let wrong_key = resolver_for(database).with_master_key(Some(Arc::new(MasterKey::new([9; 32]))));
+    assert!(route_of(&wrong_key, &first.id).await.is_err());
+
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn a_trunks_route_carries_what_its_carrier_recognises_the_call_by() {
     // The last link of the outbound identity: what an administrator stored on the trunk is what the
     // route a call out is built from carries. The builder's two modes are covered by the actor's own
     // tests; this proves the setting reaches it from storage rather than being defaulted on the way.
     let (test, tenant, _operator) = set_up().await;
     let database = &test.database;
-    let resolver = resolver_for(database);
     let key = MasterKey::new([7; 32]);
+    // A digest trunk's password is opened under the key for the leg that goes to it.
+    let resolver = resolver_for(database).with_master_key(Some(Arc::new(MasterKey::new([7; 32]))));
     // The organisation's own administrator stores it: a trunk holding a password is closed to an operator
     // acting as the organisation, since it decides where the password is sent.
     let administrator = SessionUser {
@@ -3076,11 +3206,6 @@ async fn a_trunks_route_carries_what_its_carrier_recognises_the_call_by() {
             .expect("a trunk that exists");
         assert_eq!(route.carrier_identifies_us_by, expected);
         assert_eq!(route.identity.as_deref(), Some("office-pbx"));
-        assert_eq!(
-            route.gateway_group,
-            trunk.id.to_string(),
-            "the group a leg names is the one `/internal/gateways` serves the trunk under: its id"
-        );
         assert_eq!(
             route.next_hop, "sip:registrar.example.com;transport=udp",
             "a trunk with no port is dialled without one, so SRV applies"
@@ -5859,8 +5984,12 @@ async fn a_registering_trunk_saved_without_the_setting_leaves_from_its_owner_and
             Some(HopKey::derive(&master())),
         )
     };
-    let resolver_a = resolver_for(database).with_cluster(cluster(&node_a, address_a));
-    let resolver_b = resolver_for(database).with_cluster(cluster(&node_b, address_b));
+    let resolver_a = resolver_for(database)
+        .with_master_key(Some(Arc::new(master())))
+        .with_cluster(cluster(&node_a, address_a));
+    let resolver_b = resolver_for(database)
+        .with_master_key(Some(Arc::new(master())))
+        .with_cluster(cluster(&node_b, address_b));
     let leaves_from = async |resolver: &siphon_pbx_control::resolve::DatabaseResolver,
                              id: &siphon_pbx_core::TrunkId| {
         resolver
@@ -5885,21 +6014,22 @@ async fn a_registering_trunk_saved_without_the_setting_leaves_from_its_owner_and
     assert_eq!(leaves_from(&resolver_b, &off.id).await, LeavesFrom::Here);
 
     // A single node: it owns the trunk, and has neither a cluster address nor a master key.
-    let alone = resolver_for(database).with_cluster(ClusterPolicy::new(
-        node_a.clone(),
-        None,
-        Vec::new(),
-        None,
-    ));
+    let alone = resolver_for(database)
+        .with_master_key(Some(Arc::new(master())))
+        .with_cluster(ClusterPolicy::new(node_a.clone(), None, Vec::new(), None));
     assert_eq!(leaves_from(&alone, &by_default.id).await, LeavesFrom::Here);
-    let unconfigured = resolver_for(database).with_cluster(ClusterPolicy::alone(node_a.clone()));
+    let unconfigured = resolver_for(database)
+        .with_master_key(Some(Arc::new(master())))
+        .with_cluster(ClusterPolicy::alone(node_a.clone()));
     assert_eq!(
         leaves_from(&unconfigured, &by_default.id).await,
         LeavesFrom::Here
     );
     // The control: a node that does not own the trunk and cannot sign a hop sends nothing, which is why
     // the owner check above is what makes a single node work.
-    let alone_b = resolver_for(database).with_cluster(ClusterPolicy::alone(node_b.clone()));
+    let alone_b = resolver_for(database)
+        .with_master_key(Some(Arc::new(master())))
+        .with_cluster(ClusterPolicy::alone(node_b.clone()));
     assert!(matches!(
         leaves_from(&alone_b, &by_default.id).await,
         LeavesFrom::Nowhere { .. }
@@ -5998,18 +6128,22 @@ async fn a_call_out_through_a_trunk_another_node_owns_leaves_from_that_node_alon
             .expect("ownership");
     };
     set_owner(Some("pbx-node-a")).await;
-    let resolver_a = resolver_for(database).with_cluster(ClusterPolicy::new(
-        node_a.clone(),
-        Some(address_a),
-        network(),
-        Some(HopKey::derive(&master())),
-    ));
-    let resolver_b = resolver_for(database).with_cluster(ClusterPolicy::new(
-        node_b.clone(),
-        Some(address_b),
-        network(),
-        Some(HopKey::derive(&master())),
-    ));
+    let resolver_a = resolver_for(database)
+        .with_master_key(Some(Arc::new(master())))
+        .with_cluster(ClusterPolicy::new(
+            node_a.clone(),
+            Some(address_a),
+            network(),
+            Some(HopKey::derive(&master())),
+        ));
+    let resolver_b = resolver_for(database)
+        .with_master_key(Some(Arc::new(master())))
+        .with_cluster(ClusterPolicy::new(
+            node_b.clone(),
+            Some(address_b),
+            network(),
+            Some(HopKey::derive(&master())),
+        ));
     let leaves_from = async |resolver: &siphon_pbx_control::resolve::DatabaseResolver| {
         resolver
             .trunk_route(&tenant, trunk.id.as_str(), now())
@@ -6062,6 +6196,14 @@ async fn a_call_out_through_a_trunk_another_node_owns_leaves_from_that_node_alon
     assert_eq!(route.leaves_from, LeavesFrom::Here);
     assert_eq!(route.next_hop, "sip:carrier.example.com;transport=udp");
     assert_eq!(route.identity.as_deref(), Some("office-pbx"));
+    assert!(
+        route.credentials.is_some(),
+        "the owner that places the leg answers the carrier's challenge with the trunk's own account"
+    );
+    assert_eq!(
+        route_b.credentials, None,
+        "the hop to the owner carries no password"
+    );
     assert_eq!(
         call,
         TrunkCall {

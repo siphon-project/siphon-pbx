@@ -666,10 +666,11 @@ pub struct TrunkRoute {
     /// The number a call out through this trunk shows when the flow's caller-ID policy is "the trunk's own
     /// number", one of the trunk's own numbers; none leaves the number to the carrier.
     pub presented_number: Option<String>,
-    /// The trunk's gateway group in siphon-sip, which is its id (the name `/internal/gateways` serves it
-    /// under). Named on the leg so siphon-sip routes it, and answers its challenges, as this trunk and no
-    /// other that shares the carrier's host and port.
-    pub gateway_group: String,
+    /// The digest account of this trunk, opened for the leg being built, when the trunk authenticates by
+    /// digest and this node puts the leg on the carrier ([`LeavesFrom::Here`]). Carried on the leg so the
+    /// carrier's challenge is answered with this trunk's own account and not another's that shares the host.
+    /// None for a trunk that authenticates by address. Its `Debug` never shows the password.
+    pub credentials: Option<trunks::DigestAccount>,
 }
 
 /// Which node a call out through a trunk leaves from.
@@ -951,6 +952,10 @@ pub struct DatabaseResolver {
     /// loads so the Extension status block answers as the queues and the voice bot's destination state do.
     /// Nobody is busy until [`Self::with_cluster_busy`] says otherwise, which is right for one node.
     busy: Arc<dyn ClusterBusy>,
+    /// The key a digest trunk's password is sealed under, opened per call for the legs that go to that trunk's
+    /// carrier ([`TrunkRoute::credentials`]). None without one, and then no call out through a digest trunk
+    /// is placed: a leg without its trunk's own account would be answered with another's.
+    master_key: Option<Arc<siphon_pbx_core::seal::MasterKey>>,
 }
 
 impl DatabaseResolver {
@@ -973,7 +978,27 @@ impl DatabaseResolver {
             access_rules: Arc::default(),
             geo: Arc::default(),
             busy: Arc::new(ClusterBusySlot::default()),
+            master_key: None,
         }
+    }
+
+    /// The same resolver opening a digest trunk's password under `key` when it builds a leg to that trunk.
+    pub fn with_master_key(mut self, key: Option<Arc<siphon_pbx_core::seal::MasterKey>>) -> Self {
+        self.master_key = key;
+        self
+    }
+
+    /// The trunk's own digest account for a leg this node puts on its carrier.
+    ///
+    /// Opened here, per call, and only into the leg being built: nothing keeps the password. `None` for a
+    /// trunk that authenticates by address. A digest trunk whose password will not open is an error, so the
+    /// call takes the path of a trunk that cannot be looked up rather than dialling without its account.
+    async fn leg_credentials(
+        &self,
+        tenant: &TenantId,
+        trunk: &TrunkId,
+    ) -> Result<Option<trunks::DigestAccount>, siphon_pbx_core::Error> {
+        trunks::digest_account(&self.database, tenant, trunk, self.master_key.as_deref()).await
     }
 
     /// The same resolver reading which extensions are on a call from `busy`, the cluster-wide answer, so an
@@ -1044,7 +1069,8 @@ impl DatabaseResolver {
                 diversion_headers: trunk.diversion_headers,
                 leaves_from: LeavesFrom::Here,
                 presented_number: trunk.presented_number,
-                gateway_group: trunk.id.to_string(),
+                // Opened by the caller that knows this node puts the leg on the carrier.
+                credentials: None,
             })),
             // A trunk deleted while a flow still names it is a route that no longer exists, not
             // an error to end the call on: the flow takes its no-route port and says so.
@@ -1090,9 +1116,11 @@ impl DatabaseResolver {
             }
             Some(true) => {}
         }
-        let Some(route) = self.direct_route(&tenant, &trunk).await? else {
+        let Some(mut route) = self.direct_route(&tenant, &trunk).await? else {
             return Ok(not_theirs);
         };
+        // This node owns the trunk, so it puts the leg on the carrier and answers that carrier's challenge.
+        route.credentials = self.leg_credentials(&tenant, &trunk).await?;
         Ok(HopVerdict::CallOut(Box::new(HopCallOut {
             tenant,
             route,
@@ -2529,6 +2557,11 @@ impl FlowResolver for DatabaseResolver {
                 return Ok(None);
             };
             route.leaves_from = self.cluster.leaves_from(tenant, trunk, from, now);
+            // Only a leg this node puts on the carrier answers its challenge; the hop to the owner carries
+            // no password, the owner opens the account itself.
+            if route.leaves_from == LeavesFrom::Here {
+                route.credentials = self.leg_credentials(tenant, &id).await?;
+            }
             Ok(Some(route))
         })
     }

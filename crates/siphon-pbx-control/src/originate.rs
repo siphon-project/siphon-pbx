@@ -106,9 +106,10 @@ pub struct Placement {
     pub from_display: Option<String>,
     pub p_asserted_identity: Option<String>,
     pub next_hop: Option<String>,
-    /// The trunk's gateway group, for a leg that goes to a carrier; never beside [`Self::next_hop`], which
-    /// siphon-sip refuses.
-    pub gateway_group: Option<String>,
+    /// The digest account of the trunk the leg goes through, for a leg to a carrier, so that carrier's
+    /// challenge is answered with this trunk's own account. `None` for a phone, another node and a trunk that
+    /// authenticates by address. Its `Debug` never shows the password.
+    pub credentials: Option<siphon_pbx_core::trunks::DigestAccount>,
     pub headers: Vec<(String, String)>,
     pub timeout_secs: u64,
     /// The host of the Contact the leg presents, when it goes to another node of this deployment rather
@@ -222,16 +223,15 @@ pub(crate) fn originate_media(placement: &Placement) -> Result<OriginateMedia, V
     })
 }
 
-/// What an originate is sent with, from the placement: the leg's identity and headers, and the way to the
-/// far end, which is either a `next_hop` (a phone's flow, or the hop to another node) or the trunk's
-/// `gateway_group` for a carrier, never both, because siphon-sip refuses the two together.
+/// What an originate is sent with, from the placement: the leg's identity and headers, its way to the far
+/// end, and the trunk's own digest account when it goes to a carrier.
 fn originate_options(placement: &Placement) -> OriginateOptions {
     OriginateOptions {
         from: placement.from.clone(),
         from_display: placement.from_display.clone(),
         to_display: None,
         next_hop: placement.next_hop.clone(),
-        gateway_group: placement.gateway_group.clone(),
+        gateway_group: None,
         p_asserted_identity: placement.p_asserted_identity.clone(),
         privacy: None,
         headers: placement.headers.clone(),
@@ -247,7 +247,12 @@ fn originate_options(placement: &Placement) -> OriginateOptions {
         contact_user: None,
         // The gateway group's own setting, which is what every originate has had so far.
         session_modification: None,
-        credentials: None,
+        // The trunk's own account answers the carrier's challenge ahead of the group's, so a carrier host
+        // shared by trunks with different accounts is never answered with another's.
+        credentials: placement
+            .credentials
+            .as_ref()
+            .map(crate::control::client_credentials_of),
     }
 }
 
@@ -1015,8 +1020,8 @@ impl Run<'_> {
                 from: leg.from.clone(),
                 from_display: None,
                 p_asserted_identity: leg.p_asserted_identity.clone(),
-                next_hop: leg.next_hop_unless_grouped(),
-                gateway_group: leg.gateway_group.clone(),
+                next_hop: Some(leg.next_hop.clone()),
+                credentials: leg.credentials.clone(),
                 headers: leg.headers.clone(),
                 timeout_secs: routing.ring_secs,
                 contact_host: leg.relay.as_ref().map(|relay| relay.contact_host.clone()),
@@ -1130,8 +1135,8 @@ impl Run<'_> {
                 from: leg.from.clone(),
                 from_display: None,
                 p_asserted_identity: leg.p_asserted_identity.clone(),
-                next_hop: leg.next_hop_unless_grouped(),
-                gateway_group: leg.gateway_group.clone(),
+                next_hop: Some(leg.next_hop.clone()),
+                credentials: leg.credentials.clone(),
                 headers: leg.headers.clone(),
                 timeout_secs: routing.ring_secs,
                 contact_host: leg.relay.as_ref().map(|relay| relay.contact_host.clone()),
@@ -1535,7 +1540,7 @@ impl Run<'_> {
             from_display: shown.map(|_| self.request.to.clone()),
             p_asserted_identity: None,
             next_hop: None,
-            gateway_group: None,
+            credentials: None,
             headers: Vec::new(),
             timeout_secs: EXTENSION_RING_SECS,
             contact_host: None,

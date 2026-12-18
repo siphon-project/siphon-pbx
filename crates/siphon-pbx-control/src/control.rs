@@ -1067,27 +1067,55 @@ pub struct OutboundLeg {
     /// carrier (`outbound_via_owner`). [`Self::next_hop`] is then that node's siphon-sip, [`Self::headers`]
     /// carry the signed hop, and [`Self::uri`] still names the carrier, which the owning node sends it on to.
     pub relay: Option<NodeRelay>,
-    /// The gateway group siphon-sip sends this branch through, which is the trunk's own (its id): the group
-    /// carries the carrier's address, its outbound proxy and the credentials that answer its challenges.
+    /// The digest account of the trunk this branch goes through, for siphon-sip to answer that carrier's
+    /// 401/407 with, on this branch's own dialog too.
     ///
-    /// Named on every leg that goes to a carrier, because two organisations' trunks can share one carrier
-    /// host and port with different accounts, and siphon-sip picks the account by the group the call is
-    /// routed through, not by the host. `None` on a leg that goes to another node's siphon-sip to leave from
-    /// there ([`Self::relay`]): that node names the group on the leg it puts on the carrier.
-    pub gateway_group: Option<String>,
+    /// Named on the leg because two organisations' trunks can share one carrier host and port with
+    /// different accounts, and a leg that names none is answered with whichever account siphon-sip finds
+    /// for the host. `None` for a trunk that authenticates by source address, and for a leg that goes to
+    /// another node's siphon-sip ([`Self::relay`]): that node opens the account itself for the leg it puts
+    /// on the carrier, so the password never crosses the cluster hop. Its `Debug` never shows the password.
+    pub credentials: Option<siphon_pbx_core::trunks::DigestAccount>,
 }
 
 impl OutboundLeg {
-    /// The `next_hop` to send this branch to, which is none when [`Self::gateway_group`] names the way.
+    /// This leg's account as the control client's typed credentials, for the verbs it builds (an originate, a
+    /// transfer). The client's type redacts the password from `Debug` as [`DigestAccount`] does.
     ///
-    /// siphon-sip refuses a `next_hop` beside a `gateway_group` (`bad_request`): a member of the group is
-    /// the next hop, and the trunk's outbound proxy rides on the group.
+    /// [`DigestAccount`]: siphon_pbx_core::trunks::DigestAccount
     #[must_use]
-    pub fn next_hop_unless_grouped(&self) -> Option<String> {
-        match self.gateway_group {
-            Some(_) => None,
-            None => Some(self.next_hop.clone()),
-        }
+    pub fn client_credentials(&self) -> Option<siphon_control_client::Credentials> {
+        self.credentials.as_ref().map(client_credentials_of)
+    }
+
+    /// This leg's account as the object a dial target carries (`credentials`), for the arguments built by
+    /// hand. Never logged or echoed: siphon-sip keeps it off every reply, event and record.
+    #[must_use]
+    pub fn credentials_object(&self) -> Option<serde_json::Value> {
+        self.credentials.as_ref().map(|account| {
+            let mut object = serde_json::json!({
+                "username": account.username,
+                "password": account.password,
+            });
+            if let Some(realm) = &account.realm {
+                object["realm"] = serde_json::json!(realm);
+            }
+            object
+        })
+    }
+}
+
+/// A trunk's digest account as the control client's credentials: its realm limits them to a challenge naming
+/// it, none answers any.
+#[must_use]
+pub fn client_credentials_of(
+    account: &siphon_pbx_core::trunks::DigestAccount,
+) -> siphon_control_client::Credentials {
+    let credentials =
+        siphon_control_client::Credentials::new(account.username.clone(), account.password.clone());
+    match &account.realm {
+        Some(realm) => credentials.realm(realm.clone()),
+        None => credentials,
     }
 }
 

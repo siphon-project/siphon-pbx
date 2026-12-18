@@ -1777,6 +1777,96 @@ pub struct OutboundTrunk {
     pub proxy: Option<String>,
 }
 
+/// The account a digest trunk answers its carrier's challenge with, opened for one call's legs.
+///
+/// Neither `Debug` nor `Serialize` is derived, for the reason [`RegisteringTrunk`] has none: this carries a
+/// password in the clear. The hand-written `Debug` redacts it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DigestAccount {
+    pub username: String,
+    pub password: String,
+    /// The realm the trunk answers a challenge in; none answers any.
+    pub realm: Option<String>,
+}
+
+impl fmt::Debug for DigestAccount {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DigestAccount")
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field("realm", &self.realm)
+            .finish()
+    }
+}
+
+/// The digest account of one of the organisation's trunks, opened under the master key, for a call's legs to
+/// answer the carrier's challenge with: the account of this trunk and no other trunk sharing its host.
+///
+/// `None` for a trunk that authenticates by source address, which answers no challenge and needs no key.
+/// A digest trunk whose password will not open (no master key, a row that is unreadable) is an error and
+/// never a leg without credentials: dialling it would be answered with another account or none.
+pub async fn digest_account(
+    database: &Database,
+    tenant: &TenantId,
+    id: &TrunkId,
+    key: Option<&MasterKey>,
+) -> Result<Option<DigestAccount>> {
+    check_id(id)?;
+    let connection = database.get().await?;
+    let row = connection
+        .query_opt(
+            "SELECT authentication, username, password, realm FROM trunks
+             WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
+            &[&tenant.as_str(), &id.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("trunk"))?;
+    let authentication = Authentication::from_stored(row.get::<_, String>(0).as_str())?;
+    let (username, sealed, realm): (Option<String>, Option<Vec<u8>>, Option<String>) =
+        (row.get(1), row.get(2), row.get(3));
+    open_digest_account(authentication, id, username, sealed, realm, key)
+}
+
+/// [`digest_account`] once the row is read, apart from the database so each refusal is tested.
+fn open_digest_account(
+    authentication: Authentication,
+    id: &TrunkId,
+    username: Option<String>,
+    sealed: Option<Vec<u8>>,
+    realm: Option<String>,
+    key: Option<&MasterKey>,
+) -> Result<Option<DigestAccount>> {
+    let corrupt = |reason: String| Error::Corrupt {
+        what: "trunk",
+        reason,
+    };
+    if authentication == Authentication::Ip {
+        return Ok(None);
+    }
+    let key = key.ok_or_else(|| {
+        Error::Conflict(format!(
+            "no master key is configured ({}), so the password of a trunk with digest authentication cannot be opened for a call",
+            environment::MASTER_KEY_FILE
+        ))
+    })?;
+    let username = username.ok_or_else(|| corrupt("a digest trunk has no username".to_owned()))?;
+    let sealed = sealed.ok_or_else(|| corrupt("a digest trunk has no password".to_owned()))?;
+    let opened = seal::open(
+        key,
+        &Context::new(SEALED_TABLE, SEALED_COLUMN, id.as_str()),
+        &sealed,
+    )
+    .map_err(|error| corrupt(format!("its password will not open: {error}")))?;
+    let password =
+        String::from_utf8(opened).map_err(|_| corrupt("its password is not text".to_owned()))?;
+    Ok(Some(DigestAccount {
+        username,
+        password,
+        realm,
+    }))
+}
+
 /// Every organisation's trunks that can place a call out, with their passwords opened under the master
 /// key. Served to siphon-sip's gateway source, so a trunk change applies without a restart. Never
 /// exposed to a tenant.
@@ -2810,6 +2900,97 @@ mod tests {
         }
         let key = MasterKey::new([7; 32]);
         assert_eq!(sealing_key(Some(&key)).expect("key").id(), key.id());
+    }
+
+    fn sealed_for(key: &MasterKey, id: &TrunkId, password: &str) -> Vec<u8> {
+        seal_password(key, id, &Password::new(password)).expect("sealed")
+    }
+
+    #[test]
+    fn a_digest_trunks_account_opens_under_its_own_row_and_an_ip_trunk_has_none() {
+        let key = MasterKey::new([7; 32]);
+        let id = TrunkId::new("00000000-0000-4000-8000-00000000000a");
+        let sealed = sealed_for(&key, &id, "first-secret");
+        let account = open_digest_account(
+            Authentication::Digest,
+            &id,
+            Some("+15550100".to_owned()),
+            Some(sealed.clone()),
+            Some("carrier.example".to_owned()),
+            Some(&key),
+        )
+        .expect("opens")
+        .expect("a digest trunk has an account");
+        assert_eq!(account.username, "+15550100");
+        assert_eq!(account.password, "first-secret");
+        assert_eq!(account.realm.as_deref(), Some("carrier.example"));
+        // The password is sealed to its row: the same bytes under another trunk's id do not open.
+        let other = TrunkId::new("00000000-0000-4000-8000-00000000000b");
+        assert!(matches!(
+            open_digest_account(
+                Authentication::Digest,
+                &other,
+                Some("+15550100".to_owned()),
+                Some(sealed.clone()),
+                None,
+                Some(&key),
+            ),
+            Err(Error::Corrupt { .. })
+        ));
+        // An address trunk answers no challenge and needs no key.
+        assert_eq!(
+            open_digest_account(Authentication::Ip, &id, None, None, None, None).expect("ip"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_digest_account_that_cannot_be_opened_is_an_error_and_never_an_empty_account() {
+        let key = MasterKey::new([7; 32]);
+        let id = TrunkId::new("00000000-0000-4000-8000-00000000000a");
+        let sealed = sealed_for(&key, &id, "secret");
+        let open = |username: Option<&str>, sealed: Option<Vec<u8>>, key: Option<&MasterKey>| {
+            open_digest_account(
+                Authentication::Digest,
+                &id,
+                username.map(str::to_owned),
+                sealed,
+                None,
+                key,
+            )
+        };
+        assert!(
+            open(Some("account"), Some(sealed.clone()), None).is_err(),
+            "no master key"
+        );
+        assert!(
+            open(Some("account"), None, Some(&key)).is_err(),
+            "no password"
+        );
+        assert!(
+            open(None, Some(sealed.clone()), Some(&key)).is_err(),
+            "no username"
+        );
+        assert!(
+            open(Some("account"), Some(vec![1, 2, 3]), Some(&key)).is_err(),
+            "unreadable"
+        );
+        assert!(
+            open(Some("account"), Some(sealed), Some(&key)).is_ok(),
+            "the control"
+        );
+    }
+
+    #[test]
+    fn a_digest_accounts_debug_never_shows_the_password() {
+        let account = DigestAccount {
+            username: "account".to_owned(),
+            password: "do-not-print".to_owned(),
+            realm: None,
+        };
+        let rendered = format!("{account:?}");
+        assert!(!rendered.contains("do-not-print"), "{rendered}");
+        assert!(rendered.contains("account"), "{rendered}");
     }
 
     #[test]

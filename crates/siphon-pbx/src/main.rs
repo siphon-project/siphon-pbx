@@ -1246,6 +1246,8 @@ async fn serve(
                     ))
                     .with_access_rules(Arc::clone(&access_rules))
                     .with_geo(Arc::clone(&geo))
+                    // A digest trunk's password is opened per call, into the legs that go to its carrier.
+                    .with_master_key(master_key.clone())
                     // The same cluster-wide answer the queues read, so an Extension status block sees an
                     // extension on a call the other node carries as busy.
                     .with_cluster_busy(Arc::clone(&cluster_busy)

@@ -164,6 +164,10 @@ struct FakeResolver {
     /// Where every trunk's calls leave from, as this node's resolver says. [`LeavesFrom::Here`] unless a
     /// test says it is another node that registered the trunk.
     leaves_from: crate::resolve::LeavesFrom,
+    /// The digest account each named trunk opens to; a trunk not here authenticates by address.
+    accounts: Vec<(&'static str, siphon_pbx_core::trunks::DigestAccount)>,
+    /// Trunks whose password will not open, which the resolver answers with an error.
+    unopenable: Vec<&'static str>,
 }
 
 impl FakeResolver {
@@ -179,6 +183,8 @@ impl FakeResolver {
             transfers: std::collections::HashMap::new(),
             settings: std::collections::HashMap::new(),
             leaves_from: crate::resolve::LeavesFrom::Here,
+            accounts: Vec::new(),
+            unopenable: Vec::new(),
         }
     }
 
@@ -350,9 +356,21 @@ impl FlowResolver for FakeResolver {
         } else {
             "second.carrier.test"
         };
+        let credentials = self
+            .accounts
+            .iter()
+            .find(|(id, _)| *id == trunk)
+            .map(|(_, account)| account.clone());
+        let unopenable = self.unopenable.contains(&trunk);
         Box::pin(async move {
+            if unopenable {
+                return Err(siphon_pbx_core::Error::Corrupt {
+                    what: "trunk",
+                    reason: "its password will not open".to_owned(),
+                });
+            }
             Ok(Some(TrunkRoute {
-                gateway_group: trunk.to_owned(),
+                credentials,
                 proxy_hop: None,
                 next_hop: format!("sip:{host}:5060;transport=udp"),
                 identity: Some("account".to_owned()),
@@ -622,8 +640,6 @@ impl Clock for FrozenClock {
 enum Verb {
     Hangup,
     DialOut {
-        /// The gateway group each leg is sent through.
-        groups: Vec<Option<String>>,
         uris: Vec<String>,
         caller: CallerOrigin,
         when_answered: WhenAnswered,
@@ -844,7 +860,6 @@ impl CallControl for FakeControl {
         when_answered: WhenAnswered,
     ) -> VerbFuture<'_> {
         self.did(Verb::DialOut {
-            groups: legs.iter().map(|leg| leg.gateway_group.clone()).collect(),
             uris: legs.into_iter().map(|leg| leg.uri).collect(),
             caller,
             when_answered,
@@ -1270,10 +1285,6 @@ async fn a_placed_call_through_a_trunk_another_node_registers_leaves_via_that_no
         Some("sip:198.51.100.2:5060;transport=tcp"),
         "the leg goes to the node that registered the trunk, not to the carrier"
     );
-    assert_eq!(
-        placement.gateway_group, None,
-        "the hop to another node's siphon-sip names no trunk's group: that node names it on its own leg"
-    );
     assert_eq!(placement.contact_host.as_deref(), Some("198.51.100.3"));
     assert!(
         placement
@@ -1291,13 +1302,8 @@ async fn a_placed_call_through_a_trunk_another_node_registers_leaves_via_that_no
     harness.run(to_the_bot()).await;
     let placements = harness.placer.placements();
     assert_eq!(
-        placements[0].gateway_group.as_deref(),
-        Some(FIRST_TRUNK),
-        "a leg to the carrier names its trunk's group"
-    );
-    assert_eq!(
-        placements[0].next_hop, None,
-        "siphon-sip refuses a next hop beside a group"
+        placements[0].next_hop.as_deref(),
+        Some("sip:first.carrier.test:5060;transport=udp")
     );
     assert!(placements[0].contact_host.is_none());
     assert!(
@@ -1446,8 +1452,10 @@ async fn a_call_to_a_bot_leaves_through_the_outbound_flows_trunk_and_ends_when_t
         placement.target,
         Target::Uri("sip:+15550100@first.carrier.test:5060".to_owned())
     );
-    assert_eq!(placement.gateway_group.as_deref(), Some(FIRST_TRUNK));
-    assert_eq!(placement.next_hop, None);
+    assert_eq!(
+        placement.next_hop.as_deref(),
+        Some("sip:first.carrier.test:5060;transport=udp")
+    );
     assert_eq!(
         placement.from.as_deref(),
         Some("sip:+15550119@office.test"),
@@ -1566,7 +1574,7 @@ fn an_originate_to_a_bot_anchors_with_exactly_the_settings_it_changes() {
     use siphon_pbx_core::voice_bot_audio::AudioSettings;
     use siphon_pbx_core::voice_bot_media::BotMedia;
     let placement = |audio: Option<AudioSettings>| Placement {
-        gateway_group: None,
+        credentials: None,
         channel: "pbx-originate-1".to_owned(),
         target: Target::Uri("sip:+15550100@203.0.113.10".to_owned()),
         profile: "bot_turns",
@@ -1847,12 +1855,9 @@ async fn a_trunk_that_cannot_take_the_call_hands_it_to_the_next() {
     let placements = harness.placer.placements();
     assert_eq!(placements.len(), 2);
     assert_eq!(
-        placements[0].gateway_group.as_deref(),
-        Some(FIRST_TRUNK),
-        "each attempt names the group of the trunk it goes through"
+        placements[1].next_hop.as_deref(),
+        Some("sip:second.carrier.test:5060;transport=udp")
     );
-    assert_eq!(placements[1].gateway_group.as_deref(), Some(SECOND_TRUNK));
-    assert_eq!(placements[1].next_hop, None);
     assert_ne!(
         placements[0].channel, placements[1].channel,
         "a fresh originate per trunk"
@@ -2101,10 +2106,6 @@ async fn an_extension_is_rung_first_and_the_number_is_dialled_onto_it_once_it_an
     assert_eq!(placements[0].profile, PHONE_ANCHOR_PROFILE);
     assert_eq!(placements[0].ws_uri, None);
     assert_eq!(
-        placements[0].gateway_group, None,
-        "a phone is reached over its own flow, which names no trunk's group"
-    );
-    assert_eq!(
         placements[0].from.as_deref(),
         Some("sip:+15550100@office.test"),
         "the phone is shown the number it is about to be put through to"
@@ -2112,7 +2113,6 @@ async fn an_extension_is_rung_first_and_the_number_is_dialled_onto_it_once_it_an
     assert_eq!(
         harness.placer.verbs(),
         vec![Verb::DialOut {
-            groups: vec![Some(FIRST_TRUNK.to_owned()), Some(SECOND_TRUNK.to_owned())],
             uris: vec![
                 "sip:+15550100@first.carrier.test:5060".to_owned(),
                 "sip:+15550100@second.carrier.test:5060".to_owned()
@@ -3076,7 +3076,6 @@ async fn a_bot_on_a_placed_call_transfers_it_cold_to_a_number_through_the_outbou
     assert_eq!(
         harness.placer.verbs(),
         vec![Verb::DialOut {
-            groups: vec![Some(FIRST_TRUNK.to_owned())],
             uris: vec!["sip:+15550199@first.carrier.test:5060".to_owned()],
             caller: CallerOrigin::Elsewhere,
             when_answered: WhenAnswered::BridgeWithoutARingback,
@@ -3658,11 +3657,6 @@ async fn a_call_placed_with_a_flow_announces_records_and_then_hands_the_answered
     );
     assert_eq!(placement.ws_uri, None);
     assert!(placement.bot.is_none());
-    assert_eq!(
-        placement.gateway_group.as_deref(),
-        Some(FIRST_TRUNK),
-        "the placed call to the flow leaves through its trunk's own group"
-    );
     // The three steps in the order the owner asked for, each one a verb on the call, and the call answered once
     // (by the far end) and never again by the flow.
     let verbs = harness.placer.verbs();
@@ -3829,13 +3823,12 @@ async fn a_call_placed_with_a_flow_that_is_not_there_places_nothing_and_says_why
     assert!(wrong.placer.placements().is_empty());
 }
 
-/// **A leg to a carrier reaches the wire naming its trunk's gateway group**, and one to another node or a
-/// phone names none: the originate's options are what siphon-sip reads the route from, and it refuses a
-/// `next_hop` beside a group.
+/// A leg to a carrier reaches the wire with its trunk's own digest account, and one to a phone or another node
+/// without: the originate's options are what siphon-sip answers the carrier's challenge from.
 #[test]
-fn an_originate_to_a_carrier_names_its_trunks_group_and_one_to_another_node_names_its_hop() {
-    let placement = |gateway_group: Option<&str>, next_hop: Option<&str>| Placement {
-        gateway_group: gateway_group.map(str::to_owned),
+fn an_originate_to_a_carrier_carries_its_trunks_account_and_one_to_a_phone_carries_none() {
+    let placement = |credentials: Option<siphon_pbx_core::trunks::DigestAccount>| Placement {
+        credentials,
         channel: "pbx-originate-1".to_owned(),
         target: Target::Uri("sip:+15550100@carrier.test:5060".to_owned()),
         profile: "bot_turns",
@@ -3844,21 +3837,118 @@ fn an_originate_to_a_carrier_names_its_trunks_group_and_one_to_another_node_name
         from: None,
         from_display: None,
         p_asserted_identity: None,
-        next_hop: next_hop.map(str::to_owned),
+        next_hop: Some("sip:carrier.test:5060;transport=udp".to_owned()),
         headers: Vec::new(),
         timeout_secs: 30,
         contact_host: None,
     };
-    let carrier = super::originate_options(&placement(Some(FIRST_TRUNK), None));
-    assert_eq!(carrier.gateway_group.as_deref(), Some(FIRST_TRUNK));
-    assert_eq!(carrier.next_hop, None);
-    let node = super::originate_options(&placement(
-        None,
-        Some("sip:198.51.100.2:5060;transport=tcp"),
-    ));
-    assert_eq!(node.gateway_group, None);
+    let account = siphon_pbx_core::trunks::DigestAccount {
+        username: "account".to_owned(),
+        password: "do-not-print".to_owned(),
+        realm: Some("carrier.example".to_owned()),
+    };
+    let carrier = super::originate_options(&placement(Some(account)));
     assert_eq!(
-        node.next_hop.as_deref(),
-        Some("sip:198.51.100.2:5060;transport=tcp")
+        carrier.credentials,
+        Some(
+            siphon_control_client::Credentials::new("account", "do-not-print")
+                .realm("carrier.example")
+        )
     );
+    assert!(
+        !format!("{carrier:?}").contains("do-not-print"),
+        "the options are safe to log"
+    );
+    assert_eq!(super::originate_options(&placement(None)).credentials, None);
+}
+
+fn account(name: &str) -> siphon_pbx_core::trunks::DigestAccount {
+    siphon_pbx_core::trunks::DigestAccount {
+        username: format!("{name}-account"),
+        password: format!("{name}-secret"),
+        realm: None,
+    }
+}
+
+/// A call placed to a bot, and one placed with a flow, leave through their trunk carrying that trunk's own
+/// account, and the trunk that authenticates by address beside it carries none. Two trunks on one path, the
+/// second the control.
+#[tokio::test]
+async fn a_placed_call_carries_its_trunks_own_account_through_a_bot_and_a_flow() {
+    let mut resolver = FakeResolver::new(Some(outbound(&[FIRST_TRUNK, SECOND_TRUNK])));
+    resolver.accounts = vec![(FIRST_TRUNK, account("first"))];
+    let bot_harness = harness(
+        resolver,
+        vec![
+            placed(vec![ended("rejected", Some(503))]),
+            Script::Placed {
+                first: vec![answered()],
+                on_hangup: vec![ended("bye", None)],
+                on_dial_out: Vec::new(),
+                report: Some(VoiceReport::Finished),
+            },
+        ],
+    );
+    bot_harness.run(to_the_bot()).await;
+    let placements = bot_harness.placer.placements();
+    assert_eq!(placements.len(), 2);
+    assert_eq!(placements[0].credentials, Some(account("first")));
+    assert_eq!(placements[1].credentials, None, "an address trunk");
+
+    let mut resolver = FakeResolver::new(Some(outbound(&[FIRST_TRUNK])))
+        .with_the_flow_to_run(announce_record_bot(60));
+    resolver.accounts = vec![(FIRST_TRUNK, account("first"))];
+    let flow_harness = harness(
+        resolver,
+        vec![Script::Placed {
+            first: vec![answered()],
+            on_hangup: vec![ended("bye", None)],
+            on_dial_out: Vec::new(),
+            report: Some(VoiceReport::Finished),
+        }],
+    );
+    flow_harness
+        .placer
+        .plays_finish
+        .store(true, Ordering::Relaxed);
+    flow_harness.run(to_the_flow()).await;
+    let placement = flow_harness.placer.placements().pop().expect("placed");
+    assert_eq!(placement.credentials, Some(account("first")));
+}
+
+/// A trunk whose password will not open is not placed on, and the call goes on to the next trunk: the same
+/// path as a trunk that cannot be looked up. The control is the same pair of trunks both opening.
+#[tokio::test]
+async fn a_trunk_whose_password_will_not_open_is_not_placed_on_and_the_next_one_is() {
+    let mut resolver = FakeResolver::new(Some(outbound(&[FIRST_TRUNK, SECOND_TRUNK])));
+    resolver.accounts = vec![
+        (FIRST_TRUNK, account("first")),
+        (SECOND_TRUNK, account("second")),
+    ];
+    resolver.unopenable = vec![FIRST_TRUNK];
+    let harness = harness(
+        resolver,
+        vec![Script::Placed {
+            first: vec![answered()],
+            on_hangup: vec![ended("bye", None)],
+            on_dial_out: Vec::new(),
+            report: Some(VoiceReport::Finished),
+        }],
+    );
+    harness.run(to_the_bot()).await;
+    let placements = harness.placer.placements();
+    assert_eq!(placements.len(), 1, "{placements:?}");
+    assert_eq!(placements[0].credentials, Some(account("second")));
+}
+
+/// With the only trunk unopenable nothing is placed, and the call ends instead of dialling without its
+/// account.
+#[tokio::test]
+async fn a_call_whose_only_trunk_will_not_open_places_nothing() {
+    let mut resolver = FakeResolver::new(Some(outbound(&[FIRST_TRUNK])));
+    resolver.accounts = vec![(FIRST_TRUNK, account("first"))];
+    resolver.unopenable = vec![FIRST_TRUNK];
+    let harness = harness(resolver, Vec::new());
+    harness.run(to_the_bot()).await;
+    assert!(harness.placer.placements().is_empty());
 }
