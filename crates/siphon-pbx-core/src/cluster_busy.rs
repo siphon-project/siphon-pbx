@@ -121,6 +121,7 @@ mod tests {
             started_at: jiff::Timestamp::UNIX_EPOCH,
             answered_at: None,
             translation: crate::live_call_registry::TranslationState::Off,
+            bot: None,
         }
     }
 

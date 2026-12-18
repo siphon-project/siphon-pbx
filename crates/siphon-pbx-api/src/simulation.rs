@@ -256,6 +256,10 @@ pub(crate) async fn run(
         max_call_ms: DEFAULT_MAX_CALL_MS,
         // The simulator of a flow in the editor starts a call that is ringing: a placed call is run by tests.
         answered_on_arrival: false,
+        // A simulation is one call over an empty ledger, so a pool picks its first bot and no bot is unreachable;
+        // the organisation's zone only names the day its shares are counted on.
+        unreachable_bots: BTreeSet::new(),
+        time_zone: Some(time_zone.as_str().to_owned()),
     };
     let flow = Arc::new(request.flow);
     let simulation = tokio::task::spawn_blocking(move || {

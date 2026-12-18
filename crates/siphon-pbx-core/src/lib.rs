@@ -26,6 +26,7 @@ pub mod arnacon_wrapper;
 pub mod audit;
 pub mod base64_standard;
 pub mod base64url;
+pub mod bot_pools;
 pub mod bot_prepare;
 pub mod brand_apply;
 pub mod branding;

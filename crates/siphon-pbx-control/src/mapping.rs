@@ -157,6 +157,13 @@ pub enum Action {
         /// How long the block waits, told to the bot.
         max_wait_secs: u16,
     },
+    /// Pick one bot of a block's pool for this call and hold a place on it, answered by
+    /// [`siphon_pbx_flow::executor::Event::PoolBotChosen`] or `PoolBotUnavailable`. Which bot is read from
+    /// the pools' counters in Postgres, across every node, by the one rule the simulator applies too.
+    ChoosePoolBot {
+        pool: siphon_pbx_flow::model::BotPool,
+        excluded: Vec<VoiceBotId>,
+    },
     /// Let go of a bot that was prepared and is not coming to be used.
     ReleasePreparedVoiceBot,
     /// Put one of the organisation's override toggles in a state.
@@ -433,6 +440,10 @@ pub fn translate(command: &Command) -> Action {
             bot: bot.clone(),
             ring: *ring,
             max_wait_secs: *max_wait_secs,
+        },
+        Command::ChoosePoolBot { pool, excluded } => Action::ChoosePoolBot {
+            pool: pool.clone(),
+            excluded: excluded.clone(),
         },
         Command::ReleasePreparedVoiceBot => Action::ReleasePreparedVoiceBot,
         Command::StopVoiceBot => Action::StopVoiceBot,

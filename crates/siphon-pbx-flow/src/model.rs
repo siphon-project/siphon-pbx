@@ -1026,6 +1026,74 @@ pub struct IvrMenu {
     pub options: Vec<IvrOption>,
 }
 
+/// Several bots that share a voice block's calls, and the rule that shares them.
+///
+/// A block names **either** one bot (`bot`) **or** a pool, never both: the validator refuses the pair. A
+/// block that names one bot is exactly what it was before pools existed, and its stored JSON has no
+/// `pool` in it, so no published flow needs a migration.
+///
+/// The choice itself is [`crate::distribution::choose`], and the numbers it reads (calls taken today,
+/// calls active now) come from the backend, never from the flow engine. A Prepare bot block makes the
+/// choice and a later voice block naming the same pool uses the bot that was prepared; see
+/// [`BotPool::identity`] for what "the same pool" means.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BotPool {
+    /// How the calls are spread.
+    pub rule: crate::distribution::Rule,
+    /// The bots, in the order that breaks a tie.
+    pub members: Vec<PoolMember>,
+}
+
+/// One bot of a [`BotPool`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PoolMember {
+    /// The organisation's bot. The reserved `"operator"` bot cannot be pooled: it is whatever the deployment
+    /// provides, so it has no id to count calls against.
+    pub bot: VoiceBotId,
+    /// The bot's relative weight under [`crate::distribution::Rule::Percentage`]. They need not add up to
+    /// 100: the console shows each as its share of the total. Ignored by the load rule.
+    #[serde(default = "default_pool_weight")]
+    pub weight: u32,
+    /// The most calls the bot may hold at once, across every flow of the organisation and every node. A bot
+    /// at its maximum is skipped. `None` is no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent: Option<u32>,
+}
+
+fn default_pool_weight() -> u32 {
+    1
+}
+
+/// The most bots one pool may name.
+pub const MAX_POOL_MEMBERS: usize = 10;
+/// The largest weight a member may have.
+pub const MAX_POOL_WEIGHT: u32 = 1000;
+/// The largest maximum a member may be given.
+pub const MAX_POOL_CONCURRENT: u32 = 10_000;
+
+impl BotPool {
+    /// Whether `bot` is one of the pool's members.
+    pub fn names(&self, bot: &VoiceBotId) -> bool {
+        self.members.iter().any(|member| &member.bot == bot)
+    }
+
+    /// What names this pool's day counts: the members, sorted, so the order a block lists them in and the
+    /// weights it gives them do not matter, and two blocks over the same bots share their day's shares.
+    /// Changing which bots the pool has starts its shares afresh, which is the right thing to happen.
+    pub fn identity(&self) -> String {
+        let mut bots: Vec<&str> = self
+            .members
+            .iter()
+            .map(|member| member.bot.as_str())
+            .collect();
+        bots.sort_unstable();
+        bots.dedup();
+        format!("bots:{}", bots.join(","))
+    }
+}
+
 /// Hand the caller's audio to a voice bot and let them talk to it.
 ///
 /// The bot is a media peer and nothing more: it hears the caller and speaks back, and when it is done
@@ -1042,6 +1110,10 @@ pub struct VoiceBot {
     /// rule and is what both the validator and the executor ask.
     #[serde(default)]
     pub bot: Option<VoiceBotId>,
+    /// Several bots that share this block's calls instead of one. Exclusive with `bot`: a block names one
+    /// bot or a pool. Absent in every flow published before pools existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<BotPool>,
     /// What the bot is told to do, in words. It reaches the bot as the conversation's system prompt,
     /// and it is the only thing about this call that leaves the machine besides the caller's audio.
     pub instructions: String,
@@ -1078,6 +1150,10 @@ pub struct PrepareVoiceBot {
     /// bot block; see [`VoiceBot::bot`].
     #[serde(default)]
     pub bot: Option<VoiceBotId>,
+    /// Several bots that share this block's calls instead of one. Exclusive with `bot`: a block names one
+    /// bot or a pool. Absent in every flow published before pools existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<BotPool>,
     /// How long to wait for the bot to say it is ready before taking `unavailable`. 1..=60. A caller
     /// hears ringing the whole time, so this is how long a bot may keep a phone ringing.
     #[serde(default = "default_prepare_wait_secs")]
@@ -1117,6 +1193,10 @@ pub struct VoiceMenu {
     /// block's does; see [`VoiceBot::bot`].
     #[serde(default)]
     pub bot: Option<VoiceBotId>,
+    /// Several bots that share this block's calls instead of one. Exclusive with `bot`: a block names one
+    /// bot or a pool. Absent in every flow published before pools existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<BotPool>,
     /// What the bot is told: what to ask the caller, and how to behave while asking. The options are
     /// passed separately, so an instruction that forgets to list them still works.
     pub instructions: String,
@@ -1647,6 +1727,14 @@ pub enum Reference<'a> {
     Flow(&'a FlowId),
 }
 
+/// The bots a pool names, as references: deleting one is refused while a flow's pool names it, as it is
+/// for a block that names the bot directly.
+fn pool_references(pool: Option<&BotPool>) -> impl Iterator<Item = Reference<'_>> {
+    pool.into_iter()
+        .flat_map(|pool| pool.members.iter())
+        .map(|member| Reference::VoiceBot(&member.bot))
+}
+
 impl Block {
     /// Everything outside the flow this block names, in the order its settings list them.
     pub fn references(&self) -> Vec<Reference<'_>> {
@@ -1678,6 +1766,7 @@ impl Block {
                 .as_ref()
                 .map(Reference::VoiceBot)
                 .into_iter()
+                .chain(pool_references(block.pool.as_ref()))
                 .chain(
                     block
                         .destinations
@@ -1691,12 +1780,14 @@ impl Block {
                 .as_ref()
                 .map(Reference::VoiceBot)
                 .into_iter()
+                .chain(pool_references(block.pool.as_ref()))
                 .collect(),
             Self::VoiceMenu(block) => block
                 .bot
                 .as_ref()
                 .map(Reference::VoiceBot)
                 .into_iter()
+                .chain(pool_references(block.pool.as_ref()))
                 .chain(
                     block
                         .destinations

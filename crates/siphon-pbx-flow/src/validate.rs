@@ -12,8 +12,9 @@ use crate::directory::{Directory, VoiceBotChoice, choose_voice_bot};
 use crate::ids::{ExtensionId, FlowId, NodeId, PortId, TransferDestinationName, VoiceBotId};
 use crate::model::{
     Block, BlockKind, CallHandlingChange, CalleeLanguage, DivertTarget, Flow, FlowDirection,
-    GoToFlow, Inbound, IvrMenu, MatchVariable, Matcher, Node, NumberRange, NumericNumber,
-    PickUpFrom, Ringing, ValueSource, VoicemailTarget, port, variable,
+    GoToFlow, Inbound, IvrMenu, MAX_POOL_CONCURRENT, MAX_POOL_MEMBERS, MAX_POOL_WEIGHT,
+    MatchVariable, Matcher, Node, NumberRange, NumericNumber, PickUpFrom, Ringing, ValueSource,
+    VoicemailTarget, port, variable,
 };
 use crate::numbers::{self, NumberForm};
 
@@ -150,6 +151,9 @@ pub enum IssueCode {
     NoOptions,
     NoVoiceBot,
     UnknownVoiceBot,
+    /// A voice block's pool of bots is not one: it also names a single bot, has fewer than two bots, names one
+    /// twice or names the operator's, or gives a bot a weight or a maximum outside the range.
+    InvalidBotPool,
     /// A remote announcement names an announcement endpoint the organisation does not have.
     UnknownAnnouncementEndpoint,
     /// A go-to-flow block names a flow the organisation does not have.
@@ -988,13 +992,25 @@ fn check_block(
         }
         Block::IvrMenu(menu) => check_menu(node, menu, directory, validation),
         Block::VoiceBot(block) => {
-            check_voice_bot(node, block.bot.as_ref(), directory, validation);
+            check_bot_choice(
+                node,
+                block.bot.as_ref(),
+                block.pool.as_ref(),
+                directory,
+                validation,
+            );
             check_transfer_destinations(node, block.destinations.as_deref(), directory, validation);
             check_instructions(node, &block.instructions, validation);
             check_voice_timeout(node, block.max_secs, validation);
         }
         Block::PrepareVoiceBot(block) => {
-            check_voice_bot(node, block.bot.as_ref(), directory, validation);
+            check_bot_choice(
+                node,
+                block.bot.as_ref(),
+                block.pool.as_ref(),
+                directory,
+                validation,
+            );
             if !(1..=MAX_PREPARE_WAIT_SECS).contains(&block.max_wait_secs) {
                 validation.error(
                     IssueCode::OutOfRange,
@@ -1007,7 +1023,13 @@ fn check_block(
             }
         }
         Block::VoiceMenu(block) => {
-            check_voice_bot(node, block.bot.as_ref(), directory, validation);
+            check_bot_choice(
+                node,
+                block.bot.as_ref(),
+                block.pool.as_ref(),
+                directory,
+                validation,
+            );
             check_transfer_destinations(node, block.destinations.as_deref(), directory, validation);
             check_instructions(node, &block.instructions, validation);
             check_voice_timeout(node, block.max_secs, validation);
@@ -1478,6 +1500,107 @@ fn check_inbound(
 pub fn is_dialable(number: &str) -> bool {
     let digits = number.strip_prefix('+').unwrap_or(number);
     !digits.is_empty() && digits.len() <= 32 && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// A voice block names one bot, or a pool of them, or none; this checks whichever it is.
+///
+/// A block that names one bot or none is checked exactly as it always was ([`check_voice_bot`]). A pool is
+/// checked member by member, each as a block naming that bot would be, and as a whole: two or more bots,
+/// each once, weights and maximums in range. **A pool and a single bot together is an error**, because a
+/// block that says both has no answer to "which one wins".
+fn check_bot_choice(
+    node: &NodeId,
+    named: Option<&VoiceBotId>,
+    pool: Option<&crate::model::BotPool>,
+    directory: &dyn Directory,
+    validation: &mut Validation,
+) {
+    let Some(pool) = pool else {
+        check_voice_bot(node, named, directory, validation);
+        return;
+    };
+    let invalid = |validation: &mut Validation, message: String| {
+        validation.error(IssueCode::InvalidBotPool, Some(node), None, message);
+    };
+    if named.is_some() {
+        invalid(
+            validation,
+            "this block names a single bot and a pool of bots: keep one of them".to_owned(),
+        );
+    }
+    if pool.members.len() < 2 {
+        invalid(
+            validation,
+            "a pool needs at least two bots; to use one bot, name it instead".to_owned(),
+        );
+    }
+    if pool.members.len() > MAX_POOL_MEMBERS {
+        invalid(
+            validation,
+            format!("a pool may have at most {MAX_POOL_MEMBERS} bots"),
+        );
+    }
+    // The operator lets organisations use only its own bot, so a call reaching this block goes there and the
+    // pool is not consulted: said once, as a block naming one of the organisation's bots is told.
+    if !directory.organisations_may_add_bots() {
+        validation.warning(
+            IssueCode::VoiceBotReplacedByOperators,
+            Some(node),
+            "the operator lets organisations use only the voice bot it provides, so a call reaching \
+             this block goes to that bot, not to the pool"
+                .to_owned(),
+        );
+        return;
+    }
+    let mut seen = BTreeSet::new();
+    for member in &pool.members {
+        if member.bot.is_operator() {
+            invalid(
+                validation,
+                "the operator's bot cannot be part of a pool: it has no id of its own to count calls \
+                 against"
+                    .to_owned(),
+            );
+        } else if !directory.has_voice_bot(&member.bot) {
+            validation.error(
+                IssueCode::UnknownVoiceBot,
+                Some(node),
+                None,
+                format!(
+                    "voice bot {} does not exist, so the pool cannot use it; choose one of this \
+                     organisation's bots",
+                    member.bot
+                ),
+            );
+        }
+        if !seen.insert(&member.bot) {
+            invalid(
+                validation,
+                format!("voice bot {} is in the pool twice", member.bot),
+            );
+        }
+        if !(1..=MAX_POOL_WEIGHT).contains(&member.weight) {
+            invalid(
+                validation,
+                format!(
+                    "voice bot {} has a weight outside 1 to {MAX_POOL_WEIGHT}",
+                    member.bot
+                ),
+            );
+        }
+        if member
+            .max_concurrent
+            .is_some_and(|most| !(1..=MAX_POOL_CONCURRENT).contains(&most))
+        {
+            invalid(
+                validation,
+                format!(
+                    "voice bot {} may hold between 1 and {MAX_POOL_CONCURRENT} calls at once",
+                    member.bot
+                ),
+            );
+        }
+    }
 }
 
 /// A voice block needs a bot to hand the caller to, and which bot that is comes from the block and the

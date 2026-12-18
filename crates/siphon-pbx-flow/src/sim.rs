@@ -13,12 +13,13 @@ use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::directory::{Directory, ExtensionState};
+use crate::distribution::{Candidate, Day, Ledger, choose};
 use crate::executor::{
     CallExecutor, CallInfo, Command, DivertTo, Event, LoadedFlow, Outcome, TRANSFER_RING_MS,
     TimerId, TraceEntry, TransferLeg, TransferVerdict, VoiceBotVisit,
 };
 use crate::ids::{
-    ExtensionId, FlowId, MailboxId, PromptId, QueueId, ScheduleId, ToggleId, TrunkId,
+    ExtensionId, FlowId, MailboxId, PromptId, QueueId, ScheduleId, ToggleId, TrunkId, VoiceBotId,
 };
 use crate::model::{Flow, PickUpFrom};
 use crate::numbers::NumberPlan;
@@ -186,6 +187,14 @@ pub struct Scenario {
     /// silent to the second is one worth being able to describe.
     #[serde(default)]
     pub prepare: Option<PrepareAnswer>,
+    /// Bots that cannot be reached: handed the call, they never take it, so a block that chose one from a
+    /// pool tries the next, and a block that named one takes `unavailable`. A bot not listed here behaves
+    /// as [`Scenario::bot`] and [`Scenario::prepare`] say.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub unreachable_bots: BTreeSet<VoiceBotId>,
+    /// The organisation's time zone, which says what day a pool's calls are counted against. `None` is UTC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<String>,
     /// What the caller's own side does with a REFER a voice bot's transfer sends it. Nothing said means it
     /// refuses at once, which is what most of them do: carrying out a REFER is something a far side
     /// offers, not something every one does.
@@ -557,6 +566,10 @@ pub enum ReferAnswer {
 
 struct World<'scenario> {
     scenario: &'scenario Scenario,
+    /// The pools' counters, which outlive one call so a split can be tested over several of them.
+    ledger: &'scenario mut Ledger,
+    /// The place a pool's choice holds for this call, until the call lets go of it.
+    held: Option<HeldPlace>,
     pending: BTreeMap<(Timestamp, u64), Pending>,
     sequence: u64,
     playback: u64,
@@ -594,7 +607,83 @@ struct World<'scenario> {
     ringing_elsewhere: Vec<ExtensionId>,
 }
 
+/// The place on a pool's bot this call holds.
+struct HeldPlace {
+    pool: String,
+    bot: VoiceBotId,
+    /// Whether the bot has taken the call, which is when the day's count goes up and not before.
+    taken: bool,
+}
+
 impl<'scenario> World<'scenario> {
+    /// The day a pool's counters are kept for, in the organisation's zone.
+    fn day(&self, at: Timestamp) -> Day {
+        Day::of(at, self.scenario.time_zone.as_deref().unwrap_or("UTC"))
+    }
+
+    /// Let go of the place the call holds on a pool's bot, if it holds one.
+    fn let_go(&mut self) {
+        if let Some(held) = self.held.take() {
+            self.ledger.vacate(held.bot.as_str());
+        }
+    }
+
+    /// The held bot takes the call: the day's count goes up, once.
+    fn taken_by(&mut self, now: Timestamp, bot: &VoiceBotId) {
+        let day = self.day(now);
+        if let Some(held) = self.held.as_mut()
+            && &held.bot == bot
+            && !held.taken
+        {
+            held.taken = true;
+            self.ledger.take(&held.pool, bot.as_str(), &day);
+        }
+    }
+
+    /// What a pool's choice comes to, by the same rule the live adapter applies.
+    fn choose_pool_bot(
+        &mut self,
+        now: Timestamp,
+        pool: &crate::model::BotPool,
+        excluded: &[VoiceBotId],
+    ) -> Event {
+        self.let_go();
+        let identity = pool.identity();
+        let day = self.day(now);
+        let candidates: Vec<Candidate> = pool
+            .members
+            .iter()
+            .map(|member| {
+                let standing = self.ledger.standing(&identity, member.bot.as_str(), &day);
+                Candidate {
+                    weight: member.weight,
+                    taken: standing.taken,
+                    active: standing.active,
+                    eligible: !excluded.contains(&member.bot)
+                        && member
+                            .max_concurrent
+                            .is_none_or(|most| standing.active < most),
+                }
+            })
+            .collect();
+        match choose(pool.rule, &candidates).and_then(|index| pool.members.get(index)) {
+            Some(member) => {
+                self.ledger.occupy(member.bot.as_str());
+                self.held = Some(HeldPlace {
+                    pool: identity,
+                    bot: member.bot.clone(),
+                    taken: false,
+                });
+                Event::PoolBotChosen {
+                    bot: member.bot.clone(),
+                }
+            }
+            None => Event::PoolBotUnavailable {
+                reason: "every bot of the pool is at its maximum or has already been tried"
+                    .to_owned(),
+            },
+        }
+    }
     fn at(&self, offset_ms: u64) -> Result<Timestamp, SimulationError> {
         offset(self.scenario.start, offset_ms)
     }
@@ -943,19 +1032,41 @@ impl<'scenario> World<'scenario> {
                         Pending::DivertSettled { generation, event },
                     );
                 }
-                Command::PrepareVoiceBot { .. } => match &self.scenario.prepare {
-                    None => self.schedule(
+                Command::ChoosePoolBot { pool, excluded } => {
+                    let event = self.choose_pool_bot(now, pool, excluded);
+                    self.schedule(now, Pending::PrepareSettled { event });
+                }
+                Command::PrepareVoiceBot { bot, .. }
+                    if self.scenario.unreachable_bots.contains(bot) =>
+                {
+                    self.schedule(
                         now,
                         Pending::PrepareSettled {
-                            event: Event::VoiceBotReady { record: false },
+                            event: Event::VoiceBotNotPrepared {
+                                reason: "the voice bot could not be reached".to_owned(),
+                            },
                         },
-                    ),
-                    Some(PrepareAnswer::ReadyAfter { after_ms, record }) => self.schedule(
-                        offset(now, *after_ms)?,
-                        Pending::PrepareSettled {
-                            event: Event::VoiceBotReady { record: *record },
-                        },
-                    ),
+                    );
+                }
+                Command::PrepareVoiceBot { bot, .. } => match &self.scenario.prepare {
+                    None => {
+                        self.taken_by(now, bot);
+                        self.schedule(
+                            now,
+                            Pending::PrepareSettled {
+                                event: Event::VoiceBotReady { record: false },
+                            },
+                        );
+                    }
+                    Some(PrepareAnswer::ReadyAfter { after_ms, record }) => {
+                        self.taken_by(now, bot);
+                        self.schedule(
+                            offset(now, *after_ms)?,
+                            Pending::PrepareSettled {
+                                event: Event::VoiceBotReady { record: *record },
+                            },
+                        );
+                    }
                     Some(PrepareAnswer::Refuses { reason }) => self.schedule(
                         now,
                         Pending::PrepareSettled {
@@ -972,10 +1083,27 @@ impl<'scenario> World<'scenario> {
                 },
                 // The prepared session is closed. Nothing in the simulated world holds one open, so
                 // there is nothing to undo; the command log is where a test reads that it was issued.
-                Command::ReleasePreparedVoiceBot => {}
-                Command::StartVoiceBot { timeout_ms, .. } => {
+                Command::ReleasePreparedVoiceBot => self.let_go(),
+                Command::StartVoiceBot {
+                    bot, timeout_ms, ..
+                } => {
                     self.bot += 1;
                     self.bot_timeout_ms = *timeout_ms;
+                    // A bot that cannot be reached never takes the call, and says so at once.
+                    if self.scenario.unreachable_bots.contains(bot) {
+                        let generation = self.bot;
+                        self.schedule(
+                            now,
+                            Pending::BotReported {
+                                generation,
+                                event: Event::VoiceBotNotConnected {
+                                    reason: "the voice bot could not be reached".to_owned(),
+                                },
+                            },
+                        );
+                        continue;
+                    }
+                    self.taken_by(now, bot);
                     // Nothing said about a bot is a bot that cannot be reached: the block takes its
                     // unavailable port at once rather than waiting out its whole deadline, which is
                     // what the live adapter does when the socket will not open.
@@ -1032,7 +1160,10 @@ impl<'scenario> World<'scenario> {
                 }
                 // The bot is told to stop; nothing in the simulated world waits on it, and a report
                 // already scheduled is dropped by the generation bump.
-                Command::StopVoiceBot => self.bot += 1,
+                Command::StopVoiceBot => {
+                    self.bot += 1;
+                    self.let_go();
+                }
                 // Music loops until it is stopped, so it schedules nothing; it is in the command log, which
                 // is where a test reads that the caller was held with it.
                 Command::PlayOnHold { .. } | Command::PlayToneOnHold { .. } => {}
@@ -1663,6 +1794,20 @@ pub fn simulate(
     directory: &dyn Directory,
     scenario: &Scenario,
 ) -> Result<Simulation, SimulationError> {
+    simulate_with_ledger(flow, directory, scenario, &mut Ledger::new())
+}
+
+/// Run `flow` against `scenario`, with the pools' counters in `ledger`.
+///
+/// What a pool has taken today and which bots are busy outlive one call, so a split over many calls is
+/// tested by passing the same ledger to each. Whatever place the call holds on a bot is let go of when it
+/// ends, so the ledger's active counts return to what they were.
+pub fn simulate_with_ledger(
+    flow: Arc<Flow>,
+    directory: &dyn Directory,
+    scenario: &Scenario,
+    ledger: &mut Ledger,
+) -> Result<Simulation, SimulationError> {
     let directory = ScenarioDirectory {
         inner: directory,
         phones: &scenario.phones,
@@ -1670,6 +1815,8 @@ pub fn simulate(
     };
     let mut world = World {
         scenario,
+        ledger,
+        held: None,
         pending: BTreeMap::new(),
         sequence: 0,
         playback: 0,
@@ -1762,6 +1909,7 @@ pub fn simulate(
         .outcome()
         .cloned()
         .ok_or(SimulationError::Stalled)?;
+    world.let_go();
     Ok(Simulation {
         trace: executor.trace().to_vec(),
         outcome,

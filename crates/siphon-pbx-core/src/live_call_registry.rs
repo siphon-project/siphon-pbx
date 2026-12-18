@@ -76,6 +76,10 @@ pub struct LiveCall {
     /// which reads as off.
     #[serde(default)]
     pub translation: TranslationState,
+    /// The voice bot holding the call's audio now, by its id, when one does: which bot of a pool took the
+    /// call. A node that predates the field says nothing, which reads as none.
+    #[serde(default)]
+    pub bot: Option<String>,
 }
 
 /// Where a call's translation stands, as an administrator is told.
@@ -490,6 +494,7 @@ mod tests {
             started_at: jiff::Timestamp::UNIX_EPOCH,
             answered_at: None,
             translation: TranslationState::Off,
+            bot: None,
         }
     }
 

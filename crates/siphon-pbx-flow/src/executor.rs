@@ -23,9 +23,9 @@ use crate::ids::{
     QueueId, ToggleId, TransferDestinationName, TrunkId, VoiceBotId,
 };
 use crate::model::{
-    Block, BlockKind, CallHandlingChange, CalleeLanguage, CallerId, DivertReason, DivertTarget,
-    Flow, IvrMenu, MailboxOwner, OwnMailbox, PickUpFrom, RejectCause, RingStrategy, Ringing,
-    ToggleSetting, ValueSource, VoicemailTarget, port, variable,
+    Block, BlockKind, BotPool, CallHandlingChange, CalleeLanguage, CallerId, DivertReason,
+    DivertTarget, Flow, IvrMenu, MailboxOwner, OwnMailbox, PickUpFrom, RejectCause, RingStrategy,
+    Ringing, ToggleSetting, ValueSource, VoicemailTarget, port, variable,
 };
 use crate::numbers::{self, NumberForm};
 use crate::queue::FailoverReason;
@@ -81,6 +81,11 @@ const EMPTY_RECORDING_GRACE_MS: u64 = 3_000;
 /// one organisation knows better than this file does, and a knob here would only ever be turned by
 /// someone debugging the media path itself.
 pub const MEDIA_SETTLE_MS: u64 = 1_500;
+
+/// How long a block waits for the backend to pick a bot of its pool. The backend reads a few counters and
+/// answers at once; this is the backstop for one that does not, so a caller is never left waiting on a
+/// choice nothing will make. The block takes `unavailable`.
+pub const POOL_CHOICE_MS: u64 = 5_000;
 
 /// How long a mailbox waits between its greeting finishing and the beep.
 ///
@@ -541,6 +546,22 @@ pub enum Command {
         /// resolves a different bot gets [`Command::ReleasePreparedVoiceBot`] first and `false` here.
         prepared: bool,
     },
+    /// Pick one bot of a block's pool for this call, and hold a place on it.
+    ///
+    /// **The engine never reads the numbers the choice turns on.** Which bot is furthest below its share
+    /// of the day's calls, which holds the fewest calls now, which is at its maximum: those are the
+    /// backend's to read (the live adapter from Postgres, the simulator from a ledger) and it applies
+    /// [`crate::distribution::choose`], the one rule, to them. `excluded` are the bots this call has
+    /// already been given and that did not connect; the backend does not offer them again.
+    ///
+    /// Answered by [`Event::PoolBotChosen`] with the bot, whose place the backend holds until the call
+    /// lets go of it, or by [`Event::PoolBotUnavailable`] when every bot is excluded, full, or not there.
+    /// The backend counts the call against the bot's day **when the bot takes it** (its session
+    /// connects), and never at the call's end.
+    ChoosePoolBot {
+        pool: BotPool,
+        excluded: Vec<VoiceBotId>,
+    },
     /// Tell one of the organisation's voice bots about this call so it can get ready, and keep the
     /// call ringing meanwhile.
     ///
@@ -811,6 +832,23 @@ pub enum Event {
     /// [`Self::CommandFailed`]: nothing went wrong, so the block leaves through `nothing_ringing` and
     /// the flow says what the caller hears.
     NothingToPickUp,
+    /// The bot a [`Command::ChoosePoolBot`] picked, whose place on the call the backend now holds.
+    PoolBotChosen {
+        bot: VoiceBotId,
+    },
+    /// No bot of the pool can take the call: each is excluded, at its maximum, or gone. The block takes
+    /// `unavailable`.
+    PoolBotUnavailable {
+        reason: String,
+    },
+    /// The bot a pool chose for a [`Command::StartVoiceBot`] never took the call: it could not be reached
+    /// or went away before the media engine had its socket open. Only ever said of a bot a pool chose,
+    /// and only before it took the call; from then on a failure is [`Event::VoiceUnavailable`]. The
+    /// block tries the next bot of the pool. A block that named a single bot treats it as
+    /// [`Event::VoiceUnavailable`], which is what it always was.
+    VoiceBotNotConnected {
+        reason: String,
+    },
     /// The voice bot a [`Command::PrepareVoiceBot`] named has said it is ready for the call. `record` is
     /// the bot asking for the call to be recorded: the block leaves by `ready_record` when that port is
     /// connected and by `ready` otherwise.
@@ -1142,6 +1180,14 @@ enum Phase {
         node: NodeId,
         timer: TimerId,
         bot: VoiceBotId,
+        /// Set when the bot was chosen from a pool, so a bot that is not ready is followed by the next.
+        pool: Option<PoolTry>,
+    },
+    /// Waiting for the backend to pick a bot of the block's pool, for at most [`POOL_CHOICE_MS`].
+    ChoosingABot {
+        node: NodeId,
+        timer: TimerId,
+        attempt: PoolTry,
     },
     /// Playing the notice that the call is about to be recorded. The recording is asked for when the
     /// notice has finished, so the recording holds the conversation and not the notice about itself.
@@ -1232,6 +1278,35 @@ struct VoiceState {
     timeout_ms: u64,
     /// The transfer the bot asked for, while it is under way.
     transfer: Option<TransferInFlight>,
+    /// Set when the bot was chosen from a pool, so a bot that does not connect is followed by the next.
+    pool: Option<PoolTry>,
+}
+
+/// What a chosen bot is for.
+#[derive(Debug, Clone)]
+enum BotUse {
+    /// A voice bot or spoken menu block: the conversation the bot is handed.
+    Conversation(Conversation),
+    /// A Prepare bot block: get ready, within `wait_ms` of `since`.
+    Preparation { wait_ms: u64, since: Timestamp },
+}
+
+/// A voice block's settings, as the conversation a chosen bot is given.
+#[derive(Debug, Clone)]
+struct Conversation {
+    instructions: String,
+    options: Vec<VoiceOption>,
+    destinations: Option<Vec<TransferDestinationName>>,
+    max_secs: u16,
+}
+
+/// A block's pool and how far through it this call has got: what it is for, and the bots that were given
+/// the call and did not take it, which the backend is told not to offer again.
+#[derive(Debug, Clone)]
+struct PoolTry {
+    pool: BotPool,
+    usage: BotUse,
+    tried: Vec<VoiceBotId>,
 }
 
 /// A voice bot's transfer, from the moment it is placed until its verdict.
@@ -1712,8 +1787,20 @@ impl CallExecutor {
                     Phase::PickingUpACall { node, timer } => {
                         self.picking_up_event(node, timer, event, now, directory, out);
                     }
-                    Phase::PreparingABot { node, timer, bot } => {
-                        self.preparing_event(node, timer, bot, event, now, directory, out);
+                    Phase::PreparingABot {
+                        node,
+                        timer,
+                        bot,
+                        pool,
+                    } => {
+                        self.preparing_event(node, timer, bot, pool, event, now, directory, out);
+                    }
+                    Phase::ChoosingABot {
+                        node,
+                        timer,
+                        attempt,
+                    } => {
+                        self.choosing_event(node, timer, attempt, event, now, directory, out);
                     }
                     Phase::AnnouncingTheRecording { node } => {
                         self.recording_notice_event(node, event, now, out);
@@ -2121,10 +2208,13 @@ impl CallExecutor {
                     self.start_voice(
                         node.id.clone(),
                         block.bot.as_ref(),
-                        block.instructions.clone(),
-                        Vec::new(),
-                        block.destinations.clone(),
-                        block.max_secs,
+                        block.pool.as_ref(),
+                        Conversation {
+                            instructions: block.instructions.clone(),
+                            options: Vec::new(),
+                            destinations: block.destinations.clone(),
+                            max_secs: block.max_secs,
+                        },
                         now,
                         directory,
                         out,
@@ -2137,6 +2227,7 @@ impl CallExecutor {
                     self.start_preparing(
                         node.id.clone(),
                         block.bot.as_ref(),
+                        block.pool.as_ref(),
                         block.max_wait_secs,
                         now,
                         directory,
@@ -2156,10 +2247,13 @@ impl CallExecutor {
                     self.start_voice(
                         node.id.clone(),
                         block.bot.as_ref(),
-                        block.instructions.clone(),
-                        options,
-                        block.destinations.clone(),
-                        block.max_secs,
+                        block.pool.as_ref(),
+                        Conversation {
+                            instructions: block.instructions.clone(),
+                            options,
+                            destinations: block.destinations.clone(),
+                            max_secs: block.max_secs,
+                        },
                         now,
                         directory,
                         out,
@@ -2892,6 +2986,7 @@ impl CallExecutor {
         node: NodeId,
         timer: TimerId,
         bot: VoiceBotId,
+        pool: Option<PoolTry>,
         event: Event,
         now: Timestamp,
         directory: &dyn Directory,
@@ -2942,7 +3037,12 @@ impl CallExecutor {
                         text: format!("voice bot {bot} could not be prepared: {reason}"),
                     },
                 );
-                self.exit(&node, port::UNAVAILABLE, reason, now, directory, out);
+                // A bot chosen from a pool that is not ready is skipped and the next one tried, within the
+                // wait the block was given; a block naming one bot has no next.
+                match pool {
+                    Some(attempt) => self.choose_for(node, attempt, now, directory, out),
+                    None => self.exit(&node, port::UNAVAILABLE, reason, now, directory, out),
+                }
             }
             // The bot never said. The same exit as a refusal, because to the flow a bot that stays
             // silent and one that says no are the same fact: there is no bot to hand the call to.
@@ -2958,7 +3058,14 @@ impl CallExecutor {
                 );
                 self.exit(&node, port::UNAVAILABLE, reason, now, directory, out);
             }
-            _ => self.phase = Phase::PreparingABot { node, timer, bot },
+            _ => {
+                self.phase = Phase::PreparingABot {
+                    node,
+                    timer,
+                    bot,
+                    pool,
+                }
+            }
         }
     }
 
@@ -3994,39 +4101,91 @@ impl CallExecutor {
     /// The call is marked answered because the adapter answers it in the act of attaching the bot —
     /// making the bot the caller's far side *is* the answer, which is why there is no `Command::Answer`
     /// beside this one.
-    #[allow(clippy::too_many_arguments)]
     fn start_voice(
         &mut self,
         node: NodeId,
         named: Option<&VoiceBotId>,
-        instructions: String,
-        options: Vec<VoiceOption>,
-        destinations: Option<Vec<TransferDestinationName>>,
-        max_secs: u16,
+        pool: Option<&BotPool>,
+        conversation: Conversation,
         now: Timestamp,
         directory: &dyn Directory,
         out: &mut Vec<Command>,
     ) {
-        // Which bot, decided from the block and the organisation's bots together. The three ways it can
-        // fail all mean the same thing to the call — there is no bot to hand it to — so they all take the
-        // block's unavailable port, each saying which of the three it was. Nothing is attached and the
-        // call is **not** marked answered, because nothing answered it: a prompt after this one still
-        // answers the call, and a ring after it still rings.
-        //
-        // Left through `exit`, which is the same way a bot's own report leaves this block, so there is one
-        // way out of a voice block rather than two. It drives the rest of the flow itself and the caller
-        // returns straight after, and the step budget it is bounded by lives on `self`, so following the
-        // path from here counts against the same ceiling the loop does.
-        // The operator's bot is handed the caller exactly as one of the organisation's would be: the command
-        // names it by id, and the adapter reaches it and mints its session the same way. Which bot answered a
-        // call is the only difference, and the command's id says it.
-        let bot = match resolve_voice_bot(named, directory) {
-            Ok(bot) => bot,
-            Err(reason) => {
-                self.exit(&node, port::UNAVAILABLE, reason, now, directory, out);
-                return;
+        match Self::pool_in_effect(named, pool, directory) {
+            // One bot, or none named: exactly what a block did before pools existed.
+            (named, None) => {
+                // Which bot, decided from the block and the organisation's bots together. The three ways it
+                // can fail all mean the same thing to the call — there is no bot to hand it to — so they all
+                // take the block's unavailable port, each saying which of the three it was. Nothing is
+                // attached and the call is **not** marked answered, because nothing answered it: a prompt
+                // after this one still answers the call, and a ring after it still rings.
+                //
+                // Left through `exit`, which is the same way a bot's own report leaves this block, so there
+                // is one way out of a voice block rather than two. It drives the rest of the flow itself and
+                // the caller returns straight after, and the step budget it is bounded by lives on `self`, so
+                // following the path from here counts against the same ceiling the loop does.
+                //
+                // The operator's bot is handed the caller exactly as one of the organisation's would be: the
+                // command names it by id, and the adapter reaches it and mints its session the same way.
+                match resolve_voice_bot(named, directory) {
+                    Ok(bot) => self.hand_to_bot(node, bot, conversation, None, now, out),
+                    Err(reason) => self.exit(&node, port::UNAVAILABLE, reason, now, directory, out),
+                }
             }
-        };
+            (_, Some(pool)) => {
+                let attempt = PoolTry {
+                    pool: pool.clone(),
+                    usage: BotUse::Conversation(conversation.clone()),
+                    tried: Vec::new(),
+                };
+                // A bot an earlier Prepare bot block got ready is used by a pool that names it: the choice
+                // was made there, and it is not made again. Any other prepared bot is not coming.
+                match self.prepared_bot.clone() {
+                    Some(prepared) if pool.names(&prepared) => {
+                        self.hand_to_bot(node, prepared, conversation, Some(attempt), now, out);
+                    }
+                    Some(_) => {
+                        self.prepared_bot = None;
+                        out.push(Command::ReleasePreparedVoiceBot);
+                        self.choose_for(node, attempt, now, directory, out);
+                    }
+                    None => self.choose_for(node, attempt, now, directory, out),
+                }
+            }
+        }
+    }
+
+    /// The bot a block means, once the deployment's rule about bots is applied to what the block named.
+    ///
+    /// A pool is consulted only while organisations may use bots of their own. When the operator allows
+    /// only its own bot, every voice block goes to that bot whatever it names (see
+    /// [`choose_voice_bot`]), so a pool collapses to a single named bot and the ordinary resolution
+    /// answers for it, saying the operator's bot when that is what it is.
+    fn pool_in_effect<'a>(
+        named: Option<&'a VoiceBotId>,
+        pool: Option<&'a BotPool>,
+        directory: &dyn Directory,
+    ) -> (Option<&'a VoiceBotId>, Option<&'a BotPool>) {
+        match pool {
+            Some(pool) if directory.organisations_may_add_bots() => (None, Some(pool)),
+            Some(pool) => (pool.members.first().map(|member| &member.bot), None),
+            None => (named, None),
+        }
+    }
+
+    /// Hand the caller to `bot` and start the deadline it has to report by.
+    ///
+    /// The tail of [`Self::start_voice`] once one bot is settled on, by naming or by a pool's choice, so
+    /// there is one way a bot is given a call.
+    fn hand_to_bot(
+        &mut self,
+        node: NodeId,
+        bot: VoiceBotId,
+        conversation: Conversation,
+        mut pool: Option<PoolTry>,
+        _now: Timestamp,
+        out: &mut Vec<Command>,
+    ) {
         // What an earlier Prepare bot block got ready is reused only by the bot it was ready for. A
         // different bot means the prepared one is not coming, so it is let go before the new one starts.
         let prepared = match self.prepared_bot.take() {
@@ -4037,7 +4196,16 @@ impl CallExecutor {
             }
             None => false,
         };
+        let Conversation {
+            instructions,
+            options,
+            destinations,
+            max_secs,
+        } = conversation;
         let timeout_ms = u64::from(max_secs) * 1000;
+        if let Some(attempt) = pool.as_mut() {
+            attempt.tried.push(bot.clone());
+        }
         self.voice_bots.push(VoiceBotVisit {
             bot: bot.clone(),
             report: None,
@@ -4060,7 +4228,143 @@ impl CallExecutor {
             timer: Some(timer),
             timeout_ms,
             transfer: None,
+            pool,
         });
+    }
+
+    /// Ask the backend for the next bot of the pool, or take `unavailable` when every one has been tried.
+    fn choose_for(
+        &mut self,
+        node: NodeId,
+        attempt: PoolTry,
+        now: Timestamp,
+        directory: &dyn Directory,
+        out: &mut Vec<Command>,
+    ) {
+        if attempt
+            .pool
+            .members
+            .iter()
+            .all(|member| attempt.tried.contains(&member.bot))
+        {
+            let reason = "every voice bot of the pool was tried and none took the call".to_owned();
+            self.record(
+                now,
+                Some(&node),
+                Step::Note {
+                    text: reason.clone(),
+                },
+            );
+            self.exit(&node, port::UNAVAILABLE, reason, now, directory, out);
+            return;
+        }
+        out.push(Command::ChoosePoolBot {
+            pool: attempt.pool.clone(),
+            excluded: attempt.tried.clone(),
+        });
+        let timer = self.start_timer(POOL_CHOICE_MS, out);
+        self.phase = Phase::ChoosingABot {
+            node,
+            timer,
+            attempt,
+        };
+    }
+
+    /// The backend's answer to [`Command::ChoosePoolBot`].
+    fn choosing_event(
+        &mut self,
+        node: NodeId,
+        timer: TimerId,
+        attempt: PoolTry,
+        event: Event,
+        now: Timestamp,
+        directory: &dyn Directory,
+        out: &mut Vec<Command>,
+    ) {
+        match event {
+            Event::PoolBotChosen { bot } => {
+                out.push(Command::CancelTimer { timer });
+                if !attempt.pool.names(&bot) || attempt.tried.contains(&bot) {
+                    // A backend that offers a bot the pool does not name, or one already given the call,
+                    // is a broken backend. The call is still answered rather than left waiting.
+                    out.push(Command::ReleasePreparedVoiceBot);
+                    let reason =
+                        format!("the backend chose voice bot {bot}, which this pool cannot use");
+                    self.record(
+                        now,
+                        Some(&node),
+                        Step::Note {
+                            text: reason.clone(),
+                        },
+                    );
+                    self.exit(&node, port::UNAVAILABLE, reason, now, directory, out);
+                    return;
+                }
+                let rule = attempt.pool.rule.as_str();
+                self.record(
+                    now,
+                    Some(&node),
+                    Step::Note {
+                        text: format!("voice bot {bot} chosen from the pool ({rule})"),
+                    },
+                );
+                match attempt.usage.clone() {
+                    BotUse::Conversation(conversation) => {
+                        self.hand_to_bot(node, bot, conversation, Some(attempt), now, out);
+                    }
+                    BotUse::Preparation { wait_ms, since } => {
+                        let spent = u64::try_from(now.duration_since(since).as_millis())
+                            .unwrap_or(u64::MAX);
+                        match wait_ms.checked_sub(spent).filter(|left| *left > 0) {
+                            Some(left) => self.begin_preparing(node, bot, left, Some(attempt), out),
+                            None => {
+                                out.push(Command::ReleasePreparedVoiceBot);
+                                let reason =
+                                    "no voice bot of the pool was ready in time".to_owned();
+                                self.record(
+                                    now,
+                                    Some(&node),
+                                    Step::Note {
+                                        text: reason.clone(),
+                                    },
+                                );
+                                self.exit(&node, port::UNAVAILABLE, reason, now, directory, out);
+                            }
+                        }
+                    }
+                }
+            }
+            Event::PoolBotUnavailable { reason } => {
+                out.push(Command::CancelTimer { timer });
+                self.record(
+                    now,
+                    Some(&node),
+                    Step::Note {
+                        text: format!("no voice bot of the pool can take the call: {reason}"),
+                    },
+                );
+                self.exit(&node, port::UNAVAILABLE, reason, now, directory, out);
+            }
+            Event::TimerFired { timer: fired } if fired == timer => {
+                out.push(Command::ReleasePreparedVoiceBot);
+                let reason = "no voice bot of the pool was chosen in time".to_owned();
+                self.record(
+                    now,
+                    Some(&node),
+                    Step::Note {
+                        text: reason.clone(),
+                    },
+                );
+                self.exit(&node, port::UNAVAILABLE, reason, now, directory, out);
+            }
+            _ => {
+                self.phase = Phase::ChoosingABot {
+                    node,
+                    timer,
+                    attempt,
+                }
+            }
+        }
     }
 
     /// Tell a bot about the call and wait for it to say it is ready, leaving the call as it is.
@@ -4068,32 +4372,70 @@ impl CallExecutor {
         &mut self,
         node: NodeId,
         named: Option<&VoiceBotId>,
+        pool: Option<&BotPool>,
         max_wait_secs: u16,
         now: Timestamp,
         directory: &dyn Directory,
         out: &mut Vec<Command>,
     ) {
-        // Resolved by the same function a voice block asks, so the two cannot disagree about which bot
-        // a block means. Nothing is sent and the call is not answered when there is none.
-        let bot = match resolve_voice_bot(named, directory) {
-            Ok(bot) => bot,
-            Err(reason) => {
-                self.exit(&node, port::UNAVAILABLE, reason, now, directory, out);
-                return;
+        let wait_ms = u64::from(max_wait_secs) * 1000;
+        match Self::pool_in_effect(named, pool, directory) {
+            (named, None) => {
+                // Resolved by the same function a voice block asks, so the two cannot disagree about which
+                // bot a block means. Nothing is sent and the call is not answered when there is none.
+                match resolve_voice_bot(named, directory) {
+                    Ok(bot) => self.begin_preparing(node, bot, wait_ms, None, out),
+                    Err(reason) => self.exit(&node, port::UNAVAILABLE, reason, now, directory, out),
+                }
             }
-        };
+            (_, Some(pool)) => {
+                // A second Prepare bot block while one bot is already ready: only one session is kept, so
+                // the earlier one is let go first.
+                if self.prepared_bot.take().is_some() {
+                    out.push(Command::ReleasePreparedVoiceBot);
+                }
+                let attempt = PoolTry {
+                    pool: pool.clone(),
+                    usage: BotUse::Preparation {
+                        wait_ms,
+                        since: now,
+                    },
+                    tried: Vec::new(),
+                };
+                self.choose_for(node, attempt, now, directory, out);
+            }
+        }
+    }
+
+    /// Tell `bot` about the call and start the wait for it to say it is ready.
+    fn begin_preparing(
+        &mut self,
+        node: NodeId,
+        bot: VoiceBotId,
+        wait_ms: u64,
+        mut pool: Option<PoolTry>,
+        out: &mut Vec<Command>,
+    ) {
         // A second Prepare bot block while one bot is already ready: only one session is kept, so the
         // earlier one is let go first.
         if self.prepared_bot.take().is_some() {
             out.push(Command::ReleasePreparedVoiceBot);
         }
+        if let Some(attempt) = pool.as_mut() {
+            attempt.tried.push(bot.clone());
+        }
         out.push(Command::PrepareVoiceBot {
             bot: bot.clone(),
             ring: !self.answered,
-            max_wait_secs,
+            max_wait_secs: u16::try_from(wait_ms.div_ceil(1000)).unwrap_or(u16::MAX),
         });
-        let timer = self.start_timer(u64::from(max_wait_secs) * 1000, out);
-        self.phase = Phase::PreparingABot { node, timer, bot };
+        let timer = self.start_timer(wait_ms, out);
+        self.phase = Phase::PreparingABot {
+            node,
+            timer,
+            bot,
+            pool,
+        };
     }
 
     /// Place the transfer a bot asked for, leaving the bot on the caller while it is under way.
@@ -4786,6 +5128,39 @@ impl CallExecutor {
             self.phase = Phase::Voice(state);
             return;
         }
+        // A bot a pool chose that never took the call is followed by the next bot of the pool. For a block that
+        // named one bot this is what a failure to connect always was: the bot is unavailable.
+        let event = match event {
+            Event::VoiceBotNotConnected { reason } => match state.pool.take() {
+                Some(attempt) => {
+                    self.report_bot(BotReport::Failed {
+                        reason: bounded(&reason, MAX_REPORTED_REASON),
+                    });
+                    out.push(Command::StopVoiceBot);
+                    if let Some(timer) = state.timer {
+                        out.push(Command::CancelTimer { timer });
+                    }
+                    self.record(
+                        now,
+                        Some(&state.node),
+                        Step::Note {
+                            text: format!(
+                                "voice bot {} did not take the call: {reason}",
+                                attempt
+                                    .tried
+                                    .last()
+                                    .map(VoiceBotId::as_str)
+                                    .unwrap_or("the bot")
+                            ),
+                        },
+                    );
+                    self.choose_for(state.node, attempt, now, directory, out);
+                    return;
+                }
+                None => Event::VoiceUnavailable { reason },
+            },
+            event => event,
+        };
         if let Some(transfer) = state.transfer.take() {
             self.transfer_event(state, transfer, event, now, directory, out);
             return;
@@ -5084,6 +5459,12 @@ impl CallExecutor {
                 out.push(Command::ReleasePreparedVoiceBot);
                 Outcome::CallerHungUp { node: Some(node) }
             }
+            // The backend may have picked a bot and be holding a place on it, so it is told the call is
+            // not coming, the same command that lets go of a prepared bot.
+            Phase::ChoosingABot { node, .. } => {
+                out.push(Command::ReleasePreparedVoiceBot);
+                Outcome::CallerHungUp { node: Some(node) }
+            }
             Phase::Voicemail(VoicemailState {
                 node,
                 mailbox,
@@ -5264,6 +5645,18 @@ impl CallExecutor {
             }
             // The backend could not tell the bot, so there is none to wait for. Not the call's
             // problem: it takes the block's `unavailable` port with the reason, as a refusal does.
+            Phase::ChoosingABot { node, .. } => {
+                out.push(Command::ReleasePreparedVoiceBot);
+                self.record(
+                    now,
+                    Some(&node),
+                    Step::Note {
+                        text: format!("no voice bot could be chosen: {reason}"),
+                    },
+                );
+                self.exit(&node, port::UNAVAILABLE, reason, now, directory, out);
+                return;
+            }
             Phase::PreparingABot { node, bot, .. } => {
                 out.push(Command::ReleasePreparedVoiceBot);
                 self.record(
@@ -5433,6 +5826,7 @@ impl CallExecutor {
             | Phase::Translating { timer, .. }
             | Phase::PickingUpACall { timer, .. }
             | Phase::PreparingABot { timer, .. }
+            | Phase::ChoosingABot { timer, .. }
             | Phase::SettingAnOverride { timer, .. }
             | Phase::ChangingCallHandling { timer, .. }
             | Phase::StartingTheRecording { timer, .. } => Some(*timer),

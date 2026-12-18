@@ -37862,6 +37862,7 @@ fn a_live_call(
         started_at: "2026-09-16T15:28:00Z".parse().expect("timestamp"),
         answered_at: None,
         translation: siphon_pbx_core::live_call_registry::TranslationState::Off,
+        bot: None,
     }
 }
 
@@ -38717,6 +38718,29 @@ async fn a_cluster_request_to_switch_translation_that_is_not_a_nodes_is_not_foun
         asked_without_languages(actor.await.expect("the actor")),
         vec![(true, "Mallory".to_owned())]
     );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_live_list_names_the_bot_that_took_each_call_and_none_for_a_call_no_bot_has() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let registry = Arc::clone(&office.state.live_call_registry);
+    let mut with_a_bot = a_live_call(&tenant, "siphon-pbx", "bot@example.invalid", &[]);
+    with_a_bot.bot = Some("0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b".to_owned());
+    let mut without = a_live_call(&tenant, "siphon-pbx", "plain@example.invalid", &[]);
+    without.started_at = "2026-09-16T15:29:00Z".parse().expect("timestamp");
+    let _with = an_actor_for(&registry, with_a_bot, None);
+    let _without = an_actor_for(&registry, without, None);
+    let listed = office.get("/api/v1/calls/live").await;
+    assert_eq!(
+        listed.body["calls"][0]["bot"], "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b",
+        "{}",
+        listed.body
+    );
+    // The control: a call no bot holds says so, rather than leaving the field out.
+    assert!(listed.body["calls"][1]["bot"].is_null(), "{}", listed.body);
     test.finish().await.expect("cleanup");
 }
 

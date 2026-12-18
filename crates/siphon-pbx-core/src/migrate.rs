@@ -1406,6 +1406,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 160,
         sql: include_str!("../migrations/0161_device_credentials.sql"),
     },
+    Migration {
+        version: 162,
+        name: "bot pools",
+        // **Expanding.** Two tables the release before it never reads; a voice block that names a pool is
+        // not one it can run, and a flow carrying one is refused by its validator.
+        compatible_from: 161,
+        sql: include_str!("../migrations/0162_bot_pools.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

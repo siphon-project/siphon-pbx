@@ -373,6 +373,45 @@
         }
       }
     },
+    "BotPool": {
+      "type": "object",
+      "description": "A pool of voice bots with a distribution rule. Two to ten members. The pool is identified by the set of bots it names, so blocks naming the same bots share their counts and a later block reuses the bot a Prepare block chose.",
+      "required": ["rule", "members"],
+      "additionalProperties": false,
+      "properties": {
+        "rule": {
+          "enum": ["percentage", "load"],
+          "description": "percentage: each member gets its weight's share of the day's calls, counted per organisation-local day; the member furthest below its share is chosen, ties to the one listed first. load: the member holding the fewest active calls."
+        },
+        "members": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 10,
+          "items": { "$ref": "#/$defs/PoolMember" }
+        }
+      }
+    },
+    "PoolMember": {
+      "type": "object",
+      "required": ["bot"],
+      "additionalProperties": false,
+      "properties": {
+        "bot": { "$ref": "#/$defs/Id", "description": "One of the organisation's voice bots (not the reserved operator bot)." },
+        "weight": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000,
+          "default": 1,
+          "description": "Its share under the percentage rule, relative to the other weights; they need not add up to 100."
+        },
+        "max_concurrent": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000,
+          "description": "At most this many calls at once on this bot, counted across every flow and node; at the maximum the member is skipped."
+        }
+      }
+    },
     "VoiceBot": {
       "type": "object",
       "description": "Hand the caller's audio to one of the organisation's voice bots and let them talk to it. The bot is a media peer: it hears the caller and speaks back, and reports when it is done. Output ports: completed, unavailable.",
@@ -383,6 +422,10 @@
         "bot": {
           "oneOf": [{ "$ref": "#/$defs/Id" }, { "type": "null" }],
           "description": "Which of the organisation's voice bots takes the call. Omitted or null resolves to the organisation's bot while it has exactly one, which is what keeps a version published before this field could be written working; with several bots it resolves to none and the call takes the unavailable port, so name one. The reserved value \"operator\" is the bot the deployment's operator provides, whatever bots the organisation has; it is refused at publish while the operator provides none."
+        },
+        "pool": {
+          "$ref": "#/$defs/BotPool",
+          "description": "Several bots and a rule for spreading the calls between them, in place of one named bot (the two are exclusive). Each call is handed to one member; a member at its maximum, or that does not connect, is skipped and the next tried, and when none is left the block takes unavailable."
         },
         "instructions": {
           "type": "string",
@@ -414,6 +457,10 @@
           "oneOf": [{ "$ref": "#/$defs/Id" }, { "type": "null" }],
           "description": "Which of the organisation's voice bots is prepared. Omitted or null resolves exactly as a voice bot block's does: to the organisation's bot while it has exactly one, otherwise to none and the call takes unavailable, so name one. The reserved value \"operator\" is the bot the deployment's operator provides, whatever bots the organisation has."
         },
+        "pool": {
+          "$ref": "#/$defs/BotPool",
+          "description": "Several bots and a rule for spreading the calls between them, in place of one named bot (the two are exclusive). Each call is handed to one member; a member at its maximum, or that does not connect, is skipped and the next tried, and when none is left the block takes unavailable."
+        },
         "max_wait_secs": {
           "type": "integer",
           "minimum": 1,
@@ -433,6 +480,10 @@
         "bot": {
           "oneOf": [{ "$ref": "#/$defs/Id" }, { "type": "null" }],
           "description": "Which of the organisation's voice bots takes the call. Omitted or null resolves to the organisation's bot while it has exactly one, which is what keeps a version published before this field could be written working; with several bots it resolves to none and the call takes the unavailable port, so name one. The reserved value \"operator\" is the bot the deployment's operator provides, whatever bots the organisation has; it is refused at publish while the operator provides none."
+        },
+        "pool": {
+          "$ref": "#/$defs/BotPool",
+          "description": "Several bots and a rule for spreading the calls between them, in place of one named bot (the two are exclusive). Each call is handed to one member; a member at its maximum, or that does not connect, is skipped and the next tried, and when none is left the block takes unavailable."
         },
         "instructions": {
           "type": "string",

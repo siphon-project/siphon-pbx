@@ -1346,6 +1346,11 @@ async fn serve(
                     config.base_url(),
                 )),
                 live_calls: Arc::clone(&live_call_registry),
+                // The counters a voice block's pool is chosen from, in the database so they hold across nodes.
+                pools: Arc::new(siphon_pbx_core::bot_pools::DatabaseBotPools::new(
+                    database.clone(),
+                    registration.node.clone(),
+                )),
             };
             let originator = siphon_pbx_control::originate::Originator::new(
                 services.clone(),

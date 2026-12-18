@@ -18,6 +18,7 @@ use siphon_pbx_core::ai::speech;
 use siphon_pbx_core::ai::transcript::{Segment, Speaker, Transcript};
 use siphon_pbx_core::api_tokens::{self, NewToken, Scope};
 use siphon_pbx_core::audit::{self, Actor, AuditScope, SecretAuthority};
+use siphon_pbx_core::bot_pools::{BotPools, DatabaseBotPools};
 use siphon_pbx_core::brand_apply;
 use siphon_pbx_core::branding;
 use siphon_pbx_core::call_recordings;
@@ -79,7 +80,9 @@ use siphon_pbx_core::{
     totp,
 };
 use siphon_pbx_flow::directory::{Directory, ExtensionState, ForwardTarget};
+use siphon_pbx_flow::distribution::Rule;
 use siphon_pbx_flow::executor::{Outcome, Step, TraceEntry};
+use siphon_pbx_flow::ids::VoiceBotId;
 use siphon_pbx_flow::ids::{
     ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, ScheduleId, ToggleId,
 };
@@ -88,6 +91,7 @@ use siphon_pbx_flow::model::{
     Announcement, Block, Edge, Flow, Inbound, Node, NumberRange, Override, Position, Reference,
     RingExtension, Voicemail, VoicemailTarget, port,
 };
+use siphon_pbx_flow::model::{BotPool, PoolMember};
 use siphon_pbx_flow::model::{CallHandlingChange, FlowDirection, ForwardKind, ForwardScope};
 use siphon_pbx_flow::numbers::NumberPlan;
 use siphon_pbx_flow::queue::{QueueMember, QueueSettings, QueueStrategy};
@@ -386,6 +390,7 @@ fn voice_flow(name: &str, number: &str, bot: Option<&str>) -> Flow {
                 label: None,
                 block: Block::VoiceBot(siphon_pbx_flow::model::VoiceBot {
                     bot: bot.map(siphon_pbx_flow::ids::VoiceBotId::from),
+                    pool: None,
                     instructions: "Answer questions about opening hours.".to_owned(),
                     max_secs: 120,
                     destinations: None,
@@ -1952,7 +1957,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
             125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141,
             142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158,
-            159, 160, 161,
+            159, 160, 161, 162,
         ]
     );
     drop(connection);
@@ -4026,7 +4031,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123,
                 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
                 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
-                156, 157, 158, 159, 160, 161,
+                156, 157, 158, 159, 160, 161, 162,
             ]
         );
     }
@@ -44330,7 +44335,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
             105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
             122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138,
             139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
-            156, 157, 158, 159, 160, 161,
+            156, 157, 158, 159, 160, 161, 162,
         ]
     );
     drop(connection);
@@ -44734,7 +44739,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
             106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
             123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
             140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
-            157, 158, 159, 160, 161
+            157, 158, 159, 160, 161, 162
         ]
     );
     assert_eq!(report.schema_version, latest_version());
@@ -44777,6 +44782,8 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
     expected.insert("queue_agent_claims".to_owned(), 0);
     expected.insert("whatsapp_numbers".to_owned(), 0);
     expected.insert("extension_device_credentials".to_owned(), 0);
+    expected.insert("pool_member_taken".to_owned(), 0);
+    expected.insert("pool_member_places".to_owned(), 0);
     assert_eq!(row_counts(&*connection, "siphon_pbx").await, expected);
     let partitions: i64 = connection
         .query_one(
@@ -53341,6 +53348,15 @@ async fn the_device_credentials_migration_is_expanding() {
     assert_eq!(migration.compatible_from, 160, "0161 is expanding");
 }
 
+#[tokio::test]
+async fn the_bot_pools_migration_is_expanding() {
+    let migration = MIGRATIONS
+        .iter()
+        .find(|migration| migration.version == 162)
+        .expect("migration 162");
+    assert_eq!(migration.compatible_from, 161, "0162 is expanding");
+}
+
 /// Two devices and the main credential all answer siphon-sip's own query by their own usernames, each with the
 /// digests made for that username and the extension number as the identity. The control is the main credential
 /// beside them, untouched, and the unknown username that returns nothing.
@@ -54438,5 +54454,387 @@ async fn a_binding_keeps_the_digest_username_that_registered_it() {
         .await
         .expect("list");
     assert_eq!(listed[0].contacts[0].auth_username.as_deref(), Some("201"));
+    test.finish().await.expect("cleanup");
+}
+
+// ── a voice block's pool of bots ────────────────────────────────────────────────────────────────────
+
+fn pool_of(rule: Rule, members: &[(&str, u32, Option<u32>)]) -> BotPool {
+    BotPool {
+        rule,
+        members: members
+            .iter()
+            .map(|(bot, weight, max_concurrent)| PoolMember {
+                bot: VoiceBotId::from(*bot),
+                weight: *weight,
+                max_concurrent: *max_concurrent,
+            })
+            .collect(),
+    }
+}
+
+fn pools_of(test: &TestDatabase, node: &str) -> DatabaseBotPools {
+    DatabaseBotPools::new(
+        test.database.clone(),
+        instances::NodeId::parse(node).expect("node id"),
+    )
+}
+
+fn when(text: &str) -> jiff::Timestamp {
+    text.parse().expect("a timestamp")
+}
+
+/// What a pool's members took, by day: `(member, day, taken)` in order.
+async fn taken_rows(test: &TestDatabase) -> Vec<(String, String, i64)> {
+    let connection = test.database.get().await.expect("connection");
+    connection
+        .query(
+            "SELECT member, local_day::text, taken FROM pool_member_taken ORDER BY local_day, member",
+            &[],
+        )
+        .await
+        .expect("rows")
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect()
+}
+
+async fn places_held(test: &TestDatabase) -> i64 {
+    let connection = test.database.get().await.expect("connection");
+    connection
+        .query_one("SELECT count(*) FROM pool_member_places", &[])
+        .await
+        .expect("count")
+        .get(0)
+}
+
+#[tokio::test]
+async fn ten_calls_at_seventy_thirty_end_seven_and_three_and_each_is_counted_when_its_bot_takes_it()
+{
+    let (test, tenant, _) = set_up().await;
+    let _live = node(&test.database, "pbx-node-a").await;
+    let pools = pools_of(&test, "pbx-node-a");
+    let pool = pool_of(Rule::Percentage, &[("alpha", 70, None), ("beta", 30, None)]);
+    let at = when("2026-03-02T10:00:00Z");
+    for call in 0..10 {
+        let place = pools
+            .choose(&tenant, &pool, &[], at)
+            .await
+            .expect("choose")
+            .unwrap_or_else(|| panic!("call {call} finds a bot"));
+        // Chosen is not taken: nothing is counted until the bot's session connects.
+        let before = taken_rows(&test).await.iter().map(|row| row.2).sum::<i64>();
+        assert_eq!(before, call, "call {call}: a choice alone counts nothing");
+        pools.take(&tenant, &place, at).await.expect("take");
+        // Said twice, counted once.
+        pools.take(&tenant, &place, at).await.expect("take again");
+        pools.release(&tenant, &place).await.expect("release");
+    }
+    assert_eq!(
+        taken_rows(&test).await,
+        vec![
+            ("bot:alpha".to_owned(), "2026-03-02".to_owned(), 7),
+            ("bot:beta".to_owned(), "2026-03-02".to_owned(), 3),
+        ]
+    );
+    assert_eq!(places_held(&test).await, 0, "every place was let go of");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_place_chosen_and_not_yet_taken_steers_the_next_call_to_the_other_bot() {
+    let (test, tenant, _) = set_up().await;
+    let _live = node(&test.database, "pbx-node-a").await;
+    let pools = pools_of(&test, "pbx-node-a");
+    let pool = pool_of(Rule::Percentage, &[("alpha", 50, None), ("beta", 50, None)]);
+    let at = when("2026-03-02T10:00:00Z");
+    let first = pools.choose(&tenant, &pool, &[], at).await.expect("choose");
+    let second = pools.choose(&tenant, &pool, &[], at).await.expect("choose");
+    assert_eq!(
+        first.map(|place| place.bot),
+        Some(VoiceBotId::from("alpha"))
+    );
+    assert_eq!(
+        second.map(|place| place.bot),
+        Some(VoiceBotId::from("beta")),
+        "the second call does not see the first one's bot as untouched"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_bot_at_its_maximum_is_skipped_on_every_node_and_comes_back_when_a_place_is_let_go_of() {
+    let (test, tenant, _) = set_up().await;
+    let _a = node(&test.database, "pbx-node-a").await;
+    let _b = node(&test.database, "pbx-node-b").await;
+    let on_a = pools_of(&test, "pbx-node-a");
+    let on_b = pools_of(&test, "pbx-node-b");
+    let pool = pool_of(
+        Rule::Percentage,
+        &[("alpha", 90, Some(1)), ("beta", 10, None)],
+    );
+    let at = when("2026-03-02T10:00:00Z");
+    let held = on_a
+        .choose(&tenant, &pool, &[], at)
+        .await
+        .expect("choose")
+        .expect("a bot");
+    assert_eq!(held.bot, VoiceBotId::from("alpha"));
+    // The other node sees alpha's place and does not offer it a second call.
+    let skipped = on_b
+        .choose(&tenant, &pool, &[], at)
+        .await
+        .expect("choose")
+        .expect("a bot");
+    assert_eq!(
+        skipped.bot,
+        VoiceBotId::from("beta"),
+        "alpha is at its maximum"
+    );
+    // The positive control: once the place is let go of, alpha is the furthest below its share again.
+    on_a.release(&tenant, &held).await.expect("release");
+    on_b.release(&tenant, &skipped).await.expect("release");
+    let again = on_b
+        .choose(&tenant, &pool, &[], at)
+        .await
+        .expect("choose")
+        .expect("a bot");
+    assert_eq!(again.bot, VoiceBotId::from("alpha"));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn every_bot_full_or_excluded_leaves_nothing_to_choose() {
+    let (test, tenant, _) = set_up().await;
+    let _a = node(&test.database, "pbx-node-a").await;
+    let pools = pools_of(&test, "pbx-node-a");
+    let pool = pool_of(Rule::Load, &[("alpha", 1, Some(1)), ("beta", 1, Some(1))]);
+    let at = when("2026-03-02T10:00:00Z");
+    let one = pools.choose(&tenant, &pool, &[], at).await.expect("choose");
+    let two = pools.choose(&tenant, &pool, &[], at).await.expect("choose");
+    assert!(
+        one.is_some() && two.is_some(),
+        "the control: two places exist"
+    );
+    assert_eq!(
+        pools.choose(&tenant, &pool, &[], at).await.expect("choose"),
+        None,
+        "both are at their maximum"
+    );
+    let roomy = pool_of(Rule::Load, &[("gamma", 1, None), ("delta", 1, None)]);
+    let excluded = [VoiceBotId::from("gamma"), VoiceBotId::from("delta")];
+    assert_eq!(
+        pools
+            .choose(&tenant, &roomy, &excluded, at)
+            .await
+            .expect("choose"),
+        None,
+        "every bot has already been tried"
+    );
+    assert!(
+        pools
+            .choose(&tenant, &roomy, &[], at)
+            .await
+            .expect("choose")
+            .is_some(),
+        "the control: the same pool with nothing excluded has a bot"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn load_picks_the_bot_holding_the_fewest_calls_across_nodes() {
+    let (test, tenant, _) = set_up().await;
+    let _a = node(&test.database, "pbx-node-a").await;
+    let _b = node(&test.database, "pbx-node-b").await;
+    let on_a = pools_of(&test, "pbx-node-a");
+    let on_b = pools_of(&test, "pbx-node-b");
+    let pool = pool_of(Rule::Load, &[("alpha", 1, None), ("beta", 1, None)]);
+    let at = when("2026-03-02T10:00:00Z");
+    let first = on_a
+        .choose(&tenant, &pool, &[], at)
+        .await
+        .expect("choose")
+        .expect("a bot");
+    let second = on_b
+        .choose(&tenant, &pool, &[], at)
+        .await
+        .expect("choose")
+        .expect("a bot");
+    let third = on_a
+        .choose(&tenant, &pool, &[], at)
+        .await
+        .expect("choose")
+        .expect("a bot");
+    assert_eq!(
+        [first.bot, second.bot, third.bot],
+        [
+            VoiceBotId::from("alpha"),
+            VoiceBotId::from("beta"),
+            VoiceBotId::from("alpha")
+        ],
+        "each call goes to whichever holds fewer, whichever node the others are on"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_places_of_a_node_that_is_gone_stop_counting_and_are_swept() {
+    let (test, tenant, _) = set_up().await;
+    let _a = node(&test.database, "pbx-node-a").await;
+    let _b = node(&test.database, "pbx-node-b").await;
+    let on_a = pools_of(&test, "pbx-node-a");
+    let on_b = pools_of(&test, "pbx-node-b");
+    let pool = pool_of(
+        Rule::Percentage,
+        &[("alpha", 90, Some(1)), ("beta", 10, None)],
+    );
+    let at = when("2026-03-02T10:00:00Z");
+    on_a.choose(&tenant, &pool, &[], at)
+        .await
+        .expect("choose")
+        .expect("a bot");
+    let while_alive = on_b
+        .choose(&tenant, &pool, &[], at)
+        .await
+        .expect("choose")
+        .expect("a bot");
+    assert_eq!(
+        while_alive.bot,
+        VoiceBotId::from("beta"),
+        "the control: while node a is a member its place holds alpha at its maximum"
+    );
+    on_b.release(&tenant, &while_alive).await.expect("release");
+    // Node a stops beating.
+    let connection = test.database.get().await.expect("connection");
+    connection
+        .execute(
+            "UPDATE instances SET last_seen = now() - interval '5 minutes' WHERE node_id = 'pbx-node-a'",
+            &[],
+        )
+        .await
+        .expect("age the node");
+    drop(connection);
+    let after = on_b
+        .choose(&tenant, &pool, &[], at)
+        .await
+        .expect("choose")
+        .expect("a bot");
+    assert_eq!(
+        after.bot,
+        VoiceBotId::from("alpha"),
+        "its place no longer counts"
+    );
+    assert_eq!(
+        places_held(&test).await,
+        1,
+        "and the dead node's row was swept, leaving only this one"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_new_day_in_the_organisations_time_zone_restarts_the_shares_without_a_job() {
+    let (test, tenant, _) = set_up().await;
+    let _a = node(&test.database, "pbx-node-a").await;
+    let connection = test.database.get().await.expect("connection");
+    connection
+        .execute(
+            "UPDATE tenants SET time_zone = 'Europe/Amsterdam' WHERE id = $1::text::uuid",
+            &[&tenant.as_str()],
+        )
+        .await
+        .expect("zone");
+    drop(connection);
+    let pools = pools_of(&test, "pbx-node-a");
+    let pool = pool_of(Rule::Percentage, &[("alpha", 70, None), ("beta", 30, None)]);
+    // 23:30 local and then 00:30 local, an hour apart, either side of midnight in Amsterdam (UTC+1).
+    let late = when("2026-03-02T22:30:00Z");
+    let early = when("2026-03-02T23:30:00Z");
+    for at in [late, late, early] {
+        let place = pools
+            .choose(&tenant, &pool, &[], at)
+            .await
+            .expect("choose")
+            .expect("a bot");
+        pools.take(&tenant, &place, at).await.expect("take");
+        pools.release(&tenant, &place).await.expect("release");
+    }
+    assert_eq!(
+        taken_rows(&test).await,
+        vec![
+            ("bot:alpha".to_owned(), "2026-03-02".to_owned(), 1),
+            ("bot:beta".to_owned(), "2026-03-02".to_owned(), 1),
+            ("bot:alpha".to_owned(), "2026-03-03".to_owned(), 1),
+        ],
+        "the third call is the first of the new local day and goes to the first bot, as the shares restart"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn old_days_are_pruned_as_the_pool_is_used_and_recent_ones_are_kept() {
+    let (test, tenant, _) = set_up().await;
+    let _a = node(&test.database, "pbx-node-a").await;
+    let pools = pools_of(&test, "pbx-node-a");
+    let pool = pool_of(Rule::Percentage, &[("alpha", 1, None), ("beta", 1, None)]);
+    for day in ["2026-03-01", "2026-03-08"] {
+        let at = when(&format!("{day}T12:00:00Z"));
+        let place = pools
+            .choose(&tenant, &pool, &[], at)
+            .await
+            .expect("choose")
+            .expect("a bot");
+        pools.take(&tenant, &place, at).await.expect("take");
+        pools.release(&tenant, &place).await.expect("release");
+    }
+    assert_eq!(
+        taken_rows(&test).await.len(),
+        2,
+        "the control: both days are held"
+    );
+    // Ten days on, the first is older than the week kept and the second is not.
+    let at = when("2026-03-12T12:00:00Z");
+    let place = pools
+        .choose(&tenant, &pool, &[], at)
+        .await
+        .expect("choose")
+        .expect("a bot");
+    pools.release(&tenant, &place).await.expect("release");
+    let days: Vec<String> = taken_rows(&test)
+        .await
+        .into_iter()
+        .map(|row| row.1)
+        .collect();
+    assert_eq!(days, vec!["2026-03-08".to_owned()]);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_place_let_go_of_before_the_bot_took_the_call_adds_nothing_to_the_day() {
+    let (test, tenant, _) = set_up().await;
+    let _a = node(&test.database, "pbx-node-a").await;
+    let pools = pools_of(&test, "pbx-node-a");
+    let pool = pool_of(Rule::Percentage, &[("alpha", 1, None), ("beta", 1, None)]);
+    let at = when("2026-03-02T10:00:00Z");
+    let place = pools
+        .choose(&tenant, &pool, &[], at)
+        .await
+        .expect("choose")
+        .expect("a bot");
+    // The bot never connected: the call lets go of the place.
+    pools.release(&tenant, &place).await.expect("release");
+    // A late take of the place that is gone counts nothing.
+    pools.take(&tenant, &place, at).await.expect("take");
+    assert_eq!(taken_rows(&test).await, Vec::new());
+    assert_eq!(places_held(&test).await, 0);
+    // The control: a place that is taken does count.
+    let kept = pools
+        .choose(&tenant, &pool, &[], at)
+        .await
+        .expect("choose")
+        .expect("a bot");
+    pools.take(&tenant, &kept, at).await.expect("take");
+    assert_eq!(taken_rows(&test).await.len(), 1);
     test.finish().await.expect("cleanup");
 }

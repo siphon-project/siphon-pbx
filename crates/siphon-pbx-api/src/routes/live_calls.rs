@@ -67,6 +67,9 @@ pub struct LiveCallView {
     pub answered_at: Option<jiff::Timestamp>,
     /// `off`, `on`, or `ending` while the media engine has not yet said a switched-off split is over.
     pub translation: TranslationState,
+    /// The voice bot holding the call's audio now, by its id: which bot of a pool took the call. `null` while
+    /// no bot has it.
+    pub bot: Option<String>,
 }
 
 impl From<LiveCall> for LiveCallView {
@@ -91,6 +94,7 @@ impl From<LiveCall> for LiveCallView {
             started_at,
             answered_at,
             translation,
+            bot,
         } = call;
         Self {
             id,
@@ -109,6 +113,7 @@ impl From<LiveCall> for LiveCallView {
             started_at,
             answered_at,
             translation,
+            bot,
         }
     }
 }

@@ -647,6 +647,7 @@ mod tests {
     fn voice_bot(bot: Option<&str>, instructions: &str) -> Block {
         Block::VoiceBot(VoiceBot {
             bot: bot.map(VoiceBotId::from),
+            pool: None,
             instructions: instructions.to_owned(),
             max_secs: 600,
             destinations: None,
@@ -665,6 +666,7 @@ mod tests {
                     "prepare",
                     Block::PrepareVoiceBot(PrepareVoiceBot {
                         bot: None,
+                        pool: None,
                         max_wait_secs: 10,
                     }),
                 ),
@@ -948,6 +950,7 @@ mod tests {
                 "narrow",
                 Block::VoiceBot(VoiceBot {
                     bot: None,
+                    pool: None,
                     instructions: "Hello".to_owned(),
                     max_secs: 600,
                     destinations: Some(vec![TransferDestinationName::from("Sales")]),
@@ -980,6 +983,7 @@ mod tests {
         let mut flow = recorded_bot_flow();
         flow.nodes[1].block = Block::PrepareVoiceBot(PrepareVoiceBot {
             bot: Some(VoiceBotId::from("some-bot")),
+            pool: None,
             max_wait_secs: 10,
         });
         flow.nodes[4].block = voice_bot(Some("some-bot"), "Hello");
@@ -987,6 +991,7 @@ mod tests {
             "menu",
             Block::VoiceMenu(VoiceMenu {
                 bot: Some(VoiceBotId::from("some-bot")),
+                pool: None,
                 instructions: "Ask".to_owned(),
                 options: vec![SpokenOption {
                     port: PortId::from("sales"),
@@ -1015,6 +1020,7 @@ mod tests {
         }
         flow.nodes[1].block = Block::PrepareVoiceBot(PrepareVoiceBot {
             bot: None,
+            pool: None,
             max_wait_secs: 10,
         });
         flow.nodes[4].block = voice_bot(None, "Hello");
@@ -1035,6 +1041,7 @@ mod tests {
             "menu",
             Block::VoiceMenu(VoiceMenu {
                 bot: None,
+                pool: None,
                 instructions: format!("Ask what {SOURCE} customers need"),
                 options: vec![SpokenOption {
                     port: PortId::from("sales"),

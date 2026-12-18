@@ -3756,6 +3756,7 @@ fn announce_record_bot(bot_secs: u16) -> Flow {
                 "bot",
                 Block::VoiceBot(VoiceBot {
                     bot: Some(siphon_pbx_flow::ids::VoiceBotId::from(BOT)),
+                    pool: None,
                     instructions: "Confirm the delivery window.".to_owned(),
                     max_secs: bot_secs,
                     destinations: None,

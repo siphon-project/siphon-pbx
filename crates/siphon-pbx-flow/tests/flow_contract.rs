@@ -69,6 +69,18 @@ fn samples() -> Vec<Value> {
         json!({ "type": "prepare_voice_bot", "bot": "operator", "max_wait_secs": 10 }),
         // No `bot` and no wait: both fall back, the bot to the organisation's only one and the wait to ten.
         json!({ "type": "prepare_voice_bot" }),
+        // A pool in place of a bot, on each of the three blocks that can name one.
+        json!({ "type": "voice_bot", "instructions": "Answer.", "max_secs": 120,
+                "pool": { "rule": "percentage", "members": [
+                    { "bot": "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b", "weight": 70, "max_concurrent": 5 },
+                    { "bot": "4d6e1f0a-3b5c-4a7d-8e9f-0a1b2c3d4e5f" } ] } }),
+        json!({ "type": "prepare_voice_bot", "max_wait_secs": 10,
+                "pool": { "rule": "load", "members": [
+                    { "bot": "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b" }, { "bot": "4d6e1f0a-3b5c-4a7d-8e9f-0a1b2c3d4e5f" } ] } }),
+        json!({ "type": "voice_menu", "instructions": "Ask.", "max_secs": 60,
+                "options": [ { "port": "sales", "description": "" } ],
+                "pool": { "rule": "load", "members": [
+                    { "bot": "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b" }, { "bot": "4d6e1f0a-3b5c-4a7d-8e9f-0a1b2c3d4e5f" } ] } }),
         json!({ "type": "voice_menu", "instructions": "Ask what the caller is calling about.",
                 "max_secs": 60, "destinations": [],
                 "options": [ { "port": "sales", "description": "buying something new" },
@@ -144,6 +156,7 @@ const KEYWORDS: &[&str] = &[
     "minLength",
     "maxLength",
     "minItems",
+    "maxItems",
     "pattern",
     "oneOf",
 ];
@@ -287,6 +300,11 @@ fn check(root: &Value, schema: &Value, value: &Value, at: &str) -> Result<(), St
                 && (items.len() as u64) < minimum
             {
                 return Err(format!("{at}: fewer than {minimum} items"));
+            }
+            if let Some(maximum) = schema.get("maxItems").and_then(Value::as_u64)
+                && (items.len() as u64) > maximum
+            {
+                return Err(format!("{at}: more than {maximum} items"));
             }
             if let Some(item) = schema.get("items") {
                 for (index, element) in items.iter().enumerate() {

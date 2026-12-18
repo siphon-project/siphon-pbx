@@ -15,6 +15,8 @@ pub mod cluster;
 pub mod consult;
 pub mod control;
 pub mod diversion;
+#[cfg(test)]
+mod fake_pools;
 pub mod history;
 pub mod ims;
 pub mod incoming;

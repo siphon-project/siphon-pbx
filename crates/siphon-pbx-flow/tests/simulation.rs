@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use jiff::Timestamp;
 use siphon_pbx_flow::directory::{ForwardTarget, Forwarding, MailboxSettings, StaticDirectory};
+use siphon_pbx_flow::distribution::Ledger;
 use siphon_pbx_flow::executor::{
     BotReport, CALL_HANDLING_MS, CONSULT_MS, CallExecutor, CallInfo, Command, ConsultRecord,
     ConsultTarget, DivertTo, Event, HangupCause, LoadedFlow, MAX_FLOW_HANDOFFS, MAX_FORWARD_HOPS,
@@ -49,7 +50,7 @@ use siphon_pbx_flow::sim::{
 };
 use siphon_pbx_flow::sim::{
     BEEP_MS, BotAnswer, ConsultAnswer, KeyPress, OutsideAnswer, Phone, PhoneState, ReferAnswer,
-    Scenario, ScenarioFlow, Simulation, simulate,
+    Scenario, ScenarioFlow, Simulation, simulate, simulate_with_ledger,
 };
 use siphon_pbx_flow::validate::{
     IssueCode, MAX_RECORDING_SECS, MAX_VOICE_SECS, Severity, validate, validate_as,
@@ -370,6 +371,8 @@ fn scenario(start: &str) -> Scenario {
         flows: BTreeMap::new(),
         max_call_ms: 3_600_000,
         answered_on_arrival: false,
+        unreachable_bots: std::collections::BTreeSet::new(),
+        time_zone: None,
     }
 }
 
@@ -5067,6 +5070,7 @@ fn spoken_menu(options: &[&str], max_secs: u16) -> Block {
 fn spoken_menu_of(bot: &str, options: &[&str], max_secs: u16) -> Block {
     Block::VoiceMenu(VoiceMenu {
         bot: Some(VoiceBotId::from(bot)),
+        pool: None,
         instructions: "Ask what the caller is calling about.".to_owned(),
         options: options
             .iter()
@@ -5739,6 +5743,7 @@ fn voice_bot(max_secs: u16) -> Block {
 fn voice_bot_of(bot: Option<&str>, max_secs: u16) -> Block {
     Block::VoiceBot(VoiceBot {
         bot: bot.map(VoiceBotId::from),
+        pool: None,
         instructions: "Answer questions about opening hours.".to_owned(),
         max_secs,
         destinations: None,
@@ -6047,6 +6052,7 @@ fn every_port_of_a_block_served_by_the_operators_bot_is_reachable() {
         "ask",
         Block::VoiceMenu(VoiceMenu {
             bot: None,
+            pool: None,
             instructions: "Ask what the caller wants.".to_owned(),
             options: vec![SpokenOption {
                 port: PortId::from("sales"),
@@ -6748,6 +6754,7 @@ fn a_voice_block_needs_instructions_options_and_a_sane_deadline() {
 
     let no_instructions = Block::VoiceMenu(VoiceMenu {
         bot: Some(VoiceBotId::from(ASSISTANT)),
+        pool: None,
         instructions: "   ".to_owned(),
         options: vec![SpokenOption {
             port: PortId::from("sales"),
@@ -6764,6 +6771,7 @@ fn a_voice_block_needs_instructions_options_and_a_sane_deadline() {
 
     let no_options = Block::VoiceMenu(VoiceMenu {
         bot: Some(VoiceBotId::from(ASSISTANT)),
+        pool: None,
         instructions: "Ask.".to_owned(),
         options: Vec::new(),
         max_secs: 60,
@@ -6778,6 +6786,7 @@ fn a_voice_block_needs_instructions_options_and_a_sane_deadline() {
     for max_secs in [0, MAX_VOICE_SECS + 1] {
         let out_of_range = Block::VoiceBot(VoiceBot {
             bot: Some(VoiceBotId::from(ASSISTANT)),
+            pool: None,
             instructions: "Answer.".to_owned(),
             max_secs,
             destinations: None,
@@ -6792,6 +6801,7 @@ fn a_voice_block_needs_instructions_options_and_a_sane_deadline() {
     // The control: the same block inside the range raises neither.
     let fine = Block::VoiceBot(VoiceBot {
         bot: Some(VoiceBotId::from(ASSISTANT)),
+        pool: None,
         instructions: "Answer.".to_owned(),
         max_secs: MAX_VOICE_SECS,
         destinations: None,
@@ -7085,6 +7095,7 @@ fn voice_bot_narrowed_to(destinations: Option<&[&str]>) -> Arc<Flow> {
         "bot",
         Block::VoiceBot(VoiceBot {
             bot: Some(VoiceBotId::from(ASSISTANT)),
+            pool: None,
             instructions: "Answer questions about opening hours.".to_owned(),
             max_secs: 300,
             destinations: destinations.map(|names| {
@@ -8608,6 +8619,7 @@ fn a_voice_blocks_maximum_conversation_is_one_second_to_four_hours_and_older_flo
     let block = |max_secs| {
         Block::VoiceBot(VoiceBot {
             bot: Some(VoiceBotId::from(ASSISTANT)),
+            pool: None,
             instructions: "Answer.".to_owned(),
             max_secs,
             destinations: None,
@@ -8715,6 +8727,7 @@ fn a_voice_block_that_finds_no_bot_to_hand_the_call_to_keeps_no_visit() {
 fn prepare_block(bot: Option<&str>, max_wait_secs: u16) -> Block {
     Block::PrepareVoiceBot(PrepareVoiceBot {
         bot: bot.map(VoiceBotId::from),
+        pool: None,
         max_wait_secs,
     })
 }
@@ -12583,4 +12596,577 @@ fn a_spoken_menu_option_may_not_be_called_queue_failover() {
     build.wire("in", port::NEXT, "ask");
     let validation = validate(&build.finish_as_stored(), &directory());
     assert_eq!(validation.with_code(IssueCode::DuplicatePort).count(), 0);
+}
+
+// ── a voice block's pool of bots ────────────────────────────────────────────────────────────────────
+
+const ALPHA: &str = "alpha";
+const BETA: &str = "beta";
+
+fn pool_directory() -> StaticDirectory {
+    directory_with_bots(&[ALPHA, BETA])
+}
+
+/// A pool block of `kind` (`voice_bot` or `prepare_voice_bot`), over `members` as `(bot, weight, max)`.
+fn pool_block(kind: &str, rule: &str, members: &[(&str, u32, Option<u32>)]) -> Block {
+    let members: Vec<serde_json::Value> = members
+        .iter()
+        .map(|(bot, weight, max)| match max {
+            Some(max) => serde_json::json!({ "bot": bot, "weight": weight, "max_concurrent": max }),
+            None => serde_json::json!({ "bot": bot, "weight": weight }),
+        })
+        .collect();
+    let pool = serde_json::json!({ "rule": rule, "members": members });
+    let block = match kind {
+        "prepare_voice_bot" => {
+            serde_json::json!({ "type": kind, "pool": pool, "max_wait_secs": 10 })
+        }
+        _ => serde_json::json!({
+            "type": kind, "pool": pool, "instructions": "Answer the phone.", "max_secs": 300
+        }),
+    };
+    serde_json::from_value(block).expect("a pool block")
+}
+
+/// A flow whose only step is a voice bot block over a pool.
+fn pool_flow(rule: &str, members: &[(&str, u32, Option<u32>)]) -> Arc<Flow> {
+    let mut build = Build::new();
+    build.node("bot", pool_block("voice_bot", rule, members));
+    build.wire("in", port::NEXT, "bot");
+    build.finish_as_stored()
+}
+
+fn a_bot_that_finishes(start: &str) -> Scenario {
+    let mut scenario = scenario(start);
+    scenario.bot = Some(BotAnswer::Finishes { after_ms: 1_000 });
+    scenario
+}
+
+/// The bots a call was handed to, in order.
+fn bots_visited(simulation: &Simulation) -> Vec<String> {
+    simulation
+        .voice_bots
+        .iter()
+        .map(|visit| visit.bot.as_str().to_owned())
+        .collect()
+}
+
+fn pool_commands(simulation: &Simulation) -> usize {
+    commands_of(simulation)
+        .into_iter()
+        .filter(|command| matches!(command, Command::ChoosePoolBot { .. }))
+        .count()
+}
+
+fn run_over(flow: &Arc<Flow>, scenario: &Scenario, ledger: &mut Ledger) -> Simulation {
+    simulate_with_ledger(Arc::clone(flow), &pool_directory(), scenario, ledger).expect("simulation")
+}
+
+#[test]
+fn ten_calls_at_seventy_thirty_end_seven_and_three_in_a_fixed_order() {
+    let flow = pool_flow("percentage", &[(ALPHA, 70, None), (BETA, 30, None)]);
+    let scenario = a_bot_that_finishes(WEDNESDAY_1728);
+    let mut ledger = Ledger::new();
+    let mut order = Vec::new();
+    for _ in 0..10 {
+        let simulation = run_over(&flow, &scenario, &mut ledger);
+        assert_eq!(ended_at_node(&simulation), "end:bot:completed");
+        order.extend(bots_visited(&simulation));
+    }
+    assert_eq!(order.iter().filter(|bot| *bot == ALPHA).count(), 7);
+    assert_eq!(order.iter().filter(|bot| *bot == BETA).count(), 3);
+    assert_eq!(
+        order.join("").replace("alpha", "a").replace("beta", "b"),
+        "abaabaabaa"
+    );
+    assert_eq!(ledger.occupied(), 0, "every call gave its place back");
+}
+
+#[test]
+fn weights_that_do_not_add_up_to_a_hundred_split_in_their_ratio() {
+    let flow = pool_flow("percentage", &[(ALPHA, 1, None), (BETA, 3, None)]);
+    let scenario = a_bot_that_finishes(WEDNESDAY_1728);
+    let mut ledger = Ledger::new();
+    let mut taken = (0, 0);
+    for _ in 0..8 {
+        match bots_visited(&run_over(&flow, &scenario, &mut ledger))[0].as_str() {
+            ALPHA => taken.0 += 1,
+            _ => taken.1 += 1,
+        }
+    }
+    assert_eq!(taken, (2, 6));
+}
+
+#[test]
+fn a_bot_at_its_maximum_is_skipped_and_is_chosen_again_once_it_has_room() {
+    let flow = pool_flow("percentage", &[(ALPHA, 90, Some(2)), (BETA, 10, None)]);
+    let scenario = a_bot_that_finishes(WEDNESDAY_1728);
+    let mut full = Ledger::new();
+    full.set_active(ALPHA, 2);
+    let simulation = run_over(&flow, &scenario, &mut full);
+    assert_eq!(bots_visited(&simulation), vec![BETA.to_owned()]);
+    // The positive control: the same flow with a place free goes to the bot it favours.
+    let mut roomy = Ledger::new();
+    roomy.set_active(ALPHA, 1);
+    let simulation = run_over(&flow, &scenario, &mut roomy);
+    assert_eq!(bots_visited(&simulation), vec![ALPHA.to_owned()]);
+}
+
+#[test]
+fn a_bot_that_does_not_connect_is_skipped_and_the_next_is_tried() {
+    let flow = pool_flow("percentage", &[(ALPHA, 70, None), (BETA, 30, None)]);
+    let mut scenario = a_bot_that_finishes(WEDNESDAY_1728);
+    scenario.unreachable_bots.insert(VoiceBotId::from(ALPHA));
+    let mut ledger = Ledger::new();
+    let simulation = run_over(&flow, &scenario, &mut ledger);
+    assert_eq!(ended_at_node(&simulation), "end:bot:completed");
+    assert_eq!(
+        bots_visited(&simulation),
+        vec![ALPHA.to_owned(), BETA.to_owned()]
+    );
+    assert!(
+        matches!(
+            &simulation.voice_bots[0].report,
+            Some(BotReport::Failed { .. })
+        ),
+        "the bot that did not connect is on record as failed: {:?}",
+        simulation.voice_bots
+    );
+    assert_eq!(
+        pool_commands(&simulation),
+        2,
+        "chosen twice, the second time without the first"
+    );
+    // Only the bot that took the call is counted, and nothing is still held.
+    assert_eq!(ledger.occupied(), 0);
+    let day = siphon_pbx_flow::distribution::Day::of(scenario.start, "UTC");
+    let identity = match &simulation.commands[0].command {
+        Command::ChoosePoolBot { pool, .. } => pool.identity(),
+        other => panic!("expected the choice first, got {other:?}"),
+    };
+    assert_eq!(ledger.standing(&identity, ALPHA, &day).taken, 0);
+    assert_eq!(ledger.standing(&identity, BETA, &day).taken, 1);
+    // The control: reachable, the first bot takes it and there is no second choice.
+    let reachable = run_over(
+        &flow,
+        &a_bot_that_finishes(WEDNESDAY_1728),
+        &mut Ledger::new(),
+    );
+    assert_eq!(bots_visited(&reachable), vec![ALPHA.to_owned()]);
+    assert_eq!(pool_commands(&reachable), 1);
+}
+
+#[test]
+fn every_bot_failing_to_connect_takes_the_unavailable_port() {
+    let flow = pool_flow("load", &[(ALPHA, 1, None), (BETA, 1, None)]);
+    let mut scenario = a_bot_that_finishes(WEDNESDAY_1728);
+    scenario.unreachable_bots.insert(VoiceBotId::from(ALPHA));
+    scenario.unreachable_bots.insert(VoiceBotId::from(BETA));
+    let mut ledger = Ledger::new();
+    let simulation = run_over(&flow, &scenario, &mut ledger);
+    assert_eq!(ended_at_node(&simulation), "end:bot:unavailable");
+    assert_eq!(
+        bots_visited(&simulation).len(),
+        2,
+        "each bot was tried once"
+    );
+    assert_eq!(ledger.occupied(), 0);
+}
+
+#[test]
+fn every_bot_at_its_maximum_takes_the_unavailable_port_without_handing_the_call_to_anyone() {
+    let flow = pool_flow("percentage", &[(ALPHA, 1, Some(1)), (BETA, 1, Some(1))]);
+    let scenario = a_bot_that_finishes(WEDNESDAY_1728);
+    let mut full = Ledger::new();
+    full.set_active(ALPHA, 1);
+    full.set_active(BETA, 1);
+    let simulation = run_over(&flow, &scenario, &mut full);
+    assert_eq!(ended_at_node(&simulation), "end:bot:unavailable");
+    assert!(voice_bots_started(&simulation).is_empty());
+    // The control: with a place free the same call is served.
+    let mut one_free = Ledger::new();
+    one_free.set_active(ALPHA, 1);
+    let simulation = run_over(&flow, &scenario, &mut one_free);
+    assert_eq!(ended_at_node(&simulation), "end:bot:completed");
+}
+
+#[test]
+fn load_picks_the_bot_with_the_fewest_active_calls() {
+    let flow = pool_flow("load", &[(ALPHA, 1, None), (BETA, 1, None)]);
+    let scenario = a_bot_that_finishes(WEDNESDAY_1728);
+    let mut busy_alpha = Ledger::new();
+    busy_alpha.set_active(ALPHA, 3);
+    busy_alpha.set_active(BETA, 1);
+    assert_eq!(
+        bots_visited(&run_over(&flow, &scenario, &mut busy_alpha)),
+        vec![BETA.to_owned()]
+    );
+    // The control: swap the load and the choice swaps with it.
+    let mut busy_beta = Ledger::new();
+    busy_beta.set_active(ALPHA, 1);
+    busy_beta.set_active(BETA, 3);
+    assert_eq!(
+        bots_visited(&run_over(&flow, &scenario, &mut busy_beta)),
+        vec![ALPHA.to_owned()]
+    );
+}
+
+#[test]
+fn a_new_local_day_restarts_the_shares() {
+    let flow = pool_flow("percentage", &[(ALPHA, 50, None), (BETA, 50, None)]);
+    let mut ledger = Ledger::new();
+    let monday = a_bot_that_finishes("2026-09-14T10:00:00Z");
+    let mut first_three = Vec::new();
+    for _ in 0..3 {
+        first_three.extend(bots_visited(&run_over(&flow, &monday, &mut ledger)));
+    }
+    assert_eq!(first_three, vec![ALPHA, BETA, ALPHA]);
+    // The same day, a fourth call goes to the bot that is behind: beta.
+    let mut same_day = ledger.clone();
+    assert_eq!(
+        bots_visited(&run_over(&flow, &monday, &mut same_day)),
+        vec![BETA.to_owned()]
+    );
+    // The next day the shares start again, so the first bot goes first.
+    let tuesday = a_bot_that_finishes("2026-09-15T10:00:00Z");
+    assert_eq!(
+        bots_visited(&run_over(&flow, &tuesday, &mut ledger)),
+        vec![ALPHA.to_owned()]
+    );
+    // And it is the organisation's day that counts: 23:30 UTC is already tomorrow in Amsterdam.
+    let mut zoned = Ledger::new();
+    let mut late = a_bot_that_finishes("2026-09-14T21:30:00Z");
+    late.time_zone = Some("Europe/Amsterdam".to_owned());
+    let mut early = a_bot_that_finishes("2026-09-14T22:30:00Z");
+    early.time_zone = Some("Europe/Amsterdam".to_owned());
+    assert_eq!(
+        bots_visited(&run_over(&flow, &late, &mut zoned)),
+        vec![ALPHA.to_owned()]
+    );
+    assert_eq!(
+        bots_visited(&run_over(&flow, &early, &mut zoned)),
+        vec![ALPHA.to_owned()],
+        "midnight in Amsterdam fell between the two calls"
+    );
+}
+
+#[test]
+fn a_block_naming_one_bot_is_exactly_what_it_was() {
+    // A block as stored before pools existed: no `pool` key, and none written back.
+    let stored = serde_json::json!({
+        "type": "voice_bot",
+        "bot": ALPHA,
+        "instructions": "Answer questions about opening hours.",
+        "max_secs": 120,
+        "destinations": ["support"]
+    });
+    let block: Block = serde_json::from_value(stored.clone()).expect("an old block");
+    assert_eq!(serde_json::to_value(&block).expect("json"), stored);
+    // The same for a spoken menu and a prepare block.
+    for stored in [
+        serde_json::json!({ "type": "prepare_voice_bot", "bot": ALPHA, "max_wait_secs": 10 }),
+        serde_json::json!({
+            "type": "voice_menu", "bot": BETA, "instructions": "Ask.", "max_secs": 60,
+            "options": [{ "port": "sales", "description": "" }]
+        }),
+    ] {
+        let block: Block = serde_json::from_value(stored.clone()).expect("an old block");
+        assert_eq!(serde_json::to_value(&block).expect("json"), stored);
+    }
+    // And it runs exactly as it did: one start, no choice, the bot it names.
+    let mut build = Build::new();
+    build.node(
+        "bot",
+        serde_json::from_value(stored_voice(ALPHA)).expect("block"),
+    );
+    build.wire("in", port::NEXT, "bot");
+    let flow = build.finish_as_stored();
+    let simulation = run_over(
+        &flow,
+        &a_bot_that_finishes(WEDNESDAY_1728),
+        &mut Ledger::new(),
+    );
+    assert_eq!(ended_at_node(&simulation), "end:bot:completed");
+    assert_eq!(pool_commands(&simulation), 0);
+    assert_eq!(
+        voice_bots_started(&simulation),
+        vec![(VoiceBotId::from(ALPHA), false)]
+    );
+    let validation = validate(&flow, &pool_directory());
+    assert!(
+        validation
+            .issues
+            .iter()
+            .all(|issue| issue.severity == Severity::Warning),
+        "{:#?}",
+        validation.issues
+    );
+}
+
+fn stored_voice(bot: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "voice_bot", "bot": bot, "instructions": "Answer questions.", "max_secs": 120
+    })
+}
+
+#[test]
+fn a_single_bot_that_does_not_connect_is_unavailable_as_it_always_was() {
+    let mut build = Build::new();
+    build.node(
+        "bot",
+        serde_json::from_value(stored_voice(ALPHA)).expect("block"),
+    );
+    build.wire("in", port::NEXT, "bot");
+    let flow = build.finish_as_stored();
+    let mut scenario = a_bot_that_finishes(WEDNESDAY_1728);
+    scenario.unreachable_bots.insert(VoiceBotId::from(ALPHA));
+    let simulation = run_over(&flow, &scenario, &mut Ledger::new());
+    assert_eq!(ended_at_node(&simulation), "end:bot:unavailable");
+    assert_eq!(
+        pool_commands(&simulation),
+        0,
+        "there is no next bot to choose"
+    );
+}
+
+/// Prepare, then talk: the bot the Prepare block chose is the one the voice block uses.
+fn prepare_then_talk(prepare: Block, talk: Block) -> Arc<Flow> {
+    let mut build = Build::new();
+    build
+        .node("prepare", prepare)
+        .wire("in", port::NEXT, "prepare")
+        .node("bot", talk)
+        .wire("prepare", port::READY, "bot");
+    build.finish_as_stored()
+}
+
+#[test]
+fn a_prepare_block_makes_the_choice_and_the_voice_block_naming_the_same_pool_reuses_it() {
+    let members = [(ALPHA, 70, None), (BETA, 30, None)];
+    let flow = prepare_then_talk(
+        pool_block("prepare_voice_bot", "percentage", &members),
+        pool_block("voice_bot", "percentage", &members),
+    );
+    let scenario = a_bot_that_finishes(WEDNESDAY_1728);
+    let mut ledger = Ledger::new();
+    let mut taken = Vec::new();
+    for _ in 0..10 {
+        let simulation = run_over(&flow, &scenario, &mut ledger);
+        assert_eq!(ended_at_node(&simulation), "end:bot:completed");
+        assert_eq!(
+            pool_commands(&simulation),
+            1,
+            "one choice per call, made by the Prepare block"
+        );
+        let prepared = prepare_commands(&simulation);
+        let started = voice_bots_started(&simulation);
+        assert_eq!(prepared.len(), 1);
+        assert_eq!(
+            started,
+            vec![(prepared[0].0.clone(), true)],
+            "the voice block uses the bot that was prepared, on its session"
+        );
+        taken.push(prepared[0].0.as_str().to_owned());
+    }
+    // Counted once per call, so the split over ten calls is still 7 and 3.
+    assert_eq!(taken.iter().filter(|bot| *bot == ALPHA).count(), 7);
+    assert_eq!(taken.iter().filter(|bot| *bot == BETA).count(), 3);
+    assert_eq!(ledger.occupied(), 0);
+}
+
+#[test]
+fn a_voice_block_naming_a_single_bot_reuses_the_bot_a_pool_prepared_when_it_is_that_bot() {
+    let flow = prepare_then_talk(
+        pool_block(
+            "prepare_voice_bot",
+            "percentage",
+            &[(ALPHA, 70, None), (BETA, 30, None)],
+        ),
+        serde_json::from_value(stored_voice(ALPHA)).expect("block"),
+    );
+    let simulation = run_over(
+        &flow,
+        &a_bot_that_finishes(WEDNESDAY_1728),
+        &mut Ledger::new(),
+    );
+    // The first choice of an empty ledger is alpha, which the voice block names.
+    assert_eq!(
+        voice_bots_started(&simulation),
+        vec![(VoiceBotId::from(ALPHA), true)]
+    );
+    assert_eq!(releases(&simulation), 0);
+}
+
+#[test]
+fn a_prepare_block_skips_a_bot_that_is_not_ready_and_prepares_the_next() {
+    let members = [(ALPHA, 70, None), (BETA, 30, None)];
+    let flow = prepare_then_talk(
+        pool_block("prepare_voice_bot", "percentage", &members),
+        pool_block("voice_bot", "percentage", &members),
+    );
+    let mut scenario = a_bot_that_finishes(WEDNESDAY_1728);
+    scenario.unreachable_bots.insert(VoiceBotId::from(ALPHA));
+    let simulation = run_over(&flow, &scenario, &mut Ledger::new());
+    assert_eq!(ended_at_node(&simulation), "end:bot:completed");
+    assert_eq!(
+        prepare_commands(&simulation)
+            .into_iter()
+            .map(|(bot, _)| bot.as_str().to_owned())
+            .collect::<Vec<_>>(),
+        vec![ALPHA.to_owned(), BETA.to_owned()]
+    );
+    assert_eq!(
+        voice_bots_started(&simulation),
+        vec![(VoiceBotId::from(BETA), true)]
+    );
+    // Every bot unready: the block takes `unavailable`, and the voice block is never reached.
+    scenario.unreachable_bots.insert(VoiceBotId::from(BETA));
+    let flow = Build::new()
+        .node(
+            "prepare",
+            pool_block("prepare_voice_bot", "percentage", &members),
+        )
+        .wire("in", port::NEXT, "prepare")
+        .finish_as_stored();
+    let simulation = run_over(&flow, &scenario, &mut Ledger::new());
+    assert_eq!(ended_at_node(&simulation), "end:prepare:unavailable");
+}
+
+#[test]
+fn a_pool_collapses_to_the_operators_bot_where_organisations_may_not_add_their_own() {
+    let flow = pool_flow("percentage", &[(ALPHA, 70, None), (BETA, 30, None)]);
+    let directory = pool_directory()
+        .with_deployment_voice_bot("operator-bot")
+        .with_organisations_may_add_bots(false);
+    let simulation = simulate_with_ledger(
+        Arc::clone(&flow),
+        &directory,
+        &a_bot_that_finishes(WEDNESDAY_1728),
+        &mut Ledger::new(),
+    )
+    .expect("simulation");
+    assert_eq!(
+        pool_commands(&simulation),
+        0,
+        "there is nothing to choose between"
+    );
+    assert_eq!(
+        voice_bots_started(&simulation),
+        vec![(VoiceBotId::from("operator-bot"), false)]
+    );
+}
+
+#[test]
+fn a_caller_who_hangs_up_while_a_bot_is_being_chosen_leaves_nothing_held() {
+    let flow = pool_flow("percentage", &[(ALPHA, 70, None), (BETA, 30, None)]);
+    let mut scenario = a_bot_that_finishes(WEDNESDAY_1728);
+    scenario.caller_hangs_up_at_ms = Some(500);
+    scenario.bot = Some(BotAnswer::Silent);
+    let mut ledger = Ledger::new();
+    let simulation = run_over(&flow, &scenario, &mut ledger);
+    assert!(matches!(simulation.outcome, Outcome::CallerHungUp { .. }));
+    assert_eq!(
+        ledger.occupied(),
+        0,
+        "the place was given back with the call"
+    );
+}
+
+#[test]
+fn the_validator_accepts_a_pool_and_refuses_the_ones_that_are_not() {
+    use serde_json::json;
+    let check = |block: serde_json::Value| -> Vec<IssueCode> {
+        let mut build = Build::new();
+        build.node("bot", serde_json::from_value(block).expect("a block"));
+        build.wire("in", port::NEXT, "bot");
+        let flow = build.finish_without_validating();
+        validate(&flow, &pool_directory())
+            .issues
+            .iter()
+            .filter(|issue| issue.severity == Severity::Error)
+            .map(|issue| issue.code)
+            .collect()
+    };
+    let voice = |extra: serde_json::Value| {
+        let mut block = json!({ "type": "voice_bot", "instructions": "Hi.", "max_secs": 60 });
+        for (key, value) in extra.as_object().expect("an object") {
+            block[key] = value.clone();
+        }
+        block
+    };
+    let members =
+        |list: serde_json::Value| json!({ "pool": { "rule": "percentage", "members": list } });
+    // The positive control: a well-formed pool has no error.
+    assert_eq!(
+        check(voice(members(
+            json!([{ "bot": ALPHA, "weight": 70 }, { "bot": BETA, "weight": 30, "max_concurrent": 5 }])
+        ))),
+        Vec::<IssueCode>::new()
+    );
+    // A single bot beside the pool.
+    assert_eq!(
+        check(voice(
+            json!({ "bot": ALPHA, "pool": { "rule": "load", "members": [{ "bot": ALPHA }, { "bot": BETA }] } })
+        )),
+        vec![IssueCode::InvalidBotPool]
+    );
+    // One member, a repeat, an unknown bot, the operator's, a weight and a maximum out of range.
+    for (list, expected) in [
+        (json!([{ "bot": ALPHA }]), vec![IssueCode::InvalidBotPool]),
+        (
+            json!([{ "bot": ALPHA }, { "bot": ALPHA }]),
+            vec![IssueCode::InvalidBotPool],
+        ),
+        (
+            json!([{ "bot": ALPHA }, { "bot": "ghost" }]),
+            vec![IssueCode::UnknownVoiceBot],
+        ),
+        (
+            json!([{ "bot": ALPHA }, { "bot": "operator" }]),
+            vec![IssueCode::InvalidBotPool],
+        ),
+        (
+            json!([{ "bot": ALPHA, "weight": 0 }, { "bot": BETA }]),
+            vec![IssueCode::InvalidBotPool],
+        ),
+        (
+            json!([{ "bot": ALPHA }, { "bot": BETA, "weight": 1001 }]),
+            vec![IssueCode::InvalidBotPool],
+        ),
+        (
+            json!([{ "bot": ALPHA, "max_concurrent": 0 }, { "bot": BETA }]),
+            vec![IssueCode::InvalidBotPool],
+        ),
+    ] {
+        assert_eq!(check(voice(members(list.clone()))), expected, "{list}");
+    }
+    // A prepare block and a spoken menu are checked the same way.
+    assert_eq!(
+        check(
+            json!({ "type": "prepare_voice_bot", "pool": { "rule": "load", "members": [{ "bot": ALPHA }] } })
+        ),
+        vec![IssueCode::InvalidBotPool]
+    );
+    assert_eq!(
+        check(json!({
+            "type": "voice_menu", "instructions": "Ask.", "max_secs": 60,
+            "options": [{ "port": "sales" }],
+            "pool": { "rule": "load", "members": [{ "bot": ALPHA }, { "bot": BETA }] }
+        })),
+        Vec::<IssueCode>::new()
+    );
+}
+
+#[test]
+fn a_pool_names_each_of_its_bots_as_a_reference_so_deleting_one_is_refused() {
+    let block = pool_block("voice_bot", "load", &[(ALPHA, 1, None), (BETA, 1, None)]);
+    let named: Vec<String> = block
+        .references()
+        .into_iter()
+        .filter_map(|reference| match reference {
+            siphon_pbx_flow::model::Reference::VoiceBot(bot) => Some(bot.as_str().to_owned()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(named, vec![ALPHA.to_owned(), BETA.to_owned()]);
 }

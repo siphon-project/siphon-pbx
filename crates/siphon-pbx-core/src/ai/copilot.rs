@@ -750,6 +750,9 @@ fn needs_the_organisations_own_data(code: IssueCode) -> bool {
         | IssueCode::NoInstructions
         | IssueCode::NoOptions
         | IssueCode::NoVoiceBot
+        // A pool that is not one (a single bot beside it, one member, a repeat, a weight out of range) is the
+        // shape of the block.
+        | IssueCode::InvalidBotPool
         // "A bot cannot have the audio while a transcript's tee has it", which is fixed by moving the
         // voice block or the step that attached — the shape of the graph, not a name in the directory.
         | IssueCode::BotUnderATranscript

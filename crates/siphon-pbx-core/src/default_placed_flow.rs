@@ -173,6 +173,7 @@ pub fn build(choice: &DefaultPlacedFlow) -> Flow {
         160.0,
         Block::VoiceBot(VoiceBot {
             bot: Some(choice.voice_bot.clone()),
+            pool: None,
             instructions: INSTRUCTIONS.to_owned(),
             max_secs: choice.max_secs,
             destinations: None,

@@ -463,6 +463,8 @@ pub struct Services {
     /// The calls this node carries, which each call's actor registers itself in and publishes to. Shared
     /// with the HTTP API, which lists them and asks an actor to end its call.
     pub live_calls: Arc<LiveCallRegistry>,
+    /// The counters a voice block's pool of bots is chosen from, in Postgres so they hold across nodes.
+    pub pools: Arc<dyn siphon_pbx_core::bot_pools::BotPools>,
 }
 
 impl Services {
@@ -579,6 +581,71 @@ struct ActiveVoice {
     /// Whether the transfer the bot asked for ended by the queue's failover. The session is then narrowed to
     /// reading how it ended, rather than closed when the flow leaves the block: see [`Calling::leave_voice`].
     transfer_failed_over: bool,
+}
+
+/// The place this call holds on a bot its block's pool chose, from the choice until the call lets go of it.
+///
+/// **Ownership is the release.** Dropping a slot gives the place back (`Calling::release_the_slot` does it
+/// awaited, where the order matters), so a path that forgets to is still covered, and a place does not
+/// outlive the call that held it. It is counted against the bot's day when the bot takes the call, never
+/// when the call ends: see [`siphon_pbx_core::bot_pools`].
+struct PoolSlot {
+    place: siphon_pbx_core::bot_pools::Place,
+    tenant: TenantId,
+    pools: Arc<dyn siphon_pbx_core::bot_pools::BotPools>,
+    sip_call_id: String,
+    /// The bot has the call: its socket is open, or it said it is ready. Until then a failure to reach it
+    /// is a failure to connect, and the block tries the next bot; after it, a failure is the bot's own.
+    connected: bool,
+    /// The day's count has been raised for this place, so it is raised once.
+    counted: bool,
+    released: bool,
+}
+
+impl PoolSlot {
+    /// Give the place back now.
+    async fn release(mut self) {
+        self.released = true;
+        if let Err(error) = self.pools.release(&self.tenant, &self.place).await {
+            tracing::error!(
+                sip_call_id = self.sip_call_id,
+                bot = %self.place.bot,
+                %error,
+                "a voice bot's place could not be given back; it is swept when its node stops being a member"
+            );
+        }
+    }
+}
+
+impl Drop for PoolSlot {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        let pools = Arc::clone(&self.pools);
+        let tenant = self.tenant.clone();
+        let place = self.place.clone();
+        let sip_call_id = std::mem::take(&mut self.sip_call_id);
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn(async move {
+                    if let Err(error) = pools.release(&tenant, &place).await {
+                        tracing::error!(
+                            sip_call_id,
+                            bot = %place.bot,
+                            %error,
+                            "a voice bot's place could not be given back; it is swept when its node stops being a member"
+                        );
+                    }
+                });
+            }
+            Err(_) => tracing::error!(
+                sip_call_id,
+                bot = %place.bot,
+                "a voice bot's place was dropped outside a runtime and could not be given back"
+            ),
+        }
+    }
 }
 
 /// A bot told about this call by a Prepare bot block, while no Voice bot block has taken it yet.
@@ -783,6 +850,7 @@ fn adopted_flow(bot: &AdoptedBot) -> Flow {
                 "bot",
                 Block::VoiceBot(VoiceBot {
                     bot: Some(bot.bot.clone()),
+                    pool: None,
                     instructions: bot.instructions.clone(),
                     max_secs: bot.max_secs,
                     destinations: None,
@@ -1471,6 +1539,7 @@ pub(crate) async fn run_flow(
         stop_only: None,
         latest_transfer: None,
         prepared: None,
+        pool_slot: None,
         bot_attached: false,
         inputs,
         queued: None,
@@ -1640,6 +1709,8 @@ pub(crate) async fn run_flow(
                             "the media engine opened the voice bot's socket and is streaming the caller's \
                              audio to it"
                         );
+                        // The moment a pool's bot has taken the call: the day's count goes up here.
+                        calling.the_bot_took_the_call(services).await;
                         continue;
                     }
                     // A voice bot asks for the caller to be transferred. Checked here, against the
@@ -1700,13 +1771,22 @@ pub(crate) async fn run_flow(
                     // a flow event, which is what keeps a late answer from reaching a block that has left.
                     Some(CallInput::PrepareSettled { outcome }) => {
                         match calling.prepare_settled(outcome) {
-                            Some(event) => event,
+                            Some(event) => {
+                                // A bot that is ready has taken the call, for a pool's count.
+                                if matches!(event, Event::VoiceBotReady { .. }) {
+                                    calling.the_bot_took_the_call(services).await;
+                                }
+                                event
+                            }
                             None => continue,
                         }
                     }
                     Some(CallInput::VoiceReported { report: VoiceReport::Ready { connect, record } }) => {
                         match calling.prepared_ready(connect, record) {
-                            Some(event) => event,
+                            Some(event) => {
+                                calling.the_bot_took_the_call(services).await;
+                                event
+                            }
                             None => continue,
                         }
                     }
@@ -1967,6 +2047,8 @@ pub(crate) async fn run_flow(
     // And a bot a Prepare bot block got ready that nothing took: a caller who hung up while it was ringing,
     // or a flow that ended there. Told once that the call is not coming, and its token dies with the call.
     calling.release_prepared(services, &tenant);
+    // And the place a pool held on a bot for the call, awaited so a call that is over has given it back.
+    calling.release_the_slot().await;
     // And the consult of a warm transfer, which the executor hangs up on every ending it sees. Joined to the
     // caller it ends with the caller's call anyway; this is the backstop that leaves no destination on a line
     // to a caller who has gone, and no consult session behind.
@@ -2266,6 +2348,9 @@ struct Calling<'a> {
     latest_transfer: Option<siphon_pbx_core::voice_sessions::TransferStatus>,
     /// The bot a Prepare bot block told about the call, until a Voice bot block takes it or it is let go.
     prepared: Option<PreparedBot>,
+    /// The place the call holds on a bot its block's pool chose, whether the bot is being prepared, is about
+    /// to be handed the call, or has it. One at a time: the call has one bot at a time.
+    pool_slot: Option<PoolSlot>,
     /// Whether a bot is the caller's media far side. **Not the same as holding a session, and it never
     /// goes back to false:** the engine will not hand a negotiated takeover back, so once a bot has the
     /// audio it has it until the call ends, long after the session that named one block's bot is closed.
@@ -2457,6 +2542,10 @@ impl LiveFacts {
             started_at: self.started_at,
             answered_at: calling.answered_at,
             translation: calling.translation_state(),
+            bot: calling
+                .voice
+                .as_ref()
+                .map(|voice| voice.bot.as_str().to_owned()),
         }
     }
 }
@@ -6212,6 +6301,9 @@ impl Calling<'_> {
             // bridge left in place so the engine can re-point it. See `Action::DetachVoiceBot`.
             Action::StopVoiceBot => {
                 self.leave_voice(services);
+                // The conversation is over, or the bot never took the call: the place the pool held on its
+                // bot is given back, awaited so the next choice sees it free.
+                self.release_the_slot().await;
                 Step::Next
             }
             // Tell the bot about the call and keep the caller ringing while it gets ready. The post is made
@@ -6233,10 +6325,17 @@ impl Calling<'_> {
                 )
                 .await
             }
+            Action::ChoosePoolBot { pool, excluded } => {
+                self.choose_pool_bot(&pool, &excluded, executor, services, directory, tenant)
+                    .await
+            }
             // The flow is not going to use what it prepared: close the session so the token is dead and
             // tell the bot the call is not coming.
             Action::ReleasePreparedVoiceBot => {
                 self.release_prepared(services, tenant);
+                // The place a pool held on the bot goes with it: the bot is not coming, or was never started on
+                // (the wait ran out, or the caller left while it was being chosen).
+                self.release_the_slot().await;
                 Step::Next
             }
             Action::StartTranscription { summarise } => {
@@ -6555,6 +6654,21 @@ impl Calling<'_> {
             && self.prepared.as_ref().is_some_and(|held| {
                 held.bot == bot && matches!(held.state, PreparedState::Ready { .. })
             });
+        // A place held on some other bot is not this block's: a pool's choice is made for the bot the executor
+        // names here, so one held for another bot is a leftover and is given back.
+        if self
+            .pool_slot
+            .as_ref()
+            .is_some_and(|slot| slot.place.bot.as_str() != bot.as_str())
+        {
+            self.release_the_slot().await;
+        }
+        // The bot has not got the call yet, even when it said it was ready for it: it counts as connected once
+        // the engine has its socket open, so a prepared bot that cannot be reached now is followed by the next
+        // bot of the pool as a fresh one is.
+        if let Some(slot) = self.pool_slot.as_mut() {
+            slot.connected = false;
+        }
         if prepared && !reuse {
             tracing::error!(
                 sip_call_id = self.sip_call_id,
@@ -7582,13 +7696,110 @@ impl Calling<'_> {
         services: &Services,
         directory: &StaticDirectory,
     ) -> Step {
-        Step::Restart(executor.handle(
-            services.clock.now(),
-            Event::VoiceUnavailable {
-                reason: reason.to_owned(),
+        Step::Restart(executor.handle(services.clock.now(), self.bot_failure(reason), directory))
+    }
+
+    /// What the flow hears of a bot that could not serve the call. **A bot a pool chose that has not yet taken
+    /// the call never connected**, and the block tries the next bot; anything else is the bot being
+    /// unavailable, which is what it always was.
+    fn bot_failure(&self, reason: &str) -> Event {
+        let reason = reason.to_owned();
+        match &self.pool_slot {
+            Some(slot) if !slot.connected => Event::VoiceBotNotConnected { reason },
+            _ => Event::VoiceUnavailable { reason },
+        }
+    }
+
+    /// Pick a bot of the block's pool and hold a place on it, then say which, or that there is none.
+    ///
+    /// Any place this call held is given back first: a call holds one bot at a time, and a retry is asking
+    /// for another because the last one did not take it.
+    async fn choose_pool_bot(
+        &mut self,
+        pool: &siphon_pbx_flow::model::BotPool,
+        excluded: &[VoiceBotId],
+        executor: &mut CallExecutor,
+        services: &Services,
+        directory: &StaticDirectory,
+        tenant: &TenantId,
+    ) -> Step {
+        self.release_the_slot().await;
+        let now = services.clock.now();
+        let event = match services.pools.choose(tenant, pool, excluded, now).await {
+            Ok(Some(place)) => {
+                let bot = place.bot.clone();
+                tracing::info!(
+                    sip_call_id = self.sip_call_id,
+                    %bot,
+                    rule = pool.rule.as_str(),
+                    excluded = excluded.len(),
+                    "a voice bot was chosen from the block's pool"
+                );
+                self.pool_slot = Some(PoolSlot {
+                    place,
+                    tenant: tenant.clone(),
+                    pools: Arc::clone(&services.pools),
+                    sip_call_id: self.sip_call_id.to_owned(),
+                    connected: false,
+                    counted: false,
+                    released: false,
+                });
+                Event::PoolBotChosen { bot }
+            }
+            Ok(None) => Event::PoolBotUnavailable {
+                reason: "every voice bot of the pool is at its maximum, has not taken the call or is not there"
+                    .to_owned(),
             },
-            directory,
-        ))
+            // The call is still answered: a pool that cannot be read takes the block's unavailable port.
+            Err(error) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    %error,
+                    "a voice block's pool could not be read, so the block takes its unavailable port"
+                );
+                Event::PoolBotUnavailable {
+                    reason: format!("the pool's counters could not be read: {error}"),
+                }
+            }
+        };
+        Step::Restart(executor.handle(now, event, directory))
+    }
+
+    /// The pool's bot reached us, by a report, so it is connected.
+    fn mark_connected(&mut self) {
+        if let Some(slot) = self.pool_slot.as_mut() {
+            slot.connected = true;
+        }
+    }
+
+    /// Give back the place this call holds on a pool's bot, if it holds one.
+    async fn release_the_slot(&mut self) {
+        if let Some(slot) = self.pool_slot.take() {
+            slot.release().await;
+        }
+    }
+
+    /// The bot a pool chose has the call: it is connected, and the day's count goes up, once, in the
+    /// transaction that marks its place taken. A bot not chosen from a pool has no slot and counts nothing.
+    async fn the_bot_took_the_call(&mut self, services: &Services) {
+        let now = services.clock.now();
+        let Some(slot) = self.pool_slot.as_mut() else {
+            return;
+        };
+        slot.connected = true;
+        if slot.counted {
+            return;
+        }
+        slot.counted = true;
+        if let Err(error) = services.pools.take(&slot.tenant, &slot.place, now).await {
+            // The call goes on: a count that is one short is a smaller harm than a call that drops.
+            tracing::error!(
+                sip_call_id = self.sip_call_id,
+                bot = %slot.place.bot,
+                %error,
+                "the day's count of a pool's bot could not be raised"
+            );
+        }
     }
 
     /// Close the voice session this call has open, if any. Returns whether there was one — which is also
@@ -9503,11 +9714,21 @@ impl Calling<'_> {
             }
             // A bot that went away on a call that is still up leaves the caller with no media far side
             // at all, so the block takes the port it drew for a bot it could not reach.
-            Some(CallInput::VoiceBotGone { reason }) => Event::VoiceUnavailable { reason },
+            Some(CallInput::VoiceBotGone { reason }) => self.bot_failure(&reason),
             Some(CallInput::VoiceReported { report }) => match report {
-                VoiceReport::Chose { option } => Event::VoiceChose { option },
-                VoiceReport::Finished => Event::VoiceFinished,
-                VoiceReport::Failed { reason } => Event::VoiceUnavailable { reason },
+                // A bot that reports has the call, whatever it reports: it reached us, so it connected.
+                VoiceReport::Chose { option } => {
+                    self.mark_connected();
+                    Event::VoiceChose { option }
+                }
+                VoiceReport::Finished => {
+                    self.mark_connected();
+                    Event::VoiceFinished
+                }
+                VoiceReport::Failed { reason } => {
+                    self.mark_connected();
+                    Event::VoiceUnavailable { reason }
+                }
                 // Taken off the call's own path before this, always, and refused by the session before
                 // that: a verdict is a consult's to give.
                 VoiceReport::Accept | VoiceReport::Decline { .. } => Event::CommandFailed {
@@ -10172,6 +10393,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::JoinQueue { .. } => "join_queue",
         Command::StartVoiceBot { .. } => "start_voice_bot",
         Command::PrepareVoiceBot { .. } => "prepare_voice_bot",
+        Command::ChoosePoolBot { .. } => "choose_pool_bot",
         Command::ReleasePreparedVoiceBot => "release_prepared_voice_bot",
         Command::StopVoiceBot => "stop_voice_bot",
         Command::DetachVoiceBot => "detach_voice_bot",
@@ -10231,6 +10453,12 @@ fn command_arguments(command: &Command) -> String {
                 .map(ExtensionId::as_str)
                 .collect::<Vec<_>>()
                 .join(",")
+        ),
+        Command::ChoosePoolBot { pool, excluded } => format!(
+            "rule={} bots={} excluded={}",
+            pool.rule.as_str(),
+            pool.members.len(),
+            excluded.len()
         ),
         Command::Refer { to } => format!("to={to}"),
         Command::PlayOnHold { prompt } => format!("prompt={prompt}"),
@@ -10412,6 +10640,7 @@ pub(crate) mod tests {
             live_calls: Arc::new(LiveCallRegistry::new(
                 siphon_pbx_core::instances::NodeId::default(),
             )),
+            pools: Arc::new(crate::fake_pools::FakePools::default()),
         }
     }
     use crate::control::OutboundLeg;
@@ -11012,6 +11241,10 @@ pub(crate) mod tests {
         answer_with_bot: Option<VerbError>,
         attach_bot: Option<VerbError>,
         detach_bot: Option<VerbError>,
+        /// Bots the engine cannot open a socket to: handed a call they never take it, whichever verb hands it.
+        unreachable_bots: Vec<&'static str>,
+        /// Calls other calls already hold on a pool's bots, as `(bot, count)`.
+        pool_active: Vec<(&'static str, u32)>,
         /// What the bot does once the engine has its socket, delivered as this call's inputs. Nothing
         /// said means a bot that takes the call and never reports.
         after_bot: Vec<CallInput>,
@@ -11266,6 +11499,7 @@ pub(crate) mod tests {
         reject_refer: Result<(), VerbError>,
         accept_refer: Result<(), VerbError>,
         answer_with_bot: Result<(), VerbError>,
+        unreachable_bots: Vec<&'static str>,
         attach_bot: Result<(), VerbError>,
         detach_bot: Result<(), VerbError>,
         after_bot: Mutex<Vec<CallInput>>,
@@ -11372,6 +11606,7 @@ pub(crate) mod tests {
                 reject_refer: plan.reject_refer.clone().map_or(Ok(()), Err),
                 accept_refer: plan.accept_refer.clone().map_or(Ok(()), Err),
                 answer_with_bot: plan.answer_with_bot.clone().map_or(Ok(()), Err),
+                unreachable_bots: plan.unreachable_bots.clone(),
                 attach_bot: plan.attach_bot.clone().map_or(Ok(()), Err),
                 detach_bot: plan.detach_bot.clone().map_or(Ok(()), Err),
                 after_bot: Mutex::new(plan.after_bot.clone()),
@@ -11860,8 +12095,15 @@ pub(crate) mod tests {
             ws_uri: String,
         ) -> VerbFuture<'_> {
             self.keep_the_brief(&ws_uri);
+            let unreachable = self.unreachable_bots.contains(&bot.bot.as_str());
             self.record(Verb::AnswerWithBot(caller, bot, ws_uri));
-            let result = self.answer_with_bot.clone();
+            let result = if unreachable {
+                Err(VerbError::Connection(
+                    "the bot's socket would not open".to_owned(),
+                ))
+            } else {
+                self.answer_with_bot.clone()
+            };
             let follow = if result.is_ok() {
                 // What a real engine sends: the bridge is up, then whatever the bot does with it.
                 let mut events = vec![CallInput::VoiceBotAttached {
@@ -11890,8 +12132,15 @@ pub(crate) mod tests {
 
         fn attach_bot(&self, caller: CallerOrigin, bot: BotLeg, ws_uri: String) -> VerbFuture<'_> {
             self.keep_the_brief(&ws_uri);
+            let unreachable = self.unreachable_bots.contains(&bot.bot.as_str());
             self.record(Verb::AttachBot(caller, bot, ws_uri));
-            let result = self.attach_bot.clone();
+            let result = if unreachable {
+                Err(VerbError::Connection(
+                    "the bot's socket would not open".to_owned(),
+                ))
+            } else {
+                self.attach_bot.clone()
+            };
             // **The rate is the answering path's, because the attach now carries the same profile.** It was
             // 8000 here while a runtime attach took no profile and the engine fell back to the leg's own PCM
             // rate; siphon-sip 1.12.0 and siphon-rtp 0.11.0 read the named profile's answer half on both
@@ -17988,6 +18237,10 @@ pub(crate) mod tests {
         /// How many voice sessions were still open when the call ended. Always zero: a session names one
         /// live call, so one that outlives the call names nothing and is a leak.
         live_voice_sessions: usize,
+        /// What the pools' counters were asked, in order: a choice, a take, a release, each naming its bot.
+        pool_log: Vec<String>,
+        /// How many places on a pool's bots were still held when the call ended. Always zero.
+        pool_places_held: usize,
         /// Where the overrides stand once the call is over, by toggle id.
         overrides_written: Vec<(String, bool)>,
         /// Every change made to an extension's call handling, as (the extension changed, what changed).
@@ -18390,6 +18643,10 @@ pub(crate) mod tests {
             briefs: Mutex::new(Vec::new()),
             cancels: Mutex::new(Vec::new()),
         });
+        let pools = Arc::new(plan.pool_active.iter().fold(
+            crate::fake_pools::FakePools::default(),
+            |pools, (bot, count)| pools.with_active(bot, *count),
+        ));
         let services = Services {
             recordings: Arc::new(FakeRecordings {
                 fail: plan.save_fails,
@@ -18419,6 +18676,7 @@ pub(crate) mod tests {
             placer: Arc::clone(&placer) as Arc<dyn crate::originate::Placer>,
             preparation: Arc::clone(&preparation) as Arc<dyn BotPreparation>,
             live_calls: Arc::clone(&live_calls),
+            pools: Arc::clone(&pools) as Arc<dyn siphon_pbx_core::bot_pools::BotPools>,
         };
         let console = plan.console_end_by.map(|by| {
             let registry = Arc::clone(&live_calls);
@@ -18505,6 +18763,8 @@ pub(crate) mod tests {
             // A session store that has not drained by the time a call is over is a leak, and every call
             // in this suite passes through here — so the check rides on all of them rather than on one.
             live_voice_sessions: voice_sessions.live(),
+            pool_log: pools.log(),
+            pool_places_held: pools.held(),
             overrides_written: overrides.written(),
             call_handling_changes: call_handling.changes(),
             bot_addresses: control.bot_addresses(),
@@ -23586,6 +23846,7 @@ pub(crate) mod tests {
                 label: None,
                 block: Block::VoiceMenu(VoiceMenu {
                     bot: Some(VoiceBotId::from(BOT_ID)),
+                    pool: None,
                     instructions: "Ask what the caller is calling about.".to_owned(),
                     options: vec![
                         SpokenOption {
@@ -23658,6 +23919,7 @@ pub(crate) mod tests {
                 label: None,
                 block: Block::PrepareVoiceBot(siphon_pbx_flow::model::PrepareVoiceBot {
                     bot: Some(VoiceBotId::from(BOT_ID)),
+                    pool: None,
                     max_wait_secs: 10,
                 }),
             },
@@ -23712,6 +23974,7 @@ pub(crate) mod tests {
             label: None,
             block: Block::VoiceBot(siphon_pbx_flow::model::VoiceBot {
                 bot: Some(VoiceBotId::from(voice_bot)),
+                pool: None,
                 instructions: "Greet the caller by name.".to_owned(),
                 max_secs: 60,
                 destinations: None,
@@ -24056,6 +24319,7 @@ pub(crate) mod tests {
                         "bot",
                         Block::VoiceBot(siphon_pbx_flow::model::VoiceBot {
                             bot: Some(VoiceBotId::from(BOT_ID)),
+                            pool: None,
                             instructions: "Greet the caller by name.".to_owned(),
                             max_secs: 60,
                             destinations: None,
@@ -25310,6 +25574,7 @@ pub(crate) mod tests {
                 // The second bot, on purpose: a re-point that went to the first would be a call handed to
                 // a bot the flow does not name, and the address in the verb is what shows the difference.
                 bot: Some(VoiceBotId::from(OTHER_BOT_ID)),
+                pool: None,
                 instructions: "Take the order.".to_owned(),
                 max_secs: 120,
                 destinations: None,
@@ -28741,6 +29006,7 @@ pub(crate) mod tests {
                     "talk",
                     Block::VoiceBot(VoiceBot {
                         bot: Some(VoiceBotId::from(BOT_ID)),
+                        pool: None,
                         instructions: "Help the caller.".to_owned(),
                         max_secs: 60,
                         destinations: None,
@@ -28994,6 +29260,7 @@ pub(crate) mod tests {
                     "talk",
                     Block::VoiceBot(VoiceBot {
                         bot: Some(VoiceBotId::from(BOT_ID)),
+                        pool: None,
                         instructions: "Help the caller.".to_owned(),
                         max_secs: 60,
                         destinations: None,
@@ -29110,6 +29377,7 @@ pub(crate) mod tests {
                 "talk",
                 Block::VoiceBot(VoiceBot {
                     bot: Some(VoiceBotId::from(BOT_ID)),
+                    pool: None,
                     instructions: "Help the caller.".to_owned(),
                     max_secs: 60,
                     destinations: None,
@@ -29506,6 +29774,7 @@ pub(crate) mod tests {
                 "talk",
                 Block::VoiceBot(VoiceBot {
                     bot: Some(VoiceBotId::from(BOT_ID)),
+                    pool: None,
                     instructions: "Help the caller.".to_owned(),
                     max_secs: 60,
                     destinations: None,
@@ -30010,6 +30279,7 @@ pub(crate) mod tests {
                     "talk",
                     Block::VoiceBot(VoiceBot {
                         bot: Some(VoiceBotId::from(BOT_ID)),
+                        pool: None,
                         instructions: "Help the caller.".to_owned(),
                         max_secs: 60,
                         destinations: Some(names.iter().map(|name| (*name).into()).collect()),
@@ -32099,6 +32369,7 @@ pub(crate) mod tests {
                     "bot",
                     Block::VoiceBot(siphon_pbx_flow::model::VoiceBot {
                         bot: Some(VoiceBotId::from(BOT_ID)),
+                        pool: None,
                         instructions: "Answer the caller.".to_owned(),
                         max_secs: 60,
                         destinations: None,
@@ -32144,6 +32415,7 @@ pub(crate) mod tests {
                     "bot",
                     Block::VoiceBot(siphon_pbx_flow::model::VoiceBot {
                         bot: Some(VoiceBotId::from(BOT_ID)),
+                        pool: None,
                         instructions: "Answer the caller.".to_owned(),
                         max_secs: 60,
                         destinations: None,
@@ -33800,5 +34072,259 @@ pub(crate) mod tests {
         failing.whatsapp_reach_fails = true;
         let failed = whatsapp_dials_from(failing).await;
         assert!(failed.is_empty(), "an unreadable account dials nothing");
+    }
+    // ── a voice block over a pool of bots ──────────────────────────────────────────────────────────
+
+    fn pool_of(
+        rule: siphon_pbx_flow::distribution::Rule,
+        members: &[(&str, u32, Option<u32>)],
+    ) -> siphon_pbx_flow::model::BotPool {
+        siphon_pbx_flow::model::BotPool {
+            rule,
+            members: members
+                .iter()
+                .map(|(bot, weight, max)| siphon_pbx_flow::model::PoolMember {
+                    bot: VoiceBotId::from(*bot),
+                    weight: *weight,
+                    max_concurrent: *max,
+                })
+                .collect(),
+        }
+    }
+
+    fn pool_flow(pool: siphon_pbx_flow::model::BotPool) -> Flow {
+        flow(
+            vec![
+                node(
+                    "bot",
+                    Block::VoiceBot(siphon_pbx_flow::model::VoiceBot {
+                        bot: None,
+                        pool: Some(pool),
+                        instructions: "Greet the caller.".to_owned(),
+                        max_secs: 60,
+                        destinations: None,
+                    }),
+                ),
+                node("end", Block::HangUp),
+                node("end-unavailable", Block::HangUp),
+            ],
+            vec![
+                edge("inbound", port::NEXT, "bot"),
+                edge("bot", "completed", "end"),
+                edge("bot", "unavailable", "end-unavailable"),
+            ],
+        )
+    }
+
+    fn two_bots_then_finish() -> Plan {
+        Plan {
+            voice_bots: vec![(BOT_ID, BOT), (OTHER_BOT_ID, OTHER_BOT)],
+            after_bot: vec![CallInput::VoiceReported {
+                report: VoiceReport::Finished,
+            }],
+            ..Plan::default()
+        }
+    }
+
+    async fn pool_call(pool: siphon_pbx_flow::model::BotPool, plan: Plan) -> Finished {
+        run_call(
+            Lookup::Live(pool_flow(pool)),
+            handover(Some(NUMBER)),
+            plan,
+            FakeHistory::default(),
+        )
+        .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pool_call_is_handed_to_the_chosen_bot_counted_when_it_takes_the_call_and_given_back()
+    {
+        use siphon_pbx_flow::distribution::Rule;
+        let finished = pool_call(
+            pool_of(
+                Rule::Percentage,
+                &[(BOT_ID, 70, None), (OTHER_BOT_ID, 30, None)],
+            ),
+            two_bots_then_finish(),
+        )
+        .await;
+        assert_eq!(
+            finished.pool_log,
+            vec![
+                format!("choose:{BOT_ID}"),
+                format!("take:{BOT_ID}"),
+                format!("release:{BOT_ID}"),
+            ]
+        );
+        assert_eq!(finished.bot_addresses.len(), 1);
+        assert!(
+            finished.bot_addresses[0].starts_with(BOT),
+            "{:?}",
+            finished.bot_addresses
+        );
+        assert_eq!(finished.pool_places_held, 0);
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(visited(record), vec!["inbound", "bot", "end"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bot_at_its_maximum_is_skipped_by_the_live_choice_and_the_free_one_takes_the_call() {
+        use siphon_pbx_flow::distribution::Rule;
+        let pool = pool_of(
+            Rule::Percentage,
+            &[(BOT_ID, 90, Some(2)), (OTHER_BOT_ID, 10, None)],
+        );
+        let mut full = two_bots_then_finish();
+        full.pool_active = vec![(BOT_ID, 2)];
+        let finished = pool_call(pool.clone(), full).await;
+        assert_eq!(finished.pool_log[0], format!("choose:{OTHER_BOT_ID}"));
+        assert!(finished.bot_addresses[0].starts_with(OTHER_BOT));
+        // The control: with a place free the favoured bot takes it.
+        let mut roomy = two_bots_then_finish();
+        roomy.pool_active = vec![(BOT_ID, 1)];
+        let finished = pool_call(pool, roomy).await;
+        assert_eq!(finished.pool_log[0], format!("choose:{BOT_ID}"));
+        assert!(finished.bot_addresses[0].starts_with(BOT));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bot_whose_socket_will_not_open_is_skipped_and_the_next_bot_takes_the_call() {
+        use siphon_pbx_flow::distribution::Rule;
+        let mut plan = two_bots_then_finish();
+        plan.unreachable_bots = vec![BOT_ID];
+        let finished = pool_call(
+            pool_of(
+                Rule::Percentage,
+                &[(BOT_ID, 70, None), (OTHER_BOT_ID, 30, None)],
+            ),
+            plan,
+        )
+        .await;
+        assert_eq!(
+            finished.pool_log,
+            vec![
+                format!("choose:{BOT_ID}"),
+                format!("release:{BOT_ID}"),
+                format!("choose:{OTHER_BOT_ID}"),
+                format!("take:{OTHER_BOT_ID}"),
+                format!("release:{OTHER_BOT_ID}"),
+            ],
+            "the bot that never connected was never counted"
+        );
+        assert_eq!(finished.pool_places_held, 0);
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(visited(record), vec!["inbound", "bot", "end"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_bot_failing_to_connect_resolves_the_call_through_unavailable_with_nothing_held()
+    {
+        use siphon_pbx_flow::distribution::Rule;
+        let mut plan = two_bots_then_finish();
+        plan.unreachable_bots = vec![BOT_ID, OTHER_BOT_ID];
+        let finished = pool_call(
+            pool_of(Rule::Load, &[(BOT_ID, 1, None), (OTHER_BOT_ID, 1, None)]),
+            plan,
+        )
+        .await;
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(visited(record), vec!["inbound", "bot", "end-unavailable"]);
+        assert!(
+            !finished
+                .pool_log
+                .iter()
+                .any(|entry| entry.starts_with("take:")),
+            "{:?}",
+            finished.pool_log
+        );
+        assert_eq!(finished.pool_places_held, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_bot_at_its_maximum_takes_unavailable_without_dialling_any_bot() {
+        use siphon_pbx_flow::distribution::Rule;
+        let mut plan = two_bots_then_finish();
+        plan.pool_active = vec![(BOT_ID, 1), (OTHER_BOT_ID, 1)];
+        let finished = pool_call(
+            pool_of(
+                Rule::Percentage,
+                &[(BOT_ID, 1, Some(1)), (OTHER_BOT_ID, 1, Some(1))],
+            ),
+            plan,
+        )
+        .await;
+        assert_eq!(finished.pool_log, vec!["none".to_owned()]);
+        assert!(finished.bot_addresses.is_empty());
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(visited(record), vec!["inbound", "bot", "end-unavailable"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_prepared_pool_bot_is_reused_by_the_voice_block_and_counted_once() {
+        use siphon_pbx_flow::distribution::Rule;
+        let pool = pool_of(
+            Rule::Percentage,
+            &[(BOT_ID, 70, None), (OTHER_BOT_ID, 30, None)],
+        );
+        let call = flow(
+            vec![
+                node(
+                    "prepare",
+                    Block::PrepareVoiceBot(siphon_pbx_flow::model::PrepareVoiceBot {
+                        bot: None,
+                        pool: Some(pool.clone()),
+                        max_wait_secs: 10,
+                    }),
+                ),
+                node(
+                    "bot",
+                    Block::VoiceBot(siphon_pbx_flow::model::VoiceBot {
+                        bot: None,
+                        pool: Some(pool),
+                        instructions: "Greet the caller.".to_owned(),
+                        max_secs: 60,
+                        destinations: None,
+                    }),
+                ),
+                node("end", Block::HangUp),
+                node("end-unavailable", Block::HangUp),
+            ],
+            vec![
+                edge("inbound", port::NEXT, "prepare"),
+                edge("prepare", "ready", "bot"),
+                edge("prepare", "unavailable", "end-unavailable"),
+                edge("bot", "completed", "end"),
+                edge("bot", "unavailable", "end-unavailable"),
+            ],
+        );
+        let finished = run_call(
+            Lookup::Live(call),
+            handover(Some(NUMBER)),
+            bot_ready_after_200_ms(None),
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            finished.pool_log,
+            vec![
+                format!("choose:{BOT_ID}"),
+                format!("take:{BOT_ID}"),
+                format!("release:{BOT_ID}"),
+            ],
+            "one choice, one count, one release for a call that prepared and then talked"
+        );
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(visited(record), vec!["inbound", "prepare", "bot", "end"]);
+        assert_eq!(finished.pool_places_held, 0);
     }
 }

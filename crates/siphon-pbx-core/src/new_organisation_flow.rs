@@ -128,6 +128,7 @@ fn build(organisation_name: &str, notice: Option<&PromptId>) -> Flow {
             160.0,
             Block::VoiceBot(VoiceBot {
                 bot: None,
+                pool: None,
                 instructions: instructions(organisation_name),
                 max_secs: DEFAULT_VOICE_SECS,
                 destinations: None,
@@ -1176,6 +1177,7 @@ mod tests {
                 "\nvoice-bot @360,160 {}\nbot-finished @680,80 {{\"type\":\"hang_up\"}}\nno-bot @680,240 {{\"type\":\"hang_up\"}}\ninbound.next -> voice-bot\nvoice-bot.completed -> bot-finished\nvoice-bot.unavailable -> no-bot",
                 serde_json::to_string(&Block::VoiceBot(VoiceBot {
                     bot: None,
+                    pool: None,
                     instructions: instructions("Example Office"),
                     max_secs: DEFAULT_VOICE_SECS,
                     destinations: None,
@@ -1372,6 +1374,7 @@ mod tests {
                     160.0,
                     Block::VoiceBot(VoiceBot {
                         bot: None,
+                        pool: None,
                         instructions: "You answer the telephone for Example Office. Greet the caller, find out what they need and help them as well as you can. When the conversation is over, say goodbye.".to_owned(),
                         max_secs: 600,
                         destinations: None,

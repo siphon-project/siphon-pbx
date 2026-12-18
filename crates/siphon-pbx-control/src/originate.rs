@@ -2014,6 +2014,8 @@ impl Run<'_> {
             started_at: self.started_at,
             answered_at: None,
             translation: siphon_pbx_core::live_call_registry::TranslationState::Off,
+            // An extension rung for a placed call: no voice bot holds its audio.
+            bot: None,
         }
     }
 

@@ -1894,11 +1894,11 @@ async fn refuse_a_second_bot_while_a_live_flow_names_none(
 fn voice_block_naming_no_bot(block: &siphon_pbx_flow::model::Block) -> bool {
     use siphon_pbx_flow::model::Block;
     match block {
-        Block::VoiceBot(block) => block.bot.is_none(),
-        Block::VoiceMenu(block) => block.bot.is_none(),
+        Block::VoiceBot(block) => block.bot.is_none() && block.pool.is_none(),
+        Block::VoiceMenu(block) => block.bot.is_none() && block.pool.is_none(),
         // A Prepare bot block resolves its bot by the same rule, so it too stops meaning anything once
         // there are two.
-        Block::PrepareVoiceBot(block) => block.bot.is_none(),
+        Block::PrepareVoiceBot(block) => block.bot.is_none() && block.pool.is_none(),
         _ => false,
     }
 }
@@ -3584,6 +3584,7 @@ mod tests {
         let prepare = |bot: Option<&str>| {
             Block::PrepareVoiceBot(PrepareVoiceBot {
                 bot: bot.map(VoiceBotId::from),
+                pool: None,
                 max_wait_secs: 10,
             })
         };

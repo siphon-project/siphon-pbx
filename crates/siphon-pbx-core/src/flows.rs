@@ -866,8 +866,10 @@ pub fn set_voice_bot(flow: &mut Flow, bot: Option<&VoiceBotId>) -> Result<bool> 
     let mut changed = false;
     for node in &mut flow.nodes {
         let named = match &mut node.block {
-            Block::VoiceBot(block) => &mut block.bot,
-            Block::PrepareVoiceBot(block) => &mut block.bot,
+            // A block that spreads its calls over a pool names its bots there; a single bot set here
+            // would be refused beside it, and the pool is the choice the author made.
+            Block::VoiceBot(block) if block.pool.is_none() => &mut block.bot,
+            Block::PrepareVoiceBot(block) if block.pool.is_none() => &mut block.bot,
             _ => continue,
         };
         if named.as_ref() != bot {
@@ -1619,6 +1621,7 @@ mod tests {
             label: Some("kept".to_owned()),
             block: Block::VoiceBot(siphon_pbx_flow::model::VoiceBot {
                 bot: bot.map(VoiceBotId::from),
+                pool: None,
                 instructions: "hand edited".to_owned(),
                 max_secs: 90,
                 destinations: Some(Vec::new()),
@@ -1640,6 +1643,40 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn setting_the_voice_bot_leaves_a_block_that_names_a_pool_to_its_pool() {
+        use siphon_pbx_flow::distribution::Rule;
+        use siphon_pbx_flow::model::{BotPool, PoolMember};
+        let mut flow = voice_flow(None);
+        let pool = BotPool {
+            rule: Rule::Load,
+            members: vec![
+                PoolMember {
+                    bot: VoiceBotId::from("alpha"),
+                    weight: 1,
+                    max_concurrent: None,
+                },
+                PoolMember {
+                    bot: VoiceBotId::from("beta"),
+                    weight: 1,
+                    max_concurrent: None,
+                },
+            ],
+        };
+        for node in &mut flow.nodes {
+            if let Block::VoiceBot(block) = &mut node.block {
+                block.pool = Some(pool.clone());
+            }
+        }
+        let operator = VoiceBotId::from("operator");
+        assert!(!set_voice_bot(&mut flow, Some(&operator)).expect("a voice block"));
+        assert_eq!(named_bots(&flow), vec![None]);
+        // The control: the same flow without a pool takes the bot.
+        let mut single = voice_flow(None);
+        assert!(set_voice_bot(&mut single, Some(&operator)).expect("a voice block"));
+        assert_eq!(named_bots(&single), vec![Some("operator".to_owned())]);
     }
 
     #[test]
@@ -1673,6 +1710,7 @@ mod tests {
             label: None,
             block: Block::PrepareVoiceBot(siphon_pbx_flow::model::PrepareVoiceBot {
                 bot: None,
+                pool: None,
                 max_wait_secs: 7,
             }),
         });

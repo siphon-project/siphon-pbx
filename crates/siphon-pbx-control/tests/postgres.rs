@@ -4810,6 +4810,7 @@ async fn with_organisation_bots_locked_a_live_call_to_a_flow_naming_its_own_bot_
                 label: None,
                 block: Block::VoiceBot(siphon_pbx_flow::model::VoiceBot {
                     bot: Some(siphon_pbx_flow::ids::VoiceBotId::from(own.id.as_str())),
+                    pool: None,
                     instructions: "Answer questions about opening hours.".to_owned(),
                     max_secs: 120,
                     destinations: None,
@@ -5031,6 +5032,7 @@ async fn a_live_call_through_a_block_naming_the_operator_reaches_its_bot_beside_
                 label: None,
                 block: Block::VoiceBot(siphon_pbx_flow::model::VoiceBot {
                     bot: Some(siphon_pbx_flow::ids::VoiceBotId::from(bot)),
+                    pool: None,
                     instructions: "Answer questions about opening hours.".to_owned(),
                     max_secs: 120,
                     destinations: None,
