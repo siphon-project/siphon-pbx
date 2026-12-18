@@ -47,8 +47,23 @@ const TEMPLATE_BUILDING: &str = "siphon_pbx_template_building";
 const TEMPLATE_LOCK: i64 = 0x7069_7062_7874_706c;
 
 /// The name of the template database for `migrations`: a digest over every migration's version, name,
-/// compatibility and SQL text, so a changed migration never reuses a template built from the old one.
+/// compatibility and SQL text, so a changed migration never reuses a template built from the old one, and
+/// the UTC day it is built on (see [`template_name_on`]).
 pub fn template_name(migrations: &[Migration]) -> String {
+    template_name_on(
+        migrations,
+        jiff::Timestamp::now()
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .date(),
+    )
+}
+
+/// [`template_name`] for the UTC day `day`. The day is part of the name because migrating is not a pure
+/// function of the SQL: the capture partitions a migration creates are a window around the day it runs
+/// (`0027_capture_by_the_day.sql`). A template kept on a long-lived test server past midnight UTC would
+/// otherwise hand every test yesterday's window, and a test that compares it with a database migrated today
+/// fails for a reason that has nothing to do with the code under test.
+pub fn template_name_on(migrations: &[Migration], day: jiff::civil::Date) -> String {
     let mut context = digest::Context::new(&digest::SHA256);
     for migration in migrations {
         context.update(&migration.version.to_be_bytes());
@@ -63,6 +78,7 @@ pub fn template_name(migrations: &[Migration]) -> String {
     for byte in context.finish().as_ref().iter().take(8) {
         name.push_str(&format!("{byte:02x}"));
     }
+    name.push_str(&format!("_{}", day.strftime("%Y%m%d")));
     name
 }
 
@@ -688,6 +704,24 @@ mod tests {
         assert_ne!(original, template_name(&renamed));
 
         assert_ne!(original, template_name(&MIGRATIONS[..MIGRATIONS.len() - 1]));
+    }
+
+    #[test]
+    fn the_template_of_another_utc_day_has_another_name() {
+        let day = jiff::civil::date(2026, 12, 17);
+        let next = jiff::civil::date(2026, 12, 18);
+        let today = template_name_on(MIGRATIONS, day);
+        assert_eq!(
+            today,
+            template_name_on(MIGRATIONS, day),
+            "stable within a day"
+        );
+        assert_ne!(today, template_name_on(MIGRATIONS, next));
+        assert!(today.ends_with("_20261217"), "{today}");
+        assert!(
+            today.len() <= 63,
+            "a Postgres identifier is 63 bytes: {today}"
+        );
     }
 
     #[tokio::test]
