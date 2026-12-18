@@ -195,13 +195,11 @@ pub enum AdminRoute {
     /// Remove the bindings one credential registered, under any address of record, selected by the digest
     /// username the device registered with and its realm.
     RemoveCredentialBindings,
-    /// Remove one binding of an address of record, selected by its Contact.
-    RemoveContact,
 }
 
 impl AdminRoute {
     /// Every route, which is what a test walks to check nothing drain-shaped is among them.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 16] = [
         Self::Health,
         Self::Ready,
         Self::MetricsJson,
@@ -218,7 +216,6 @@ impl AdminRoute {
         Self::Gateways,
         Self::RevokeAppClient,
         Self::RemoveCredentialBindings,
-        Self::RemoveContact,
     ];
 
     /// The HTTP method, as siphon-sip's router registers it. Anything else on the same path is a 405.
@@ -232,10 +229,7 @@ impl AdminRoute {
             | Self::Bans
             | Self::Calls
             | Self::Gateways => "GET",
-            Self::DropRegistration
-            | Self::Unban
-            | Self::RemoveCredentialBindings
-            | Self::RemoveContact => "DELETE",
+            Self::DropRegistration | Self::Unban | Self::RemoveCredentialBindings => "DELETE",
             Self::HangUpCall
             | Self::RefreshRegistrants
             | Self::RefreshGateways
@@ -266,7 +260,6 @@ impl AdminRoute {
             Self::RemoveCredentialBindings => {
                 "/admin/registrations?auth_username={auth_username}&realm={realm}"
             }
-            Self::RemoveContact => "/admin/registrations/{aor}?contact={contact}",
         }
     }
 
@@ -281,8 +274,7 @@ impl AdminRoute {
             | Self::RefreshGateways
             | Self::InvalidateCredentials
             | Self::RevokeAppClient
-            | Self::RemoveCredentialBindings
-            | Self::RemoveContact => true,
+            | Self::RemoveCredentialBindings => true,
             Self::Health
             | Self::Ready
             | Self::MetricsJson
@@ -329,11 +321,6 @@ enum AdminRequest {
         auth_username: String,
         realm: String,
     },
-    /// The address of record as siphon-sip printed it, and the Contact URI of the one binding to remove.
-    RemoveContact {
-        aor: String,
-        contact: String,
-    },
 }
 
 impl AdminRequest {
@@ -355,7 +342,6 @@ impl AdminRequest {
             Self::Gateways => AdminRoute::Gateways,
             Self::RevokeAppClient(_) => AdminRoute::RevokeAppClient,
             Self::RemoveCredentialBindings { .. } => AdminRoute::RemoveCredentialBindings,
-            Self::RemoveContact { .. } => AdminRoute::RemoveContact,
         }
     }
 
@@ -426,11 +412,6 @@ impl AdminRequest {
                 "/admin/registrations?auth_username={}&realm={}",
                 query_value(auth_username),
                 query_value(realm)
-            ),
-            Self::RemoveContact { aor, contact } => format!(
-                "/admin/registrations/{}?contact={}",
-                path_segment(aor),
-                query_value(contact)
             ),
         }
     }
@@ -932,21 +913,6 @@ impl SipAdmin {
                 Ok(removed)
             }
             404 => Ok(Vec::new()),
-            _ => Err(self.refusal(&request, &response)),
-        }
-    }
-
-    /// Remove the one binding of `aor` at `contact`, and say whether there was one. Hand it the address of
-    /// record the registration list printed.
-    pub async fn remove_contact(&self, aor: &str, contact: &str) -> Result<bool, SipAdminError> {
-        let request = AdminRequest::RemoveContact {
-            aor: aor.to_owned(),
-            contact: contact.to_owned(),
-        };
-        let response = self.send(request.clone()).await?;
-        match response.status {
-            200 => Ok(true),
-            404 => Ok(false),
             _ => Err(self.refusal(&request, &response)),
         }
     }
@@ -1510,9 +1476,9 @@ mod tests {
     }
 
     #[test]
-    fn a_credential_and_a_contact_are_percent_encoded_into_the_query_siphon_sip_reads() {
-        // siphon-sip v1.25.0 reads `auth_username` and `realm` (and `contact` on one address of record) and
-        // answers 400 naming any other parameter, so the spelling is asserted byte for byte.
+    fn a_credential_is_percent_encoded_into_the_query_siphon_sip_reads() {
+        // siphon-sip v1.25.0 reads `auth_username` and `realm` and answers 400 naming any other
+        // parameter, so the spelling is asserted byte for byte.
         assert_eq!(
             AdminRequest::RemoveCredentialBindings {
                 auth_username: "201-k3x9qa".to_owned(),
@@ -1529,15 +1495,6 @@ mod tests {
             }
             .path(),
             "/admin/registrations?auth_username=a%26realm%3Db%20c&realm=x.test"
-        );
-        assert_eq!(
-            AdminRequest::RemoveContact {
-                aor: "sip:201@office.example.com".to_owned(),
-                contact: "sip:201@192.0.2.10:5060;transport=tls".to_owned(),
-            }
-            .path(),
-            "/admin/registrations/sip%3A201%40office.example.com\
-             ?contact=sip%3A201%40192.0.2.10%3A5060%3Btransport%3Dtls"
         );
         assert_eq!(
             AdminRequest::RemoveCredentialBindings {
@@ -1602,35 +1559,6 @@ mod tests {
                 "{head}"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn one_contact_is_removed_and_an_unknown_one_says_so() {
-        let (base_url, heads) = serving(vec![
-            (200, r#"{"status":"removed"}"#),
-            (404, r#"{"error":"not found"}"#),
-        ]);
-        let admin = SipAdmin::new(&base_url, "s3cret").expect("a client");
-        assert!(
-            admin
-                .remove_contact("sip:201@office.example.com", "sip:201@192.0.2.10:5060")
-                .await
-                .expect("the removal")
-        );
-        assert!(
-            !admin
-                .remove_contact("sip:201@office.example.com", "sip:201@192.0.2.99:5060")
-                .await
-                .expect("a 404 is not a failure")
-        );
-        let heads = heads.lock().expect("the recorded heads").clone();
-        assert!(
-            heads[0].starts_with(
-                "DELETE /admin/registrations/sip%3A201%40office.example.com?contact=sip%3A201%40192.0.2.10%3A5060 HTTP/1.1\r\n"
-            ),
-            "{}",
-            heads[0]
-        );
     }
 
     #[tokio::test]
@@ -1807,7 +1735,6 @@ mod tests {
             AdminRoute::Gateways => 13,
             AdminRoute::RevokeAppClient => 14,
             AdminRoute::RemoveCredentialBindings => 15,
-            AdminRoute::RemoveContact => 16,
         }
     }
 
@@ -1884,7 +1811,7 @@ mod tests {
     fn all_holds_every_route_exactly_once() {
         let mut numbers: Vec<u8> = AdminRoute::ALL.iter().copied().map(number).collect();
         numbers.sort_unstable();
-        assert_eq!(numbers, (0..=16).collect::<Vec<u8>>());
+        assert_eq!(numbers, (0..=15).collect::<Vec<u8>>());
     }
 
     #[test]
@@ -1960,7 +1887,6 @@ mod tests {
                 "/admin/gateways/refresh",
                 "/admin/registrants/refresh",
                 "/admin/registrations/{aor}",
-                "/admin/registrations/{aor}?contact={contact}",
                 "/admin/registrations?auth_username={auth_username}&realm={realm}",
             ]
         );
@@ -1997,7 +1923,6 @@ mod tests {
             (AdminRoute::Gateways, "GET"),
             (AdminRoute::RevokeAppClient, "POST"),
             (AdminRoute::RemoveCredentialBindings, "DELETE"),
-            (AdminRoute::RemoveContact, "DELETE"),
         ] {
             assert_eq!(route.method(), method, "{route:?}");
         }
