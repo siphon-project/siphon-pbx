@@ -142,7 +142,12 @@ finish() {
     done
     printf -- '--- stack lines about WhatsApp, calls, dials and failures (last 120)\n' >&2
     grep -aiE 'whatsapp|dial|bridge|refer|reinvite|re-invite|barred|warn|error' "$work/stack.log" 2>/dev/null |
-      grep -av 'registered successfully' | tail -n 120 >&2 || true
+      grep -av 'registered successfully' | grep -av 'unsupported rtpengine .replace.' | tail -n 120 >&2 || true
+    # The engine's own account of every leg: what each was created and answered with, the pipeline between
+    # them, where media started and what each leg counted. Without it a one-way call says only that it was.
+    printf -- '--- the media engine, leg by leg (last 80)\n' >&2
+    grep -aE 'call created|answer applied|re-offer|media started|siphon_rtp::cdr' "$work/stack.log" 2>/dev/null |
+      tail -n 80 >&2 || true
   fi
   if [ "${KEEP:-0}" != 1 ]; then
     compose down --volumes --remove-orphans >/dev/null 2>&1 || true
