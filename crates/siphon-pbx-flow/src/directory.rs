@@ -207,6 +207,13 @@ pub trait Directory {
     /// Required rather than defaulted: a wrapper that forgets it would answer `false` and quietly refuse
     /// every such call, or `true` and send them to every carrier.
     fn trunk_carries_extensions(&self, trunk: &TrunkId) -> bool;
+    /// Whether `number` is one of the organisation's business numbers that can place calls to WhatsApp users:
+    /// bound to WhatsApp, with the SIP password Meta issued for it stored. A dial out to WhatsApp naming any
+    /// other number takes `no_route`, and the validator says so beforehand.
+    ///
+    /// Required rather than defaulted, for the reason [`Directory::number_plan`] is: a wrapper that forgot it
+    /// would answer "no" and refuse every call to WhatsApp, or "yes" and place calls that cannot authenticate.
+    fn whatsapp_number_places_calls(&self, number: &str) -> bool;
     /// How the organisation's people dial, or `None` until an administrator has said. Without it a
     /// dialled number cannot be placed in a country, so every destination reads as `other`.
     ///
@@ -462,6 +469,8 @@ pub struct StaticDirectory {
     queue_logins: BTreeSet<(QueueId, ExtensionId)>,
     trunks: BTreeSet<TrunkId>,
     trunks_carrying_extensions: BTreeSet<TrunkId>,
+    /// The business numbers that can place calls to WhatsApp users, E.164.
+    whatsapp_calling: BTreeSet<String>,
     number_plan: Option<NumberPlan>,
     owned_numbers: Option<OwnedNumbers>,
     voice_bots: BTreeSet<VoiceBotId>,
@@ -584,6 +593,12 @@ impl StaticDirectory {
         let trunk = trunk.into();
         self.trunks_carrying_extensions.insert(trunk.clone());
         self.trunks.insert(trunk);
+        self
+    }
+
+    /// Add a business number that can place calls to WhatsApp users: bound, with its SIP password stored.
+    pub fn with_whatsapp_number_placing_calls(mut self, number: impl Into<String>) -> Self {
+        self.whatsapp_calling.insert(number.into());
         self
     }
 
@@ -783,6 +798,10 @@ impl Directory for StaticDirectory {
 
     fn trunk_carries_extensions(&self, trunk: &TrunkId) -> bool {
         self.trunks_carrying_extensions.contains(trunk)
+    }
+
+    fn whatsapp_number_places_calls(&self, number: &str) -> bool {
+        self.whatsapp_calling.contains(number)
     }
 
     fn number_plan(&self) -> Option<&NumberPlan> {

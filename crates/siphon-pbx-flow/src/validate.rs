@@ -131,6 +131,16 @@ pub enum IssueCode {
     UnknownTrunk,
     /// A dial out lists trunks and also asks for every outbound trunk: one or the other.
     TrunksBesideEveryOutboundTrunk,
+    /// A dial out to WhatsApp that also lists trunks or asks for every outbound trunk: a call goes one way.
+    WhatsAppBesideTrunks,
+    /// A dial out to WhatsApp whose business number is no E.164 number.
+    InvalidWhatsAppNumber,
+    /// A dial out to WhatsApp whose number form or caller ID is one the route would ignore: Meta takes E.164
+    /// and the call presents the business number, so a block that says otherwise is wrong, not overridden.
+    WhatsAppSetting,
+    /// A dial out to WhatsApp from a business number that is not bound to WhatsApp, or holds no SIP password,
+    /// so it takes `no_route` until it does. A warning, not an error: the number may be bound next.
+    WhatsAppNumberCannotCall,
     /// A dial out asks for every outbound trunk while the organisation has none yet. A warning, not an
     /// error: the trunk may be added next, and until then a call takes `no_route`.
     NoOutboundTrunk,
@@ -1063,6 +1073,9 @@ fn check_block(
                 check_extension(node, extension, directory, validation);
             }
         },
+        Block::DialOut(block) if block.whatsapp.is_some() => {
+            check_dial_out_to_whatsapp(node, block, directory, validation);
+        }
         Block::DialOut(block) => {
             if block.every_outbound_trunk {
                 if !block.trunks.is_empty() {
@@ -1806,6 +1819,70 @@ fn check_extension(
             format!("extension {extension} does not exist"),
         );
     }
+}
+
+/// A dial out that goes to a WhatsApp user: no trunk beside it, a business number that is a number, the one
+/// number form and caller ID the route honours, and (as a warning) a business number that can place a call.
+fn check_dial_out_to_whatsapp(
+    node: &NodeId,
+    block: &crate::model::DialOut,
+    directory: &dyn Directory,
+    validation: &mut Validation,
+) {
+    let here = Some(node);
+    let Some(route) = &block.whatsapp else {
+        return;
+    };
+    if block.every_outbound_trunk || !block.trunks.is_empty() {
+        validation.error(
+            IssueCode::WhatsAppBesideTrunks,
+            here,
+            None,
+            "a dial out either goes to a WhatsApp user or through trunks, not both".to_owned(),
+        );
+    }
+    let is_e164 = route.business_number.starts_with('+')
+        && NumericNumber::parse(&route.business_number).is_some();
+    if !is_e164 {
+        validation.error(
+            IssueCode::InvalidWhatsAppNumber,
+            here,
+            None,
+            format!(
+                "{:?} is not a business number: give + and the full international number",
+                route.business_number
+            ),
+        );
+    } else if !directory.whatsapp_number_places_calls(&route.business_number) {
+        validation.warning(
+            IssueCode::WhatsAppNumberCannotCall,
+            here,
+            format!(
+                "{} is not bound to WhatsApp with its SIP password stored, so a call reaching this block \
+                 takes no route until it is: bind it and paste its password under WhatsApp",
+                route.business_number
+            ),
+        );
+    }
+    if block.number != NumberForm::E164 {
+        validation.error(
+            IssueCode::WhatsAppSetting,
+            here,
+            None,
+            "WhatsApp takes numbers in E.164 only: set the number form to E.164".to_owned(),
+        );
+    }
+    if block.caller_id != crate::model::CallerId::Trunk {
+        validation.error(
+            IssueCode::WhatsAppSetting,
+            here,
+            None,
+            "a call to WhatsApp presents its business number and nothing else: set the caller ID to the \
+             trunk's own number, which here is the business number"
+                .to_owned(),
+        );
+    }
+    check_ring_timeout(node, block.ring_secs, validation);
 }
 
 fn check_ring_timeout(node: &NodeId, timeout_secs: u16, validation: &mut Validation) {
@@ -3219,6 +3296,7 @@ mod tests {
                     Block::DialOut(crate::model::DialOut {
                         trunks: vec![crate::ids::TrunkId::from("carrier")],
                         every_outbound_trunk: false,
+                        whatsapp: None,
                         number: form,
                         caller_id: crate::model::CallerId::Trunk,
                         ring_secs: 30,

@@ -80,6 +80,7 @@ pub fn build(choice: &DefaultOutboundFlow) -> Flow {
                 block: Block::DialOut(DialOut {
                     trunks: Vec::new(),
                     every_outbound_trunk: true,
+                    whatsapp: None,
                     number: choice.number.clone(),
                     caller_id: choice.caller_id.clone(),
                     ring_secs: RING_SECS,

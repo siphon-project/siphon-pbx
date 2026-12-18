@@ -42,3 +42,4 @@ pub mod transfer_route;
 pub mod translation;
 pub mod unroutable;
 pub mod web_call;
+pub mod whatsapp_dial;

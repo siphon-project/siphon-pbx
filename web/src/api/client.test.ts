@@ -205,6 +205,11 @@ describe("the Teams API", () => {
       body: JSON.stringify({}),
       credentials: "same-origin",
     });
+    await api.whatsapp.bind("+442079460120", "meta-pw");
+    expect(fetch).toHaveBeenLastCalledWith(
+      "/api/v1/whatsapp/numbers/%2B442079460120",
+      expect.objectContaining({ body: JSON.stringify({ password: "meta-pw" }) }),
+    );
     await api.whatsapp.unbind("+442079460120");
     expect(fetch).toHaveBeenLastCalledWith(
       "/api/v1/whatsapp/numbers/%2B442079460120",

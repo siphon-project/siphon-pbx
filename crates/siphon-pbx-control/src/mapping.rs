@@ -76,6 +76,12 @@ pub enum Action {
         timeout_ms: u64,
         beside_the_bot: bool,
     },
+    /// Place the call to a WhatsApp user, from one of the organisation's business numbers.
+    DialWhatsApp {
+        business_number: String,
+        number: String,
+        timeout_ms: u64,
+    },
     /// Send a REFER on the caller's own leg, asking its side to call `to` itself.
     Refer {
         to: String,
@@ -442,6 +448,15 @@ pub fn translate(command: &Command) -> Action {
             caller_id: caller_id.clone(),
             timeout_ms: *timeout_ms,
             beside_the_bot: false,
+        },
+        Command::DialWhatsApp {
+            business_number,
+            number,
+            timeout_ms,
+        } => Action::DialWhatsApp {
+            business_number: business_number.clone(),
+            number: number.clone(),
+            timeout_ms: *timeout_ms,
         },
         Command::Divert {
             original_number,

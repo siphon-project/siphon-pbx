@@ -1952,7 +1952,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
             125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141,
             142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158,
-            159,
+            159, 160,
         ]
     );
     drop(connection);
@@ -4026,7 +4026,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123,
                 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
                 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
-                156, 157, 158, 159,
+                156, 157, 158, 159, 160,
             ]
         );
     }
@@ -4531,9 +4531,42 @@ async fn publish_claiming(
         )
         .await
         .expect("the destination column the directory reads");
+    // And the table of business numbers that place WhatsApp calls (migrations 0157 and 0160), which the
+    // directory reads to say which can.
+    let stood_in = database
+        .get()
+        .await
+        .expect("connection")
+        .query_one("SELECT to_regclass('whatsapp_numbers') IS NULL", &[])
+        .await
+        .expect("whether the table is there")
+        .get::<_, bool>(0);
+    if stood_in {
+        database
+            .get()
+            .await
+            .expect("connection")
+            .execute(
+                "CREATE TABLE whatsapp_numbers \
+                 (tenant_id uuid NOT NULL, number text NOT NULL, password bytea)",
+                &[],
+            )
+            .await
+            .expect("the table the directory reads");
+    }
     let seen = directory::load(database, tenant, now())
         .await
         .expect("directory");
+    // Gone again when it was only a stand-in: the migrations this test goes on to run create it.
+    if stood_in {
+        database
+            .get()
+            .await
+            .expect("connection")
+            .execute("DROP TABLE whatsapp_numbers", &[])
+            .await
+            .expect("the stand-in table removed");
+    }
     let created = flows::create(database, by, tenant, name, FlowDirection::Inbound)
         .await
         .expect("flow");
@@ -35907,9 +35940,42 @@ async fn try_claiming(
         )
         .await
         .expect("the destination column the directory reads");
+    // And the table of business numbers that place WhatsApp calls (migrations 0157 and 0160), which the
+    // directory reads to say which can.
+    let stood_in = database
+        .get()
+        .await
+        .expect("connection")
+        .query_one("SELECT to_regclass('whatsapp_numbers') IS NULL", &[])
+        .await
+        .expect("whether the table is there")
+        .get::<_, bool>(0);
+    if stood_in {
+        database
+            .get()
+            .await
+            .expect("connection")
+            .execute(
+                "CREATE TABLE whatsapp_numbers \
+                 (tenant_id uuid NOT NULL, number text NOT NULL, password bytea)",
+                &[],
+            )
+            .await
+            .expect("the table the directory reads");
+    }
     let seen = directory::load(database, tenant, now())
         .await
         .expect("directory");
+    // Gone again when it was only a stand-in: the migrations this test goes on to run create it.
+    if stood_in {
+        database
+            .get()
+            .await
+            .expect("connection")
+            .execute("DROP TABLE whatsapp_numbers", &[])
+            .await
+            .expect("the stand-in table removed");
+    }
     let created = flows::create(database, by, tenant, name, FlowDirection::Inbound)
         .await
         .expect("flow");
@@ -44240,7 +44306,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
             105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
             122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138,
             139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
-            156, 157, 158, 159,
+            156, 157, 158, 159, 160,
         ]
     );
     drop(connection);
@@ -44644,7 +44710,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
             106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
             123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
             140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
-            157, 158, 159
+            157, 158, 159, 160
         ]
     );
     assert_eq!(report.schema_version, latest_version());
@@ -52641,9 +52707,17 @@ async fn a_whatsapp_number_must_be_owned_and_belongs_to_one_organisation() {
         .expect("the other organisation's number");
 
     // The control: a number inside the organisation's block is bound, listed and found by what a call names.
-    let bound = whatsapp::bind(database, by, &tenant, "+1-555-010-0123")
-        .await
-        .expect("an owned number binds");
+    let bound = whatsapp::bind(
+        database,
+        by,
+        SecretAuthority::Granted,
+        None,
+        &tenant,
+        "+1-555-010-0123",
+        None,
+    )
+    .await
+    .expect("an owned number binds");
     assert_eq!(bound.number, "+15550100123");
     let listed = whatsapp::list(database, &tenant).await.expect("list");
     assert_eq!(
@@ -52661,9 +52735,17 @@ async fn a_whatsapp_number_must_be_owned_and_belongs_to_one_organisation() {
         );
     }
     // Binding it again is accepted and records nothing more.
-    let again = whatsapp::bind(database, by, &tenant, "+15550100123")
-        .await
-        .expect("idempotent");
+    let again = whatsapp::bind(
+        database,
+        by,
+        SecretAuthority::Granted,
+        None,
+        &tenant,
+        "+15550100123",
+        None,
+    )
+    .await
+    .expect("idempotent");
     assert_eq!(again.created_at, bound.created_at);
     let log = audit::list(database, AuditScope::Tenant(&tenant), None, 50)
         .await
@@ -52677,7 +52759,16 @@ async fn a_whatsapp_number_must_be_owned_and_belongs_to_one_organisation() {
 
     // A number nobody owns, one another organisation owns, and one that is no number are all refused.
     for refused in ["+15550100130", "+15550100140", "201", "tel:+15550100123"] {
-        let result = whatsapp::bind(database, by, &tenant, refused).await;
+        let result = whatsapp::bind(
+            database,
+            by,
+            SecretAuthority::Granted,
+            None,
+            &tenant,
+            refused,
+            None,
+        )
+        .await;
         assert!(
             matches!(result, Err(Error::Invalid(_))),
             "{refused}: {result:?}"
@@ -52685,7 +52776,16 @@ async fn a_whatsapp_number_must_be_owned_and_belongs_to_one_organisation() {
     }
     // The other organisation cannot take the number the first holds: it does not own it. Owned numbers are
     // unique system-wide, so that is also what keeps one number from two organisations.
-    let taken = whatsapp::bind(database, by, &other, "+15550100123").await;
+    let taken = whatsapp::bind(
+        database,
+        by,
+        SecretAuthority::Granted,
+        None,
+        &other,
+        "+15550100123",
+        None,
+    )
+    .await;
     assert!(matches!(taken, Err(Error::Invalid(_))), "{taken:?}");
     assert_eq!(
         whatsapp::by_number(database, "+15550100140")
@@ -52694,9 +52794,17 @@ async fn a_whatsapp_number_must_be_owned_and_belongs_to_one_organisation() {
         None,
         "an owned number that is not bound is nobody's WhatsApp call"
     );
-    whatsapp::bind(database, by, &other, "+15550100140")
-        .await
-        .expect("the other organisation binds its own");
+    whatsapp::bind(
+        database,
+        by,
+        SecretAuthority::Granted,
+        None,
+        &other,
+        "+15550100140",
+        None,
+    )
+    .await
+    .expect("the other organisation binds its own");
     assert_eq!(
         whatsapp::by_number(database, "+15550100140")
             .await
@@ -52728,9 +52836,17 @@ async fn an_owned_number_that_takes_whatsapp_calls_cannot_be_removed_and_unbindi
     )
     .await
     .expect("a number");
-    whatsapp::bind(database, by, &tenant, "+15550100123")
-        .await
-        .expect("bind");
+    whatsapp::bind(
+        database,
+        by,
+        SecretAuthority::Granted,
+        None,
+        &tenant,
+        "+15550100123",
+        None,
+    )
+    .await
+    .expect("bind");
     let held = numbers::list(&*database.get().await.expect("connection"), &tenant)
         .await
         .expect("list")
@@ -52797,9 +52913,17 @@ async fn deleting_an_organisation_takes_its_whatsapp_numbers_and_the_table_check
     )
     .await
     .expect("a number");
-    whatsapp::bind(database, by, &tenant, "+15550100123")
-        .await
-        .expect("bind");
+    whatsapp::bind(
+        database,
+        by,
+        SecretAuthority::Granted,
+        None,
+        &tenant,
+        "+15550100123",
+        None,
+    )
+    .await
+    .expect("bind");
     let connection = database.get().await.expect("connection");
     let malformed = connection
         .execute(
@@ -52832,4 +52956,279 @@ async fn the_whatsapp_numbers_migration_is_expanding() {
         .find(|migration| migration.version == 157)
         .expect("migration 157");
     assert_eq!(migration.compatible_from, 156, "0157 is expanding");
+}
+
+#[tokio::test]
+async fn the_whatsapp_number_password_migration_is_expanding() {
+    let migration = MIGRATIONS
+        .iter()
+        .find(|migration| migration.version == 160)
+        .expect("migration 160");
+    assert_eq!(migration.compatible_from, 159, "0160 is expanding");
+}
+
+/// A WhatsApp number's SIP password is sealed to its own row, reopens only for the organisation that holds
+/// the number, is never returned or audited, and a number without one says so. The control is the number
+/// that was given one, whose credentials open to exactly what was pasted.
+#[tokio::test]
+async fn a_whatsapp_numbers_sip_password_is_sealed_to_its_row_and_never_shown() {
+    use siphon_pbx_core::whatsapp::OutboundAccount;
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let by = Actor::Operator(&operator);
+    let key = MasterKey::new([9; 32]);
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
+        .await
+        .expect("second organisation");
+    for number in ["+15550100123", "+15550100124"] {
+        numbers::add(
+            database,
+            by,
+            &tenant,
+            &NumberEntry {
+                from: number.to_owned(),
+                to: None,
+                label: None,
+                trunk: None,
+            },
+        )
+        .await
+        .expect("a number");
+    }
+    let password = Password::new("meta-sip-secret-1");
+    let bound = whatsapp::bind(
+        database,
+        by,
+        SecretAuthority::Granted,
+        Some(&key),
+        &tenant,
+        "+15550100123",
+        Some(&password),
+    )
+    .await
+    .expect("bind with a password");
+    assert!(bound.has_password);
+    let without = whatsapp::bind(
+        database,
+        by,
+        SecretAuthority::Granted,
+        Some(&key),
+        &tenant,
+        "+15550100124",
+        None,
+    )
+    .await
+    .expect("bind without one");
+    assert!(!without.has_password);
+
+    // The control: the credentials open to the username Meta expects and exactly the password pasted.
+    match whatsapp::outbound_account(database, &key, &tenant, "+15550100123")
+        .await
+        .expect("account")
+    {
+        OutboundAccount::Ready(credentials) => {
+            assert_eq!(credentials.username.as_str(), "+15550100123");
+            assert_eq!(credentials.password.as_str(), "meta-sip-secret-1");
+            assert!(!format!("{credentials:?}").contains("meta-sip-secret-1"));
+        }
+        other => panic!("expected credentials, got {other:?}"),
+    }
+    // Refusals, each distinguishable from the control: no password, another organisation, no such number.
+    assert_eq!(
+        whatsapp::outbound_account(database, &key, &tenant, "+15550100124")
+            .await
+            .expect("account"),
+        OutboundAccount::NoPassword
+    );
+    for (who, number) in [(&other, "+15550100123"), (&tenant, "+15550100199")] {
+        assert_eq!(
+            whatsapp::outbound_account(database, &key, who, number)
+                .await
+                .expect("account"),
+            OutboundAccount::NotBound,
+            "{number}"
+        );
+    }
+    // Opened under another key, it is corrupt and names neither the key nor the password.
+    let wrong =
+        whatsapp::outbound_account(database, &MasterKey::new([1; 32]), &tenant, "+15550100123")
+            .await
+            .expect_err("another key does not open it");
+    assert!(
+        !format!("{wrong} {wrong:?}").contains("meta-sip-secret-1"),
+        "{wrong}"
+    );
+
+    // Sealed to its row: the same password on two numbers is two different ciphertexts, and a ciphertext
+    // moved to another number does not open.
+    whatsapp::bind(
+        database,
+        by,
+        SecretAuthority::Granted,
+        Some(&key),
+        &tenant,
+        "+15550100124",
+        Some(&password),
+    )
+    .await
+    .expect("the same password on the second number");
+    let connection = database.get().await.expect("connection");
+    let sealed = |number: &'static str| {
+        let connection = &connection;
+        async move {
+            connection
+                .query_one(
+                    "SELECT password FROM whatsapp_numbers WHERE number = $1",
+                    &[&number],
+                )
+                .await
+                .expect("row")
+                .get::<_, Vec<u8>>(0)
+        }
+    };
+    let first = sealed("+15550100123").await;
+    let second = sealed("+15550100124").await;
+    assert_ne!(first, second, "one ciphertext for two rows");
+    assert!(
+        !String::from_utf8_lossy(&first).contains("meta-sip-secret-1"),
+        "stored in the clear"
+    );
+    connection
+        .execute(
+            "UPDATE whatsapp_numbers SET password = $1 WHERE number = '+15550100124'",
+            &[&first],
+        )
+        .await
+        .expect("move the ciphertext");
+    assert!(
+        whatsapp::outbound_account(database, &key, &tenant, "+15550100124")
+            .await
+            .is_err(),
+        "a ciphertext opened in another row"
+    );
+    drop(connection);
+
+    // Listed as a fact, never as a value; and nothing in the audit trail holds the password.
+    let listed = whatsapp::list(database, &tenant).await.expect("list");
+    assert!(listed.iter().all(|entry| entry.has_password));
+    assert!(
+        !serde_json::to_string(&listed)
+            .expect("json")
+            .contains("meta-sip-secret-1")
+    );
+    let log = audit::list(database, AuditScope::Tenant(&tenant), None, 100)
+        .await
+        .expect("audit log");
+    assert!(
+        log.iter()
+            .any(|entry| entry.action == "whatsapp_number.password_set"),
+        "the setting of a password is recorded"
+    );
+    assert!(
+        log.iter()
+            .all(|entry| { !format!("{entry:?}").contains("meta-sip-secret-1") }),
+        "the password reached the audit trail"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// A password that cannot be stored is refused before anything is written: empty, over long, with a control
+/// character, without a master key, or from an operator inside a view. Each has the accepted write beside it,
+/// and none of the errors holds the password.
+#[tokio::test]
+async fn a_whatsapp_password_that_cannot_be_stored_is_refused_and_named_nowhere() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let by = Actor::Operator(&operator);
+    let key = MasterKey::new([9; 32]);
+    numbers::add(
+        database,
+        by,
+        &tenant,
+        &NumberEntry {
+            from: "+15550100123".to_owned(),
+            to: None,
+            label: None,
+            trunk: None,
+        },
+    )
+    .await
+    .expect("a number");
+    let too_long = "p".repeat(300);
+    for (secrets, key_given, password) in [
+        (SecretAuthority::Granted, Some(&key), ""),
+        (SecretAuthority::Granted, Some(&key), too_long.as_str()),
+        (SecretAuthority::Granted, Some(&key), "pass\nword"),
+        (SecretAuthority::Granted, None, "meta-sip-secret-2"),
+        (
+            SecretAuthority::ClosedInAView,
+            Some(&key),
+            "meta-sip-secret-2",
+        ),
+    ] {
+        let refused = bind_a_whatsapp_password(database, by, &tenant, secrets, key_given, password)
+            .await
+            .expect_err("refused");
+        assert!(
+            !format!("{refused} {refused:?}").contains("meta-sip-secret-2"),
+            "{refused}"
+        );
+    }
+    assert!(
+        whatsapp::list(database, &tenant)
+            .await
+            .expect("list")
+            .is_empty(),
+        "a refused write bound the number"
+    );
+    // The control: the same write, allowed, binds it and stores the password.
+    let bound = bind_a_whatsapp_password(
+        database,
+        by,
+        &tenant,
+        SecretAuthority::Granted,
+        Some(&key),
+        "meta-sip-secret-2",
+    )
+    .await
+    .expect("accepted");
+    assert!(bound.has_password);
+    // And once it holds one, an operator inside a view may not rebind it, with or without a new one.
+    assert!(matches!(
+        whatsapp::bind(
+            database,
+            by,
+            SecretAuthority::ClosedInAView,
+            Some(&key),
+            &tenant,
+            "+15550100123",
+            None,
+        )
+        .await,
+        Err(Error::HoldsASecret(_))
+    ));
+    test.finish().await.expect("cleanup");
+}
+
+/// Bind `+15550100123` with `password`, as the password-refusal test does each time.
+async fn bind_a_whatsapp_password(
+    database: &siphon_pbx_core::db::Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    secrets: SecretAuthority,
+    key: Option<&MasterKey>,
+    password: &str,
+) -> Result<whatsapp::WhatsAppNumber, Error> {
+    whatsapp::bind(
+        database,
+        by,
+        secrets,
+        key,
+        tenant,
+        "+15550100123",
+        Some(&Password::new(password)),
+    )
+    .await
 }

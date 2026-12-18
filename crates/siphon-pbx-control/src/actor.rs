@@ -52,6 +52,7 @@ mod consult_recording;
 use consult_recording::take_a_source_off;
 mod recording_stop;
 mod translation;
+mod whatsapp_out;
 use translation::TranslationCall;
 
 /// What siphon-sip is told a dropped call was dropped for. It reaches its log and its CDR, which
@@ -3808,6 +3809,21 @@ impl Calling<'_> {
                 );
                 return unplaced();
             }
+            crate::transfer_route::Routed::OutToWhatsApp {
+                business_number, ..
+            } => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    organisation = %tenant,
+                    number,
+                    business_number,
+                    referring_extension = asking.map(ExtensionId::as_str),
+                    version = flow.version,
+                    "{}; declining the transfer",
+                    crate::transfer_route::WHATSAPP_NOT_HERE
+                );
+                return unplaced();
+            }
         };
         let local_domain = services.resolver.sip_domain(tenant).await.ok().flatten();
         // The first trunk that still exists. A transfer places one leg — the control plane's transfer
@@ -5660,6 +5676,22 @@ impl Calling<'_> {
                         ))
                     }
                 }
+            }
+            Action::DialWhatsApp {
+                business_number,
+                number,
+                timeout_ms,
+            } => {
+                self.dial_whatsapp(
+                    &business_number,
+                    &number,
+                    timeout_ms,
+                    executor,
+                    services,
+                    directory,
+                    tenant,
+                )
+                .await
             }
             Action::Divert {
                 original_number,
@@ -7761,6 +7793,8 @@ impl Calling<'_> {
             headers,
             timeout_secs,
             contact_host,
+            // A consult is placed to one of our own phones or another node, never to WhatsApp.
+            whatsapp: false,
         };
         let started_at = services.clock.now();
         let placed = match services.placer.place(placement).await {
@@ -9570,6 +9604,7 @@ pub(crate) fn outbound_leg(
         // The trunk's own account, so the carrier's challenge is never answered with another trunk's that
         // shares its host.
         credentials: route.credentials,
+        whatsapp: false,
     };
     match route.leaves_from {
         crate::resolve::LeavesFrom::Here => {}
@@ -9730,6 +9765,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::PickUpACall { .. } => "pick_up_a_call",
         Command::Ring { .. } => "ring",
         Command::DialOut { .. } => "dial_out",
+        Command::DialWhatsApp { .. } => "dial_whatsapp",
         Command::Divert { .. } => "divert",
         Command::CancelRing => "cancel_ring",
         Command::Record { .. } => "record",
@@ -9823,6 +9859,13 @@ fn command_arguments(command: &Command) -> String {
                 .collect::<Vec<_>>()
                 .join(",")
         ),
+        // The business number and the number dialled: neither is a secret, and the password is nowhere in a
+        // command (it is opened for the one leg, in the adapter).
+        Command::DialWhatsApp {
+            business_number,
+            number,
+            timeout_ms,
+        } => format!("number={number} business_number={business_number} timeout_ms={timeout_ms}"),
         Command::Divert {
             diverting_number,
             reason,
@@ -12414,6 +12457,8 @@ pub(crate) mod tests {
         /// call runs against and the reach lookup answer from this one list, as the live directory and
         /// resolver answer from one table.
         teams_lines: Vec<(&'static str, &'static str)>,
+        /// Business numbers the directory says may place calls to WhatsApp.
+        whatsapp_calling: Vec<&'static str>,
         /// What the organisation's bots are set to be told about a call.
         bot_context: BotContext,
         /// How the engine treats the organisation's bots' audio.
@@ -12442,11 +12487,22 @@ pub(crate) mod tests {
         web_call_asks: Arc<Mutex<Vec<(String, String)>>>,
         /// Every web call released, by id, in order.
         web_calls_released: Arc<Mutex<Vec<String>>>,
+        /// What a call to WhatsApp from a business number finds: a route, or why there is none.
+        whatsapp_reach: crate::resolve::WhatsAppReach,
+        /// Reading the business number's account fails (the database is away, or its password will not open).
+        whatsapp_reach_fails: bool,
+        /// Every business number a call to WhatsApp asked the route of, in order.
+        whatsapp_asks: Arc<Mutex<Vec<String>>>,
     }
 
     impl FakeResolver {
         fn new(lookup: Lookup) -> Self {
             Self {
+                whatsapp_reach: crate::resolve::WhatsAppReach::Refused(
+                    "this deployment does not take WhatsApp calls",
+                ),
+                whatsapp_reach_fails: false,
+                whatsapp_asks: Arc::default(),
                 lookup,
                 sip_domain: Some("office.test".to_owned()),
                 registered_aor: None,
@@ -12477,6 +12533,7 @@ pub(crate) mod tests {
                 teams: None,
                 routed: None,
                 teams_lines: Vec::new(),
+                whatsapp_calling: Vec::new(),
                 bot_context: BotContext::None,
                 bot_media: BotMedia::EngineTurns,
                 bot_audio: AudioSettings::default(),
@@ -12584,6 +12641,12 @@ pub(crate) mod tests {
                     directory.with_teams_line(*extension)
                 });
             let directory = self
+                .whatsapp_calling
+                .iter()
+                .fold(directory, |directory, number| {
+                    directory.with_whatsapp_number_placing_calls(*number)
+                });
+            let directory = self
                 .ims_lines
                 .iter()
                 .fold(directory, |directory, (extension, _)| {
@@ -12637,6 +12700,17 @@ pub(crate) mod tests {
         fn placed_by(mut self, extension: &str) -> Self {
             self.caller = CallerOrigin::RegisteredPhone;
             self.caller_extension = Some(ExtensionId::from(extension));
+            self
+        }
+
+        /// The directory lists `number` as one that places WhatsApp calls, and the resolver finds `reach`.
+        fn with_whatsapp_reach(
+            mut self,
+            number: &'static str,
+            reach: crate::resolve::WhatsAppReach,
+        ) -> Self {
+            self.whatsapp_calling.push(number);
+            self.whatsapp_reach = reach;
             self
         }
 
@@ -13102,6 +13176,28 @@ pub(crate) mod tests {
                     reason: "this fake is a single node",
                 });
             Box::pin(async move { Ok(verdict) })
+        }
+
+        fn whatsapp_route<'a>(
+            &'a self,
+            _tenant: &'a TenantId,
+            business_number: &'a str,
+        ) -> crate::resolve::WhatsAppReachFuture<'a> {
+            self.whatsapp_asks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(business_number.to_owned());
+            let reach = self.whatsapp_reach.clone();
+            let fails = self.whatsapp_reach_fails;
+            Box::pin(async move {
+                if fails {
+                    return Err(siphon_pbx_core::Error::Corrupt {
+                        what: "WhatsApp number",
+                        reason: "its password will not open".to_owned(),
+                    });
+                }
+                Ok(reach)
+            })
         }
 
         fn trunk_route<'a>(
@@ -13578,6 +13674,7 @@ pub(crate) mod tests {
                     Block::DialOut(DialOut {
                         trunks: vec![TrunkId::from("carrier")],
                         every_outbound_trunk: false,
+                        whatsapp: None,
                         number,
                         caller_id,
                         ring_secs: 30,
@@ -13609,6 +13706,7 @@ pub(crate) mod tests {
                     Block::DialOut(DialOut {
                         trunks: vec![TrunkId::from("carrier")],
                         every_outbound_trunk: false,
+                        whatsapp: None,
                         number: NumberForm::AsDialled,
                         caller_id: CallerId::Trunk,
                         ring_secs: 20,
@@ -22387,6 +22485,7 @@ pub(crate) mod tests {
                     Block::DialOut(DialOut {
                         trunks: trunks.iter().map(|trunk| TrunkId::from(*trunk)).collect(),
                         every_outbound_trunk: false,
+                        whatsapp: None,
                         number: NumberForm::AsDialled,
                         caller_id: CallerId::Trunk,
                         ring_secs: 20,
@@ -32333,5 +32432,129 @@ pub(crate) mod tests {
         )
         .await;
         assert!(the_transfer_legs(the_only_record(&finished)).is_empty());
+    }
+
+    // ---- a dial out to a WhatsApp user ----
+
+    const WHATSAPP_BUSINESS: &str = "+15550123";
+    const WHATSAPP_SECRET: &str = "hunter2-meta-secret";
+
+    fn whatsapp_flow() -> Flow {
+        Flow {
+            name: "Calls WhatsApp".to_owned(),
+            nodes: vec![
+                node("out", Block::Outbound),
+                node(
+                    "meta",
+                    Block::DialOut(DialOut {
+                        trunks: Vec::new(),
+                        every_outbound_trunk: false,
+                        whatsapp: Some(siphon_pbx_flow::model::DialOutWhatsApp {
+                            business_number: WHATSAPP_BUSINESS.to_owned(),
+                        }),
+                        number: NumberForm::E164,
+                        caller_id: CallerId::Trunk,
+                        ring_secs: 30,
+                    }),
+                ),
+                node("bye", Block::HangUp),
+            ],
+            edges: vec![
+                edge("out", port::NEXT, "meta"),
+                edge("meta", port::NO_ANSWER, "bye"),
+                edge("meta", port::BUSY, "bye"),
+                edge("meta", port::REJECTED, "bye"),
+                edge("meta", port::NO_ROUTE, "bye"),
+            ],
+        }
+    }
+
+    fn whatsapp_ready() -> crate::resolve::WhatsAppReach {
+        crate::resolve::WhatsAppReach::Ready(crate::resolve::WhatsAppRoute {
+            proxy_host: "wa.meta.vc".to_owned(),
+            credentials: siphon_pbx_core::trunks::DigestAccount {
+                username: WHATSAPP_BUSINESS.to_owned(),
+                password: WHATSAPP_SECRET.to_owned(),
+                realm: None,
+            },
+        })
+    }
+
+    async fn whatsapp_dials_from(resolver: FakeResolver) -> Vec<Vec<OutboundLeg>> {
+        run_call_with(
+            resolver,
+            handover(Some("0015550100")),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await
+        .dials_out
+    }
+
+    #[tokio::test]
+    async fn a_phone_calling_a_whatsapp_user_dials_one_leg_through_meta_with_the_numbers_credentials()
+     {
+        let dials = whatsapp_dials_from(
+            FakeResolver::new(Lookup::Live(whatsapp_flow()))
+                .placed_by("201")
+                .with_whatsapp_reach(WHATSAPP_BUSINESS, whatsapp_ready()),
+        )
+        .await;
+        assert_eq!(dials.len(), 1, "one dial");
+        let legs = &dials[0];
+        assert_eq!(legs.len(), 1);
+        let leg = &legs[0];
+        assert_eq!(leg.uri, "sip:+15550100@wa.meta.vc");
+        assert_eq!(leg.from.as_deref(), Some("sip:+15550123@wa.meta.vc"));
+        assert_eq!(
+            leg.p_asserted_identity.as_deref(),
+            Some("sip:+15550123@wa.meta.vc")
+        );
+        assert!(leg.whatsapp);
+        let account = leg.credentials.as_ref().expect("the number's account");
+        assert_eq!(account.username, "+15550123");
+        assert_eq!(account.password, WHATSAPP_SECRET);
+        assert!(
+            !format!("{dials:?}").contains(WHATSAPP_SECRET),
+            "the leg's Debug never prints the password"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_caller_that_is_not_one_of_our_own_clients_cannot_dial_whatsapp_and_takes_no_route() {
+        // The positive control is the test above: the same flow, number and route place the call for a phone.
+        for resolver in [
+            FakeResolver::new(Lookup::Live(whatsapp_flow())).called_in_from_elsewhere(),
+            FakeResolver::new(Lookup::Live(whatsapp_flow())).called_in_over_whatsapp(),
+        ] {
+            let dials = whatsapp_dials_from(
+                resolver.with_whatsapp_reach(WHATSAPP_BUSINESS, whatsapp_ready()),
+            )
+            .await;
+            assert!(dials.is_empty(), "nothing was dialled: {dials:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_business_number_that_cannot_be_reached_takes_no_route_and_places_nothing() {
+        let refused = whatsapp_dials_from(
+            FakeResolver::new(Lookup::Live(whatsapp_flow()))
+                .placed_by("201")
+                .with_whatsapp_reach(
+                    WHATSAPP_BUSINESS,
+                    crate::resolve::WhatsAppReach::Refused("it holds no password"),
+                ),
+        )
+        .await;
+        assert!(refused.is_empty(), "a refused route dials nothing");
+        let mut failing = FakeResolver::new(Lookup::Live(whatsapp_flow()))
+            .placed_by("201")
+            .with_whatsapp_reach(WHATSAPP_BUSINESS, whatsapp_ready());
+        failing.whatsapp_reach_fails = true;
+        let failed = whatsapp_dials_from(failing).await;
+        assert!(failed.is_empty(), "an unreadable account dials nothing");
     }
 }

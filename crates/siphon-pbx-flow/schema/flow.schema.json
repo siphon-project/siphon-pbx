@@ -540,7 +540,7 @@
     },
     "DialOut": {
       "type": "object",
-      "description": "Place the call out through a trunk. A call that is answered ends the flow. Output ports: no_answer, busy, rejected, no_route.",
+      "description": "Place the call out through a trunk, or to a WhatsApp user. A call that is answered ends the flow. Output ports: no_answer, busy, rejected, no_route.",
       "required": ["type", "trunks", "number", "caller_id", "ring_secs"],
       "additionalProperties": false,
       "properties": {
@@ -553,6 +553,15 @@
         "every_outbound_trunk": {
           "type": "boolean",
           "description": "Try every trunk of the organisation that carries calls out, in name order, as they are when the call is placed, instead of a list. Names no trunk, so a trunk can be replaced without editing the flow."
+        },
+        "whatsapp": {
+          "type": "object",
+          "description": "Send the call to a WhatsApp user instead of through a trunk: the dialled number is the user's, placed from one of the organisation's business numbers that is bound to WhatsApp with its SIP password stored. Beside it trunks is empty, every_outbound_trunk is not set, number is e164 and caller_id is trunk (which here means the business number). A business number that cannot place a call takes no_route.",
+          "required": ["business_number"],
+          "additionalProperties": false,
+          "properties": {
+            "business_number": { "type": "string", "description": "The business number the call presents, E.164 with its +." }
+          }
         },
         "number": {
           "type": "object",

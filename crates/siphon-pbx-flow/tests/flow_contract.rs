@@ -89,6 +89,9 @@ fn samples() -> Vec<Value> {
         // Every outbound trunk instead of a list, as the default outbound flow is written.
         json!({ "type": "dial_out", "trunks": [], "every_outbound_trunk": true,
                 "number": { "form": "e164" }, "caller_id": { "from": "trunk" }, "ring_secs": 30 }),
+        // To a WhatsApp user, from a bound business number: no trunk, the number in E.164.
+        json!({ "type": "dial_out", "trunks": [], "whatsapp": { "business_number": "+15550100123" },
+                "number": { "form": "e164" }, "caller_id": { "from": "trunk" }, "ring_secs": 30 }),
         json!({ "type": "transcribe" }),
         json!({ "type": "transcribe", "summarise": true }),
         json!({ "type": "translate", "caller_language": "en",
@@ -447,6 +450,11 @@ fn the_schema_holds_the_limits_the_validator_holds() {
         json!({ "type": "queue", "queue": "sales", "breakout_key": "x" }),
         json!({ "type": "set_variable", "name": "has space", "value": { "from": "static", "value": "y" } }),
         json!({ "type": "dial_out", "trunks": [], "every_outbound_trunk": "yes",
+                "number": { "form": "e164" }, "caller_id": { "from": "trunk" }, "ring_secs": 30 }),
+        // A WhatsApp route names a business number and nothing else.
+        json!({ "type": "dial_out", "trunks": [], "whatsapp": {},
+                "number": { "form": "e164" }, "caller_id": { "from": "trunk" }, "ring_secs": 30 }),
+        json!({ "type": "dial_out", "trunks": [], "whatsapp": { "business_number": "+15550100123", "password": "x" },
                 "number": { "form": "e164" }, "caller_id": { "from": "trunk" }, "ring_secs": 30 }),
     ] {
         assert!(

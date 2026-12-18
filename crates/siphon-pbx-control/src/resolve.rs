@@ -208,6 +208,9 @@ pub struct WhatsAppPolicy {
     /// its Request-URI is a header anybody can write, and says only which organisation's number it is once
     /// the source is Meta's.
     pub trusted: Vec<trunks::SourceNetwork>,
+    /// Meta's SIP host, without its port: the host of the Request-URI of a call placed to a WhatsApp user.
+    /// Where the INVITE goes is the `whatsapp` gateway group's member, which is this host and port.
+    pub proxy_host: Option<String>,
 }
 
 impl WhatsAppPolicy {
@@ -215,7 +218,13 @@ impl WhatsAppPolicy {
     pub fn from_config(config: &siphon_pbx_core::config::WhatsAppConfig) -> Self {
         Self {
             trusted: config.signalling_networks(),
+            proxy_host: config.proxy().map(|proxy| proxy.host),
         }
+    }
+
+    /// Whether the deployment takes WhatsApp calls at all, which is also whether it may place one.
+    pub fn is_enabled(&self) -> bool {
+        !self.trusted.is_empty()
     }
 
     /// Whether a call from `address` is one Meta delivered. A call whose source the handover did not give
@@ -224,6 +233,30 @@ impl WhatsAppPolicy {
         address.is_some_and(|address| self.trusted.iter().any(|network| network.contains(address)))
     }
 }
+
+/// How a call to a WhatsApp user is placed from one business number: where it is addressed and what answers
+/// Meta's challenge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WhatsAppRoute {
+    /// The host of the Request-URI and of the identities the leg presents.
+    pub proxy_host: String,
+    /// The business number's digest account, opened for this call. `Debug` never prints the password.
+    pub credentials: siphon_pbx_core::trunks::DigestAccount,
+}
+
+/// Whether a call can be placed to a WhatsApp user from a business number, once it has been looked up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WhatsAppReach {
+    /// It can, this way.
+    Ready(WhatsAppRoute),
+    /// It cannot, for this reason: the deployment takes no WhatsApp calls, or the organisation has not bound
+    /// the number, or the number holds no SIP password. The call takes the dial out's `no_route` port.
+    Refused(&'static str),
+}
+
+/// A business number's way to WhatsApp, once it has been looked up.
+pub type WhatsAppReachFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<WhatsAppReach, siphon_pbx_core::Error>> + Send + 'a>>;
 
 /// How one extension is reached in Microsoft Teams, if it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -832,6 +865,15 @@ pub trait FlowResolver: LiveFlows {
         trunk: &'a str,
         now: Timestamp,
     ) -> TrunkRouteFuture<'a>;
+    /// How a call is placed to a WhatsApp user from `business_number` of `tenant`: the host it is addressed
+    /// to and the credentials Meta's challenge is answered with, opened from the sealed column for this call.
+    /// [`WhatsAppReach::Refused`] says why it cannot be: the deployment takes no WhatsApp calls, the number
+    /// is not the organisation's to call from, or it holds no password.
+    fn whatsapp_route<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        business_number: &'a str,
+    ) -> WhatsAppReachFuture<'a>;
     /// The organisation's published outbound flow, for routing a call out that no INVITE of its own
     /// arrived for: a transfer to a number outside the organisation.
     ///
@@ -954,7 +996,8 @@ pub struct DatabaseResolver {
     busy: Arc<dyn ClusterBusy>,
     /// The key a digest trunk's password is sealed under, opened per call for the legs that go to that trunk's
     /// carrier ([`TrunkRoute::credentials`]). None without one, and then no call out through a digest trunk
-    /// is placed: a leg without its trunk's own account would be answered with another's.
+    /// is placed: a leg without its trunk's own account would be answered with another's. It also opens a
+    /// WhatsApp number's SIP password, and without one no call is placed to WhatsApp.
     master_key: Option<Arc<siphon_pbx_core::seal::MasterKey>>,
 }
 
@@ -2531,6 +2574,47 @@ impl FlowResolver for DatabaseResolver {
                 flow: Arc::new(live.document),
                 directory: Arc::new(directory),
             }))
+        })
+    }
+
+    fn whatsapp_route<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        business_number: &'a str,
+    ) -> WhatsAppReachFuture<'a> {
+        Box::pin(async move {
+            use siphon_pbx_core::whatsapp::OutboundAccount;
+            if !self.whatsapp.is_enabled() {
+                return Ok(WhatsAppReach::Refused(
+                    "this deployment does not take WhatsApp calls",
+                ));
+            }
+            let Some(proxy_host) = self.whatsapp.proxy_host.clone() else {
+                return Ok(WhatsAppReach::Refused(
+                    "this deployment names no WhatsApp proxy host to address a call to",
+                ));
+            };
+            let Some(key) = self.master_key.as_deref() else {
+                return Ok(WhatsAppReach::Refused(
+                    "this node has no master key, so no WhatsApp number's SIP password can be opened",
+                ));
+            };
+            Ok(
+                match whatsapp::outbound_account(&self.database, key, tenant, business_number)
+                    .await?
+                {
+                    OutboundAccount::NotBound => WhatsAppReach::Refused(
+                        "the business number is not bound to WhatsApp for this organisation",
+                    ),
+                    OutboundAccount::NoPassword => WhatsAppReach::Refused(
+                        "the business number holds no SIP password, so it cannot place a call",
+                    ),
+                    OutboundAccount::Ready(credentials) => WhatsAppReach::Ready(WhatsAppRoute {
+                        proxy_host,
+                        credentials,
+                    }),
+                },
+            )
         })
     }
 

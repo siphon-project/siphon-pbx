@@ -928,6 +928,7 @@ mod tests {
                 Block::DialOut(DialOut {
                     trunks: vec![TrunkId::from("carrier")],
                     every_outbound_trunk: false,
+                    whatsapp: None,
                     number: siphon_pbx_flow::numbers::NumberForm::E164,
                     caller_id: siphon_pbx_flow::model::CallerId::Trunk,
                     ring_secs: 30,

@@ -21,8 +21,8 @@ export function WhatsApp() {
     api.whatsapp.get().then(setConnection, toastError);
   }, []);
 
-  const bind = async (number: string) => {
-    const bound = await api.whatsapp.bind(number);
+  const bind = async (number: string, password?: string) => {
+    const bound = await api.whatsapp.bind(number, password);
     setConnection((current) =>
       current
         ? {
@@ -31,7 +31,7 @@ export function WhatsApp() {
           }
         : current,
     );
-    toast(`${bound.number} takes WhatsApp calls`);
+    toast(password ? `${bound.number} can place WhatsApp calls` : `${bound.number} takes WhatsApp calls`);
   };
 
   const unbind = async (entry: WhatsAppNumber) => {
@@ -71,7 +71,7 @@ export function WhatsAppView({
   onUnbind,
 }: {
   connection: WhatsAppConnection;
-  onBind: (number: string) => Promise<void>;
+  onBind: (number: string, password?: string) => Promise<void>;
   onUnbind: (entry: WhatsAppNumber) => void;
 }) {
   if (!connection.enabled) {
@@ -97,7 +97,9 @@ export function WhatsAppView({
           </div>
           <p className="muted" style={{ margin: 0 }}>
             A call to one of these numbers on WhatsApp enters the flow that claims the number, or else your catch-all
-            flow. A number must be one of your own numbers first, on the Trunks page.
+            flow. A number must be one of your own numbers first, on the Trunks page. Give a number its SIP password
+            from Meta and your flows can also call WhatsApp users from it. Meta applies its own opt-in rules to calls
+            a business starts.
           </p>
           {connection.numbers.length ? (
             <div className="stack-tight">
@@ -105,6 +107,7 @@ export function WhatsAppView({
                 <div key={entry.number} className="list-row">
                   <Icon name="phone" size={15} />
                   <span className="mono">{entry.number}</span>
+                  <span className="muted">{entry.has_password ? "takes and places calls" : "takes calls only"}</span>
                   <button className="link danger" type="button" style={{ marginLeft: "auto" }} onClick={() => onUnbind(entry)}>
                     Unbind
                   </button>
@@ -151,20 +154,30 @@ export function WhatsAppView({
   );
 }
 
-function BindForm({ numbers, onBind }: { numbers: WhatsAppNumber[]; onBind: (number: string) => Promise<void> }) {
+function BindForm({
+  numbers,
+  onBind,
+}: {
+  numbers: WhatsAppNumber[];
+  onBind: (number: string, password?: string) => Promise<void>;
+}) {
   const [number, setNumber] = useState("");
+  const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const typed = number.trim() ? toWhatsAppNumber(number) : null;
   const invalid = number.trim() !== "" && typed === null;
   const already = typed !== null && numbers.some((entry) => entry.number === typed);
+  // A number that is already bound can be submitted again only to give it a password.
+  const submittable = typed !== null && (!already || password !== "");
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (!typed || already) return;
+    if (!typed || !submittable) return;
     setBusy(true);
     try {
-      await onBind(typed);
+      await onBind(typed, password || undefined);
       setNumber("");
+      setPassword("");
     } catch (error) {
       toastError(error);
     } finally {
@@ -183,15 +196,28 @@ function BindForm({ numbers, onBind }: { numbers: WhatsAppNumber[]; onBind: (num
           aria-label="The business number"
           spellCheck={false}
         />
-        <button className="btn primary" type="submit" disabled={!typed || already || busy}>
+        <input
+          className="input mono"
+          type="password"
+          autoComplete="new-password"
+          placeholder="SIP password (optional)"
+          value={password}
+          onChange={(event) => setPassword(event.target.value)}
+          aria-label="Meta's SIP password for the number"
+          spellCheck={false}
+        />
+        <button className="btn primary" type="submit" disabled={!submittable || busy}>
           <Icon name="plus" size={14} strokeWidth={1.8} />
-          Bind
+          {already ? "Save password" : "Bind"}
         </button>
       </div>
       {invalid ? (
         <span className="hint">The business number in international form: + and the full number, 7 to 15 digits.</span>
       ) : null}
-      {already ? <span className="hint">This number already takes WhatsApp calls.</span> : null}
+      {already && password === "" ? (
+        <span className="hint">This number already takes WhatsApp calls. Enter a password to let it place them.</span>
+      ) : null}
+      <span className="hint">The password is stored sealed and is never shown again.</span>
     </form>
   );
 }

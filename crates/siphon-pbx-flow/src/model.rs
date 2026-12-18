@@ -145,7 +145,7 @@ pub enum Block {
     RingGroup(RingGroup),
     /// Wait in a call queue until an agent answers. A call that is answered ends the flow.
     Queue(QueueBlock),
-    /// Place the call out through a trunk. A call that is answered ends the flow.
+    /// Place the call out through a trunk, or to a WhatsApp user. A call that is answered ends the flow.
     DialOut(DialOut),
     /// Start transcribing the call. The call carries on; the transcript is made when it ends.
     Transcribe(Transcribe),
@@ -1203,12 +1203,29 @@ pub struct DialOut {
     /// without touching the flow.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub every_outbound_trunk: bool,
+    /// Send the call to a WhatsApp user instead of through a trunk: the dialled number is the user's,
+    /// and the call is placed from one of the organisation's bound business numbers. Beside it the block
+    /// names no trunk, the number goes out in E.164 (Meta takes no other form) and the caller ID is `trunk`,
+    /// which here means the business number itself; the validator refuses anything else, so no setting of the
+    /// block is one the route ignores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whatsapp: Option<DialOutWhatsApp>,
     /// The form the number goes out in, which is the carrier's choice rather than the caller's.
     pub number: NumberForm,
     /// What the far end is told the call is from.
     pub caller_id: CallerId,
     /// How long to ring before giving up on the far end.
     pub ring_secs: u16,
+}
+
+/// Where a dial out to a WhatsApp user is placed from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DialOutWhatsApp {
+    /// The business number the call presents and Meta authenticates, E.164: one the organisation has bound
+    /// to WhatsApp, with the SIP password Meta issued for it stored. A number that is not bound, or holds no
+    /// password, takes the block's `no_route` port when the call reaches it.
+    pub business_number: String,
 }
 
 /// Forward the call on, telling the far end it was diverted and why.

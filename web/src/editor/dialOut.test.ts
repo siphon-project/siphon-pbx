@@ -56,4 +56,10 @@ describe("a Dial out block", () => {
     ).toBe("carrier +1");
     expect(blockTitle(dialOut([]), directory)).toBe("no trunk");
   });
+
+  it("says it calls WhatsApp from its business number, and names the trunk when it is not that", () => {
+    const toWhatsApp = { ...dialOut([]), whatsapp: { business_number: "+442079460120" } } as Block;
+    expect(blockTitle(toWhatsApp, directory)).toBe("WhatsApp from +442079460120");
+    expect(blockTitle(dialOut(["11111111-1111-4111-8111-111111111111"]), directory)).toBe("carrier");
+  });
 });

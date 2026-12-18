@@ -1391,6 +1391,13 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 158,
         sql: include_str!("../migrations/0159_app_identity_changes.sql"),
     },
+    Migration {
+        version: 160,
+        name: "whatsapp number password",
+        // **Expanding.** A nullable column the release before it never reads; it places no call to WhatsApp.
+        compatible_from: 159,
+        sql: include_str!("../migrations/0160_whatsapp_number_password.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

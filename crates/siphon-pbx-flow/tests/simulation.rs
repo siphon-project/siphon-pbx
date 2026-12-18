@@ -4203,6 +4203,7 @@ fn dial_out_block() -> Block {
     Block::DialOut(DialOut {
         trunks: vec![TrunkId::from("carrier")],
         every_outbound_trunk: false,
+        whatsapp: None,
         number: NumberForm::E164,
         caller_id: CallerId::Trunk,
         ring_secs: 30,
@@ -4609,6 +4610,7 @@ fn without_a_dialling_plan_a_dial_out_still_sends_a_number_the_trunk_takes_as_di
             Block::DialOut(DialOut {
                 trunks: vec![TrunkId::from("carrier")],
                 every_outbound_trunk: false,
+                whatsapp: None,
                 number: NumberForm::AsDialled,
                 caller_id: CallerId::Trunk,
                 ring_secs: 30,
@@ -6613,6 +6615,7 @@ fn a_block_that_needs_the_engines_audio_takes_it_back_from_the_bot_first() {
         Block::DialOut(DialOut {
             trunks: vec![TrunkId::from("carrier")],
             every_outbound_trunk: false,
+            whatsapp: None,
             number: NumberForm::E164,
             caller_id: CallerId::Trunk,
             ring_secs: 30,
@@ -9326,6 +9329,7 @@ fn dial_out_as_dialled(trunks: &[&str]) -> Block {
     Block::DialOut(DialOut {
         trunks: trunks.iter().map(|trunk| TrunkId::from(*trunk)).collect(),
         every_outbound_trunk: false,
+        whatsapp: None,
         number: NumberForm::AsDialled,
         caller_id: CallerId::Trunk,
         ring_secs: 30,
@@ -11603,6 +11607,7 @@ fn dial_out_every_outbound_trunk() -> Block {
     Block::DialOut(DialOut {
         trunks: Vec::new(),
         every_outbound_trunk: true,
+        whatsapp: None,
         number: NumberForm::E164,
         caller_id: CallerId::Trunk,
         ring_secs: 30,
@@ -11678,6 +11683,7 @@ fn every_outbound_trunk_beside_a_list_is_refused_and_with_no_trunk_yet_only_warn
     let mut both = DialOut {
         trunks: vec![TrunkId::from("carrier")],
         every_outbound_trunk: true,
+        whatsapp: None,
         number: NumberForm::E164,
         caller_id: CallerId::Trunk,
         ring_secs: 30,
@@ -11867,4 +11873,234 @@ fn a_placed_calls_bot_leaves_by_completed_when_it_finishes_and_unavailable_when_
             format!("end:bot:{port_name}")
         );
     }
+}
+
+// ── a dial out to a WhatsApp user ───────────────────────────────────────────────────────────────
+
+const BUSINESS_NUMBER: &str = "+15550100123";
+
+/// A dial out that goes to a WhatsApp user from `business_number`, with the settings the route honours.
+fn dial_out_to_whatsapp(business_number: &str) -> DialOut {
+    DialOut {
+        trunks: Vec::new(),
+        every_outbound_trunk: false,
+        whatsapp: Some(siphon_pbx_flow::model::DialOutWhatsApp {
+            business_number: business_number.to_owned(),
+        }),
+        number: NumberForm::E164,
+        caller_id: CallerId::Trunk,
+        ring_secs: 30,
+    }
+}
+
+/// The directory of an organisation whose business number can place calls: bound, with its password stored.
+fn with_a_calling_business_number() -> StaticDirectory {
+    with_trunk().with_whatsapp_number_placing_calls(BUSINESS_NUMBER)
+}
+
+/// A call to `dialled` through a dial out to WhatsApp, the far end doing `does`.
+fn dialled_to_whatsapp(
+    block: DialOut,
+    directory: &StaticDirectory,
+    dialled: &str,
+    does: Option<OutsideAnswer>,
+) -> Simulation {
+    let flow = Build::outbound()
+        .node("out", Block::DialOut(block))
+        .wire("in", port::NEXT, "out")
+        .finish_without_validating();
+    let scenario = Scenario {
+        outside: does,
+        ..dialling(dialled)
+    };
+    run_with(Arc::new(flow), directory, &scenario)
+}
+
+/// The one WhatsApp dial the simulation commanded: the business number and the number dialled to.
+fn commanded_whatsapp_dial(simulation: &Simulation) -> Option<(String, String)> {
+    let dials: Vec<(String, String)> = simulation
+        .commands
+        .iter()
+        .filter_map(|timed| match &timed.command {
+            Command::DialWhatsApp {
+                business_number,
+                number,
+                ..
+            } => Some((business_number.clone(), number.clone())),
+            _ => None,
+        })
+        .collect();
+    assert!(dials.len() <= 1, "{:?}", simulation.commands);
+    dials.into_iter().next()
+}
+
+#[test]
+fn a_dial_out_to_whatsapp_places_the_users_number_in_e164_from_the_business_number_and_no_trunk() {
+    let simulation = dialled_to_whatsapp(
+        dial_out_to_whatsapp(BUSINESS_NUMBER),
+        &with_a_calling_business_number(),
+        "0015550100",
+        Some(OutsideAnswer::Answers { after_ms: 3_000 }),
+    );
+    assert_eq!(
+        commanded_whatsapp_dial(&simulation),
+        Some((BUSINESS_NUMBER.to_owned(), "+15550100".to_owned()))
+    );
+    assert_eq!(commanded_dial_out(&simulation), None, "no trunk was asked");
+    assert!(
+        matches!(&simulation.outcome, Outcome::DialledOut { number } if number == "+15550100"),
+        "ended as {:?}",
+        simulation.outcome
+    );
+}
+
+#[test]
+fn a_dial_out_to_whatsapp_leaves_by_the_port_that_says_what_the_far_end_did() {
+    for (does, expected) in [
+        (OutsideAnswer::Busy, port::BUSY),
+        (OutsideAnswer::Rejects { code: None }, port::REJECTED),
+        (OutsideAnswer::NoAnswer, port::NO_ANSWER),
+        (OutsideAnswer::NoRoute, port::NO_ROUTE),
+    ] {
+        let simulation = dialled_to_whatsapp(
+            dial_out_to_whatsapp(BUSINESS_NUMBER),
+            &with_a_calling_business_number(),
+            "0015550100",
+            Some(does),
+        );
+        assert_eq!(
+            ended_at_node(&simulation),
+            format!("end:out:{expected}"),
+            "when WhatsApp {does:?}"
+        );
+        assert!(commanded_whatsapp_dial(&simulation).is_some(), "{does:?}");
+    }
+}
+
+#[test]
+fn a_business_number_that_cannot_place_calls_takes_no_route_and_places_nothing() {
+    // A number that is not bound, or is bound without its password, is not in the directory's set. The
+    // control is the same block against a directory that has it, which places the call.
+    for directory in [
+        with_trunk(),
+        with_trunk().with_whatsapp_number_placing_calls("+15550100999"),
+    ] {
+        let simulation = dialled_to_whatsapp(
+            dial_out_to_whatsapp(BUSINESS_NUMBER),
+            &directory,
+            "0015550100",
+            Some(OutsideAnswer::Answers { after_ms: 1_000 }),
+        );
+        assert_eq!(
+            ended_at_node(&simulation),
+            format!("end:out:{}", port::NO_ROUTE)
+        );
+        assert_eq!(commanded_whatsapp_dial(&simulation), None);
+    }
+    let placed = dialled_to_whatsapp(
+        dial_out_to_whatsapp(BUSINESS_NUMBER),
+        &with_a_calling_business_number(),
+        "0015550100",
+        Some(OutsideAnswer::Answers { after_ms: 1_000 }),
+    );
+    assert!(commanded_whatsapp_dial(&placed).is_some());
+}
+
+#[test]
+fn a_dial_out_to_whatsapp_never_sends_an_extension_or_an_unwritable_number() {
+    // "250" is one of the organisation's own extensions under the plan: it is never sent to Meta.
+    let simulation = dialled_to_whatsapp(
+        dial_out_to_whatsapp(BUSINESS_NUMBER),
+        &with_a_calling_business_number(),
+        "250",
+        Some(OutsideAnswer::Answers { after_ms: 1_000 }),
+    );
+    assert_eq!(
+        ended_at_node(&simulation),
+        format!("end:out:{}", port::NO_ROUTE)
+    );
+    assert_eq!(commanded_whatsapp_dial(&simulation), None);
+    // Without a dialling plan a number with no + has no E.164 form, so nothing is placed either; with the +
+    // written it is, which is the control.
+    let bare = directory().with_whatsapp_number_placing_calls(BUSINESS_NUMBER);
+    let without_plus = dialled_to_whatsapp(
+        dial_out_to_whatsapp(BUSINESS_NUMBER),
+        &bare,
+        "15550100",
+        Some(OutsideAnswer::Answers { after_ms: 1_000 }),
+    );
+    assert_eq!(commanded_whatsapp_dial(&without_plus), None);
+    let with_plus = dialled_to_whatsapp(
+        dial_out_to_whatsapp(BUSINESS_NUMBER),
+        &bare,
+        "+15550100",
+        Some(OutsideAnswer::Answers { after_ms: 1_000 }),
+    );
+    assert_eq!(
+        commanded_whatsapp_dial(&with_plus),
+        Some((BUSINESS_NUMBER.to_owned(), "+15550100".to_owned()))
+    );
+}
+
+#[test]
+fn a_dial_out_to_whatsapp_is_validated_for_what_the_route_honours() {
+    let flow = |block: DialOut| {
+        Build::outbound()
+            .node("out", Block::DialOut(block))
+            .wire("in", port::NEXT, "out")
+            .finish_without_validating()
+    };
+    let directory = with_a_calling_business_number();
+    // The control: the route as it is meant to be written is publishable with nothing to say.
+    let good = validate(&flow(dial_out_to_whatsapp(BUSINESS_NUMBER)), &directory);
+    assert!(good.issues.is_empty(), "{:#?}", good.issues);
+    let refused = |block: DialOut, code: IssueCode| {
+        let validation = validate(&flow(block), &directory);
+        assert!(
+            validation
+                .issues
+                .iter()
+                .any(|issue| issue.code == code && issue.severity == Severity::Error),
+            "{code:?}: {:#?}",
+            validation.issues
+        );
+        assert!(!validation.is_publishable());
+    };
+    let mut beside_trunks = dial_out_to_whatsapp(BUSINESS_NUMBER);
+    beside_trunks.trunks = vec![TrunkId::from("carrier")];
+    refused(beside_trunks, IssueCode::WhatsAppBesideTrunks);
+    let mut beside_every = dial_out_to_whatsapp(BUSINESS_NUMBER);
+    beside_every.every_outbound_trunk = true;
+    refused(beside_every, IssueCode::WhatsAppBesideTrunks);
+    refused(
+        dial_out_to_whatsapp("15550100123"),
+        IssueCode::InvalidWhatsAppNumber,
+    );
+    let mut national = dial_out_to_whatsapp(BUSINESS_NUMBER);
+    national.number = NumberForm::AsDialled;
+    refused(national, IssueCode::WhatsAppSetting);
+    let mut shows_the_caller = dial_out_to_whatsapp(BUSINESS_NUMBER);
+    shows_the_caller.caller_id = CallerId::Caller;
+    refused(shows_the_caller, IssueCode::WhatsAppSetting);
+    // A number that cannot place a call yet is a warning, because it may be bound next.
+    let unbound = validate(&flow(dial_out_to_whatsapp(BUSINESS_NUMBER)), &with_trunk());
+    assert!(unbound.is_publishable(), "{:#?}", unbound.issues);
+    assert!(
+        unbound
+            .issues
+            .iter()
+            .any(|issue| issue.code == IssueCode::WhatsAppNumberCannotCall
+                && issue.severity == Severity::Warning),
+        "{:#?}",
+        unbound.issues
+    );
+}
+
+#[test]
+fn a_dial_out_to_whatsapp_names_no_trunk_so_no_trunk_can_go_stale_under_it() {
+    assert!(
+        Block::DialOut(dial_out_to_whatsapp(BUSINESS_NUMBER))
+            .references()
+            .is_empty()
+    );
 }

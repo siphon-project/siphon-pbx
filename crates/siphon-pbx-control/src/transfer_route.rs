@@ -66,6 +66,15 @@ pub enum Routed {
         /// How long the flow's own `Dial out` block lets the number ring.
         ring_secs: u16,
     },
+    /// The flow sends the call to a WhatsApp user, from this business number. Only a call placed for a voice
+    /// bot through the API can be sent there; a transfer, a bot's transfer and the other placed calls
+    /// refuse it, each on its own path, and say so.
+    OutToWhatsApp {
+        business_number: String,
+        /// The WhatsApp user's number, E.164.
+        number: String,
+        ring_secs: u16,
+    },
     /// The flow does not place this call out, so the transfer is not carried out. `why` names what it
     /// did instead, for the log; it is this side's own wording and carries nothing the asking party
     /// sent.
@@ -144,6 +153,17 @@ pub async fn route_a_transfer_out<Flows: LiveFlows + ?Sized>(
                         ring_secs: u16::try_from(timeout_ms / 1000).unwrap_or(u16::MAX),
                     };
                 }
+                Command::DialWhatsApp {
+                    business_number,
+                    number,
+                    timeout_ms,
+                } => {
+                    return Routed::OutToWhatsApp {
+                        business_number,
+                        number,
+                        ring_secs: u16::try_from(timeout_ms / 1000).unwrap_or(u16::MAX),
+                    };
+                }
                 other => {
                     return Routed::NotPlaced {
                         why: what_it_did_instead(&other),
@@ -158,6 +178,11 @@ pub async fn route_a_transfer_out<Flows: LiveFlows + ?Sized>(
         };
     }
 }
+
+/// Why a transfer or a call placed outside a flow is not sent to WhatsApp, as it is logged and as a refusal
+/// names it.
+pub(crate) const WHATSAPP_NOT_HERE: &str = "the organisation's outbound flow sends that number to WhatsApp, \
+     which only a phone or browser dialling it, or a call placed for a voice bot through the API, can do";
 
 /// What to say in the log about a flow that did something other than place the call out.
 ///
@@ -371,6 +396,7 @@ mod tests {
         Block::DialOut(DialOut {
             trunks: vec![TrunkId::from("main")],
             every_outbound_trunk: false,
+            whatsapp: None,
             number: NumberForm::AsDialled,
             caller_id,
             ring_secs: 30,
@@ -409,6 +435,65 @@ mod tests {
                 ring_secs: 30,
             }
         );
+    }
+
+    fn flow_that_dials_whatsapp() -> Arc<Flow> {
+        Arc::new(Flow {
+            name: "Calls WhatsApp".to_owned(),
+            nodes: vec![
+                node("start", Block::Outbound),
+                node(
+                    "meta",
+                    Block::DialOut(DialOut {
+                        trunks: Vec::new(),
+                        every_outbound_trunk: false,
+                        whatsapp: Some(siphon_pbx_flow::model::DialOutWhatsApp {
+                            business_number: "+15550123".to_owned(),
+                        }),
+                        number: NumberForm::E164,
+                        caller_id: CallerId::Trunk,
+                        ring_secs: 30,
+                    }),
+                ),
+            ],
+            edges: vec![edge("start", "meta")],
+        })
+    }
+
+    #[tokio::test]
+    async fn a_transfer_out_through_a_whatsapp_dial_is_routed_as_one_and_the_trunk_dial_is_not() {
+        let routed = route_a_transfer_out(
+            &NoOtherFlows,
+            &tenant(),
+            &flow_that_dials_whatsapp(),
+            &directory().with_whatsapp_number_placing_calls("+15550123"),
+            "+15550199",
+            "+15550142",
+            at(),
+        )
+        .await;
+        assert_eq!(
+            routed,
+            Routed::OutToWhatsApp {
+                business_number: "+15550123".to_owned(),
+                number: "+15550199".to_owned(),
+                ring_secs: 30,
+            }
+        );
+        // The control: the ordinary flow still routes to its trunk, so the arm above is not a catch-all.
+        assert!(matches!(
+            route_a_transfer_out(
+                &NoOtherFlows,
+                &tenant(),
+                &flow_that_dials(CallerId::Trunk),
+                &directory(),
+                "+15550199",
+                "+15550142",
+                at()
+            )
+            .await,
+            Routed::OutThroughTrunks { .. }
+        ));
     }
 
     /// The default outbound flow a provisioning system gives an organisation names no trunk: a transfer

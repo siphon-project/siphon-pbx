@@ -104,6 +104,7 @@ fn outbound(trunks: &[&str]) -> Flow {
                 Block::DialOut(DialOut {
                     trunks: trunks.iter().map(|trunk| TrunkId::from(*trunk)).collect(),
                     every_outbound_trunk: false,
+                    whatsapp: None,
                     number: NumberForm::AsDialled,
                     caller_id: CallerId::Fixed {
                         number: "+15550119".to_owned(),
@@ -237,6 +238,18 @@ impl crate::resolve::LiveFlows for FakeResolver {
 }
 
 impl FlowResolver for FakeResolver {
+    fn whatsapp_route<'a>(
+        &'a self,
+        _tenant: &'a TenantId,
+        _business_number: &'a str,
+    ) -> crate::resolve::WhatsAppReachFuture<'a> {
+        Box::pin(async {
+            Ok(crate::resolve::WhatsAppReach::Refused(
+                "this fake places no WhatsApp calls",
+            ))
+        })
+    }
+
     fn resolve<'a>(
         &'a self,
         _number: &'a str,
@@ -1591,6 +1604,7 @@ fn an_originate_to_a_bot_anchors_with_exactly_the_settings_it_changes() {
         headers: Vec::new(),
         timeout_secs: 30,
         contact_host: None,
+        whatsapp: false,
     };
     let flags_of = |media: OriginateMedia| match media {
         OriginateMedia::Anchor {
@@ -3841,6 +3855,7 @@ fn an_originate_to_a_carrier_carries_its_trunks_account_and_one_to_a_phone_carri
         headers: Vec::new(),
         timeout_secs: 30,
         contact_host: None,
+        whatsapp: false,
     };
     let account = siphon_pbx_core::trunks::DigestAccount {
         username: "account".to_owned(),
@@ -3951,4 +3966,65 @@ async fn a_call_whose_only_trunk_will_not_open_places_nothing() {
     let harness = harness(resolver, Vec::new());
     harness.run(to_the_bot()).await;
     assert!(harness.placer.placements().is_empty());
+}
+
+/// **A bot's call to WhatsApp is barred per leg, carries the number's digest credentials and has the
+/// engine make the offer**, and the same placement to a carrier does none of that.
+#[test]
+fn an_originate_to_whatsapp_is_barred_credentialed_and_offered_early_and_a_carrier_one_is_not() {
+    use siphon_control_client::sip::OriginateMedia;
+    use siphon_pbx_core::voice_bot_audio::AudioSettings;
+    use siphon_pbx_core::voice_bot_media::BotMedia;
+    let placement = |whatsapp: bool| Placement {
+        credentials: whatsapp.then(|| siphon_pbx_core::trunks::DigestAccount {
+            username: "+15550123".to_owned(),
+            password: "pw-secret".to_owned(),
+            realm: None,
+        }),
+        channel: "pbx-originate-1".to_owned(),
+        target: Target::Uri("sip:+15550100@wa.meta.vc".to_owned()),
+        profile: "bot_turns",
+        ws_uri: Some("ws://127.0.0.1:9101/voice".to_owned()),
+        bot: Some(crate::control::BotLeg {
+            bot: BOT.to_owned(),
+            media: BotMedia::BotTurns,
+            audio: AudioSettings::default(),
+        }),
+        from: Some("sip:+15550123@wa.meta.vc".to_owned()),
+        from_display: None,
+        p_asserted_identity: Some("sip:+15550123@wa.meta.vc".to_owned()),
+        next_hop: None,
+        headers: Vec::new(),
+        timeout_secs: 30,
+        contact_host: None,
+        whatsapp,
+    };
+    let to_meta = placement(true);
+    let options = super::originate_options(&to_meta);
+    assert_eq!(
+        options.session_modification,
+        Some(siphon_control_client::SessionModification::Barred)
+    );
+    assert!(options.credentials.is_some());
+    assert_eq!(options.gateway_group.as_deref(), Some("whatsapp"));
+    assert!(
+        matches!(
+            super::originate_media(&to_meta),
+            Ok(OriginateMedia::Anchor {
+                offer: Some(siphon_control_client::DialOffer::Early),
+                ..
+            })
+        ),
+        "the engine makes the offer Meta requires"
+    );
+    // The control: the same placement without the WhatsApp leg.
+    let plain = placement(false);
+    let options = super::originate_options(&plain);
+    assert_eq!(options.session_modification, None);
+    assert!(options.credentials.is_none());
+    assert_eq!(options.gateway_group, None);
+    assert!(matches!(
+        super::originate_media(&plain),
+        Ok(OriginateMedia::Anchor { offer: None, .. })
+    ));
 }

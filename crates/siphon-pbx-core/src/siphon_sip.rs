@@ -360,6 +360,14 @@ pub const WHATSAPP_TO_TRUNK_PROFILE: &str = "whatsapp_to_trunk";
 /// A call from WhatsApp to a Microsoft Teams user, rendered only when the deployment is both a Teams SBC and
 /// takes WhatsApp calls. See [`TEAMS_PROFILE`].
 pub const WHATSAPP_TO_TEAMS_PROFILE: &str = "whatsapp_to_teams";
+/// A call one of the organisation's own phones places to a WhatsApp user: Meta is offered SDES-SRTP with Opus
+/// and telephone-event (the engine transcoding the phone's G.711 or G.722 into Opus), the phone is answered
+/// plain RTP with its source hint, as it is toward a carrier. Rendered only when the deployment takes
+/// WhatsApp calls.
+pub const PHONE_TO_WHATSAPP_PROFILE: &str = "phone_to_whatsapp";
+/// A call a browser places to a WhatsApp user: Meta is offered as [`PHONE_TO_WHATSAPP_PROFILE`] offers it,
+/// the browser keeps its DTLS-SRTP and Opus. The engine relays between the two keyings with no transcoding.
+pub const BROWSER_TO_WHATSAPP_PROFILE: &str = "browser_to_whatsapp";
 /// [`VOICE_BOT_PROFILE`] for a WhatsApp caller. See [`whatsapp_voice_bot_profile_name`].
 pub const WHATSAPP_VOICE_BOT_PROFILE: &str = "whatsapp_voice_bot";
 /// [`VOICE_BOT_BOT_TURNS_PROFILE`] for a WhatsApp caller.
@@ -2689,6 +2697,25 @@ fn whatsapp_dial_profile(
     profile
 }
 
+/// `profile` with its `offer` half, the one that faces the dialled party, faced at Meta: SDES-SRTP, Opus and
+/// telephone-event, and Opus named as a `transcode` target as well as on the whitelist.
+///
+/// The target matters here as it does on [`whatsapp_dial_profile`], from the other side: a phone offers
+/// G.711 or G.722 and no Opus, so a whitelist alone would strip every codec it offered and leave Meta an
+/// offer with none. Named as a target, the engine adds Opus and transcodes into it. A browser already offers
+/// Opus, so for it the target changes nothing.
+fn toward_whatsapp(mut profile: MediaProfile) -> MediaProfile {
+    profile.offer = NgFlags {
+        codec: CodecFlags {
+            offer: WHATSAPP_CODECS.to_vec(),
+            transcode: vec![BROWSER_CODEC],
+        },
+        transport_protocol: Some(WHATSAPP_TRANSPORT),
+        ..profile.offer
+    };
+    profile
+}
+
 /// A ring toward a browser from a WhatsApp caller: the browser is offered what a browser takes (Opus added
 /// even when Meta's offer is all there is) and Meta is answered as it takes it. Neither takes a hint.
 fn whatsapp_to_browser_profile() -> MediaProfile {
@@ -3062,6 +3089,18 @@ fn media_profiles(teams: bool, whatsapp: bool) -> BTreeMap<&'static str, MediaPr
     }
     if whatsapp {
         profiles.extend([
+            // A call out to a WhatsApp user, one per caller that may place one. The phone's caller half is a
+            // carrier call's (plain RTP, the source hint), the browser's is a browser's own. A bot placed
+            // through the API is answered as `whatsapp_voice_bot*` below: a single anchored leg, so the
+            // half that faces Meta is its answer half, as it is for a bot's WhatsApp caller.
+            (
+                PHONE_TO_WHATSAPP_PROFILE,
+                toward_whatsapp(carrier_profile("RTP/SAVP", PHONE_RECEIVED_FROM)),
+            ),
+            (
+                BROWSER_TO_WHATSAPP_PROFILE,
+                toward_whatsapp(browser_dial_profile("RTP/SAVP", None, false)),
+            ),
             (WHATSAPP_PROFILE, whatsapp_anchor_profile()),
             // Toward one of our phones the dialled half is exactly `PHONE_PROFILE`'s: SDES-SRTP, the
             // phone's gate and its source hint. The Meta half is the only thing that differs.
@@ -6233,10 +6272,11 @@ mod tests {
         }
         let both = whatsapp_and_teams();
         assert!(!both["media"]["profiles"][WHATSAPP_TO_TEAMS_PROFILE].is_null());
-        // Seven without Teams: the anchor, three dials and three bots.
+        // Nine without Teams: the anchor, three dials and three bots a WhatsApp caller has, and the two a
+        // phone and a browser place a call out to a WhatsApp user with.
         assert_eq!(
             profile_names(&with).len(),
-            profile_names(&without).len() + 7
+            profile_names(&without).len() + 9
         );
         assert_eq!(profile_names(&both).len(), profile_names(&with).len() + 5);
     }
@@ -6337,6 +6377,66 @@ mod tests {
         assert!(profile["offer"]["received_from"].is_null(), "{name}");
         assert!(profile["answer"]["received_from"].is_null(), "{name}");
         assert!(profile["answer"]["flags"].is_null(), "{name}: no gate flag");
+    }
+
+    /// The calls a phone and a browser place to a WhatsApp user are faced at Meta on the half that faces the
+    /// dialled party, `offer`, and keep their own caller half. The controls are the carrier call out and the
+    /// browser's call to a carrier, whose caller halves they must equal.
+    #[test]
+    fn a_call_out_to_a_whatsapp_user_offers_meta_sdes_opus_and_keeps_the_callers_own_half() {
+        let without = rendered();
+        for name in [PHONE_TO_WHATSAPP_PROFILE, BROWSER_TO_WHATSAPP_PROFILE] {
+            assert!(without["media"]["profiles"][name].is_null(), "{name}");
+        }
+        let config = rendered_with_whatsapp();
+        let profiles = &config["media"]["profiles"];
+        for name in [PHONE_TO_WHATSAPP_PROFILE, BROWSER_TO_WHATSAPP_PROFILE] {
+            let offer = &profiles[name]["offer"];
+            assert_eq!(text(&offer["transport_protocol"]), "RTP/SAVP", "{name}");
+            assert_eq!(text(&offer["ice"]), "remove", "{name}");
+            assert_eq!(text(&offer["dtls"]), "off", "{name}");
+            assert_eq!(
+                offer["codec"]["offer"],
+                serde_json::json!(["opus", "telephone-event"]),
+                "{name}: nothing but Opus and telephone-event is offered toward Meta"
+            );
+            // A phone offers no Opus, so Opus is a target and not only a whitelist entry.
+            assert_eq!(
+                offer["codec"]["transcode"],
+                serde_json::json!(["opus"]),
+                "{name}"
+            );
+            assert!(offer["rtcp_mux"].is_null(), "{name}");
+        }
+        // The phone is answered as it is toward a carrier (plain RTP) and takes its source hint.
+        let phone = &profiles[PHONE_TO_WHATSAPP_PROFILE];
+        let carrier = &profiles[PHONE_TO_TRUNK_PROFILE];
+        assert_eq!(phone["answer"], carrier["answer"]);
+        assert_eq!(
+            phone["offer"]["received_from"],
+            carrier["offer"]["received_from"]
+        );
+        assert_eq!(phone["offer"]["received_from"], serde_json::json!(true));
+        // The browser keeps WebRTC on its own half, exactly as it does toward a carrier.
+        let browser = &profiles[BROWSER_TO_WHATSAPP_PROFILE];
+        assert_eq!(
+            browser["answer"],
+            profiles[BROWSER_TO_TRUNK_PROFILE]["answer"]
+        );
+        assert_eq!(
+            text(&browser["answer"]["transport_protocol"]),
+            "UDP/TLS/RTP/SAVPF"
+        );
+        assert_ne!(
+            browser["offer"]["received_from"],
+            serde_json::json!(true),
+            "a browser's ICE verifies its address, so no hint"
+        );
+        // And nothing here is Meta's inbound shape: those faced Meta on the `answer` half.
+        assert_ne!(
+            profiles[WHATSAPP_PROFILE]["answer"], phone["answer"],
+            "a call out is not an inbound answer"
+        );
     }
 
     #[test]

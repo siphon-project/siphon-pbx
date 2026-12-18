@@ -407,6 +407,15 @@ pub enum Command {
         caller_id: CallerId,
         timeout_ms: u64,
     },
+    /// Place the call to a WhatsApp user, from one of the organisation's business numbers, ringing for at
+    /// most `timeout_ms`. `number` is the user's, E.164. The same outcome events a [`Command::DialOut`]
+    /// gets follow. The business number is the identity the call presents and the account Meta authenticates;
+    /// where its password comes from, and everything about how Meta is reached, is the adapter's business.
+    DialWhatsApp {
+        business_number: String,
+        number: String,
+        timeout_ms: u64,
+    },
     /// Forward the still-unanswered caller to `target`, ringing it for at most `timeout_ms`, and tell
     /// the far end that the call was diverted: which of our parties diverted it, why, and every hop it
     /// has taken already. Building the headers that say so is the backend's business; what they say is
@@ -1361,6 +1370,41 @@ fn trunks_taking(directory: &dyn Directory, dialled: &str, trunks: &[TrunkId]) -
         .collect()
 }
 
+/// The number a dial out to WhatsApp places the call to, or why nothing can be placed.
+///
+/// Meta takes E.164 and nothing else, so the number is the dialled one read as E.164 against the
+/// organisation's plan (the block's own `number` form is E.164 here; the validator holds it to that). A number
+/// the plan reads as an extension is the organisation's own phone and is never sent to Meta, and a business
+/// number that is not bound to WhatsApp with its SIP password stored cannot place the call at all. Both are
+/// refused here, before any command, so the flow takes its `no_route` port with the reason in its trace.
+fn whatsapp_number_to_dial(
+    route: &crate::model::DialOutWhatsApp,
+    dialled: &str,
+    directory: &dyn Directory,
+) -> Result<String, String> {
+    if !directory.whatsapp_number_places_calls(&route.business_number) {
+        return Err(format!(
+            "{} is not bound to WhatsApp with its SIP password stored, so it cannot place a call to {dialled:?}",
+            route.business_number
+        ));
+    }
+    if directory.number_plan().is_some_and(|plan| {
+        numbers::read(plan, dialled).destination == numbers::Destination::Internal
+    }) {
+        return Err(format!(
+            "{dialled:?} is shaped like an extension, which is never sent to WhatsApp, so it was never placed"
+        ));
+    }
+    let number = numbers::outgoing(directory.number_plan(), dialled, &NumberForm::E164)
+        .map_err(|unwritable| unwritable_reason(dialled, unwritable))?;
+    if crate::model::NumericNumber::parse(&number).is_none() {
+        return Err(format!(
+            "{dialled:?} is not a number WhatsApp can be called on: it needs the full international number"
+        ));
+    }
+    Ok(number)
+}
+
 fn no_trunk_carries_extensions(number: &str) -> String {
     format!(
         "{number:?} is shaped like an extension and none of the trunks named is set to carry extensions, so          it was never placed"
@@ -2164,32 +2208,12 @@ impl CallExecutor {
                 }
                 Block::DialOut(block) => {
                     let dialled = self.variable(variable::DIALLED_NUMBER).to_owned();
-                    let offered = dial_out_trunks(block, directory);
-                    let trunks = trunks_taking(directory, &dialled, &offered);
-                    if offered.is_empty() {
-                        self.follow(
-                            &node.id,
-                            port::NO_ROUTE,
-                            "the organisation has no trunk that carries calls out, so the call was never placed"
-                                .to_owned(),
-                            now,
-                            out,
-                        )
-                    } else if trunks.is_empty() {
-                        self.follow(
-                            &node.id,
-                            port::NO_ROUTE,
-                            no_trunk_carries_extensions(&dialled),
-                            now,
-                            out,
-                        )
-                    } else {
-                        match numbers::outgoing(directory.number_plan(), &dialled, &block.number) {
+                    if let Some(route) = &block.whatsapp {
+                        match whatsapp_number_to_dial(route, &dialled, directory) {
                             Ok(number) => {
-                                out.push(Command::DialOut {
-                                    trunks,
+                                out.push(Command::DialWhatsApp {
+                                    business_number: route.business_number.clone(),
                                     number: number.clone(),
-                                    caller_id: block.caller_id.clone(),
                                     timeout_ms: u64::from(block.ring_secs) * 1000,
                                 });
                                 self.phase = Phase::DiallingOut {
@@ -2198,15 +2222,59 @@ impl CallExecutor {
                                 };
                                 return;
                             }
-                            // A number the carrier's chosen form cannot express is not a call we can
-                            // place, and guessing another form would send it somewhere nobody asked for.
-                            Err(unwritable) => self.follow(
+                            // Nothing was placed, so it is the route's own port: the same one a dial out
+                            // takes when no trunk can carry the call.
+                            Err(reason) => self.follow(&node.id, port::NO_ROUTE, reason, now, out),
+                        }
+                    } else {
+                        let offered = dial_out_trunks(block, directory);
+                        let trunks = trunks_taking(directory, &dialled, &offered);
+                        if offered.is_empty() {
+                            self.follow(
+                            &node.id,
+                            port::NO_ROUTE,
+                            "the organisation has no trunk that carries calls out, so the call was never placed"
+                                .to_owned(),
+                            now,
+                            out,
+                        )
+                        } else if trunks.is_empty() {
+                            self.follow(
                                 &node.id,
                                 port::NO_ROUTE,
-                                unwritable_reason(&dialled, unwritable),
+                                no_trunk_carries_extensions(&dialled),
                                 now,
                                 out,
-                            ),
+                            )
+                        } else {
+                            match numbers::outgoing(
+                                directory.number_plan(),
+                                &dialled,
+                                &block.number,
+                            ) {
+                                Ok(number) => {
+                                    out.push(Command::DialOut {
+                                        trunks,
+                                        number: number.clone(),
+                                        caller_id: block.caller_id.clone(),
+                                        timeout_ms: u64::from(block.ring_secs) * 1000,
+                                    });
+                                    self.phase = Phase::DiallingOut {
+                                        node: node.id.clone(),
+                                        number,
+                                    };
+                                    return;
+                                }
+                                // A number the carrier's chosen form cannot express is not a call we can
+                                // place, and guessing another form would send it somewhere nobody asked for.
+                                Err(unwritable) => self.follow(
+                                    &node.id,
+                                    port::NO_ROUTE,
+                                    unwritable_reason(&dialled, unwritable),
+                                    now,
+                                    out,
+                                ),
+                            }
                         }
                     }
                 }

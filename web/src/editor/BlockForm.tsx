@@ -1568,6 +1568,44 @@ function Settings({
     case "dial_out":
       return (
         <>
+          <Field label="Where it goes">
+            <SwitchRow
+              label="To a WhatsApp user"
+              hint="Call the dialled number on WhatsApp from one of your business numbers that has its SIP password stored. Meta applies its own opt-in rules to calls a business starts."
+              on={block.whatsapp !== undefined}
+              onChange={(on) =>
+                onChange(
+                  on
+                    ? {
+                        ...block,
+                        whatsapp: { business_number: "" },
+                        trunks: [],
+                        every_outbound_trunk: undefined,
+                        number: { form: "e164" },
+                        caller_id: { from: "trunk" },
+                      }
+                    : { ...block, whatsapp: undefined },
+                )
+              }
+            />
+          </Field>
+          {block.whatsapp ? (
+            <>
+              <Field label="Business number" hint="The number the call comes from, in international form.">
+                <input
+                  className="input mono"
+                  value={block.whatsapp.business_number}
+                  placeholder="+442079460120"
+                  spellCheck={false}
+                  onChange={(event) => onChange({ ...block, whatsapp: { business_number: event.target.value.trim() } })}
+                />
+              </Field>
+              <Field label="Ring for">
+                <NumberInput value={block.ring_secs} min={1} max={600} suffix="seconds" onChange={(value) => onChange({ ...block, ring_secs: value ?? 30 })} />
+              </Field>
+            </>
+          ) : (
+            <>
           <Field label="Trunks" hint="Tried in order. A second one is a fallback for a carrier that is down, not a second call.">
             <SwitchRow
               label="Every outbound trunk"
@@ -1672,6 +1710,8 @@ function Settings({
           <Field label="Ring for">
             <NumberInput value={block.ring_secs} min={1} max={600} suffix="seconds" onChange={(value) => onChange({ ...block, ring_secs: value ?? 30 })} />
           </Field>
+            </>
+          )}
         </>
       );
 

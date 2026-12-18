@@ -200,6 +200,8 @@ export type Block =
       type: "dial_out";
       trunks: string[];
       every_outbound_trunk?: boolean;
+      // Set: the call goes to a WhatsApp user from this business number, through no trunk.
+      whatsapp?: { business_number: string };
       number: NumberForm;
       caller_id: CallerId;
       ring_secs: number;

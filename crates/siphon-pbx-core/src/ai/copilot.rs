@@ -704,7 +704,9 @@ fn needs_the_organisations_own_data(code: IssueCode) -> bool {
         // organisation, which no amount of the flow language supplies.
         | IssueCode::OverlappingRanges
         // Which numbers the organisation owns is its own list, which the flow language does not carry.
-        | IssueCode::NumberNotOwned => true,
+        | IssueCode::NumberNotOwned
+        // Which business numbers are bound to WhatsApp with a password is the organisation's own setup.
+        | IssueCode::WhatsAppNumberCannotCall => true,
         // Everything else is the flow language: the model has the schema and the catalogue, so it could
         // have got these right from what it was given, whatever it was told about the organisation.
         //
@@ -739,6 +741,10 @@ fn needs_the_organisations_own_data(code: IssueCode) -> bool {
         | IssueCode::NoTrunks
         // Listing trunks beside "every outbound trunk" is the flow language: drop one of the two.
         | IssueCode::TrunksBesideEveryOutboundTrunk
+        // The shape of a dial out to WhatsApp is the flow language too: the model has the schema for it.
+        | IssueCode::WhatsAppBesideTrunks
+        | IssueCode::InvalidWhatsAppNumber
+        | IssueCode::WhatsAppSetting
         | IssueCode::NoRingingExtension
         | IssueCode::NoExtensionMailbox
         | IssueCode::NoInstructions
@@ -1606,6 +1612,7 @@ mod tests {
             IssueCode::InvalidRange,
             IssueCode::OverlappingRanges,
             IssueCode::NumberNotOwned,
+            IssueCode::WhatsAppNumberCannotCall,
         ] {
             assert!(
                 needs_the_organisations_own_data(code),
@@ -1625,6 +1632,9 @@ mod tests {
             IssueCode::NoExtensions,
             IssueCode::NoTrunks,
             IssueCode::TrunksBesideEveryOutboundTrunk,
+            IssueCode::WhatsAppBesideTrunks,
+            IssueCode::InvalidWhatsAppNumber,
+            IssueCode::WhatsAppSetting,
         ] {
             assert!(
                 !needs_the_organisations_own_data(code),

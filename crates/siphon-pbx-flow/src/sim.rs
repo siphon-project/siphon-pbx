@@ -870,7 +870,11 @@ impl<'scenario> World<'scenario> {
                     targets,
                     timeout_ms,
                 } => self.ring_targets(now, targets, *timeout_ms)?,
-                Command::DialOut { timeout_ms, .. } => self.dial_out_settles(now, *timeout_ms)?,
+                // A WhatsApp user is "outside" the organisation as a carrier's callee is: the scenario's
+                // `outside` answer decides how the call ends.
+                Command::DialOut { timeout_ms, .. } | Command::DialWhatsApp { timeout_ms, .. } => {
+                    self.dial_out_settles(now, *timeout_ms)?
+                }
                 Command::Divert {
                     target, timeout_ms, ..
                 } => {
@@ -1608,6 +1612,10 @@ impl Directory for ScenarioDirectory<'_> {
 
     fn forwarding_trunks(&self) -> &[crate::ids::TrunkId] {
         self.inner.forwarding_trunks()
+    }
+
+    fn whatsapp_number_places_calls(&self, number: &str) -> bool {
+        self.inner.whatsapp_number_places_calls(number)
     }
 
     fn flow(&self, flow: &crate::ids::FlowId) -> Option<crate::directory::FlowListing> {

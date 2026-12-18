@@ -674,6 +674,9 @@ export interface WhatsAppNumber {
   /** The business number, E.164: `+` and digits. */
   number: string;
   created_at: string;
+  /** Whether Meta's SIP password for the number is stored, which lets it place calls as well as take them.
+   *  The password itself is write-only and never returned. */
+  has_password: boolean;
 }
 
 /** An organisation's WhatsApp connection (`GET /whatsapp`). */

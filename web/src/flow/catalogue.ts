@@ -45,7 +45,7 @@ export const CATALOGUE: BlockInfo[] = [
   { type: "ring_extension", name: "Ring extension", family: "people", icon: "phone", description: "Ring one person." },
   { type: "ring_group", name: "Ring group", family: "people", icon: "people", description: "Ring several people, together or in turn." },
   { type: "queue", name: "Queue", family: "people", icon: "queue", description: "Wait in line for the next free agent." },
-  { type: "dial_out", name: "Dial out", family: "people", icon: "outbound", description: "Place the call out through a trunk." },
+  { type: "dial_out", name: "Dial out", family: "people", icon: "outbound", description: "Place the call out through a trunk, or to a WhatsApp user." },
   { type: "voicemail", name: "Voicemail", family: "message", icon: "voicemail", description: "Let the caller leave a message." },
   { type: "record_call", name: "Record", family: "message", icon: "record", description: "Record the call, and tell the parties first if you like." },
   { type: "transcribe", name: "Transcribe", family: "voice_ai", icon: "transcript", description: "Transcribe the call, and optionally summarise it." },

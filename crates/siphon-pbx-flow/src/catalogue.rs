@@ -255,7 +255,7 @@ pub const fn info(kind: BlockKind) -> BlockInfo {
         BlockKind::DialOut => (
             "Dial out",
             Family::People,
-            "Place the call out through a trunk.",
+            "Place the call out through a trunk, or to a WhatsApp user.",
             PortRule::Fixed {
                 ports: &[port::NO_ANSWER, port::BUSY, port::REJECTED, port::NO_ROUTE],
             },

@@ -24,6 +24,20 @@ describe("the WhatsApp page", () => {
     expect(html).toContain("Unbind");
   });
 
+  it("says which numbers can place calls and offers a write-only password field", () => {
+    const html = page({
+      ...connection,
+      numbers: [
+        { number: "+442079460120", created_at: "2026-11-02T09:00:00Z", has_password: true },
+        { number: "+442079460121", created_at: "2026-11-02T09:00:00Z", has_password: false },
+      ],
+    });
+    expect(html).toContain("takes and places calls");
+    expect(html).toContain("takes calls only");
+    expect(html).toContain('type="password"');
+    expect(html).toContain("opt-in rules");
+  });
+
   it("gives the steps on Meta's side with the organisation's own hostname and the TLS port filled in", () => {
     const html = page(connection);
     expect(html).toContain("These steps are Meta&#x27;s");

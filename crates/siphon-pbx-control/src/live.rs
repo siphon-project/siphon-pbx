@@ -380,6 +380,7 @@ impl CallControl for LiveCall {
             // Legs built by [`crate::actor::outbound_leg`] are never a WhatsApp caller's, so this is the
             // adapter refusing what no caller of it can send, rather than choosing media for it.
             refuse_a_breakout(caller, &legs)?;
+            crate::whatsapp_dial::refuse(caller, &legs)?;
             let mut arguments = outbound_arguments(
                 &legs,
                 caller,
@@ -2139,6 +2140,22 @@ fn refuse_a_breakout(caller: CallerOrigin, legs: &[OutboundLeg]) -> Result<(), V
     })
 }
 
+/// The profile the whole dial is offered under: a dial to WhatsApp has its own, by the caller's media, and
+/// every other dial is chosen by the caller and the carrier as it always was.
+fn dial_profile_name(
+    legs: &[OutboundLeg],
+    caller: CallerOrigin,
+    teams_caller: bool,
+) -> &'static str {
+    match crate::whatsapp_dial::is_a_dial_to_whatsapp(legs)
+        .then(|| crate::whatsapp_dial::profile(caller))
+        .flatten()
+    {
+        Some(profile) => profile,
+        None => outbound_profile(caller, carrier_media_of(legs), teams_caller),
+    }
+}
+
 fn outbound_arguments(
     legs: &[OutboundLeg],
     caller: CallerOrigin,
@@ -2156,9 +2173,12 @@ fn outbound_arguments(
             let mut target = serde_json::json!({
                 "uri": leg.uri,
                 "to": leg.uri,
-                "next_hop": leg.next_hop,
                 "headers": header_object(&leg.headers),
             });
+            // A WhatsApp leg goes through its static group, which siphon-sip refuses a `next_hop` beside.
+            if !leg.whatsapp {
+                target["next_hop"] = serde_json::json!(leg.next_hop);
+            }
             // A leg to the node that owns its trunk faces that node's engine, plain RTP, and presents this
             // node's cluster address as its Contact host, exactly as a phone rung on another node does
             // ([`node_target`]). Its profile is its own, so a hunt that also leaves from here offers each
@@ -2184,6 +2204,7 @@ fn outbound_arguments(
             if let Some(credentials) = leg.credentials_object() {
                 target["credentials"] = credentials;
             }
+            crate::whatsapp_dial::extend_target(&mut target, leg, caller);
             target
         })
         .collect();
@@ -2193,7 +2214,7 @@ fn outbound_arguments(
         "timeout": timeout_ms.div_ceil(1000).max(1),
         // Without a profile the phone's own SDP goes out untouched: its crypto lines and its private
         // connection address, neither of which a carrier can use.
-        "profile": outbound_profile(caller, carrier_media_of(legs), teams_caller),
+        "profile": dial_profile_name(legs, caller, teams_caller),
     });
     apply_when_answered(&mut arguments, when_answered);
     arguments
@@ -2300,6 +2321,7 @@ mod tests {
                 node: "node-a".to_owned(),
                 contact_host: "198.51.100.3".to_owned(),
             }),
+            whatsapp: false,
         };
         let here = OutboundLeg {
             credentials: None,
@@ -2310,6 +2332,7 @@ mod tests {
             p_asserted_identity: None,
             headers: Vec::new(),
             relay: None,
+            whatsapp: false,
         };
         let arguments = outbound_arguments(
             &[relayed, here],
@@ -2341,6 +2364,59 @@ mod tests {
     }
 
     #[test]
+    fn a_dial_to_whatsapp_goes_through_the_group_barred_with_credentials_and_its_own_profile() {
+        let leg = crate::whatsapp_dial::whatsapp_leg(
+            crate::resolve::WhatsAppRoute {
+                proxy_host: "wa.meta.vc".to_owned(),
+                credentials: siphon_pbx_core::trunks::DigestAccount {
+                    username: "+15550123".to_owned(),
+                    password: "pw-1".to_owned(),
+                    realm: None,
+                },
+            },
+            "+15550123",
+            "+15550100",
+        );
+        let arguments = outbound_arguments(
+            std::slice::from_ref(&leg),
+            CallerOrigin::RegisteredPhone,
+            false,
+            30_000,
+            WhenAnswered::ConnectTheWaitingCaller,
+        );
+        let target = &arguments["targets"][0];
+        assert_eq!(target["gateway_group"], "whatsapp");
+        assert!(target.get("next_hop").is_none(), "{target}");
+        assert_eq!(target["uri"], "sip:+15550100@wa.meta.vc");
+        assert_eq!(target["session_modification"], "barred");
+        assert_eq!(target["credentials"]["username"], "+15550123");
+        assert_eq!(target["credentials"]["password"], "pw-1");
+        assert_eq!(
+            target["profile"],
+            siphon_pbx_core::siphon_sip::PHONE_TO_WHATSAPP_PROFILE
+        );
+        assert_eq!(
+            arguments["profile"],
+            siphon_pbx_core::siphon_sip::PHONE_TO_WHATSAPP_PROFILE
+        );
+        // The control: a carrier leg carries neither barring nor credentials.
+        let carrier = OutboundLeg {
+            whatsapp: false,
+            credentials: None,
+            ..leg
+        };
+        let plain = outbound_arguments(
+            &[carrier],
+            CallerOrigin::RegisteredPhone,
+            false,
+            30_000,
+            WhenAnswered::ConnectTheWaitingCaller,
+        );
+        assert!(plain["targets"][0].get("credentials").is_none());
+        assert!(plain["targets"][0].get("session_modification").is_none());
+    }
+
+    #[test]
     fn a_call_out_presents_the_trunks_own_identity_as_its_from() {
         // The carrier looks its account up by the From user. Left to the framework that is the
         // extension, which matches no account, so the INVITE is challenged for ever.
@@ -2354,6 +2430,7 @@ mod tests {
                 from: Some("sip:account@carrier.test".to_owned()),
                 p_asserted_identity: Some("sip:+15550123@carrier.test".to_owned()),
                 headers: Vec::new(),
+                whatsapp: false,
             }],
             CallerOrigin::RegisteredPhone,
             false,
@@ -2379,6 +2456,7 @@ mod tests {
             from: None,
             p_asserted_identity: None,
             headers: Vec::new(),
+            whatsapp: false,
         };
         let arguments = outbound_arguments(
             &[leg("carrier.test"), leg("backup.test")],
@@ -2449,6 +2527,7 @@ mod tests {
             from: Some("sip:account@carrier.test".to_owned()),
             p_asserted_identity: None,
             headers: Vec::new(),
+            whatsapp: false,
         };
         let legs = [leg];
         assert_eq!(
@@ -2487,6 +2566,7 @@ mod tests {
             headers: Vec::new(),
             carrier_media,
             relay: None,
+            whatsapp: false,
         }
     }
 
@@ -2611,6 +2691,7 @@ mod tests {
             from: Some(format!("sip:{account}@{host}")),
             p_asserted_identity: None,
             headers: Vec::new(),
+            whatsapp: false,
         };
         let arguments = outbound_arguments(
             &[leg("first.test", "one"), leg("second.test", "two")],
@@ -2637,6 +2718,7 @@ mod tests {
                 from: None,
                 p_asserted_identity: None,
                 headers: Vec::new(),
+                whatsapp: false,
             }],
             CallerOrigin::RegisteredPhone,
             false,
@@ -2946,6 +3028,7 @@ mod tests {
             from: Some("sip:account@carrier.test".to_owned()),
             p_asserted_identity: None,
             headers: Vec::new(),
+            whatsapp: false,
         }];
         let bridged = outbound_arguments(
             &legs,
@@ -3885,6 +3968,7 @@ mod tests {
             from: Some("sip:account@carrier.test".to_owned()),
             p_asserted_identity: Some("sip:+15550123@office.test".to_owned()),
             headers: vec![("X-Reason".to_owned(), "transfer".to_owned())],
+            whatsapp: false,
         };
         let dial = transfer_dial_to_a_carrier(&leg);
         assert_eq!(dial.next_hop.as_deref(), Some(leg.next_hop.as_str()));
@@ -5375,6 +5459,7 @@ mod tests {
             carrier_media: trunks::CarrierMedia::Plain,
             next_hop: "sip:carrier.test:5060".to_owned(),
             relay: None,
+            whatsapp: false,
         };
         let legs = [leg];
         assert!(matches!(

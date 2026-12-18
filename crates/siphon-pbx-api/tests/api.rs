@@ -25981,6 +25981,120 @@ async fn an_arnacon_identity_bound_in_one_organisation_is_refused_to_another_unt
     test.finish().await.expect("cleanup");
 }
 
+/// **A WhatsApp number's SIP password is write-only: stored by the administrator, reported only as
+/// `has_password`, and found nowhere afterwards.**
+///
+/// The password is in no response, no listing, no audit entry and no error (a malformed body is refused
+/// without being echoed). Each refusal is beside the write that succeeds: an operator acting as the
+/// organisation binds the number but may not set a password, and a deployment with no master key refuses to
+/// store one.
+#[tokio::test]
+async fn a_whatsapp_numbers_sip_password_is_write_only_and_found_nowhere_afterwards() {
+    const SECRET: &str = "meta-sip-password-7731";
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut plain_operator, plain_office) = onboard(&test).await;
+    let mut office = plain_office.as_taking_whatsapp();
+    let number = "/api/v1/whatsapp/numbers/+442079460120";
+    let added = office
+        .json(
+            "POST",
+            "/api/v1/trunks/numbers",
+            json!({ "from": "+442079460120" }),
+        )
+        .await;
+    assert_eq!(added.status, StatusCode::CREATED, "{}", added.body);
+
+    // Bound without one: it takes calls and cannot place them.
+    let bound = office.json("PUT", number, json!({})).await;
+    assert_eq!(bound.status, StatusCode::OK, "{}", bound.body);
+    assert_eq!(bound.body["has_password"], json!(false));
+
+    // A malformed body is refused beside the one that is accepted, and never echoed.
+    for body in [
+        json!({ "password": SECRET, "extra": 1 }),
+        json!({ "pasword": SECRET }),
+        json!({ "password": [SECRET] }),
+        json!({ "password": "" }),
+    ] {
+        let refused = office.json("PUT", number, body).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            refused.body
+        );
+        assert!(
+            !refused.body.to_string().contains(SECRET),
+            "a refusal echoed the password: {}",
+            refused.body
+        );
+    }
+    let still = office.get("/api/v1/whatsapp").await;
+    assert_eq!(still.body["numbers"][0]["has_password"], json!(false));
+
+    let stored = office
+        .json("PUT", number, json!({ "password": SECRET }))
+        .await;
+    assert_eq!(stored.status, StatusCode::OK, "{}", stored.body);
+    assert_eq!(stored.body["has_password"], json!(true));
+    assert!(!stored.body.to_string().contains(SECRET), "{}", stored.body);
+    // Binding again with no body keeps it.
+    let kept = office.json("PUT", number, json!({})).await;
+    assert_eq!(kept.body["has_password"], json!(true), "{}", kept.body);
+
+    // Nothing that reads it back holds it.
+    let listed = office.get("/api/v1/whatsapp").await;
+    assert_eq!(listed.body["numbers"][0]["has_password"], json!(true));
+    assert!(!listed.body.to_string().contains(SECRET), "{}", listed.body);
+    let log = office.get("/api/v1/audit").await;
+    assert!(
+        log.body.as_array().expect("a log").iter().any(|entry| {
+            entry["action"] == "whatsapp_number.password_set" && entry["subject"] == "+442079460120"
+        }),
+        "{}",
+        log.body
+    );
+    assert!(!log.body.to_string().contains(SECRET), "{}", log.body);
+
+    // An operator acting as the organisation may bind a number but not set a password, beside the same
+    // request without one.
+    let id = organisation_id(&mut plain_operator, "office.test").await;
+    let entered = enter_as_the_operator(&mut plain_operator, &id, "office.test").await;
+    let mut inside = entered.as_taking_whatsapp();
+    let refused = inside
+        .json("PUT", number, json!({ "password": "another-secret" }))
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert!(
+        !refused.body.to_string().contains("another-secret"),
+        "{}",
+        refused.body
+    );
+
+    // No master key, no stored password: refused, with the same request that has none accepted.
+    let mut keyless = App::serving_with(&test, OPERATOR_URL, "office.test", None)
+        .at("office.test")
+        .as_taking_whatsapp();
+    keyless.cookie = office.cookie.clone();
+    let without_key = keyless
+        .json("PUT", number, json!({ "password": SECRET }))
+        .await;
+    assert_eq!(
+        without_key.status,
+        StatusCode::CONFLICT,
+        "{}",
+        without_key.body
+    );
+    assert!(
+        !without_key.body.to_string().contains(SECRET),
+        "{}",
+        without_key.body
+    );
+    let no_password = keyless.json("PUT", number, json!({})).await;
+    assert_eq!(no_password.status, StatusCode::OK, "{}", no_password.body);
+    test.finish().await.expect("cleanup");
+}
+
 /// **An IMS subscriber's message-summary subscription is trusted by the S-CSCF's address and is its own
 /// mailbox's only; once recorded, the mailbox's changes reach it in its own IMS domain.**
 ///

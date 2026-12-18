@@ -47,7 +47,9 @@ use siphon_pbx_core::calls::{
 use siphon_pbx_core::originate::{
     Destination, Limits, Originate, Permit, Refusal, Request, Requester,
 };
-use siphon_pbx_core::siphon_sip::{ANCHOR_PROFILE, PHONE_ANCHOR_PROFILE, voice_bot_profile_name};
+use siphon_pbx_core::siphon_sip::{
+    ANCHOR_PROFILE, PHONE_ANCHOR_PROFILE, voice_bot_profile_name, whatsapp_voice_bot_profile_name,
+};
 use siphon_pbx_core::voice_sessions::{SessionBrief, SessionOwner, SessionToken};
 use siphon_pbx_flow::executor::{Outcome, Step, TraceEntry};
 use siphon_pbx_flow::ids::{ExtensionId, TrunkId};
@@ -116,6 +118,11 @@ pub struct Placement {
     /// than to a carrier: this node's cluster address, so that node's in-dialog requests reach this one.
     /// `None` presents siphon-sip's advertised Contact.
     pub contact_host: Option<String>,
+    /// Set for a call placed to a WhatsApp user, whose digest account ([`Self::credentials`]) answers Meta's
+    /// challenge. Such a call goes through the static `whatsapp` gateway group instead of a next hop, is also
+    /// barred per leg, and is offered with the engine making the INVITE's offer (Meta refuses an INVITE
+    /// without SDP).
+    pub whatsapp: bool,
 }
 
 /// What a placed call says about itself, in order.
@@ -218,8 +225,11 @@ pub(crate) fn originate_media(placement: &Placement) -> Result<OriginateMedia, V
         profile: Some(placement.profile.to_owned()),
         ws_uri: placement.ws_uri.clone(),
         media_flags,
-        // Offerless, as every originate here has gone out: siphon-sip offers the callee's answer onward.
-        offer: None,
+        // Offerless, as every originate here has gone out: siphon-sip offers the callee's answer onward. A
+        // call to WhatsApp is the exception: Meta refuses an INVITE without SDP, so the engine makes the offer.
+        offer: placement
+            .whatsapp
+            .then_some(siphon_control_client::DialOffer::Early),
     })
 }
 
@@ -231,7 +241,10 @@ fn originate_options(placement: &Placement) -> OriginateOptions {
         from_display: placement.from_display.clone(),
         to_display: None,
         next_hop: placement.next_hop.clone(),
-        gateway_group: None,
+        // The static group a WhatsApp leg goes through, which siphon-sip refuses a `next_hop` beside.
+        gateway_group: placement
+            .whatsapp
+            .then(|| siphon_pbx_core::siphon_sip::WHATSAPP_GATEWAY_GROUP.to_owned()),
         p_asserted_identity: placement.p_asserted_identity.clone(),
         privacy: None,
         headers: placement.headers.clone(),
@@ -246,9 +259,13 @@ fn originate_options(placement: &Placement) -> OriginateOptions {
         contact_host: placement.contact_host.clone(),
         contact_user: None,
         // The gateway group's own setting, which is what every originate has had so far.
-        session_modification: None,
+        // A leg to WhatsApp is barred per leg as well as by the `whatsapp` group it goes through.
+        session_modification: placement
+            .whatsapp
+            .then_some(siphon_control_client::SessionModification::Barred),
         // The trunk's own account answers the carrier's challenge ahead of the group's, so a carrier host
-        // shared by trunks with different accounts is never answered with another's.
+        // shared by trunks with different accounts is never answered with another's. A WhatsApp leg carries
+        // the business number's account the same way.
         credentials: placement
             .credentials
             .as_ref()
@@ -601,7 +618,11 @@ impl Ending {
 /// Where the outbound flow sends the number.
 struct Routing {
     /// Each trunk the flow names that still exists, in the flow's order, with the leg it is reached by.
+    /// Empty when the flow sends the number to WhatsApp, which is [`Self::whatsapp`] instead.
     legs: Vec<(TrunkId, OutboundLeg)>,
+    /// The leg to a WhatsApp user, when the flow sends the number there. Only ever set for a call placed for
+    /// a voice bot ([`Run::route`]); every other placed call refuses WhatsApp before it gets here.
+    whatsapp: Option<OutboundLeg>,
     /// The number as the flow wrote it for the carrier.
     number: String,
     caller_id: CallerId,
@@ -794,7 +815,11 @@ impl Run<'_> {
     }
 
     /// Where the organisation's outbound flow sends the number, for a call whose caller is `caller_number`.
-    async fn route(&mut self, caller_number: &str) -> Result<Routing, Ending> {
+    ///
+    /// `for_a_bot` is whether the call is handed to one of the organisation's voice bots, the one placed call
+    /// that may be sent to a WhatsApp user: the other two (a flow's own, an extension's phone then the number)
+    /// have no media shape for it, and refuse it here, loudly, rather than place a leg Meta would fail.
+    async fn route(&mut self, caller_number: &str, for_a_bot: bool) -> Result<Routing, Ending> {
         let services = &self.context.services;
         let now = self.now();
         // A call placed from an extension runs that extension's own outbound flow when it names one, as the
@@ -850,6 +875,15 @@ impl Run<'_> {
                 } => (trunks, number, caller_id, ring_secs),
                 crate::transfer_route::Routed::NotPlaced { why } => {
                     return Err(Ending::failed(why));
+                }
+                crate::transfer_route::Routed::OutToWhatsApp {
+                    business_number,
+                    number,
+                    ring_secs,
+                } => {
+                    return self
+                        .route_to_whatsapp(&business_number, &number, ring_secs, for_a_bot)
+                        .await;
                 }
             };
         // A call placed from one of the organisation's extensions shows that extension's outbound caller ID
@@ -914,8 +948,82 @@ impl Run<'_> {
         ));
         Ok(Routing {
             legs,
+            whatsapp: None,
             number,
             caller_id,
+            ring_secs: u64::from(ring_secs).max(1),
+        })
+    }
+
+    /// The leg to a WhatsApp user for a call the organisation's outbound flow sent there, or why there is none.
+    ///
+    /// Refused, with the call's context, for any placed call but one handed to a voice bot, and for a business
+    /// number that is not bound with its password stored (or a deployment that takes no WhatsApp calls). The
+    /// caller is the organisation's own API token and its own bot, so there is no caller to refuse as a
+    /// carrier's or WhatsApp's: that refusal lives with the dial a phone places.
+    async fn route_to_whatsapp(
+        &mut self,
+        business_number: &str,
+        number: &str,
+        ring_secs: u16,
+        for_a_bot: bool,
+    ) -> Result<Routing, Ending> {
+        if !for_a_bot {
+            tracing::error!(
+                organisation = %self.tenant(),
+                call_id = self.request.call_id,
+                business_number,
+                number,
+                "{}",
+                crate::transfer_route::WHATSAPP_NOT_HERE
+            );
+            return Err(Ending::failed(crate::transfer_route::WHATSAPP_NOT_HERE));
+        }
+        let reach = self
+            .context
+            .services
+            .resolver
+            .whatsapp_route(self.tenant(), business_number)
+            .await;
+        let route = match reach {
+            Ok(crate::resolve::WhatsAppReach::Ready(route)) => route,
+            Ok(crate::resolve::WhatsAppReach::Refused(reason)) => {
+                tracing::error!(
+                    organisation = %self.tenant(),
+                    call_id = self.request.call_id,
+                    business_number,
+                    number,
+                    reason,
+                    "a call placed for a voice bot cannot be sent to WhatsApp"
+                );
+                return Err(Ending::failed(format!(
+                    "the call cannot be sent to WhatsApp: {reason}"
+                )));
+            }
+            Err(error) => {
+                tracing::error!(
+                    organisation = %self.tenant(),
+                    call_id = self.request.call_id,
+                    business_number,
+                    number,
+                    %error,
+                    "the business number's WhatsApp account could not be read"
+                );
+                return Err(Ending::failed(format!(
+                    "the business number's WhatsApp account could not be read: {error}"
+                )));
+            }
+        };
+        let leg = crate::whatsapp_dial::whatsapp_leg(route, business_number, number);
+        self.note(format!(
+            "the outbound flow sends it to {number} on WhatsApp, from {business_number}"
+        ));
+        Ok(Routing {
+            legs: Vec::new(),
+            whatsapp: Some(leg),
+            number: number.to_owned(),
+            // The business number is what the call presents; no other identity is written.
+            caller_id: CallerId::Trunk,
             ring_secs: u64::from(ring_secs).max(1),
         })
     }
@@ -927,7 +1035,7 @@ impl Run<'_> {
         instructions: &str,
         max_secs: u16,
     ) -> Ending {
-        let routing = match self.route("").await {
+        let routing = match self.route("", true).await {
             Ok(routing) => routing,
             Err(ending) => return ending,
         };
@@ -950,8 +1058,15 @@ impl Run<'_> {
             bot: bot.clone(),
         };
         let mut last = Ending::failed("no trunk could place the call");
-        for (trunk, leg) in &routing.legs {
-            self.trunk = Some(trunk.clone());
+        // The trunks the flow named, or the one leg to WhatsApp when it sent the number there.
+        let attempts: Vec<(Option<&TrunkId>, &OutboundLeg)> = routing
+            .legs
+            .iter()
+            .map(|(trunk, leg)| (Some(trunk), leg))
+            .chain(routing.whatsapp.iter().map(|leg| (None, leg)))
+            .collect();
+        for (trunk, leg) in attempts {
+            self.trunk = trunk.cloned();
             let context = match reached.context {
                 BotContext::None => None,
                 level => {
@@ -1010,7 +1125,13 @@ impl Run<'_> {
                 target: Target::Uri(leg.uri.clone()),
                 // The called party is reached through a carrier, so it takes no source hint; the bot's own
                 // media setting picks the treatment, by the rule every hand-over to a bot uses.
-                profile: voice_bot_profile_name(reached.media, false),
+                // Toward WhatsApp the half that faces the far end is Meta's (SDES-SRTP and Opus), which is the
+                // WhatsApp bot profile's; toward a carrier it takes no source hint.
+                profile: if leg.whatsapp {
+                    whatsapp_voice_bot_profile_name(reached.media)
+                } else {
+                    voice_bot_profile_name(reached.media, false)
+                },
                 ws_uri: Some(reached.endpoint.for_call(token.as_str())),
                 bot: Some(crate::control::BotLeg {
                     bot: owner.bot.as_str().to_owned(),
@@ -1020,11 +1141,12 @@ impl Run<'_> {
                 from: leg.from.clone(),
                 from_display: None,
                 p_asserted_identity: leg.p_asserted_identity.clone(),
-                next_hop: Some(leg.next_hop.clone()),
+                next_hop: (!leg.whatsapp).then(|| leg.next_hop.clone()),
                 credentials: leg.credentials.clone(),
                 headers: leg.headers.clone(),
                 timeout_secs: routing.ring_secs,
                 contact_host: leg.relay.as_ref().map(|relay| relay.contact_host.clone()),
+                whatsapp: leg.whatsapp,
             };
             let adoption = Adoption {
                 // Named once siphon-sip has placed the call and said what its Call-ID is.
@@ -1060,7 +1182,7 @@ impl Run<'_> {
                 Attempt::NextTrunk(ending) => {
                     self.note(format!(
                         "trunk {} did not take the call ({}); a phone's call out would move on, and so does this",
-                        trunk,
+                        trunk.map_or("whatsapp", TrunkId::as_str),
                         ending
                             .final_code
                             .map_or_else(|| "no response".to_owned(), |code| code.to_string())
@@ -1083,7 +1205,7 @@ impl Run<'_> {
     /// engine and the flow's blocks (a prompt, a recording, a voice bot) are carried out on a call that is
     /// answered and anchored, which is the state the executor is started in (`CallExecutor::start_answered`).
     async fn hand_to_a_flow(&mut self, flow: &siphon_pbx_core::FlowId) -> Ending {
-        let routing = match self.route("").await {
+        let routing = match self.route("", false).await {
             Ok(routing) => routing,
             Err(ending) => return ending,
         };
@@ -1135,11 +1257,12 @@ impl Run<'_> {
                 from: leg.from.clone(),
                 from_display: None,
                 p_asserted_identity: leg.p_asserted_identity.clone(),
-                next_hop: Some(leg.next_hop.clone()),
+                next_hop: (!leg.whatsapp).then(|| leg.next_hop.clone()),
                 credentials: leg.credentials.clone(),
                 headers: leg.headers.clone(),
                 timeout_secs: routing.ring_secs,
                 contact_host: leg.relay.as_ref().map(|relay| relay.contact_host.clone()),
+                whatsapp: leg.whatsapp,
             };
             let adoption = Adoption {
                 // Named once siphon-sip has placed the call and said what its Call-ID is.
@@ -1496,7 +1619,7 @@ impl Run<'_> {
         self.caller_extension = Some(ExtensionId::from(extension));
         self.caller_number = extension.to_owned();
         // Routed before anything rings, so a number the flow refuses rings nobody.
-        let routing = match self.route(extension).await {
+        let routing = match self.route(extension, false).await {
             Ok(routing) => routing,
             Err(ending) => return ending,
         };
@@ -1544,6 +1667,7 @@ impl Run<'_> {
             headers: Vec::new(),
             timeout_secs: EXTENSION_RING_SECS,
             contact_host: None,
+            whatsapp: false,
         };
         self.context.reattachments.own(&channel);
         let mut placed = match self.context.placer.place(placement).await {

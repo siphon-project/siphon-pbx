@@ -948,6 +948,10 @@ pub enum CallerOrigin {
 /// Why a leg to an outside line is refused for a WhatsApp call, as it is logged and as a refusal names it.
 pub const WHATSAPP_NO_BREAKOUT: &str = "a WhatsApp call may not leave through an outside line";
 
+/// Why a call to a WhatsApp user is refused for a caller that is not one of the organisation's own clients.
+pub const WHATSAPP_ONLY_FROM_OWN_CLIENTS: &str =
+    "only a phone or browser of the organisation may place a call to a WhatsApp user";
+
 impl CallerOrigin {
     /// Whether the caller's own leg is a WebRTC browser leg: a registered browser, or a web call. What the
     /// media profile is chosen by, and nothing else: it says nothing of what the caller may do.
@@ -969,6 +973,17 @@ impl CallerOrigin {
     /// follows the call's origin, which a transfer does not change.
     pub fn may_leave_through_an_outside_line(self) -> bool {
         !self.is_whatsapp()
+    }
+
+    /// Whether a call from this caller may be placed to a WhatsApp user (a dial out to WhatsApp): only the
+    /// organisation's own registered clients, a desk phone or a browser, may.
+    ///
+    /// **False for a call a carrier delivered** (that would be a PSTN call broken out into WhatsApp, which
+    /// a business account is not for), **for a WhatsApp caller** (WhatsApp to WhatsApp is no use case), and
+    /// for a web call, which is not one of the organisation's own clients. The same question as
+    /// [`Self::is_registered`], named for what it decides so a later origin has to be considered here.
+    pub fn may_place_a_whatsapp_call(self) -> bool {
+        self.is_registered()
     }
 
     /// Whether the caller is one of the organisation's own registered clients, a desk phone or a browser.
@@ -1076,6 +1091,11 @@ pub struct OutboundLeg {
     /// another node's siphon-sip ([`Self::relay`]): that node opens the account itself for the leg it puts
     /// on the carrier, so the password never crosses the cluster hop. Its `Debug` never shows the password.
     pub credentials: Option<siphon_pbx_core::trunks::DigestAccount>,
+    /// Set on a leg that goes to a WhatsApp user: it is sent through the static `whatsapp` gateway group
+    /// (which is barred, and addresses Meta over TLS) instead of to [`Self::next_hop`], barred per leg as well,
+    /// with WhatsApp's own media profile ([`crate::live`]). [`Self::credentials`] is then the business number's
+    /// account, which answers Meta's challenge.
+    pub whatsapp: bool,
 }
 
 impl OutboundLeg {

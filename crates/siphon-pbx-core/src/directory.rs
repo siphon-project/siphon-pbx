@@ -300,6 +300,10 @@ pub async fn load_with_cluster_busy(
             directory = directory.with_forwarding_trunk(id);
         }
     }
+    // The business numbers that can place a call to WhatsApp: a dial out naming any other takes `no_route`.
+    for number in crate::whatsapp::placing_calls(database, tenant).await? {
+        directory = directory.with_whatsapp_number_placing_calls(number);
+    }
     if let Some(plan) = organisation::dialling_plan(database, tenant).await? {
         directory = directory.with_number_plan(plan);
     }

@@ -6,10 +6,12 @@
   "numbers": [
     {
       "created_at": "2026-01-01T00:00:00Z",
+      "has_password": false,
       "number": "+442079460120"
     },
     {
       "created_at": "2026-01-01T00:00:00Z",
+      "has_password": false,
       "number": "+442079460121"
     }
   ],

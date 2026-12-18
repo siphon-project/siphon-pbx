@@ -267,6 +267,20 @@ pub async fn route_a_number_out(
         crate::transfer_route::Routed::NotPlaced { why } => {
             Err(Refused::new("outbound_flow_refuses", why))
         }
+        crate::transfer_route::Routed::OutToWhatsApp {
+            business_number, ..
+        } => {
+            tracing::error!(
+                organisation = %tenant,
+                business_number,
+                "{}; refusing the bot's transfer",
+                crate::transfer_route::WHATSAPP_NOT_HERE
+            );
+            Err(Refused::new(
+                "outbound_flow_refuses",
+                crate::transfer_route::WHATSAPP_NOT_HERE,
+            ))
+        }
     }
 }
 

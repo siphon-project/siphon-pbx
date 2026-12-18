@@ -254,7 +254,7 @@
       "type": "queue"
     },
     {
-      "description": "Place the call out through a trunk.",
+      "description": "Place the call out through a trunk, or to a WhatsApp user.",
       "family": "people",
       "name": "Dial out",
       "ports": {

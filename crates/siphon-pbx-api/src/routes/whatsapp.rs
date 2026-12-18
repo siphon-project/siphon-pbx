@@ -9,9 +9,11 @@
 //! of its own rather than stored. Taking a number away is always accepted.
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use siphon_pbx_core::trunks::Password;
 use siphon_pbx_core::whatsapp::{self, WhatsAppNumber};
 use siphon_pbx_core::{hostnames, tenants};
 
@@ -37,6 +39,16 @@ pub struct WhatsAppConnection {
     pub sip_domain: Option<String>,
     /// The numbers the organisation takes WhatsApp calls on.
     pub numbers: Vec<WhatsAppNumber>,
+}
+
+/// What binding a number may carry: the SIP password Meta issued for it, which lets the number place calls
+/// to WhatsApp users and not only take them. Write-only: it is sealed and never returned, only whether one is
+/// held (`has_password`).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BindBody {
+    #[serde(default)]
+    password: Option<Password>,
 }
 
 /// Refused because this deployment names no network of Meta's, so a number bound could never be called.
@@ -68,24 +80,60 @@ pub async fn connection(
     }))
 }
 
-/// Bind one of the organisation's own numbers to take WhatsApp calls. Accepted again for a number already
-/// bound, which changes nothing.
+/// Bind one of the organisation's own numbers to take WhatsApp calls, optionally storing the SIP password Meta
+/// issued for it so the number can place calls too. The body is optional: none binds the number and keeps any
+/// password it holds; `{"password": "..."}` stores (or replaces) one. Accepted again for a number already
+/// bound.
 ///
-/// [`Acting`]: an ordinary change, so an operator acting as the organisation may make it, recorded against
-/// them. Refused on a deployment that takes no WhatsApp calls (409), for a number the organisation does not
-/// own or that is no number (422), and for one another organisation has bound (409).
+/// [`Acting`]: an ordinary change, so an operator acting as the organisation may bind a number, recorded
+/// against them, but **may not set a password** (a stored secret would outlive the session). Refused on a
+/// deployment that takes no WhatsApp calls (409), for a number the organisation does not own, that is no number,
+/// or a password that cannot be stored (422), for a password with no master key to seal it (409), and for a
+/// number another organisation has bound (409). **A malformed body is refused without echoing it**, since it may
+/// hold the password.
 pub async fn bind(
     State(state): State<AppState>,
     acting: Acting<section::Integrations>,
     Path(number): Path<String>,
+    body: Bytes,
 ) -> ApiResult<Json<WhatsAppNumber>> {
     if !state.whatsapp.is_enabled() {
         return Err(not_enabled());
     }
+    let password = if body.is_empty() {
+        None
+    } else {
+        serde_json::from_slice::<BindBody>(&body)
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_body",
+                    "the body is empty or {\"password\": \"...\"}",
+                )
+            })?
+            .password
+    };
+    if password.is_some() {
+        acting.may_set_a_secret()?;
+    }
     let organisation = acting.organisation();
-    let bound =
-        whatsapp::bind(&state.database, acting.audit_actor(), organisation, &number).await?;
-    tracing::info!(organisation = %organisation, number = %bound.number, "WhatsApp number bound");
+    let bound = whatsapp::bind(
+        &state.database,
+        acting.audit_actor(),
+        acting.secret_authority(),
+        state.master_key.as_deref(),
+        organisation,
+        &number,
+        password.as_ref(),
+    )
+    .await?;
+    // The number and the fact of a password, never the password.
+    tracing::info!(
+        organisation = %organisation,
+        number = %bound.number,
+        has_password = bound.has_password,
+        "WhatsApp number bound"
+    );
     Ok(Json(bound))
 }
 

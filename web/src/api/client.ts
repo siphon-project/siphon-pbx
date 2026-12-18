@@ -943,7 +943,10 @@ export const api = {
    *  for a number the organisation does not own. */
   whatsapp: {
     get: () => get<WhatsAppConnection>("/whatsapp"),
-    bind: (number: string) => put<WhatsAppNumber>(`/whatsapp/numbers/${segment(number)}`, {}),
+    /** Binds a number, optionally with Meta's SIP password for it (write-only; binding again without one keeps
+     *  the stored password). */
+    bind: (number: string, password?: string) =>
+      put<WhatsAppNumber>(`/whatsapp/numbers/${segment(number)}`, password ? { password } : {}),
     unbind: (number: string) => remove(`/whatsapp/numbers/${segment(number)}`),
   },
 
