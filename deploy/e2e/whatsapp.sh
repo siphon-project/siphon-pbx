@@ -32,6 +32,15 @@
 #   g  the identical flow, number and INVITE from a configured inbound trunk instead of from Meta   the
 #                                   carrier receives exactly one INVITE: the positive control for (f), so
 #                                   (f) is the origin deciding and not a trunk that cannot be reached
+#   h  an extension calls a WhatsApp user through the organisation's outbound flow, from a business number
+#                                   whose Meta SIP password is stored (a fake Meta edge, whatsapp_meta.py, listens
+#                                   where the whatsapp gateway group points). Without a password the dial-out takes
+#                                   its no-route port and Meta receives NO INVITE; with a wrong one Meta challenges
+#                                   (407), refuses the digest (403) and the caller gets a final failure, not a hang;
+#                                   with the right one the digest verifies, the INVITE presents the business number
+#                                   as From and P-Asserted-Identity, offers SDES-SRTP with Opus, SRTP flows both ways
+#                                   and Meta receives no re-INVITE or UPDATE. The password is in no log and no API
+#                                   response
 #
 # It runs the stack for real, so it runs in CI; locally it needs Docker with Compose 2.24 or newer, curl, jq
 # and openssl. Everything the stack publishes goes to loopback. SIPHON_PBX_E2E_PROJECT names the compose
@@ -75,8 +84,8 @@ export SIPHON_PBX_TLS_PROXY_ADDRESS="$network_prefix.10"
 stranger_address="$network_prefix.50"
 export SIPHON_PBX_CERTIFICATE_ISSUER=internal
 export SIPHON_PBX_WHATSAPP_SIGNALLING_NETWORKS="$network_prefix.128/25"
-# Meta's SIP host, which only a call toward a WhatsApp user is sent to: nothing here places one, so a closed
-# loopback port keeps a run off the internet.
+# Meta's SIP host, which only a call toward a WhatsApp user is sent to: step (h) starts a fake Meta edge on this
+# loopback port in the stack's namespace, and until then it is closed, which keeps a run off the internet.
 export SIPHON_PBX_WHATSAPP_PROXY=127.0.0.1:5099
 https_port=""
 
@@ -549,5 +558,112 @@ for _ in $(seq 20); do
 done
 [ "$reached" = 1 ] || fail "the carrier received $reached INVITEs from the trunk caller, not one: $(cat "$carrier_log")"
 printf '   (the carrier received: %s)\n' "$(grep '^INVITE' "$carrier_log")"
+
+# ── h ──────────────────────────────────────────────────────────────────────────────────────────────────────
+
+step "h: an extension calls a WhatsApp user through the outbound flow: no password, a wrong one, then the right one"
+outbound_number=+442079460123
+callee_number=+15550140
+meta_password="meta-sip-secret-$(date +%s)"
+wrong_password="not-$meta_password"
+api_call POST /trunks/numbers "$(jq -cn --arg from "$outbound_number" '{from: $from}')" >/dev/null ||
+  fail "the business number was not claimed as the organisation's own"
+outbound_flow="$(publish_flow "$(jq -cn --arg business "$outbound_number" '{
+  name: "Calls WhatsApp",
+  nodes: [
+    {id: "start", position: {x: 0, y: 0}, block: {type: "outbound"}},
+    {id: "meta", position: {x: 200, y: 0}, block: {type: "dial_out", trunks: [], whatsapp: {business_number: $business},
+      number: {form: "e164"}, caller_id: {from: "trunk"}, ring_secs: 20}},
+    {id: "bye", position: {x: 400, y: 0}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "start", port: "next", to: "meta"},
+    {from: "meta", port: "no_answer", to: "bye"},
+    {from: "meta", port: "busy", to: "bye"},
+    {from: "meta", port: "rejected", to: "bye"},
+    {from: "meta", port: "no_route", to: "bye"}
+  ]}')")"
+api_call PUT /organisation/outbound-flow "$(jq -cn --arg flow "$outbound_flow" '{flow_id: $flow}')" >/dev/null ||
+  fail "the outbound flow was not set"
+api_call PUT "/whatsapp/numbers/$(uri_encoded "$outbound_number")" | jq -e --arg number "$outbound_number" \
+  '.number == $number and .has_password == false' >/dev/null || fail "the outbound number was not bound without a password"
+
+meta_directory="$work/meta"
+mkdir "$meta_directory"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 -subj "/CN=wa.meta.vc" \
+  -keyout "$meta_directory/key.pem" -out "$meta_directory/cert.pem" >/dev/null 2>&1 ||
+  fail "could not make the fake Meta's certificate"
+chmod 644 "$meta_directory/key.pem" "$meta_directory/cert.pem"
+meta_log="$work/out/meta.jsonl"
+: >"$meta_log"
+meta_container="$(in_namespace --detach --volume "$meta_directory:/meta:ro" "$python_image" python /e2e/whatsapp_meta.py \
+  --listen 127.0.0.1:5099 --cert /meta/cert.pem --key /meta/key.pem --username "$outbound_number" \
+  --password "$meta_password" --log /out/meta.jsonl --talk 6)"
+helpers="$helpers $meta_container"
+wait_logged "$meta_container" '^LISTENING' "the fake Meta edge did not start"
+meta_events() { jq -s -c "$1" "$meta_log"; }
+
+# whatsapp_call <name> <talk seconds>: extension 202 calls $callee_number; the phone's own summary is
+# $work/out/<name>.json.
+whatsapp_call() {
+  local name="$1" talk="$2"
+  in_namespace --rm "$python_image" python /e2e/whatsapp_caller.py --host "$caddy_address" --port 5061 \
+    --sni "$sip_domain" --user 202 --realm "$sip_domain" --password "$password_202" --number "$callee_number" \
+    --talk-seconds "$talk" --wait 40 >"$work/caller-$name.log" 2>&1 ||
+    { tail -n 20 "$work/caller-$name.log" >&2; fail "the phone's call $name did not run"; }
+  sed -n 's/^SUMMARY //p' "$work/caller-$name.log" | tail -n 1 >"$work/out/$name.json"
+  [ -s "$work/out/$name.json" ] || fail "the phone reported nothing for $name: $(tail -n 5 "$work/caller-$name.log")"
+}
+
+printf '   h1: the number holds no password\n'
+whatsapp_call h1 3
+jq -e '.final >= 300' "$work/out/h1.json" >/dev/null ||
+  fail "a call from a number with no password was not refused: $(cat "$work/out/h1.json")"
+[ "$(meta_events '[.[] | select(.event == "invite")] | length')" = 0 ] ||
+  fail "Meta received an INVITE from a number holding no password: $(cat "$meta_log")"
+compose logs --no-color --no-log-prefix siphon-pbx 2>&1 | grep -q 'holds no SIP password' ||
+  fail "siphon-pbx did not log why the call could not be placed"
+
+printf '   h2: a wrong password: challenged, the digest refused, the caller gets a final failure\n'
+api_call PUT "/whatsapp/numbers/$(uri_encoded "$outbound_number")" "$(jq -cn --arg password "$wrong_password" '{password: $password}')" |
+  jq -e '.has_password == true' >/dev/null ||
+  fail "the wrong password was not stored"
+whatsapp_call h2 3
+jq -e '.final >= 300' "$work/out/h2.json" >/dev/null || fail "a wrong password did not end in a final failure: $(cat "$work/out/h2.json")"
+meta_events '[.[] | select(.event == "invite") | .digest]' | jq -e '. == ["missing", "wrong response"]' >/dev/null ||
+  fail "Meta did not challenge and then refuse the digest: $(cat "$meta_log")"
+
+printf '   h3: the right password: the call is answered, SDES-SRTP and Opus toward Meta, audio both ways\n'
+api_call PUT "/whatsapp/numbers/$(uri_encoded "$outbound_number")" "$(jq -cn --arg password "$meta_password" '{password: $password}')" >/dev/null ||
+  fail "the right password was not stored"
+whatsapp_call h3 6
+jq -e '.final == 200 and .answer_transport == "RTP/SAVP" and .authenticated > 20 and .sent > 20 and .bye_status == 200' \
+  "$work/out/h3.json" >/dev/null || fail "the placed call was not answered with audio both ways: $(cat "$work/out/h3.json")"
+for _ in $(seq 20); do
+  [ "$(meta_events '[.[] | select(.event == "media")] | length')" -ge 1 ] && break
+  sleep 1
+done
+meta_events '[.[] | select(.event == "invite")] | .[2:]' | jq -e --arg business "$outbound_number" --arg callee "$callee_number" '
+  length == 2 and .[0].digest == "missing" and .[1].digest == "ok" and .[1].digest_username == $business
+  and (.[1].uri | startswith("sip:" + $callee + "@"))
+  and (.[1].from | contains("sip:" + $business + "@")) and (.[1].p_asserted_identity | contains("sip:" + $business + "@"))
+  and .[1].offer.transport == "RTP/SAVP" and (.[1].offer_rtpmap | to_entries | map(.value | ascii_downcase) | any(startswith("opus/")))' \
+  >/dev/null || fail "the INVITE that reached Meta was not the business number's, over SDES-SRTP with Opus: $(cat "$meta_log")"
+meta_events '[.[] | select(.event == "media")] | last' | jq -e '.authenticated > 20 and .sent > 20' >/dev/null ||
+  fail "SRTP did not authenticate both ways at Meta: $(cat "$meta_log")"
+[ "$(meta_events '[.[] | select(.event == "reinvite")] | length')" = 0 ] ||
+  fail "Meta received a re-INVITE or UPDATE on a call placed to it: $(cat "$meta_log")"
+
+printf '   h4: the password is in no log and no API response\n'
+for secret in "$meta_password" "$wrong_password"; do
+  [ "$(compose logs --no-color --no-log-prefix 2>&1 | grep -c -F -- "$secret" || true)" = 0 ] ||
+    fail "a password reached the stack's logs"
+  api_call GET /whatsapp | jq -e --arg secret "$secret" 'tostring | contains($secret) | not' >/dev/null ||
+    fail "a password reached GET /whatsapp"
+done
+api_call GET /whatsapp | jq -e --arg number "$outbound_number" '[.numbers[] | select(.number == $number)][0].has_password == true' \
+  >/dev/null || fail "GET /whatsapp does not say the number holds a password"
+printf '   (answered with %s authenticated packets at the phone and %s at Meta; digest missing then ok)\n' \
+  "$(jq .authenticated "$work/out/h3.json")" "$(meta_events '[.[] | select(.event == "media")] | last | .authenticated')"
 
 step "all WhatsApp steps passed"

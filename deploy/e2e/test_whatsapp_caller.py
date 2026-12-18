@@ -1,0 +1,32 @@
+"""whatsapp_caller.py: the requests the placing phone builds."""
+
+import unittest
+
+import whatsapp_caller
+
+
+class Requests(unittest.TestCase):
+    def invite(self, authorization=None):
+        return whatsapp_caller.invite_request(
+            "sip:+15550140@sip.office.test", "202", "sip.office.test", "call@phone.invalid", "tag1", 1,
+            "127.0.0.1:5061", "<sip:202@127.0.0.1:5061;transport=tls>", "v=0\r\n", authorization)
+
+    def test_the_invite_names_the_number_and_the_extension_and_carries_its_body(self):
+        text = self.invite()
+        self.assertTrue(text.startswith("INVITE sip:+15550140@sip.office.test SIP/2.0\r\n"))
+        self.assertIn("From: <sip:202@sip.office.test>;tag=tag1", text)
+        self.assertIn("Content-Length: 5", text)
+        self.assertNotIn("Proxy-Authorization", text)
+
+    def test_an_answered_challenge_goes_in_a_proxy_authorization(self):
+        self.assertIn("Proxy-Authorization: Digest x", self.invite("Digest x"))
+
+    def test_the_offer_is_sdes_srtp_g711_and_never_opus(self):
+        sdp = whatsapp_caller.offer_sdp("127.0.0.1", 4000, "key")
+        self.assertIn("m=audio 4000 RTP/SAVP 8 0", sdp)
+        self.assertIn("a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:key", sdp)
+        self.assertNotIn("opus", sdp.lower())
+
+
+if __name__ == "__main__":
+    unittest.main()
