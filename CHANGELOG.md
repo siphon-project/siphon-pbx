@@ -12,7 +12,8 @@ All notable changes to siphon-pbx are documented here. The format follows
   main one, each with a username of its own (`<number>-<suffix>`) and an optional lifetime of 60 seconds to a year
   (migration 0161). One is revoked or expires on its own: its bindings go and the extension's other devices keep
   theirs. siphon-sip maps each onto the extension and refuses it at its expiry. The registration list says which
-  credential each binding registered with. The API and the Extensions page follow.
+  credential each binding registered with. The API (`/extensions/{number}/credentials` and the
+  operator mirror) is in; the Extensions page follows.
 
 ### Changed
 

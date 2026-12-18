@@ -10931,11 +10931,40 @@ async fn every_write_that_changes_a_sip_credential_asks_for_siphon_sips_cache_of
     assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.body);
     assert_eq!(asked(), 4, "a refused revoke asked for a flush");
 
+    // A device credential: issuing and revoking each ask once, a refused write and a read ask for nothing.
+    let device = office
+        .json("POST", "/api/v1/extensions/204/credentials", json!({}))
+        .await;
+    assert_eq!(device.status, StatusCode::CREATED, "{}", device.body);
+    assert_eq!(asked(), 5, "issuing a device credential asked for nothing");
+    assert_eq!(
+        office
+            .get("/api/v1/extensions/204/credentials")
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(asked(), 5, "listing device credentials asked for a flush");
+    let device_path = format!(
+        "/api/v1/extensions/204/credentials/{}",
+        device.body["id"].as_str().expect("id")
+    );
+    assert_eq!(
+        office.delete(&device_path).await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(asked(), 6, "revoking a device credential asked for nothing");
+    assert_eq!(
+        office.delete(&device_path).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(asked(), 6, "a refused device revoke asked for a flush");
+
     office.post("/api/v1/extensions/204/credential").await;
-    assert_eq!(asked(), 5);
+    assert_eq!(asked(), 7);
     let deleted = office.delete("/api/v1/extensions/204").await;
     assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
-    assert_eq!(asked(), 6, "deleting an extension asked for nothing");
+    assert_eq!(asked(), 8, "deleting an extension asked for nothing");
 
     // An organisation created with a SIP domain takes a realm another one may have held; one created
     // without asks for nothing.
@@ -10949,7 +10978,7 @@ async fn every_write_that_changes_a_sip_credential_asks_for_siphon_sips_cache_of
     assert_eq!(plain.status, StatusCode::CREATED, "{}", plain.body);
     assert_eq!(
         asked(),
-        6,
+        8,
         "an organisation with no SIP domain asked for a flush"
     );
     let branch = operator
@@ -10963,7 +10992,7 @@ async fn every_write_that_changes_a_sip_credential_asks_for_siphon_sips_cache_of
     assert_eq!(branch.status, StatusCode::CREATED, "{}", branch.body);
     assert_eq!(
         asked(),
-        7,
+        9,
         "an organisation created with a SIP domain asked for nothing"
     );
 
@@ -10974,10 +11003,10 @@ async fn every_write_that_changes_a_sip_credential_asks_for_siphon_sips_cache_of
     );
     let disabled = operator.post(&format!("{branch_path}/disable")).await;
     assert_eq!(disabled.status, StatusCode::OK, "{}", disabled.body);
-    assert_eq!(asked(), 7, "disabling an organisation asked for a flush");
+    assert_eq!(asked(), 9, "disabling an organisation asked for a flush");
     let removed = operator.delete(&branch_path).await;
     assert_eq!(removed.status, StatusCode::NO_CONTENT, "{}", removed.body);
-    assert_eq!(asked(), 8, "deleting an organisation asked for nothing");
+    assert_eq!(asked(), 10, "deleting an organisation asked for nothing");
 
     // The operator's server and the organisation's are one process here, sharing one nudge.
     assert!(Arc::ptr_eq(
@@ -45045,6 +45074,39 @@ async fn every_answer_of_an_operator_route_fits_the_schema_the_document_gives_it
         204,
     )
     .await;
+    let device = api
+        .call(
+            &mut operator,
+            "POST",
+            &format!("{extensions}/{{number}}/credentials"),
+            &number("301"),
+            Some(json!({ "label": "laptop", "ttl_secs": 3600 })),
+            201,
+        )
+        .await;
+    let device_id = device.body["id"].as_str().expect("id").to_owned();
+    api.call(
+        &mut operator,
+        "GET",
+        &format!("{extensions}/{{number}}/credentials"),
+        &number("301"),
+        None,
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "DELETE",
+        &format!("{extensions}/{{number}}/credentials/{{credential_id}}"),
+        &[
+            ("id", &id),
+            ("number", "301"),
+            ("credential_id", &device_id),
+        ],
+        None,
+        204,
+    )
+    .await;
     api.call(
         &mut operator,
         "POST",
@@ -55055,5 +55117,434 @@ async fn an_extensions_ice_servers_are_not_found_for_an_unknown_extension_or_ano
         assert_eq!(missing.status, StatusCode::NOT_FOUND, "{path}");
         assert_eq!(error_code(&missing), "not_found", "{path}");
     }
+    test.finish().await.expect("cleanup");
+}
+
+/// The usernames of a list of device credentials.
+fn device_usernames(list: &Value) -> Vec<String> {
+    list.as_array()
+        .expect("a list")
+        .iter()
+        .map(|entry| entry["username"].as_str().expect("username").to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn an_extension_issues_lists_and_revokes_device_credentials_each_with_a_username_of_its_own()
+{
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    give_a_sip_domain(&mut operator, &id).await;
+    let devices = "/api/v1/extensions/201/credentials";
+
+    // The main credential, which the devices must leave alone.
+    let main = office
+        .json("POST", "/api/v1/extensions/201/credential", Value::Null)
+        .await;
+    assert_eq!(main.status, StatusCode::CREATED, "{}", main.body);
+    let before = office.get("/api/v1/credentials").await.body;
+    assert_eq!(before.as_array().expect("list").len(), 1);
+
+    let laptop = office
+        .json(
+            "POST",
+            devices,
+            json!({ "label": "laptop", "ttl_secs": 3600 }),
+        )
+        .await;
+    assert_eq!(laptop.status, StatusCode::CREATED, "{}", laptop.body);
+    assert_eq!(laptop.cache_control.as_deref(), Some("no-store"));
+    let phone = office.json("POST", devices, json!({})).await;
+    assert_eq!(phone.status, StatusCode::CREATED, "{}", phone.body);
+    let (laptop_name, phone_name) = (
+        laptop.body["username"].as_str().expect("username"),
+        phone.body["username"].as_str().expect("username"),
+    );
+    assert_ne!(laptop_name, phone_name);
+    assert!(laptop_name.starts_with("201-"), "{laptop_name}");
+    assert_eq!(laptop.body["realm"], "phones.office.test");
+    assert!(laptop.body["expires_at"].is_string());
+    assert!(phone.body["expires_at"].is_null());
+    let password = laptop.body["password"].as_str().expect("password");
+    assert_eq!(password.len(), 24);
+
+    // Both are listed, never with a secret; the password is in the POST answer only.
+    let listed = office.get(devices).await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(
+        device_usernames(&listed.body),
+        vec![laptop_name.to_owned(), phone_name.to_owned()]
+    );
+    assert_eq!(listed.body[0]["label"], "laptop");
+    assert_eq!(listed.body[0]["id"], laptop.body["id"]);
+    assert_eq!(listed.body[0]["current"], true);
+    assert!(listed.body[0]["issued_at"].is_string());
+    assert!(!listed.body.to_string().contains(password));
+    assert!(!listed.body.to_string().contains("password"));
+    assert!(
+        !office
+            .get("/api/v1/credentials")
+            .await
+            .body
+            .to_string()
+            .contains(password)
+    );
+
+    // The main credential is untouched: same entry, same rotation time, and it is not a device.
+    assert_eq!(office.get("/api/v1/credentials").await.body, before);
+
+    // Revoking one leaves the other (the positive control for the 404s below).
+    let revoked = office
+        .delete(&format!(
+            "{devices}/{}",
+            laptop.body["id"].as_str().expect("id")
+        ))
+        .await;
+    assert_eq!(revoked.status, StatusCode::NO_CONTENT, "{}", revoked.body);
+    assert_eq!(
+        device_usernames(&office.get(devices).await.body),
+        vec![phone_name.to_owned()]
+    );
+    assert_eq!(office.get("/api/v1/credentials").await.body, before);
+    for gone in [
+        laptop.body["id"].as_str().expect("id"),
+        "00000000-0000-4000-8000-000000000000",
+        "not-an-id",
+    ] {
+        let refused = office.delete(&format!("{devices}/{gone}")).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::NOT_FOUND,
+            "{gone}: {}",
+            refused.body
+        );
+    }
+    assert_eq!(
+        device_usernames(&office.get(devices).await.body),
+        vec![phone_name.to_owned()]
+    );
+
+    // An unknown extension has no devices to list or issue.
+    assert_eq!(
+        office
+            .json("POST", "/api/v1/extensions/299/credentials", json!({}))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        office
+            .get("/api/v1/extensions/299/credentials")
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    // Unknown fields are refused, as for every body.
+    assert_eq!(
+        office
+            .json("POST", devices, json!({ "label": "x", "extra": 1 }))
+            .await
+            .status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_device_credentials_lifetime_and_label_are_bounded() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    give_a_sip_domain(&mut operator, &id).await;
+    let devices = "/api/v1/extensions/201/credentials";
+
+    for ttl in [json!(59), json!(31_536_001)] {
+        let refused = office
+            .json("POST", devices, json!({ "ttl_secs": ttl }))
+            .await;
+        assert!(
+            refused.status == StatusCode::UNPROCESSABLE_ENTITY
+                || refused.status == StatusCode::BAD_REQUEST,
+            "{ttl}: {} {}",
+            refused.status,
+            refused.body
+        );
+    }
+    // The bounds themselves are accepted.
+    for ttl in [60, 31_536_000] {
+        let accepted = office
+            .json("POST", devices, json!({ "ttl_secs": ttl }))
+            .await;
+        assert_eq!(
+            accepted.status,
+            StatusCode::CREATED,
+            "{ttl}: {}",
+            accepted.body
+        );
+    }
+    let refused = office
+        .json("POST", devices, json!({ "label": "x".repeat(65) }))
+        .await;
+    assert!(
+        refused.status == StatusCode::UNPROCESSABLE_ENTITY
+            || refused.status == StatusCode::BAD_REQUEST,
+        "{} {}",
+        refused.status,
+        refused.body
+    );
+    let accepted = office
+        .json("POST", devices, json!({ "label": "x".repeat(64) }))
+        .await;
+    assert_eq!(accepted.status, StatusCode::CREATED, "{}", accepted.body);
+    assert_eq!(
+        office
+            .get(devices)
+            .await
+            .body
+            .as_array()
+            .expect("list")
+            .len(),
+        3
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn one_organisation_cannot_revoke_or_see_another_organisations_device_credential() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    give_a_sip_domain(&mut operator, &office_id).await;
+    let (mut other, other_id) =
+        onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let set = operator
+        .json(
+            "PUT",
+            &format!("/api/v1/operator/organisations/{other_id}/sip-domain"),
+            json!({ "sip_domain": "phones.other.test" }),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    create_extension(&mut other, "201").await;
+
+    let theirs = other
+        .json("POST", "/api/v1/extensions/201/credentials", json!({}))
+        .await;
+    assert_eq!(theirs.status, StatusCode::CREATED, "{}", theirs.body);
+    let theirs_id = theirs.body["id"].as_str().expect("id").to_owned();
+    let path = format!("/api/v1/extensions/201/credentials/{theirs_id}");
+
+    // Same extension number, same id, wrong organisation: not found, and nothing is taken away.
+    assert_eq!(office.delete(&path).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        office.get("/api/v1/extensions/201/credentials").await.body,
+        json!([])
+    );
+    assert_eq!(
+        other
+            .get("/api/v1/extensions/201/credentials")
+            .await
+            .body
+            .as_array()
+            .expect("list")
+            .len(),
+        1
+    );
+    // Positive control: its own organisation revokes it.
+    assert_eq!(other.delete(&path).await.status, StatusCode::NO_CONTENT);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn device_credentials_need_the_extensions_section_and_are_refused_in_a_view_and_to_a_token() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    give_a_sip_domain(&mut operator, &id).await;
+    let devices = "/api/v1/extensions/201/credentials";
+    let mut sam = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+    let sam_id = user_id(&mut office, "sam@example.com").await;
+
+    // A member without the section may neither issue nor list.
+    let refused = sam.json("POST", devices, json!({})).await;
+    assert_eq!(
+        (refused.status, error_code(&refused)),
+        (StatusCode::FORBIDDEN, "section_required")
+    );
+    assert_eq!(sam.get(devices).await.status, StatusCode::FORBIDDEN);
+
+    // With it, the same request issues one (the positive control), and revoking is allowed too.
+    let group = permission_group(&mut office, "Phones", &["extensions"], &[&sam_id]).await;
+    let issued = sam.json("POST", devices, json!({})).await;
+    assert_eq!(issued.status, StatusCode::CREATED, "{}", issued.body);
+    let device = format!("{devices}/{}", issued.body["id"].as_str().expect("id"));
+    assert_eq!(sam.delete(&device).await.status, StatusCode::NO_CONTENT);
+    let _ = group;
+
+    // An operator acting as the organisation holds no secret authority; a view still reads the list.
+    let mut inside = enter_as_the_operator(&mut operator, &id, "office.test").await;
+    let issued = inside.json("POST", devices, json!({})).await;
+    assert_eq!(issued.status, StatusCode::FORBIDDEN, "{}", issued.body);
+    assert_eq!(error_code(&issued), "secret_in_a_view");
+    let made = office.json("POST", devices, json!({})).await;
+    let device = format!("{devices}/{}", made.body["id"].as_str().expect("id"));
+    let revoked = inside.delete(&device).await;
+    assert_eq!(revoked.status, StatusCode::FORBIDDEN, "{}", revoked.body);
+    assert_eq!(error_code(&revoked), "secret_in_a_view");
+    assert_eq!(inside.get(devices).await.status, StatusCode::OK);
+    assert_eq!(office.delete(&device).await.status, StatusCode::NO_CONTENT);
+
+    // An organisation API token reaches no credential route.
+    let token = office
+        .json(
+            "POST",
+            "/api/v1/tokens",
+            json!({ "name": "Theirs", "scopes": ["flows:read"] }),
+        )
+        .await;
+    let token = token.body["token"].as_str().expect("token").to_owned();
+    let refused = operator
+        .as_a_program("POST", devices, &token, Some(json!({})))
+        .await;
+    assert!(!refused.status.is_success(), "{}", refused.body);
+    assert_eq!(
+        office
+            .get(devices)
+            .await
+            .body
+            .as_array()
+            .expect("list")
+            .len(),
+        0
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_issues_lists_and_revokes_device_credentials_with_the_right_scopes() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    give_a_sip_domain(&mut operator, &id).await;
+    let (writer, _) =
+        operator_token(&mut operator, "Extension writer", &["extensions:write"]).await;
+    let (reader, _) = operator_token(&mut operator, "Extension reader", &["extensions:read"]).await;
+    let (credentials, _) =
+        operator_token(&mut operator, "Credentials", &["extensions:credentials"]).await;
+    let path = format!("{}/credentials", extension_path(&id, "201"));
+
+    // Without the scope, by either write verb: refused, naming it, and nothing is issued.
+    for token in [&writer, &reader] {
+        let refused = operator
+            .as_a_program("POST", &path, token, Some(json!({})))
+            .await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN);
+        assert_eq!(error_code(&refused), "missing_scope");
+        let refused = operator
+            .as_a_program(
+                "DELETE",
+                &format!("{path}/00000000-0000-4000-8000-000000000000"),
+                token,
+                None,
+            )
+            .await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN);
+        assert_eq!(error_code(&refused), "missing_scope");
+    }
+    assert_eq!(
+        office.get("/api/v1/extensions/201/credentials").await.body,
+        json!([])
+    );
+
+    // The same request with the scope issues one, uncached, in the organisation's realm.
+    let issued = operator
+        .as_a_program(
+            "POST",
+            &path,
+            &credentials,
+            Some(json!({ "label": "app", "ttl_secs": 600 })),
+        )
+        .await;
+    assert_eq!(issued.status, StatusCode::CREATED, "{}", issued.body);
+    assert_eq!(issued.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(issued.body["realm"], "phones.office.test");
+    let username = issued.body["username"]
+        .as_str()
+        .expect("username")
+        .to_owned();
+    let password = issued.body["password"]
+        .as_str()
+        .expect("password")
+        .to_owned();
+    assert!(username.starts_with("201-"), "{username}");
+    assert_eq!(
+        digests_siphon_sip_reads(&test, &username).await,
+        vec![siphon_pbx_core::sip_credentials::ha1_md5(
+            &username,
+            "phones.office.test",
+            &password
+        )]
+    );
+    // An invalid lifetime is refused through the operator route as well.
+    let refused = operator
+        .as_a_program("POST", &path, &credentials, Some(json!({ "ttl_secs": 5 })))
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+
+    // The reader lists it (no secret); a credentials-only token does not read.
+    let listed = operator.as_a_program("GET", &path, &reader, None).await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(device_usernames(&listed.body), vec![username.clone()]);
+    assert!(!listed.body.to_string().contains(&password));
+    assert_eq!(
+        operator
+            .as_a_program("GET", &path, &credentials, None)
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    // The organisation sees it too, and the audit log names the operator, never the password.
+    let audit = office.get("/api/v1/audit?limit=50").await.body.to_string();
+    assert!(audit.contains("credential.device_issued"), "{audit}");
+    assert!(!audit.contains(&password));
+
+    // Revoking it removes the digests siphon-sip reads; again it is 404.
+    let device = format!("{path}/{}", issued.body["id"].as_str().expect("id"));
+    let revoked = operator
+        .as_a_program("DELETE", &device, &credentials, None)
+        .await;
+    assert_eq!(revoked.status, StatusCode::NO_CONTENT, "{}", revoked.body);
+    assert!(digests_siphon_sip_reads(&test, &username).await.is_empty());
+    assert_eq!(
+        operator
+            .as_a_program("DELETE", &device, &credentials, None)
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    // An unknown organisation or extension is 404.
+    assert_eq!(
+        operator
+            .as_a_program(
+                "GET",
+                &format!("{}/credentials", extension_path(&id, "299")),
+                &reader,
+                None
+            )
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    // The organisation's own user has no way into the operator route.
+    assert_eq!(
+        office.json("POST", &path, json!({})).await.status,
+        StatusCode::NOT_FOUND
+    );
     test.finish().await.expect("cleanup");
 }

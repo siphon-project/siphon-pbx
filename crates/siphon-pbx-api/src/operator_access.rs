@@ -356,6 +356,21 @@ pub const ROUTES: &[Route] = &[
         EXTENSIONS_CREDENTIALS,
     ),
     route(
+        "GET",
+        "/operator/organisations/{id}/extensions/{number}/credentials",
+        EXTENSIONS_READ,
+    ),
+    route(
+        "POST",
+        "/operator/organisations/{id}/extensions/{number}/credentials",
+        EXTENSIONS_CREDENTIALS,
+    ),
+    route(
+        "DELETE",
+        "/operator/organisations/{id}/extensions/{number}/credentials/{credential_id}",
+        EXTENSIONS_CREDENTIALS,
+    ),
+    route(
         "POST",
         "/operator/organisations/{id}/extensions/{number}/ice-servers",
         EXTENSIONS_CREDENTIALS,

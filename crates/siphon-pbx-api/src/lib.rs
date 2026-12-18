@@ -792,6 +792,15 @@ pub fn router(state: AppState) -> Router {
                 .delete(routes::extensions::operator_revoke_credential),
         )
         .route(
+            "/operator/organisations/{id}/extensions/{number}/credentials",
+            get(routes::extensions::operator_device_credentials)
+                .post(routes::extensions::operator_issue_device_credential),
+        )
+        .route(
+            "/operator/organisations/{id}/extensions/{number}/credentials/{credential_id}",
+            delete(routes::extensions::operator_revoke_device_credential),
+        )
+        .route(
             "/operator/organisations/{id}/extensions/{number}/ice-servers",
             post(routes::extensions::operator_ice_servers),
         )
@@ -1293,6 +1302,15 @@ pub fn router(state: AppState) -> Router {
             "/extensions/{number}/credential",
             post(routes::extensions::issue_credential)
                 .delete(routes::extensions::revoke_credential),
+        )
+        .route(
+            "/extensions/{number}/credentials",
+            get(routes::extensions::device_credentials)
+                .post(routes::extensions::issue_device_credential),
+        )
+        .route(
+            "/extensions/{number}/credentials/{id}",
+            delete(routes::extensions::revoke_device_credential),
         )
         .route(
             "/extensions/{number}/holder",

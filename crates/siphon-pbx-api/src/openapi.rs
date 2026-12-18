@@ -331,6 +331,9 @@ mod tests {
             ("PUT", "/operator/organisations/{id}/extensions/{number}") => {
                 reads_as::<extensions::PutBody>
             }
+            ("POST", "/operator/organisations/{id}/extensions/{number}/credentials") => {
+                reads_as::<extensions::DeviceCredentialBody>
+            }
             ("PUT", "/operator/organisations/{id}/extensions/{number}/registration") => {
                 reads_as::<extensions::RegistrationBody>
             }

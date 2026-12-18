@@ -76,9 +76,9 @@ A response to every route in this document carries `Cache-Control: no-store`.
 | `trunks:read` | `GET` of an organisation's trunks. |
 | `trunks:write` | Creating, changing and deleting an organisation's trunks, **except** what moves or sets a password. |
 | `trunks:secrets` | Setting, replacing or clearing a trunk's password, and moving a trunk that holds one. It opens no route of its own: it is used **beside** `trunks:write`. |
-| `extensions:read` | `GET` of an organisation's extensions. Never a credential. |
+| `extensions:read` | `GET` of an organisation's extensions and of an extension's device credentials (id, username, label, expiry). Never a secret. |
 | `extensions:write` | Creating, renaming and deleting an organisation's extensions, giving one its mailbox, and setting its registration, outbound caller id and outbound flow. **Reaches no credential**: not to issue, rotate, revoke or read one, by any route. |
-| `extensions:credentials` | Issuing, rotating and revoking the SIP credential of an extension. It opens the two credential routes and nothing else; it does not read or write extensions, so a system that provisions phones holds it **beside** `extensions:write`. |
+| `extensions:credentials` | Issuing, rotating and revoking the SIP credential of an extension, and issuing and revoking its device credentials. It opens the credential routes and nothing else; it does not read or write extensions, so a system that provisions phones holds it **beside** `extensions:write`. |
 | `numbers:read` | `GET` of an organisation's numbers: every number, block of numbers and catch-all its live flows claim, and the flow each leads to; and `GET` of the numbers the organisation **owns**. |
 | `numbers:write` | Making an organisation the **owner** of a number or a block of numbers, and taking one away; and attaching a number or a block of numbers to one of the organisation's flows, and detaching it. Each attach or detach is a new published version of that flow. It reads and edits nothing else of a flow. |
 | `flows:write` | Applying the default flow, the default outbound flow and the flow its placed calls run to an organisation. It writes no other flow. |
@@ -698,6 +698,56 @@ Scope `extensions:credentials`. Revoke the credential: the phone can no longer r
 - 404 `not_found`: no such organisation, extension, or **credential**, which includes one already revoked:
   repeating a revoke answers 404, and the way to be idempotent is to treat that 404 as done.
 
+### Device credentials
+
+An extension has one **main** credential (the routes above) and any number of **device credentials**, one per
+phone or app, so a second device never replaces the first's password and a lost one is revoked alone.
+
+- Each device has its own SIP username, `<number>-<suffix>` (for example `201-k3x9p2qa`), and registers to the
+  **extension's** address of record: its calls and the extension's other devices work as for any registration.
+- Revoking one removes only that device's registration. The main credential and the other devices are untouched.
+- A credential with a `ttl_secs` is refused by siphon-sip once it has expired, and its registration is removed
+  within about 30 seconds.
+- siphon-sip keeps **at most 3 bindings per extension**, counting every device and the main credential.
+
+### `POST /operator/organisations/{organisation}/extensions/{number}/credentials`
+
+Scope `extensions:credentials` (and only that). Issue a credential for one more device. Body, both fields optional,
+unknown fields refused (send `{}` for neither):
+
+```json
+{ "label": "laptop", "ttl_secs": 604800 }
+```
+
+- `label`: what the device is called, at most 64 characters, no control characters.
+- `ttl_secs`: how long it works, 60 seconds to 365 days. Absent, it does not expire.
+
+```json
+{ "id": "7f3c1b0e-0000-4000-8000-000000000001", "username": "201-k3x9p2qa", "realm": "phones.example.com",
+  "password": "Hk7mQ2xRwB9tVn4cYfD3sLpa", "expires_at": "2026-12-25T10:00:00Z" }
+```
+
+- **201** with `Cache-Control: no-store`. The `password` is in this answer only, as for the main credential.
+- 403 `missing_scope`. 404 `not_found`: no such organisation or extension. 409 `conflict`: no SIP domain yet.
+- 422 `invalid`: `ttl_secs` or `label` out of bounds.
+
+Recorded in the organisation's audit log as `credential.device_issued`.
+
+### `GET /operator/organisations/{organisation}/extensions/{number}/credentials`
+
+Scope `extensions:read`. The extension's device credentials, oldest first, never a password and not the main
+credential: `[{ "id", "username", "label", "realm", "issued_at", "expires_at", "current" }]`. `current` is false
+when the organisation's SIP domain changed since: issue a new one. `Cache-Control: no-store`. 404 `not_found`.
+
+### `DELETE /operator/organisations/{organisation}/extensions/{number}/credentials/{id}`
+
+Scope `extensions:credentials`. Revoke one device's credential: it can no longer register and what it registered is
+removed. 204, no body. 404 `not_found` for an unknown id, one of another extension or organisation, or one already
+revoked or expired. Recorded as `credential.device_revoked`.
+
+The organisation's own console and API use the same shapes at `/api/v1/extensions/{number}/credentials[/{id}]`,
+for a signed-in user with the extensions section; they are not reachable with an API token.
+
 ### `POST /operator/organisations/{organisation}/extensions/{number}/ice-servers`
 
 Scope `extensions:credentials` (and only that). The ICE servers a phone needs to set up a call through the
@@ -731,7 +781,7 @@ change asks every node to drop siphon-sip's cache of the credential, so a phone 
 registering within moments, not when its cached entry lapses. Every write is one entry in the organisation's
 audit log (`extension.created`, `extension.updated`, `extension.deleted`, `extension.registration_set`,
 `extension.outbound_caller_id_set`, `extension.outbound_flow_set`, `mailbox.created`, `credential.issued`,
-`credential.revoked`) as the operator, with the token's name; a refused request writes nothing there.
+`credential.revoked`, `credential.device_issued`, `credential.device_revoked`) as the operator, with the token's name; a refused request writes nothing there.
 
 ## Numbers and the default flow
 

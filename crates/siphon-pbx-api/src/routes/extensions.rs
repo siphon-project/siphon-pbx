@@ -191,6 +191,82 @@ pub async fn revoke_credential(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// What an extension's device credential is issued with. Both are optional: no `label` is an unnamed device,
+/// no `ttl_secs` is a credential that does not expire.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceCredentialBody {
+    label: Option<String>,
+    /// How long it works, in seconds: at least 60 and at most 365 days.
+    ttl_secs: Option<u64>,
+}
+
+/// An extension's device credentials, oldest first: id, username, label, realm, when it was issued and when it
+/// expires. Never a password. An unknown extension is 404.
+pub async fn device_credentials(
+    State(state): State<AppState>,
+    acting: Acting<section::Extensions>,
+    Path(number): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    let number = ExtensionId::from(number);
+    extensions::get(&state.database, acting.organisation(), &number).await?;
+    Ok((
+        no_store(),
+        Json(sip_credentials::list_devices(&state.database, acting.organisation(), &number).await?),
+    ))
+}
+
+/// A credential for one more device of the extension, with a username of its own, leaving the main credential
+/// and the other devices' alone. The password is in this answer and nowhere else, so it must not be cached.
+///
+/// [`HandlingASecret`], for the same reasons as [`issue_credential`].
+pub async fn issue_device_credential(
+    State(state): State<AppState>,
+    HandlingASecret(user, _): HandlingASecret<section::Extensions>,
+    Path(number): Path<String>,
+    ApiJson(body): ApiJson<DeviceCredentialBody>,
+) -> ApiResult<impl IntoResponse> {
+    let issued = sip_credentials::issue_device(
+        &state.database,
+        Actor::User(&user),
+        // The organisation's own user: an operator in a view never gets here ([`HandlingASecret`]).
+        SecretAuthority::Granted,
+        &user.tenant_id,
+        &ExtensionId::from(number),
+        body.label,
+        body.ttl_secs.map(std::time::Duration::from_secs),
+    )
+    .await?;
+    state.credential_cache.changed();
+    tracing::info!(organisation = %user.tenant_id, device = %issued.username, "SIP device credential issued");
+    Ok((
+        StatusCode::CREATED,
+        [(CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(issued),
+    ))
+}
+
+/// Take one device's credential away: that device can no longer register and what it registered is removed.
+pub async fn revoke_device_credential(
+    State(state): State<AppState>,
+    HandlingASecret(user, _): HandlingASecret<section::Extensions>,
+    Path((number, id)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    let number = ExtensionId::from(number);
+    sip_credentials::revoke_device(
+        &state.database,
+        Actor::User(&user),
+        SecretAuthority::Granted,
+        &user.tenant_id,
+        &number,
+        &id,
+    )
+    .await?;
+    state.credential_cache.changed();
+    tracing::info!(organisation = %user.tenant_id, extension = %number, credential = %id, "SIP device credential revoked");
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Who holds an extension, as set: a user of the organisation, or null for nobody.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -705,6 +781,79 @@ pub async fn operator_revoke_credential(
     }
     state.credential_cache.changed();
     tracing::info!(organisation = %tenant, operator = %operator.operator_id, extension = %number, "SIP credential revoked by the operator");
+    Ok((StatusCode::NO_CONTENT, no_store()))
+}
+
+/// An extension's device credentials for the operator, with an `extensions:read` token: never a password.
+pub async fn operator_device_credentials(
+    State(state): State<AppState>,
+    CurrentOperator(_operator): CurrentOperator,
+    Path((id, number)): Path<(String, String)>,
+) -> ApiResult<impl IntoResponse> {
+    let tenant = organisation(&state, &id).await?;
+    let number = ExtensionId::from(number);
+    extensions::get(&state.database, &tenant, &number).await?;
+    Ok((
+        no_store(),
+        Json(sip_credentials::list_devices(&state.database, &tenant, &number).await?),
+    ))
+}
+
+/// A credential for one more device of an organisation's extension, with an `extensions:credentials` token.
+/// The password is in this answer and nowhere else. The scope is checked as for the main credential.
+pub async fn operator_issue_device_credential(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    Path((id, number)): Path<(String, String)>,
+    ApiJson(body): ApiJson<DeviceCredentialBody>,
+) -> ApiResult<impl IntoResponse> {
+    let tenant = organisation(&state, &id).await?;
+    let number = ExtensionId::from(number);
+    let issued = match sip_credentials::issue_device(
+        &state.database,
+        Actor::Operator(&operator),
+        operator_access::secret_authority(&operator, Scope::ExtensionsCredentials),
+        &tenant,
+        &number,
+        body.label,
+        body.ttl_secs.map(std::time::Duration::from_secs),
+    )
+    .await
+    {
+        Ok(issued) => issued,
+        Err(error) => {
+            return Err(
+                refused_credential(&state, &operator, "POST", &tenant, &number, error).await,
+            );
+        }
+    };
+    state.credential_cache.changed();
+    tracing::info!(organisation = %tenant, operator = %operator.operator_id, device = %issued.username, "SIP device credential issued by the operator");
+    Ok((StatusCode::CREATED, no_store(), Json(issued)))
+}
+
+/// Take one device's credential away, with an `extensions:credentials` token.
+pub async fn operator_revoke_device_credential(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    Path((id, number, credential_id)): Path<(String, String, String)>,
+) -> ApiResult<impl IntoResponse> {
+    let tenant = organisation(&state, &id).await?;
+    let number = ExtensionId::from(number);
+    if let Err(error) = sip_credentials::revoke_device(
+        &state.database,
+        Actor::Operator(&operator),
+        operator_access::secret_authority(&operator, Scope::ExtensionsCredentials),
+        &tenant,
+        &number,
+        &credential_id,
+    )
+    .await
+    {
+        return Err(refused_credential(&state, &operator, "DELETE", &tenant, &number, error).await);
+    }
+    state.credential_cache.changed();
+    tracing::info!(organisation = %tenant, operator = %operator.operator_id, extension = %number, credential = %credential_id, "SIP device credential revoked by the operator");
     Ok((StatusCode::NO_CONTENT, no_store()))
 }
 

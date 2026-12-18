@@ -2023,6 +2023,211 @@
         }
       }
     },
+    "/operator/organisations/{id}/extensions/{number}/credentials": {
+      "get": {
+        "summary": "List the extension's device credentials",
+        "description": "Every device credential of the extension, oldest first. Never a password. The extension's main credential is not in the list.",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "get_operator_organisations_id_extensions_number_credentials",
+        "security": [
+          {
+            "operatorToken": [
+              "extensions:read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "number",
+            "in": "path",
+            "required": true,
+            "description": "The extension's number.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The device credentials. Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/DeviceCredential"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "post": {
+        "summary": "Issue a credential for one more device of the extension",
+        "description": "The device gets a SIP username of its own, `<number>-<suffix>`, and registers to the extension's address of record. The main credential and the other devices' are left alone. siphon-sip keeps at most 3 bindings per extension, however many credentials there are. An expired credential is refused and its binding removed within about 30 seconds.",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "post_operator_organisations_id_extensions_number_credentials",
+        "security": [
+          {
+            "operatorToken": [
+              "extensions:credentials"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "number",
+            "in": "path",
+            "required": true,
+            "description": "The extension's number.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IssueDeviceCredential"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The credential; the password is in this answer only. Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssuedDeviceCredential"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/extensions/{number}/credentials/{credential_id}": {
+      "delete": {
+        "summary": "Revoke one device's credential",
+        "description": "That device can no longer register and what it registered is removed. The main credential and the other devices' stay as they are.",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "delete_operator_organisations_id_extensions_number_credentials_credential_id",
+        "security": [
+          {
+            "operatorToken": [
+              "extensions:credentials"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "number",
+            "in": "path",
+            "required": true,
+            "description": "The extension's number.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "credential_id",
+            "in": "path",
+            "required": true,
+            "description": "The device credential's id, as issuing or listing it returned it.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Revoked. Cache-Control: no-store."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
     "/operator/organisations/{id}/extensions/{number}/mailbox": {
       "post": {
         "summary": "Give the extension a mailbox of its own",
@@ -10415,6 +10620,107 @@
         },
         "required": [
           "ice_servers"
+        ],
+        "additionalProperties": false
+      },
+      "DeviceCredential": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "username": {
+            "type": "string",
+            "description": "`<number>-<suffix>`: what the device registers with."
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "realm": {
+            "type": "string"
+          },
+          "issued_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "current": {
+            "type": "boolean",
+            "description": "Whether the realm is still the organisation's SIP domain. If not, the device needs a new credential."
+          }
+        },
+        "required": [
+          "current",
+          "expires_at",
+          "id",
+          "issued_at",
+          "label",
+          "realm",
+          "username"
+        ],
+        "additionalProperties": false
+      },
+      "IssueDeviceCredential": {
+        "type": "object",
+        "properties": {
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What the device is called, for the list. At most 64 characters."
+          },
+          "ttl_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "How long the credential works, from 60 seconds to 365 days (31536000). Absent: it does not expire."
+          }
+        },
+        "additionalProperties": false
+      },
+      "IssuedDeviceCredential": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "username": {
+            "type": "string"
+          },
+          "realm": {
+            "type": "string"
+          },
+          "password": {
+            "type": "string",
+            "description": "Shown in this answer only."
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "expires_at",
+          "id",
+          "password",
+          "realm",
+          "username"
         ],
         "additionalProperties": false
       },
