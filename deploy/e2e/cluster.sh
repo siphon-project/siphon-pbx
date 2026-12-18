@@ -2582,6 +2582,9 @@ step "W2: passed"
 step "W3: a bot's cold transfer to a number out through the other node's trunk, five calls; the owner's far leg must not latch a superseded port"
 w3_calls=5
 w3_number="+15550162"
+# An inbound number must be one of the organisation's, or the flow claiming it does not validate (NumberNotOwned).
+api_call POST /trunks/numbers "$(jq -cn --arg number "$w3_number" '{from: $number}')" >/dev/null ||
+  fail "$w3_number was not added to the organisation's numbers"
 w3_minimum=50
 w3_summary_lines=""
 # w3_fail <what>: the per-call numbers so far, then the failure.
@@ -2608,7 +2611,9 @@ api_call PUT "/flows/$w3_flow/draft" "$(jq -cn --arg bot "$w_bot_id" --arg numbe
     {from: "inbound", port: "next", to: "talk"},
     {from: "talk", port: "completed", to: "done"},
     {from: "talk", port: "unavailable", to: "no-bot"}
-  ]}}')" | jq -e '.validation.issues == []' >/dev/null || fail "the cold transfer flow does not validate"
+  ]}}')" > "$work/w3-draft.json"
+jq -e '.validation.issues == []' "$work/w3-draft.json" >/dev/null ||
+  fail "the cold transfer flow does not validate: $(jq -c '.validation.issues' "$work/w3-draft.json")"
 api_call POST "/flows/$w3_flow/publish" '{"revision": 2}' | jq -e '.result == "published"' >/dev/null ||
   fail "the cold transfer flow was not published"
 
