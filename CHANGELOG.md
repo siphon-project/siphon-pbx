@@ -8,6 +8,11 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A voice bot can read the state of its latest transfer.** `GET /voice/sessions/{token}/transfer` answers
+  `{"state", "mode", "destination" | "number", "reason"?}` with `state` one of `pending`, `queued`, `completed`,
+  `failover`, `declined`, `no_answer`, `busy`, `refused`, `failed`, and `404` before any transfer. The token still
+  reads after a completed transfer, and after a queue's failover it is kept narrowed to this read alone, so a bot
+  told `queued` can learn how the wait ended. A cheap read from the call's own state, to poll a few seconds apart.
 - **A voice bot can transfer a caller into a queue.** A transfer destination may target a queue (cold only); the
   bot's request is answered `{"outcome": "queued"}` as soon as the caller is in the line, and a queue that cannot
   take the caller is refused at once with the caller still at the bot. An agent answering bridges the caller and

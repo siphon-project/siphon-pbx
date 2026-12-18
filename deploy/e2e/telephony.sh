@@ -158,6 +158,7 @@
 #     a queue                          bridged with audio; a wait that runs out stops the agent's phone and
 #                                      leaves by `queue_failover` where drawn (the destination asserted),
 #                                      by `unavailable` where not; the bot's session stays valid meanwhile
+#                                      and GET transfer reads `queued` while waiting, then `completed`
 #   a voice bot's warm transfer      the caller is taken off the bot and hears the hold prompt looping; the
 #                                      same bot consults the destination on a `kind: consult` session told the
 #                                      summary and no destinations; accepted, the two are joined with audio
@@ -11000,14 +11001,14 @@ queue_bot_flow() {
 }
 drawn_flow="$(queue_bot_flow "Bot that queues, failover drawn" +15550143 true)"
 undrawn_flow="$(queue_bot_flow "Bot that queues, failover not drawn" +15550146 false)"
-# start_queue_bot <probe secs>: the stub, asking to be put through to `line` and, once answered `queued`, reading
-# its own session after that long.
+# start_queue_bot <probe secs> [poll secs]: the stub, asking to be put through to `line` and, once answered
+# `queued`, reading its own session after that long, and polling the transfer's state for the poll secs.
 start_queue_bot() {
   bot_container="$(docker run --detach $(sipp_network) \
     --volume "$work/scenarios:/scenarios:ro" "$python_image" \
     python /scenarios/stub_bot.py --host "$stack_address" --port "$BOT_PORT" \
     --pbx "http://$stack_address:8080" --secret "$bot_secret" \
-    --finish --listen-secs 2 --linger-secs 1 --calls 1 --queued-probe-secs "$1" \
+    --finish --listen-secs 2 --linger-secs 1 --calls 1 --queued-probe-secs "$1" --queued-poll-secs "${2:-0}" \
     --transfer '[{"destination": "line", "mode": "cold", "summary": "wants the team"}]')"
   local listening=""
   for _ in $(seq 40); do
@@ -11037,7 +11038,7 @@ phone_container="$(docker run --detach $(sipp_network) \
   -i "$stack_address" -p 5140 -mi "$stack_address" -mp 6240 \
   -m 1 -timeout 120s)"
 queue_destination_settings "$long_queue" >/dev/null
-start_queue_bot 0
+start_queue_bot 0 20
 call_id="e2e-bot-queue-answered-$run@example.invalid"
 engine_lines_before="$(engine_log | wc -l)"
 queue_bot_call invite_transferred_uac.xml +15550143 "$call_id" || {
@@ -11053,6 +11054,11 @@ seen="$(transfer_bot_saw "$call_id")"
 jq -e '(.transfers | length) == 1 and .transfers[0].status == 200
   and .transfers[0].body == {outcome: "queued"} and .closed_by_engine == true' <<<"$seen" >/dev/null ||
   fail "the bot was not told its transfer was queued, or its stream was not closed: $seen"
+# The bot reads how its transfer stands by the route it polls: it ends `completed` once the agent has answered
+# (the token still reads after a completed transfer), after at most a `queued` read, and nothing else is seen.
+jq -e '.transfer_states | length >= 1 and .[-1] == "completed" and all(. == "queued" or . == "completed")' \
+  <<<"$seen" >/dev/null ||
+  fail "the bot did not read its queued transfer end as completed: $seen"
 record="$(call_record "$call_id")"
 jq -e --arg flow "$drawn_flow" --arg desk "$bot_desk" '.flow_id == $flow and .final_code == 200
   and .outcome == {outcome: "transferred", to: "line", mode: "cold"}
@@ -11093,7 +11099,8 @@ phone_passed "$phone_container" "the agent's phone, stopped ringing when the que
 docker rm --force "$phone_container" >/dev/null 2>&1 || true
 seen="$(transfer_bot_saw "$call_id")"
 jq -e '.transfers[0].body == {outcome: "queued"} and .closed_by_engine == true
-  and .session_while_queued == {status: 200}' <<<"$seen" >/dev/null ||
+  and .session_while_queued == {status: 200}
+  and .transfer_while_queued == {status: 200, state: "queued"}' <<<"$seen" >/dev/null ||
   fail "the bot's session was not valid while its caller waited in the queue: $seen"
 record="$(call_record "$call_id")"
 jq -e --arg flow "$drawn_flow" '.flow_id == $flow and .final_code == 200

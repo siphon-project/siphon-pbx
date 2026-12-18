@@ -372,7 +372,7 @@ fn voice_router() -> Router<AppState> {
         .route("/voice/sessions/{token}/ready", post(routes::voice::ready))
         .route(
             "/voice/sessions/{token}/transfer",
-            post(routes::voice::transfer),
+            post(routes::voice::transfer).get(routes::voice_transfer_state::transfer_state),
         )
         .route(
             "/voice/sessions/{token}/originate",

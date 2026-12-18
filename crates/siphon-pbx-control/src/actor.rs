@@ -575,6 +575,9 @@ struct ActiveVoice {
     /// Whether the transfer the bot asked for was put through. The session is then narrowed rather than
     /// closed when the flow leaves the block: see [`Calling::leave_voice`].
     transfer_completed: bool,
+    /// Whether the transfer the bot asked for ended by the queue's failover. The session is then narrowed to
+    /// reading how it ended, rather than closed when the flow leaves the block: see [`Calling::leave_voice`].
+    transfer_failed_over: bool,
 }
 
 /// A bot told about this call by a Prepare bot block, while no Voice bot block has taken it yet.
@@ -1465,6 +1468,7 @@ pub(crate) async fn run_flow(
         translation: None,
         voice: None,
         stop_only: None,
+        latest_transfer: None,
         prepared: None,
         bot_attached: false,
         inputs,
@@ -1651,6 +1655,12 @@ pub(crate) async fn run_flow(
                     // call it was asked from is untouched whichever way it is answered.
                     Some(CallInput::VoiceReported { report: VoiceReport::Originate(request) }) => {
                         calling.bot_asks_to_originate(request, services, &tenant).await;
+                        continue;
+                    }
+                    // A voice bot reads how its latest transfer stands. Answered at once from this call's own state and
+                    // never given to the flow: it is a look, and moves nothing.
+                    Some(CallInput::VoiceReported { report: VoiceReport::ReadTransfer(request) }) => {
+                        calling.bot_reads_its_transfer(request);
                         continue;
                     }
                     // A voice bot asks for the call's recording to be stopped. Answered at once and never given to
@@ -2243,9 +2253,16 @@ struct Calling<'a> {
     /// The voice session open for the block now running, while one is. Closed as soon as the flow leaves
     /// that block, so a late report names nothing.
     voice: Option<ActiveVoice>,
-    /// The session of a bot whose transfer was put through, narrowed to stopping the call's recording and kept
-    /// until the call ends. Closed with the call, by [`Calling::release_voice`].
+    /// The session of a bot whose transfer was put through, narrowed to stopping the call's recording and
+    /// reading how the transfer ended, or of one whose queued transfer ended by the queue's failover, narrowed
+    /// to that read alone. Kept until the call ends and closed with it, by [`Calling::release_voice`].
     stop_only: Option<(SessionToken, tokio::task::JoinHandle<()>)>,
+    /// The latest transfer the bot of the voice session asked for, and where it stands: what a bot reads at
+    /// `GET /voice/sessions/{token}/transfer`. **Held here and not on the voice session**, so it outlives the
+    /// block that is left when a transfer completes or fails over, and is read by the same mailbox the rest of
+    /// the call's state is. Cleared when a new voice session begins, so one block's transfer is never read as
+    /// the next block's.
+    latest_transfer: Option<siphon_pbx_core::voice_sessions::TransferStatus>,
     /// The bot a Prepare bot block told about the call, until a Voice bot block takes it or it is let go.
     prepared: Option<PreparedBot>,
     /// Whether a bot is the caller's media far side. **Not the same as holding a session, and it never
@@ -6451,7 +6468,9 @@ impl Calling<'_> {
                 destinations,
                 transfer: None,
                 transfer_completed: false,
+                transfer_failed_over: false,
             });
+            self.latest_transfer = None;
             self.answered = true;
             self.bot_attached = true;
             self.anchored = false;
@@ -6670,7 +6689,9 @@ impl Calling<'_> {
             destinations: destinations.clone(),
             transfer: None,
             transfer_completed: false,
+            transfer_failed_over: false,
         });
+        self.latest_transfer = None;
         // The bot's preset and its own audio settings go to both shapes: the preset names the profile, the
         // settings ride beside it as `media_flags`.
         let leg = BotLeg {
@@ -8217,6 +8238,53 @@ impl Calling<'_> {
         directory: &StaticDirectory,
         caller_extension: Option<&ExtensionId>,
     ) -> Option<Event> {
+        // What the bot may read of this request afterwards. A request made while another transfer is under way
+        // is refused and does not replace it: the one under way is the one whose state the bot is waiting on.
+        let asked = request.to.clone();
+        let asked_mode = request.mode.as_str();
+        let one_under_way = self
+            .voice
+            .as_ref()
+            .is_some_and(|voice| voice.transfer.is_some());
+        let event = self
+            .check_and_place_the_transfer(request, services, tenant, directory, caller_extension)
+            .await;
+        match &event {
+            Some(Event::VoiceTransferRequested { .. }) => {
+                self.latest_transfer = Some(siphon_pbx_core::voice_sessions::TransferStatus {
+                    state: siphon_pbx_core::voice_sessions::TransferState::Pending,
+                    reason: None,
+                    mode: self
+                        .voice
+                        .as_ref()
+                        .and_then(|voice| voice.transfer.as_ref())
+                        .map_or(asked_mode, |pending| pending.mode),
+                    to: asked,
+                });
+            }
+            Some(Event::VoiceTransferRefused { reason, .. }) if !one_under_way => {
+                self.latest_transfer = Some(siphon_pbx_core::voice_sessions::TransferStatus {
+                    state: siphon_pbx_core::voice_sessions::TransferState::Refused,
+                    reason: Some(reason.clone()),
+                    mode: asked_mode,
+                    to: asked,
+                });
+            }
+            _ => {}
+        }
+        event
+    }
+
+    /// Check a bot's transfer request and place it: [`Self::bot_asks_to_transfer`] without the record of
+    /// where it stands.
+    async fn check_and_place_the_transfer(
+        &mut self,
+        request: siphon_pbx_core::voice_sessions::TransferRequest,
+        services: &Services,
+        tenant: &TenantId,
+        directory: &StaticDirectory,
+        caller_extension: Option<&ExtensionId>,
+    ) -> Option<Event> {
         use siphon_pbx_core::transfer_destinations::TransferMode;
         use siphon_pbx_flow::executor::{TRANSFER_RING_MS, TransferLeg};
 
@@ -8828,6 +8896,12 @@ impl Calling<'_> {
             }
         );
         let (permit, already_answered) = settled.unwrap_or((None, false));
+        self.note_the_transfer_state(verdict, reason.as_deref());
+        if verdict == siphon_pbx_flow::executor::TransferVerdict::Failover
+            && let Some(voice) = self.voice.as_mut()
+        {
+            voice.transfer_failed_over = true;
+        }
         if verdict == siphon_pbx_flow::executor::TransferVerdict::Completed {
             self.transfer_permit = permit;
             if let Some(voice) = self.voice.as_mut() {
@@ -8846,6 +8920,58 @@ impl Calling<'_> {
             tracing::info!(
                 sip_call_id = self.sip_call_id,
                 "the voice bot was no longer waiting for its transfer's verdict"
+            );
+        }
+    }
+
+    /// Where the latest transfer stands now the flow has reached `verdict`. Every verdict the flow answers a
+    /// transfer with passes here (it is called from the one place they are answered), so what a bot reads
+    /// cannot lag what the bot was told.
+    fn note_the_transfer_state(
+        &mut self,
+        verdict: siphon_pbx_flow::executor::TransferVerdict,
+        reason: Option<&str>,
+    ) {
+        use siphon_pbx_core::voice_sessions::TransferState;
+        use siphon_pbx_flow::executor::TransferVerdict;
+        let (state, fallback) = match verdict {
+            TransferVerdict::Queued => (TransferState::Queued, None),
+            TransferVerdict::Completed => (TransferState::Completed, None),
+            TransferVerdict::Failover => (TransferState::Failover, None),
+            TransferVerdict::Declined => (TransferState::Declined, None),
+            TransferVerdict::NoAnswer => (TransferState::NoAnswer, None),
+            TransferVerdict::Busy => (TransferState::Busy, None),
+            TransferVerdict::Refused => (TransferState::Refused, None),
+            TransferVerdict::Failed => (TransferState::Failed, None),
+            // The caller left a queue by its breakout key and is back with the bot. Nothing offers the key yet
+            // (a destination has none), so this is never reached; when it is, it has its own state.
+            TransferVerdict::Breakout => (
+                TransferState::Failed,
+                Some("the caller left the queue and is back with the bot"),
+            ),
+        };
+        let Some(latest) = self.latest_transfer.as_mut() else {
+            tracing::warn!(
+                sip_call_id = self.sip_call_id,
+                verdict = verdict.as_str(),
+                "a transfer verdict was reached with no transfer on record for the bot to read"
+            );
+            return;
+        };
+        latest.state = state;
+        latest.reason = reason.or(fallback).map(str::to_owned);
+    }
+
+    /// A voice bot reads how its latest transfer stands. Answered at once from the call's own state:
+    /// `None` is a session that has asked for none.
+    fn bot_reads_its_transfer(
+        &self,
+        request: siphon_pbx_core::voice_sessions::TransferStateRequest,
+    ) {
+        if !request.reply.answer(self.latest_transfer.clone()) {
+            tracing::info!(
+                sip_call_id = self.sip_call_id,
+                "the voice bot was no longer waiting for the state of its transfer"
             );
         }
     }
@@ -9257,6 +9383,13 @@ impl Calling<'_> {
                     });
                     Event::CommandFailed {
                         reason: "an unchecked transfer request reached the flow".to_owned(),
+                    }
+                }
+                // A read of the transfer's state is answered where it arrives too.
+                VoiceReport::ReadTransfer(request) => {
+                    request.reply.answer(None);
+                    Event::CommandFailed {
+                        reason: "a read of the transfer's state reached the flow unread".to_owned(),
                     }
                 }
                 // A request to stop the recording is answered where it arrives too.
@@ -29028,6 +29161,337 @@ pub(crate) mod tests {
             )),
             "{:#?}",
             record.trace
+        );
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    // ── a bot reads the state of its latest transfer ─────────────────────────────────────────────────
+
+    use siphon_pbx_core::voice_sessions::{
+        TransferState, TransferStateReply, TransferStateRequest, TransferStatus,
+    };
+
+    /// A bot's read of its latest transfer as the route sends it, and where its answer will be.
+    fn transfer_read() -> (
+        CallInput,
+        tokio::sync::oneshot::Receiver<Option<TransferStatus>>,
+    ) {
+        let (reply, answer) = TransferStateReply::new();
+        (
+            CallInput::VoiceReported {
+                report: VoiceReport::ReadTransfer(TransferStateRequest { reply }),
+            },
+            answer,
+        )
+    }
+
+    /// What a read found: the state, the mode and where the bot asked for the caller to go.
+    fn read_as(status: Option<TransferStatus>) -> (TransferState, &'static str, String) {
+        let status = status.expect("a transfer to read");
+        (status.state, status.mode, status.to.as_str().to_owned())
+    }
+
+    /// **A session that has asked for no transfer has none to read**, and the same session reads `queued` once it
+    /// has asked for one: the miss is about the transfer and nothing else on the path.
+    #[tokio::test(start_paused = true)]
+    async fn a_bot_that_has_asked_for_no_transfer_reads_none_and_one_that_has_reads_where_it_stands()
+     {
+        let (read, none) = transfer_read();
+        let finished = run_call(
+            Lookup::Live(queue_transfer_flow(true)),
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                after_bot: vec![read],
+                transfer_settings: destinations_with_a_queue(),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(none.await.expect("answered"), None);
+        assert_eq!(finished.live_voice_sessions, 0);
+
+        // The control: the same call, the bot having asked for the queue first. Waiting for the agents, so
+        // nothing has settled when it reads.
+        let (mut after_bot, answer) = bot_transferring(named("line"), TransferMode::Cold);
+        let (read, queued) = transfer_read();
+        after_bot.push(read);
+        let finished = run_call(
+            Lookup::Live(queue_transfer_flow(true)),
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                after_bot,
+                transfer_settings: destinations_with_a_queue(),
+                branches: vec![branch_created("queue-offer", "sip:201@office.test")],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            settled(answer.await.expect("answered")),
+            TransferVerdict::Queued
+        );
+        assert_eq!(
+            read_as(queued.await.expect("answered")),
+            (TransferState::Queued, "cold", "line".to_owned())
+        );
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    /// **After an agent answers a queued caller the token still reads `completed`**, through the session
+    /// narrowed to stopping the recording, and the narrowed session goes with the call.
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_transfer_an_agent_answered_reads_completed_after_the_session_is_narrowed() {
+        let (mut after_bot, _answer) = bot_transferring(named("line"), TransferMode::Cold);
+        let (while_waiting, queued) = transfer_read();
+        after_bot.push(while_waiting);
+        let (once_connected, completed) = transfer_read();
+        let finished = run_call(
+            Lookup::Live(queue_transfer_flow(true)),
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                after_bot,
+                transfer_settings: destinations_with_a_queue(),
+                ring: Some(RingResult::Answered),
+                while_connected: vec![once_connected],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            read_as(queued.await.expect("answered")).0,
+            TransferState::Queued
+        );
+        assert_eq!(
+            read_as(completed.await.expect("answered")),
+            (TransferState::Completed, "cold", "line".to_owned())
+        );
+        assert_eq!(
+            finished.summary.ending,
+            Ending::Flow(FlowEnding::Transferred)
+        );
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    /// A conversation whose failover (drawn or not, where the call leaves by `unavailable` instead) plays a
+    /// prompt, so the call is still up (its finish is queued behind the bot's read) after it has left the bot's block.
+    fn queue_transfer_flow_then_a_prompt(drawn: bool) -> Flow {
+        let nodes = vec![
+            node(
+                "talk",
+                Block::VoiceBot(VoiceBot {
+                    bot: Some(VoiceBotId::from(BOT_ID)),
+                    instructions: "Help the caller.".to_owned(),
+                    max_secs: 60,
+                    destinations: None,
+                }),
+            ),
+            node("bye", Block::HangUp),
+            node(
+                "sorry",
+                Block::Announcement(Announcement {
+                    prompt: PromptId::from("sorry"),
+                }),
+            ),
+        ];
+        let mut edges = vec![
+            edge("inbound", port::NEXT, "talk"),
+            edge("talk", port::COMPLETED, "bye"),
+            edge("talk", port::UNAVAILABLE, "sorry"),
+            edge("sorry", port::NEXT, "bye"),
+        ];
+        if drawn {
+            edges.push(edge("talk", port::QUEUE_FAILOVER, "sorry"));
+        }
+        flow(nodes, edges)
+    }
+
+    /// **A queue whose wait runs out reads `failover`**, the session narrowed to that read alone so a bot that
+    /// was told `queued` can learn how it ended; the same call with the exit undrawn leaves by `unavailable`
+    /// and reads the same.
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_transfer_whose_wait_ran_out_reads_failover_and_the_session_drains() {
+        for drawn in [true, false] {
+            let (after_bot, _answer) = bot_transferring(named("line"), TransferMode::Cold);
+            let (read, failed_over) = transfer_read();
+            let finished = run_call(
+                Lookup::Live(queue_transfer_flow_then_a_prompt(drawn)),
+                handover(Some(NUMBER)),
+                Plan {
+                    voice_bots: vec![(BOT_ID, BOT)],
+                    after_bot,
+                    transfer_settings: destinations_with_a_queue(),
+                    branches: vec![branch_created("queue-offer", "sip:201@office.test")],
+                    after_cancel: vec![vec![read]],
+                    ..Plan::default()
+                },
+                FakeHistory::default(),
+            )
+            .await;
+            assert_eq!(
+                read_as(failed_over.await.expect("answered")),
+                (TransferState::Failover, "cold", "line".to_owned()),
+                "drawn: {drawn}"
+            );
+            assert_eq!(finished.live_voice_sessions, 0, "drawn: {drawn}");
+        }
+    }
+
+    /// **A warm consult reads `pending` while it runs and what it came to after**: declined, and the bot is
+    /// still holding the caller to read it.
+    #[tokio::test(start_paused = true)]
+    async fn a_warm_transfer_reads_pending_during_the_consult_and_declined_after_it() {
+        use crate::consult::ConsultInput;
+        let (after_bot, _answer) = bot_transferring(named("manager"), TransferMode::Warm);
+        let mut after_bot = after_bot;
+        let (during, pending) = transfer_read();
+        after_bot.push(during);
+        let (after, declined) = transfer_read();
+        let finished = run_call(
+            Lookup::Live(conversation_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                after_bot,
+                transfer_settings: destinations_holding(
+                    false,
+                    siphon_pbx_flow::hold::HoldAudio::Prompt {
+                        prompt: PromptId::from("hold"),
+                    },
+                ),
+                after_consult: vec![
+                    consult(ConsultInput::Answered),
+                    consult(ConsultInput::Declined {
+                        reason: "in a meeting".to_owned(),
+                    }),
+                    after,
+                    CallInput::VoiceReported {
+                        report: VoiceReport::Finished,
+                    },
+                ],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            read_as(pending.await.expect("answered")),
+            (TransferState::Pending, "warm", "manager".to_owned())
+        );
+        let status = declined.await.expect("answered").expect("a transfer");
+        assert_eq!(status.state, TransferState::Declined);
+        assert!(
+            status
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("in a meeting")),
+            "{status:?}"
+        );
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    /// **A warm transfer the destination accepts reads `completed`**, through the narrowed session.
+    #[tokio::test(start_paused = true)]
+    async fn a_warm_transfer_the_destination_accepted_reads_completed() {
+        use crate::consult::ConsultInput;
+        let (read, completed) = transfer_read();
+        let (finished, answer) = warm_call(
+            vec![
+                consult(ConsultInput::Answered),
+                consult(ConsultInput::Accepted),
+                CallInput::MediaSessionReplaced { anchored: true },
+                read,
+                CallInput::Ended {
+                    reason: "bye".to_owned(),
+                    code: None,
+                    initiator: None,
+                },
+            ],
+            Plan::default(),
+        )
+        .await;
+        assert_eq!(settled(answer), TransferVerdict::Completed);
+        assert_eq!(
+            read_as(completed.await.expect("answered")),
+            (TransferState::Completed, "warm", "manager".to_owned())
+        );
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    /// **A refused request reads `refused` with its words**, and a second request made while the first is under
+    /// way is refused without replacing it: the bot waiting on the queued one still reads `queued`. The control is
+    /// the read before the second request, which says `queued`.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_request_reads_refused_but_one_refused_for_a_transfer_under_way_does_not_replace_it()
+     {
+        // An unlisted name: refused, and that is what the bot reads.
+        let (after_bot, answer) = bot_transferring(named("billing"), TransferMode::Cold);
+        let mut after_bot = after_bot;
+        let (read, refused) = transfer_read();
+        after_bot.push(read);
+        let finished = run_call(
+            Lookup::Live(queue_transfer_flow(true)),
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                after_bot,
+                transfer_settings: destinations_with_a_queue(),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            refused_with(answer.await.expect("answered")),
+            "unknown_destination"
+        );
+        let status = refused.await.expect("answered").expect("a transfer");
+        assert_eq!(status.state, TransferState::Refused);
+        assert!(status.reason.is_some());
+        assert_eq!((status.mode, status.to.as_str()), ("cold", "billing"));
+        assert_eq!(finished.live_voice_sessions, 0);
+
+        // Queued, then asking again: the second is refused as one under way, and the read still says queued.
+        let (mut after_bot, first) = bot_transferring(named("line"), TransferMode::Cold);
+        let (before, before_second) = transfer_read();
+        after_bot.push(before);
+        let (second_request, second) = bot_transferring(named("billing"), TransferMode::Cold);
+        after_bot.extend(second_request);
+        let (after, after_second) = transfer_read();
+        after_bot.push(after);
+        let finished = run_call(
+            Lookup::Live(queue_transfer_flow(true)),
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                after_bot,
+                transfer_settings: destinations_with_a_queue(),
+                branches: vec![branch_created("queue-offer", "sip:201@office.test")],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            settled(first.await.expect("answered")),
+            TransferVerdict::Queued
+        );
+        assert_eq!(
+            refused_with(second.await.expect("answered")),
+            "transfer_under_way"
+        );
+        assert_eq!(
+            read_as(before_second.await.expect("answered")).0,
+            TransferState::Queued
+        );
+        assert_eq!(
+            read_as(after_second.await.expect("answered")),
+            (TransferState::Queued, "cold", "line".to_owned())
         );
         assert_eq!(finished.live_voice_sessions, 0);
     }

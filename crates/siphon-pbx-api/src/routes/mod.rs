@@ -56,6 +56,7 @@ pub mod voice;
 pub mod voice_connect;
 pub mod voice_destinations;
 pub mod voice_recording;
+pub mod voice_transfer_state;
 pub mod web_calls;
 pub mod webrtc;
 pub mod websocket_origins;

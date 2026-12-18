@@ -1,7 +1,8 @@
 //! A voice bot's say over the call's recording: stopping it, and what that leaves behind.
 //!
 //! The recording is the call's own, held in [`Calling::media`]. A bot stops it by the session token it holds;
-//! after a transfer that went through the token is narrowed to that one request until the call ends.
+//! after a transfer that went through the token is narrowed to that one request (and the read of how the transfer
+//! ended) until the call ends.
 
 use super::*;
 
@@ -94,21 +95,33 @@ impl Calling<'_> {
     }
 
     /// Leave the voice block the flow is leaving. A bot whose transfer was put through keeps its session, narrowed
-    /// to stopping the call's recording, until the call ends: the recording goes on with the caller and the
-    /// destination, and the bot may still have to end it. Any other session is closed.
+    /// to stopping the call's recording and reading how the transfer ended, until the call ends: the recording goes
+    /// on with the caller and the destination, and the bot may still have to end it. A bot whose queued transfer
+    /// ended by the queue's failover keeps it narrowed to the read alone, so a bot polling the transfer is told
+    /// `failover` and not left to infer it from a miss. Any other session is closed.
     pub(super) fn leave_voice(&mut self, services: &Services) {
-        if !self
-            .voice
-            .as_ref()
-            .is_some_and(|voice| voice.transfer_completed)
-        {
+        let (completed, failed_over) = self.voice.as_ref().map_or((false, false), |voice| {
+            (voice.transfer_completed, voice.transfer_failed_over)
+        });
+        if !completed && !failed_over {
             self.release_voice(services);
             return;
         }
         let Some(voice) = self.voice.take() else {
             return;
         };
-        if services.voice_sessions.restrict_to_stop(&voice.token) {
+        // A transfer that went through leaves the recording with the caller and the destination, so the bot may
+        // still have to end it. A failover leaves the call with whatever the flow draws, and the bot no say over
+        // it: it may only read how the transfer ended. Either way the session is the same one, closed with the
+        // call.
+        let narrowed = if completed {
+            services.voice_sessions.restrict_to_stop(&voice.token)
+        } else {
+            services
+                .voice_sessions
+                .restrict_to_transfer_state(&voice.token)
+        };
+        if narrowed {
             self.stop_only = Some((voice.token, voice.forwarding));
         } else {
             services.voice_sessions.close(&voice.token);

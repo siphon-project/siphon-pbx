@@ -511,10 +511,24 @@ class _TransferredPbx(BaseHTTPRequestHandler):
 
 class _QueuedPbx(_TransferredPbx):
     """A PBX that puts the caller in a queue: the request is answered `queued` at once, and the session still
-    answers a read of its destinations afterwards."""
+    answers a read of its destinations afterwards. The transfer's state reads `queued` for the first reads, then
+    `completed`, then the session is gone (404), as a call whose agent answered and hung up goes."""
+
+    reads = 0
 
     def do_GET(self) -> None:  # noqa: N802
         _TransferredPbx.asked.append((self.path, self.headers.get("authorization")))
+        if self.path.endswith("/transfer"):
+            _QueuedPbx.reads += 1
+            if _QueuedPbx.reads <= 2:
+                self._answer(200, {"state": "queued", "mode": "cold", "destination": "line"})
+            elif _QueuedPbx.reads <= 4:
+                self._answer(200, {"state": "completed", "mode": "cold", "destination": "line"})
+            else:
+                self.send_response(404)
+                self.send_header("content-length", "0")
+                self.end_headers()
+            return
         self._answer(200, {"kind": "call", "options": []})
 
     def do_POST(self) -> None:  # noqa: N802
@@ -536,14 +550,15 @@ class QueuedTransfer(unittest.TestCase):
         self.server.shutdown()
         self.server.server_close()
 
-    def _serve(self, token: str, probe_secs: float) -> dict:
+    def _serve(self, token: str, probe_secs: float, poll_secs: float = 0.0) -> dict:
+        _QueuedPbx.reads = 0
         arguments = argparse.Namespace(
             pbx=self.base, secret="secret", other_secret="", listen_secs=0.2, linger_secs=0.1,
             transfer='[{"destination": "line", "mode": "cold"}, {"destination": "never", "mode": "cold"}]',
             transfer_timeout_secs=5.0, close_wait_secs=2.0, consult="accept", fail=False, finish=True,
             report="sales", originate="", originate_hold_secs=0.2, stop_recording=0,
             stop_recording_after_transfer=False, after_transfer_wait_secs=0.1,
-            queued_probe_secs=probe_secs,
+            queued_probe_secs=probe_secs, queued_poll_secs=poll_secs,
         )
         engine = _Engine(token)
         closer = threading.Timer(0.6, engine.close)
@@ -570,8 +585,17 @@ class QueuedTransfer(unittest.TestCase):
                 "/voice/sessions/queued-1",
                 "/voice/sessions/queued-1/transfer",
                 "/voice/sessions/queued-1/destinations",
+                "/voice/sessions/queued-1/transfer",
             ],
         )
+        self.assertEqual(seen["transfer_while_queued"], {"status": 200, "state": "queued"})
+        # No poll was asked for, so none was made.
+        self.assertNotIn("transfer_states", seen)
+
+    def test_the_transfers_states_are_polled_in_order_until_the_session_is_gone(self) -> None:
+        seen = self._serve("queued-3", 0.0, 10.0)
+        self.assertEqual(seen["transfer_states"], ["queued", "completed"])
+        self.assertNotIn("transfer_while_queued", seen)
 
     def test_without_a_probe_the_session_is_not_read(self) -> None:
         # The control beside the case above: the read is made only where it was asked for.

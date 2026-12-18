@@ -230,6 +230,9 @@ pub enum VoiceReport {
     /// call's own recording (a Record step's, or the organisation's default recording), which is not the
     /// voicemail a flow may be taking.
     StopRecording(StopRecordingRequest),
+    /// The bot reads the state of its latest transfer. Answered at once from the call's own state, never given to
+    /// the flow, and taken by a session narrowed to stopping the recording as well as by a live one.
+    ReadTransfer(TransferStateRequest),
     /// The bot says it is ready for a call it was told about before the call was answered, naming the
     /// instance that is to take the media connection when it has one. Only ever made by
     /// [`VoiceSessions::ready`], which has checked the session is one being prepared and the address is
@@ -287,6 +290,63 @@ pub enum TransferAnswer {
     },
 }
 
+/// Where a bot's latest transfer stands. Only the words a bot can be told: the engine's own verdicts are
+/// mapped onto these by the call's actor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferState {
+    /// A warm consult is still running, or a queue join has not been answered yet.
+    Pending,
+    /// The caller waits in a queue.
+    Queued,
+    /// The caller is with the destination.
+    Completed,
+    /// A queue's wait ran out or its failover fired, and the call left the bot's block.
+    Failover,
+    Declined,
+    NoAnswer,
+    Busy,
+    /// Not allowed, or the caller's side would not carry out a REFER.
+    Refused,
+    Failed,
+}
+
+impl TransferState {
+    /// The word on the wire.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Queued => "queued",
+            Self::Completed => "completed",
+            Self::Failover => "failover",
+            Self::Declined => "declined",
+            Self::NoAnswer => "no_answer",
+            Self::Busy => "busy",
+            Self::Refused => "refused",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// The latest transfer a bot asked for on its call, as the call's actor holds it and a bot reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferStatus {
+    pub state: TransferState,
+    /// What the verdict said, when it said anything: a refusal's words, a failure's cause.
+    pub reason: Option<String>,
+    /// `cold`, `warm` or `refer`, as the bot asked for it.
+    pub mode: &'static str,
+    /// Where the bot asked for the caller to go.
+    pub to: TransferAsked,
+}
+
+/// A bot's read of its latest transfer: a cheap look at what the call's actor holds, answered at once from its
+/// mailbox. `None` is a session that has asked for no transfer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferStateRequest {
+    pub reply: TransferStateReply,
+}
+
 /// Where a bot's request is answered: held open until its answer is known.
 ///
 /// One answer and no more: the first [`Self::answer`] takes the channel, so a second is dropped rather
@@ -297,6 +357,9 @@ pub struct Reply<Answer>(Arc<Mutex<Option<tokio::sync::oneshot::Sender<Answer>>>
 
 /// Where a transfer's answer goes.
 pub type TransferReply = Reply<TransferAnswer>;
+
+/// Where the answer to a read of the latest transfer's state goes.
+pub type TransferStateReply = Reply<Option<TransferStatus>>;
 
 /// Where a bot's request for a new call is answered.
 pub type OriginateReply = Reply<OriginateAnswer>;
@@ -437,6 +500,10 @@ enum Phase {
     /// session answers the one thing a bot may still ask of that call, to stop its recording, and is the
     /// bare miss everything else is. See [`VoiceSessions::restrict_to_stop`].
     StopOnly,
+    /// The call's queued transfer ended by the queue's failover, so the bot no longer holds the call and the
+    /// call carries on elsewhere. The session answers the one thing a bot may still ask, how that transfer
+    /// ended, and is the bare miss everything else is. See [`VoiceSessions::restrict_to_transfer_state`].
+    ReadOnly,
 }
 
 /// Who a session was minted for: the organisation whose call it is, and which of its bots is serving it.
@@ -486,7 +553,8 @@ impl VoiceReport {
             Self::Chose { .. }
             | Self::Transfer(_)
             | Self::Originate(_)
-            | Self::StopRecording(_) => kind == SessionKind::Call,
+            | Self::StopRecording(_)
+            | Self::ReadTransfer(_) => kind == SessionKind::Call,
             // Never a bot's to send: [`VoiceSessions::ready`] makes it.
             Self::Ready { .. } => false,
         }
@@ -623,7 +691,9 @@ impl VoiceSessions {
             return Err(ReportError::WrongBot);
         }
         match session.phase {
-            Phase::Live | Phase::StopOnly => return Err(ReportError::NoSuchSession),
+            Phase::Live | Phase::StopOnly | Phase::ReadOnly => {
+                return Err(ReportError::NoSuchSession);
+            }
             Phase::Preparing { ready: true } => return Ok(Readied::Again),
             Phase::Preparing { ready: false } => {}
         }
@@ -684,6 +754,26 @@ impl VoiceSessions {
         }
     }
 
+    /// Narrow a live session to reading how the transfer ended, once a queued transfer's failover took the call
+    /// out of the bot's block and the call is still up.
+    ///
+    /// The counterpart of [`Self::restrict_to_stop`] for a call the bot no longer holds and whose recording it
+    /// has no say over: the same session and token, closed by the same [`Self::close`] when the call ends, so
+    /// nothing leaks. Whether it was narrowed: `false` for a session that is gone or was not live.
+    pub fn restrict_to_transfer_state(&self, token: &SessionToken) -> bool {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match sessions.get_mut(token) {
+            Some(session) if session.phase == Phase::Live => {
+                session.phase = Phase::ReadOnly;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Record which of the organisation's transfer destinations the voice block that has this call lets its bot
     /// transfer to (`None` for every one of them). It is what the destinations route lists, so the bot is told
     /// the state of what it could transfer to and of nothing else. A session that is gone is left alone.
@@ -722,7 +812,7 @@ impl VoiceSessions {
         }
         match session.phase {
             Phase::Preparing { .. } => return Err(ReportError::NotWaiting),
-            Phase::StopOnly => return Err(ReportError::NoSuchSession),
+            Phase::StopOnly | Phase::ReadOnly => return Err(ReportError::NoSuchSession),
             Phase::Live => {}
         }
         if session.brief.kind != SessionKind::Call {
@@ -770,7 +860,7 @@ impl VoiceSessions {
         if !session.belongs_to(owner) {
             return Err(ReportError::WrongBot);
         }
-        if session.phase == Phase::StopOnly {
+        if matches!(session.phase, Phase::StopOnly | Phase::ReadOnly) {
             return Err(ReportError::NoSuchSession);
         }
         Ok(session.brief.clone())
@@ -814,9 +904,15 @@ impl VoiceSessions {
             if matches!(session.phase, Phase::Preparing { .. }) {
                 return Err(ReportError::NotWaiting);
             }
-            // A session narrowed to stopping the recording takes that and nothing else.
-            if session.phase == Phase::StopOnly && !matches!(report, VoiceReport::StopRecording(_))
-            {
+            // A session narrowed to stopping the recording takes that and the read of the transfer's state, and
+            // one narrowed to the read takes only that.
+            let reading = matches!(report, VoiceReport::ReadTransfer(_));
+            let allowed = match session.phase {
+                Phase::StopOnly => reading || matches!(report, VoiceReport::StopRecording(_)),
+                Phase::ReadOnly => reading,
+                Phase::Live | Phase::Preparing { .. } => true,
+            };
+            if !allowed {
                 return Err(ReportError::NoSuchSession);
             }
             // Checked after the owner, so a stranger learns nothing about what a session is for.
@@ -1779,6 +1875,106 @@ mod tests {
         let preparing_token = SessionToken::new("def456");
         let _preparing = preparing(&sessions, &preparing_token);
         assert!(!sessions.restrict_to_stop(&preparing_token));
+    }
+
+    #[tokio::test]
+    async fn the_state_of_a_transfer_is_read_on_a_live_session_and_on_both_narrowed_ones_and_nothing_else_is()
+     {
+        let (office, _) = tenants();
+        let (assistant, _, _) = bots();
+        let who = owner(&office, &assistant);
+        let read = || {
+            let (reply, _answer) = Reply::new();
+            VoiceReport::ReadTransfer(TransferStateRequest { reply })
+        };
+
+        // Live: delivered. The positive control for every refusal below.
+        let sessions = VoiceSessions::default();
+        let token = SessionToken::new("abc123");
+        let mut reports = sessions.open(token.clone(), &who, brief());
+        assert_eq!(sessions.report(&token, &who, read()), Ok(()));
+        assert!(matches!(
+            reports.recv().await,
+            Some(VoiceReport::ReadTransfer(_))
+        ));
+
+        // Narrowed to the recording's stop (a transfer that went through): still delivered, and so is the stop.
+        assert!(sessions.restrict_to_stop(&token));
+        assert_eq!(sessions.report(&token, &who, read()), Ok(()));
+        assert!(matches!(
+            reports.recv().await,
+            Some(VoiceReport::ReadTransfer(_))
+        ));
+
+        // Narrowed to the read alone (a queue's failover): delivered, where a stop is the miss a closed session
+        // gives, and so is everything else.
+        let failed_over = SessionToken::new("def456");
+        let mut failed_reports = sessions.open(failed_over.clone(), &who, brief());
+        assert!(sessions.restrict_to_transfer_state(&failed_over));
+        assert!(!sessions.restrict_to_transfer_state(&failed_over));
+        assert_eq!(sessions.report(&failed_over, &who, read()), Ok(()));
+        assert!(matches!(
+            failed_reports.recv().await,
+            Some(VoiceReport::ReadTransfer(_))
+        ));
+        let (stop_reply, _stopped) = Reply::new();
+        for refused in [
+            VoiceReport::StopRecording(StopRecordingRequest { reply: stop_reply }),
+            VoiceReport::Finished,
+            VoiceReport::Chose {
+                option: "sales".to_owned(),
+            },
+        ] {
+            assert_eq!(
+                sessions.report(&failed_over, &who, refused),
+                Err(ReportError::NoSuchSession)
+            );
+        }
+        assert_eq!(
+            sessions.brief(&failed_over, &who),
+            Err(ReportError::NoSuchSession)
+        );
+        assert_eq!(
+            sessions.destination_scope(&failed_over, &who),
+            Err(ReportError::NoSuchSession)
+        );
+        assert_eq!(
+            sessions.ready(&failed_over, &who, None, false),
+            Err(ReportError::NoSuchSession)
+        );
+        assert!(failed_reports.try_recv().is_err());
+
+        // Another bot's read, a consult's read and one on a session still being prepared are misses too.
+        let (_, other) = tenants();
+        assert_eq!(
+            sessions.report(&failed_over, &owner(&other, &assistant), read()),
+            Err(ReportError::WrongBot)
+        );
+        let preparing_token = SessionToken::new("0a0a0a");
+        let _preparing = preparing(&sessions, &preparing_token);
+        assert_eq!(
+            sessions.report(&preparing_token, &who, read()),
+            Err(ReportError::NotWaiting)
+        );
+        let consult = SessionToken::new("c0c0c0");
+        let mut consult_brief = brief();
+        consult_brief.kind = SessionKind::Consult;
+        let _consult = sessions.open(consult.clone(), &who, consult_brief);
+        assert_eq!(
+            sessions.report(&consult, &who, read()),
+            Err(ReportError::NotForThisSession)
+        );
+
+        // Both narrowings are the same sessions, so closing them drains the store.
+        assert_eq!(sessions.live(), 4);
+        for token in [&token, &failed_over, &preparing_token, &consult] {
+            sessions.close(token);
+        }
+        assert_eq!(sessions.live(), 0);
+        assert_eq!(
+            sessions.report(&failed_over, &who, read()),
+            Err(ReportError::NoSuchSession)
+        );
     }
 
     #[tokio::test]

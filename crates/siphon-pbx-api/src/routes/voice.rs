@@ -514,6 +514,7 @@ pub(super) enum SessionRoute {
     Destinations,
     Report,
     Transfer,
+    TransferState,
     Originate,
     Ready,
     RecordingStop,
@@ -613,7 +614,9 @@ pub(super) async fn answered_elsewhere(
             format!("http://{target}/voice/sessions/{token}/destinations")
         }
         SessionRoute::Report => format!("http://{target}/voice/sessions/{token}/report"),
-        SessionRoute::Transfer => format!("http://{target}/voice/sessions/{token}/transfer"),
+        SessionRoute::Transfer | SessionRoute::TransferState => {
+            format!("http://{target}/voice/sessions/{token}/transfer")
+        }
         SessionRoute::Originate => format!("http://{target}/voice/sessions/{token}/originate"),
         SessionRoute::Ready => format!("http://{target}/voice/sessions/{token}/ready"),
         SessionRoute::RecordingStop => {
@@ -621,7 +624,9 @@ pub(super) async fn answered_elsewhere(
         }
     };
     let request = match route {
-        SessionRoute::Brief | SessionRoute::Destinations => https::Request::get(&url),
+        SessionRoute::Brief | SessionRoute::Destinations | SessionRoute::TransferState => {
+            https::Request::get(&url)
+        }
         SessionRoute::Report
         | SessionRoute::Transfer
         | SessionRoute::Originate
@@ -646,6 +651,7 @@ pub(super) async fn answered_elsewhere(
             SessionRoute::Transfer => TRANSFER_ANSWER_DEADLINE + FORWARD_DEADLINE,
             SessionRoute::Brief
             | SessionRoute::Destinations
+            | SessionRoute::TransferState
             | SessionRoute::Report
             | SessionRoute::Originate
             | SessionRoute::Ready
@@ -656,7 +662,10 @@ pub(super) async fn answered_elsewhere(
     match https::send(request, limits).await {
         Ok(answer)
             if answer.status == 200
-                && matches!(route, SessionRoute::Brief | SessionRoute::Destinations) =>
+                && matches!(
+                    route,
+                    SessionRoute::Brief | SessionRoute::Destinations | SessionRoute::TransferState
+                ) =>
         {
             Some(
                 (

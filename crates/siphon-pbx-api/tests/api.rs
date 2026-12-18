@@ -14807,6 +14807,376 @@ async fn one_organisations_bot_cannot_ask_for_a_call_on_anothers_session() {
     test.finish().await.expect("cleanup");
 }
 
+/// Stands in for a call's actor on a session whose transfer state a bot reads: a transfer request sets the state
+/// by the destination named (`line` is queued, `support` is not answered, anything else is refused, as the actor
+/// would), a read answers it, and the test moves it on through the returned handle as the call would. A read
+/// before any transfer is answered with none.
+fn a_call_holding_its_transfer_state(
+    mut reports: tokio::sync::mpsc::Receiver<siphon_pbx_core::voice_sessions::VoiceReport>,
+) -> (
+    std::sync::Arc<std::sync::Mutex<Option<siphon_pbx_core::voice_sessions::TransferStatus>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use siphon_pbx_core::voice_sessions::{
+        TransferAnswer, TransferAsked, TransferState, TransferStatus, VoiceReport,
+    };
+    use siphon_pbx_flow::executor::TransferVerdict;
+    let latest = std::sync::Arc::new(std::sync::Mutex::new(None::<TransferStatus>));
+    let held = std::sync::Arc::clone(&latest);
+    let call = tokio::spawn(async move {
+        while let Some(report) = reports.recv().await {
+            match report {
+                VoiceReport::Transfer(request) => {
+                    let (state, answer) = match &request.to {
+                        TransferAsked::Destination(name) if name.as_str() == "line" => (
+                            TransferState::Queued,
+                            TransferAnswer::Settled {
+                                verdict: TransferVerdict::Queued,
+                                reason: None,
+                            },
+                        ),
+                        TransferAsked::Destination(name) if name.as_str() == "support" => (
+                            TransferState::NoAnswer,
+                            TransferAnswer::Settled {
+                                verdict: TransferVerdict::NoAnswer,
+                                reason: Some("nobody answered".to_owned()),
+                            },
+                        ),
+                        _ => (
+                            TransferState::Refused,
+                            TransferAnswer::Refused {
+                                code: "unknown_destination",
+                                message: "not a destination".to_owned(),
+                            },
+                        ),
+                    };
+                    *held.lock().expect("lock") = Some(TransferStatus {
+                        state,
+                        reason: None,
+                        mode: request.mode.as_str(),
+                        to: request.to.clone(),
+                    });
+                    request.reply.answer(answer);
+                }
+                VoiceReport::ReadTransfer(request) => {
+                    request.reply.answer(held.lock().expect("lock").clone());
+                }
+                _ => {}
+            }
+        }
+    });
+    (latest, call)
+}
+
+/// **A bot reads the state of its latest transfer**: nothing before it has asked (the positive control is the
+/// reads after it has), each state the call holds as the bot would read it, the destination or the number it
+/// asked for, and a bare `404` for a wrong secret, another bot's token and an unknown one.
+#[tokio::test]
+async fn a_bot_reads_the_state_of_its_latest_transfer_and_nothing_of_anyone_elses() {
+    use siphon_pbx_core::voice_sessions::{SessionToken, TransferAsked, TransferState};
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let secret = "the-assistants-own-secret";
+    let bot_id = a_bot_with_secret(&mut office, secret).await;
+    let reports = open_a_session(&office, "00000000000000f1", &office_id, &bot_id);
+    let (latest, call) = a_call_holding_its_transfer_state(reports);
+    let other_bot = office
+        .json(
+            "POST",
+            "/api/v1/voice-bots",
+            json!({
+                "name": "Second", "endpoint": "ws://127.0.0.1:9002/stream",
+                "secret": "the-seconds-own-secret",
+            }),
+        )
+        .await;
+    let other_bot_id = other_bot.body["id"].as_str().expect("id").to_owned();
+    let other_reports = open_a_session(&office, "00000000000000f2", &office_id, &other_bot_id);
+    let (_other_latest, other_call) = a_call_holding_its_transfer_state(other_reports);
+    let path = "/voice/sessions/00000000000000f1/transfer";
+
+    // Nothing asked yet: the bare 404 a session with no transfer gives.
+    let none = office.session_request(path, secret, None, None).await;
+    assert_eq!(none.status, StatusCode::NOT_FOUND);
+    assert_eq!(none.body, Value::Null);
+
+    // The positive control for it: the same session, the same request, once a transfer was asked for.
+    let asked = office
+        .session_request(
+            path,
+            secret,
+            Some(json!({"destination": "line", "mode": "cold"})),
+            None,
+        )
+        .await;
+    assert_eq!(asked.status, StatusCode::OK, "{}", asked.body);
+    assert_eq!(asked.body["outcome"], "queued");
+    let queued = office.session_request(path, secret, None, None).await;
+    assert_eq!(queued.status, StatusCode::OK, "{}", queued.body);
+    assert_eq!(
+        queued.body,
+        json!({"state": "queued", "mode": "cold", "destination": "line"})
+    );
+    assert_eq!(queued.cache_control.as_deref(), Some("no-store"));
+
+    // Each state the call moves it to is read as it stands, a reason with it when there is one, and a
+    // number is `number` and never `destination`.
+    for (state, reason, wire) in [
+        (TransferState::Pending, None, "pending"),
+        (TransferState::Completed, None, "completed"),
+        (TransferState::Failover, None, "failover"),
+        (TransferState::Declined, Some("in a meeting"), "declined"),
+        (TransferState::NoAnswer, None, "no_answer"),
+        (TransferState::Busy, None, "busy"),
+        (TransferState::Refused, Some("not allowed"), "refused"),
+        (TransferState::Failed, Some("it fell over"), "failed"),
+    ] {
+        {
+            let mut held = latest.lock().expect("lock");
+            let status = held.as_mut().expect("a transfer");
+            status.state = state;
+            status.reason = reason.map(str::to_owned);
+        }
+        let read = office.session_request(path, secret, None, None).await;
+        assert_eq!(read.status, StatusCode::OK, "{wire}: {}", read.body);
+        assert_eq!(read.body["state"], wire);
+        assert_eq!(read.body["destination"], "line");
+        assert_eq!(read.body.get("number"), None);
+        assert_eq!(
+            read.body.get("reason").and_then(Value::as_str),
+            reason,
+            "{wire}"
+        );
+    }
+    latest
+        .lock()
+        .expect("lock")
+        .as_mut()
+        .expect("a transfer")
+        .to = TransferAsked::Number("+15550142".to_owned());
+    let by_number = office.session_request(path, secret, None, None).await;
+    assert_eq!(by_number.body["number"], "+15550142");
+    assert_eq!(by_number.body.get("destination"), None);
+
+    // The latest request is the one read: a refused one replaces the queued one.
+    let refused = office
+        .session_request(
+            path,
+            secret,
+            Some(json!({"destination": "billing", "mode": "warm"})),
+            None,
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    let read = office.session_request(path, secret, None, None).await;
+    assert_eq!(read.body["state"], "refused");
+    assert_eq!(read.body["mode"], "warm");
+
+    // A wrong secret, another bot's secret on this token, the same secret on a token that is not its own, and an
+    // unknown token are all the same bare 404.
+    for (path, credential) in [
+        (path, "not-the-secret"),
+        (path, "the-seconds-own-secret"),
+        ("/voice/sessions/00000000000000f2/transfer", secret),
+        ("/voice/sessions/00000000000000ff/transfer", secret),
+    ] {
+        let missed = office.session_request(path, credential, None, None).await;
+        assert_eq!(missed.status, StatusCode::NOT_FOUND, "{path} {credential}");
+        assert_eq!(missed.body, Value::Null);
+    }
+    // The control for those: the second bot reads its own session, which has asked for nothing (404), and
+    // nothing that was asked on the first reached it.
+    let theirs = office
+        .session_request(
+            "/voice/sessions/00000000000000f2/transfer",
+            "the-seconds-own-secret",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(theirs.status, StatusCode::NOT_FOUND);
+
+    // The call is gone: nothing to read.
+    for token in ["00000000000000f1", "00000000000000f2"] {
+        office.state.voice_sessions.close(&SessionToken::new(token));
+    }
+    let gone = office.session_request(path, secret, None, None).await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+    assert_eq!(office.state.voice_sessions.live(), 0);
+    call.await.expect("the call's side");
+    other_call.await.expect("the other call's side");
+    test.finish().await.expect("cleanup");
+}
+
+/// **After a transfer the token still reads how it ended**: a completed one answers `completed` through the
+/// session narrowed to stopping the recording (which still stops it), and a failover answers `failover` through
+/// the session narrowed to that read alone, where a stop is the bare `404` every other route gives. Before the
+/// narrowing every route reaches the call (the positive control).
+#[tokio::test]
+async fn a_narrowed_token_still_reads_how_its_transfer_ended() {
+    use siphon_pbx_core::voice_sessions::{
+        SessionToken, StopRecordingAnswer, TransferState, VoiceReport,
+    };
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let secret = "the-assistants-own-secret";
+    let bot_id = a_bot_with_secret(&mut office, secret).await;
+    for (token, narrowed_to_stop, wire) in [
+        ("00000000000000f3", true, "completed"),
+        ("00000000000000f4", false, "failover"),
+    ] {
+        let mut reports = open_a_session(&office, token, &office_id, &bot_id);
+        let latest = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let held = std::sync::Arc::clone(&latest);
+        let call = tokio::spawn(async move {
+            while let Some(report) = reports.recv().await {
+                match report {
+                    VoiceReport::ReadTransfer(request) => {
+                        request.reply.answer(held.lock().expect("lock").clone());
+                    }
+                    VoiceReport::StopRecording(request) => {
+                        request.reply.answer(StopRecordingAnswer::Stopped);
+                    }
+                    _ => {}
+                }
+            }
+        });
+        *latest.lock().expect("lock") = Some(siphon_pbx_core::voice_sessions::TransferStatus {
+            state: TransferState::Queued,
+            reason: None,
+            mode: "cold",
+            to: siphon_pbx_core::voice_sessions::TransferAsked::Destination("line".into()),
+        });
+        let base = format!("/voice/sessions/{token}");
+        let before = office
+            .session_request(&format!("{base}/transfer"), secret, None, None)
+            .await;
+        assert_eq!(before.body["state"], "queued");
+        let brief = office.session_request(&base, secret, None, None).await;
+        assert_eq!(brief.status, StatusCode::OK, "{}", brief.body);
+
+        latest.lock().expect("lock").as_mut().expect("held").state = if narrowed_to_stop {
+            TransferState::Completed
+        } else {
+            TransferState::Failover
+        };
+        let sessions = &office.state.voice_sessions;
+        assert!(if narrowed_to_stop {
+            sessions.restrict_to_stop(&SessionToken::new(token))
+        } else {
+            sessions.restrict_to_transfer_state(&SessionToken::new(token))
+        });
+        let read = office
+            .session_request(&format!("{base}/transfer"), secret, None, None)
+            .await;
+        assert_eq!(read.status, StatusCode::OK, "{wire}: {}", read.body);
+        assert_eq!(read.body["state"], wire);
+        let stop = office
+            .session_request(
+                &format!("{base}/recording/stop"),
+                secret,
+                Some(json!({})),
+                None,
+            )
+            .await;
+        assert_eq!(
+            stop.status,
+            if narrowed_to_stop {
+                StatusCode::OK
+            } else {
+                StatusCode::NOT_FOUND
+            },
+            "{wire}: {}",
+            stop.body
+        );
+        for (name, body) in [
+            ("", None),
+            ("/report", Some(json!({"outcome": "finished"}))),
+            (
+                "/transfer",
+                Some(json!({"destination": "support", "mode": "cold"})),
+            ),
+            ("/originate", Some(json!({"destination": "sales"}))),
+            ("/ready", Some(json!({}))),
+            ("/destinations", None),
+        ] {
+            let refused = office
+                .session_request(&format!("{base}{name}"), secret, body, None)
+                .await;
+            assert_eq!(refused.status, StatusCode::NOT_FOUND, "{wire} {name:?}");
+            assert_eq!(refused.body, Value::Null, "{wire} {name:?}");
+        }
+        // The session goes with the call, and the read with it.
+        office.state.voice_sessions.close(&SessionToken::new(token));
+        let gone = office
+            .session_request(&format!("{base}/transfer"), secret, None, None)
+            .await;
+        assert_eq!(gone.status, StatusCode::NOT_FOUND, "{wire}");
+        call.await.expect("the call's side");
+    }
+    assert_eq!(office.state.voice_sessions.live(), 0);
+    test.finish().await.expect("cleanup");
+}
+
+/// A read that lands on the wrong node is handed to the one holding the session and answered as it answers.
+#[tokio::test]
+async fn a_read_of_a_transfer_reaching_the_wrong_node_is_answered_by_the_one_that_holds_the_call() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let secret = "the-balanced-bots-secret";
+    let created = office
+        .json(
+            "POST",
+            "/api/v1/voice-bots",
+            json!({
+                "name": "Balanced", "endpoint": "wss://bots.example.com/stream",
+                "secret": secret, "instance_domain": "bots.example.com",
+            }),
+        )
+        .await;
+    let bot = created.body["id"].as_str().expect("id").to_owned();
+    let node_a = office.as_a_node("node-a", 0, CLUSTER_NETWORK);
+    let port = listening(siphon_pbx_api::cluster_router(node_a.state.clone())).await;
+    let mut node_b = office.as_a_node("node-b", port, CLUSTER_NETWORK);
+    a_live_member(&test, "node-a", "127.0.0.1").await;
+    a_live_member(&test, "node-b", "127.0.0.1").await;
+    let token = node_a.state.voice_sessions.mint().expect("minted");
+    let token = token.as_str().to_owned();
+    let reports = open_a_session(&node_a, &token, &office_id, &bot);
+    let (latest, call) = a_call_holding_its_transfer_state(reports);
+    let path = format!("/voice/sessions/{token}/transfer");
+
+    // No transfer yet on the owning node: its 404 is node B's.
+    let none = node_b.session_request(&path, secret, None, None).await;
+    assert_eq!(none.status, StatusCode::NOT_FOUND);
+    // The control: after one is asked for, the same request across nodes reads it.
+    let asked = node_b
+        .session_request(
+            &path,
+            secret,
+            Some(json!({"destination": "line", "mode": "cold"})),
+            None,
+        )
+        .await;
+    assert_eq!(asked.status, StatusCode::OK, "{}", asked.body);
+    let read = node_b.session_request(&path, secret, None, None).await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    assert_eq!(
+        read.body,
+        json!({"state": "queued", "mode": "cold", "destination": "line"})
+    );
+    drop(latest);
+    node_a
+        .state
+        .voice_sessions
+        .close(&siphon_pbx_core::voice_sessions::SessionToken::new(&token));
+    call.await.expect("the call's side");
+    test.finish().await.expect("cleanup");
+}
+
 /// A consult takes a verdict and nothing else, and a caller's session takes no verdict: `accept` and
 /// `decline` reach the consult's call, a consult's transfer is refused `403 not_on_a_consult`, and a verdict
 /// on a caller's own session is the `404` any report that reaches nothing gets.

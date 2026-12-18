@@ -444,17 +444,49 @@ that time is refused `403 {reason: "transfer_under_way"}`, and a report (`choose
 ignored. What comes of the wait is not another answer to the request, which has been answered:
 
 - **An agent answers.** The caller is bridged to the agent and the session ends as after a `completed` transfer:
-  the token keeps only the recording-stop route.
+  the token keeps only the recording-stop route and the read of the transfer's state (below).
 - **The wait runs out,** or the queue fails the caller over (nobody left to answer), and the call leaves the voice
   block by its **`queue_failover`** exit, which the flow draws to whatever should happen to a caller no agent took.
   `queue_failover` is optional: a flow that does not draw it takes `unavailable` instead, so no published flow
-  needs changing and no caller is left with nothing driving the call. The bot's session ends.
+  needs changing and no caller is left with nothing driving the call. The bot no longer holds the call, and its token is narrowed to the read of the transfer's state alone.
 - **The caller hangs up while waiting.** The call ends, the caller leaves the queue and the session closes.
 
 **Why a queued transfer answers at once when a warm one is held.** A warm transfer's verdict is at most three
 minutes away, so its request is held open for up to 210 seconds and the answer is the verdict. A queue's wait runs
 up to 7200 seconds, which no proxy or client holds a request open for, so the request is answered `queued` when
 the caller is placed and the end of the wait is the call's business, not the request's.
+
+### Reading the state of a transfer
+
+`GET /voice/sessions/{token}/transfer` answers how the session's **latest** transfer request stands, so a bot that
+was told `queued` (or whose warm request timed out on its side) can find out how it ended. It is authenticated as
+the transfer request is (the session token in the path and the session's bot's own secret as a bearer credential)
+and is not in the OpenAPI document, which describes `/api/v1` only.
+
+```json
+{ "state": "queued", "mode": "cold", "destination": "line" }
+```
+
+`state` is one of `pending` (a warm consult is still running, or a queue join has not been answered yet),
+`queued` (the caller waits in a queue), `completed`, `failover` (the queue's wait ran out or its failover fired),
+or, for a transfer that did not go through, the value the transfer request answers with: `declined`, `no_answer`,
+`busy`, `refused`, `failed`. `reason` is there when there is one. `mode` is `cold`, `warm` or `refer`, and the
+request's `destination` or `number` is echoed back as it was sent.
+
+- **404** when the session has made no transfer request, and the usual bare `404` for an unknown, expired or
+  other bot's token or a wrong secret, so a miss says nothing about whether a session exists.
+- **The latest request is the one read.** A request refused before anything was placed reads `refused`, with its
+  reason. The exception is a request refused as `transfer_under_way`: it does not replace the transfer that is
+  under way, which is the one the bot is waiting on.
+- **After a transfer ends the call's way, the token still answers this read** (an addition to the rule that a
+  completed transfer leaves only the recording stop). A `completed` transfer's token keeps the recording stop and
+  this read; a queued transfer that ends by `failover` leaves the bot with no say over the call, so its token is
+  narrowed to this read alone and a recording stop is `404`. Every other route is `404` either way. The reason is
+  the polling bot: one that was told `queued` has nothing else to learn how the wait ended from. The token goes
+  with the call.
+- **One cheap read:** answered from the call's own state without waiting on anything. Poll a few seconds apart,
+  not in a tight loop. When breakout ships, the socket's `start` frame will be the push signal that the caller is
+  back, and the poll is for the outcomes that do not reconnect the bot.
 
 ### Reading the state of a bot's destinations
 

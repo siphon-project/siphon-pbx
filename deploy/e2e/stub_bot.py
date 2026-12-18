@@ -294,6 +294,23 @@ def call_pbx(
         return 0, None
 
 
+def poll_transfer_states(base: str, token: str, secret: str, seconds: float) -> list[str]:
+    """Read the state of the latest transfer twice a second for up to `seconds`, and the distinct states in the
+    order they were seen. Stops at the first `404` after a state was read: the call is over and its session
+    with it."""
+    states: list[str] = []
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        status, body = call_pbx(base, f"/voice/sessions/{token}/transfer", secret, None)
+        if status == 200 and (body or {}).get("state"):
+            if not states or states[-1] != body["state"]:
+                states.append(body["state"])
+        elif status == 404 and states:
+            break
+        time.sleep(0.5)
+    return states
+
+
 def listen(connection: socket.socket, seconds: float, seen: dict) -> bool:
     """Read what the engine sends for `seconds`, counting audio and control frames. Whether the engine
     closed the socket meanwhile."""
@@ -632,6 +649,16 @@ def serve_one_call(connection: socket.socket, arguments: argparse.Namespace) -> 
                     arguments.pbx, f"/voice/sessions/{token}/destinations", arguments.secret, None
                 )
                 seen["session_while_queued"] = {"status": status}
+                # The state of the transfer, read by the route a bot polls: the caller is still waiting.
+                status, body = call_pbx(
+                    arguments.pbx, f"/voice/sessions/{token}/transfer", arguments.secret, None
+                )
+                seen["transfer_while_queued"] = {"status": status, "state": (body or {}).get("state")}
+            poll_secs = getattr(arguments, "queued_poll_secs", 0.0)
+            if poll_secs > 0:
+                seen["transfer_states"] = poll_transfer_states(
+                    arguments.pbx, token, arguments.secret, poll_secs
+                )
             speaking.clear()
             voice.join(timeout=2)
             return seen
@@ -804,6 +831,13 @@ def main() -> int:
         default=0.0,
         help="once a transfer into a queue was answered `queued`, wait this long and then read the session's "
         "destinations: the session must still be valid while the caller waits",
+    )
+    parser.add_argument(
+        "--queued-poll-secs",
+        type=float,
+        default=0.0,
+        help="once a transfer into a queue was answered `queued`, read the transfer's state twice a second for up "
+        "to this long and record the distinct states seen (GET /voice/sessions/{token}/transfer)",
     )
     parser.add_argument("--result", default="", help="a file to write what the bot saw into")
     arguments = parser.parse_args()
