@@ -6,6 +6,8 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.18] - 2026-12-18
+
 ### Added
 
 - **Outbound WhatsApp calls.** A business number can hold Meta's SIP password (sealed, write-only, `has_password`
