@@ -3077,6 +3077,11 @@ async fn a_trunks_route_carries_what_its_carrier_recognises_the_call_by() {
         assert_eq!(route.carrier_identifies_us_by, expected);
         assert_eq!(route.identity.as_deref(), Some("office-pbx"));
         assert_eq!(
+            route.gateway_group,
+            trunk.id.to_string(),
+            "the group a leg names is the one `/internal/gateways` serves the trunk under: its id"
+        );
+        assert_eq!(
             route.next_hop, "sip:registrar.example.com;transport=udp",
             "a trunk with no port is dialled without one, so SRV applies"
         );

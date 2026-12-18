@@ -7493,6 +7493,60 @@ impl Calling<'_> {
         }
     }
 
+    /// The leg of a warm transfer's consult toward a number, through the first of the outbound flow's trunks
+    /// that resolves: built by the same [`outbound_leg`] a call out uses, so it names that trunk's group.
+    async fn first_consult_leg_through(
+        &mut self,
+        trunks: &[siphon_pbx_flow::ids::TrunkId],
+        number: &str,
+        caller_id: &CallerId,
+        services: &Services,
+        tenant: &TenantId,
+        domain: Option<&str>,
+    ) -> Option<OutboundLeg> {
+        let mut found = None;
+        for trunk in trunks {
+            match services
+                .resolver
+                .trunk_route(tenant, trunk.as_str(), services.clock.now())
+                .await
+            {
+                Ok(Some(route)) => {
+                    match outbound_leg(
+                        self.caller_origin,
+                        number,
+                        route,
+                        caller_id,
+                        &self.caller_number,
+                        domain,
+                    ) {
+                        Ok(built) => {
+                            self.note_trunk(&built, trunk);
+                            found = Some(built);
+                            break;
+                        }
+                        Err(reason) => tracing::warn!(
+                            sip_call_id = self.sip_call_id,
+                            trunk = trunk.as_str(),
+                            origin = ?self.caller_origin,
+                            reason,
+                            "a warm transfer's consult cannot be placed through this trunk; \
+                             skipping it"
+                        ),
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    trunk = trunk.as_str(),
+                    %error,
+                    "a trunk could not be looked up for a warm transfer's consult"
+                ),
+            }
+        }
+        found
+    }
+
     /// Place a warm transfer's consult: call the destination on a leg of its own, answered by the caller's
     /// bot on a new consult session, which is told the summary and the caller facts its context setting
     /// allows, and no destinations.
@@ -7569,6 +7623,7 @@ impl Calling<'_> {
             from_display,
             pai,
             next_hop,
+            gateway_group,
             headers,
             contact_host,
         ) = match &target {
@@ -7608,6 +7663,7 @@ impl Calling<'_> {
                     }),
                     None,
                     None,
+                    None,
                     Vec::new(),
                     None,
                 )
@@ -7617,46 +7673,16 @@ impl Calling<'_> {
                 number,
                 caller_id,
             } => {
-                let mut leg = None;
-                for trunk in trunks {
-                    match services
-                        .resolver
-                        .trunk_route(tenant, trunk.as_str(), services.clock.now())
-                        .await
-                    {
-                        Ok(Some(route)) => {
-                            match outbound_leg(
-                                self.caller_origin,
-                                number,
-                                route,
-                                caller_id,
-                                &self.caller_number,
-                                domain.as_deref(),
-                            ) {
-                                Ok(built) => {
-                                    self.note_trunk(&built, trunk);
-                                    leg = Some(built);
-                                    break;
-                                }
-                                Err(reason) => tracing::warn!(
-                                    sip_call_id = self.sip_call_id,
-                                    trunk = trunk.as_str(),
-                                    origin = ?self.caller_origin,
-                                    reason,
-                                    "a warm transfer's consult cannot be placed through this trunk; \
-                                     skipping it"
-                                ),
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(error) => tracing::error!(
-                            sip_call_id = self.sip_call_id,
-                            trunk = trunk.as_str(),
-                            %error,
-                            "a trunk could not be looked up for a warm transfer's consult"
-                        ),
-                    }
-                }
+                let leg = self
+                    .first_consult_leg_through(
+                        trunks,
+                        number,
+                        caller_id,
+                        services,
+                        tenant,
+                        domain.as_deref(),
+                    )
+                    .await;
                 let Some(leg) = leg else {
                     return Err(failed(
                         "no trunk the outbound flow names can be reached".to_owned(),
@@ -7677,7 +7703,8 @@ impl Calling<'_> {
                     leg.from.clone(),
                     None,
                     leg.p_asserted_identity.clone(),
-                    Some(leg.next_hop.clone()),
+                    leg.next_hop_unless_grouped(),
+                    leg.gateway_group.clone(),
                     leg.headers.clone(),
                     leg.relay.as_ref().map(|relay| relay.contact_host.clone()),
                 )
@@ -7729,6 +7756,7 @@ impl Calling<'_> {
             from_display,
             p_asserted_identity: pai,
             next_hop,
+            gateway_group,
             headers,
             timeout_secs,
             contact_host,
@@ -9538,6 +9566,7 @@ pub(crate) fn outbound_leg(
         carrier_media: route.carrier_media,
         next_hop: route.proxy_hop.unwrap_or(route.next_hop),
         relay: None,
+        gateway_group: Some(route.gateway_group),
     };
     match route.leaves_from {
         crate::resolve::LeavesFrom::Here => {}
@@ -9551,6 +9580,9 @@ pub(crate) fn outbound_leg(
             leg.headers
                 .push((siphon_pbx_core::cluster_hop::HEADER.to_owned(), hop));
             leg.next_hop = owner.next_hop;
+            // The hop goes to the owning node's siphon-sip, not to a carrier: that node names the trunk's
+            // group on the leg it puts on the carrier.
+            leg.gateway_group = None;
             leg.carrier_media = siphon_pbx_core::trunks::CarrierMedia::Plain;
             leg.relay = Some(crate::control::NodeRelay {
                 node: owner.node,
@@ -9969,6 +10001,7 @@ pub(crate) mod tests {
     /// number it presents (what every trunk did before that was a setting).
     fn carrier_route() -> crate::resolve::TrunkRoute {
         crate::resolve::TrunkRoute {
+            gateway_group: "trunk".to_owned(),
             proxy_hop: None,
             carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
             next_hop: "sip:carrier.test:5060;transport=udp".to_owned(),
@@ -10046,6 +10079,74 @@ pub(crate) mod tests {
         )
         .expect("a leg");
         assert_eq!(direct.next_hop, "sip:carrier.test:5060;transport=udp");
+    }
+
+    /// Two organisations whose trunks share one carrier host and port, each with its own account: siphon-sip
+    /// picks the digest credentials by the group a call is routed through and refuses an ambiguous host, so
+    /// each organisation's leg must name its own trunk's group while addressing the same carrier.
+    #[test]
+    fn two_trunks_sharing_one_carrier_host_each_name_their_own_group() {
+        let leg_of = |group: &str| {
+            outbound_leg(
+                CallerOrigin::RegisteredPhone,
+                "+15550100",
+                crate::resolve::TrunkRoute {
+                    gateway_group: group.to_owned(),
+                    ..carrier_route()
+                },
+                &CallerId::Caller,
+                "203",
+                Some("office.test"),
+            )
+            .expect("a leg")
+        };
+        let first = leg_of("00000000-0000-4000-8000-00000000000a");
+        let second = leg_of("00000000-0000-4000-8000-00000000000b");
+        assert_eq!(first.next_hop, second.next_hop, "one carrier host and port");
+        assert_eq!(first.uri, second.uri);
+        assert_eq!(
+            first.gateway_group.as_deref(),
+            Some("00000000-0000-4000-8000-00000000000a")
+        );
+        assert_eq!(
+            second.gateway_group.as_deref(),
+            Some("00000000-0000-4000-8000-00000000000b")
+        );
+    }
+
+    /// A leg to the node that owns the trunk goes to that node's siphon-sip, which is no gateway group of
+    /// the trunk's: the owning node names the group on the leg it puts on the carrier. The control is the
+    /// same route placed from the owning node itself, which names it.
+    #[test]
+    fn a_leg_through_the_node_that_owns_the_trunk_names_no_group_and_the_owners_own_leg_names_it() {
+        let relayed = outbound_leg(
+            CallerOrigin::RegisteredPhone,
+            "+15550100",
+            crate::resolve::TrunkRoute {
+                gateway_group: "carrier".to_owned(),
+                leaves_from: owned_by_node_a("carrier"),
+                ..carrier_route()
+            },
+            &CallerId::Caller,
+            "203",
+            Some("office.test"),
+        )
+        .expect("a leg");
+        assert_eq!(relayed.gateway_group, None);
+        assert_eq!(relayed.next_hop, "sip:198.51.100.2:5060;transport=tcp");
+        let here = outbound_leg(
+            CallerOrigin::RegisteredPhone,
+            "+15550100",
+            crate::resolve::TrunkRoute {
+                gateway_group: "carrier".to_owned(),
+                ..carrier_route()
+            },
+            &CallerId::Caller,
+            "203",
+            Some("office.test"),
+        )
+        .expect("a leg");
+        assert_eq!(here.gateway_group.as_deref(), Some("carrier"));
     }
 
     #[test]
@@ -10175,6 +10276,7 @@ pub(crate) mod tests {
             CallerOrigin::Elsewhere,
             "+15550100",
             crate::resolve::TrunkRoute {
+                gateway_group: "trunk".to_owned(),
                 proxy_hop: None,
                 carrier_identifies_us_by: Identification::TrunkAccount,
                 ..with_a_number()
@@ -13078,6 +13180,7 @@ pub(crate) mod tests {
             let diversion_headers = self.diversion_headers;
             Box::pin(async move {
                 Ok(known.map(|route| crate::resolve::TrunkRoute {
+                    gateway_group: trunk.to_owned(),
                     proxy_hop: None,
                     carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
                     next_hop: route.replace("{trunk}", trunk),
@@ -20278,6 +20381,11 @@ pub(crate) mod tests {
             legs[0].p_asserted_identity.as_deref(),
             Some("sip:+15550142@office.test")
         );
+        assert_eq!(
+            legs[0].gateway_group.as_deref(),
+            Some("carrier"),
+            "a call forwarded out names the trunk's group"
+        );
     }
 
     #[test]
@@ -22293,6 +22401,11 @@ pub(crate) mod tests {
         // the same URI `outbound_leg` builds for a call out, because it is the same function.
         assert_eq!(leg.uri, "sip:+15550199@carrier.test:5060");
         assert_eq!(leg.next_hop, "sip:carrier.test:5060;transport=udp");
+        assert_eq!(
+            leg.gateway_group.as_deref(),
+            Some("carrier"),
+            "the REFER's new leg goes through the chosen trunk's own group"
+        );
         assert_eq!(
             leg.from.as_deref(),
             Some("sip:account@carrier.test"),
@@ -27289,6 +27402,7 @@ pub(crate) mod tests {
     #[test]
     fn a_call_out_through_a_trunk_no_reachable_node_owns_is_no_leg() {
         let route = crate::resolve::TrunkRoute {
+            gateway_group: "trunk".to_owned(),
             proxy_hop: None,
             leaves_from: crate::resolve::LeavesFrom::Nowhere {
                 reason: "no node owns the trunk now",
@@ -27378,6 +27492,7 @@ pub(crate) mod tests {
                     CallerOrigin::Elsewhere,
                     "+15550100",
                     crate::resolve::TrunkRoute {
+                        gateway_group: "trunk".to_owned(),
                         proxy_hop: None,
                         leaves_from: owned_by_node_a("trunk-1"),
                         ..route.clone()
@@ -27444,6 +27559,85 @@ pub(crate) mod tests {
         assert_eq!(legs[0].next_hop, "sip:198.51.100.2:5060;transport=tcp");
         assert!(legs[0].relay.is_some());
         assert!(hop_of(legs[0]).is_some());
+    }
+
+    /// A hunt down two trunks names the group of each trunk this node sends from, and none on the hop to the
+    /// node that owns the other: the one beside the other is what keeps either from being vacuous.
+    #[tokio::test]
+    async fn a_hunt_names_each_local_trunks_group_and_no_group_on_the_hop_to_an_owning_node() {
+        let mut flow = dial_out_flow(CallerId::Trunk);
+        if let Some(node) = flow
+            .nodes
+            .iter_mut()
+            .find(|node| node.id.as_str() == "carrier")
+            && let Block::DialOut(dial) = &mut node.block
+        {
+            dial.trunks = vec![TrunkId::from("local"), TrunkId::from("owned")];
+        }
+        let mut resolver = FakeResolver::new(Lookup::Live(flow)).placed_by("201");
+        resolver.trunk_leaves_from = vec![("owned", owned_by_node_a("owned"))];
+        let finished = run_call_with(
+            resolver,
+            handover(Some("+15550100")),
+            Plan {
+                ring: Some(RingResult::Answered),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let legs: Vec<&OutboundLeg> = finished.dials_out.iter().flatten().collect();
+        assert_eq!(legs.len(), 2, "{legs:?}");
+        assert_eq!(legs[0].gateway_group.as_deref(), Some("local"));
+        assert!(legs[0].relay.is_none());
+        assert_eq!(legs[1].gateway_group, None);
+        assert!(legs[1].relay.is_some());
+    }
+
+    /// Every leg a transfer places toward a carrier names its trunk's group: a cold transfer's, and a warm
+    /// transfer's consult. The consult of a transfer to one of the organisation's own phones names none, and
+    /// is placed in the same shape, which is what makes the absence mean something.
+    #[tokio::test(start_paused = true)]
+    async fn a_cold_and_a_warm_transfer_to_a_number_name_the_trunks_group_and_a_phone_gets_none() {
+        use crate::consult::ConsultInput;
+        let cold = cold_transfer_finished(None, false).await;
+        let [legs] = cold.dials_out.as_slice() else {
+            panic!("one call out: {:?}", cold.dials_out);
+        };
+        assert_eq!(legs[0].gateway_group.as_deref(), Some("carrier"));
+
+        let warm = warm_transfer_finished(None, false).await;
+        let [consult_to_a_number] = warm.consult_placements.as_slice() else {
+            panic!("one consult: {:?}", warm.consult_placements);
+        };
+        assert_eq!(
+            consult_to_a_number.gateway_group.as_deref(),
+            Some("carrier")
+        );
+        assert_eq!(
+            consult_to_a_number.next_hop, None,
+            "siphon-sip refuses a next hop beside a group"
+        );
+
+        let (to_a_phone, _answer) = warm_call(
+            vec![
+                consult(ConsultInput::Answered),
+                consult(ConsultInput::Accepted),
+                CallInput::MediaSessionReplaced { anchored: true },
+                CallInput::Ended {
+                    reason: "bye".to_owned(),
+                    code: None,
+                    initiator: None,
+                },
+            ],
+            Plan::default(),
+        )
+        .await;
+        let [consult_to_a_phone] = to_a_phone.consult_placements.as_slice() else {
+            panic!("one consult: {:?}", to_a_phone.consult_placements);
+        };
+        assert_eq!(consult_to_a_phone.gateway_group, None);
+        assert_eq!(consult_to_a_phone.next_hop, None);
     }
 
     fn trunk_hop_handover() -> Handover {
@@ -27522,6 +27716,11 @@ pub(crate) mod tests {
             Some("sip:+15550123@office.test")
         );
         assert_eq!(legs[0].relay, None);
+        assert_eq!(
+            legs[0].gateway_group.as_deref(),
+            Some("trunk"),
+            "the owning node names the trunk's group on the leg it puts on the carrier"
+        );
         assert!(hop_of(legs[0]).is_none(), "a hop is never passed on");
         assert!(
             legs[0]

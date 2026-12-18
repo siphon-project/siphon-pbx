@@ -1067,6 +1067,28 @@ pub struct OutboundLeg {
     /// carrier (`outbound_via_owner`). [`Self::next_hop`] is then that node's siphon-sip, [`Self::headers`]
     /// carry the signed hop, and [`Self::uri`] still names the carrier, which the owning node sends it on to.
     pub relay: Option<NodeRelay>,
+    /// The gateway group siphon-sip sends this branch through, which is the trunk's own (its id): the group
+    /// carries the carrier's address, its outbound proxy and the credentials that answer its challenges.
+    ///
+    /// Named on every leg that goes to a carrier, because two organisations' trunks can share one carrier
+    /// host and port with different accounts, and siphon-sip picks the account by the group the call is
+    /// routed through, not by the host. `None` on a leg that goes to another node's siphon-sip to leave from
+    /// there ([`Self::relay`]): that node names the group on the leg it puts on the carrier.
+    pub gateway_group: Option<String>,
+}
+
+impl OutboundLeg {
+    /// The `next_hop` to send this branch to, which is none when [`Self::gateway_group`] names the way.
+    ///
+    /// siphon-sip refuses a `next_hop` beside a `gateway_group` (`bad_request`): a member of the group is
+    /// the next hop, and the trunk's outbound proxy rides on the group.
+    #[must_use]
+    pub fn next_hop_unless_grouped(&self) -> Option<String> {
+        match self.gateway_group {
+            Some(_) => None,
+            None => Some(self.next_hop.clone()),
+        }
+    }
 }
 
 /// A branch of a call out sent through the node that owns its trunk.

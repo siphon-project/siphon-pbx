@@ -622,7 +622,8 @@ fn transfer_dial_to_a_phone(presented: Option<&PresentedCaller>) -> TransferDial
 /// trunk identity was settled per branch, arriving by a second door.
 fn transfer_dial_to_a_carrier(leg: &OutboundLeg) -> TransferDial {
     TransferDial {
-        next_hop: Some(leg.next_hop.clone()),
+        next_hop: leg.next_hop_unless_grouped(),
+        gateway_group: leg.gateway_group.clone(),
         from: leg.from.clone(),
         p_asserted_identity: leg.p_asserted_identity.clone(),
         headers: leg.headers.clone(),
@@ -2154,9 +2155,14 @@ fn outbound_arguments(
             let mut target = serde_json::json!({
                 "uri": leg.uri,
                 "to": leg.uri,
-                "next_hop": leg.next_hop,
                 "headers": header_object(&leg.headers),
             });
+            // The trunk's gateway group names the way to a carrier, and siphon-sip refuses a `next_hop`
+            // beside it; a leg to another node's siphon-sip has no group and names that node.
+            match &leg.gateway_group {
+                Some(group) => target["gateway_group"] = serde_json::json!(group),
+                None => target["next_hop"] = serde_json::json!(leg.next_hop),
+            }
             // A leg to the node that owns its trunk faces that node's engine, plain RTP, and presents this
             // node's cluster address as its Contact host, exactly as a phone rung on another node does
             // ([`node_target`]). Its profile is its own, so a hunt that also leaves from here offers each
@@ -2279,6 +2285,7 @@ mod tests {
     #[test]
     fn a_leg_to_a_trunks_owner_faces_that_nodes_engine_and_presents_this_nodes_cluster_address() {
         let relayed = OutboundLeg {
+            gateway_group: None,
             carrier_media: trunks::CarrierMedia::Plain,
             uri: "sip:+15550100@carrier.test".to_owned(),
             next_hop: "sip:198.51.100.2:5060;transport=tcp".to_owned(),
@@ -2294,6 +2301,7 @@ mod tests {
             }),
         };
         let here = OutboundLeg {
+            gateway_group: None,
             carrier_media: trunks::CarrierMedia::Srtp,
             uri: "sip:+15550100@other.test".to_owned(),
             next_hop: "sip:other.test:5061;transport=tls".to_owned(),
@@ -2337,6 +2345,7 @@ mod tests {
         // extension, which matches no account, so the INVITE is challenged for ever.
         let arguments = outbound_arguments(
             &[OutboundLeg {
+                gateway_group: None,
                 carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
                 relay: None,
                 uri: "sip:+15550100@carrier.test".to_owned(),
@@ -2361,6 +2370,7 @@ mod tests {
         // The caller dialled 0…; the flow sends it as E.164. Each branch's To must carry the rewritten
         // number, or a carrier routing on To is handed the national form the trunk was told to avoid.
         let leg = |host: &str| OutboundLeg {
+            gateway_group: None,
             carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
             relay: None,
             uri: format!("sip:+15550100@{host}"),
@@ -2430,6 +2440,7 @@ mod tests {
         // phone signalled — and the relay refused every packet that phone sent. The called party heard
         // silence for the whole call while the SDP, the ladder and every other counter read healthy.
         let leg = OutboundLeg {
+            gateway_group: None,
             carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
             relay: None,
             uri: "sip:+15550100@carrier.test".to_owned(),
@@ -2467,6 +2478,7 @@ mod tests {
     /// A leg toward a carrier that takes `carrier_media`.
     fn carrier_leg(carrier_media: trunks::CarrierMedia) -> OutboundLeg {
         OutboundLeg {
+            gateway_group: None,
             uri: "sip:+15550100@carrier.test".to_owned(),
             next_hop: "sip:carrier.test:5060;transport=udp".to_owned(),
             from: Some("sip:account@carrier.test".to_owned()),
@@ -2590,6 +2602,7 @@ mod tests {
     #[test]
     fn each_branch_of_a_hunt_presents_its_own_carriers_identity() {
         let leg = |host: &str, account: &str| OutboundLeg {
+            gateway_group: None,
             carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
             relay: None,
             uri: format!("sip:+15550100@{host}"),
@@ -2615,6 +2628,7 @@ mod tests {
         // `from` would be refused as a malformed URI before anything rang.
         let arguments = outbound_arguments(
             &[OutboundLeg {
+                gateway_group: None,
                 carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
                 relay: None,
                 uri: "sip:+15550100@carrier.test".to_owned(),
@@ -2923,6 +2937,7 @@ mod tests {
         // A divert to a number outside, and a call out, reach an answered caller by the same route a ring
         // does: one leg placed, bridged onto the anchor when it answers.
         let legs = [OutboundLeg {
+            gateway_group: None,
             carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
             relay: None,
             uri: "sip:+15550100@carrier.test".to_owned(),
@@ -3861,6 +3876,7 @@ mod tests {
     #[test]
     fn a_transfer_out_presents_the_trunks_own_identity_and_leaves_by_the_trunk() {
         let leg = OutboundLeg {
+            gateway_group: None,
             carrier_media: trunks::CarrierMedia::Plain,
             relay: None,
             uri: "sip:+15550199@carrier.test".to_owned(),
@@ -3897,6 +3913,113 @@ mod tests {
         // A caller whose number cannot be written into a URI names nobody, and siphon-sip's own
         // presentation is then the better answer than one built from a guess.
         assert_eq!(transfer_dial_to_a_phone(None), TransferDial::default());
+    }
+
+    /// A carrier leg as a trunk of `group` builds it: the carrier's host and port are the same for every
+    /// trunk of the same carrier, which is exactly why the group has to be named.
+    fn leg_through_group(group: Option<&str>) -> OutboundLeg {
+        OutboundLeg {
+            gateway_group: group.map(str::to_owned),
+            carrier_media: trunks::CarrierMedia::Plain,
+            relay: None,
+            uri: "sip:+15550199@carrier.test:5060".to_owned(),
+            next_hop: "sip:carrier.test:5060;transport=udp".to_owned(),
+            from: Some("sip:account@carrier.test".to_owned()),
+            p_asserted_identity: None,
+            headers: Vec::new(),
+        }
+    }
+
+    fn targets_of(legs: &[OutboundLeg]) -> Vec<serde_json::Value> {
+        outbound_arguments(
+            legs,
+            CallerOrigin::RegisteredPhone,
+            false,
+            30_000,
+            WhenAnswered::ConnectTheWaitingCaller,
+        )["targets"]
+            .as_array()
+            .cloned()
+            .expect("a dial names its targets")
+    }
+
+    /// Two organisations whose trunks share one carrier host and port, each with its own account: the call
+    /// out of each names its own trunk's group, and never a next hop beside it (siphon-sip refuses the two
+    /// together, and the group's member is the next hop). The hop to another node's siphon-sip is the control:
+    /// it names a next hop and no group.
+    #[test]
+    fn a_call_out_names_its_trunks_group_and_no_next_hop_where_a_hop_to_another_node_names_the_hop()
+    {
+        let first = targets_of(&[leg_through_group(Some("trunk-of-the-first-organisation"))]);
+        let second = targets_of(&[leg_through_group(Some("trunk-of-the-second-organisation"))]);
+        assert_eq!(first[0]["gateway_group"], "trunk-of-the-first-organisation");
+        assert_eq!(
+            second[0]["gateway_group"],
+            "trunk-of-the-second-organisation"
+        );
+        assert_eq!(
+            first[0]["uri"], second[0]["uri"],
+            "one carrier host and port"
+        );
+        for target in first.iter().chain(&second) {
+            assert!(target.get("next_hop").is_none(), "{target}");
+        }
+
+        let relayed = targets_of(&[leg_through_group(None)]);
+        assert_eq!(
+            relayed[0]["next_hop"],
+            "sip:carrier.test:5060;transport=udp"
+        );
+        assert!(relayed[0].get("gateway_group").is_none(), "{}", relayed[0]);
+    }
+
+    /// A transfer or a REFER out to a carrier names the trunk's group in the new leg's arguments, and not a
+    /// next hop beside it; one to a phone names neither.
+    #[test]
+    fn a_transfer_out_names_its_trunks_group_and_a_transfer_to_a_phone_names_none() {
+        let dial = transfer_dial_to_a_carrier(&leg_through_group(Some("trunk-1")));
+        assert_eq!(dial.gateway_group.as_deref(), Some("trunk-1"));
+        assert_eq!(dial.next_hop, None);
+        // The control: a leg with no group (the hop to the node that owns the trunk) still names its hop.
+        let hop = transfer_dial_to_a_carrier(&leg_through_group(None));
+        assert_eq!(hop.gateway_group, None);
+        assert_eq!(
+            hop.next_hop.as_deref(),
+            Some("sip:carrier.test:5060;transport=udp")
+        );
+        // A phone: nothing of a trunk.
+        let presented = PresentedCaller::at("+15550142", "Test Caller", "office.test")
+            .expect("the number is writable");
+        let phone = transfer_dial_to_a_phone(Some(&presented));
+        assert_eq!(phone.gateway_group, None);
+        assert_eq!(phone.next_hop, None);
+    }
+
+    /// The legs that are not toward a carrier carry no trunk's group: a phone here, a phone on another node
+    /// (that node's siphon-sip is the hop), a Teams user. A carrier leg of the same dial beside them is the
+    /// positive control, so the absence is a property of those targets and not of the dial.
+    #[test]
+    fn a_ring_of_phones_and_a_teams_user_names_no_gateway_group_where_a_carrier_leg_does() {
+        let arguments = ring_arguments(
+            &[
+                aor("sip:203@office.test"),
+                a_phone_on_another_node(),
+                teams_user("+15550143"),
+            ],
+            20_000,
+            &[],
+            None,
+            WhenAnswered::BridgeOntoTheCallersAnchor,
+            CallerOrigin::RegisteredPhone,
+            true,
+        );
+        let ring = arguments["targets"].as_array().expect("targets");
+        assert!(!ring.is_empty());
+        for target in ring {
+            assert!(target.get("gateway_group").is_none(), "{target}");
+        }
+        let carrier = targets_of(&[leg_through_group(Some("trunk-1"))]);
+        assert_eq!(carrier[0]["gateway_group"], "trunk-1");
     }
 
     #[test]
@@ -5267,6 +5390,7 @@ mod tests {
     #[test]
     fn the_adapter_refuses_to_dial_a_carrier_for_a_whatsapp_caller_and_not_for_anyone_else() {
         let leg = OutboundLeg {
+            gateway_group: None,
             uri: "sip:+15550100@carrier.test".to_owned(),
             from: None,
             p_asserted_identity: None,

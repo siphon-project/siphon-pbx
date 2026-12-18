@@ -666,6 +666,10 @@ pub struct TrunkRoute {
     /// The number a call out through this trunk shows when the flow's caller-ID policy is "the trunk's own
     /// number", one of the trunk's own numbers; none leaves the number to the carrier.
     pub presented_number: Option<String>,
+    /// The trunk's gateway group in siphon-sip, which is its id (the name `/internal/gateways` serves it
+    /// under). Named on the leg so siphon-sip routes it, and answers its challenges, as this trunk and no
+    /// other that shares the carrier's host and port.
+    pub gateway_group: String,
 }
 
 /// Which node a call out through a trunk leaves from.
@@ -1040,6 +1044,7 @@ impl DatabaseResolver {
                 diversion_headers: trunk.diversion_headers,
                 leaves_from: LeavesFrom::Here,
                 presented_number: trunk.presented_number,
+                gateway_group: trunk.id.to_string(),
             })),
             // A trunk deleted while a flow still names it is a route that no longer exists, not
             // an error to end the call on: the flow takes its no-route port and says so.

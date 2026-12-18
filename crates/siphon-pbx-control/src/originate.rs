@@ -106,6 +106,9 @@ pub struct Placement {
     pub from_display: Option<String>,
     pub p_asserted_identity: Option<String>,
     pub next_hop: Option<String>,
+    /// The trunk's gateway group, for a leg that goes to a carrier; never beside [`Self::next_hop`], which
+    /// siphon-sip refuses.
+    pub gateway_group: Option<String>,
     pub headers: Vec<(String, String)>,
     pub timeout_secs: u64,
     /// The host of the Contact the leg presents, when it goes to another node of this deployment rather
@@ -219,6 +222,35 @@ pub(crate) fn originate_media(placement: &Placement) -> Result<OriginateMedia, V
     })
 }
 
+/// What an originate is sent with, from the placement: the leg's identity and headers, and the way to the
+/// far end, which is either a `next_hop` (a phone's flow, or the hop to another node) or the trunk's
+/// `gateway_group` for a carrier, never both, because siphon-sip refuses the two together.
+fn originate_options(placement: &Placement) -> OriginateOptions {
+    OriginateOptions {
+        from: placement.from.clone(),
+        from_display: placement.from_display.clone(),
+        to_display: None,
+        next_hop: placement.next_hop.clone(),
+        gateway_group: placement.gateway_group.clone(),
+        p_asserted_identity: placement.p_asserted_identity.clone(),
+        privacy: None,
+        headers: placement.headers.clone(),
+        timeout: Some(placement.timeout_secs),
+        // A call this side placed is not one siphon-sip should keep without its owner: past the
+        // reattach grace nothing drives it, so it is ended rather than left up for nobody.
+        on_lost: Some("hangup".to_owned()),
+        vars: Vec::new(),
+        session_timer: None,
+        // siphon-sip's own Contact as it advertises it, unless the leg goes to another node, which
+        // reaches this one at its cluster address instead. No user of our choosing.
+        contact_host: placement.contact_host.clone(),
+        contact_user: None,
+        // The gateway group's own setting, which is what every originate has had so far.
+        session_modification: None,
+        credentials: None,
+    }
+}
+
 impl LivePlacer {
     pub fn new(slot: Arc<ControlSlot>) -> Self {
         Self { slot }
@@ -247,27 +279,7 @@ impl Placer for LivePlacer {
                     return Err(error);
                 }
             };
-            let options = OriginateOptions {
-                from: placement.from.clone(),
-                from_display: placement.from_display.clone(),
-                to_display: None,
-                next_hop: placement.next_hop.clone(),
-                p_asserted_identity: placement.p_asserted_identity.clone(),
-                privacy: None,
-                headers: placement.headers.clone(),
-                timeout: Some(placement.timeout_secs),
-                // A call this side placed is not one siphon-sip should keep without its owner: past the
-                // reattach grace nothing drives it, so it is ended rather than left up for nobody.
-                on_lost: Some("hangup".to_owned()),
-                vars: Vec::new(),
-                session_timer: None,
-                // siphon-sip's own Contact as it advertises it, unless the leg goes to another node, which
-                // reaches this one at its cluster address instead. No user of our choosing.
-                contact_host: placement.contact_host.clone(),
-                contact_user: None,
-                // The gateway group's own setting, which is what every originate has had so far.
-                session_modification: None,
-            };
+            let options = originate_options(&placement);
             let call = match &placement.target {
                 Target::Uri(uri) => client
                     .originate(&placement.channel, uri, media, options)
@@ -1003,7 +1015,8 @@ impl Run<'_> {
                 from: leg.from.clone(),
                 from_display: None,
                 p_asserted_identity: leg.p_asserted_identity.clone(),
-                next_hop: Some(leg.next_hop.clone()),
+                next_hop: leg.next_hop_unless_grouped(),
+                gateway_group: leg.gateway_group.clone(),
                 headers: leg.headers.clone(),
                 timeout_secs: routing.ring_secs,
                 contact_host: leg.relay.as_ref().map(|relay| relay.contact_host.clone()),
@@ -1117,7 +1130,8 @@ impl Run<'_> {
                 from: leg.from.clone(),
                 from_display: None,
                 p_asserted_identity: leg.p_asserted_identity.clone(),
-                next_hop: Some(leg.next_hop.clone()),
+                next_hop: leg.next_hop_unless_grouped(),
+                gateway_group: leg.gateway_group.clone(),
                 headers: leg.headers.clone(),
                 timeout_secs: routing.ring_secs,
                 contact_host: leg.relay.as_ref().map(|relay| relay.contact_host.clone()),
@@ -1521,6 +1535,7 @@ impl Run<'_> {
             from_display: shown.map(|_| self.request.to.clone()),
             p_asserted_identity: None,
             next_hop: None,
+            gateway_group: None,
             headers: Vec::new(),
             timeout_secs: EXTENSION_RING_SECS,
             contact_host: None,
