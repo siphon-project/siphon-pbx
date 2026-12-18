@@ -82,6 +82,10 @@ export SIPHON_PBX_NETWORK_SUBNET="$network_prefix.0/24"
 export SIPHON_PBX_NETWORK_IP_RANGE="$network_prefix.128/25"
 export SIPHON_PBX_TLS_PROXY_ADDRESS="$network_prefix.10"
 stranger_address="$network_prefix.50"
+# The extension that calls a WhatsApp user in step (h), on an address of its own outside Meta's networks, as an
+# office phone is: from inside them siphon-sip would take its INVITE for one of Meta's (the whatsapp gateway group
+# matches on the source, unauthenticated) before siphon-pbx saw who it was.
+phone_address="$network_prefix.60"
 export SIPHON_PBX_CERTIFICATE_ISSUER=internal
 export SIPHON_PBX_WHATSAPP_SIGNALLING_NETWORKS="$network_prefix.128/25"
 # Meta's SIP host, which only a call toward a WhatsApp user is sent to: step (h) starts a fake Meta edge on this
@@ -620,9 +624,12 @@ whatsapp_call() {
   local name="$1" talk="$2" contact_port caller_pid stored=""
   contact_port=$((20000 + RANDOM % 20000))
   rm -f "$work/out/go-$name"
-  in_namespace --rm "$python_image" python /e2e/whatsapp_caller.py --host "$caddy_address" --port 5061 \
+  docker run --rm --network "$stack_network" --ip "$phone_address" --volume "$here:/e2e:ro" \
+    --volume "$work/out:/out" --label "com.docker.compose.project=$project" \
+    --label com.docker.compose.service=whatsapp-fake "$python_image" \
+    python /e2e/whatsapp_caller.py --host "$caddy_address" --port 5061 \
     --sni "$sip_domain" --user 202 --realm "$sip_domain" --password "$password_202" --number "$callee_number" \
-    --contact-port "$contact_port" --go-file "/out/go-$name" \
+    --contact-host "$phone_address" --contact-port "$contact_port" --go-file "/out/go-$name" \
     --talk-seconds "$talk" --wait 40 >"$work/caller-$name.log" 2>&1 &
   caller_pid=$!
   for _ in $(seq 60); do
