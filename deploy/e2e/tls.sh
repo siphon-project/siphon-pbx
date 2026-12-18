@@ -50,6 +50,17 @@
 # the point: with 443 owned by layer4, a render that made Caddy bind its challenge solvers somewhere that cannot be
 # listened on failed every challenge, and no new name got a certificate. Not with HOST_NETWORK=1 or TEAMS=1.
 #
+# HOST_RENDER=1 runs the published-port shape with the host-namespace deployment's RENDER of the phones' TLS hop
+# (deploy/e2e/docker-compose.host-render.yml and its proxy half): siphon-sip's hop on :5062 with
+# `advertise: <address>:5061`, and Caddy's upstream moved to :5062, which is what docker-compose.host.yml and
+# docker-compose.tls-host.yml make a deployment render. It exists because every run here used to render the
+# other shape, where the hop binds 5061 and advertises nothing, and a regression in what the hop advertises
+# (#544) passed them all. The step after the stack is up asserts the render, so the run cannot pass on the
+# default one, and the proxied phone then has to be handed the advertised address and the port the proxy
+# serves. NOT the host namespace itself: the services stay on the bridge, so the hop binds 0.0.0.0 rather than
+# loopback and Caddy and siphon-sip do not share a namespace. Not with HOST_NETWORK=1 (which is that shape), or
+# ACME=1 (the hop plays no part in issuance).
+#
 # A certificate from Let's Encrypt itself needs a name the internet resolves to the machine, so that is
 # checked where siphon-pbx is deployed, not here.
 #
@@ -78,6 +89,10 @@ project="${SIPHON_PBX_E2E_PROJECT:-siphon-pbx-tls-e2e}"
 host_network="${HOST_NETWORK:-0}"
 teams="${TEAMS:-0}"
 turns="${TURNS:-0}"
+host_render="${HOST_RENDER:-0}"
+# The port siphon-sip's internal TLS hop binds: the public one on the compose network, one of its own where the
+# proxy holds 5061 on the same machine (the host namespace, and HOST_RENDER=1 as a render of it).
+hop_port=5061
 acme="${ACME:-0}"
 sipp_image="ctaloi/sipp:latest@sha256:c459f2340443ddcc159227efc798217dbdaad0dbe88b76b78b1a876aa271986a"
 
@@ -106,6 +121,11 @@ export SIPHON_PBX_NETWORK_SUBNET="$network_prefix.0/24"
 export SIPHON_PBX_NETWORK_IP_RANGE="$network_prefix.128/25"
 export SIPHON_PBX_TLS_PROXY_ADDRESS="$network_prefix.10"
 export SIPHON_PBX_CERTIFICATE_ISSUER=internal
+if [ "$host_render" = 1 ]; then
+  [ "$host_network" = 1 ] && { printf 'FAIL: HOST_RENDER=1 renders the host shape on the published-port one, so not with HOST_NETWORK=1\n' >&2; exit 1; }
+  [ "$acme" = 1 ] && { printf 'FAIL: HOST_RENDER=1 does not run with ACME=1\n' >&2; exit 1; }
+  hop_port=5062
+fi
 if [ "$acme" = 1 ]; then
   [ "$host_network" = 1 ] && { printf 'FAIL: ACME=1 runs in the published-port shape only\n' >&2; exit 1; }
   [ "$teams" = 1 ] && { printf 'FAIL: ACME=1 does not run with TEAMS=1\n' >&2; exit 1; }
@@ -129,6 +149,9 @@ if [ "$teams" = 1 ]; then
 fi
 if [ "$host_network" = 1 ]; then
   layers+=(-f "$deploy/docker-compose.host.yml" -f "$deploy/docker-compose.tls-host.yml")
+fi
+if [ "$host_render" = 1 ]; then
+  layers+=(-f "$here/docker-compose.host-render.yml" -f "$here/docker-compose.host-render-proxy.yml")
 fi
 if [ "$turns" = 1 ]; then
   layers+=(-f "$deploy/docker-compose.turns-only.yml")
@@ -350,6 +373,27 @@ compose pull --ignore-buildable || fail "could not pull the stack's images"
 build_each_image_once compose || fail "could not build the stack's images"
 compose up --detach --no-build
 compose run --rm --no-deps telephony-ready || fail "the telephony stack did not come up"
+
+step "the phones' TLS hop is rendered the way this run says: on :$hop_port, advertising $([ "$host_render" = 1 ] && echo "the address with the proxy's port" || echo nothing)"
+# The precondition of every host-render assertion below, and the control beside it: the same read of the same
+# file in the default run says the hop is on 5061 with no advertise, so the two runs differ here and cannot
+# both pass on one render. The first TLS listener is the hop (siphon-sip's default TLS identity follows it).
+first_rendered="$(docker run --rm --user 0:0 --entrypoint /bin/sh \
+  --volume "${project}_siphon-sip-config:/rendered:ro" "$image" -c 'cat /rendered/siphon.yaml')" ||
+  fail "could not read the rendered siphon.yaml"
+hop_listener="$(awk '/^  tls:/ { in_tls = 1; next } in_tls && /^  [a-z]+:/ { exit } in_tls' <<<"$first_rendered" |
+  awk '/^  *- address:/ { count++ } count == 1')"
+grep -qE "^ *- address: .*:$hop_port([^0-9]|\$)" <<<"$hop_listener" ||
+  fail "the first TLS listener is not on :$hop_port: $hop_listener"
+if [ "$host_render" = 1 ]; then
+  grep -qE "^ +advertise: .?$SIPHON_PBX_SIP_ADDRESS:5061.?\$" <<<"$hop_listener" ||
+    fail "the hop does not advertise $SIPHON_PBX_SIP_ADDRESS:5061, so this run is not the host render: $hop_listener"
+else
+  if grep -q 'advertise:' <<<"$hop_listener"; then
+    fail "the hop advertises something on the compose network render: $hop_listener"
+  fi
+fi
+printf '%s\n' "$hop_listener"
 if [ "$host_network" = 1 ]; then
   # Bound, not published: the proxy owns the machine's own 80, 443 and 5061.
   https_port=443
@@ -906,6 +950,15 @@ advertised_ports="$(grep -E '^(REMOTE_TARGET|ROUTE) ' "$work/phone.log" |
   sed -E 's/^[A-Z_]+ sips?:([^@]*@)?(\[[^]]*\]|[^:;>]*)(:([0-9]+))?.*/\4/' | sort -u | tr '\n' ' ')"
 [ "$advertised_ports" = "5061 " ] ||
   fail "siphon-sip advertised port(s) \"$advertised_ports\" to the phone; only 5061, the port the proxy serves, is reachable"
+if [ "$host_render" = 1 ]; then
+  # And the host: the hop's `advertise` names the advertised address, so that is what the phone is told to open a
+  # new connection to, not the bound 0.0.0.0 nor a name of another listener. The Via of the phone's own request
+  # and the carrier's are not this listener's, so only the dialog's Contact and Record-Route are read.
+  advertised_hosts="$(grep -E '^(REMOTE_TARGET|ROUTE) ' "$work/phone.log" |
+    sed -E 's/^[A-Z_]+ sips?:([^@]*@)?(\[[^]]*\]|[^:;>]*)(:([0-9]+))?.*/\2/' | sort -u | tr '\n' ' ')"
+  [ "$advertised_hosts" = "$SIPHON_PBX_SIP_ADDRESS " ] ||
+    fail "siphon-sip told the phone to reach it at \"$advertised_hosts\", not at the advertised address $SIPHON_PBX_SIP_ADDRESS"
+fi
 
 step "the phone can hang the call up itself, over the connection the ring arrived on"
 # The other half of the re-encrypted hop, and the half a ring does not prove. siphon-sip writes the
@@ -1009,8 +1062,8 @@ if [ "$host_network" != 1 ]; then
   [ -n "$probe_address" ] && [ -n "$sip_address" ] ||
     fail "could not read the probe's ($probe_address) or siphon-sip's ($sip_address) address"
   docker exec "$probe" sh -c \
-    'printf "\r\n\r\n\000\r\nQUIT\n\041\021\000\014\300\000\002\143\300\000\002\001\023\317\023\305" | nc -w 3 "$1" 5061 >/dev/null 2>&1' \
-    sh "$sip_address" || true
+    'printf "\r\n\r\n\000\r\nQUIT\n\041\021\000\014\300\000\002\143\300\000\002\001\023\317\023\305" | nc -w 3 "$1" "$2" >/dev/null 2>&1' \
+    sh "$sip_address" "$hop_port" || true
   refused=""
   for _ in $(seq 20); do
     if compose logs --no-color siphon-sip 2>&1 | grep -F 'TLS refusing' | grep -qF "$probe_address"; then
