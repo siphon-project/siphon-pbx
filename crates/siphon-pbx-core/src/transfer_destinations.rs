@@ -427,6 +427,15 @@ pub fn check(settings: &TransferSettings, targets: &Targets) -> Result<Vec<Trans
                 destination.name
             )));
         }
+        // A queue takes the caller cold: the bot is not on the line to consult anybody, and a REFER names one
+        // address where a queue has none.
+        if matches!(destination.target, TransferTarget::Queue(_)) && modes != [TransferMode::Cold] {
+            return Err(Error::Invalid(format!(
+                "transfer destination {} is a queue, and a queue is reached by a cold transfer only: list cold \
+                 and nothing else",
+                destination.name
+            )));
+        }
         let caller_id = check_caller_id(destination, targets)?;
         checked.push(TransferDestination {
             name: destination.name.clone(),
@@ -1029,6 +1038,27 @@ mod tests {
         )
         .expect("taken");
         assert_eq!(taken.len(), 4);
+    }
+
+    #[test]
+    fn a_queue_destination_is_cold_only() {
+        let queue = || TransferTarget::Queue("11111111-1111-4111-8111-111111111111".into());
+        for modes in [
+            vec![TransferMode::Warm],
+            vec![TransferMode::Refer],
+            vec![TransferMode::Cold, TransferMode::Warm],
+            vec![TransferMode::Cold, TransferMode::Refer],
+        ] {
+            let mut one = destination("line", queue());
+            one.modes = modes.clone();
+            let refused = check(&settings(vec![one]), &targets());
+            assert!(matches!(refused, Err(Error::Invalid(_))), "{modes:?}");
+        }
+        // The control: the same queue, cold only, is taken, and a number listing every mode still is.
+        assert!(check(&settings(vec![destination("line", queue())]), &targets()).is_ok());
+        let mut number = destination("sales", TransferTarget::Number("+15550100".to_owned()));
+        number.modes = vec![TransferMode::Cold, TransferMode::Warm, TransferMode::Refer];
+        assert!(check(&settings(vec![number]), &targets()).is_ok());
     }
 
     #[test]

@@ -268,8 +268,10 @@ export function ports(block: Block): string[] {
       return ["all_available", "some_available", "none_available"];
     case "ivr_menu":
       return [...block.options.map((option) => option.port), "no_input", "invalid"];
+    // `queue_failover` is optional on the server, as `ready_record` is: a bot that put the caller in a queue
+    // whose wait ran out takes `unavailable` when it has no cable.
     case "voice_bot":
-      return ["completed", "unavailable", "transferred"];
+      return ["completed", "unavailable", "transferred", "queue_failover"];
     // `ready_record` is optional on the server: a bot that asks for a recording takes `ready` when it has no
     // cable, so a flow drawn before the port existed still publishes.
     case "prepare_voice_bot":
@@ -278,7 +280,7 @@ export function ports(block: Block): string[] {
     // call can only leave it by a port drawn here: the PBX checks what the bot reports against this list
     // and sends anything else out of no_match.
     case "voice_menu":
-      return [...block.options.map((option) => option.port), "no_match", "unavailable", "transferred"];
+      return [...block.options.map((option) => option.port), "no_match", "unavailable", "transferred", "queue_failover"];
     // No port for having taken the call, as a ring has none for being answered: the two parties are
     // talking and there is nothing left for the flow to decide.
     case "pick_up":

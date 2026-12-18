@@ -8,6 +8,12 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A voice bot can transfer a caller into a queue.** A transfer destination may target a queue (cold only); the
+  bot's request is answered `{"outcome": "queued"}` as soon as the caller is in the line, and a queue that cannot
+  take the caller is refused at once with the caller still at the bot. An agent answering bridges the caller and
+  ends the session like a completed transfer. A wait that runs out leaves the voice block by a new optional exit,
+  `queue_failover` (on the voice bot and spoken menu blocks), or by `unavailable` where it is not drawn. A queue
+  destination that lists warm or refer is refused 422. The telephony e2e proves the three endings on the wire.
 - **Several SIP credentials per extension, one per device.** An extension can hold device credentials beside its
   main one, each with a username of its own (`<number>-<suffix>`) and an optional lifetime of 60 seconds to a year
   (migration 0161). One is revoked or expires on its own: its bindings go and the extension's other devices keep

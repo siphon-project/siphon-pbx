@@ -154,6 +154,10 @@
 #                                      that is one of the organisation's own extensions rings that phone
 #                                      instead and places nothing out; a REFER
 #                                      the caller's side declines is `refused` and the caller stays
+#   a voice bot's transfer into     `queued` at once and the bot's socket closed; an agent who answers is
+#     a queue                          bridged with audio; a wait that runs out stops the agent's phone and
+#                                      leaves by `queue_failover` where drawn (the destination asserted),
+#                                      by `unavailable` where not; the bot's session stays valid meanwhile
 #   a voice bot's warm transfer      the caller is taken off the bot and hears the hold prompt looping; the
 #                                      same bot consults the destination on a `kind: consult` session told the
 #                                      summary and no destinations; accepted, the two are joined with audio
@@ -10927,6 +10931,211 @@ jq -e '.outcome.node == "done"
   <<<"$record" >/dev/null || fail "the call whose REFER was refused was kept as $record"
 bot_transfers_audited "$call_id" '[["transfer.refused", "support (refer)"]]'
 
+fi
+if step 3 "a voice bot transfers the caller into a queue: answered queued at once, bridged when an agent answers, and out by queue_failover, or by unavailable where that port is not drawn, when the wait runs out"; then
+# **The bot hands the caller to a queue and is answered at once.** A queue's wait runs up to two hours, which no
+# proxy holds a request open for, so the request that asked is answered `queued` as soon as the caller is in the
+# line (a warm transfer keeps its held request: its verdict is minutes away at most). The bot's socket is closed
+# by the engine, its session stays valid while the caller waits, and what comes of the wait is read from the wire
+# and from the call's record: an agent who answers is bridged onto the caller, and a wait that runs out leaves
+# the voice block by `queue_failover`, or by `unavailable` where the flow drew no such port.
+#
+# The agent is the cold step's extension (registered on 5140, the caller is 5141). Two flows, identical but for the
+# one cable: the second is the positive control that makes "went to queue_failover" a statement about the cable.
+cp "$here/stub_bot.py" "$work/scenarios/stub_bot.py"
+cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
+cp "$here/invite_transferred_uac.xml" "$work/scenarios/invite_transferred_uac.xml"
+cp "$here/invite_voice_bot_uac.xml" "$work/scenarios/invite_voice_bot_uac.xml"
+cp "$here/phone_answers_bridged_uas.xml" "$work/scenarios/phone_answers_bridged_uas.xml"
+cp "$here/phone_rings_on_uas.xml" "$work/scenarios/phone_rings_on_uas.xml"
+# bot_queue <name> <max wait secs>: a queue the bot's desk staffs, with hold music, and its id. The ring is thirty
+# times the wait at most, so a wait that runs out finds the phone still ringing, as the step that proves the
+# phone is stopped does.
+bot_queue() {
+  api_call POST /queues "$(jq -cn --arg name "$1" --argjson wait "$2" --arg member "$bot_desk" \
+    --arg music "$prompt_id" '{
+      name: $name, strategy: "ring_all", max_wait_secs: $wait, join_when_empty: true,
+      leave_when_empty: false, hold_music: $music, agent_ring_secs: 300, agent_retry_secs: 1,
+      wrap_up_secs: 0, members: [{extension: $member, priority: 1}]
+    }')" | jq -r .id
+}
+long_queue="$(bot_queue "Bot line" 120)"
+short_queue="$(bot_queue "Bot line, short wait" 10)"
+[ -n "$long_queue" ] && [ "$long_queue" != null ] && [ -n "$short_queue" ] && [ "$short_queue" != null ] ||
+  fail "the queues a bot transfers into were not created"
+# queue_destination_settings <queue id> [modes json]: the organisation's destinations, `line` being the queue.
+queue_destination_settings() {
+  api_call PUT /settings/transfer-destinations "$(jq -cn --arg queue "$1" --argjson modes "${2:-[\"cold\"]}" '{
+    destinations: [{name: "line", description: "Talk to the team", target: {queue: $queue}, modes: $modes}],
+    allow_any_number: false}')"
+}
+# A queue is reached cold only: the write refuses a queue that lists warm or refer, and the one that lists
+# cold is the positive control beside the refusal.
+queue_refusal="$(office_response PUT /settings/transfer-destinations "$(jq -cn --arg queue "$long_queue" '{
+  destinations: [{name: "line", description: "Talk to the team", target: {queue: $queue}, modes: ["cold", "warm"]}],
+  allow_any_number: false}')")"
+[ "$(tail -n 1 <<<"$queue_refusal")" = 422 ] ||
+  fail "a queue destination that lists warm was not refused 422: $queue_refusal"
+queue_destination_settings "$long_queue" |
+  jq -e '(.destinations | length) == 1 and .destinations[0].modes == ["cold"]' >/dev/null ||
+  fail "a cold queue destination was not kept"
+# queue_bot_flow <name> <number> <drawn>: the voice block, hung up by `completed` and by `unavailable`, and with
+# a hang-up of its own for `queue_failover` where `drawn` is true.
+queue_bot_flow() {
+  publish_flow "$(jq -cn --arg name "$1" --arg number "$2" --arg bot "$bot_id" --argjson drawn "$3" '{
+    name: $name,
+    nodes: ([
+      {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: [$number]}},
+      {id: "talk", position: {x: 200, y: 0}, block: {type: "voice_bot", bot: $bot,
+        instructions: "Hand the caller to the team.", max_secs: 60}},
+      {id: "done", position: {x: 400, y: 0}, block: {type: "hang_up"}},
+      {id: "no-bot", position: {x: 400, y: 100}, block: {type: "hang_up"}}
+    ] + (if $drawn then [{id: "overflow", position: {x: 400, y: 200}, block: {type: "hang_up"}}] else [] end)),
+    edges: ([
+      {from: "inbound", port: "next", to: "talk"},
+      {from: "talk", port: "completed", to: "done"},
+      {from: "talk", port: "unavailable", to: "no-bot"}
+    ] + (if $drawn then [{from: "talk", port: "queue_failover", to: "overflow"}] else [] end))
+  }')"
+}
+drawn_flow="$(queue_bot_flow "Bot that queues, failover drawn" +15550143 true)"
+undrawn_flow="$(queue_bot_flow "Bot that queues, failover not drawn" +15550146 false)"
+# start_queue_bot <probe secs>: the stub, asking to be put through to `line` and, once answered `queued`, reading
+# its own session after that long.
+start_queue_bot() {
+  bot_container="$(docker run --detach $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+    python /scenarios/stub_bot.py --host "$stack_address" --port "$BOT_PORT" \
+    --pbx "http://$stack_address:8080" --secret "$bot_secret" \
+    --finish --listen-secs 2 --linger-secs 1 --calls 1 --queued-probe-secs "$1" \
+    --transfer '[{"destination": "line", "mode": "cold", "summary": "wants the team"}]')"
+  local listening=""
+  for _ in $(seq 40); do
+    if [ "$(said "$bot_container" "is listening on")" -ge 1 ]; then
+      listening=1
+      break
+    fi
+    sleep 0.25
+  done
+  [ -n "$listening" ] || fail "the stub bot did not start listening"
+}
+# queue_bot_call <scenario> <number> <call id>
+queue_bot_call() {
+  docker run --rm $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf "/scenarios/$1" -i "$stack_address" -p 5141 -mi "$stack_address" -mp 6244 \
+    -s "$2" -cid_str "$3" \
+    -m 1 -timeout 120s -timeout_error "$stack_address:5060" >"$work/sipp-$3.log" 2>&1
+}
+
+# ── 1. An agent answers. The bot is told `queued` at once and its socket is closed, the agent's phone is rung
+# and bridged onto the caller, the caller hears hold music meanwhile, and the transfer is completed.
+hold_music_before="$(logged siphon-pbx "the queue's hold music is playing to the waiting caller")"
+phone_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_answers_bridged_uas.xml \
+  -i "$stack_address" -p 5140 -mi "$stack_address" -mp 6240 \
+  -m 1 -timeout 120s)"
+queue_destination_settings "$long_queue" >/dev/null
+start_queue_bot 0
+call_id="e2e-bot-queue-answered-$run@example.invalid"
+engine_lines_before="$(engine_log | wc -l)"
+queue_bot_call invite_transferred_uac.xml +15550143 "$call_id" || {
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$phone_container" 2>&1 | tail -n 40 >&2
+  docker logs "$bot_container" 2>&1 | tail -n 20 >&2
+  docker rm --force "$phone_container" >/dev/null 2>&1 || true
+  fail "a voice bot's transfer into a queue did not move the caller onto the agent who answered"
+}
+phone_passed "$phone_container" "the agent a voice bot's queued transfer rang"
+docker rm --force "$phone_container" >/dev/null 2>&1 || true
+seen="$(transfer_bot_saw "$call_id")"
+jq -e '(.transfers | length) == 1 and .transfers[0].status == 200
+  and .transfers[0].body == {outcome: "queued"} and .closed_by_engine == true' <<<"$seen" >/dev/null ||
+  fail "the bot was not told its transfer was queued, or its stream was not closed: $seen"
+record="$(call_record "$call_id")"
+jq -e --arg flow "$drawn_flow" --arg desk "$bot_desk" '.flow_id == $flow and .final_code == 200
+  and .outcome == {outcome: "transferred", to: "line", mode: "cold"}
+  and (.trace | any(.step == "transfer" and .node == "talk" and .to == "line" and .verdict == "completed"))
+  and (.trace | any(.step == "left" and .node == "talk" and .port == "transferred"))
+  and (.legs | map(select(.extension_number == $desk)) | length == 1 and .[0].outcome == "answered")' \
+  <<<"$record" >/dev/null || fail "the call a bot transferred into a queue was kept as $record"
+bot_transfers_audited "$call_id" '[["transfer.queued", "line (cold)"], ["transfer.completed", "line (cold)"]]'
+[ "$(logged siphon-pbx "the queue's hold music is playing to the waiting caller")" -gt "$hold_music_before" ] ||
+  fail "the caller a bot put in a queue was not played hold music while it waited"
+# The audio: the caller's side of the bridge reached the engine and was carried on to the agent's phone.
+bot_queue_legs="$(engine_legs_since "$engine_lines_before")"
+bot_queue_caller_in="$(engine_leg_field "$bot_queue_legs" 6244 packets_in)"
+bot_queue_phone_out="$(engine_leg_field "$bot_queue_legs" 6240 packets_out)"
+[ -n "$bot_queue_caller_in" ] && [ "$bot_queue_caller_in" -gt 0 ] &&
+  [ -n "$bot_queue_phone_out" ] && [ "$bot_queue_phone_out" -gt 0 ] ||
+  fail "no audio crossed from the caller to the agent a voice bot's queued transfer reached: $bot_queue_legs"
+
+# ── 2. The wait runs out with queue_failover drawn. The bot's session is still valid while the caller waits (it
+# reads its destinations after four seconds and is answered 200), the agent's phone is stopped ringing when the
+# wait ends, and the call leaves the voice block by queue_failover, to the hang-up the flow draws there.
+queue_destination_settings "$short_queue" >/dev/null
+phone_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_rings_on_uas.xml \
+  -i "$stack_address" -p 5140 -mi "$stack_address" -mp 6240 \
+  -m 1 -timeout 120s)"
+start_queue_bot 4
+call_id="e2e-bot-queue-failover-$run@example.invalid"
+queue_bot_call invite_voice_bot_uac.xml +15550143 "$call_id" || {
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$phone_container" 2>&1 | tail -n 40 >&2
+  docker logs "$bot_container" 2>&1 | tail -n 20 >&2
+  docker rm --force "$phone_container" >/dev/null 2>&1 || true
+  fail "a caller a voice bot queued, whose wait ran out, was not hung up through the failover route"
+}
+phone_passed "$phone_container" "the agent's phone, stopped ringing when the queued caller's wait ran out"
+docker rm --force "$phone_container" >/dev/null 2>&1 || true
+seen="$(transfer_bot_saw "$call_id")"
+jq -e '.transfers[0].body == {outcome: "queued"} and .closed_by_engine == true
+  and .session_while_queued == {status: 200}' <<<"$seen" >/dev/null ||
+  fail "the bot's session was not valid while its caller waited in the queue: $seen"
+record="$(call_record "$call_id")"
+jq -e --arg flow "$drawn_flow" '.flow_id == $flow and .final_code == 200
+  and .outcome.outcome == "hung_up" and .outcome.node == "overflow"
+  and (.trace | any(.step == "transfer" and .node == "talk" and .to == "line" and .verdict == "failover"))
+  and (.trace | any(.step == "left" and .node == "talk" and .port == "queue_failover"))
+  and ((.trace | any(.step == "left" and .node == "talk" and .port == "unavailable")) | not)
+  and (.legs | all(.outcome != "answered"))' <<<"$record" >/dev/null ||
+  fail "the call whose queued wait ran out was not kept as leaving by queue_failover: $record"
+bot_transfers_audited "$call_id" '[["transfer.queued", "line (cold)"], ["transfer.failover", "line (cold)"]]'
+
+# ── 3. The positive control: the same wait running out with no queue_failover drawn leaves by `unavailable`, so
+# step 2's destination is the cable and nothing else.
+phone_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_rings_on_uas.xml \
+  -i "$stack_address" -p 5140 -mi "$stack_address" -mp 6240 \
+  -m 1 -timeout 120s)"
+start_queue_bot 0
+call_id="e2e-bot-queue-undrawn-$run@example.invalid"
+queue_bot_call invite_voice_bot_uac.xml +15550146 "$call_id" || {
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$phone_container" 2>&1 | tail -n 40 >&2
+  docker logs "$bot_container" 2>&1 | tail -n 20 >&2
+  docker rm --force "$phone_container" >/dev/null 2>&1 || true
+  fail "a caller a voice bot queued, with no queue_failover drawn, was not hung up when the wait ran out"
+}
+phone_passed "$phone_container" "the agent's phone, stopped ringing when the queued caller's wait ran out"
+docker rm --force "$phone_container" >/dev/null 2>&1 || true
+seen="$(transfer_bot_saw "$call_id")"
+jq -e '.transfers[0].body == {outcome: "queued"}' <<<"$seen" >/dev/null ||
+  fail "the bot was not told its transfer was queued: $seen"
+record="$(call_record "$call_id")"
+jq -e --arg flow "$undrawn_flow" '.flow_id == $flow and .final_code == 200
+  and .outcome.outcome == "hung_up" and .outcome.node == "no-bot"
+  and (.trace | any(.step == "left" and .node == "talk" and .port == "unavailable"))
+  and ((.trace | any(.step == "left" and .node == "talk" and .port == "queue_failover")) | not)' \
+  <<<"$record" >/dev/null ||
+  fail "the call whose queued wait ran out with no queue_failover drawn was not kept as leaving by unavailable: $record"
+
+# The organisation's destinations go back to none, so nothing after this step finds a queue under one.
+api_call PUT /settings/transfer-destinations '{"destinations": [], "allow_any_number": false}' >/dev/null
 fi
 if step 3 "a voice bot's warm transfer: the caller on hold music while the bot consults the destination, joined on accept, given back on decline and on no answer"; then
 # **Consult, then connect.** The bot asks for `support` warm. The caller is taken off the bot and hears the

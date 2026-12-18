@@ -302,7 +302,8 @@
     "ports": [
       "completed",
       "unavailable",
-      "transferred"
+      "transferred",
+      "queue_failover"
     ]
   },
   {
@@ -315,7 +316,8 @@
     "ports": [
       "completed",
       "unavailable",
-      "transferred"
+      "transferred",
+      "queue_failover"
     ]
   },
   {
@@ -331,7 +333,8 @@
     "ports": [
       "completed",
       "unavailable",
-      "transferred"
+      "transferred",
+      "queue_failover"
     ]
   },
   {
@@ -380,7 +383,8 @@
       "support",
       "no_match",
       "unavailable",
-      "transferred"
+      "transferred",
+      "queue_failover"
     ]
   },
   {
@@ -394,7 +398,8 @@
     "ports": [
       "no_match",
       "unavailable",
-      "transferred"
+      "transferred",
+      "queue_failover"
     ]
   },
   {

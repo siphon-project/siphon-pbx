@@ -29,6 +29,8 @@ pub enum Authorised {
     /// routed through the organisation's outbound flow, which may refuse it. The second is the caller ID the
     /// destination presents to it ([`TransferDestination::caller_id`]); none for a number the bot named.
     Number(String, Option<TransferCallerId>),
+    /// Put the caller in this queue, which has its own failover.
+    Queue(siphon_pbx_flow::ids::QueueId),
 }
 
 /// Why a transfer was not allowed: a code a bot can act on, and the words.
@@ -106,13 +108,16 @@ pub fn authorise(
                     number.clone(),
                     destination.caller_id.clone(),
                 )),
-                // A queue is a block in a flow: its failover and breakout are ports the flow draws, and a
-                // destination is not drawn anywhere, so a caller sent to one from a bot would have no
-                // failover route at all. Refused until a destination can say where its queue fails over to.
+                // A queue takes the caller cold and nothing else: the bot is not on the line to consult anybody,
+                // and a REFER names one address where a queue has none. A stored row that lists another mode is
+                // refused here as the write refuses it, so the check does not trust the row.
+                TransferTarget::Queue(queue) if mode == TransferMode::Cold => {
+                    Ok(Authorised::Queue(queue.clone()))
+                }
                 TransferTarget::Queue(_) => Err(Refused::new(
-                    "queue_not_yet_supported",
+                    "mode_not_allowed",
                     format!(
-                        "{name} is a queue, and a bot cannot transfer a caller into a queue yet"
+                        "{name} is a queue, and a queue takes a caller by a cold transfer only"
                     ),
                 )),
             }
@@ -667,15 +672,43 @@ mod tests {
     }
 
     #[test]
-    fn a_queue_and_a_refer_to_a_ring_of_several_are_refused_with_their_own_reasons() {
-        let refused = authorise(&named("line"), TransferMode::Cold, &listed(), None, false)
-            .expect_err("refused");
-        assert_eq!(refused.code, "queue_not_yet_supported");
+    fn a_refer_to_a_ring_of_several_is_refused_with_its_own_reason() {
         let refused = authorise(&named("desk"), TransferMode::Refer, &listed(), None, false)
             .expect_err("refused");
         assert_eq!(refused.code, "not_referable");
         // The control: the same ring, cold, rings all of them.
         assert!(authorise(&named("desk"), TransferMode::Cold, &listed(), None, false).is_ok());
+    }
+
+    #[test]
+    fn a_queue_takes_a_cold_transfer_and_refuses_the_other_modes() {
+        let queue = QueueId::from("11111111-1111-4111-8111-111111111111");
+        assert_eq!(
+            authorise(&named("line"), TransferMode::Cold, &listed(), None, false),
+            Ok(Authorised::Queue(queue.clone()))
+        );
+        // A stored row that lists every mode is still cold only, so the check does not trust the row. The
+        // control beside it: the same row, cold, is taken.
+        let mut every_mode = listed();
+        for destination in &mut every_mode {
+            if destination.name.as_str() == "line" {
+                destination.modes =
+                    vec![TransferMode::Cold, TransferMode::Warm, TransferMode::Refer];
+            }
+        }
+        for mode in [TransferMode::Warm, TransferMode::Refer] {
+            let refused =
+                authorise(&named("line"), mode, &every_mode, None, false).expect_err("refused");
+            assert_eq!(refused.code, "mode_not_allowed", "{mode:?}");
+            // And one that does not list the mode says the same.
+            let refused =
+                authorise(&named("line"), mode, &listed(), None, false).expect_err("refused");
+            assert_eq!(refused.code, "mode_not_allowed", "{mode:?}");
+        }
+        assert_eq!(
+            authorise(&named("line"), TransferMode::Cold, &every_mode, None, false),
+            Ok(Authorised::Queue(queue))
+        );
     }
 
     #[test]

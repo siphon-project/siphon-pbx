@@ -1028,6 +1028,7 @@ fn check_block(
                 crate::model::port::NO_MATCH,
                 crate::model::port::UNAVAILABLE,
                 crate::model::port::TRANSFERRED,
+                crate::model::port::QUEUE_FAILOVER,
             ];
             let mut ports = BTreeSet::new();
             for option in &block.options {

@@ -202,7 +202,12 @@ pub const fn info(kind: BlockKind) -> BlockInfo {
             Family::VoiceAi,
             "Let the caller talk to a voice bot.",
             PortRule::Fixed {
-                ports: &[port::COMPLETED, port::UNAVAILABLE, port::TRANSFERRED],
+                ports: &[
+                    port::COMPLETED,
+                    port::UNAVAILABLE,
+                    port::TRANSFERRED,
+                    port::QUEUE_FAILOVER,
+                ],
             },
         ),
         BlockKind::PrepareVoiceBot => (
@@ -219,7 +224,12 @@ pub const fn info(kind: BlockKind) -> BlockInfo {
             "Ask what the caller wants in words, and route on one of the options you list.",
             PortRule::PerEntry {
                 field: "options",
-                then: &[port::NO_MATCH, port::UNAVAILABLE, port::TRANSFERRED],
+                then: &[
+                    port::NO_MATCH,
+                    port::UNAVAILABLE,
+                    port::TRANSFERRED,
+                    port::QUEUE_FAILOVER,
+                ],
             },
         ),
         BlockKind::PickUp => (

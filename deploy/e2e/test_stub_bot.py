@@ -509,6 +509,77 @@ class _TransferredPbx(BaseHTTPRequestHandler):
         pass
 
 
+class _QueuedPbx(_TransferredPbx):
+    """A PBX that puts the caller in a queue: the request is answered `queued` at once, and the session still
+    answers a read of its destinations afterwards."""
+
+    def do_GET(self) -> None:  # noqa: N802
+        _TransferredPbx.asked.append((self.path, self.headers.get("authorization")))
+        self._answer(200, {"kind": "call", "options": []})
+
+    def do_POST(self) -> None:  # noqa: N802
+        length = int(self.headers.get("content-length", "0"))
+        self.rfile.read(length)
+        _TransferredPbx.asked.append((self.path, self.headers.get("authorization")))
+        self._answer(200, {"outcome": "queued"})
+
+
+class QueuedTransfer(unittest.TestCase):
+    def setUp(self) -> None:
+        _TransferredPbx.asked = []
+        stub_bot.SESSIONS.clear()
+        self.server = HTTPServer(("127.0.0.1", 0), _QueuedPbx)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.server.server_port}"
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+    def _serve(self, token: str, probe_secs: float) -> dict:
+        arguments = argparse.Namespace(
+            pbx=self.base, secret="secret", other_secret="", listen_secs=0.2, linger_secs=0.1,
+            transfer='[{"destination": "line", "mode": "cold"}, {"destination": "never", "mode": "cold"}]',
+            transfer_timeout_secs=5.0, close_wait_secs=2.0, consult="accept", fail=False, finish=True,
+            report="sales", originate="", originate_hold_secs=0.2, stop_recording=0,
+            stop_recording_after_transfer=False, after_transfer_wait_secs=0.1,
+            queued_probe_secs=probe_secs,
+        )
+        engine = _Engine(token)
+        closer = threading.Timer(0.6, engine.close)
+        closer.start()
+        try:
+            return stub_bot.serve_one_call(engine.theirs, arguments)
+        finally:
+            closer.cancel()
+            engine.theirs.close()
+            engine.ours.close()
+
+    def test_a_queued_answer_ends_the_requests_and_the_session_is_read_while_the_caller_waits(self) -> None:
+        seen = self._serve("queued-1", 0.2)
+        self.assertEqual(seen["transfers"][0]["body"], {"outcome": "queued"})
+        # Stops at the first queued: the second request is never made, and no report is sent for a caller
+        # who is no longer with this bot.
+        self.assertEqual(len(seen["transfers"]), 1)
+        self.assertEqual(seen["session_while_queued"], {"status": 200})
+        self.assertIsNone(seen["report"])
+        paths = [path for path, _ in _TransferredPbx.asked]
+        self.assertEqual(
+            paths,
+            [
+                "/voice/sessions/queued-1",
+                "/voice/sessions/queued-1/transfer",
+                "/voice/sessions/queued-1/destinations",
+            ],
+        )
+
+    def test_without_a_probe_the_session_is_not_read(self) -> None:
+        # The control beside the case above: the read is made only where it was asked for.
+        seen = self._serve("queued-2", 0.0)
+        self.assertEqual(seen["transfers"][0]["body"], {"outcome": "queued"})
+        self.assertNotIn("session_while_queued", seen)
+
+
 class StopRecordingAfterTransfer(unittest.TestCase):
     def setUp(self) -> None:
         _TransferredPbx.asked = []

@@ -410,7 +410,12 @@ impl Block {
                 .iter()
                 .map(|&name| PortId::from(name))
                 .collect(),
-            Self::VoiceBot(_) | Self::VoiceMenu(_) => vec![PortId::from(port::TRANSFERRED)],
+            // `queue_failover` is optional too: a flow written before a bot could send a caller to a queue has no
+            // cable here, and an undrawn one is the block's `unavailable`.
+            Self::VoiceBot(_) | Self::VoiceMenu(_) => vec![
+                PortId::from(port::TRANSFERRED),
+                PortId::from(port::QUEUE_FAILOVER),
+            ],
             // A flow written before the bot could ask for a recording has no cable here, and a bot that
             // never asks never leaves by it: an unwired `ready_record` is the block's `ready`.
             Self::PrepareVoiceBot(_) => vec![PortId::from(port::READY_RECORD)],
@@ -460,7 +465,12 @@ impl Block {
             // is the case where it could not be (the flow was deleted, has no live version, or turned out to go
             // the other way), and what the caller hears then is the author's to say.
             Self::GoToFlow(_) => fixed(&[port::UNAVAILABLE]),
-            Self::VoiceBot(_) => fixed(&[port::COMPLETED, port::UNAVAILABLE, port::TRANSFERRED]),
+            Self::VoiceBot(_) => fixed(&[
+                port::COMPLETED,
+                port::UNAVAILABLE,
+                port::TRANSFERRED,
+                port::QUEUE_FAILOVER,
+            ]),
             // `unavailable` covers all three ways a bot fails to get ready (it refused, it could not be
             // reached, the wait ran out): the flow's answer to each is the same, to carry on without it.
             Self::PrepareVoiceBot(_) => {
@@ -478,6 +488,7 @@ impl Block {
                     PortId::from(port::NO_MATCH),
                     PortId::from(port::UNAVAILABLE),
                     PortId::from(port::TRANSFERRED),
+                    PortId::from(port::QUEUE_FAILOVER),
                 ])
                 .collect(),
             Self::RingExtension(_) | Self::RingGroup(_) | Self::Divert(_) => {

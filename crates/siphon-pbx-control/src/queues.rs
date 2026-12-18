@@ -311,6 +311,24 @@ impl Queues {
         )))
     }
 
+    /// Whether a caller could join `queue` now, read from the organisation's directory as it is at this moment
+    /// and not as the call saw it when it started: `Ok(None)` for a queue that does not exist, and otherwise
+    /// whether it lets a caller in ([`siphon_pbx_flow::queue::admits`]).
+    ///
+    /// For the one who must know before taking a caller off whatever has them (a voice bot's transfer), so a
+    /// queue that would turn them away is refused with the caller still where they were. A join that follows
+    /// can still lose a race (the last agent leaves), and the queue answers that with its own failover.
+    pub async fn admission(
+        &self,
+        tenant: &TenantId,
+        queue: &QueueId,
+    ) -> Result<Option<bool>, siphon_pbx_core::Error> {
+        let snapshot = self.source.load(tenant, self.clock.now()).await?;
+        Ok(snapshot
+            .queue(queue)
+            .map(|settings| siphon_pbx_flow::queue::admits(queue, settings, &snapshot)))
+    }
+
     /// The task for one queue, started if it is not running.
     async fn task_for(
         &self,
@@ -1387,6 +1405,46 @@ mod tests {
             Some(vec!["202".to_owned()])
         );
         waiting.left().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn admission_says_whether_a_caller_could_join_a_queue_and_none_for_one_that_is_not_there()
+    {
+        let mut closed = settings(QueueStrategy::Linear, &["201"]);
+        closed.join_when_empty = false;
+        // Nobody staffs it: refused. The positive control is the same queue with its member registered.
+        let (queues, _) = a_queue(closed.clone(), &["201"]);
+        assert_eq!(
+            queues
+                .admission(&tenant(), &QueueId::from("sales"))
+                .await
+                .expect("read"),
+            Some(false)
+        );
+        let (queues, _) = a_queue(closed, &[]);
+        assert_eq!(
+            queues
+                .admission(&tenant(), &QueueId::from("sales"))
+                .await
+                .expect("read"),
+            Some(true)
+        );
+        // A queue that lets callers wait with nobody there admits them whoever is away.
+        let (queues, _) = a_queue(settings(QueueStrategy::Linear, &["201"]), &["201"]);
+        assert_eq!(
+            queues
+                .admission(&tenant(), &QueueId::from("sales"))
+                .await
+                .expect("read"),
+            Some(true)
+        );
+        assert_eq!(
+            queues
+                .admission(&tenant(), &QueueId::from("other"))
+                .await
+                .expect("read"),
+            None
+        );
     }
 
     /// A caller the queue admits with nobody staffing it is sent straight to the failover route when the

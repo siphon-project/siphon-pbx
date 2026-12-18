@@ -310,6 +310,11 @@ impl Build {
                 if port.as_str() == port::READY_RECORD {
                     continue;
                 }
+                // The same for `queue_failover`: unwired, a bot's queued transfer whose wait ran out takes
+                // `unavailable`.
+                if port.as_str() == port::QUEUE_FAILOVER {
+                    continue;
+                }
                 if !wired {
                     extra.push((node.id.clone(), port));
                 }
@@ -8236,6 +8241,8 @@ fn every_port_of_a_voice_block_is_reachable_the_transferred_one_included() {
         .ports()
         .iter()
         .map(|port| port.as_str().to_owned())
+        // `queue_failover` needs a queue in the world and has its own tests below.
+        .filter(|port| port != "queue_failover")
         .collect();
     drawn.sort();
     assert_eq!(ports, drawn);
@@ -12120,8 +12127,7 @@ fn into_queue(queue: &str, breakout_key: Option<char>) -> TransferLeg {
     }
 }
 
-/// A conversation whose `queue_failover` port is drawn to a hang-up of its own, as the flow of a version that
-/// published it is stored. The port is not one the validator lists yet, hence the flow is taken as stored.
+/// A conversation whose `queue_failover` port is drawn to a hang-up of its own.
 fn bot_flow_drawing_queue_failover() -> Arc<Flow> {
     let mut build = Build::new();
     build.node("bot", voice_bot(300));
@@ -12478,4 +12484,103 @@ fn a_breakout_gives_the_bot_a_fresh_deadline_and_the_wait_no_longer_runs() {
     );
     assert!(late.is_empty(), "{late:?}");
     assert!(!executor.is_finished());
+}
+
+#[test]
+fn a_queue_that_could_not_be_joined_gives_the_caller_back_to_the_bot_and_tells_it_failed() {
+    let (mut executor, directory, start) = queued_by_hand(None);
+    let failed = executor.handle(
+        start,
+        Event::QueueJoinFailed {
+            reason: "the queue was deleted".to_owned(),
+        },
+        &directory,
+    );
+    assert!(failed.contains(&Command::ReattachVoiceBot), "{failed:?}");
+    assert!(
+        failed.contains(&Command::AnswerTransfer {
+            verdict: TransferVerdict::Failed,
+            reason: Some("the queue was deleted".to_owned())
+        }),
+        "{failed:?}"
+    );
+    // The caller was never in the queue, so there is nothing to leave, and the call is still the bot's.
+    assert!(!failed.contains(&Command::LeaveQueue), "{failed:?}");
+    assert!(!executor.is_finished());
+    // The control: with the bot gone there is nobody to give the caller back to, so the block's own port.
+    let (mut gone, directory, start) = queued_by_hand(None);
+    gone.handle(
+        start,
+        Event::VoiceUnavailable {
+            reason: "the bot closed its connection".to_owned(),
+        },
+        &directory,
+    );
+    let failed = gone.handle(
+        start,
+        Event::QueueJoinFailed {
+            reason: "the queue was deleted".to_owned(),
+        },
+        &directory,
+    );
+    assert!(!failed.contains(&Command::ReattachVoiceBot), "{failed:?}");
+    assert!(failed.contains(&Command::StopVoiceBot), "{failed:?}");
+}
+
+#[test]
+fn queue_failover_is_a_port_of_both_voice_blocks_that_a_flow_may_draw_or_leave_alone() {
+    for block in [voice_bot(60), spoken_menu(&["sales"], 60)] {
+        assert!(
+            block
+                .ports()
+                .iter()
+                .any(|port| port.as_str() == port::QUEUE_FAILOVER),
+            "{block:?}"
+        );
+        assert!(
+            block
+                .optional_ports()
+                .iter()
+                .any(|port| port.as_str() == port::QUEUE_FAILOVER),
+            "{block:?}"
+        );
+    }
+    // Drawn, it publishes with no error from the port.
+    let mut build = Build::new();
+    build.node("bot", voice_bot(60));
+    build.node("overflow", Block::HangUp);
+    build.wire("in", port::NEXT, "bot");
+    build.wire("bot", port::QUEUE_FAILOVER, "overflow");
+    let drawn = validate(&build.finish_as_stored(), &directory());
+    assert!(
+        drawn
+            .issues
+            .iter()
+            .all(|issue| issue.severity != Severity::Error
+                || issue.port.as_ref().map(PortId::as_str) != Some(port::QUEUE_FAILOVER)),
+        "{:#?}",
+        drawn.issues
+    );
+    // Left alone, it is not an unconnected port: a flow published before it existed stays valid.
+    let alone = validate(&bot_flow(60), &directory());
+    assert_eq!(alone.with_code(IssueCode::UnconnectedPort).count(), 0);
+}
+
+#[test]
+fn a_spoken_menu_option_may_not_be_called_queue_failover() {
+    let mut build = Build::new();
+    build.node("ask", spoken_menu(&["queue_failover"], 60));
+    build.wire("in", port::NEXT, "ask");
+    let validation = validate(&build.finish_as_stored(), &directory());
+    assert!(
+        validation.with_code(IssueCode::DuplicatePort).count() >= 1,
+        "{:#?}",
+        validation.issues
+    );
+    // The control: an ordinary option name is not refused.
+    let mut build = Build::new();
+    build.node("ask", spoken_menu(&["sales"], 60));
+    build.wire("in", port::NEXT, "ask");
+    let validation = validate(&build.finish_as_stored(), &directory());
+    assert_eq!(validation.with_code(IssueCode::DuplicatePort).count(), 0);
 }

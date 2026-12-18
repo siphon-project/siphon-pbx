@@ -2823,7 +2823,15 @@ export type Outcome =
 export type CallOutcome = Outcome | { outcome: "siprec_recorded" };
 
 /** What came of a voice bot's transfer. */
-export type TransferVerdict = "completed" | "declined" | "no_answer" | "busy" | "refused" | "failed";
+export type TransferVerdict =
+  | "completed"
+  | "declined"
+  | "no_answer"
+  | "busy"
+  | "refused"
+  | "failed"
+  | "queued"
+  | "failover";
 
 export type Step =
   | { step: "entered"; block: string }

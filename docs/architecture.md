@@ -2009,7 +2009,9 @@ report is (the session token, that session's bot's own secret; any miss is the s
 only while the call is at the voice block the session was opened for.
 
 - **Answered once the transfer is settled**, as a long request: `200 {outcome, reason?}` with `outcome` one of
-  `completed`, `declined`, `no_answer`, `busy`, `refused`, `failed`. Held for at most 210 s, which clears the
+  `completed`, `declined`, `no_answer`, `busy`, `refused`, `failed`; a transfer into a queue is answered `queued`
+  at once instead (a wait runs up to 7200 s), and what comes of the wait leaves the voice block by `completed`
+  as an agent answers or by `queue_failover` (`unavailable` where undrawn). Held for at most 210 s, which clears the
   call's own bounds (a cold transfer rings at most 120 s, a REFER waits at most 60 s for a verdict, a warm one
   rings at most 120 s and then consults for at most 60 s, on one timer), so the verdict always arrives first;
   a bot's client has to allow that long. Every outcome but `completed` leaves
@@ -2018,8 +2020,8 @@ only while the call is at the voice block the session was opened for.
   or outside the block's subset, worded the same), `mode_not_allowed`, `any_number_not_allowed`,
   `not_a_number`, `outbound_flow_refuses` / `no_outbound_flow` (a number the organisation's outbound flow will
   not place), `call_limit` (the organisation's cap on calls this PBX places, shared with
-  `POST /api/v1/calls`), `queue_not_yet_supported` (a queue is a block in a flow, and a destination draws no
-  failover for it), `not_referable` (a REFER names one address; a ring of several has none),
+  `POST /api/v1/calls`), `queue_closed` / `queue_not_found` (a queue that cannot take the caller; a queue is
+  reached cold only, so another mode is `mode_not_allowed`), `not_referable` (a REFER names one address; a ring of several has none),
   `not_consultable` (a warm transfer to a ring of several), `transfer_under_way` and `not_on_a_consult` (a
   consult's own bot asking to transfer). `400 {reason: "bad_request"}` for a body naming both or
   neither of `destination` and `number`.

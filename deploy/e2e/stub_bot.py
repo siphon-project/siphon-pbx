@@ -584,7 +584,7 @@ def serve_one_call(connection: socket.socket, arguments: argparse.Namespace) -> 
     # reports as it would have.
     if arguments.transfer and token and arguments.pbx and not returning:
         seen["transfers"] = []
-        outcome: dict = {"completed": False, "closed": False}
+        outcome: dict = {"completed": False, "closed": False, "queued": False}
 
         def transfer() -> None:
             for asked in json.loads(arguments.transfer):
@@ -602,6 +602,12 @@ def serve_one_call(connection: socket.socket, arguments: argparse.Namespace) -> 
                 if status == 200 and (body or {}).get("outcome") == "completed":
                     outcome["completed"] = True
                     return
+                # A caller placed in a queue is answered at once and the transfer settles later, with nothing
+                # more for this request to wait for: this connection is the bot's no longer, and no further
+                # request is made.
+                if status == 200 and (body or {}).get("outcome") == "queued":
+                    outcome["queued"] = True
+                    return
 
         # The requests are held open while the destination rings, so they run beside the socket rather
         # than in front of it: the engine goes on sending the caller's audio meanwhile, and a bot that
@@ -613,6 +619,22 @@ def serve_one_call(connection: socket.socket, arguments: argparse.Namespace) -> 
                 outcome["closed"] = True
                 asking.join(timeout=arguments.transfer_timeout_secs)
                 break
+        if outcome["queued"]:
+            # The engine took the socket down as the caller was put in the queue. The session itself stays
+            # valid for as long as the caller waits, which is read by asking it something after a while.
+            seen["closed_by_engine"] = outcome["closed"] or wait_for_close(
+                connection, arguments.close_wait_secs, seen
+            )
+            probe_secs = getattr(arguments, "queued_probe_secs", 0.0)
+            if probe_secs > 0:
+                time.sleep(probe_secs)
+                status, _ = call_pbx(
+                    arguments.pbx, f"/voice/sessions/{token}/destinations", arguments.secret, None
+                )
+                seen["session_while_queued"] = {"status": status}
+            speaking.clear()
+            voice.join(timeout=2)
+            return seen
         completed = outcome["completed"]
         # The socket closed while the transfer was still under way and the caller was not put through: a
         # warm transfer that held the caller and gave them back. The caller is on a new connection to this
@@ -776,6 +798,13 @@ def main() -> int:
         "(GET /voice/sessions/{token}/destinations)",
     )
     parser.add_argument("--after-transfer-wait-secs", type=float, default=2.0)
+    parser.add_argument(
+        "--queued-probe-secs",
+        type=float,
+        default=0.0,
+        help="once a transfer into a queue was answered `queued`, wait this long and then read the session's "
+        "destinations: the session must still be valid while the caller waits",
+    )
     parser.add_argument("--result", default="", help="a file to write what the bot saw into")
     arguments = parser.parse_args()
 

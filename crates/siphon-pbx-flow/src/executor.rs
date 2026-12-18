@@ -918,6 +918,11 @@ pub enum Event {
         verdict: TransferVerdict,
         reason: String,
     },
+    /// The caller could not be put in the queue a bot's transfer named (it was deleted, or its directory could not
+    /// be read). The transfer did not happen: the caller goes back to the bot, which is told it failed.
+    QueueJoinFailed {
+        reason: String,
+    },
     /// A queue agent answered; the call is now connected to them.
     QueueConnected {
         by: ExtensionId,
@@ -4379,6 +4384,12 @@ impl CallExecutor {
             (TransferKind::Queue { .. }, Event::QueueConnected { by }) => {
                 TransferSettled::Completed { by: Some(by) }
             }
+            (TransferKind::Queue { .. }, Event::QueueJoinFailed { reason }) => {
+                TransferSettled::NotCompleted {
+                    verdict: TransferVerdict::Failed,
+                    reason,
+                }
+            }
             (TransferKind::Queue { .. }, Event::QueueFailover { reason }) => {
                 TransferSettled::FailedOver {
                     reason: reason.to_string(),
@@ -4489,6 +4500,13 @@ impl CallExecutor {
                         out.push(Command::ReattachVoiceBot);
                         self.bot_holds_the_audio = true;
                     }
+                } else if matches!(transfer.kind, TransferKind::Queue { .. })
+                    && transfer.bot_gone.is_none()
+                {
+                    // The caller could not be put in the queue, so was never in it: the bot, detached for the
+                    // join, gets them back.
+                    out.push(Command::ReattachVoiceBot);
+                    self.bot_holds_the_audio = true;
                 }
                 out.push(Command::AnswerTransfer {
                     verdict,

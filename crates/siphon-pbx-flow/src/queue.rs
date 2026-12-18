@@ -100,6 +100,25 @@ impl QueueSettings {
     }
 }
 
+/// Whether a caller could join the queue now: it lets callers join while nobody staffs it, or someone does (a
+/// member logged in, if their membership is dynamic, and registered).
+///
+/// The answer a queue gives at the door, asked without a call in it, so a caller can be refused before they are
+/// taken off whatever has them. It cannot see an agent who is only busy on another queue call (that is the
+/// running queue's own state), so it can refuse a queue the live one would admit; never the other way round
+/// except for a race the live queue answers with its failover.
+pub fn admits(id: &QueueId, settings: &QueueSettings, directory: &dyn Directory) -> bool {
+    settings.join_when_empty
+        || settings.members.iter().any(|member| {
+            (!member.dynamic || directory.queue_member_logged_in(id, &member.extension))
+                && is_reachable(directory, &member.extension)
+        })
+}
+
+fn is_reachable(directory: &dyn Directory, extension: &ExtensionId) -> bool {
+    agent_state(directory, extension) != ExtensionState::Unavailable
+}
+
 /// The runtime's handle for one call in a queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
@@ -521,15 +540,13 @@ impl QueueEngine {
     /// Whether anyone is staffing the queue: logged in and registered, even if busy right now.
     fn staffed(&self, directory: &dyn Directory) -> bool {
         self.settings.members.iter().any(|member| {
-            let logged_in =
-                !member.dynamic || directory.queue_member_logged_in(&self.id, &member.extension);
-            let reachable =
-                agent_state(directory, &member.extension) != ExtensionState::Unavailable;
             let on_a_queue_call = self
                 .agents
                 .get(&member.extension)
                 .is_some_and(|state| state.talking_to.is_some());
-            logged_in && (reachable || on_a_queue_call)
+            let logged_in =
+                !member.dynamic || directory.queue_member_logged_in(&self.id, &member.extension);
+            logged_in && (on_a_queue_call || is_reachable(directory, &member.extension))
         })
     }
 

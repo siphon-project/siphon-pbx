@@ -339,7 +339,8 @@
         "ports": [
           "completed",
           "unavailable",
-          "transferred"
+          "transferred",
+          "queue_failover"
         ],
         "rule": "fixed"
       },
@@ -355,7 +356,8 @@
         "then": [
           "no_match",
           "unavailable",
-          "transferred"
+          "transferred",
+          "queue_failover"
         ]
       },
       "type": "voice_menu"

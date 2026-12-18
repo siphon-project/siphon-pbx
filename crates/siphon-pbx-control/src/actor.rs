@@ -613,6 +613,12 @@ struct PendingTransfer {
     /// The call's place under its organisation's cap on calls out, for a transfer to a number. Held for the
     /// rest of the call once the transfer is put through, and given back when it is not.
     permit: Option<siphon_pbx_core::originate::Permit>,
+    /// A transfer into a queue: the caller waits there after the request is answered, and the transfer is
+    /// settled later.
+    queued: bool,
+    /// The request has been answered over HTTP. A queued transfer is answered `queued` at once and settles
+    /// later, so what settles it is audited and noted but reaches nobody.
+    answered: bool,
 }
 
 /// Carry a bot's reports into the call's own mailbox, so everything that happens to a call arrives in
@@ -6268,9 +6274,43 @@ impl Calling<'_> {
             // error at the queue block instead of leaving a caller listening to hold music while every
             // ring the queue asks for fails for a reason nothing in the flow can see.
             Action::JoinQueue { queue } => {
-                let domain = match self.sip_domain(tenant, executor, services, directory).await {
-                    Ok(domain) => domain,
-                    Err(step) => return step,
+                // A voice bot's transfer into a queue puts the caller here too, but the call is the bot's until
+                // they are in: one that cannot be put in is a transfer that failed, which the bot is told and
+                // which gives the caller back to it, not a flow that ended in error.
+                let for_a_transfer = self.voice.as_ref().is_some_and(|voice| {
+                    voice
+                        .transfer
+                        .as_ref()
+                        .is_some_and(|transfer| transfer.queued)
+                });
+                let domain = if for_a_transfer {
+                    match services.resolver.sip_domain(tenant).await {
+                        Ok(Some(domain)) => domain,
+                        failed => {
+                            tracing::error!(
+                                sip_call_id = self.sip_call_id,
+                                queue = queue.as_str(),
+                                error = ?failed.err(),
+                                "the organisation's SIP domain is not there, so a voice bot's transfer into a \
+                                 queue cannot be placed; the caller goes back to the bot"
+                            );
+                            return Step::Restart(
+                                executor.handle(
+                                    services.clock.now(),
+                                    Event::QueueJoinFailed {
+                                        reason: "the organisation's SIP domain could not be read"
+                                            .to_owned(),
+                                    },
+                                    directory,
+                                ),
+                            );
+                        }
+                    }
+                } else {
+                    match self.sip_domain(tenant, executor, services, directory).await {
+                        Ok(domain) => domain,
+                        Err(step) => return step,
+                    }
                 };
                 match services
                     .queues
@@ -6305,6 +6345,17 @@ impl Calling<'_> {
                             %error,
                             "the caller could not be put in the queue"
                         );
+                        if for_a_transfer {
+                            return Step::Restart(executor.handle(
+                                services.clock.now(),
+                                Event::QueueJoinFailed {
+                                    reason: format!(
+                                        "the caller could not be put in the queue: {error}"
+                                    ),
+                                },
+                                directory,
+                            ));
+                        }
                         self.fail(
                             &format!("the caller could not be put in queue {queue}: {error}"),
                             executor,
@@ -8268,6 +8319,42 @@ impl Calling<'_> {
                 Err(refusal) => return refused(refusal.code, refusal.message),
             };
         let (leg, timeout_ms, permit) = match (authorised, request.mode) {
+            // A queue that cannot take the caller is refused here, while the bot still holds them: what comes
+            // after takes the caller off the bot. Read at this moment, not from the directory the call started
+            // with. A race after this (the last agent leaves) is the queue's own failover.
+            (crate::bot_transfer::Authorised::Queue(queue), _) => {
+                match services.queues.admission(tenant, &queue).await {
+                    Ok(Some(true)) => (
+                        TransferLeg::Queue {
+                            queue,
+                            breakout_key: None,
+                        },
+                        0,
+                        None,
+                    ),
+                    Ok(Some(false)) => {
+                        return refused(
+                            "queue_closed",
+                            format!("{to} has nobody staffing it and does not take callers then"),
+                        );
+                    }
+                    Ok(None) => {
+                        return refused(
+                            "queue_not_found",
+                            format!("the queue {to} leads to does not exist any more"),
+                        );
+                    }
+                    Err(error) => {
+                        tracing::error!(
+                            sip_call_id = self.sip_call_id,
+                            queue = queue.as_str(),
+                            %error,
+                            "the queue a voice bot's transfer names could not be read"
+                        );
+                        return refused("not_available", "the queue could not be read".to_owned());
+                    }
+                }
+            }
             (crate::bot_transfer::Authorised::Extensions(targets), TransferMode::Cold) => {
                 (TransferLeg::Ring { targets }, TRANSFER_RING_MS, None)
             }
@@ -8420,6 +8507,8 @@ impl Calling<'_> {
                 to: to.clone(),
                 mode,
                 permit,
+                queued: matches!(leg, TransferLeg::Queue { .. }),
+                answered: false,
             });
         }
         Some(Event::VoiceTransferRequested {
@@ -8693,7 +8782,31 @@ impl Calling<'_> {
         services: &Services,
         tenant: &TenantId,
     ) {
-        let Some(pending) = self.voice.as_mut().and_then(|voice| voice.transfer.take()) else {
+        // A caller put in a queue is answered `queued` at once and the transfer stays under way, so a second
+        // request is still refused and what settles it later is still audited; it is taken only when it settles.
+        let queued_now = verdict == siphon_pbx_flow::executor::TransferVerdict::Queued;
+        let pending = match self.voice.as_mut() {
+            Some(voice) if queued_now => voice.transfer.as_mut().map(|pending| {
+                pending.answered = true;
+                (
+                    pending.reply.clone(),
+                    pending.to.clone(),
+                    pending.mode,
+                    None,
+                )
+            }),
+            Some(voice) => voice.transfer.take().map(|pending| {
+                let answered = pending.answered;
+                (
+                    pending.reply,
+                    pending.to,
+                    pending.mode,
+                    Some((pending.permit, answered)),
+                )
+            }),
+            None => None,
+        };
+        let Some((reply, to, mode, settled)) = pending else {
             tracing::warn!(
                 sip_call_id = self.sip_call_id,
                 verdict = verdict.as_str(),
@@ -8703,26 +8816,33 @@ impl Calling<'_> {
         };
         tracing::info!(
             sip_call_id = self.sip_call_id,
-            to = pending.to,
-            mode = pending.mode,
+            to,
+            mode,
             verdict = verdict.as_str(),
             reason,
-            "a voice bot's transfer was settled"
+            "a voice bot's transfer was {}",
+            if queued_now {
+                "placed in a queue"
+            } else {
+                "settled"
+            }
         );
+        let (permit, already_answered) = settled.unwrap_or((None, false));
         if verdict == siphon_pbx_flow::executor::TransferVerdict::Completed {
-            self.transfer_permit = pending.permit;
+            self.transfer_permit = permit;
             if let Some(voice) = self.voice.as_mut() {
                 voice.transfer_completed = true;
             }
         }
-        if !self.answer_a_transfer(
-            &pending.reply,
+        let reached = self.answer_a_transfer(
+            &reply,
             TransferAnswer::Settled { verdict, reason },
-            &pending.to,
-            pending.mode,
+            &to,
+            mode,
             services,
             tenant,
-        ) {
+        );
+        if !reached && !already_answered {
             tracing::info!(
                 sip_call_id = self.sip_call_id,
                 "the voice bot was no longer waiting for its transfer's verdict"
@@ -9993,7 +10113,9 @@ pub(crate) mod tests {
             }),
             queues: Arc::new(crate::queues::Queues::new(
                 Arc::new(FakeQueueDirectory {
-                    directory: queue_directory(&[], false),
+                    directory: queue_directory(&[], false, false),
+                    after_the_first: None,
+                    reads: std::sync::atomic::AtomicUsize::new(0),
                 }),
                 clock,
             )),
@@ -10709,6 +10831,11 @@ pub(crate) mod tests {
         /// the call starting and reaching its queue block. The executor checked it against the
         /// snapshot the call arrived with, so this is the case only the adapter can answer for.
         queue_deleted: bool,
+        /// The queue does not let a caller join while none of its agents has a phone registered.
+        queue_closed_when_empty: bool,
+        /// The queue is read once as it is (the admission a bot's transfer is checked by) and is gone from every
+        /// read after: one an administrator deleted between that check and the caller being put in the line.
+        queue_vanishes_after_the_first_read: bool,
         /// How `bridge` answers. `None` accepts it, which is the ordinary case; a refusal is a leg that
         /// has gone or one in the wrong state, which is what a pickup arriving a moment too late gets.
         bridge: Option<VerbError>,
@@ -12305,10 +12432,12 @@ pub(crate) mod tests {
     ///
     /// Its own rather than the call's, because that is what the live host does — who is staffing a queue
     /// changes while somebody waits, so it reads again rather than keeping the call's snapshot.
-    fn queue_directory(away: &[&str], deleted: bool) -> StaticDirectory {
+    fn queue_directory(away: &[&str], deleted: bool, closed_when_empty: bool) -> StaticDirectory {
         let mut directory = StaticDirectory::new();
         if !deleted {
-            directory = directory.with_queue(QUEUE, queue_settings(QueueStrategy::RingAll));
+            let mut settings = queue_settings(QueueStrategy::RingAll);
+            settings.join_when_empty = !closed_when_empty;
+            directory = directory.with_queue(QUEUE, settings);
         }
         for agent in QUEUE_AGENTS {
             let state = if away.contains(&agent) {
@@ -12321,8 +12450,29 @@ pub(crate) mod tests {
         directory
     }
 
+    /// The queue host a plan's call runs against.
+    fn queues_for(plan: &Plan) -> Arc<crate::queues::Queues> {
+        Arc::new(crate::queues::Queues::new(
+            Arc::new(FakeQueueDirectory {
+                directory: queue_directory(
+                    &plan.queue_members_away,
+                    plan.queue_deleted,
+                    plan.queue_closed_when_empty,
+                ),
+                after_the_first: plan.queue_vanishes_after_the_first_read.then(|| {
+                    queue_directory(&plan.queue_members_away, true, plan.queue_closed_when_empty)
+                }),
+                reads: std::sync::atomic::AtomicUsize::new(0),
+            }),
+            Arc::new(SteppingClock::new(plan.clock_step_ms)),
+        ))
+    }
+
     struct FakeQueueDirectory {
         directory: StaticDirectory,
+        /// What every read after the first answers, when the queue goes away after it.
+        after_the_first: Option<StaticDirectory>,
+        reads: std::sync::atomic::AtomicUsize,
     }
 
     impl crate::queues::QueueDirectory for FakeQueueDirectory {
@@ -12331,7 +12481,14 @@ pub(crate) mod tests {
             _tenant: &'a TenantId,
             _now: jiff::Timestamp,
         ) -> crate::queues::DirectoryFuture<'a> {
-            let directory = self.directory.clone();
+            let first = self
+                .reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                == 0;
+            let directory = match (&self.after_the_first, first) {
+                (Some(gone), false) => gone.clone(),
+                _ => self.directory.clone(),
+            };
             Box::pin(async move { Ok(directory) })
         }
     }
@@ -17872,12 +18029,7 @@ pub(crate) mod tests {
         // The queue host reads a directory of its own, which is faithful rather than convenient: who is
         // staffing a queue changes while a caller waits, so the queue reads again rather than keeping
         // the snapshot the call arrived with.
-        let queues = Arc::new(crate::queues::Queues::new(
-            Arc::new(FakeQueueDirectory {
-                directory: queue_directory(&plan.queue_members_away, plan.queue_deleted),
-            }),
-            Arc::new(SteppingClock::new(plan.clock_step_ms)),
-        ));
+        let queues = queues_for(&plan);
         // The other calls of the organisation that are ringing, each standing in for an actor of its
         // own: a task that takes the request to be taken over, records it and answers it. That is
         // exactly the seam the live path uses, so a test driving it exercises the mailbox round trip
@@ -28593,6 +28745,326 @@ pub(crate) mod tests {
                 TransferVerdict::NoAnswer
             )]
         );
+    }
+
+    // ── a bot's transfer into a queue ────────────────────────────────────────────────────────────────
+
+    /// A conversation whose `queue_failover` exit is drawn to a hang-up of its own where `drawn`, and whose
+    /// `unavailable` exit has another, so the node a call ends at says which exit it left by.
+    fn queue_transfer_flow(drawn: bool) -> Flow {
+        let mut nodes = vec![
+            node(
+                "talk",
+                Block::VoiceBot(VoiceBot {
+                    bot: Some(VoiceBotId::from(BOT_ID)),
+                    instructions: "Help the caller.".to_owned(),
+                    max_secs: 60,
+                    destinations: None,
+                }),
+            ),
+            node("bye", Block::HangUp),
+            node("no-bot", Block::HangUp),
+        ];
+        let mut edges = vec![
+            edge("inbound", port::NEXT, "talk"),
+            edge("talk", port::COMPLETED, "bye"),
+            edge("talk", port::UNAVAILABLE, "no-bot"),
+        ];
+        if drawn {
+            nodes.push(node("overflow", Block::HangUp));
+            edges.push(edge("talk", port::QUEUE_FAILOVER, "overflow"));
+        }
+        flow(nodes, edges)
+    }
+
+    /// The organisation's destinations with `line`, a queue reached cold, beside the usual ones.
+    fn destinations_with_a_queue() -> Option<siphon_pbx_core::transfer_destinations::ForATransfer> {
+        let mut settings = destinations(false)?;
+        settings.destinations.push(TransferDestination {
+            name: "line".into(),
+            description: "Talk to the team".to_owned(),
+            target: TransferTarget::Queue(siphon_pbx_flow::ids::QueueId::from(QUEUE)),
+            modes: vec![TransferMode::Cold],
+            caller_id: None,
+        });
+        Some(settings)
+    }
+
+    /// Every verdict and refusal the call's audit log holds for its transfers, oldest first, as
+    /// `(to, mode, action)`.
+    fn audited_actions(finished: &Finished) -> Vec<(String, String, String)> {
+        finished
+            .audited_transfers
+            .iter()
+            .map(|entry| (entry.to.clone(), entry.mode.clone(), entry.action.clone()))
+            .collect()
+    }
+
+    fn line_audited(actions: &[&str]) -> Vec<(String, String, String)> {
+        actions
+            .iter()
+            .map(|action| ("line".to_owned(), "cold".to_owned(), (*action).to_owned()))
+            .collect()
+    }
+
+    /// A call whose bot asks for the queue `line` and then does what `then` says, with the queue's agents'
+    /// phones as `plan` says.
+    async fn queued_by_a_bot(
+        drawn: bool,
+        then: Vec<CallInput>,
+        plan: Plan,
+    ) -> (Finished, TransferAnswer) {
+        let (mut after_bot, answer) = bot_transferring(named("line"), TransferMode::Cold);
+        after_bot.extend(then);
+        let finished = run_call(
+            Lookup::Live(queue_transfer_flow(drawn)),
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                after_bot,
+                transfer_settings: destinations_with_a_queue(),
+                ..plan
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        (finished, answer.await.expect("answered"))
+    }
+
+    /// **An agent answers a caller the bot queued**: the request is answered `queued` and nothing more, the
+    /// caller is put through, the transfer is recorded completed, and the session store is back to baseline.
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_transfer_an_agent_answers_ends_like_a_completed_one_and_the_store_drains() {
+        let (finished, answer) = queued_by_a_bot(
+            true,
+            Vec::new(),
+            Plan {
+                ring: Some(RingResult::Answered),
+                ..Plan::default()
+            },
+        )
+        .await;
+        assert_eq!(settled(answer), TransferVerdict::Queued);
+        assert_eq!(
+            finished.summary.ending,
+            Ending::Flow(FlowEnding::Transferred)
+        );
+        assert_eq!(
+            transfers_recorded(&finished),
+            vec![(
+                "line".to_owned(),
+                "cold".to_owned(),
+                TransferVerdict::Completed
+            )]
+        );
+        // The queue rang its own agents, and the bot's request named only the destination.
+        assert!(!finished.dials.is_empty(), "{:?}", finished.dials);
+        assert!(
+            finished.dials[0].contains(&"sip:201@office.test".to_owned()),
+            "{:?}",
+            finished.dials
+        );
+        // Both verdicts are audited, the second though nobody is waiting on the request any more.
+        assert_eq!(
+            audited_actions(&finished),
+            line_audited(&["transfer.queued", "transfer.completed"])
+        );
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    /// **The wait runs out**: the call leaves by the exit the flow drew, the agents' phones are stopped first,
+    /// the store drains, and the same wait with the exit undrawn leaves by `unavailable` (the control that
+    /// makes the first a statement about the cable).
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_transfer_whose_wait_runs_out_leaves_by_queue_failover_or_by_unavailable() {
+        let waiting = || Plan {
+            branches: vec![branch_created("queue-offer", "sip:201@office.test")],
+            ..Plan::default()
+        };
+        let (drawn, answer) = queued_by_a_bot(true, Vec::new(), waiting()).await;
+        assert_eq!(settled(answer), TransferVerdict::Queued);
+        assert_eq!(drawn.path().last().map(String::as_str), Some("overflow"));
+        assert_eq!(
+            transfers_recorded(&drawn),
+            vec![(
+                "line".to_owned(),
+                "cold".to_owned(),
+                TransferVerdict::Failover
+            )]
+        );
+        assert_eq!(drawn.cancelled_dials(), vec![QUEUE_OFFER_WITHDRAWN]);
+        assert_eq!(
+            audited_actions(&drawn),
+            line_audited(&["transfer.queued", "transfer.failover"])
+        );
+        assert_eq!(drawn.live_voice_sessions, 0);
+
+        let (undrawn, answer) = queued_by_a_bot(false, Vec::new(), waiting()).await;
+        assert_eq!(settled(answer), TransferVerdict::Queued);
+        assert_eq!(undrawn.path().last().map(String::as_str), Some("no-bot"));
+        assert_eq!(undrawn.live_voice_sessions, 0);
+    }
+
+    /// **The caller hangs up while waiting**: the call ends, the transfer is audited as failed, and the store
+    /// drains.
+    #[tokio::test(start_paused = true)]
+    async fn a_caller_who_hangs_up_while_queued_by_a_bot_ends_the_call_and_the_store_drains() {
+        let (finished, answer) = queued_by_a_bot(
+            true,
+            vec![CallInput::Ended {
+                reason: "the caller hung up".to_owned(),
+                code: None,
+                initiator: None,
+            }],
+            Plan {
+                branches: vec![branch_created("queue-offer", "sip:201@office.test")],
+                ..Plan::default()
+            },
+        )
+        .await;
+        assert_eq!(settled(answer), TransferVerdict::Queued);
+        assert_eq!(
+            audited_actions(&finished),
+            line_audited(&["transfer.queued", "transfer.failed"])
+        );
+        assert!(
+            !finished.path().contains(&"overflow".to_owned()),
+            "{:?}",
+            finished.path()
+        );
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    /// **A queue that cannot take the caller is refused with the bot still holding them**: nothing is detached,
+    /// nothing rings, and the refusal is audited. The control is the same call to a queue that can.
+    #[tokio::test(start_paused = true)]
+    async fn a_queue_that_cannot_take_the_caller_is_refused_and_the_bot_keeps_them() {
+        for (plan, expected) in [
+            (
+                Plan {
+                    queue_deleted: true,
+                    ..Plan::default()
+                },
+                "queue_not_found",
+            ),
+            (
+                Plan {
+                    queue_closed_when_empty: true,
+                    queue_members_away: QUEUE_AGENTS.to_vec(),
+                    ..Plan::default()
+                },
+                "queue_closed",
+            ),
+        ] {
+            let (finished, answer) = queued_by_a_bot(true, Vec::new(), plan).await;
+            assert_eq!(refused_with(answer), expected);
+            assert!(finished.dials.is_empty(), "{:?}", finished.dials);
+            assert!(
+                !finished
+                    .verbs
+                    .iter()
+                    .any(|verb| matches!(verb, Verb::DetachBot)),
+                "{:?}",
+                finished.verbs
+            );
+            assert_eq!(
+                audited_actions(&finished),
+                line_audited(&["transfer.refused"])
+            );
+            assert_eq!(finished.live_voice_sessions, 0);
+        }
+        // The control: a queue that is closed to an empty line still takes the caller while an agent has a
+        // phone, so the refusals above are about the queue and nothing else on the path.
+        let (_, answer) = queued_by_a_bot(
+            true,
+            Vec::new(),
+            Plan {
+                queue_closed_when_empty: true,
+                ring: Some(RingResult::Answered),
+                ..Plan::default()
+            },
+        )
+        .await;
+        assert_eq!(settled(answer), TransferVerdict::Queued);
+    }
+
+    /// **A queue that goes away between the check and the join** is a transfer that failed, not a flow error:
+    /// the caller is given back to the bot, which is told `failed`, and the call is not ended by it.
+    #[tokio::test(start_paused = true)]
+    async fn a_queue_that_cannot_be_joined_after_the_check_gives_the_caller_back_to_the_bot() {
+        let (finished, answer) = queued_by_a_bot(
+            true,
+            Vec::new(),
+            Plan {
+                queue_vanishes_after_the_first_read: true,
+                ..Plan::default()
+            },
+        )
+        .await;
+        assert_eq!(settled(answer), TransferVerdict::Failed);
+        assert_eq!(
+            transfers_recorded(&finished),
+            vec![(
+                "line".to_owned(),
+                "cold".to_owned(),
+                TransferVerdict::Failed
+            )]
+        );
+        // Not a flow error: it ended by the bot's own deadline at the block, as a transfer nobody answered does.
+        let record = finished.records.first().expect("recorded");
+        assert!(
+            record.trace.iter().any(|entry| matches!(
+                &entry.step,
+                siphon_pbx_flow::executor::Step::Left { port, reason }
+                    if port.as_str() == port::UNAVAILABLE && reason.contains("reached its")
+            )),
+            "{:#?}",
+            record.trace
+        );
+        assert!(
+            !record.trace.iter().any(|entry| matches!(
+                &entry.step,
+                siphon_pbx_flow::executor::Step::Note { text } if text.contains("could not be put in")
+            )),
+            "{:#?}",
+            record.trace
+        );
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    /// A warm or REFER request to a queue is refused `mode_not_allowed` and nothing is placed, where the same
+    /// request cold is taken: the refusal is about the mode.
+    #[tokio::test(start_paused = true)]
+    async fn a_warm_or_refer_transfer_to_a_queue_is_refused_by_its_mode() {
+        for mode in [TransferMode::Warm, TransferMode::Refer] {
+            let (reply, answer) = TransferReply::new();
+            let finished = run_call(
+                Lookup::Live(queue_transfer_flow(true)),
+                handover(Some(NUMBER)),
+                Plan {
+                    voice_bots: vec![(BOT_ID, BOT)],
+                    after_bot: vec![CallInput::VoiceReported {
+                        report: VoiceReport::Transfer(TransferRequest {
+                            to: named("line"),
+                            mode,
+                            summary: String::new(),
+                            connect: None,
+                            reply,
+                        }),
+                    }],
+                    transfer_settings: destinations_with_a_queue(),
+                    ..Plan::default()
+                },
+                FakeHistory::default(),
+            )
+            .await;
+            assert_eq!(
+                refused_with(answer.await.expect("answered")),
+                "mode_not_allowed",
+                "{mode:?}"
+            );
+            assert!(finished.dials.is_empty(), "{:?}", finished.dials);
+        }
     }
 
     #[tokio::test(start_paused = true)]

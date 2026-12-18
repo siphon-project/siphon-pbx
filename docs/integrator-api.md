@@ -385,7 +385,7 @@ not read a close code as meaning anything. The caller's own bot session is **not
 **The outcome is only ever the answer to the transfer request.** That request stays open, held for at most 210
 seconds, which is longer than a warm transfer can last (it rings for at most 120 seconds and then consults for
 at most 60). The answer is `200 {outcome, reason?}` with `outcome` one of `completed`, `declined`, `no_answer`,
-`busy`, `refused` or `failed`. Keep the request open across the hold, and do not end your side of the session
+`busy`, `refused` or `failed` (a transfer to a queue is answered `queued` at once, below). Keep the request open across the hold, and do not end your side of the session
 because the socket closed.
 
 **When the consult does not go through** (declined, busy, no answer, the destination hanging up, the consult
@@ -425,6 +425,36 @@ detached it), the PBX notes that the bot went away and lets the transfer finish.
 call is still put through. One that does not has nobody to give the caller back to, so no new socket is
 opened, the request is still answered with the verdict, and the call leaves the voice block by its
 `unavailable` exit. So do not close the caller's socket yourself during a warm transfer.
+
+### Transferring a caller into a queue
+
+A destination whose target is a queue puts the caller in that queue's line. It is reached **cold only**: a
+destination that targets a queue and lists `warm` or `refer` is refused `422` when it is written, and a transfer
+request for one of those modes to a queue is `403 {reason: "mode_not_allowed"}` with nothing placed.
+
+`POST /voice/sessions/{token}/transfer` with `{"destination": "<queue destination>", "mode": "cold"}` is
+answered `200 {"outcome": "queued"}` **as soon as the caller is in the queue**. The caller's socket **ends** at
+that moment (the same way as at the start of a warm consult: do not wait for a stop message, and treat any end
+of the socket as the one event). A queue that cannot take the caller is refused at once, before anything moves:
+`403 {reason: "queue_closed"}` when nobody staffs it and it does not let callers join an empty line,
+`queue_not_found` when it was deleted since the destination was written. The caller stays with the bot.
+
+The session stays valid while the caller waits, up to the queue's own maximum wait. A second transfer request in
+that time is refused `403 {reason: "transfer_under_way"}`, and a report (`choose`, `finish`) is noted and
+ignored. What comes of the wait is not another answer to the request, which has been answered:
+
+- **An agent answers.** The caller is bridged to the agent and the session ends as after a `completed` transfer:
+  the token keeps only the recording-stop route.
+- **The wait runs out,** or the queue fails the caller over (nobody left to answer), and the call leaves the voice
+  block by its **`queue_failover`** exit, which the flow draws to whatever should happen to a caller no agent took.
+  `queue_failover` is optional: a flow that does not draw it takes `unavailable` instead, so no published flow
+  needs changing and no caller is left with nothing driving the call. The bot's session ends.
+- **The caller hangs up while waiting.** The call ends, the caller leaves the queue and the session closes.
+
+**Why a queued transfer answers at once when a warm one is held.** A warm transfer's verdict is at most three
+minutes away, so its request is held open for up to 210 seconds and the answer is the verdict. A queue's wait runs
+up to 7200 seconds, which no proxy or client holds a request open for, so the request is answered `queued` when
+the caller is placed and the end of the wait is the call's business, not the request's.
 
 ### Reading the state of a bot's destinations
 
@@ -466,8 +496,8 @@ registration address, number or caller** is in it.
   it are not counted: what is listed is what is known, and a count may be short. A bot may say less about it.
   `false` when every live node answered, and always on a deployment of one node.
 
-A destination that is a queue is listed even though a bot cannot yet transfer into one (a transfer to it is
-refused `queue_not_yet_supported`), so a bot can offer a callback instead of sending the caller in blind.
+A destination that is a queue is listed, with its callers waiting and agents available, so a bot can offer a
+callback instead of sending the caller in blind; a transfer into it is [answered `queued`](#transferring-a-caller-into-a-queue).
 
 ## Prompts
 
