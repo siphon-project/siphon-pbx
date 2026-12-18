@@ -7833,14 +7833,7 @@ impl Calling<'_> {
                 caller_id,
             } => {
                 let leg = self
-                    .first_consult_leg_through(
-                        trunks,
-                        number,
-                        caller_id,
-                        services,
-                        tenant,
-                        domain,
-                    )
+                    .first_consult_leg_through(trunks, number, caller_id, services, tenant, domain)
                     .await;
                 let Some(leg) = leg else {
                     return Err("no trunk the outbound flow names can be reached".to_owned());

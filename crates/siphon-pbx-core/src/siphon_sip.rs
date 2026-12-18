@@ -6703,7 +6703,9 @@ mod tests {
             profile_names(&with).len(),
             profile_names(&without).len() + 9
         );
-        assert_eq!(profile_names(&both).len(), profile_names(&with).len() + 5);
+        // Nine with Teams: the five it always added, and the anchor and the three bots a placed call or a
+        // consult rings a Teams user on.
+        assert_eq!(profile_names(&both).len(), profile_names(&with).len() + 9);
     }
 
     #[test]
@@ -7245,7 +7247,10 @@ mod tests {
             .chain(BotMedia::ALL.into_iter().map(teams_voice_bot_profile_name))
         {
             assert!(without["media"]["profiles"].get(name).is_none(), "{name}");
-            assert!(rendered_profile_names(true).contains(&name), "{name}");
+            assert!(
+                rendered_profile_names(true, false, false).contains(&name),
+                "{name}"
+            );
         }
     }
 

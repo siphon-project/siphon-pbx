@@ -2179,6 +2179,7 @@ async fn a_teams_bound_extension_is_rung_through_microsoft_first_and_the_number_
 #[test]
 fn an_early_offer_placement_asks_the_engine_to_offer_and_every_other_goes_out_offerless() {
     let placement = |early_offer: bool| Placement {
+        credentials: None,
         channel: "pbx-originate-1".to_owned(),
         target: Target::Uri("sip:+15550101@sip.pstnhub.microsoft.com;user=phone".to_owned()),
         profile: TEAMS_ANCHOR_PROFILE,
@@ -2191,6 +2192,7 @@ fn an_early_offer_placement_asks_the_engine_to_offer_and_every_other_goes_out_of
         headers: Vec::new(),
         timeout_secs: 30,
         contact_host: None,
+        whatsapp: false,
         early_offer,
     };
     let offer_of = |placement: &Placement| match originate_media(placement) {
@@ -3998,6 +4000,7 @@ fn an_originate_to_a_carrier_carries_its_trunks_account_and_one_to_a_phone_carri
         timeout_secs: 30,
         contact_host: None,
         whatsapp: false,
+        early_offer: false,
     };
     let account = siphon_pbx_core::trunks::DigestAccount {
         username: "account".to_owned(),
@@ -4140,6 +4143,7 @@ fn an_originate_to_whatsapp_is_barred_credentialed_and_offered_early_and_a_carri
         timeout_secs: 30,
         contact_host: None,
         whatsapp,
+        early_offer: false,
     };
     let to_meta = placement(true);
     let options = super::originate_options(&to_meta);
