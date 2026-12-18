@@ -180,14 +180,23 @@ own_flow_numbers() {
     ((.ranges // [])[] | {from: .from, to: .to})' <<<"$1")
 }
 
+# The second argument names the one warning a flow is published with on purpose (none by default): the
+# outbound flow is published before its business number has a password, so step h can show the refusal
+# first, and the validator is right to warn about exactly that. Any other issue still fails the run.
 publish_flow() {
-  local document="$1" name id validation
+  local document="$1" expected_warning="${2:-}" name id validation
   name="$(jq -r .name <<<"$document")"
   own_flow_numbers "$document"
   id="$(api_call POST /flows "$(jq -cn --arg name "$name" '{name: $name}')" | jq -r .id)"
   validation="$(api_call PUT "/flows/$id/draft" \
     "$(jq -cn --argjson flow "$document" '{revision: 1, flow: $flow}')" | jq -c .validation)"
-  jq -e '.issues == []' <<<"$validation" >/dev/null || fail "the flow \"$name\" does not validate: $validation"
+  if [ -z "$expected_warning" ]; then
+    jq -e '.issues == []' <<<"$validation" >/dev/null || fail "the flow \"$name\" does not validate: $validation"
+  else
+    jq -e --arg code "$expected_warning" '(.issues | length) == 1 and .issues[0].severity == "warning"
+      and .issues[0].code == $code' <<<"$validation" >/dev/null ||
+      fail "the flow \"$name\" was expected to carry only the warning $expected_warning: $validation"
+  fi
   api_call POST "/flows/$id/publish" '{"revision": 2}' |
     jq -e '.result == "published"' >/dev/null || fail "the flow \"$name\" was not published"
   printf '%s' "$id"
@@ -582,7 +591,7 @@ outbound_flow="$(publish_flow "$(jq -cn --arg business "$outbound_number" '{
     {from: "meta", port: "busy", to: "bye"},
     {from: "meta", port: "rejected", to: "bye"},
     {from: "meta", port: "no_route", to: "bye"}
-  ]}')")"
+  ]}')" whats_app_number_cannot_call)"
 api_call PUT /organisation/outbound-flow "$(jq -cn --arg flow "$outbound_flow" '{flow_id: $flow}')" >/dev/null ||
   fail "the outbound flow was not set"
 api_call PUT "/whatsapp/numbers/$(uri_encoded "$outbound_number")" | jq -e --arg number "$outbound_number" \
