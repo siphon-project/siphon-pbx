@@ -2101,6 +2101,10 @@ api_call GET /trunks | jq -e --arg id "$w_trunk" '.[] | select(.id == $id) | .ou
 
 # The caller's own trunk: a gateway at the caller's address and port, digest credential, which neither registers
 # nor sends anything: it is how siphon-sip knows whose challenge it is answering.
+# Taken BEFORE the trunk is written: siphon-pbx asks every node's siphon-sip to re-read the gateways the moment a
+# trunk is saved, so the refresh this waits for can be logged before the write's answer is back, and a mark taken
+# after it would then wait for the next periodic refresh instead, which can be longer away than the wait.
+w_caller_trunk_written="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
 api_call POST /trunks "$(jq -cn --arg host "$w_caller_address" --argjson port "$w_caller_sip_port" '{
   name: "Carrier C", direction: "both", host: $host, port: $port, transport: "udp", authentication: "digest",
   username: "trunk-c", password: "the secret of trunk c", realm: "carrier.example", registers: false,
@@ -2109,11 +2113,11 @@ api_call POST /trunks "$(jq -cn --arg host "$w_caller_address" --argjson port "$
 # was written through the first node, and the second node's siphon-sip loads gateways at its own next refresh
 # (up to ~10 s later); a call placed before then has its challenge refused ("the peer is no gateway with
 # credentials"), the bridge fails and the caller is left with nothing: a race of this harness, not the case.
-# So wait for a gateway refresh the second node logged after the trunk was written.
-w_caller_trunk_written="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
+# So wait for a gateway refresh the second node logged after the trunk was written that added a gateway (a
+# periodic one between the mark and the write adds nothing).
 w_gateway_loaded=""
 for _ in $(seq 60); do
-  w_gateway_loaded="$(sip_log second | sed -n 's/.*\([0-9]\{4\}-[0-9-]*T[0-9:.]*Z\).*admin: gateway source refreshed.*/\1/p' |
+  w_gateway_loaded="$(sip_log second | sed -n 's/.*\([0-9]\{4\}-[0-9-]*T[0-9:.]*Z\).*admin: gateway source refreshed added=[1-9].*/\1/p' |
     awk -v after="$w_caller_trunk_written" '$1 > after' | tail -n 1)"
   [ -n "$w_gateway_loaded" ] && break
   sleep 0.5
@@ -2441,13 +2445,14 @@ w2_carrier="$(sipp_detached -sf /scenarios/carrier_consult_hung_up_uas.xml -i "$
   -mi "$carrier_address" -mp "$w_carrier_media_port" -aa -m 100000 -timeout 3000s \
   -trace_msg -message_file "$w2_carrier_messages")"
 # The caller's trunk: a gateway the caller is identified by, with no digest credential.
+# Taken before the write, for the reason W1 gives.
+w2_caller_trunk_written="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
 api_call POST /trunks "$(jq -cn --arg host "$w2_caller_address" --argjson port "$w2_caller_sip_port" '{
   name: "Carrier D", direction: "inbound", host: $host, port: $port, transport: "udp", authentication: "ip",
   source_networks: [($host + "/32")]}')" | jq -e .id >/dev/null || fail "W2's caller trunk was not created"
-w2_caller_trunk_written="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
 w2_gateway_loaded=""
 for _ in $(seq 60); do
-  w2_gateway_loaded="$(sip_log second | sed -n 's/.*\([0-9]\{4\}-[0-9-]*T[0-9:.]*Z\).*admin: gateway source refreshed.*/\1/p' |
+  w2_gateway_loaded="$(sip_log second | sed -n 's/.*\([0-9]\{4\}-[0-9-]*T[0-9:.]*Z\).*admin: gateway source refreshed added=[1-9].*/\1/p' |
     awk -v after="$w2_caller_trunk_written" '$1 > after' | tail -n 1)"
   [ -n "$w2_gateway_loaded" ] && break
   sleep 0.5
