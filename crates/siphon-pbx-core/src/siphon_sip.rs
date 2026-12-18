@@ -370,6 +370,69 @@ pub const WHATSAPP_TO_BROWSER_PROFILE: &str = "whatsapp_to_browser";
 /// **Never a carrier**: a call from WhatsApp is not bridged to an outside line (`outbound_leg` refuses it),
 /// so there is no WhatsApp profile for a carrier, plain or SRTP.
 pub const WHATSAPP_TO_TRUNK_PROFILE: &str = "whatsapp_to_trunk";
+
+/// The profiles of a leg that **faces another siphon-pbx node's engine**, which is a leg whose peer is
+/// known: a node of the cluster that signals the address its media really leaves, with no NAT between the
+/// two engines. siphon-rtp 1.7.0's `asymmetric` flag (rtpengine's) is what such a leg takes: it never learns
+/// a source from media, sends to the signalled address only, and a re-offer moves that address at once.
+/// Without it the hop leg latched onto the endpoint it first heard from and refused the audio of the one a
+/// re-offer replaced it with ("latch refused", siphon-sip #1026).
+///
+/// **Two families, one per side of the hop**, because the same profile cannot flag both and a flag is
+/// per leg (the private `MediaProfile` has the mapping of halves to legs):
+///
+/// - `*_to_node`: the call is dialled **to** another node (a phone held there, or the trunk it owns). The
+///   dialled leg is the hop, so the flag is on the `answer` half. One per profile [`TO_NODE_TWINS`] names.
+/// - `*_from_node`: another node's call is **received** and dialled on from here. The caller's leg is the
+///   hop, so the flag is on the `offer` half, with `symmetric` and the source hint taken off that half
+///   (they are for a phone behind NAT, and the two flags contradict). One per profile
+///   [`FROM_NODE_TWINS`] names.
+///
+/// Every twin is its original with those edits and nothing else, so the media a call gets is unchanged.
+/// **Rendered only for a node of a cluster** ([`Telephony::cluster_hop_profiles`], which follows the node
+/// having a cluster address): a single node renders the profiles it always had, so an upgrade changes
+/// nothing in its file and does not restart siphon-sip, which would drop the registrations it holds. A
+/// node joining a cluster gets a cluster address, and so a re-rendered file, in the same step.
+/// **Never XDP on these legs**: the kernel program has no deny-all source kind for a leg with no address
+/// yet, so XDP stays off (it is not enabled).
+pub const TRUNK_TO_NODE_PROFILE: &str = "trunk_to_node";
+/// [`PHONE_TO_TRUNK_PROFILE`] dialled to another node. See [`TRUNK_TO_NODE_PROFILE`].
+pub const PHONE_TO_TRUNK_TO_NODE_PROFILE: &str = "phone_to_trunk_to_node";
+/// [`BROWSER_TO_TRUNK_PROFILE`] dialled to another node. See [`TRUNK_TO_NODE_PROFILE`].
+pub const BROWSER_TO_TRUNK_TO_NODE_PROFILE: &str = "browser_to_trunk_to_node";
+/// [`WHATSAPP_TO_TRUNK_PROFILE`] dialled to another node. Rendered only with WhatsApp.
+pub const WHATSAPP_TO_TRUNK_TO_NODE_PROFILE: &str = "whatsapp_to_trunk_to_node";
+/// [`TEAMS_TO_TRUNK_PROFILE`] dialled to another node. Rendered only with Teams.
+pub const TEAMS_TO_TRUNK_TO_NODE_PROFILE: &str = "teams_to_trunk_to_node";
+/// [`PHONE_PROFILE`] for a call another node placed, ringing a phone registered here.
+pub const PHONE_FROM_NODE_PROFILE: &str = "phone_from_node";
+/// [`TO_BROWSER_PROFILE`] for a call another node placed, ringing a browser registered here.
+pub const TO_BROWSER_FROM_NODE_PROFILE: &str = "to_browser_from_node";
+/// [`TRUNK_PROFILE`] for a call another node placed out through a trunk this node owns.
+pub const TRUNK_FROM_NODE_PROFILE: &str = "trunk_from_node";
+/// [`TRUNK_SRTP_PROFILE`] for a call another node placed out through a trunk this node owns.
+pub const TRUNK_SRTP_FROM_NODE_PROFILE: &str = "trunk_srtp_from_node";
+
+/// Each profile a call is dialled to another node with, and the twin that flags the hop leg. The renderer
+/// builds the twins from this table and the control plane's choice of profile is checked against it.
+pub const TO_NODE_TWINS: [(&str, &str); 5] = [
+    (TRUNK_PROFILE, TRUNK_TO_NODE_PROFILE),
+    (PHONE_TO_TRUNK_PROFILE, PHONE_TO_TRUNK_TO_NODE_PROFILE),
+    (BROWSER_TO_TRUNK_PROFILE, BROWSER_TO_TRUNK_TO_NODE_PROFILE),
+    (WHATSAPP_TO_TRUNK_PROFILE, WHATSAPP_TO_TRUNK_TO_NODE_PROFILE),
+    (TEAMS_TO_TRUNK_PROFILE, TEAMS_TO_TRUNK_TO_NODE_PROFILE),
+];
+
+/// Each profile another node's call is dialled on with from here, and the twin that flags the hop leg.
+pub const FROM_NODE_TWINS: [(&str, &str); 4] = [
+    (PHONE_PROFILE, PHONE_FROM_NODE_PROFILE),
+    (TO_BROWSER_PROFILE, TO_BROWSER_FROM_NODE_PROFILE),
+    (TRUNK_PROFILE, TRUNK_FROM_NODE_PROFILE),
+    (TRUNK_SRTP_PROFILE, TRUNK_SRTP_FROM_NODE_PROFILE),
+];
+
+/// siphon-rtp 1.7.0's flag for a leg that never learns a source from media.
+const HOP_GATE: &str = "asymmetric";
 /// A call from WhatsApp to a Microsoft Teams user, rendered only when the deployment is both a Teams SBC and
 /// takes WhatsApp calls. See [`TEAMS_PROFILE`].
 pub const WHATSAPP_TO_TEAMS_PROFILE: &str = "whatsapp_to_teams";
@@ -628,6 +691,11 @@ pub struct Telephony {
     /// `cluster_hop`). An address and a port. `None` renders exactly the file a single node always had,
     /// which is also what a node whose SIP binds every interface renders, since 5060 already covers it.
     pub cluster_listen: Option<String>,
+    /// Whether this node is one of several: it has a cluster address the other nodes reach it at. When it is,
+    /// the profiles a hop between nodes is dialled with are rendered ([`TRUNK_TO_NODE_PROFILE`]); when it is
+    /// not, no such profile is, and the file is exactly the one a single node always had. Separate from
+    /// `cluster_listen`, which is `None` for a node whose SIP binds every interface and is still in a cluster.
+    pub cluster_hop_profiles: bool,
     /// Where siphon-sip keeps its registrar when not in its own memory: a Redis or Valkey the deployment
     /// runs outside the node, so a restarted or replaced node comes back with the bindings it held. `None`
     /// renders exactly the file a node with an in-memory registrar always had. See [`RegistrarStore`].
@@ -2162,7 +2230,7 @@ struct Engine<'a> {
 /// single-leg call's ingress gate as `SourceFilter::Exact` unconditionally (0.9.x,
 /// `crates/siphon-rtp-engine/src/engine/promote.rs`), so `symmetric` is not consulted there. The source
 /// hint is the only thing that moves that gate, which is why it is the only thing set.
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 struct MediaProfile {
     offer: NgFlags,
     answer: NgFlags,
@@ -2171,7 +2239,7 @@ struct MediaProfile {
 /// The subset of siphon-sip's NG flags the anchor profile sets. Every other flag keeps siphon-sip's
 /// default, so `transport_protocol` is deliberately left unset: the leg mirrors whatever the phone
 /// offered, and an SDES-SRTP phone keeps SRTP instead of being downgraded to plaintext RTP.
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 struct NgFlags {
     /// `auto` makes the half WebRTC toward a contact that registered over WebSocket and leaves it as
     /// written toward every other, which is how one ring reaches a browser and a desk phone of the same
@@ -2247,7 +2315,7 @@ fn is_false(value: &bool) -> bool {
 /// siphon-sip's per-half `codec` block, the subset a browser leg uses. Both lists are read by siphon-rtp as
 /// rtpengine's `codec-offer-X` (a whitelist that also sets the order, telephone-event kept) and
 /// `codec-transcode-X` (add X to the offer, transcoding when the far side selects it).
-#[derive(Serialize, PartialEq, Eq)]
+#[derive(Serialize, PartialEq, Eq, Clone)]
 struct CodecFlags {
     /// The only codecs the SDP this half shapes carries, in preference order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -2447,6 +2515,26 @@ fn voice_bot_media_profile(media: BotMedia, caller_source_hint: bool) -> MediaPr
             answer: flags(caller_source_hint),
         },
     }
+}
+
+/// `profile` for a dial **to** another node: its `answer` half, whose flags the engine reads against the
+/// dialled party's leg, carries `asymmetric`, so the hop leg never latches. Nothing else changes. See
+/// [`TRUNK_TO_NODE_PROFILE`].
+fn toward_node(mut profile: MediaProfile) -> MediaProfile {
+    profile.answer.flags.push(HOP_GATE);
+    profile
+}
+
+/// `profile` for a call **received from** another node: its `offer` half, whose flags the engine reads
+/// against the caller's leg, carries `asymmetric`. `symmetric` and the source hint come off that half: they
+/// describe a phone behind NAT, the hop is not one, and `symmetric` with `asymmetric` is refused by the
+/// engine. The `answer` half is untouched, so the party dialled on keeps the gate it had. See
+/// [`TRUNK_TO_NODE_PROFILE`].
+fn from_node(mut profile: MediaProfile) -> MediaProfile {
+    profile.offer.flags.retain(|flag| *flag != PHONE_GATE);
+    profile.offer.flags.push(HOP_GATE);
+    profile.offer.received_from = false;
+    profile
 }
 
 /// `profile` with its `offer` half, the one that faces each contact an address-of-record is rung at,
@@ -2994,7 +3082,11 @@ fn cdr_block(settings: &CdrSettings) -> Result<Cdr<'_>, RenderError> {
 /// with, `whatsapp` the ones a WhatsApp caller is answered and rung with, and both together the one that
 /// rings a Teams user from a WhatsApp caller. A function of its own so the names the control plane answers with can be checked against the
 /// names rendered by walking this, not a second list.
-fn media_profiles(teams: bool, whatsapp: bool) -> BTreeMap<&'static str, MediaProfile> {
+fn media_profiles(
+    teams: bool,
+    whatsapp: bool,
+    cluster: bool,
+) -> BTreeMap<&'static str, MediaProfile> {
     let mut profiles = BTreeMap::from([
         (ANCHOR_PROFILE, anchor_profile(false)),
         // The same anchor for a caller that is one of our own phones: it takes the hint, because
@@ -3142,13 +3234,30 @@ fn media_profiles(teams: bool, whatsapp: bool) -> BTreeMap<&'static str, MediaPr
             );
         }
     }
+    // The twins of the profiles a hop between nodes is dialled with, last, so each is its original as that
+    // was just built, Teams and WhatsApp ones included (see `TRUNK_TO_NODE_PROFILE`). Only for a node of a
+    // cluster: a single node renders the file it always had, so an upgrade does not restart it for them.
+    if cluster {
+        for (original, twin) in TO_NODE_TWINS {
+            if let Some(profile) = profiles.get(original).cloned() {
+                profiles.insert(twin, toward_node(profile));
+            }
+        }
+        for (original, twin) in FROM_NODE_TWINS {
+            if let Some(profile) = profiles.get(original).cloned() {
+                profiles.insert(twin, from_node(profile));
+            }
+        }
+    }
     profiles
 }
 
 /// The names of the profiles the private `media_profiles` renders: what siphon-sip is started with, and so the only
 /// names a `profile` argument may carry.
-pub fn rendered_profile_names(teams: bool, whatsapp: bool) -> Vec<&'static str> {
-    media_profiles(teams, whatsapp).into_keys().collect()
+pub fn rendered_profile_names(teams: bool, whatsapp: bool, cluster: bool) -> Vec<&'static str> {
+    media_profiles(teams, whatsapp, cluster)
+        .into_keys()
+        .collect()
 }
 
 /// The `gateway:` block: the http source for the carriers a call may be placed out through, when there is a
@@ -3434,7 +3543,11 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
         tls.client_private_key = Some(&teams.private_key);
         tls.server_ca = teams.server_ca.as_deref();
     }
-    let profiles = media_profiles(telephony.teams.is_some(), telephony.whatsapp.is_some());
+    let profiles = media_profiles(
+        telephony.teams.is_some(),
+        telephony.whatsapp.is_some(),
+        telephony.cluster_hop_profiles,
+    );
     let registrant = telephony.registrant_url.as_ref().map(|url| Registrant {
         backend: "http",
         http: RegistrantSource {
@@ -3673,6 +3786,7 @@ mod tests {
             teams: None,
             whatsapp: None,
             cluster_listen: None,
+            cluster_hop_profiles: false,
             registrar_store: None,
             recordings_dir: "/recordings".to_owned(),
             log_format: crate::logging::LogFormat::Pretty,
@@ -6092,6 +6206,224 @@ mod tests {
             .keys()
             .map(String::as_str)
             .collect()
+    }
+
+    /// A node of a cluster that is also a Teams SBC and takes WhatsApp calls, so every twin is rendered.
+    fn telephony_in_a_cluster_with_every_feature() -> Telephony {
+        Telephony {
+            cluster_hop_profiles: true,
+            teams: telephony_as_teams_sbc().teams,
+            whatsapp: telephony_with_whatsapp().whatsapp,
+            ..telephony()
+        }
+    }
+
+    fn rendered_in_a_cluster_with_every_feature() -> Value {
+        let text = render(&telephony_in_a_cluster_with_every_feature())
+            .unwrap_or_else(|error| panic!("render: {error}"));
+        yaml_value(&text)
+    }
+
+    fn every_twin() -> Vec<&'static str> {
+        TO_NODE_TWINS
+            .iter()
+            .chain(FROM_NODE_TWINS.iter())
+            .map(|(_, twin)| *twin)
+            .collect()
+    }
+
+    fn flags_of<'a>(profiles: &'a Value, name: &str, half: &str) -> Vec<&'a str> {
+        profiles[name][half]["flags"]
+            .as_array()
+            .map(|flags| flags.iter().map(text).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_single_node_renders_no_hop_twin_and_no_profile_flags_a_leg_asymmetric() {
+        let config = rendered();
+        let profiles = &config["media"]["profiles"];
+        for twin in every_twin() {
+            assert!(
+                profiles[twin].is_null(),
+                "{twin} is rendered on a single node"
+            );
+        }
+        for name in profile_names(&config) {
+            for half in ["offer", "answer"] {
+                assert!(
+                    !flags_of(profiles, name, half).contains(&"asymmetric"),
+                    "{name} {half}"
+                );
+            }
+        }
+        // The positive control: the same settings in a cluster do render them, so the absence above is the
+        // gate and not a twin that was never written.
+        let clustered = yaml_value(
+            &render(&Telephony {
+                cluster_hop_profiles: true,
+                ..telephony()
+            })
+            .expect("renders"),
+        );
+        assert!(!clustered["media"]["profiles"][TRUNK_TO_NODE_PROFILE].is_null());
+        assert!(!clustered["media"]["profiles"][TRUNK_FROM_NODE_PROFILE].is_null());
+    }
+
+    #[test]
+    fn a_cluster_renders_the_single_nodes_profiles_unchanged_beside_its_twins() {
+        let single = rendered_with_everything_but_a_cluster();
+        let clustered = rendered_in_a_cluster_with_every_feature();
+        let twins = every_twin();
+        let mut compared = 0;
+        for name in profile_names(&single) {
+            assert_eq!(
+                single["media"]["profiles"][name], clustered["media"]["profiles"][name],
+                "{name} changes in a cluster"
+            );
+            compared += 1;
+        }
+        assert!(compared > 30, "{compared} profiles compared");
+        let mut names: Vec<&str> = profile_names(&clustered);
+        names.retain(|name| !twins.contains(name));
+        assert_eq!(
+            names,
+            profile_names(&single),
+            "a cluster adds the twins and nothing else"
+        );
+        // What those unchanged profiles are, so equality is not two copies of the same mistake: the phone's
+        // own legs keep `symmetric`, a phone calling out keeps its source hint, none flags asymmetric.
+        let profiles = &clustered["media"]["profiles"];
+        for half in ["offer", "answer"] {
+            assert_eq!(flags_of(profiles, PHONE_PROFILE, half), vec!["symmetric"]);
+        }
+        assert_eq!(
+            profiles[PHONE_TO_TRUNK_PROFILE]["offer"]["received_from"].as_bool(),
+            Some(true)
+        );
+        for name in profile_names(&clustered) {
+            if twins.contains(&name) {
+                continue;
+            }
+            for half in ["offer", "answer"] {
+                assert!(
+                    !flags_of(profiles, name, half).contains(&"asymmetric"),
+                    "{name} {half} faces a phone, a carrier or a browser and must keep latching"
+                );
+            }
+        }
+    }
+
+    fn rendered_with_everything_but_a_cluster() -> Value {
+        let text = render(&Telephony {
+            cluster_hop_profiles: false,
+            ..telephony_in_a_cluster_with_every_feature()
+        })
+        .unwrap_or_else(|error| panic!("render: {error}"));
+        yaml_value(&text)
+    }
+
+    #[test]
+    fn every_profile_dialled_to_another_node_flags_the_dialled_leg_asymmetric_and_is_otherwise_its_original()
+     {
+        let config = rendered_in_a_cluster_with_every_feature();
+        let profiles = &config["media"]["profiles"];
+        assert_eq!(TO_NODE_TWINS.len(), 5);
+        for (original, twin) in TO_NODE_TWINS {
+            assert!(!profiles[original].is_null(), "{original} is not rendered");
+            // The `answer` half's flags are read against the dialled party's leg, which is the hop.
+            assert_eq!(
+                flags_of(profiles, twin, "answer"),
+                vec!["asymmetric"],
+                "{twin}"
+            );
+            assert!(
+                !flags_of(profiles, twin, "offer").contains(&"asymmetric"),
+                "{twin}: the caller's leg faces a phone, a carrier or a browser and keeps latching"
+            );
+            for half in ["offer", "answer"] {
+                assert!(
+                    !flags_of(profiles, twin, half).contains(&"symmetric"),
+                    "{twin} {half}: symmetric and asymmetric contradict on a flagged leg"
+                );
+            }
+            // Equal to the original but for that one flag.
+            let mut expected = profiles[original].clone();
+            expected["answer"]["flags"] = serde_json::json!(["asymmetric"]);
+            assert_eq!(
+                profiles[twin], expected,
+                "{twin} differs from {original} beyond the flag"
+            );
+            // And the original has no such flag.
+            assert!(
+                flags_of(profiles, original, "answer").is_empty(),
+                "{original}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_profile_a_node_dials_on_with_flags_the_calling_nodes_leg_asymmetric_and_not_the_party_dialled()
+     {
+        let config = rendered_in_a_cluster_with_every_feature();
+        let profiles = &config["media"]["profiles"];
+        assert_eq!(FROM_NODE_TWINS.len(), 4);
+        for (original, twin) in FROM_NODE_TWINS {
+            assert!(!profiles[original].is_null(), "{original} is not rendered");
+            // The `offer` half's flags are read against the caller's leg, which is the hop.
+            assert_eq!(
+                flags_of(profiles, twin, "offer"),
+                vec!["asymmetric"],
+                "{twin}"
+            );
+            assert!(
+                profiles[twin]["offer"]["received_from"].is_null(),
+                "{twin}: the hop is no phone behind NAT, so it takes no source hint"
+            );
+            // The party dialled on keeps exactly the gate it had.
+            assert_eq!(
+                profiles[twin]["answer"], profiles[original]["answer"],
+                "{twin}"
+            );
+            assert!(
+                !flags_of(profiles, twin, "answer").contains(&"asymmetric"),
+                "{twin}: the dialled party's leg keeps latching"
+            );
+            // The rest of the offer half, the media the hop is offered, is the original's.
+            let mut expected = profiles[original]["offer"].clone();
+            expected["flags"] = serde_json::json!(["asymmetric"]);
+            expected
+                .as_object_mut()
+                .expect("a mapping")
+                .remove("received_from");
+            assert_eq!(profiles[twin]["offer"], expected, "{twin}");
+        }
+        // The phone's profile is the one that matters most: its `symmetric` stays on the half that gates the
+        // phone, and is gone from the half that is the hop.
+        assert_eq!(
+            flags_of(profiles, PHONE_PROFILE, "offer"),
+            vec!["symmetric"]
+        );
+        assert_eq!(
+            flags_of(profiles, PHONE_FROM_NODE_PROFILE, "answer"),
+            vec!["symmetric"]
+        );
+    }
+
+    #[test]
+    fn the_names_the_control_plane_may_answer_with_include_the_twins_only_in_a_cluster() {
+        let single = rendered_profile_names(true, true, false);
+        let clustered = rendered_profile_names(true, true, true);
+        for twin in every_twin() {
+            assert!(clustered.contains(&twin), "{twin}");
+            assert!(!single.contains(&twin), "{twin}");
+        }
+        assert_eq!(clustered.len(), single.len() + 9);
+        // Without Teams and WhatsApp, their twins are not rendered either.
+        let plain = rendered_profile_names(false, false, true);
+        assert!(!plain.contains(&TEAMS_TO_TRUNK_TO_NODE_PROFILE));
+        assert!(!plain.contains(&WHATSAPP_TO_TRUNK_TO_NODE_PROFILE));
+        assert!(plain.contains(&TRUNK_TO_NODE_PROFILE));
     }
 
     #[test]

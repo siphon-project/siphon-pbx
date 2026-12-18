@@ -22,8 +22,21 @@ All notable changes to siphon-pbx are documented here. The format follows
   operator mirror) is in, and the Extensions page has a Devices section: add a device with a name and an expiry
   (the password is shown once), see which are registered, and revoke one. The telephony e2e proves it on the wire.
 
+### Fixed
+
+- **The hop leg between two nodes no longer latches onto an old media endpoint.** A call that crosses nodes (a phone
+  registered on the other node, a trunk it owns) keeps its hop leg's source gate on the signalled address and never
+  learns one from media, so a re-offer moves the destination at once instead of leaving the leg refusing the new
+  port ("latch refused"). The profiles for that leg are rendered as `*_to_node` and `*_from_node` twins, only on a
+  node that has a cluster address, and carry siphon-rtp's `asymmetric` flag on the hop's half alone; phone, trunk
+  and browser legs are untouched. The two-node e2e now runs a bot's cold transfer through the owner node's trunk
+  five times.
+- **A voice bot on a WebSocket takeover hears every format its answer settled.** The takeover decoded only the first
+  answered format, so a far end that sent the second had every packet refused (siphon-rtp 1.7.0).
+
 ### Changed
 
+- **siphon-rtp 1.7.0.** Adds the `asymmetric` profile flag the hop leg uses and the takeover fix above.
 - **siphon-sip 1.25.0, control client 0.21.0.** A registration binding now records the digest username that
   registered it, and bindings can be removed per credential, which per-device credentials build on.
 

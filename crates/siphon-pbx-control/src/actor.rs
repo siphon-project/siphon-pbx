@@ -26847,6 +26847,11 @@ pub(crate) mod tests {
             )],
             "the ring leg is claimed once, for the organisation that owns the address"
         );
+        assert_eq!(
+            named.dial_callers,
+            vec![CallerOrigin::ClusterNode],
+            "the phone another node's call rings is dialled with the origin that flags the hop's leg"
+        );
         let unnamed = run_call_with(
             a_hop_for(None),
             hop_handover(),
@@ -28218,7 +28223,11 @@ pub(crate) mod tests {
             "{:?}",
             finished.verbs
         );
-        assert_eq!(finished.dial_out_callers, vec![CallerOrigin::Elsewhere]);
+        assert_eq!(
+            finished.dial_out_callers,
+            vec![CallerOrigin::ClusterNode],
+            "the call another node placed is dialled out with the origin that flags its leg"
+        );
         assert_eq!(
             finished.dial_answer_handling,
             vec![WhenAnswered::ConnectTheWaitingCaller]

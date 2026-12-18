@@ -943,6 +943,12 @@ pub enum CallerOrigin {
     WhatsApp,
     /// Anywhere else: a carrier delivering a call, or one that a flow forwards on, most of all.
     Elsewhere,
+    /// Another siphon-pbx node of the cluster, relaying a call it took to this one (a phone registered here,
+    /// or a trunk this node owns). Everything that is true of [`Self::Elsewhere`] is true of it, except that
+    /// its engine is a known peer with no NAT to guess at: its leg takes `asymmetric` (never latches), which
+    /// is what the media profile is chosen by (`siphon_pbx_core::siphon_sip::FROM_NODE_TWINS`) and nothing
+    /// else.
+    ClusterNode,
 }
 
 /// Why a leg to an outside line is refused for a WhatsApp call, as it is logged and as a refusal names it.

@@ -1401,7 +1401,7 @@ fn anchor_profile(caller: CallerOrigin) -> &'static str {
         // Meta's leg is SDES-SRTP with Opus and takes no hint; see
         // [`siphon_pbx_core::siphon_sip::WHATSAPP_PROFILE`].
         CallerOrigin::WhatsApp => WHATSAPP_PROFILE,
-        CallerOrigin::Elsewhere => ANCHOR_PROFILE,
+        CallerOrigin::Elsewhere | CallerOrigin::ClusterNode => ANCHOR_PROFILE,
     }
 }
 
@@ -1429,7 +1429,7 @@ fn bot_profile(caller: CallerOrigin, media: BotMedia) -> &'static str {
         }
         CallerOrigin::WhatsApp => whatsapp_voice_bot_profile_name(media),
         CallerOrigin::RegisteredPhone => voice_bot_profile_name(media, true),
-        CallerOrigin::Elsewhere => voice_bot_profile_name(media, false),
+        CallerOrigin::Elsewhere | CallerOrigin::ClusterNode => voice_bot_profile_name(media, false),
     }
 }
 
@@ -1720,6 +1720,10 @@ fn ring_profile(
         }
         // Meta's half is Opus over SDES and the phone's is what [`PHONE_PROFILE`] offers it.
         (false, _) if caller.is_whatsapp() => Some(WHATSAPP_TO_PHONE_PROFILE),
+        // Another node's call: its engine is the caller's leg, a known peer that never latches.
+        (false, _) if caller == CallerOrigin::ClusterNode => {
+            Some(siphon_pbx_core::siphon_sip::PHONE_FROM_NODE_PROFILE)
+        }
         (false, _) => Some(siphon_pbx_core::siphon_sip::PHONE_PROFILE),
         (true, WhenAnswered::ConnectTheWaitingCaller) => None,
         // An IMS leg signals an address its media really leaves, plain RTP: the carrier's shape.
@@ -1733,14 +1737,16 @@ fn ring_profile(
 /// on its own leg, and anyone else (a carrier, a Teams user) is answered in the transport it offered.
 fn browser_callee_profile(caller: CallerOrigin) -> &'static str {
     use siphon_pbx_core::siphon_sip::{
-        BROWSER_TO_BROWSER_PROFILE, PHONE_TO_BROWSER_PROFILE, TO_BROWSER_PROFILE,
-        WHATSAPP_TO_BROWSER_PROFILE,
+        BROWSER_TO_BROWSER_PROFILE, PHONE_TO_BROWSER_PROFILE, TO_BROWSER_FROM_NODE_PROFILE,
+        TO_BROWSER_PROFILE, WHATSAPP_TO_BROWSER_PROFILE,
     };
     match caller {
         CallerOrigin::RegisteredBrowser | CallerOrigin::WebCall => BROWSER_TO_BROWSER_PROFILE,
         CallerOrigin::WhatsApp => WHATSAPP_TO_BROWSER_PROFILE,
         CallerOrigin::RegisteredPhone => PHONE_TO_BROWSER_PROFILE,
         CallerOrigin::Elsewhere => TO_BROWSER_PROFILE,
+        // Another node's engine is a known peer: its leg never latches.
+        CallerOrigin::ClusterNode => TO_BROWSER_FROM_NODE_PROFILE,
     }
 }
 
@@ -1757,7 +1763,7 @@ fn teams_profile(caller: CallerOrigin) -> &'static str {
         CallerOrigin::RegisteredBrowser | CallerOrigin::WebCall => BROWSER_TO_TEAMS_PROFILE,
         CallerOrigin::WhatsApp => WHATSAPP_TO_TEAMS_PROFILE,
         CallerOrigin::RegisteredPhone => PHONE_TO_TEAMS_PROFILE,
-        CallerOrigin::Elsewhere => TEAMS_PROFILE,
+        CallerOrigin::Elsewhere | CallerOrigin::ClusterNode => TEAMS_PROFILE,
     }
 }
 
@@ -1855,7 +1861,7 @@ fn node_target(
         "to": leg.aor,
         "next_hop": leg.next_hop,
         "headers": header_object(&carried),
-        "profile": outbound_profile(caller, trunks::CarrierMedia::Plain, teams_caller),
+        "profile": node_profile(caller, teams_caller),
         "contact_host": leg.contact_host,
     });
     if let Some(caller) = presented {
@@ -2058,8 +2064,9 @@ fn outbound_profile(
 ) -> &'static str {
     use siphon_pbx_core::siphon_sip::{
         BROWSER_TO_TRUNK_PROFILE, BROWSER_TO_TRUNK_SRTP_PROFILE, PHONE_TO_TRUNK_PROFILE,
-        PHONE_TO_TRUNK_SRTP_PROFILE, TEAMS_PROFILE, TEAMS_TO_TRUNK_PROFILE, TRUNK_PROFILE,
-        TRUNK_SRTP_PROFILE, WHATSAPP_TO_TRUNK_PROFILE,
+        PHONE_TO_TRUNK_SRTP_PROFILE, TEAMS_PROFILE, TEAMS_TO_TRUNK_PROFILE,
+        TRUNK_FROM_NODE_PROFILE, TRUNK_PROFILE, TRUNK_SRTP_FROM_NODE_PROFILE, TRUNK_SRTP_PROFILE,
+        WHATSAPP_TO_TRUNK_PROFILE,
     };
     match (teams_caller, caller, carrier) {
         (true, _, trunks::CarrierMedia::Plain) => TEAMS_TO_TRUNK_PROFILE,
@@ -2085,6 +2092,31 @@ fn outbound_profile(
         (false, CallerOrigin::WhatsApp, _) => WHATSAPP_TO_TRUNK_PROFILE,
         (false, CallerOrigin::Elsewhere, trunks::CarrierMedia::Plain) => TRUNK_PROFILE,
         (false, CallerOrigin::Elsewhere, trunks::CarrierMedia::Srtp) => TRUNK_SRTP_PROFILE,
+        // Another node's call placed out through a trunk this node owns: its engine is the caller's leg.
+        (false, CallerOrigin::ClusterNode, trunks::CarrierMedia::Plain) => TRUNK_FROM_NODE_PROFILE,
+        (false, CallerOrigin::ClusterNode, trunks::CarrierMedia::Srtp) => {
+            TRUNK_SRTP_FROM_NODE_PROFILE
+        }
+    }
+}
+
+/// The profile a leg dialled **to another node** (a phone held there, or the trunk it owns) is offered with:
+/// [`outbound_profile`]'s plain-RTP answer for this caller, in its twin that flags the hop leg `asymmetric`
+/// (`siphon_pbx_core::siphon_sip::TO_NODE_TWINS`). The hop peer is a known node, so its leg is gated on the
+/// signalled address and never latches onto a media source, which is what a re-offer used to strand.
+fn node_profile(caller: CallerOrigin, teams_caller: bool) -> &'static str {
+    use siphon_pbx_core::siphon_sip::{
+        BROWSER_TO_TRUNK_TO_NODE_PROFILE, PHONE_TO_TRUNK_TO_NODE_PROFILE,
+        TEAMS_TO_TRUNK_TO_NODE_PROFILE, TRUNK_TO_NODE_PROFILE, WHATSAPP_TO_TRUNK_TO_NODE_PROFILE,
+    };
+    match (teams_caller, caller) {
+        (true, _) => TEAMS_TO_TRUNK_TO_NODE_PROFILE,
+        (false, CallerOrigin::RegisteredPhone) => PHONE_TO_TRUNK_TO_NODE_PROFILE,
+        (false, CallerOrigin::RegisteredBrowser | CallerOrigin::WebCall) => {
+            BROWSER_TO_TRUNK_TO_NODE_PROFILE
+        }
+        (false, CallerOrigin::WhatsApp) => WHATSAPP_TO_TRUNK_TO_NODE_PROFILE,
+        (false, CallerOrigin::Elsewhere | CallerOrigin::ClusterNode) => TRUNK_TO_NODE_PROFILE,
     }
 }
 
@@ -2184,11 +2216,7 @@ fn outbound_arguments(
             // ([`node_target`]). Its profile is its own, so a hunt that also leaves from here offers each
             // carrier what its trunk wants.
             if let Some(relay) = &leg.relay {
-                target["profile"] = serde_json::json!(outbound_profile(
-                    caller,
-                    trunks::CarrierMedia::Plain,
-                    teams_caller
-                ));
+                target["profile"] = serde_json::json!(node_profile(caller, teams_caller));
                 target["contact_host"] = serde_json::json!(relay.contact_host);
             }
             for (field, value) in [
@@ -2347,7 +2375,7 @@ mod tests {
         assert_eq!(relayed["contact_host"], "198.51.100.3");
         assert_eq!(
             relayed["profile"],
-            siphon_pbx_core::siphon_sip::PHONE_TO_TRUNK_PROFILE
+            siphon_pbx_core::siphon_sip::PHONE_TO_TRUNK_TO_NODE_PROFILE
         );
         assert_eq!(
             relayed["headers"][siphon_pbx_core::cluster_hop::HEADER],
@@ -5036,7 +5064,7 @@ mod tests {
                     "Diversion": "<sip:200@office.test>",
                     "X-Siphon-Cluster": "v1;signed",
                 },
-                "profile": siphon_pbx_core::siphon_sip::PHONE_TO_TRUNK_PROFILE,
+                "profile": siphon_pbx_core::siphon_sip::PHONE_TO_TRUNK_TO_NODE_PROFILE,
                 "contact_host": "198.51.100.2",
                 "from": "sip:201@office.test",
                 "from_display": "Alex Morgan",
@@ -5065,7 +5093,7 @@ mod tests {
             assert!(arguments["profile"].is_string(), "{when:?}: {arguments}");
             assert_eq!(
                 arguments["targets"][0]["profile"],
-                siphon_pbx_core::siphon_sip::TRUNK_PROFILE
+                siphon_pbx_core::siphon_sip::TRUNK_TO_NODE_PROFILE
             );
             let early = arguments["targets"][0].get("offer").cloned();
             match when {
@@ -5325,7 +5353,7 @@ mod tests {
         // every such call on the wire ("siphon-sip refuses a profile it was not started with"). Walked
         // from the choosing functions, not from a list written beside them.
         let rendered: std::collections::BTreeSet<&str> =
-            siphon_pbx_core::siphon_sip::rendered_profile_names(true, true)
+            siphon_pbx_core::siphon_sip::rendered_profile_names(true, true, true)
                 .into_iter()
                 .collect();
         let mut named = vec![anchor_profile(CallerOrigin::RegisteredBrowser)];
@@ -5497,7 +5525,7 @@ mod tests {
         // Walked from the choosing functions, as the browser's walk is. A WhatsApp caller and a Teams SBC
         // are both on, the only deployment where every one of them is reachable.
         let rendered: std::collections::BTreeSet<&str> =
-            siphon_pbx_core::siphon_sip::rendered_profile_names(true, true)
+            siphon_pbx_core::siphon_sip::rendered_profile_names(true, true, true)
                 .into_iter()
                 .collect();
         let whatsapp = CallerOrigin::WhatsApp;
@@ -5537,9 +5565,123 @@ mod tests {
         // And a deployment without WhatsApp renders none of what this origin names: a WhatsApp caller can
         // only exist where it is on.
         let without: std::collections::BTreeSet<&str> =
-            siphon_pbx_core::siphon_sip::rendered_profile_names(true, false)
+            siphon_pbx_core::siphon_sip::rendered_profile_names(true, false, true)
                 .into_iter()
                 .collect();
         assert!(!without.contains(siphon_pbx_core::siphon_sip::WHATSAPP_PROFILE));
+    }
+
+    /// The leg that faces another node is named the twin that flags it `asymmetric`, for every caller, and
+    /// the twin is the original's own name with the hop suffix: `TO_NODE_TWINS` is the one table both sides
+    /// read, so the chooser cannot name a profile the renderer does not write.
+    #[test]
+    fn a_leg_dialled_to_another_node_names_the_twin_of_the_profile_it_would_have_had() {
+        use siphon_pbx_core::siphon_sip::TO_NODE_TWINS;
+        for caller in [
+            CallerOrigin::RegisteredPhone,
+            CallerOrigin::RegisteredBrowser,
+            CallerOrigin::WebCall,
+            CallerOrigin::WhatsApp,
+            CallerOrigin::Elsewhere,
+            CallerOrigin::ClusterNode,
+        ] {
+            for teams_caller in [false, true] {
+                // A Teams caller is never a WhatsApp one, and a WhatsApp caller is never a Teams one.
+                if teams_caller && caller == CallerOrigin::WhatsApp {
+                    continue;
+                }
+                // Another node's call placed on from here is dialled to a node as a carrier's would be.
+                let basis = if caller == CallerOrigin::ClusterNode {
+                    CallerOrigin::Elsewhere
+                } else {
+                    caller
+                };
+                let original = outbound_profile(basis, trunks::CarrierMedia::Plain, teams_caller);
+                let twin = node_profile(caller, teams_caller);
+                assert!(
+                    TO_NODE_TWINS.contains(&(original, twin)),
+                    "{caller:?} (teams {teams_caller}) is dialled to a node with {twin}, which is not \
+                     the twin of {original}"
+                );
+            }
+        }
+    }
+
+    /// The call another node placed is dialled on with the profile that flags its leg, whichever way it is
+    /// rung or placed out, and a call from anywhere else keeps the profile it always had (the positive
+    /// control: without it the test would pass if every caller were treated as a node).
+    #[test]
+    fn a_call_another_node_placed_is_dialled_on_with_the_profile_that_flags_its_leg() {
+        use siphon_pbx_core::siphon_sip::{
+            FROM_NODE_TWINS, PHONE_FROM_NODE_PROFILE, PHONE_PROFILE, TO_BROWSER_FROM_NODE_PROFILE,
+            TO_BROWSER_PROFILE, TRUNK_FROM_NODE_PROFILE, TRUNK_PROFILE,
+            TRUNK_SRTP_FROM_NODE_PROFILE, TRUNK_SRTP_PROFILE,
+        };
+        let ring_of = |targets: &[RingTarget], caller| {
+            ring_arguments(
+                targets,
+                20_000,
+                &[],
+                None,
+                WhenAnswered::ConnectTheWaitingCaller,
+                caller,
+                false,
+            )
+        };
+        let phone = [aor("sip:202@office.test")];
+        assert_eq!(
+            ring_of(&phone, CallerOrigin::ClusterNode)["profile"],
+            PHONE_FROM_NODE_PROFILE
+        );
+        assert_eq!(
+            ring_of(&phone, CallerOrigin::Elsewhere)["profile"],
+            PHONE_PROFILE,
+            "a carrier's call to the same phone is not a hop"
+        );
+        let browser_only = [browser("sip:202@office.test")];
+        assert_eq!(
+            ring_of(&browser_only, CallerOrigin::ClusterNode)["profile"],
+            TO_BROWSER_FROM_NODE_PROFILE
+        );
+        assert_eq!(
+            ring_of(&browser_only, CallerOrigin::Elsewhere)["profile"],
+            TO_BROWSER_PROFILE
+        );
+        let mixed = ring_of(
+            &[aor("sip:201@office.test"), browser("sip:202@office.test")],
+            CallerOrigin::ClusterNode,
+        );
+        assert_eq!(mixed["profile"], PHONE_FROM_NODE_PROFILE);
+        assert_eq!(mixed["targets"][1]["profile"], TO_BROWSER_FROM_NODE_PROFILE);
+        for (carrier, hop, plain) in [
+            (
+                trunks::CarrierMedia::Plain,
+                TRUNK_FROM_NODE_PROFILE,
+                TRUNK_PROFILE,
+            ),
+            (
+                trunks::CarrierMedia::Srtp,
+                TRUNK_SRTP_FROM_NODE_PROFILE,
+                TRUNK_SRTP_PROFILE,
+            ),
+        ] {
+            assert_eq!(
+                outbound_profile(CallerOrigin::ClusterNode, carrier, false),
+                hop
+            );
+            assert_eq!(
+                outbound_profile(CallerOrigin::Elsewhere, carrier, false),
+                plain
+            );
+        }
+        // Each is a pair the renderer writes, by the one table.
+        for (original, twin) in [
+            (PHONE_PROFILE, PHONE_FROM_NODE_PROFILE),
+            (TO_BROWSER_PROFILE, TO_BROWSER_FROM_NODE_PROFILE),
+            (TRUNK_PROFILE, TRUNK_FROM_NODE_PROFILE),
+            (TRUNK_SRTP_PROFILE, TRUNK_SRTP_FROM_NODE_PROFILE),
+        ] {
+            assert!(FROM_NODE_TWINS.contains(&(original, twin)));
+        }
     }
 }

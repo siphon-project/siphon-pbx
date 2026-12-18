@@ -55,7 +55,10 @@ pub(crate) fn profile(caller: CallerOrigin) -> Option<&'static str> {
     match caller {
         CallerOrigin::RegisteredPhone => Some(PHONE_TO_WHATSAPP_PROFILE),
         CallerOrigin::RegisteredBrowser => Some(BROWSER_TO_WHATSAPP_PROFILE),
-        CallerOrigin::WebCall | CallerOrigin::WhatsApp | CallerOrigin::Elsewhere => None,
+        CallerOrigin::WebCall
+        | CallerOrigin::WhatsApp
+        | CallerOrigin::Elsewhere
+        | CallerOrigin::ClusterNode => None,
     }
 }
 

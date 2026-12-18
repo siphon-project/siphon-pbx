@@ -113,7 +113,11 @@ pub fn verdict<'a>(asker: &Referrer<'a>) -> Verdict<'a> {
             extension: None,
         } => Verdict::Refuse(NotEntitled::PhoneOfAnotherOrganisation),
         Referrer::Caller {
-            origin: CallerOrigin::Elsewhere | CallerOrigin::WebCall | CallerOrigin::WhatsApp,
+            origin:
+                CallerOrigin::Elsewhere
+                | CallerOrigin::ClusterNode
+                | CallerOrigin::WebCall
+                | CallerOrigin::WhatsApp,
             ..
         } => Verdict::Refuse(NotEntitled::NotARegisteredPhone),
         Referrer::Dialled { .. } => Verdict::Refuse(NotEntitled::NotTheCallsOwnCaller),

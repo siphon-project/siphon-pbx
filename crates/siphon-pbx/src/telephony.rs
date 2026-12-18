@@ -562,6 +562,7 @@ pub fn init(
         teams: teams_sbc(namespace, teams),
         whatsapp: whatsapp_gateway(whatsapp),
         cluster_listen: cluster_listen(&namespace.sip_bind, cluster_address),
+        cluster_hop_profiles: cluster_address.is_some(),
         registrar_store: registrar_store(redis, config_directory)?,
         // The one definition the call-taking half imports from, so siphon-sip records SIPREC sessions
         // where siphon-pbx looks for them.
@@ -1557,6 +1558,7 @@ mod tests {
                 sip_listen: "203.0.113.1:5060".to_owned(),
                 metrics_listen: "203.0.113.1:8888".to_owned(),
                 cluster_listen: Some("198.51.100.7:5060".to_owned()),
+                cluster_hop_profiles: true,
                 ..rendered_telephony()
             })
             .expect("render")
@@ -1714,6 +1716,7 @@ mod tests {
             teams: None,
             whatsapp: None,
             cluster_listen: None,
+            cluster_hop_profiles: false,
             registrar_store: None,
             recordings_dir: "/recordings".to_owned(),
             log_format: siphon_pbx_core::logging::LogFormat::Pretty,

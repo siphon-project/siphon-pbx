@@ -376,7 +376,11 @@ pub fn verdict(
             ));
         }
         Referrer::Caller {
-            origin: CallerOrigin::Elsewhere | CallerOrigin::WebCall | CallerOrigin::WhatsApp,
+            origin:
+                CallerOrigin::Elsewhere
+                | CallerOrigin::ClusterNode
+                | CallerOrigin::WebCall
+                | CallerOrigin::WhatsApp,
             ..
         } => {
             return Verdict::Refuse(Refusal::NotEntitled(NotEntitled::NotARegisteredPhone));

@@ -2573,7 +2573,7 @@ step "W2: passed"
 # transfer's leg is placed over the owner hop and the first node's engine anchors the carrier. During the
 # transfer a short-lived engine leg of the second node sends a few packets to the owner's engine from one port,
 # then a re-offer moves the second node's side to another. When that re-offer reached the owner's engine BEFORE
-# the first packet from the old port, siphon-rtp (up to 1.5.0) latched the far leg onto the superseded port: it
+# the first packet from the old port, siphon-rtp (before 1.5.0) latched the far leg onto the superseded port: it
 # dropped everything from the new one and sent its audio to the old one. The ordering is a race, so the call is
 # placed five times, and each is held to its own numbers: the owner's far leg must receive and send, and drop at
 # most a tenth of what it received (in the good order about a dozen packets are dropped, in the bad one nearly

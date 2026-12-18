@@ -140,8 +140,9 @@ pub async fn serve(
             Vec::new(),
             presented,
             WhenAnswered::ConnectTheWaitingCaller,
-            // The calling node's engine signals the address its media really leaves.
-            CallerOrigin::Elsewhere,
+            // The calling node's engine signals the address its media really leaves, and it is a known peer:
+            // its leg takes the profile that never latches it.
+            CallerOrigin::ClusterNode,
         )
         .await
     {
@@ -247,8 +248,9 @@ async fn call_out(
     match control
         .dial_out(
             vec![leg],
-            // The calling node's engine signals the address its media really leaves.
-            CallerOrigin::Elsewhere,
+            // The calling node's engine signals the address its media really leaves, and it is a known peer:
+            // its leg takes the profile that never latches it.
+            CallerOrigin::ClusterNode,
             HOP_RING_TIMEOUT_MS,
             WhenAnswered::ConnectTheWaitingCaller,
         )
