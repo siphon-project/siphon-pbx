@@ -872,8 +872,9 @@ Microsoft's real SDP.
 
 ### With WhatsApp Business Calling
 
-siphon-pbx can take calls from WhatsApp users on an organisation's business numbers. Only inbound calls are
-routed in this change: a call to a WhatsApp user is not placed yet.
+siphon-pbx can take calls from WhatsApp users on an organisation's business numbers, and place calls to them
+from a business number whose Meta SIP password is stored (sealed in `whatsapp_numbers`, migration 0160; a `Dial out`
+block set to a WhatsApp user, through the `whatsapp` gateway group with per-leg digest credentials).
 
 - **One listener for every organisation, the number tells them apart.** Meta connects to the deployment's
   public SIP TLS listener (the TLS proxy's, on 5061, with the certificate it already serves) from the ranges

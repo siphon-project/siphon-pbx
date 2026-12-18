@@ -8,6 +8,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **Outbound WhatsApp calls.** A business number can hold Meta's SIP password (sealed, write-only, `has_password`
+  in the API; migration 0160), and a `Dial out` block can call a WhatsApp user from it. The leg goes through the
+  `whatsapp` gateway group barred per leg, presents the business number as From and `P-Asserted-Identity`, answers
+  Meta's digest challenge with the number's password and offers SDES-SRTP and Opus (`phone_to_whatsapp` and
+  `browser_to_whatsapp` profiles; bots reuse the WhatsApp bot profile). Only registered phones and browsers and
+  API-started bots may place one; any other caller, an unbound or password-less number and a deployment without
+  WhatsApp take the `no_route` port with the reason logged. Transfers, forwards and click-to-call do not place
+  WhatsApp calls yet.
 - **A deployment-level WhatsApp setting.** `SIPHON_PBX_WHATSAPP_SIGNALLING_NETWORKS` (Meta's published ranges) turns
   it on, and `SIPHON_PBX_WHATSAPP_PROXY` names Meta's SIP host (default `wa.meta.vc:5061`). siphon-sip is rendered
   with a static `whatsapp` gateway group whose `session_modification` is `barred`, since Meta fails a call on any

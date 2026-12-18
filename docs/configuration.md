@@ -1049,8 +1049,21 @@ trusted. Meta does no mutual TLS, so there is no listener, port or client certif
 number's media with SDES on Meta's side (the number's calling settings). An organisation's administrator
 then binds each business number to WhatsApp under Integrations in the console (or
 `PUT /api/v1/whatsapp/numbers/{number}`); a call from Meta to a bound number runs the flow that claims the number,
-else the organisation's catch-all, and a number nobody has bound is answered `404`. Calls toward a WhatsApp user
-are not placed yet. A WhatsApp call is never bridged to an outside line (a carrier trunk): a dial-out,
+else the organisation's catch-all, and a number nobody has bound is answered `404`.
+
+Calls toward a WhatsApp user are placed from a business number whose Meta SIP password is stored. The
+administrator pastes the password when binding the number (the password field on the WhatsApp page, or
+`PUT /api/v1/whatsapp/numbers/{number}` with `{"password": "..."}`); it is sealed at rest, never returned (the
+number's `has_password` says whether one is stored) and never logged. Binding again without a password keeps the
+stored one. A flow then calls a WhatsApp user with a `Dial out` block set to a WhatsApp user: it names the business
+number, and the dialled number (E.164) is the user's. The call leaves from the business number, which is the From
+and `P-Asserted-Identity`, answers Meta's digest challenge with that number's password, and offers SDES-SRTP and
+Opus to Meta. Only the organisation's own phones and browsers (and its voice bots, when started through the API)
+may place one: a call a carrier delivered, a WhatsApp caller and a web call are refused. A business number that is
+not bound, has no password, or a deployment without WhatsApp takes the block's `no_route` port, and so does a
+transfer, a forward or a click-to-call that would place one (those paths do not place WhatsApp calls). Meta applies
+its own rules to calls a business starts, such as the user's opt-in; a call it refuses ends on the block's
+`rejected` port. A WhatsApp call is never bridged to an outside line (a carrier trunk): a dial-out,
 forward or transfer to an outside number takes its no-route or unavailable port, so the flow should end in a phone
 or voicemail there. An extension's own IMS line is the user's handset, not an outside line, so it still rings.
 
