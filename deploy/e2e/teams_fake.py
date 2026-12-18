@@ -40,6 +40,10 @@ import srtp
 
 PACKET_MS = 20
 PCMU_SILENCE = b"\xff" * 160
+# What the fake sends is PCMU, so it says so: the payload type its own answer lists first, never the one the
+# peer's offer led with (a consult's early offer leads with Opus), which an engine decoding the answered format
+# refuses.
+PCMU_PAYLOAD_TYPE = 0
 
 
 # ── parsing ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -326,7 +330,7 @@ class Media:
                 remote, theirs = self.remote, self.theirs
             if now >= next_send:
                 packet = srtp.rtp_packet(sequence, sequence * 160, ssrc, PCMU_SILENCE,
-                                         remote["payload_type"])
+                                         PCMU_PAYLOAD_TYPE)
                 self.sock.sendto(ours.protect(packet), (remote["address"], remote["port"]))
                 self.sent += 1
                 sequence += 1

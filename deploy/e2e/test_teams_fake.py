@@ -185,6 +185,26 @@ class Reinvite(unittest.TestCase):
         self.assertGreater(heard, 0)
         self.assertGreaterEqual(media.authenticated - before, 15)
 
+    def test_the_audio_it_sends_carries_the_payload_type_it_answered_not_the_one_the_offer_led_with(self):
+        # A consult's early offer leads with Opus (111) and the fake answers G.711 only, so what it sends is
+        # PCMU and must say so: an engine that decodes the answered format refuses a packet marked 111.
+        engine = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        engine.bind(("127.0.0.1", 0))
+        engine.settimeout(0.5)
+        engine_key = teams_fake.new_inline()
+        media = teams_fake.Media("127.0.0.1")
+        running = threading.Thread(target=media.run, args=(
+            {"address": "127.0.0.1", "port": engine.getsockname()[1], "payload_type": 111,
+             "inline": engine_key},
+            0.3))
+        running.start()
+        data, _ = engine.recvfrom(4096)
+        running.join()
+        engine.close()
+        packet = srtp.Context(media.inline).unprotect(data)
+        self.assertIsNotNone(packet)
+        self.assertEqual(packet[1] & 0x7F, 0)
+
 
 class IdentityFault(unittest.TestCase):
     def check(self, message, certificate=BASE):
