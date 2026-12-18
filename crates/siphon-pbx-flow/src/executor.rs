@@ -1377,17 +1377,11 @@ fn trunks_taking(directory: &dyn Directory, dialled: &str, trunks: &[TrunkId]) -
 /// the plan reads as an extension is the organisation's own phone and is never sent to Meta, and a business
 /// number that is not bound to WhatsApp with its SIP password stored cannot place the call at all. Both are
 /// refused here, before any command, so the flow takes its `no_route` port with the reason in its trace.
-fn whatsapp_number_to_dial(
-    route: &crate::model::DialOutWhatsApp,
-    dialled: &str,
-    directory: &dyn Directory,
-) -> Result<String, String> {
-    if !directory.whatsapp_number_places_calls(&route.business_number) {
-        return Err(format!(
-            "{} is not bound to WhatsApp with its SIP password stored, so it cannot place a call to {dialled:?}",
-            route.business_number
-        ));
-    }
+fn whatsapp_number_to_dial(dialled: &str, directory: &dyn Directory) -> Result<String, String> {
+    // Whether the business number can place calls (bound, its password stored) is not asked here: the live
+    // backend's resolver is the authority, reads it at the moment of the call and logs why it refuses one,
+    // and answers with `DialOutNoRoute`. A second answer from the flow's snapshot would refuse a call
+    // without a word in the log, and could disagree with the first.
     if directory.number_plan().is_some_and(|plan| {
         numbers::read(plan, dialled).destination == numbers::Destination::Internal
     }) {
@@ -2209,7 +2203,7 @@ impl CallExecutor {
                 Block::DialOut(block) => {
                     let dialled = self.variable(variable::DIALLED_NUMBER).to_owned();
                     if let Some(route) = &block.whatsapp {
-                        match whatsapp_number_to_dial(route, &dialled, directory) {
+                        match whatsapp_number_to_dial(&dialled, directory) {
                             Ok(number) => {
                                 out.push(Command::DialWhatsApp {
                                     business_number: route.business_number.clone(),

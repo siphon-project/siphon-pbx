@@ -11978,9 +11978,11 @@ fn a_dial_out_to_whatsapp_leaves_by_the_port_that_says_what_the_far_end_did() {
 }
 
 #[test]
-fn a_business_number_that_cannot_place_calls_takes_no_route_and_places_nothing() {
-    // A number that is not bound, or is bound without its password, is not in the directory's set. The
-    // control is the same block against a directory that has it, which places the call.
+fn a_business_number_that_cannot_place_calls_takes_no_route_though_the_user_would_answer() {
+    // A number that is not bound, or is bound without its password, is not in the directory's set. The flow
+    // asks the backend to dial, and the backend (the live resolver; here the simulator, its twin) refuses it
+    // before anything reaches Meta: the call takes the route's port although the WhatsApp user would answer.
+    // The control is the same block against a directory that has the number, whose call is answered.
     for directory in [
         with_trunk(),
         with_trunk().with_whatsapp_number_placing_calls("+15550100999"),
@@ -11995,7 +11997,6 @@ fn a_business_number_that_cannot_place_calls_takes_no_route_and_places_nothing()
             ended_at_node(&simulation),
             format!("end:out:{}", port::NO_ROUTE)
         );
-        assert_eq!(commanded_whatsapp_dial(&simulation), None);
     }
     let placed = dialled_to_whatsapp(
         dial_out_to_whatsapp(BUSINESS_NUMBER),
@@ -12004,6 +12005,11 @@ fn a_business_number_that_cannot_place_calls_takes_no_route_and_places_nothing()
         Some(OutsideAnswer::Answers { after_ms: 1_000 }),
     );
     assert!(commanded_whatsapp_dial(&placed).is_some());
+    assert!(
+        matches!(placed.outcome, Outcome::DialledOut { .. }),
+        "{:?}",
+        placed.outcome
+    );
 }
 
 #[test]
