@@ -6,6 +6,11 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **siphon-sip 1.25.0, control client 0.21.0.** A registration binding now records the digest username that
+  registered it, and bindings can be removed per credential, which per-device credentials build on.
+
 ## [1.0.18] - 2026-12-18
 
 ### Added
