@@ -7,6 +7,7 @@ import { newBlock } from "../flow/catalogue";
 import { type Block, type Flow, type FlowNode, ports } from "../flow/model";
 import { OPERATOR_VOICE_BOT, noBotNamedLabel, operatorBotLabel } from "../voiceBot";
 import { BlockForm } from "./BlockForm";
+import { MAX_POOL_MEMBERS, poolProblems, sharePercent, startPool, withAddedMember, withMember, withoutMember } from "../flow/pool";
 import { blockParams, blockTitle } from "./summary";
 
 function bot(id: string, name: string): VoiceBot {
@@ -295,5 +296,79 @@ describe("a prepare bot block", () => {
     const directory = directoryWith([ASSISTANT, AFTER_HOURS]);
     expect(blockTitle(prepare(ASSISTANT.id), directory)).toBe("Assistant");
     expect(blockParams(prepare(ASSISTANT.id), directory)).toEqual(["waits up to 10 s"]);
+  });
+});
+
+describe("a voice block over a pool of bots", () => {
+  const pooled = (rule: "percentage" | "load"): Extract<Block, { type: "voice_bot" }> => ({
+    ...conversation(null),
+    pool: {
+      rule,
+      members: [
+        { bot: ASSISTANT.id, weight: 70 },
+        { bot: AFTER_HOURS.id, weight: 30, max_concurrent: 4 },
+      ],
+    },
+  });
+
+  it("shows each weight as its share of the total, adding up to a hundred", () => {
+    expect(sharePercent([70, 30])).toEqual([70, 30]);
+    expect(sharePercent([1, 1, 1])).toEqual([33, 33, 34]);
+    expect(sharePercent([1, 3])).toEqual([25, 75]);
+    expect(sharePercent([0, 0])).toEqual([0, 0]);
+  });
+
+  it("keeps the author inside the limits the validator publishes by", () => {
+    const pool = pooled("percentage").pool!;
+    expect(poolProblems(pool)).toEqual([]);
+    expect(poolProblems(startPool(ASSISTANT.id))).toEqual(["choose a bot for every row"]);
+    expect(poolProblems({ ...pool, members: pool.members.slice(0, 1) })).toEqual(["a pool needs at least 2 bots"]);
+    expect(poolProblems(withMember(pool, 1, { bot: ASSISTANT.id, weight: 30 }))).toEqual(["a bot can be in the pool only once"]);
+    expect(poolProblems(withMember(pool, 0, { bot: ASSISTANT.id, weight: 0 }))).toEqual(["a weight is a whole number from 1 to 1000"]);
+    expect(poolProblems(withMember(pool, 0, { bot: ASSISTANT.id, weight: 1, max_concurrent: 0 }))).toEqual(["a maximum is a whole number from 1 to 10000"]);
+  });
+
+  it("will not add past ten bots or remove below two", () => {
+    let pool = startPool(ASSISTANT.id);
+    expect(withoutMember(pool, 0)).toBe(pool);
+    for (let count = 0; count < 20; count += 1) pool = withAddedMember(pool);
+    expect(pool.members).toHaveLength(MAX_POOL_MEMBERS);
+    expect(withoutMember(pool, 0).members).toHaveLength(MAX_POOL_MEMBERS - 1);
+  });
+
+  it("starts from the bot the block named and leaves the second row empty", () => {
+    expect(startPool(ASSISTANT.id).members).toEqual([
+      { bot: ASSISTANT.id, weight: 1 },
+      { bot: "", weight: 1 },
+    ]);
+    expect(startPool(null).members[0]).toEqual({ bot: "", weight: 1 });
+  });
+
+  it("draws the rows with their shares under the percentage rule, and none under least busy", () => {
+    const bots = [ASSISTANT, AFTER_HOURS];
+    const percentage = inspector(pooled("percentage"), bots);
+    expect(percentage).toContain("70%");
+    expect(percentage).toContain("30%");
+    expect(percentage).toContain("Add a bot");
+    const load = inspector(pooled("load"), bots);
+    expect(load).not.toContain("70%");
+    expect(load).toContain("fewest calls");
+    // The control: a block naming one bot draws the single picker and no pool controls.
+    const single = inspector(conversation(ASSISTANT.id), bots);
+    expect(single).not.toContain("Add a bot");
+    expect(single).toContain("Several bots");
+  });
+
+  it("says on the canvas how many bots and how the calls are split", () => {
+    const directory = directoryWith([ASSISTANT, AFTER_HOURS]);
+    expect(blockTitle(pooled("percentage"), directory)).toBe("2 bots");
+    expect(blockParams(pooled("percentage"), directory)).toContain("split 70 / 30");
+    expect(blockParams(pooled("load"), directory)).toContain("least busy first");
+    // A block naming one bot is titled by the bot, as before.
+    expect(blockTitle(conversation(ASSISTANT.id), directory)).toBe("Assistant");
+  });
+
+  it("keeps a block with no pool exactly as it was on the wire", () => {
+    expect(JSON.stringify(conversation(ASSISTANT.id))).not.toContain("pool");
   });
 });

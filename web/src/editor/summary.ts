@@ -3,7 +3,8 @@
 import type { Directory } from "../directory";
 import { blockInfo } from "../flow/catalogue";
 import { flowLabel } from "../goToFlow";
-import type { Block, FlowNode } from "../flow/model";
+import type { Block, BotPool, FlowNode } from "../flow/model";
+import { sharePercent } from "../flow/pool";
 import { DIVERT_REASON_LABELS, isOwnMailbox, MAILBOX_OWNER_LABELS, REJECT_CAUSE_LABELS } from "../flow/model";
 import { duration } from "../format";
 import { OPERATOR_VOICE_BOT, operatorBotLabel } from "../voiceBot";
@@ -15,6 +16,12 @@ function promptName(directory: Directory, id: string): string {
 function extensionLabel(directory: Directory, number: string): string {
   const extension = directory.extensions.find((candidate) => candidate.number === number);
   return extension ? `${extension.number} ${extension.name}` : number || "no extension";
+}
+
+/** The line a pooled block adds under its title: how its calls are spread. */
+function poolLine(pool: BotPool | undefined): string[] {
+  if (!pool) return [];
+  return [pool.rule === "load" ? "least busy first" : `split ${sharePercent(pool.members.map((member) => member.weight)).join(" / ")}`];
 }
 
 /**
@@ -119,7 +126,7 @@ export function blockTitle(block: Block, directory: Directory): string {
     case "voice_bot":
     case "voice_menu":
     case "prepare_voice_bot":
-      return voiceBotLabel(directory, block.bot);
+      return block.pool ? `${block.pool.members.length} bots` : voiceBotLabel(directory, block.bot);
     case "voicemail":
       if (isOwnMailbox(block.mailbox)) return MAILBOX_OWNER_LABELS[block.mailbox.of];
       return directory.mailboxes.find((mailbox) => mailbox.id === block.mailbox)?.name ?? "no mailbox";
@@ -179,11 +186,12 @@ export function blockParams(block: Block, directory: Directory): string[] {
         `wait ${Math.round(block.response_timeout_ms / 1000)} s`,
       ];
     case "voice_bot":
-      return voiceLines(block.instructions, [`up to ${block.max_secs} s`]);
+      return voiceLines(block.instructions, [...poolLine(block.pool), `up to ${block.max_secs} s`]);
     case "prepare_voice_bot":
-      return [`waits up to ${block.max_wait_secs} s`];
+      return [...poolLine(block.pool), `waits up to ${block.max_wait_secs} s`];
     case "voice_menu":
       return voiceLines(block.instructions, [
+        ...poolLine(block.pool),
         `${block.options.length} spoken options`,
         `up to ${block.max_secs} s`,
       ]);

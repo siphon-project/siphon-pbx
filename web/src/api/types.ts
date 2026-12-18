@@ -2988,6 +2988,8 @@ export interface LiveCallView {
   ringing: string[];
   /** The extension the caller is talking to, once one answered. */
   connected_to: string | null;
+  /** The voice bot that took the call (its id, or `operator`), once one did. Absent for a call no bot has. */
+  bot: string | null;
   started_at: string;
   answered_at: string | null;
   /** Whether the two parties are being translated: `ending` while the media engine has not yet said a

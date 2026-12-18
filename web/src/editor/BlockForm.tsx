@@ -20,7 +20,7 @@ import { unownedBlocks, unownedClaims, useOwnedEntries } from "../ownNumbers";
 import { toastError } from "../components/Toasts";
 import { type Directory, refresh, useDirectory } from "../directory";
 import { blockInfo, CALL_VARIABLES } from "../flow/catalogue";
-import type { Block, CalleeLanguage, CallerId, CallHandlingChange, DivertReason, Flow, FlowNode, IvrOption, MatchCase, Matcher, NumberForm, NumberRange, RejectCause, SpokenOption } from "../flow/model";
+import type { Block, BotPool, CalleeLanguage, CallerId, CallHandlingChange, DivertReason, Flow, FlowNode, IvrOption, MatchCase, Matcher, NumberForm, NumberRange, RejectCause, SpokenOption } from "../flow/model";
 import {
   CALLER_ID_LABELS,
   DIVERT_REASON_LABELS,
@@ -42,6 +42,18 @@ import { directionOfEdited, flowChoices, flowTarget } from "../goToFlow";
 import { Link } from "../router";
 import { offers } from "../nav";
 import { holds, missing, useAccess } from "../sections";
+import {
+  MAX_POOL_CONCURRENT,
+  MAX_POOL_MEMBERS,
+  MAX_POOL_WEIGHT,
+  MIN_POOL_MEMBERS,
+  poolProblems,
+  sharePercent,
+  startPool,
+  withAddedMember,
+  withMember,
+  withoutMember,
+} from "../flow/pool";
 import { OPERATOR_VOICE_BOT, noBotNamedLabel, operatorBotLabel } from "../voiceBot";
 import { providedEndpointLabel } from "../announcementEndpoint";
 import { type OpenedResource, type ResourceField, resourceKind, sectionOf } from "./drawer";
@@ -221,6 +233,168 @@ function VoiceBotPicker({
         renaming one on the Voice bots page leaves every flow that names it running unchanged.
       </span>
     </div>
+  );
+}
+
+/** The block with its bot choice replaced. A single bot leaves `pool` off the block altogether, so a block
+ *  naming one bot is written exactly as it was before pools existed. */
+function withChoice<T extends { bot: string | null; pool?: BotPool }>(block: T, choice: { bot: string | null; pool?: BotPool }): T {
+  const { pool: _dropped, ...rest } = block;
+  return choice.pool ? { ...rest, bot: null, pool: choice.pool } as T : { ...rest, bot: choice.bot } as T;
+}
+
+/**
+ * One bot, or several with a rule for spreading the calls between them.
+ *
+ * The choice between the two is the author's and is shown as one: switching to several keeps the bot the
+ * block named as the first row and leaves the second empty (never a bot nobody read), and switching back
+ * keeps the first row. Under the percentage rule each row shows its share of the total, because a weight
+ * means nothing until it is read against the others; the operator's bot is not offered, because a pool
+ * counts each bot's calls and the operator's has no id of its own to count them under.
+ */
+function VoiceBotChoice({
+  directory,
+  bot,
+  pool,
+  onChange,
+}: {
+  directory: Directory;
+  bot: string | null;
+  pool: BotPool | undefined;
+  onChange: (choice: { bot: string | null; pool?: BotPool }) => void;
+}) {
+  const provided = directory.providedVoiceBot[0]?.name ?? null;
+  const several = pool !== undefined;
+  const mode = (
+    <Field label="Which bots">
+      <div className="seg">
+        <button
+          type="button"
+          className={several ? "" : "on"}
+          onClick={() => {
+            if (!several) return;
+            const first = pool.members[0]?.bot ?? "";
+            onChange({ bot: first === "" ? null : first });
+          }}
+        >
+          One bot
+        </button>
+        <button type="button" className={several ? "on" : ""} onClick={() => several || onChange({ bot: null, pool: startPool(bot) })}>
+          Several bots
+        </button>
+      </div>
+    </Field>
+  );
+  if (!pool) {
+    return (
+      <>
+        <VoiceBotPicker bots={directory.voiceBots} provided={provided} value={bot} onChange={(next) => onChange({ bot: next })} />
+        {mode}
+      </>
+    );
+  }
+  const shares = sharePercent(pool.members.map((member) => member.weight));
+  const problems = poolProblems(pool);
+  return (
+    <>
+      {mode}
+      <Field
+        label="Spread the calls"
+        hint={
+          pool.rule === "percentage"
+            ? "Each bot gets its weight's share of the day's calls, counted from midnight in the organisation's time zone. The bot furthest below its share takes the next call."
+            : "The bot holding the fewest calls right now takes the next one, counted across every flow and node."
+        }
+      >
+        <div className="seg">
+          <button type="button" className={pool.rule === "percentage" ? "on" : ""} onClick={() => onChange({ bot: null, pool: { ...pool, rule: "percentage" } })}>
+            By percentage
+          </button>
+          <button type="button" className={pool.rule === "load" ? "on" : ""} onClick={() => onChange({ bot: null, pool: { ...pool, rule: "load" } })}>
+            Least busy
+          </button>
+        </div>
+      </Field>
+      <div className="field">
+        <span className="label">Bots</span>
+        <div className="stack-tight" style={{ gap: 6 }}>
+          {pool.members.map((member, index) => {
+            const taken = pool.members.filter((_, other) => other !== index).map((other) => other.bot);
+            return (
+              <div className="row" key={index} style={{ gap: 6, alignItems: "center" }}>
+                <select
+                  className="select"
+                  aria-label={`Bot ${index + 1}`}
+                  value={member.bot}
+                  onChange={(event) => onChange({ bot: null, pool: withMember(pool, index, { ...member, bot: event.target.value }) })}
+                >
+                  <option value="">Choose a bot</option>
+                  {directory.voiceBots.map((candidate) => (
+                    <option key={candidate.id} value={candidate.id} disabled={taken.includes(candidate.id)}>
+                      {candidate.name}
+                    </option>
+                  ))}
+                  {member.bot !== "" && !directory.voiceBots.some((candidate) => candidate.id === member.bot) ? (
+                    <option value={member.bot}>a bot this organisation no longer has</option>
+                  ) : null}
+                </select>
+                {pool.rule === "percentage" ? (
+                  <>
+                    <span style={{ width: 90 }}>
+                      <NumberInput
+                        value={member.weight}
+                        min={1}
+                        max={MAX_POOL_WEIGHT}
+                        onChange={(weight) => onChange({ bot: null, pool: withMember(pool, index, { ...member, weight: weight ?? 0 }) })}
+                      />
+                    </span>
+                    <span className="mono faint" style={{ width: 44, textAlign: "right" }} title="Its share of the total weight">
+                      {shares[index]}%
+                    </span>
+                  </>
+                ) : null}
+                <span style={{ width: 110 }}>
+                  <NumberInput
+                    value={member.max_concurrent ?? null}
+                    min={1}
+                    max={MAX_POOL_CONCURRENT}
+                    suffix="max"
+                    onChange={(maximum) => {
+                      const { max_concurrent: _dropped, ...rest } = member;
+                      onChange({ bot: null, pool: withMember(pool, index, maximum === null ? rest : { ...rest, max_concurrent: maximum }) });
+                    }}
+                  />
+                </span>
+                <button
+                  className="btn small"
+                  type="button"
+                  aria-label={`Remove bot ${index + 1}`}
+                  disabled={pool.members.length <= MIN_POOL_MEMBERS}
+                  onClick={() => onChange({ bot: null, pool: withoutMember(pool, index) })}
+                >
+                  Remove
+                </button>
+              </div>
+            );
+          })}
+        </div>
+        <button
+          className="btn small"
+          type="button"
+          style={{ marginTop: 8 }}
+          disabled={pool.members.length >= MAX_POOL_MEMBERS}
+          onClick={() => onChange({ bot: null, pool: withAddedMember(pool) })}
+        >
+          Add a bot
+        </button>
+        {problems.length ? <span className="hint" role="alert">{problems.join("; ")}.</span> : null}
+        <span className="hint">
+          A bot at its maximum is skipped, and so is one that does not connect: the next is tried, and when none is
+          left the call takes the unavailable output. The maximum counts the bot's calls across every flow.
+        </span>
+        {directory.voiceBots.length === 0 ? <Missing what="voice bots" to="/voice-bots" /> : null}
+      </div>
+    </>
   );
 }
 
@@ -1803,11 +1977,11 @@ function Settings({
     case "voice_bot":
       return (
         <>
-          <VoiceBotPicker
-            bots={directory.voiceBots}
-            provided={directory.providedVoiceBot[0]?.name ?? null}
-            value={block.bot}
-            onChange={(bot) => onChange({ ...block, bot })}
+          <VoiceBotChoice
+            directory={directory}
+            bot={block.bot}
+            pool={block.pool}
+            onChange={(choice) => onChange(withChoice(block, choice))}
           />
           <Field
             label="What the bot is for"
@@ -1851,11 +2025,11 @@ function Settings({
     case "prepare_voice_bot":
       return (
         <>
-          <VoiceBotPicker
-            bots={directory.voiceBots}
-            provided={directory.providedVoiceBot[0]?.name ?? null}
-            value={block.bot}
-            onChange={(bot) => onChange({ ...block, bot })}
+          <VoiceBotChoice
+            directory={directory}
+            bot={block.bot}
+            pool={block.pool}
+            onChange={(choice) => onChange(withChoice(block, choice))}
           />
           <Field
             label="Wait for the bot"
@@ -1888,11 +2062,11 @@ function Settings({
         });
       return (
         <>
-          <VoiceBotPicker
-            bots={directory.voiceBots}
-            provided={directory.providedVoiceBot[0]?.name ?? null}
-            value={block.bot}
-            onChange={(bot) => onChange({ ...block, bot })}
+          <VoiceBotChoice
+            directory={directory}
+            bot={block.bot}
+            pool={block.pool}
+            onChange={(choice) => onChange(withChoice(block, choice))}
           />
           <Field
             label="What to ask"

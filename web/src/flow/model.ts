@@ -145,6 +145,23 @@ export interface NumberRange {
   to: string;
 }
 
+/** How a voice block spreads its calls over several bots. */
+export type PoolRule = "percentage" | "load";
+
+/** One bot of a pool. `weight` is its share under `percentage`, relative to the other weights (they need not
+ *  add up to 100); `max_concurrent` skips the bot while it holds that many calls, across every flow. */
+export interface PoolMember {
+  bot: string;
+  weight: number;
+  max_concurrent?: number;
+}
+
+/** Two to ten bots and a rule. Replaces the block's single `bot`; the two are never both set. */
+export interface BotPool {
+  rule: PoolRule;
+  members: PoolMember[];
+}
+
 export type Block =
   | { type: "inbound"; numbers: string[]; ranges: NumberRange[]; catch_all: boolean }
   | { type: "outbound" }
@@ -176,13 +193,23 @@ export type Block =
   // once it has several, which the validator refuses at publish and the executor sends out `unavailable`.
   // `destinations` narrows the bot to some of the organisation's transfer destinations, by name; absent is every
   // one of them.
-  | { type: "voice_bot"; bot: string | null; instructions: string; max_secs: number; destinations?: string[] }
+  // `pool` names several bots and a rule in place of `bot` (which is then null): see `BotPool`. Absent for a
+  // block naming one bot, and left off the wire then, so a block drawn before pools is unchanged.
+  | {
+      type: "voice_bot";
+      bot: string | null;
+      pool?: BotPool;
+      instructions: string;
+      max_secs: number;
+      destinations?: string[];
+    }
   // Tells a bot about the call while it still rings, and leaves by `ready` once the bot says it is. `bot`
   // resolves as a voice block's does. Does not answer the call.
-  | { type: "prepare_voice_bot"; bot: string | null; max_wait_secs: number }
+  | { type: "prepare_voice_bot"; bot: string | null; pool?: BotPool; max_wait_secs: number }
   | {
       type: "voice_menu";
       bot: string | null;
+      pool?: BotPool;
       instructions: string;
       options: SpokenOption[];
       max_secs: number;

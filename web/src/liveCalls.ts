@@ -2,6 +2,7 @@
 
 import type { LiveCallView } from "./api/types";
 import { type Directory, extensionName } from "./directory";
+import { OPERATOR_VOICE_BOT } from "./voiceBot";
 
 /** An extension as a person reads it: `201 Alex Morgan`, or just the number when it has no name here. */
 function extensionWords(directory: Directory, number: string): string {
@@ -9,9 +10,17 @@ function extensionWords(directory: Directory, number: string): string {
   return name ? `${number} ${name}` : number;
 }
 
+/** A bot by its name where the directory has it, and as a bot that is gone where it does not. */
+function botWords(directory: Directory, bot: string): string {
+  if (bot === OPERATOR_VOICE_BOT) return `bot ${directory.providedVoiceBot?.[0]?.name ?? "provided by the operator"}`;
+  const name = directory.voiceBots?.find((candidate) => candidate.id === bot)?.name;
+  return name ? `bot ${name}` : "a bot";
+}
+
 /** Who the call is with right now, in a few words. */
 export function callParty(call: LiveCallView, directory: Directory): string {
   if (call.connected_to) return `Talking to ${extensionWords(directory, call.connected_to)}`;
+  if (call.bot) return `Talking to ${botWords(directory, call.bot)}`;
   if (call.ringing.length > 0) {
     return `Ringing ${call.ringing.map((number) => extensionWords(directory, number)).join(", ")}`;
   }

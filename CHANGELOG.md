@@ -13,6 +13,11 @@ All notable changes to siphon-pbx are documented here. The format follows
   `failover`, `declined`, `no_answer`, `busy`, `refused`, `failed`, and `404` before any transfer. The token still
   reads after a completed transfer, and after a queue's failover it is kept narrowed to this read alone, so a bot
   told `queued` can learn how the wait ended. A cheap read from the call's own state, to poll a few seconds apart.
+- **The flow editor draws a voice block's pool.** A Voice bot, Prepare bot or Spoken menu block can switch from one
+  bot to several: a rule (by percentage or least busy), a bot per row with its weight shown as a share of the total
+  and an optional maximum, and the canvas card says how the calls are split. The live calls page names the bot
+  that took each call. A telephony step runs two stub bots behind one pooled block and proves the split and the
+  skip of a bot that does not connect.
 - **A voice block can spread its calls over a pool of bots.** The Voice bot, Prepare voice bot and Spoken menu
   blocks accept `pool` (two to ten bots) in place of `bot`, with a rule: `percentage` (a weight per bot, the bot
   furthest below its share of the day's calls takes the next, counted per organisation-local day, so 10 calls at

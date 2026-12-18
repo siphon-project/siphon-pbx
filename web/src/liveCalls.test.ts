@@ -21,6 +21,7 @@ function callNamed(id: string): LiveCallView {
 }
 const ringing = callNamed("ringing@example.invalid");
 const connected = callNamed("connected@example.invalid");
+const talking = callNamed("talking@example.invalid");
 
 const directory = {
   loaded: true,
@@ -32,7 +33,7 @@ const directory = {
 
 describe("the live calls the server sends", () => {
   it("lists the ringing call first, oldest first, with nobody unreachable", () => {
-    expect(sent.calls.map((call) => call.id)).toEqual(["ringing@example.invalid", "connected@example.invalid"]);
+    expect(sent.calls.map((call) => call.id)).toEqual(["ringing@example.invalid", "connected@example.invalid", "talking@example.invalid"]);
     expect(sent.unreachable_nodes).toEqual([]);
   });
 
@@ -43,6 +44,20 @@ describe("the live calls the server sends", () => {
   it("says who a connected call is talking to, and the number alone for an extension the directory lacks", () => {
     expect(callParty(connected, directory)).toBe("Talking to 201 Alex Morgan");
     expect(callParty(connected, { ...directory, extensions: [] } as Directory)).toBe("Talking to 201");
+  });
+
+  it("names the bot that took a call, as the server sent it, and says so when the bot is gone", () => {
+    const withBots = {
+      ...directory,
+      voiceBots: [{ id: "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b", name: "Assistant" }],
+      providedVoiceBot: [],
+    } as unknown as Directory;
+    expect(talking.bot).toBe("0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b");
+    expect(callParty(talking, withBots)).toBe("Talking to bot Assistant");
+    expect(callParty(talking, { ...withBots, voiceBots: [] } as unknown as Directory)).toBe("Talking to a bot");
+    // The control: a call no bot has says nothing about one.
+    expect(connected.bot).toBeNull();
+    expect(callParty(connected, withBots)).toBe("Talking to 201 Alex Morgan");
   });
 
   it("says a call with nobody ringing or connected is still in its flow, answered or not", () => {

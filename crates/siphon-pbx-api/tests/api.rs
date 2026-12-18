@@ -39105,8 +39105,13 @@ async fn the_live_calls_are_the_shape_the_web_app_reads() {
     connected.block = None;
     connected.started_at = "2026-09-16T15:29:00Z".parse().expect("timestamp");
     connected.answered_at = Some("2026-09-16T15:29:04Z".parse().expect("timestamp"));
+    let mut talking = a_live_call(&tenant, "siphon-pbx", "talking@example.invalid", &[]);
+    talking.bot = Some("0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b".to_owned());
+    talking.started_at = "2026-09-16T15:30:00Z".parse().expect("timestamp");
+    talking.answered_at = Some("2026-09-16T15:30:01Z".parse().expect("timestamp"));
     let _first = an_actor_for(&registry, ringing, None);
     let _second = an_actor_for(&registry, connected, None);
+    let _third = an_actor_for(&registry, talking, None);
     let reply = office.get("/api/v1/calls/live").await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
     let expected = format!(

@@ -2999,6 +2999,100 @@ printf '   (engine_turns events %s; bot_turns events %s)\n' "$(jq -c '.events' <
   "$(jq -c '.events' <<<"$bot_turns_seen")"
 
 fi
+if step 2 "a voice block over two bots splits its calls by weight, and a bot that does not connect is skipped for the next"; then
+# One voice block naming two bots at equal weight. Four calls end two on each, in the order the rule gives
+# (the first listed, then the one that is behind, and so on), and each stub's own summary says how many it
+# really served, so the split is read off the bots and not only off the PBX's record. Then the first bot is
+# not started at all: its socket refuses, the block moves on to the second, and the call is still served.
+# The unavailable port is drawn, so a call that fell through to it would be seen as that and not as served.
+configure_stub_bots
+cp "$here/stub_bot.py" "$work/scenarios/stub_bot.py"
+cp "$here/invite_voice_bot_uac.xml" "$work/scenarios/invite_voice_bot_uac.xml"
+cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
+pool_flow="$(publish_flow "$(jq -cn --arg first "$bot_id" --arg second "$second_bot_id" '{
+  name: "Pooled bot line",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550170"]}},
+    {id: "talk", position: {x: 200, y: 0}, block: {type: "voice_bot",
+      pool: {rule: "percentage", members: [{bot: $first, weight: 1}, {bot: $second, weight: 1}]},
+      instructions: "Greet the caller and end the conversation.", max_secs: 30}},
+    {id: "served", position: {x: 400, y: 0}, block: {type: "hang_up"}},
+    {id: "no-bot", position: {x: 400, y: 100}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "talk"},
+    {from: "talk", port: "completed", to: "served"},
+    {from: "talk", port: "unavailable", to: "no-bot"}
+  ]
+}')")"
+start_pool_bot() { # <port> <secret> <other secret> <calls> <result file>: prints the container, once it is listening
+  local container
+  container="$(docker run --detach $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" --volume "$work:/out" "$python_image" \
+    python /scenarios/stub_bot.py --host "$stack_address" --port "$1" \
+    --pbx "http://$stack_address:8080" --secret "$2" --other-secret "$3" \
+    --finish --listen-secs 4 --linger-secs 1 --calls "$4" --result "/out/$5")"
+  for _ in $(seq 40); do
+    docker logs "$container" 2>&1 | grep "is listening on" >/dev/null && { printf '%s' "$container"; return 0; }
+    sleep 0.25
+  done
+  docker logs "$container" 2>&1 | tail -n 20 >&2
+  fail "a stub bot of the pool did not start listening"
+}
+pool_call() { # <call id>
+  docker run --rm $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf /scenarios/invite_voice_bot_uac.xml -i "$stack_address" -p 5085 -mi "$stack_address" -mp 6085 \
+    -s +15550170 -cid_str "$1" \
+    -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$1.log" 2>&1 || {
+    tail -n 40 "$work/sipp-$1.log" >&2
+    fail "the call to the pooled bot line did not complete"
+  }
+}
+rm -f "$work/pool-one.json" "$work/pool-two.json" "$work/pool-fallthrough.json"
+first_bot_container="$(start_pool_bot "$BOT_PORT" "$bot_secret" "$second_bot_secret" 2 pool-one.json)"
+second_bot_container="$(start_pool_bot "$SECOND_BOT_PORT" "$second_bot_secret" "$bot_secret" 2 pool-two.json)"
+served_by=""
+for index in 1 2 3 4; do
+  call_id="e2e-voice-pool-$index-$run@example.invalid"
+  pool_call "$call_id"
+  record="$(call_record "$call_id")"
+  jq -e --arg flow "$pool_flow" '.final_code == 200 and .flow_id == $flow and .outcome.node == "served"
+    and (.voice_bots | length) == 1' <<<"$record" >/dev/null ||
+    fail "a call to the pooled bot line was kept as $record"
+  served_by="$served_by $(jq -r '.voice_bots[0].id' <<<"$record")"
+done
+for container in "$first_bot_container" "$second_bot_container"; do
+  timeout 30 docker wait "$container" >/dev/null 2>&1 || true
+  docker rm --force "$container" >/dev/null 2>&1 || true
+done
+first_bot_container=""
+second_bot_container=""
+[ "${served_by# }" = "$bot_id $second_bot_id $bot_id $second_bot_id" ] ||
+  fail "four calls at equal weight were not handed first, second, first, second: $served_by"
+for result in "$work/pool-one.json" "$work/pool-two.json"; do
+  [ -s "$result" ] || fail "a stub bot of the pool wrote no summary: $result"
+  jq -e 'length == 2 and all(.[]; .brief_status == 200)' <"$result" >/dev/null ||
+    fail "a stub bot of the pool did not serve exactly two calls: $(cat "$result")"
+done
+printf '   (four calls at equal weight went first, second, first, second; each bot served two)\n'
+
+# The first bot does not answer: nothing listens on its port. The call is served by the second and ends by
+# the block's completed port, with both bots on its record.
+second_bot_container="$(start_pool_bot "$SECOND_BOT_PORT" "$second_bot_secret" "$bot_secret" 1 pool-fallthrough.json)"
+call_id="e2e-voice-pool-skip-$run@example.invalid"
+pool_call "$call_id"
+timeout 30 docker wait "$second_bot_container" >/dev/null 2>&1 || true
+docker rm --force "$second_bot_container" >/dev/null 2>&1 || true
+second_bot_container=""
+record="$(call_record "$call_id")"
+jq -e --arg second "$second_bot_id" '.final_code == 200 and .outcome.node == "served"
+  and (.voice_bots | last | .id) == $second' <<<"$record" >/dev/null ||
+  fail "the call was not served by the second bot once the first did not connect: $record"
+jq -e 'length == 1 and .[0].brief_status == 200' <"$work/pool-fallthrough.json" >/dev/null ||
+  fail "the second bot did not serve the call the first one missed: $(cat "$work/pool-fallthrough.json")"
+printf '   (the first bot refused its socket and the second took the call)\n'
+fi
 if step 2 "a bot's own audio setting reaches the engine per call, with no siphon-sip restart"; then
 # The acceptance of the per-bot Advanced settings: a bot on `bot_turns` that turns the canceller off is
 # answered under the `bot_turns` profile with `media_flags` carrying that one key, the engine builds no echo
