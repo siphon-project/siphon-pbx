@@ -8736,6 +8736,178 @@ registration_rings "on again"
 printf '   (switched back on: the same password registers and the phone is rung again)\n'
 
 fi
+if step 2 "device credentials: two devices of one extension register and both ring, a revoked one is dropped and refused beside the one that stays, and a short-lived one lapses"; then
+# An extension holds its main credential and any number of device credentials, each its own digest username
+# (`<number>-<suffix>`) that siphon-sip maps back to the extension's address of record. Each refusal below has
+# the same thing succeeding beside it, so a REGISTER that was never going to reach the registrar, or a
+# username that was never right, cannot pass for a revoke or an expiry:
+#   - two devices register from two ports, and the registrations list carries both, each with its own
+#     auth_username; a call to the extension rings both phones, one answers and the other is cancelled;
+#   - revoking A drops A's binding and leaves B's (read from the list), A's REGISTER is then answered 401 twice
+#     (the challenge, then the refusal) while B's registers again with a 200;
+#   - a device credential with a 60 second lifetime registers, is bound, and then its binding is gone and its
+#     REGISTER is refused 401, while B is still bound.
+# Ports 5230-5232 are the devices, 5233 the caller, with media on 6400, 6410 and 6430.
+device_extension="$(api_call GET /extensions |
+  jq -r '[.[].number | select(test("^[0-9]+$")) | tonumber] | if length == 0 then empty else max + 1 end')"
+[ -n "$device_extension" ] || fail "no numeric extension to derive a free one from"
+api_call POST /extensions "$(jq -cn --arg number "$device_extension" \
+  '{number: $number, name: "Device credentials", voicemail: false}')" >/dev/null
+cp "$here/register_uac.xml" "$work/scenarios/register_uac.xml"
+cp "$here/phone_answers_uas.xml" "$work/scenarios/phone_answers_uas.xml"
+cp "$here/phone_rings_out_uas.xml" "$work/scenarios/phone_rings_out_uas.xml"
+sed -e 's/@\[remote_ip\]:\[remote_port\]/@office.test/' -e 's/@\[remote_ip\]/@office.test/' \
+  "$here/invite_ring_answered_uac.xml" >"$work/scenarios/invite_ring_answered_office_uac.xml"
+grep -q 'sip:\[service\]@office.test SIP/2.0' "$work/scenarios/invite_ring_answered_office_uac.xml" ||
+  fail "the answered-call scenario was not addressed to the organisation's SIP domain"
+
+# device_fail <message>: what siphon-sip and siphon-pbx logged about this extension, then the failure.
+device_fail() {
+  printf -- '-- siphon-sip, lines naming extension %s\n' "$device_extension" >&2
+  compose logs --no-color siphon-sip 2>&1 | grep -F "$device_extension" | tail -n 30 >&2 || true
+  printf -- '-- siphon-pbx, lines naming extension %s\n' "$device_extension" >&2
+  compose logs --no-color siphon-pbx 2>&1 | grep -F "$device_extension" | tail -n 30 >&2 || true
+  fail "$*"
+}
+# device_issue <label> [ttl seconds]: a device credential on the extension. Sets device_id, device_username,
+# device_password and device_expires.
+device_issue() {
+  local issued body
+  body="$(jq -cn --arg label "$1" --arg ttl "${2:-}" '{label: $label} + (if $ttl == "" then {} else {ttl_secs: ($ttl | tonumber)} end)')"
+  issued="$(api_call POST "/extensions/$device_extension/credentials" "$body")" ||
+    device_fail "no device credential was issued for extension $device_extension ($1)"
+  device_id="$(jq -r .id <<<"$issued")"
+  device_username="$(jq -r .username <<<"$issued")"
+  device_password="$(jq -r .password <<<"$issued")"
+  device_expires="$(jq -r '.expires_at // empty' <<<"$issued")"
+  [[ "$device_username" == "$device_extension"-* ]] && [ -n "$device_password" ] && [ "$device_password" != null ] ||
+    device_fail "the device credential for extension $device_extension ($1) was $issued"
+}
+# device_register <username> <password> <port> [timeout]: the extension's address of record registers with that
+# digest username from that port. Exit 0 on the 200. The message log is kept for device_challenges.
+device_register() {
+  local port="$3" status=0 trace="$work/device-trace-$3"
+  printf 'SEQUENTIAL\n%s;%s;r%s\n' office.test "$device_extension" "$(date +%s%N)" >"$work/scenarios/device-$port.csv"
+  rm -rf "$trace"
+  mkdir -p "$trace"
+  chmod 777 "$trace"
+  docker run --rm $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" --volume "$trace:/trace" --workdir /trace "$sipp_image" \
+    -sf /scenarios/register_uac.xml -inf "/scenarios/device-$port.csv" -au "$1" -ap "$2" \
+    -m 1 -timeout "${4:-10s}" -i "$stack_address" -p "$port" "$stack_address:5060" \
+    -trace_msg -message_file /trace/messages.log \
+    >"$work/sipp-device-$1-$port.log" 2>&1 || status=$?
+  return "$status"
+}
+# device_answers <port> <final code>: how many of the last REGISTER's responses on that port were that code.
+device_answers() { grep -c "^SIP/2.0 $2" "$work/device-trace-$1/messages.log" || true; }
+# device_registers <username> <password> <port> <what>: registers, and the 200 is what answered it.
+device_registers() {
+  device_register "$1" "$2" "$3" || device_fail "$4: $1 did not register from port $3"
+  [ "$(device_answers "$3" 200)" -ge 1 ] || device_fail "$4: the REGISTER from port $3 was not answered 200"
+}
+# device_refused <username> <password> <port> <what>: the REGISTER is answered 401 twice (the challenge, then
+# the credentialed REGISTER) and never 200.
+device_refused() {
+  if device_register "$1" "$2" "$3" 5s; then
+    device_fail "$4: $1 registered from port $3"
+  fi
+  [ "$(device_answers "$3" 401)" -ge 2 ] && [ "$(device_answers "$3" 200)" = 0 ] ||
+    device_fail "$4: $1 was not refused 401 after its challenge (401s: $(device_answers "$3" 401), 200s: $(device_answers "$3" 200))"
+}
+# device_bound: the digest usernames the extension's bindings are listed with, sorted and comma separated.
+device_bound() {
+  api_call GET /extensions/registrations |
+    jq -r --arg number "$device_extension" \
+      '[.[] | select(.number == $number) | .contacts[] | .auth_username // "-"] | sort | join(",")'
+}
+# device_wait_bound <usernames, sorted and comma separated> <what>: until the list says exactly that.
+device_wait_bound() {
+  local bound=""
+  for _ in $(seq 60); do
+    bound="$(device_bound)"
+    [ "$bound" = "$1" ] && return 0
+    sleep 0.5
+  done
+  device_fail "$2: the extension's bindings are [$bound], not [$1]"
+}
+# device_phone <scenario> <port> <media port>: a phone listening where a device registered. Sets phone_container.
+device_phone() {
+  phone_container="$(docker run --detach $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf "/scenarios/$1" -i "$stack_address" -p "$2" -mi "$stack_address" -mp "$3" \
+    -m 1 -timeout 120s)"
+}
+
+# Two devices, one extension, two ports.
+device_issue "Device A"
+a_id="$device_id" a_username="$device_username" a_password="$device_password"
+device_issue "Device B"
+b_id="$device_id" b_username="$device_username" b_password="$device_password"
+[ "$a_username" != "$b_username" ] && [ "$a_password" != "$b_password" ] ||
+  fail "two device credentials of extension $device_extension share a username or a password"
+[ "$(api_call GET "/extensions/$device_extension/credentials" | jq -r '[.[].username] | sort | join(",")')" = \
+  "$(printf '%s\n%s\n' "$a_username" "$b_username" | sort | paste -sd,)" ] ||
+  fail "the device list of extension $device_extension does not hold exactly the two devices issued"
+device_registers "$a_username" "$a_password" 5230 "device A"
+device_registers "$b_username" "$b_password" 5231 "device B"
+device_wait_bound "$(printf '%s\n%s\n' "$a_username" "$b_username" | sort | paste -sd,)" "both devices registered"
+printf '   (both devices register to one extension, each listed under its own username)\n'
+
+# A call to the extension rings both: A answers and B, still ringing, is cancelled. Each phone's exit status
+# is its own verdict, so a phone that was never rung fails it.
+wait_for_binding_from "$device_extension" 5230
+wait_for_binding_from "$device_extension" 5231
+device_phone phone_answers_uas.xml 5230 6400
+a_phone="$phone_container"
+device_phone phone_rings_out_uas.xml 5231 6410
+b_phone="$phone_container"
+call_id="e2e-devices-both-$run@example.invalid"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_ring_answered_office_uac.xml -i "$stack_address" -p 5233 -mi "$stack_address" -mp 6430 \
+  -s "$device_extension" -cid_str "$call_id" \
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$a_phone" 2>&1 | tail -n 40 >&2
+  docker logs "$b_phone" 2>&1 | tail -n 40 >&2
+  docker rm --force "$a_phone" "$b_phone" >/dev/null 2>&1 || true
+  device_fail "the call to extension $device_extension was not answered by one of its two devices"
+fi
+phone_passed "$a_phone" "device A of extension $device_extension, which answered"
+phone_passed "$b_phone" "device B of extension $device_extension, rung and then cancelled"
+docker rm --force "$a_phone" "$b_phone" >/dev/null 2>&1 || true
+jq -e '.final_code == 200 and (.legs | length) == 2' <<<"$(call_record "$call_id")" >/dev/null ||
+  fail "the call to extension $device_extension was kept as $(call_record "$call_id"), not answered with a leg to each device"
+printf '   (a call to the extension rings both devices)\n'
+
+# Revoke A: its binding goes and B's stays, A's next REGISTER is refused and B's is taken.
+api_call DELETE "/extensions/$device_extension/credentials/$a_id" >/dev/null ||
+  device_fail "device A of extension $device_extension was not revoked"
+device_wait_bound "$b_username" "device A revoked"
+device_refused "$a_username" "$a_password" 5230 "revoked device A"
+device_registers "$b_username" "$b_password" 5231 "device B after A was revoked"
+[ "$(device_bound)" = "$b_username" ] || device_fail "device B's binding is not the only one left after A's REGISTER was refused"
+printf '   (revoked: its binding gone and its REGISTER refused 401, the other device still registers)\n'
+
+# A device credential with a 60 second lifetime: bound while it lives, then dropped and refused. The wait is
+# bounded; siphon-sip refuses it at its expiry and siphon-pbx drops the binding within about 30 seconds after.
+device_issue "Short lived" 60
+c_username="$device_username" c_password="$device_password"
+[ -n "$device_expires" ] || fail "a device credential issued with ttl_secs 60 came back with no expires_at"
+device_registers "$c_username" "$c_password" 5232 "short-lived device"
+device_wait_bound "$(printf '%s\n%s\n' "$b_username" "$c_username" | sort | paste -sd,)" "short-lived device registered"
+lapsed=""
+for _ in $(seq 100); do
+  [ "$(device_bound)" = "$b_username" ] && { lapsed=1; break; }
+  sleep 1
+done
+[ -n "$lapsed" ] || device_fail "the short-lived device's binding was still listed 100 seconds after it was issued"
+device_refused "$c_username" "$c_password" 5232 "expired device"
+device_registers "$b_username" "$b_password" 5231 "device B after the short-lived one expired"
+printf '   (a 60 second credential lapsed: its binding dropped and its REGISTER refused 401)\n'
+
+fi
 if step 2+13 "an extension on do not disturb is not rung: the caller reaches its own mailbox, and its phone sees no INVITE"; then
 # Two extensions of their own for this and the steps after it, so nothing here leans on state another step left:
 # A has a mailbox and is the one whose calls are handled, B is where they are forwarded to. Each phone registers

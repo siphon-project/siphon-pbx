@@ -18,6 +18,7 @@ import { QrCodeImage } from "../components/QrCode";
 import { Confirm, Modal } from "../components/Modal";
 import { OrganisationOutboundHint, OutboundFlowSelect } from "../components/OutboundFlowSelect";
 import { CallsIn } from "../components/CallsIn";
+import { Devices } from "../components/Devices";
 import { OwnNumberSelect } from "../components/OwnNumberSelect";
 import { Empty, Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
@@ -687,6 +688,8 @@ function ExtensionDetail({
             </dd>
           </dl>
         </div>
+
+        <Devices number={extension.number} registration={registration} disabled={unavailable(viewing, "secret")} />
 
         <div className="stack-tight">
           <span className="section-title">Voicemail</span>

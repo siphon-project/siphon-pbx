@@ -60,6 +60,7 @@ import type {
   CopilotRequest,
   CreationOptionsJSON,
   CredentialState,
+  DeviceCredential,
   DiallingPlanState,
   Enrolment,
   ExchangeKind,
@@ -83,6 +84,8 @@ import type {
   IssuedApiToken,
   IssuedOperatorToken,
   IssuedCredential,
+  IssuedDeviceCredential,
+  NewDeviceCredential,
   IssuedProvisioningLink,
   LiveCall,
   Mailbox,
@@ -961,6 +964,14 @@ export const api = {
     list: () => get<CredentialState[]>("/credentials"),
     issue: (number: string) => post<IssuedCredential>(`/extensions/${segment(number)}/credential`),
     revoke: (number: string) => remove(`/extensions/${segment(number)}/credential`),
+    /** One credential per phone or app on an extension, beside its main one: each revoked alone. */
+    devices: {
+      list: (number: string) => get<DeviceCredential[]>(`/extensions/${segment(number)}/credentials`),
+      issue: (number: string, device: NewDeviceCredential) =>
+        post<IssuedDeviceCredential>(`/extensions/${segment(number)}/credentials`, device),
+      revoke: (number: string, id: string) =>
+        remove(`/extensions/${segment(number)}/credentials/${segment(id)}`),
+    },
   },
 
   /** One-time links that set a phone up with an extension's credential. */

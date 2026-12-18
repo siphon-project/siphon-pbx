@@ -1283,6 +1283,36 @@ export interface IssuedCredential {
   password: string;
 }
 
+/** One device credential of an extension, as listed: never its password. */
+export interface DeviceCredential {
+  id: string;
+  /** What the device registers with, `<number>-<suffix>`. */
+  username: string;
+  label: string | null;
+  realm: string;
+  issued_at: string;
+  /** When siphon-sip stops accepting it; null when it does not expire. */
+  expires_at: string | null;
+  /** Whether the realm is still the organisation's SIP domain; if not, issue a new one. */
+  current: boolean;
+}
+
+/** What a new device credential may say: both fields optional, `{}` for neither. */
+export interface NewDeviceCredential {
+  label?: string;
+  /** How long it works, 60 seconds to 365 days; absent, it never expires. */
+  ttl_secs?: number;
+}
+
+/** A device credential just issued: this is the only time its password is shown. */
+export interface IssuedDeviceCredential {
+  id: string;
+  username: string;
+  realm: string;
+  password: string;
+  expires_at: string | null;
+}
+
 /** A provisioning link just issued: it works once, and only until it expires. */
 export interface IssuedProvisioningLink {
   /** The URL that returns the phone's configuration. */

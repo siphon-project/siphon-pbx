@@ -13,7 +13,8 @@ All notable changes to siphon-pbx are documented here. The format follows
   (migration 0161). One is revoked or expires on its own: its bindings go and the extension's other devices keep
   theirs. siphon-sip maps each onto the extension and refuses it at its expiry. The registration list says which
   credential each binding registered with. The API (`/extensions/{number}/credentials` and the
-  operator mirror) is in; the Extensions page follows.
+  operator mirror) is in, and the Extensions page has a Devices section: add a device with a name and an expiry
+  (the password is shown once), see which are registered, and revoke one. The telephony e2e proves it on the wire.
 
 ### Changed
 
