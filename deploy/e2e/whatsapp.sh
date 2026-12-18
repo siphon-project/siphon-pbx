@@ -613,12 +613,29 @@ wait_logged "$meta_container" '^LISTENING' "the fake Meta edge did not start"
 meta_events() { jq -s -c "$1" "$meta_log"; }
 
 # whatsapp_call <name> <talk seconds>: extension 202 calls $callee_number; the phone's own summary is
-# $work/out/<name>.json.
+# $work/out/<name>.json. The phone registers with a Contact port of its own, and calls only once siphon-pbx's
+# API shows that binding: siphon-pbx learns a registration asynchronously, and until it has, a call on that
+# connection is not yet extension 202's. A real phone registers long before it calls; this one would not.
 whatsapp_call() {
-  local name="$1" talk="$2"
+  local name="$1" talk="$2" contact_port caller_pid stored=""
+  contact_port=$((20000 + RANDOM % 20000))
+  rm -f "$work/out/go-$name"
   in_namespace --rm "$python_image" python /e2e/whatsapp_caller.py --host "$caddy_address" --port 5061 \
     --sni "$sip_domain" --user 202 --realm "$sip_domain" --password "$password_202" --number "$callee_number" \
-    --talk-seconds "$talk" --wait 40 >"$work/caller-$name.log" 2>&1 ||
+    --contact-port "$contact_port" --go-file "/out/go-$name" \
+    --talk-seconds "$talk" --wait 40 >"$work/caller-$name.log" 2>&1 &
+  caller_pid=$!
+  for _ in $(seq 60); do
+    stored="$(api_call GET /extensions/registrations | jq -r --arg port ":$contact_port;" \
+      '[.[] | select(.number == "202") | .contacts[] | select((.contact | contains($port)) and .source != null)]
+       | length')"
+    [ "${stored:-0}" -gt 0 ] && break
+    sleep 0.5
+  done
+  [ "${stored:-0}" -gt 0 ] || { kill "$caller_pid" 2>/dev/null || true
+    fail "202's binding for the call $name never reached siphon-pbx: $(tail -n 5 "$work/caller-$name.log")"; }
+  touch "$work/out/go-$name"
+  wait "$caller_pid" ||
     { tail -n 20 "$work/caller-$name.log" >&2; fail "the phone's call $name did not run"; }
   sed -n 's/^SUMMARY //p' "$work/caller-$name.log" | tail -n 1 >"$work/out/$name.json"
   [ -s "$work/out/$name.json" ] || fail "the phone reported nothing for $name: $(tail -n 5 "$work/caller-$name.log")"

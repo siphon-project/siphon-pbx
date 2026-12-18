@@ -1,5 +1,7 @@
 """whatsapp_caller.py: the requests the placing phone builds."""
 
+import os
+import tempfile
 import unittest
 
 import whatsapp_caller
@@ -26,6 +28,32 @@ class Requests(unittest.TestCase):
         self.assertIn("m=audio 4000 RTP/SAVP 8 0", sdp)
         self.assertIn("a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:key", sdp)
         self.assertNotIn("opus", sdp.lower())
+
+
+class WaitForFile(unittest.TestCase):
+    def test_a_file_that_appears_before_the_deadline_lets_the_call_go(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "go")
+            now = [0.0]
+
+            def sleep(seconds):
+                now[0] += seconds
+                if now[0] >= 1.0:
+                    open(path, "w").close()
+
+            self.assertTrue(whatsapp_caller.wait_for_file(path, 5.0, clock=lambda: now[0], sleep=sleep))
+            self.assertLess(now[0], 5.0)
+
+    def test_a_file_that_never_appears_gives_up_at_the_deadline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "go")
+            now = [0.0]
+
+            def sleep(seconds):
+                now[0] += seconds
+
+            self.assertFalse(whatsapp_caller.wait_for_file(path, 2.0, clock=lambda: now[0], sleep=sleep))
+            self.assertGreaterEqual(now[0], 2.0)
 
 
 if __name__ == "__main__":

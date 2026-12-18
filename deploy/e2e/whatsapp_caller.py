@@ -169,6 +169,17 @@ def place_call(connection, arguments, contact):
     return summary
 
 
+def wait_for_file(path, seconds, clock=time.monotonic, sleep=time.sleep):
+    """Whether `path` exists within `seconds`, checked every tenth of a second."""
+    deadline = clock() + seconds
+    while True:
+        if os.path.exists(path):
+            return True
+        if clock() >= deadline:
+            return False
+        sleep(0.1)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", required=True)
@@ -182,6 +193,11 @@ def main():
     parser.add_argument("--contact-port", type=int, default=5061)
     parser.add_argument("--talk-seconds", type=float, default=8.0)
     parser.add_argument("--wait", type=float, default=40.0, help="seconds to wait for the call's final response")
+    parser.add_argument("--go-file", default=None,
+                        help="after registering, wait for this file to exist before calling: siphon-pbx learns a "
+                             "registration asynchronously, and a call on a binding it has not stored yet is not "
+                             "yet the extension's")
+    parser.add_argument("--go-wait", type=float, default=30.0, help="seconds to wait for --go-file")
     arguments = parser.parse_args()
 
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -193,6 +209,8 @@ def main():
     try:
         contact = desk_phone.register(connection, arguments)
         print("REGISTERED", flush=True)
+        if arguments.go_file and not wait_for_file(arguments.go_file, arguments.go_wait):
+            raise RuntimeError("%s did not appear within %.0f s" % (arguments.go_file, arguments.go_wait))
         summary = place_call(connection, arguments, contact)
     except (RuntimeError, ConnectionError, socket.timeout) as error:
         print("ERROR %s" % error, file=sys.stderr, flush=True)
