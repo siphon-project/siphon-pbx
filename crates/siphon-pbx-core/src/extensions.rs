@@ -918,6 +918,19 @@ pub async fn set_registration_allowed(
             },
         )
         .await?;
+        if !allowed {
+            // The devices' credentials leave the view with it, and siphon-sip may hold each cached: the
+            // bindings are dropped by address of record, which covers every device.
+            crate::credential_changes::record(
+                &transaction,
+                crate::credential_changes::Change::DeviceCredentialsOfExtension {
+                    tenant,
+                    number: number.as_str(),
+                    drops_bindings: false,
+                },
+            )
+            .await?;
+        }
         audit::record(
             &transaction,
             Some(tenant),
@@ -1535,6 +1548,16 @@ pub async fn delete(
         crate::credential_changes::Change::AppIdentityOfExtension {
             tenant,
             number: number.as_str(),
+        },
+    )
+    .await?;
+    // Its devices' credentials go with it as well, and what each registered is removed.
+    crate::credential_changes::record(
+        &transaction,
+        crate::credential_changes::Change::DeviceCredentialsOfExtension {
+            tenant,
+            number: number.as_str(),
+            drops_bindings: true,
         },
     )
     .await?;

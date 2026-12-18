@@ -6,6 +6,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Several SIP credentials per extension, one per device.** An extension can hold device credentials beside its
+  main one, each with a username of its own (`<number>-<suffix>`) and an optional lifetime of 60 seconds to a year
+  (migration 0161). One is revoked or expires on its own: its bindings go and the extension's other devices keep
+  theirs. siphon-sip maps each onto the extension and refuses it at its expiry. The registration list says which
+  credential each binding registered with. The API and the Extensions page follow.
+
 ### Changed
 
 - **siphon-sip 1.25.0, control client 0.21.0.** A registration binding now records the digest username that

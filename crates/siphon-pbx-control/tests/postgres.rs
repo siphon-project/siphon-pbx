@@ -362,6 +362,7 @@ async fn a_feature_code_is_reached_by_the_organisations_own_phone_and_by_nobody_
                 contact: "sip:202@198.51.100.7:47811;transport=tls".to_owned(),
                 source: Some(ours.to_owned()),
                 expires_secs: 120,
+                auth_username: None,
             }],
         },
     )
@@ -478,6 +479,7 @@ async fn a_feature_code_is_reached_by_the_organisations_own_phone_and_by_nobody_
                 contact: "sip:202@198.51.100.8:47811;transport=tls".to_owned(),
                 source: Some(theirs.to_owned()),
                 expires_secs: 120,
+                auth_username: None,
             }],
         },
     )
@@ -557,6 +559,7 @@ async fn a_phone_dialling_a_forward_or_do_not_disturb_code_reaches_it_and_a_stra
                 contact: "sip:202@198.51.100.7:47811;transport=tls".to_owned(),
                 source: Some(ours.to_owned()),
                 expires_secs: 120,
+                auth_username: None,
             }],
         },
     )
@@ -630,6 +633,7 @@ async fn a_code_the_organisation_has_not_claimed_reaches_nothing() {
                 contact: "sip:202@198.51.100.7:47811;transport=tls".to_owned(),
                 source: Some(ours.to_owned()),
                 expires_secs: 120,
+                auth_username: None,
             }],
         },
     )
@@ -700,6 +704,7 @@ async fn a_feature_codes_confirmation_is_played_only_where_the_override_was_set(
                 contact: "sip:202@198.51.100.7:47811;transport=tls".to_owned(),
                 source: Some(ours.to_owned()),
                 expires_secs: 120,
+                auth_username: None,
             }],
         },
     )
@@ -882,6 +887,7 @@ async fn an_extension_is_rung_only_by_its_organisations_phones_and_trunks() {
                 contact: "sip:203@203.0.113.150:47811;transport=tls".to_owned(),
                 source: Some(phone.to_owned()),
                 expires_secs: 120,
+                auth_username: None,
             }],
         },
     )
@@ -914,6 +920,7 @@ async fn an_extension_is_rung_only_by_its_organisations_phones_and_trunks() {
                 contact: "sip:301@203.0.113.160:47811;transport=tls".to_owned(),
                 source: Some(foreign_phone.to_owned()),
                 expires_secs: 120,
+                auth_username: None,
             }],
         },
     )
@@ -1320,11 +1327,13 @@ async fn an_extension_reached_only_by_browsers_is_rung_as_one_and_a_mixed_one_as
         contact: "sip:k3j2h1g0@z9y8x7.invalid;transport=ws".to_owned(),
         source: Some("sip:198.51.100.7:47811;transport=ws".to_owned()),
         expires_secs: 120,
+        auth_username: None,
     };
     let phone = Binding {
         contact: "sip:204@198.51.100.8:47812;transport=tls".to_owned(),
         source: Some("sip:198.51.100.8:47812;transport=tls".to_owned()),
         expires_secs: 120,
+        auth_username: None,
     };
     for (aor, bindings) in [
         ("sip:203@office.test", vec![browser.clone()]),
@@ -1415,6 +1424,7 @@ async fn a_call_from_a_websocket_registration_is_a_browsers_and_from_a_tls_one_a
                     contact: contact.to_owned(),
                     source: Some(source.to_owned()),
                     expires_secs: 120,
+                    auth_username: None,
                 }],
             },
         )
@@ -1488,6 +1498,7 @@ async fn a_phone_that_dials_an_extension_at_the_servers_address_still_reaches_it
                 contact: "sip:203@198.51.100.7:47811;transport=tls".to_owned(),
                 source: Some(source.to_owned()),
                 expires_secs: 120,
+                auth_username: None,
             }],
         },
     )
@@ -1726,6 +1737,7 @@ async fn a_phone_of_another_organisation_calling_one_of_this_ones_numbers_places
                     contact: format!("sip:203@{}", source.trim_start_matches("sip:")),
                     source: Some(source.to_owned()),
                     expires_secs: 120,
+                    auth_username: None,
                 }],
             },
         )
@@ -2681,6 +2693,7 @@ async fn a_number_nothing_claims_is_owed_a_response_only_where_the_source_is_kno
                 contact: "sip:203@203.0.113.20:47811;transport=tls".to_owned(),
                 source: Some(phone.to_owned()),
                 expires_secs: 120,
+                auth_username: None,
             }],
         },
     )
@@ -5468,6 +5481,7 @@ async fn every_call_to_or_from_a_disabled_organisation_is_refused_and_each_works
                 contact: "sip:203@198.51.100.7:47811;transport=tls".to_owned(),
                 source: Some(ours.to_owned()),
                 expires_secs: 120,
+                auth_username: None,
             }],
         },
     )
@@ -5780,6 +5794,7 @@ async fn a_phone_on_another_node_is_rung_with_a_hop_that_node_accepts_only_from_
                     contact: contact.to_owned(),
                     source: Some(contact.replace("202@", "")),
                     expires_secs: 120,
+                    auth_username: None,
                 }],
             },
         )
@@ -6839,6 +6854,7 @@ async fn a_phone_dialling_its_organisations_emergency_number_goes_out_even_when_
                 contact: "sip:202@198.51.100.7:47811;transport=tls".to_owned(),
                 source: Some(ours.to_owned()),
                 expires_secs: 120,
+                auth_username: None,
             }],
         },
     )
@@ -6913,6 +6929,7 @@ async fn a_phone_dialling_a_short_number_nobody_owns_is_refused_and_not_sent_out
                 contact: "sip:202@198.51.100.7:47811;transport=tls".to_owned(),
                 source: Some(ours.to_owned()),
                 expires_secs: 120,
+                auth_username: None,
             }],
         },
     )
@@ -7001,6 +7018,7 @@ async fn a_short_number_nobody_owns_reaches_the_outbound_flow_while_a_trunk_carr
                 contact: "sip:202@198.51.100.7:47811;transport=tls".to_owned(),
                 source: Some(ours.to_owned()),
                 expires_secs: 120,
+                auth_username: None,
             }],
         },
     )
@@ -7172,6 +7190,7 @@ async fn a_number_is_an_emergency_number_only_for_an_organisation_whose_plan_lis
                     contact: contact.to_owned(),
                     source: Some(source.to_owned()),
                     expires_secs: 120,
+                    auth_username: None,
                 }],
             },
         )
@@ -7360,6 +7379,7 @@ async fn a_phone_dials_out_through_its_extensions_own_outbound_flow_and_another_
                     ),
                     source: Some(source.to_owned()),
                     expires_secs: 120,
+                    auth_username: None,
                 }],
             },
         )
@@ -7604,6 +7624,7 @@ async fn a_resolved_directory_reads_an_extension_on_a_call_elsewhere_as_busy() {
                 contact: "sip:202@192.0.2.50:5061;transport=tls".to_owned(),
                 source: Some("sip:192.0.2.50:5061;transport=tls".to_owned()),
                 expires_secs: 120,
+                auth_username: None,
             }],
         },
     )
@@ -7679,6 +7700,7 @@ async fn a_ring_finds_no_phone_for_an_extension_whose_registration_is_off() {
                 contact: "sip:202@192.0.2.50:5061;transport=tls".to_owned(),
                 source: Some("sip:192.0.2.50:5061;transport=tls".to_owned()),
                 expires_secs: 120,
+                auth_username: None,
             }],
         },
     )
@@ -8351,6 +8373,7 @@ mod websocket_strangers {
                     contact: "sip:k3j2h1g0@z9y8x7.invalid;transport=ws".to_owned(),
                     source: Some("sip:198.51.100.7:47811;transport=ws".to_owned()),
                     expires_secs: 120,
+                    auth_username: None,
                 }],
             },
         )
@@ -9149,6 +9172,7 @@ async fn a_registered_phone_inside_metas_networks_is_still_the_organisations_pho
                 contact: "sip:202@192.0.2.10:47811;transport=tls".to_owned(),
                 source: Some(phone.to_owned()),
                 expires_secs: 120,
+                auth_username: None,
             }],
         },
     )

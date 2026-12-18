@@ -11103,6 +11103,7 @@ async fn a_registration_a_node_holds_is_visible_to_the_organisation() {
             contact: "sip:201@192.0.2.50:5061;transport=tls".to_owned(),
             source: Some("sip:192.0.2.50:5061;transport=tls".to_owned()),
             expires_secs: 3600,
+            auth_username: None,
         }]),
     )
     .await
@@ -53077,6 +53078,7 @@ async fn phones_registered(test: &TestDatabase, node: &str) {
                     contact: format!("sip:{number}@{address}:5061;transport=tls"),
                     source: Some(format!("sip:{address}:5061;transport=tls")),
                     expires_secs: 3600,
+                    auth_username: None,
                 }],
             },
         )

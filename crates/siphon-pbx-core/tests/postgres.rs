@@ -1952,7 +1952,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
             125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141,
             142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158,
-            159, 160,
+            159, 160, 161,
         ]
     );
     drop(connection);
@@ -4026,7 +4026,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123,
                 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
                 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
-                156, 157, 158, 159, 160,
+                156, 157, 158, 159, 160, 161,
             ]
         );
     }
@@ -4531,6 +4531,17 @@ async fn publish_claiming(
         )
         .await
         .expect("the destination column the directory reads");
+    // And which credential registered a binding (migration 0161), which every read of the registrations selects.
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "ALTER TABLE extension_registrations ADD COLUMN IF NOT EXISTS auth_username text",
+            &[],
+        )
+        .await
+        .expect("the registration column the directory reads");
     // And the table of business numbers that place WhatsApp calls (migrations 0157 and 0160), which the
     // directory reads to say which can.
     let stood_in = database
@@ -15305,6 +15316,7 @@ fn aor_bindings(aor: &str, bindings: &[(&str, Option<&str>, i64)]) -> AorBinding
                 contact: (*contact).to_owned(),
                 source: source.map(str::to_owned),
                 expires_secs: *expires_secs,
+                auth_username: None,
             })
             .collect(),
     }
@@ -33508,7 +33520,8 @@ async fn every_write_that_changes_what_siphon_sip_reads_records_which_credential
         vec![siphon_pbx_core::credential_changes::Changed {
             realm: "office.test".to_owned(),
             username: None,
-            drops_registration: false
+            drops_registration: false,
+            drops_credential_bindings: false
         }]
     );
     let generation = pending.generation;
@@ -35940,6 +35953,17 @@ async fn try_claiming(
         )
         .await
         .expect("the destination column the directory reads");
+    // And which credential registered a binding (migration 0161), which every read of the registrations selects.
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "ALTER TABLE extension_registrations ADD COLUMN IF NOT EXISTS auth_username text",
+            &[],
+        )
+        .await
+        .expect("the registration column the directory reads");
     // And the table of business numbers that place WhatsApp calls (migrations 0157 and 0160), which the
     // directory reads to say which can.
     let stood_in = database
@@ -44306,7 +44330,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
             105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
             122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138,
             139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
-            156, 157, 158, 159, 160,
+            156, 157, 158, 159, 160, 161,
         ]
     );
     drop(connection);
@@ -44710,7 +44734,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
             106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
             123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
             140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
-            157, 158, 159, 160
+            157, 158, 159, 160, 161
         ]
     );
     assert_eq!(report.schema_version, latest_version());
@@ -44752,6 +44776,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
     expected.insert("deployment_security_policy".to_owned(), 1);
     expected.insert("queue_agent_claims".to_owned(), 0);
     expected.insert("whatsapp_numbers".to_owned(), 0);
+    expected.insert("extension_device_credentials".to_owned(), 0);
     assert_eq!(row_counts(&*connection, "siphon_pbx").await, expected);
     let partitions: i64 = connection
         .query_one(
@@ -53231,4 +53256,1187 @@ async fn bind_a_whatsapp_password(
         Some(&Password::new(password)),
     )
     .await
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Device credentials: several SIP credentials per extension, each with a username of its own and an optional
+// expiry (migration 0161).
+// ---------------------------------------------------------------------------------------------------------
+
+/// One row as siphon-sip reads it: the hashes, the identity it maps to, and whether it expires.
+type CredentialRow = (String, String, String, Option<std::time::SystemTime>);
+
+/// What siphon-sip's own configured query returns for `username`, run as the role siphon-sip reads with.
+/// The query is the one siphon-pbx renders, not a copy of it, so the columns it selects are what is tested.
+async fn what_siphon_sip_really_reads(
+    test: &TestDatabase,
+    username: &str,
+    realm: &str,
+) -> Vec<CredentialRow> {
+    let connection = test.database.get().await.expect("connection");
+    connection
+        .batch_execute("SET ROLE siphon_sip_auth")
+        .await
+        .expect("become siphon-sip");
+    let rows = connection
+        .query(
+            siphon_pbx_core::siphon_sip::CREDENTIAL_QUERY,
+            &[&username, &realm],
+        )
+        .await
+        .expect("the configured query");
+    connection
+        .batch_execute("RESET ROLE")
+        .await
+        .expect("reset role");
+    rows.iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+        .collect()
+}
+
+const DEVICE_REALM: &str = "sip.office.test";
+
+/// How many device credentials exist, across every organisation.
+async fn device_credential_count(test: &TestDatabase) -> i64 {
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .query_one("SELECT count(*) FROM extension_device_credentials", &[])
+        .await
+        .expect("count")
+        .get(0)
+}
+
+/// An organisation with a SIP domain, its administrator, and extension 201 with a main credential.
+async fn with_a_registering_extension() -> (
+    TestDatabase,
+    TenantId,
+    sessions::SessionUser,
+    ExtensionId,
+    siphon_pbx_core::sip_credentials::IssuedCredential,
+) {
+    let (test, tenant, _user) = set_up().await;
+    registering(&test, &tenant).await;
+    let administrator = the_administrator(&test, &tenant).await;
+    let number = ExtensionId::from("201");
+    let main = sip_credentials::issue(
+        &test.database,
+        Actor::User(&administrator),
+        SecretAuthority::Granted,
+        &tenant,
+        &number,
+    )
+    .await
+    .expect("the main credential");
+    (test, tenant, administrator, number, main)
+}
+
+#[tokio::test]
+async fn the_device_credentials_migration_is_expanding() {
+    let migration = MIGRATIONS
+        .iter()
+        .find(|migration| migration.version == 161)
+        .expect("migration 161");
+    assert_eq!(migration.compatible_from, 160, "0161 is expanding");
+}
+
+/// Two devices and the main credential all answer siphon-sip's own query by their own usernames, each with the
+/// digests made for that username and the extension number as the identity. The control is the main credential
+/// beside them, untouched, and the unknown username that returns nothing.
+#[tokio::test]
+async fn two_devices_and_the_main_credential_all_resolve_through_the_view_to_one_extension() {
+    let (test, tenant, administrator, number, main) = with_a_registering_extension().await;
+    let database = &test.database;
+    let by = Actor::User(&administrator);
+    let before = the_credential_view(&test).await;
+    let generation = credential_generation(&test).await;
+
+    let desk = sip_credentials::issue_device(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        &number,
+        Some("  Desk phone ".to_owned()),
+        None,
+    )
+    .await
+    .expect("the desk phone");
+    let generation = every_change_is_recorded(&test, "issuing a device", &before, generation).await;
+    let before = the_credential_view(&test).await;
+    let app = sip_credentials::issue_device(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        &number,
+        None,
+        Some(std::time::Duration::from_secs(3600)),
+    )
+    .await
+    .expect("the app");
+    every_change_is_recorded(&test, "issuing a second device", &before, generation).await;
+
+    for issued in [&desk, &app] {
+        // `<number>-<suffix>`: six lower-case base32 characters, which no extension number can be.
+        let suffix = issued
+            .username
+            .strip_prefix("201-")
+            .unwrap_or_else(|| panic!("{} does not start with the number", issued.username));
+        assert_eq!(suffix.len(), 6, "{}", issued.username);
+        assert!(
+            suffix
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || (b'2'..=b'7').contains(&byte)),
+            "{}",
+            issued.username
+        );
+        assert_eq!(issued.realm, DEVICE_REALM);
+        assert_eq!(
+            issued.password.chars().count(),
+            sip_credentials::PASSWORD_CHARS
+        );
+    }
+    assert_ne!(desk.username, app.username);
+    assert_ne!(desk.password, app.password);
+    assert_eq!(desk.expires_at, None);
+    assert!(app.expires_at.is_some());
+
+    // Each resolves by its own username, to the digests of its own password, mapping to extension 201. The
+    // known-answer is the digest computed here from the password the issue returned.
+    for (issued, expires) in [(&desk, false), (&app, true)] {
+        let read = what_siphon_sip_really_reads(&test, &issued.username, DEVICE_REALM).await;
+        assert_eq!(read.len(), 1, "{}", issued.username);
+        assert_eq!(
+            read[0].0,
+            sip_credentials::ha1_md5(&issued.username, DEVICE_REALM, &issued.password)
+        );
+        assert_eq!(
+            read[0].1,
+            sip_credentials::ha1_sha256(&issued.username, DEVICE_REALM, &issued.password)
+        );
+        assert_eq!(read[0].2, "201");
+        assert_eq!(read[0].3.is_some(), expires, "{}", issued.username);
+    }
+    // The main credential is as it was: its own username, the number as identity, and no expiry.
+    let read = what_siphon_sip_really_reads(&test, "201", DEVICE_REALM).await;
+    assert_eq!(
+        read,
+        vec![(
+            sip_credentials::ha1_md5("201", DEVICE_REALM, &main.password),
+            sip_credentials::ha1_sha256("201", DEVICE_REALM, &main.password),
+            "201".to_owned(),
+            None
+        )]
+    );
+    // A username nobody was issued, in the same realm, reads nothing.
+    assert!(
+        what_siphon_sip_really_reads(&test, "201-aaaaaa", DEVICE_REALM)
+            .await
+            .is_empty()
+    );
+    // And a device's username in another realm reads nothing: the realm is part of the key.
+    assert!(
+        what_siphon_sip_really_reads(&test, &desk.username, "other.test")
+            .await
+            .is_empty()
+    );
+    // The query the release before this one ran (the first four columns) still answers.
+    assert_eq!(
+        what_siphon_sip_reads(&test, &desk.username, DEVICE_REALM)
+            .await
+            .len(),
+        1
+    );
+
+    // The list says which devices there are and never a secret: a password is kept nowhere.
+    let listed = sip_credentials::list_devices(database, &tenant, &number)
+        .await
+        .expect("list");
+    assert_eq!(listed.len(), 2);
+    let listed_desk = listed
+        .iter()
+        .find(|device| device.id == desk.id)
+        .expect("the desk phone");
+    assert_eq!(listed_desk.username, desk.username);
+    assert_eq!(listed_desk.label.as_deref(), Some("Desk phone"));
+    assert!(listed_desk.current);
+    assert_eq!(listed_desk.expires_at, None);
+    assert!(
+        listed
+            .iter()
+            .find(|device| device.id == app.id)
+            .expect("the app")
+            .expires_at
+            .is_some()
+    );
+    let stored: Vec<String> = database
+        .get()
+        .await
+        .expect("connection")
+        .query(
+            "SELECT row_to_json(extension_device_credentials)::text FROM extension_device_credentials",
+            &[],
+        )
+        .await
+        .expect("stored")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    for (row, issued) in stored.iter().zip([&desk, &app]) {
+        assert!(!row.contains(&issued.password), "{row}");
+    }
+    // The main credential's own list does not grow a device.
+    assert_eq!(
+        sip_credentials::list(database, &tenant)
+            .await
+            .expect("list")
+            .len(),
+        1
+    );
+    // The role siphon-sip reads with still reads the view and nothing beside it.
+    let connection = database.get().await.expect("connection");
+    connection
+        .batch_execute("SET ROLE siphon_sip_auth")
+        .await
+        .expect("become siphon-sip");
+    let refused = connection
+        .query("SELECT 1 FROM extension_device_credentials", &[])
+        .await
+        .expect_err("the table");
+    assert_eq!(refused.code(), Some(&SqlState::INSUFFICIENT_PRIVILEGE));
+    connection
+        .batch_execute("RESET ROLE")
+        .await
+        .expect("reset role");
+    drop(connection);
+
+    // Each issue is audited under the account that made it, by username, and never a password.
+    let entries = audit_entries(database).await;
+    let issued_entries: Vec<&audit::Entry> = entries
+        .iter()
+        .filter(|entry| entry.action == "credential.device_issued")
+        .collect();
+    assert_eq!(issued_entries.len(), 2);
+    assert!(
+        issued_entries
+            .iter()
+            .all(|entry| entry.actor == administrator.name)
+    );
+    assert!(
+        issued_entries
+            .iter()
+            .any(|entry| entry.subject == desk.username)
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_unknown_extension_and_an_organisation_without_a_domain_get_no_device_credential() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    // No SIP domain yet.
+    assert!(matches!(
+        sip_credentials::issue_device(
+            database,
+            by,
+            SecretAuthority::Granted,
+            &tenant,
+            &ExtensionId::from("201"),
+            None,
+            None
+        )
+        .await,
+        Err(Error::Conflict(_))
+    ));
+    registering(&test, &tenant).await;
+    assert!(matches!(
+        sip_credentials::issue_device(
+            database,
+            by,
+            SecretAuthority::Granted,
+            &tenant,
+            &ExtensionId::from("299"),
+            None,
+            None
+        )
+        .await,
+        Err(Error::NotFound("extension"))
+    ));
+    assert_eq!(device_credential_count(&test).await, 0);
+    // The positive control: the same call for an extension that exists issues.
+    sip_credentials::issue_device(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        &ExtensionId::from("201"),
+        None,
+        None,
+    )
+    .await
+    .expect("issued");
+    assert_eq!(device_credential_count(&test).await, 1);
+    test.finish().await.expect("cleanup");
+}
+
+/// Revoking one device takes that device's credential and the bindings it registered, and leaves the other
+/// device and the main credential working. The control is the second revoke, which finds nothing, and the
+/// same id under another extension's number, which finds nothing either.
+#[tokio::test]
+async fn revoking_one_device_leaves_the_other_and_the_main_credential() {
+    let (test, tenant, administrator, number, main) = with_a_registering_extension().await;
+    let database = &test.database;
+    let by = Actor::User(&administrator);
+    let issue = |label: &'static str| {
+        sip_credentials::issue_device(
+            database,
+            by,
+            SecretAuthority::Granted,
+            &tenant,
+            &number,
+            Some(label.to_owned()),
+            None,
+        )
+    };
+    let lost = issue("Lost phone").await.expect("lost");
+    let kept = issue("Desk phone").await.expect("kept");
+    let before = the_credential_view(&test).await;
+    let generation_before = credential_generation(&test).await;
+
+    // Another extension's number cannot reach this device's id.
+    assert!(matches!(
+        sip_credentials::revoke_device(
+            database,
+            by,
+            SecretAuthority::Granted,
+            &tenant,
+            &ExtensionId::from("202"),
+            &lost.id
+        )
+        .await,
+        Err(Error::NotFound("credential"))
+    ));
+    // An id that is not an id at all is not found rather than a database error.
+    assert!(matches!(
+        sip_credentials::revoke_device(
+            database,
+            by,
+            SecretAuthority::Granted,
+            &tenant,
+            &number,
+            "not-a-uuid"
+        )
+        .await,
+        Err(Error::NotFound("credential"))
+    ));
+    assert_eq!(
+        what_siphon_sip_really_reads(&test, &lost.username, DEVICE_REALM)
+            .await
+            .len(),
+        1,
+        "a refused revoke took the credential"
+    );
+
+    sip_credentials::revoke_device(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        &number,
+        &lost.id,
+    )
+    .await
+    .expect("revoke");
+    every_change_is_recorded(&test, "revoking a device", &before, generation_before).await;
+    assert!(
+        what_siphon_sip_really_reads(&test, &lost.username, DEVICE_REALM)
+            .await
+            .is_empty()
+    );
+    // The other device and the main credential read exactly what they did.
+    assert_eq!(
+        what_siphon_sip_really_reads(&test, &kept.username, DEVICE_REALM)
+            .await
+            .len(),
+        1
+    );
+    assert_eq!(
+        what_siphon_sip_really_reads(&test, "201", DEVICE_REALM).await[0].0,
+        sip_credentials::ha1_md5("201", DEVICE_REALM, &main.password)
+    );
+    let listed = sip_credentials::list_devices(database, &tenant, &number)
+        .await
+        .expect("list");
+    assert_eq!(
+        listed
+            .iter()
+            .map(|device| device.id.as_str())
+            .collect::<Vec<_>>(),
+        [kept.id.as_str()]
+    );
+
+    // Every node is told to drop the cached hash and the bindings of that one username, and no other.
+    let pending = siphon_pbx_core::credential_changes::since(database, Some(generation_before))
+        .await
+        .expect("changes");
+    let revoked: Vec<_> = pending
+        .changes
+        .iter()
+        .filter(|changed| changed.username.as_deref() == Some(lost.username.as_str()))
+        .collect();
+    assert_eq!(revoked.len(), 1, "{:?}", pending.changes);
+    assert!(revoked[0].drops_credential_bindings);
+    assert!(!revoked[0].drops_registration);
+    assert!(
+        pending
+            .changes
+            .iter()
+            .all(|changed| changed.username.as_deref() != Some(kept.username.as_str()))
+    );
+    assert!(
+        siphon_pbx_core::system::credential_cache::withdrawn_credentials(&pending)
+            .contains(&(DEVICE_REALM.to_owned(), lost.username.clone()))
+    );
+    // The issue was a change that drops nothing: the positive control for the flag.
+    let issued = siphon_pbx_core::credential_changes::since(database, Some(0))
+        .await
+        .expect("changes");
+    assert!(
+        issued
+            .changes
+            .iter()
+            .filter(|changed| changed.username.as_deref() == Some(kept.username.as_str()))
+            .all(|changed| !changed.drops_credential_bindings)
+    );
+
+    assert!(matches!(
+        sip_credentials::revoke_device(
+            database,
+            by,
+            SecretAuthority::Granted,
+            &tenant,
+            &number,
+            &lost.id
+        )
+        .await,
+        Err(Error::NotFound("credential"))
+    ));
+    assert!(
+        audit_entries(database)
+            .await
+            .iter()
+            .any(|entry| entry.action == "credential.device_revoked"
+                && entry.subject == lost.username)
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// An expired credential is still in the view with its expiry in the past (siphon-sip refuses it at that
+/// instant, whether cached or not) until the sweep deletes it, which records the change that removes its
+/// bindings and the audit entry; the one not yet expired is not touched, and a second sweep does nothing.
+#[tokio::test]
+async fn the_sweep_removes_an_expired_device_credential_and_leaves_one_that_has_not_expired() {
+    let (test, tenant, administrator, number, _main) = with_a_registering_extension().await;
+    let database = &test.database;
+    let by = Actor::User(&administrator);
+    let ttl = Some(std::time::Duration::from_secs(60));
+    let lapsing = sip_credentials::issue_device(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        &number,
+        None,
+        ttl,
+    )
+    .await
+    .expect("lapsing");
+    let lasting = sip_credentials::issue_device(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        &number,
+        None,
+        ttl,
+    )
+    .await
+    .expect("lasting");
+    let forever = sip_credentials::issue_device(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        &number,
+        None,
+        None,
+    )
+    .await
+    .expect("forever");
+
+    // Nothing has expired: a sweep now removes nothing, which is the control for the one below.
+    assert_eq!(
+        sip_credentials::expire_devices(database)
+            .await
+            .expect("sweep"),
+        0
+    );
+    assert_eq!(device_credential_count(&test).await, 3);
+
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE extension_device_credentials SET expires_at = now() - interval '5 seconds'
+             WHERE username = $1",
+            &[&lapsing.username],
+        )
+        .await
+        .expect("let it lapse");
+    let read = what_siphon_sip_really_reads(&test, &lapsing.username, DEVICE_REALM).await;
+    assert_eq!(read.len(), 1, "an expired row is read until the sweep");
+    assert!(
+        read[0].3.expect("an expiry") < std::time::SystemTime::now(),
+        "its expiry is in the past, which is what siphon-sip refuses it by"
+    );
+    let generation = credential_generation(&test).await;
+    let before = the_credential_view(&test).await;
+
+    assert_eq!(
+        sip_credentials::expire_devices(database)
+            .await
+            .expect("sweep"),
+        1
+    );
+    every_change_is_recorded(&test, "the sweep", &before, generation).await;
+    assert!(
+        what_siphon_sip_really_reads(&test, &lapsing.username, DEVICE_REALM)
+            .await
+            .is_empty()
+    );
+    for kept in [&lasting, &forever] {
+        assert_eq!(
+            what_siphon_sip_really_reads(&test, &kept.username, DEVICE_REALM)
+                .await
+                .len(),
+            1,
+            "{}",
+            kept.username
+        );
+    }
+    let pending = siphon_pbx_core::credential_changes::since(database, Some(generation))
+        .await
+        .expect("changes");
+    assert_eq!(pending.changes.len(), 1, "{:?}", pending.changes);
+    assert_eq!(
+        pending.changes[0].username.as_deref(),
+        Some(lapsing.username.as_str())
+    );
+    assert!(pending.changes[0].drops_credential_bindings);
+    // The audit entry names the account that issued it, and says it expired.
+    let entry = audit_entries(database)
+        .await
+        .into_iter()
+        .find(|entry| entry.action == "credential.device_expired")
+        .expect("an audit entry for the expiry");
+    assert_eq!(entry.subject, lapsing.username);
+    assert_eq!(entry.actor, administrator.name);
+    assert_eq!(entry.organisation_id.as_ref(), Some(&tenant));
+    // Idempotent: the row is gone, so a second sweep (another node's) records nothing more.
+    assert_eq!(
+        sip_credentials::expire_devices(database)
+            .await
+            .expect("sweep"),
+        0
+    );
+    assert_eq!(credential_generation(&test).await, pending.generation);
+    test.finish().await.expect("cleanup");
+}
+
+/// Two nodes sweeping at the same moment delete each row once and record each change once.
+#[tokio::test]
+async fn two_sweeps_at_once_record_each_expiry_once() {
+    let (test, tenant, administrator, number, _main) = with_a_registering_extension().await;
+    let database = &test.database;
+    let by = Actor::User(&administrator);
+    for _ in 0..6 {
+        sip_credentials::issue_device(
+            database,
+            by,
+            SecretAuthority::Granted,
+            &tenant,
+            &number,
+            None,
+            Some(std::time::Duration::from_secs(60)),
+        )
+        .await
+        .expect("issue");
+    }
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE extension_device_credentials SET expires_at = now() - interval '1 second'",
+            &[],
+        )
+        .await
+        .expect("let them lapse");
+    let generation = credential_generation(&test).await;
+    let (first, second) = tokio::join!(
+        sip_credentials::expire_devices(database),
+        sip_credentials::expire_devices(database)
+    );
+    assert_eq!(first.expect("sweep") + second.expect("sweep"), 6);
+    assert_eq!(device_credential_count(&test).await, 0);
+    let pending = siphon_pbx_core::credential_changes::since(database, Some(generation))
+        .await
+        .expect("changes");
+    assert_eq!(pending.changes.len(), 6, "{:?}", pending.changes);
+    let named: std::collections::BTreeSet<_> = pending
+        .changes
+        .iter()
+        .filter_map(|changed| changed.username.clone())
+        .collect();
+    assert_eq!(named.len(), 6, "a username was recorded twice");
+    let expired = audit_entries(database)
+        .await
+        .iter()
+        .filter(|entry| entry.action == "credential.device_expired")
+        .count();
+    assert_eq!(expired, 6);
+    test.finish().await.expect("cleanup");
+}
+
+/// Switching registration off hides the main credential and every device's from siphon-sip, and flushes each
+/// device's cached hash on every node; switching it on shows them again, the same ones.
+#[tokio::test]
+async fn registration_off_hides_every_device_credential_and_on_shows_them_again() {
+    let (test, tenant, administrator, number, _main) = with_a_registering_extension().await;
+    let database = &test.database;
+    let by = Actor::User(&administrator);
+    let device = sip_credentials::issue_device(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        &number,
+        None,
+        None,
+    )
+    .await
+    .expect("device");
+    let before = the_credential_view(&test).await;
+    assert!(before.contains_key(&(DEVICE_REALM.to_owned(), device.username.clone())));
+    let generation = credential_generation(&test).await;
+
+    extensions::set_registration_allowed(database, by, &tenant, &number, false)
+        .await
+        .expect("off");
+    assert!(
+        what_siphon_sip_really_reads(&test, &device.username, DEVICE_REALM)
+            .await
+            .is_empty(),
+        "a switched-off extension's device can still register"
+    );
+    assert!(
+        what_siphon_sip_really_reads(&test, "201", DEVICE_REALM)
+            .await
+            .is_empty()
+    );
+    every_change_is_recorded(&test, "switching registration off", &before, generation).await;
+    // Another extension's device is not hidden: the control.
+    let other = sip_credentials::issue_device(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        &ExtensionId::from("202"),
+        None,
+        None,
+    )
+    .await
+    .expect("other device");
+    assert_eq!(
+        what_siphon_sip_really_reads(&test, &other.username, DEVICE_REALM)
+            .await
+            .len(),
+        1
+    );
+    // The credential is kept: the page still lists it, and it is current.
+    assert!(
+        sip_credentials::list_devices(database, &tenant, &number)
+            .await
+            .expect("list")[0]
+            .current
+    );
+
+    extensions::set_registration_allowed(database, by, &tenant, &number, true)
+        .await
+        .expect("on");
+    let read = what_siphon_sip_really_reads(&test, &device.username, DEVICE_REALM).await;
+    assert_eq!(
+        read[0].0,
+        sip_credentials::ha1_md5(&device.username, DEVICE_REALM, &device.password)
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// Deleting an extension takes its devices' credentials with it, and every node is told of each, to drop the
+/// bindings too.
+#[tokio::test]
+async fn deleting_an_extension_deletes_its_device_credentials_and_records_each() {
+    let (test, tenant, administrator, _number, _main) = with_a_registering_extension().await;
+    let database = &test.database;
+    let by = Actor::User(&administrator);
+    let doomed = ExtensionId::from("251");
+    extensions::create(database, by, &tenant, &an_extension("251"))
+        .await
+        .expect("extension");
+    let mut usernames = Vec::new();
+    for _ in 0..2 {
+        usernames.push(
+            sip_credentials::issue_device(
+                database,
+                by,
+                SecretAuthority::Granted,
+                &tenant,
+                &doomed,
+                None,
+                None,
+            )
+            .await
+            .expect("device")
+            .username,
+        );
+    }
+    // A device of an extension that stays: the control for what is deleted.
+    let stays = sip_credentials::issue_device(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        &ExtensionId::from("201"),
+        None,
+        None,
+    )
+    .await
+    .expect("device");
+    let before = the_credential_view(&test).await;
+    let generation = credential_generation(&test).await;
+
+    extensions::delete(database, by, &tenant, &doomed)
+        .await
+        .expect("delete");
+    assert_eq!(device_credential_count(&test).await, 1);
+    for username in &usernames {
+        assert!(
+            what_siphon_sip_really_reads(&test, username, DEVICE_REALM)
+                .await
+                .is_empty()
+        );
+    }
+    assert_eq!(
+        what_siphon_sip_really_reads(&test, &stays.username, DEVICE_REALM)
+            .await
+            .len(),
+        1
+    );
+    every_change_is_recorded(&test, "deleting an extension", &before, generation).await;
+    let pending = siphon_pbx_core::credential_changes::since(database, Some(generation))
+        .await
+        .expect("changes");
+    let dropped: std::collections::BTreeSet<String> =
+        siphon_pbx_core::system::credential_cache::withdrawn_credentials(&pending)
+            .into_iter()
+            .map(|(_, username)| username)
+            .collect();
+    assert_eq!(dropped, usernames.iter().cloned().collect());
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_lifetime_and_a_label_outside_their_bounds_are_refused_and_inside_them_accepted() {
+    use std::time::Duration;
+    let (test, tenant, administrator, number, _main) = with_a_registering_extension().await;
+    let database = &test.database;
+    let by = Actor::User(&administrator);
+    let issue = |label: Option<String>, ttl: Option<Duration>| {
+        sip_credentials::issue_device(
+            database,
+            by,
+            SecretAuthority::Granted,
+            &tenant,
+            &number,
+            label,
+            ttl,
+        )
+    };
+    for ttl in [
+        Duration::ZERO,
+        Duration::from_secs(59),
+        Duration::from_secs(365 * 86_400 + 1),
+        Duration::from_secs(u64::MAX / 2),
+    ] {
+        assert!(
+            matches!(issue(None, Some(ttl)).await, Err(Error::Invalid(_))),
+            "{ttl:?}"
+        );
+    }
+    for label in ["x".repeat(65), "a\nb".to_owned()] {
+        assert!(
+            matches!(
+                issue(Some(label.clone()), None).await,
+                Err(Error::Invalid(_))
+            ),
+            "{label:?}"
+        );
+    }
+    assert_eq!(
+        device_credential_count(&test).await,
+        0,
+        "a refusal stored one"
+    );
+
+    // The edges are inside: a minute, a year, and 64 characters.
+    for ttl in [Duration::from_secs(60), Duration::from_secs(365 * 86_400)] {
+        let issued = issue(None, Some(ttl)).await.expect("within bounds");
+        let left =
+            issued.expires_at.expect("expiry").as_second() - jiff::Timestamp::now().as_second();
+        let wanted = i64::try_from(ttl.as_secs()).expect("fits");
+        assert!(
+            (wanted - 5..=wanted + 5).contains(&left),
+            "{left} for {ttl:?}"
+        );
+    }
+    issue(Some("x".repeat(64)), None)
+        .await
+        .expect("64 characters");
+    // An empty label is none, not an empty string.
+    let blank = issue(Some("   ".to_owned()), None).await.expect("blank");
+    let listed = sip_credentials::list_devices(database, &tenant, &number)
+        .await
+        .expect("list");
+    assert_eq!(
+        listed
+            .iter()
+            .find(|device| device.id == blank.id)
+            .expect("listed")
+            .label,
+        None
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// The refusals the main credential has, for the device credentials: a token without the scope, and a view of
+/// the organisation. Nothing is stored and nothing audited; the control is the same call with the authority.
+#[tokio::test]
+async fn a_device_credential_needs_the_authority_for_it() {
+    let (test, tenant, administrator, number, _main) = with_a_registering_extension().await;
+    let database = &test.database;
+    let by = Actor::User(&administrator);
+    let without = SecretAuthority::WithoutTheScope("extensions:credentials");
+    let audited = audit_entries(database).await.len();
+
+    for refused in [
+        sip_credentials::issue_device(database, by, without, &tenant, &number, None, None)
+            .await
+            .map(|_| ()),
+        sip_credentials::revoke_device(database, by, without, &tenant, &number, "any").await,
+    ] {
+        assert!(
+            matches!(
+                refused,
+                Err(Error::NeedsSecretScope("extensions:credentials"))
+            ),
+            "{refused:?}"
+        );
+    }
+    for refused in [
+        sip_credentials::issue_device(
+            database,
+            by,
+            SecretAuthority::ClosedInAView,
+            &tenant,
+            &number,
+            None,
+            None,
+        )
+        .await
+        .map(|_| ()),
+        sip_credentials::revoke_device(
+            database,
+            by,
+            SecretAuthority::ClosedInAView,
+            &tenant,
+            &number,
+            "any",
+        )
+        .await,
+    ] {
+        assert!(
+            matches!(refused, Err(Error::HoldsASecret(_))),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(device_credential_count(&test).await, 0);
+    assert_eq!(audit_entries(database).await.len(), audited);
+
+    // THE POSITIVE CONTROL: with the authority the same calls issue and revoke.
+    let issued = sip_credentials::issue_device(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        &number,
+        None,
+        None,
+    )
+    .await
+    .expect("issued");
+    assert_eq!(device_credential_count(&test).await, 1);
+    // A refused revoke left it in place; a granted one takes it away.
+    assert!(matches!(
+        sip_credentials::revoke_device(database, by, without, &tenant, &number, &issued.id).await,
+        Err(Error::NeedsSecretScope(_))
+    ));
+    assert_eq!(device_credential_count(&test).await, 1);
+    sip_credentials::revoke_device(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        &number,
+        &issued.id,
+    )
+    .await
+    .expect("revoked");
+    assert_eq!(device_credential_count(&test).await, 0);
+    test.finish().await.expect("cleanup");
+}
+
+/// Issue many and revoke them all, and the table is where it started: nothing is left behind by either the
+/// revokes or the sweep.
+#[tokio::test]
+async fn issuing_and_revoking_many_device_credentials_leaves_the_table_where_it_started() {
+    let (test, tenant, administrator, number, _main) = with_a_registering_extension().await;
+    let database = &test.database;
+    let by = Actor::User(&administrator);
+    let baseline = device_credential_count(&test).await;
+    let view_baseline = the_credential_view(&test).await;
+    let mut issued = Vec::new();
+    for round in 0..12 {
+        issued.push(
+            sip_credentials::issue_device(
+                database,
+                by,
+                SecretAuthority::Granted,
+                &tenant,
+                &number,
+                Some(format!("device {round}")),
+                (round % 2 == 0).then(|| std::time::Duration::from_secs(120)),
+            )
+            .await
+            .expect("issue"),
+        );
+    }
+    assert_eq!(device_credential_count(&test).await, baseline + 12);
+    let usernames: std::collections::BTreeSet<&str> = issued
+        .iter()
+        .map(|device| device.username.as_str())
+        .collect();
+    assert_eq!(usernames.len(), 12, "two devices were given one username");
+    for device in &issued {
+        sip_credentials::revoke_device(
+            database,
+            by,
+            SecretAuthority::Granted,
+            &tenant,
+            &number,
+            &device.id,
+        )
+        .await
+        .expect("revoke");
+    }
+    assert_eq!(device_credential_count(&test).await, baseline);
+    assert_eq!(the_credential_view(&test).await, view_baseline);
+    assert_eq!(
+        sip_credentials::expire_devices(database)
+            .await
+            .expect("sweep"),
+        0
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// What each node does with a revoked device, against a real database and a real socket: flushes that one
+/// username and asks its own siphon-sip to remove the bindings that credential registered, by the query siphon-sip
+/// v1.25.0 reads. Nothing bound (404) is success; a refusal is retried on the next pass and not dropped.
+#[tokio::test]
+async fn each_node_removes_the_bindings_of_a_revoked_device_and_retries_a_refused_removal() {
+    use siphon_pbx_core::system::credential_cache::{Flushed, Pass, sync_once};
+    use siphon_pbx_core::system::sip_admin::SipAdmin;
+
+    let (test, tenant, administrator, number, _main) = with_a_registering_extension().await;
+    let database = &test.database;
+    let by = Actor::User(&administrator);
+    let device = sip_credentials::issue_device(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        &number,
+        None,
+        None,
+    )
+    .await
+    .expect("device");
+
+    let removed = r#"{"status":"removed","removed":[{"aor":"sip:201@sip.office.test","uri":"sip:201@192.0.2.10:5060"}]}"#;
+    let (bound_url, bound_seen) = a_siphon_sip_admin_replying(vec![
+        (204, String::new()),
+        (204, String::new()),
+        (200, removed.to_owned()),
+    ]);
+    let (unbound_url, unbound_seen) = a_siphon_sip_admin_replying(vec![
+        (204, String::new()),
+        (204, String::new()),
+        (404, r#"{"error":"not found"}"#.to_owned()),
+    ]);
+    let (refusing_url, refusing_seen) = a_siphon_sip_admin_replying(vec![
+        (204, String::new()),
+        (204, String::new()),
+        (500, String::new()),
+        (204, String::new()),
+        (200, removed.to_owned()),
+    ]);
+    let nodes = [
+        SipAdmin::new(&bound_url, "s3cret").expect("a client"),
+        SipAdmin::new(&unbound_url, "s3cret").expect("a client"),
+        SipAdmin::new(&refusing_url, "s3cret").expect("a client"),
+    ];
+    let mut places = Vec::new();
+    for node in &nodes {
+        let (at, _) = sync_once(database, node, Flushed::default()).await;
+        places.push(at);
+    }
+    sip_credentials::revoke_device(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        &number,
+        &device.id,
+    )
+    .await
+    .expect("revoke");
+    let flush = format!(
+        r#"/admin/auth/cache/invalidate {{"realm":"{DEVICE_REALM}","username":"{}"}}"#,
+        device.username
+    );
+    let removal = format!(
+        "/admin/registrations?auth_username={}&realm={DEVICE_REALM} ",
+        device.username
+    );
+
+    let (first_at, pass) = sync_once(database, &nodes[0], places[0]).await;
+    assert!(matches!(pass, Pass::Flushed(_)), "{pass:?}");
+    assert_ne!(first_at, places[0]);
+    assert_eq!(
+        bound_seen.lock().unwrap()[1..],
+        [flush.clone(), removal.clone()]
+    );
+
+    let (second_at, pass) = sync_once(database, &nodes[1], places[1]).await;
+    assert!(
+        matches!(pass, Pass::Flushed(_)),
+        "nothing bound is not a failure: {pass:?}"
+    );
+    assert_eq!(second_at, first_at);
+    assert_eq!(
+        unbound_seen.lock().unwrap()[1..],
+        [flush.clone(), removal.clone()]
+    );
+
+    let (still_at, pass) = sync_once(database, &nodes[2], places[2]).await;
+    assert!(matches!(pass, Pass::Failed { .. }), "{pass:?}");
+    assert_eq!(still_at, places[2], "a refused removal moved the node on");
+    let (third_at, pass) = sync_once(database, &nodes[2], still_at).await;
+    assert!(matches!(pass, Pass::Flushed(_)), "{pass:?}");
+    assert_eq!(third_at, first_at);
+    assert_eq!(
+        refusing_seen.lock().unwrap()[1..],
+        [flush.clone(), removal.clone(), flush, removal]
+    );
+    // With nothing revoked since, a pass asks nothing: the control for the requests above.
+    let (_, pass) = sync_once(database, &nodes[0], first_at).await;
+    assert_eq!(pass, Pass::Current);
+    assert_eq!(bound_seen.lock().unwrap().len(), 3);
+    test.finish().await.expect("cleanup");
+}
+
+/// Which credential registered a binding is kept with it and read back, so the page can say which device is
+/// registered. The control is a binding with no credential recorded (a phone that did not authenticate).
+#[tokio::test]
+async fn a_binding_keeps_the_digest_username_that_registered_it() {
+    let (test, tenant, _) = set_up().await;
+    let node = registering(&test, &tenant).await;
+    let database = &test.database;
+    let mut desk = Binding {
+        contact: "sip:201@192.0.2.10:5060".to_owned(),
+        source: Some("sip:192.0.2.10:5060;transport=udp".to_owned()),
+        expires_secs: 300,
+        auth_username: Some("201-k3x9qa".to_owned()),
+    };
+    let mut anonymous = desk.clone();
+    anonymous.contact = "sip:201@192.0.2.11:5060".to_owned();
+    anonymous.auth_username = None;
+    registrations::record_extension(
+        database,
+        &node,
+        &AorBindings {
+            aor: "sip:201@sip.office.test".to_owned(),
+            bindings: vec![desk.clone(), anonymous],
+        },
+    )
+    .await
+    .expect("record");
+    let listed = registrations::list_extensions(database, &tenant)
+        .await
+        .expect("list");
+    assert_eq!(listed.len(), 1);
+    let usernames: Vec<(&str, Option<&str>)> = listed[0]
+        .contacts
+        .iter()
+        .map(|contact| (contact.contact.as_str(), contact.auth_username.as_deref()))
+        .collect();
+    assert_eq!(
+        usernames,
+        [
+            ("sip:201@192.0.2.10:5060", Some("201-k3x9qa")),
+            ("sip:201@192.0.2.11:5060", None)
+        ]
+    );
+    // A refresh by another credential replaces it.
+    desk.auth_username = Some("201".to_owned());
+    registrations::record_extension(
+        database,
+        &node,
+        &AorBindings {
+            aor: "sip:201@sip.office.test".to_owned(),
+            bindings: vec![desk],
+        },
+    )
+    .await
+    .expect("record");
+    let listed = registrations::list_extensions(database, &tenant)
+        .await
+        .expect("list");
+    assert_eq!(listed[0].contacts[0].auth_username.as_deref(), Some("201"));
+    test.finish().await.expect("cleanup");
 }

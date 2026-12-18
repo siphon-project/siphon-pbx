@@ -33,6 +33,10 @@ pub struct Binding {
     pub source: Option<String>,
     /// Seconds until the binding lapses unless the phone refreshes it.
     pub expires_secs: i64,
+    /// The digest username the phone registered with, verbatim, if it authenticated. With several
+    /// credentials on one extension this is what tells its devices apart: a device credential's username
+    /// is `<number>-<suffix>`, the main one's is the number.
+    pub auth_username: Option<String>,
 }
 
 /// One address-of-record and every binding it holds now, as the registrar keys it (its port included,
@@ -60,6 +64,8 @@ pub struct RegisteredContact {
     pub expires_at: jiff::Timestamp,
     /// The node whose siphon-sip holds the binding.
     pub node: String,
+    /// The digest username the phone registered with: which of the extension's credentials it is.
+    pub auth_username: Option<String>,
 }
 
 /// The state siphon-sip last reported for a trunk's outbound registration.
@@ -253,11 +259,12 @@ async fn insert_bindings(
         transaction
             .execute(
                 "INSERT INTO extension_registrations
-                    (tenant_id, number, contact, source, expires_at, aor, node_id)
-                 SELECT tenants.id, $2, $3, $4, now() + ($5::bigint * interval '1 second'), $6, $7
+                    (tenant_id, number, contact, source, expires_at, aor, node_id, auth_username)
+                 SELECT tenants.id, $2, $3, $4, now() + ($5::bigint * interval '1 second'), $6, $7, $8
                  FROM tenants WHERE tenants.sip_domain = $1
                  ON CONFLICT (node_id, aor, contact) DO UPDATE SET
-                    source = EXCLUDED.source, expires_at = EXCLUDED.expires_at, updated_at = now()",
+                    source = EXCLUDED.source, expires_at = EXCLUDED.expires_at,
+                    auth_username = EXCLUDED.auth_username, updated_at = now()",
                 &[
                     &domain.as_str(),
                     &number,
@@ -266,6 +273,7 @@ async fn insert_bindings(
                     &binding.expires_secs,
                     &bindings.aor,
                     &node.as_str(),
+                    &binding.auth_username,
                 ],
             )
             .await?;
@@ -453,7 +461,7 @@ pub async fn list_extensions(
     let rows = connection
         .query(
             &format!(
-                "SELECT number, contact, source, expires_at, updated_at, node_id
+                "SELECT number, contact, source, expires_at, updated_at, node_id, auth_username
                  FROM extension_registrations
                  WHERE tenant_id = $1::text::uuid AND expires_at > now() AND node_id IN ({}) AND {}
                  ORDER BY length(number), number, contact, node_id",
@@ -471,6 +479,7 @@ pub async fn list_extensions(
             source: row.get(2),
             expires_at: time::timestamp(row.get::<_, std::time::SystemTime>(3))?,
             node: row.get(5),
+            auth_username: row.get(6),
         };
         let last_seen = time::timestamp(row.get::<_, std::time::SystemTime>(4))?;
         match registrations.last_mut() {

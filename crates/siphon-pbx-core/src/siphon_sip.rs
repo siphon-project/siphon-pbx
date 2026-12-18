@@ -25,14 +25,27 @@ mod app_clients;
 pub use app_clients::ArnaconListener;
 
 /// The SQL the database credential backend runs: the `sip_credentials` view, by username and realm.
-/// `$1` is the digest username (the extension number), `$2` the realm (the organisation's SIP domain).
+/// `$1` is the digest username (the extension number, or a device credential's `<number>-<suffix>`), `$2`
+/// the realm (the organisation's SIP domain).
+///
+/// Besides the two hashes it selects `identity` (the extension number the credential belongs to, which
+/// [`CREDENTIAL_IDENTITY_COLUMN`] makes siphon-sip's `request.auth_user`, so `enforce_auth_aor_match` compares
+/// the address of record to the number whichever device registered) and `expires_at`
+/// ([`CREDENTIAL_EXPIRES_COLUMN`]: siphon-sip refuses the credential at and after it).
 ///
 /// The view is named with its schema, not found through a search path: siphon-sip connects as its own
 /// login role, whose search path is whatever the server gives it, and a role setting on it is something
 /// a managed Postgres may not allow. The role has `USAGE` on the schema and `SELECT` on the view, which
 /// migration 0100 grants.
-pub const CREDENTIAL_QUERY: &str =
-    "SELECT ha1_md5, ha1_sha256 FROM siphon_pbx.sip_credentials WHERE username = $1 AND realm = $2";
+pub const CREDENTIAL_QUERY: &str = "SELECT ha1_md5, ha1_sha256, identity, expires_at FROM siphon_pbx.sip_credentials WHERE username = $1 AND realm = $2";
+
+/// The column of [`CREDENTIAL_QUERY`] siphon-sip reads as the identity a verified credential belongs to
+/// (`auth.database.identity_column`, siphon-sip 1.25.0).
+pub const CREDENTIAL_IDENTITY_COLUMN: &str = "identity";
+
+/// The `timestamptz` column of [`CREDENTIAL_QUERY`] siphon-sip refuses a credential from
+/// (`auth.database.expires_column`, siphon-sip 1.25.0). NULL never expires.
+pub const CREDENTIAL_EXPIRES_COLUMN: &str = "expires_at";
 
 /// The digest algorithms a 401 can offer, one `WWW-Authenticate` each: exactly the ones
 /// [`CREDENTIAL_QUERY`] returns a hash for, and also what a deployment that says nothing offers, in this
@@ -1799,6 +1812,8 @@ struct Database<'a> {
     query: &'static str,
     ha1: bool,
     cache_ttl_secs: u64,
+    identity_column: &'static str,
+    expires_column: &'static str,
 }
 
 /// The registrar. The store is in memory unless the deployment names a Redis or Valkey for it
@@ -3461,6 +3476,8 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
                 query: CREDENTIAL_QUERY,
                 ha1: true,
                 cache_ttl_secs: CREDENTIAL_CACHE_TTL_SECS,
+                identity_column: CREDENTIAL_IDENTITY_COLUMN,
+                expires_column: CREDENTIAL_EXPIRES_COLUMN,
             },
         },
         registrar: Registrar {
@@ -4000,6 +4017,27 @@ mod tests {
             "the cache length is left to siphon-sip's default: {database:?}"
         );
         assert_eq!(database["cache_ttl_secs"].as_u64(), Some(300));
+    }
+
+    /// Written against literals, and both keys must be there: without `identity_column` siphon-sip reads every
+    /// column besides the hashes as a credential and refuses the query, and without `expires_column` a device
+    /// credential given a lifetime would never lapse. The column names are the ones the query selects.
+    #[test]
+    fn a_device_credential_maps_to_its_extension_and_lapses_through_the_two_columns_siphon_sip_reads()
+     {
+        let config = rendered();
+        let database = &config["auth"]["database"];
+        assert_eq!(text(&database["identity_column"]), "identity");
+        assert_eq!(text(&database["expires_column"]), "expires_at");
+        let query = text(&database["query"]);
+        for column in ["ha1_md5", "ha1_sha256", "identity", "expires_at"] {
+            assert!(query.contains(column), "{column} is not selected: {query}");
+        }
+        // The two never name the same column (siphon-sip refuses that), and neither is a hash.
+        assert_ne!(
+            database["identity_column"], database["expires_column"],
+            "one column cannot be the identity and the expiry"
+        );
     }
 
     #[test]

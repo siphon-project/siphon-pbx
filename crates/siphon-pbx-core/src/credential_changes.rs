@@ -20,6 +20,12 @@
 //! * a credential is issued or reset ([`crate::sip_credentials::issue`]): one user in the realm;
 //! * a credential is revoked ([`crate::sip_credentials::revoke`]): one user;
 //! * an extension is deleted, its credential with it ([`crate::extensions::delete`]): one user;
+//! * a device credential (one of several an extension may have, each with a username of its own) is issued,
+//!   revoked or expires ([`crate::sip_credentials::issue_device`], [`crate::sip_credentials::revoke_device`]
+//!   and [`crate::sip_credentials::expire_devices`]): one user. A revoke or an expiry is recorded as a change that also
+//!   drops the bindings the credential registered ([`Change::DeviceCredential`]), by its digest username;
+//! * an extension is deleted, or its registration switched off, with device credentials: each of them, read now
+//!   ([`Change::DeviceCredentialsOfExtension`]);
 //! * an organisation's SIP domain changes ([`crate::tenants::set_sip_domain`], and creating one with a SIP
 //!   domain through [`crate::tenants::provision`]): every user of the realm it had and of the one it has;
 //! * an extension's registration is switched on or off ([`crate::extensions::set_registration_allowed`]):
@@ -67,6 +73,21 @@ pub enum Change<'a> {
         tenant: &'a TenantId,
         number: &'a str,
     },
+    /// One device credential of an extension, by the username it registers with. `drops_bindings` is set for
+    /// one that is gone (revoked or expired), so every node also removes the bindings that username
+    /// registered, wherever its address of record is, which leaves the extension's other devices alone.
+    DeviceCredential {
+        realm: &'a str,
+        username: &'a str,
+        drops_bindings: bool,
+    },
+    /// Every device credential one extension has, read now so it is recorded before a delete they go with,
+    /// each as [`Change::DeviceCredential`]. Nothing is recorded for an extension with none.
+    DeviceCredentialsOfExtension {
+        tenant: &'a TenantId,
+        number: &'a str,
+        drops_bindings: bool,
+    },
     /// Every credential in one realm.
     Realm(&'a str),
     /// One Arnacon app identity is no longer bound, so every node ends the app sessions of it.
@@ -89,6 +110,8 @@ pub struct Changed {
     pub username: Option<String>,
     /// Whether the user's registration was switched off, so the bindings of it are removed as well.
     pub drops_registration: bool,
+    /// Whether the device credential `username` is gone, so the bindings it registered are removed as well.
+    pub drops_credential_bindings: bool,
 }
 
 /// What changed after a generation a node has already flushed for.
@@ -124,6 +147,46 @@ pub(crate) async fn record(transaction: &impl GenericClient, change: Change<'_>)
         Change::RegistrationWithdrawn { tenant, number } => {
             record_extension(transaction, tenant, number, true).await
         }
+        Change::DeviceCredential {
+            realm,
+            username,
+            drops_bindings,
+        } => transaction
+            .execute(
+                "WITH bumped AS (
+                         UPDATE credential_generation SET generation = generation + 1
+                         RETURNING generation
+                     )
+                     INSERT INTO credential_changes
+                         (generation, realm, username, drops_credential_bindings)
+                     SELECT bumped.generation, $1, $2, $3 FROM bumped",
+                &[&realm, &username, &drops_bindings],
+            )
+            .await
+            .map_err(Into::into),
+        Change::DeviceCredentialsOfExtension {
+            tenant,
+            number,
+            drops_bindings,
+        } => transaction
+            .execute(
+                "WITH devices AS (
+                         SELECT realm, username FROM extension_device_credentials
+                         WHERE tenant_id = $1::text::uuid AND number = $2
+                     ),
+                     bumped AS (
+                         UPDATE credential_generation SET generation = generation + 1
+                         WHERE EXISTS (SELECT 1 FROM devices)
+                         RETURNING generation
+                     )
+                     INSERT INTO credential_changes
+                         (generation, realm, username, drops_credential_bindings)
+                     SELECT bumped.generation, devices.realm, devices.username, $3
+                     FROM bumped CROSS JOIN devices",
+                &[&tenant.as_str(), &number, &drops_bindings],
+            )
+            .await
+            .map_err(Into::into),
         Change::Realm(realm) => transaction
             .execute(
                 "WITH bumped AS (
@@ -240,7 +303,8 @@ pub async fn since(database: &Database, after: Option<i64>) -> Result<Pending> {
     };
     let changes = transaction
         .query(
-            "SELECT realm, username, drops_registration FROM credential_changes
+            "SELECT realm, username, drops_registration, drops_credential_bindings
+             FROM credential_changes
              WHERE generation > $1 AND generation <= $2
              ORDER BY generation, realm, username NULLS FIRST",
             &[&after, &generation],
@@ -251,6 +315,7 @@ pub async fn since(database: &Database, after: Option<i64>) -> Result<Pending> {
             realm: row.get(0),
             username: row.get(1),
             drops_registration: row.get(2),
+            drops_credential_bindings: row.get(3),
         })
         .collect();
     let mut app_identities: Vec<String> = Vec::new();

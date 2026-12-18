@@ -444,6 +444,7 @@ fn aor_bindings(aor: &str, contacts: &[RegistrationContact]) -> AorBindings {
                 contact: contact.uri.clone(),
                 source: contact.received.clone(),
                 expires_secs: i64::try_from(contact.expires).unwrap_or(i64::MAX),
+                auth_username: contact.auth_username.clone(),
             })
             .collect(),
     }
@@ -738,6 +739,7 @@ mod tests {
                 contact: "sip:299@192.0.2.99".to_owned(),
                 source: None,
                 expires_secs: 60,
+                auth_username: None,
             }],
         );
         let mut sync = sync(&rail, &store);
@@ -1021,6 +1023,27 @@ mod tests {
     }
 
     #[test]
+    fn a_contact_keeps_the_digest_username_that_registered_it() {
+        // The payload as siphon-sip 1.25.0 sends it: `auth_user` is the identity the digest mapped to and
+        // `auth_username` the one the device answered with, and a binding of a phone that did not
+        // authenticate has neither.
+        let device: RegistrationContact = serde_json::from_value(serde_json::json!({
+            "uri": "sip:201@10.0.0.5:5060", "expires": 600, "q": 1.0,
+            "received": FIRST, "auth_user": "201", "auth_username": "201-k3x9qa",
+        }))
+        .expect("a device's contact");
+        let bindings = aor_bindings(PHONE, &[device, contact("sip:201@10.0.0.6:5060", FIRST)]);
+        assert_eq!(
+            bindings
+                .bindings
+                .iter()
+                .map(|binding| binding.auth_username.as_deref())
+                .collect::<Vec<_>>(),
+            [Some("201-k3x9qa"), None]
+        );
+    }
+
+    #[test]
     fn a_contact_keeps_the_address_the_register_came_from_as_its_source() {
         let bindings = aor_bindings(PHONE, &[contact("sip:201@10.0.0.5:5060", FIRST)]);
         assert_eq!(bindings.aor, PHONE);
@@ -1030,6 +1053,7 @@ mod tests {
                 contact: "sip:201@10.0.0.5:5060".to_owned(),
                 source: Some(FIRST.to_owned()),
                 expires_secs: 600,
+                auth_username: None,
             }]
         );
     }

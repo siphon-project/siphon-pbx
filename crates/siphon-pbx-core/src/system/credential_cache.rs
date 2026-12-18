@@ -44,6 +44,7 @@ use tokio::sync::Notify;
 use super::sip_admin::{CachedCredentials, SipAdmin, SipAdminError};
 use crate::credential_changes::{self, Changed, Pending};
 use crate::db::Database;
+use crate::sip_credentials;
 
 /// How often a node looks for credentials another node changed. It bounds how long a deleted extension's
 /// old password can still authenticate through *another* node's siphon-sip (the node that took the write
@@ -56,6 +57,11 @@ pub const KEEP_CHANGES_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// How often a node prunes changes older than [`KEEP_CHANGES_FOR`].
 const PRUNE_EVERY: Duration = Duration::from_secs(60 * 60);
+
+/// How often a node deletes the device credentials that have expired. siphon-sip refuses one at its expiry
+/// whatever this does, so this is how long a device whose credential expired can still be reached through the
+/// binding it already holds.
+pub const EXPIRE_EVERY: Duration = Duration::from_secs(30);
 
 /// More distinct entries than this in one pass and the whole cache is dropped instead, so a bulk change
 /// (an organisation's whole numbering plan) is one request rather than a burst of them.
@@ -211,6 +217,25 @@ pub async fn sync_once(database: &Database, admin: &SipAdmin, flushed: Flushed) 
             }
         }
     }
+    // A device credential that was revoked or expired takes the bindings it registered with it, whatever
+    // address of record they are under, and leaves the extension's other devices' alone. After the flush, for
+    // the reason above. Nothing bound is a 404 from siphon-sip, which the client reads as success.
+    for (realm, username) in withdrawn_credentials(&pending) {
+        match admin.drop_credential_bindings(&username, &realm).await {
+            Ok(_) => {}
+            Err(error) => {
+                return (
+                    flushed,
+                    Pass::Failed {
+                        reason: format!(
+                            "removing the bindings the credential {username} registered in {realm}: {error}"
+                        ),
+                        through: Some(pending.generation),
+                    },
+                );
+            }
+        }
+    }
     // Last, so a failure above retries them with the rest. Each is idempotent: ending the sessions of an
     // identity that has none is `{closed: 0}`.
     for identity in withdrawn_app_identities(&pending) {
@@ -258,8 +283,25 @@ pub fn withdrawn(pending: &Pending) -> BTreeSet<(String, String)> {
         .collect()
 }
 
+/// The device credentials revoked or expired in `pending`, by realm and digest username: the ones whose
+/// bindings every node removes from its own siphon-sip. Empty for a pass that cannot say what changed, as
+/// [`withdrawn`] is.
+pub fn withdrawn_credentials(pending: &Pending) -> BTreeSet<(String, String)> {
+    if !pending.complete {
+        return BTreeSet::new();
+    }
+    pending
+        .changes
+        .iter()
+        .filter(|changed| changed.drops_credential_bindings)
+        .filter_map(|changed| Some((changed.realm.clone(), changed.username.clone()?)))
+        .collect()
+}
+
 /// Flush this node's siphon-sip of every credential that changes, for as long as this runs: whenever this
-/// node changed one, and every [`SYNC_EVERY`] for those another node changed.
+/// node changed one, and every [`SYNC_EVERY`] for those another node changed. Every [`EXPIRE_EVERY`] it also
+/// deletes the device credentials that have expired ([`sip_credentials::expire_devices`]), which is a change
+/// like any other and so reaches every node through the same records.
 ///
 /// Never returns, and nothing here is fatal: a failed pass is said and tried again.
 pub async fn keep_flushed(
@@ -273,7 +315,21 @@ pub async fn keep_flushed(
     let mut failing = false;
     let mut reported: Option<Option<i64>> = None;
     let mut pruned_at: Option<Instant> = None;
+    let mut expired_at: Option<Instant> = None;
     loop {
+        // Before the pass, so what it deletes is flushed and its bindings removed in this very pass.
+        if expired_at.is_none_or(|at| at.elapsed() >= EXPIRE_EVERY) {
+            expired_at = Some(Instant::now());
+            match sip_credentials::expire_devices(&database).await {
+                Ok(0) => {}
+                Ok(expired) => tracing::info!(expired, "removed device credentials that expired"),
+                Err(error) => tracing::error!(
+                    %error,
+                    "could not remove the device credentials that expired; siphon-sip refuses them \
+                     already, and this is tried again"
+                ),
+            }
+        }
         let (now_flushed, pass) = sync_once(&database, &admin, flushed).await;
         match pass {
             Pass::Current => {}
@@ -340,6 +396,7 @@ mod tests {
             realm: realm.to_owned(),
             username: Some(username.to_owned()),
             drops_registration: false,
+            drops_credential_bindings: false,
         }
     }
 
@@ -348,6 +405,7 @@ mod tests {
             realm: realm.to_owned(),
             username: None,
             drops_registration: false,
+            drops_credential_bindings: false,
         }
     }
 
@@ -440,6 +498,39 @@ mod tests {
         );
         // A node that cannot say what changed names none, which is what it does not guess.
         assert!(withdrawn(&pending(false, changes)).is_empty());
+    }
+
+    #[test]
+    fn only_a_gone_device_credential_names_bindings_to_remove_by_credential() {
+        let mut gone = user("a.test", "201-k3x9qa");
+        gone.drops_credential_bindings = true;
+        // A switched-off registration drops bindings by address of record, which is the other set.
+        let mut off = user("a.test", "202");
+        off.drops_registration = true;
+        let changes = vec![gone, user("a.test", "201-m4z2bb"), off, realm("b.test")];
+        assert_eq!(
+            withdrawn_credentials(&pending(true, changes.clone())),
+            BTreeSet::from([("a.test".to_owned(), "201-k3x9qa".to_owned())])
+        );
+        assert_eq!(
+            withdrawn(&pending(true, changes.clone())),
+            BTreeSet::from([("a.test".to_owned(), "202".to_owned())])
+        );
+        // A node that cannot say what changed names none, as for the other set.
+        assert!(withdrawn_credentials(&pending(false, changes)).is_empty());
+    }
+
+    #[test]
+    fn a_device_credential_is_flushed_by_its_own_username_and_not_its_extensions() {
+        let mut gone = user("a.test", "201-k3x9qa");
+        gone.drops_credential_bindings = true;
+        assert_eq!(
+            scopes(&pending(true, vec![gone])),
+            vec![CachedCredentials::User {
+                realm: "a.test".to_owned(),
+                username: "201-k3x9qa".to_owned()
+            }]
+        );
     }
 
     #[tokio::test]

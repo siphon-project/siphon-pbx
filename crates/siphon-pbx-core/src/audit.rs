@@ -263,6 +263,60 @@ pub(crate) async fn record(
     Ok(())
 }
 
+/// Who is recorded as having made a change that happens with nobody acting: the account that set it going,
+/// kept with the thing it set going, as the audit log has no actor for the system itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Attribution {
+    pub kind: &'static str,
+    pub id: String,
+    pub name: String,
+}
+
+impl Attribution {
+    /// The account behind `actor`, as it is now.
+    pub(crate) fn of(actor: Actor<'_>) -> Self {
+        Self {
+            kind: actor.kind().as_str(),
+            id: actor.id().to_owned(),
+            name: actor.name().to_owned(),
+        }
+    }
+}
+
+/// Record a change made with nobody acting, under the account a stored [`Attribution`] names, in the
+/// transaction that makes it. A kind the log does not know is refused rather than written as a corrupt entry.
+pub(crate) async fn record_attributed(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+    kind: &str,
+    id: &str,
+    name: &str,
+    action: &str,
+    subject: &str,
+) -> Result<()> {
+    let Some(kind) = ActorKind::parse(kind) else {
+        return Err(Error::Corrupt {
+            what: "audit attribution",
+            reason: format!("{kind} is not a kind of actor"),
+        });
+    };
+    client
+        .execute(
+            "INSERT INTO audit_log (tenant_id, actor_kind, actor_id, actor_name, action, subject)
+             VALUES ($1::text::uuid, $2, $3::text::uuid, $4, $5, $6)",
+            &[
+                &tenant.as_str(),
+                &kind.as_str(),
+                &id,
+                &name,
+                &action,
+                &subject,
+            ],
+        )
+        .await?;
+    Ok(())
+}
+
 /// Record a change an operator made to the running stack rather than to an organisation's configuration.
 ///
 /// `tenant` is `None`, which is what makes it the machine's own entry: dropping a registration, lifting a

@@ -1300,6 +1300,8 @@ export interface RegisteredContact {
   expires_at: string;
   /** The node whose siphon-sip holds the binding. */
   node: string;
+  /** The digest username it registered with: the extension's number, or a device credential's username. */
+  auth_username?: string | null;
 }
 
 /** An extension whose phone is registered right now; absent from the list means offline. */

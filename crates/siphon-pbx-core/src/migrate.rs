@@ -1398,6 +1398,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 159,
         sql: include_str!("../migrations/0160_whatsapp_number_password.sql"),
     },
+    Migration {
+        version: 161,
+        name: "device credentials",
+        // **Expanding.** A table the release before it never reads, two columns with a default or null, and
+        // a view whose first four columns are as they were: the release before it selects only those.
+        compatible_from: 160,
+        sql: include_str!("../migrations/0161_device_credentials.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their
