@@ -2445,14 +2445,16 @@ w2_carrier="$(sipp_detached -sf /scenarios/carrier_consult_hung_up_uas.xml -i "$
   -mi "$carrier_address" -mp "$w_carrier_media_port" -aa -m 100000 -timeout 3000s \
   -trace_msg -message_file "$w2_carrier_messages")"
 # The caller's trunk: a gateway the caller is identified by, with no digest credential.
-# Taken before the write, for the reason W1 gives.
+# Taken before the write, for the reason W1 gives. Any refresh after it counts here, not only one that added a
+# gateway: an inbound trunk that identifies its caller by address alone adds none to the other node (its refresh
+# reads added=0), so W1's stricter match would never be met.
 w2_caller_trunk_written="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
 api_call POST /trunks "$(jq -cn --arg host "$w2_caller_address" --argjson port "$w2_caller_sip_port" '{
   name: "Carrier D", direction: "inbound", host: $host, port: $port, transport: "udp", authentication: "ip",
   source_networks: [($host + "/32")]}')" | jq -e .id >/dev/null || fail "W2's caller trunk was not created"
 w2_gateway_loaded=""
 for _ in $(seq 60); do
-  w2_gateway_loaded="$(sip_log second | sed -n 's/.*\([0-9]\{4\}-[0-9-]*T[0-9:.]*Z\).*admin: gateway source refreshed added=[1-9].*/\1/p' |
+  w2_gateway_loaded="$(sip_log second | sed -n 's/.*\([0-9]\{4\}-[0-9-]*T[0-9:.]*Z\).*admin: gateway source refreshed.*/\1/p' |
     awk -v after="$w2_caller_trunk_written" '$1 > after' | tail -n 1)"
   [ -n "$w2_gateway_loaded" ] && break
   sleep 0.5
