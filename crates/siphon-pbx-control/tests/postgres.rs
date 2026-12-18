@@ -9113,3 +9113,109 @@ async fn a_whatsapp_route_is_found_only_for_a_bound_number_with_its_password_sto
         WhatsAppReach::Refused(_)
     ));
 }
+
+/// **An organisation's own registered phone is never a WhatsApp call, whatever address it calls from.** The
+/// networks configured as Meta's are a source test and nothing more: a phone that has registered over a
+/// connection from inside them (a deployment whose proxy and phones share an address with them) still places
+/// its calls as the organisation's phone, and reaches the flow it dialled. The same address with no
+/// registration behind the connection is Meta's, and a call to a bound number is still a WhatsApp call: the
+/// positive controls beside the one that failed.
+#[tokio::test]
+async fn a_registered_phone_inside_metas_networks_is_still_the_organisations_phone_and_not_a_whatsapp_call()
+ {
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let resolver = whatsapp_resolver(database);
+    const LINE: &str = "+15550180";
+    let claiming = publish_claiming(
+        database,
+        &operator,
+        &tenant,
+        "Line",
+        Inbound {
+            numbers: vec![LINE.to_owned(), BUSINESS_NUMBER.to_owned()],
+            ..Inbound::default()
+        },
+    )
+    .await;
+    bind_whatsapp(database, &operator, &tenant, BUSINESS_NUMBER).await;
+    let phone = "sip:192.0.2.10:47811;transport=tls";
+    registrations::record_extension(
+        database,
+        &siphon_pbx_core::instances::NodeId::default(),
+        &AorBindings {
+            aor: "sip:202@office.test:5061".to_owned(),
+            bindings: vec![Binding {
+                contact: "sip:202@192.0.2.10:47811;transport=tls".to_owned(),
+                source: Some(phone.to_owned()),
+                expires_secs: 120,
+            }],
+        },
+    )
+    .await
+    .expect("record");
+
+    // The registered phone, from inside Meta's networks, dials a number a flow claims that no WhatsApp
+    // number is bound to.
+    let own = resolver
+        .resolve(
+            LINE,
+            Some("office.test"),
+            arriving_from(phone),
+            None,
+            None,
+            now(),
+        )
+        .await
+        .expect("resolve");
+    assert!(
+        matches!(
+            &own,
+            Resolution::Live {
+                flow_id: Some(id),
+                caller: CallerOrigin::RegisteredPhone,
+                caller_extension: Some(extension),
+                ..
+            } if id == &claiming && extension.as_str() == "202"
+        ),
+        "{own:?}"
+    );
+    // The control: a connection from the same network that no phone registered is Meta's, so the number
+    // no WhatsApp number is bound to is refused, and the bound one is a WhatsApp call.
+    let unregistered = "sip:192.0.2.10:5061;transport=tls";
+    let refused = resolver
+        .resolve(
+            LINE,
+            Some("office.test"),
+            arriving_from(unregistered),
+            None,
+            None,
+            now(),
+        )
+        .await
+        .expect("resolve");
+    assert!(matches!(refused, Resolution::Unknown { .. }), "{refused:?}");
+    let meta = resolver
+        .resolve(
+            BUSINESS_NUMBER,
+            Some("office.test"),
+            arriving_from(unregistered),
+            None,
+            None,
+            now(),
+        )
+        .await
+        .expect("resolve");
+    assert!(
+        matches!(
+            &meta,
+            Resolution::Live {
+                caller: CallerOrigin::WhatsApp,
+                caller_extension: None,
+                ..
+            }
+        ),
+        "{meta:?}"
+    );
+    test.finish().await.expect("cleanup");
+}

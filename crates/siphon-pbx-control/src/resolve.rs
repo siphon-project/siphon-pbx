@@ -1753,7 +1753,21 @@ impl DatabaseResolver {
         // ── A call from WhatsApp: from one of Meta's networks, to a business number. Before the trunk path
         // and everything that reads who is registered: Meta's networks are trusted for this and for nothing
         // else, and a call from them is never one of an organisation's phones or carriers.
-        if self.whatsapp.is_from_meta(source.address) {
+        //
+        // **Unless the connection is one of the organisation's own phones'.** The networks are a source test,
+        // and a registration is the one thing on this path that has checked a credential: a phone that
+        // registered over a connection from inside them (a deployment whose proxy and phones share an address
+        // with the configured networks, or an operator who named a range that holds a phone) places its calls
+        // as the organisation's phone, and Meta registers nothing. Asked only for a source inside the
+        // networks, so an ordinary call costs no lookup for it.
+        if self.whatsapp.is_from_meta(source.address)
+            && !match source.binding {
+                Some(binding) => registrations::extension_by_source(&self.database, binding)
+                    .await?
+                    .is_some(),
+                None => false,
+            }
+        {
             return self.resolve_whatsapp(number, now).await;
         }
         // ── A call an S-CSCF handed over on ISC, settled before anything reads the source.
