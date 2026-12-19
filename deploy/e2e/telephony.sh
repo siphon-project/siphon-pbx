@@ -3092,6 +3092,9 @@ jq -e --arg second "$second_bot_id" '.final_code == 200 and .outcome.node == "se
 jq -e 'length == 1 and .[0].brief_status == 200' <"$work/pool-fallthrough.json" >/dev/null ||
   fail "the second bot did not serve the call the first one missed: $(cat "$work/pool-fallthrough.json")"
 printf '   (the first bot refused its socket and the second took the call)\n'
+# The pooled flow names both bots, and a bot a live flow names cannot be deleted: a later step removes every
+# bot to prove the no-bot case, so the flow goes here, with the step that made it.
+api_call DELETE "/flows/$pool_flow" >/dev/null || fail "the pooled bot line's flow could not be deleted"
 fi
 if step 2 "a bot's own audio setting reaches the engine per call, with no siphon-sip restart"; then
 # The acceptance of the per-bot Advanced settings: a bot on `bot_turns` that turns the canceller off is
