@@ -26,6 +26,7 @@
 //! tenant, so no job runs at midnight and a new day simply finds no row. Old days are pruned as the pool is
 //! used.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::time::SystemTime;
@@ -81,6 +82,42 @@ pub trait BotPools: Send + Sync + 'static {
 
     /// Let go of `place`. A place already gone is left alone.
     fn release<'a>(&'a self, tenant: &'a TenantId, place: &'a Place) -> PoolFuture<'a, ()>;
+}
+
+/// How many calls each of the organisation's voice bots holds now, in whichever flow or queue gave them to it.
+///
+/// **The one count a bot's maximum is judged by**, read here from the places table the pools write
+/// ([`DatabaseBotPools`]) so that a bot in a voice block's pool and the same bot as a queue's agent cannot each
+/// believe it has room. A place counts only while the node that wrote it is a live member of the cluster.
+/// A bot that holds nothing is absent.
+pub async fn active_calls(
+    database: &Database,
+    tenant: &TenantId,
+) -> Result<BTreeMap<VoiceBotId, u32>> {
+    let connection = database.get().await?;
+    let rows = connection
+        .query(
+            &format!(
+                "SELECT member, count(*) FROM pool_member_places
+                 WHERE tenant_id = $1::text::uuid AND node_id IN ({}) GROUP BY member",
+                live_nodes()
+            ),
+            &[&tenant.as_str()],
+        )
+        .await?;
+    Ok(rows
+        .iter()
+        .filter_map(|row| {
+            let member: String = row.get(0);
+            let calls: i64 = row.get(1);
+            member.strip_prefix("bot:").map(|bot| {
+                (
+                    VoiceBotId::from(bot),
+                    u32::try_from(calls).unwrap_or(u32::MAX),
+                )
+            })
+        })
+        .collect())
 }
 
 /// The member name a bot's places and counts are kept under.

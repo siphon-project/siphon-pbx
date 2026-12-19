@@ -4566,6 +4566,29 @@ async fn publish_claiming(
             .await
             .expect("the table the directory reads");
     }
+    // And the places a voice block's pool holds on its bots (migration 0162), which the directory counts to say
+    // how many calls each bot has.
+    let places_stood_in = database
+        .get()
+        .await
+        .expect("connection")
+        .query_one("SELECT to_regclass('pool_member_places') IS NULL", &[])
+        .await
+        .expect("whether the table is there")
+        .get::<_, bool>(0);
+    if places_stood_in {
+        database
+            .get()
+            .await
+            .expect("connection")
+            .execute(
+                "CREATE TABLE pool_member_places \
+                 (tenant_id uuid NOT NULL, member text NOT NULL, node_id text NOT NULL)",
+                &[],
+            )
+            .await
+            .expect("the table the directory reads");
+    }
     let seen = directory::load(database, tenant, now())
         .await
         .expect("directory");
@@ -4576,6 +4599,15 @@ async fn publish_claiming(
             .await
             .expect("connection")
             .execute("DROP TABLE whatsapp_numbers", &[])
+            .await
+            .expect("the stand-in table removed");
+    }
+    if places_stood_in {
+        database
+            .get()
+            .await
+            .expect("connection")
+            .execute("DROP TABLE pool_member_places", &[])
             .await
             .expect("the stand-in table removed");
     }
@@ -35988,6 +36020,29 @@ async fn try_claiming(
             .await
             .expect("the table the directory reads");
     }
+    // And the places a voice block's pool holds on its bots (migration 0162), which the directory counts to say
+    // how many calls each bot has.
+    let places_stood_in = database
+        .get()
+        .await
+        .expect("connection")
+        .query_one("SELECT to_regclass('pool_member_places') IS NULL", &[])
+        .await
+        .expect("whether the table is there")
+        .get::<_, bool>(0);
+    if places_stood_in {
+        database
+            .get()
+            .await
+            .expect("connection")
+            .execute(
+                "CREATE TABLE pool_member_places \
+                 (tenant_id uuid NOT NULL, member text NOT NULL, node_id text NOT NULL)",
+                &[],
+            )
+            .await
+            .expect("the table the directory reads");
+    }
     let seen = directory::load(database, tenant, now())
         .await
         .expect("directory");
@@ -35998,6 +36053,15 @@ async fn try_claiming(
             .await
             .expect("connection")
             .execute("DROP TABLE whatsapp_numbers", &[])
+            .await
+            .expect("the stand-in table removed");
+    }
+    if places_stood_in {
+        database
+            .get()
+            .await
+            .expect("connection")
+            .execute("DROP TABLE pool_member_places", &[])
             .await
             .expect("the stand-in table removed");
     }
@@ -54596,6 +54660,112 @@ async fn a_bot_at_its_maximum_is_skipped_on_every_node_and_comes_back_when_a_pla
         .expect("choose")
         .expect("a bot");
     assert_eq!(again.bot, VoiceBotId::from("alpha"));
+    test.finish().await.expect("cleanup");
+}
+
+/// **A voice bot as a queue's agent**: it is stored and read back, only one of the organisation's own is
+/// accepted (with a refusal for a stranger and for a maximum of nothing), it cannot be deleted while the queue
+/// names it, and the places a voice block's pool holds on it are what the queue's directory counts as its calls.
+#[tokio::test]
+async fn a_voice_bot_is_a_queue_agent_counted_on_the_same_places_a_pool_uses() {
+    use siphon_pbx_core::voice_bots;
+    use siphon_pbx_flow::directory::Directory;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([0x5a; 32]);
+    let bot = voice_bots::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        true,
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
+        &endpoint_bot("Front desk", "wss://bot.example.com/stream", None),
+    )
+    .await
+    .expect("an endpoint bot");
+    let queue_with = |members: Vec<QueueMember>| QueueSettings {
+        name: "Support".to_owned(),
+        strategy: QueueStrategy::RingAll,
+        max_wait_secs: 120,
+        join_when_empty: true,
+        leave_when_empty: false,
+        hold_music: None,
+        announcements: None,
+        agent_ring_secs: 20,
+        agent_retry_secs: 5,
+        wrap_up_secs: 15,
+        members,
+    };
+    let stranger = "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b";
+    for (members, why) in [
+        (
+            vec![QueueMember::bot(VoiceBotId::from(stranger), 1, Some(2))],
+            "a bot that is not the organisation's",
+        ),
+        (
+            vec![QueueMember::bot(
+                VoiceBotId::from(bot.id.as_str()),
+                1,
+                Some(0),
+            )],
+            "a maximum of nothing",
+        ),
+    ] {
+        assert!(
+            matches!(
+                queues::create(database, by, &tenant, &queue_with(members)).await,
+                Err(Error::Invalid(_))
+            ),
+            "{why} is refused"
+        );
+    }
+    // The control: the organisation's own bot, with a maximum, is stored and read back.
+    let queue = queues::create(
+        database,
+        by,
+        &tenant,
+        &queue_with(vec![QueueMember::bot(
+            VoiceBotId::from(bot.id.as_str()),
+            1,
+            Some(2),
+        )]),
+    )
+    .await
+    .expect("a queue with a bot agent");
+    let read = queues::get(database, &tenant, &queue.id)
+        .await
+        .expect("get");
+    assert_eq!(read.settings.members, queue.settings.members);
+    assert_eq!(read.settings.members[0].max_concurrent, Some(2));
+
+    match voice_bots::delete(database, by, &tenant, &bot.id).await {
+        Err(Error::Conflict(message)) => assert!(message.contains("Support"), "{message}"),
+        other => panic!("expected a refusal naming the queue, got {other:?}"),
+    }
+
+    // A place a pool holds on the bot is the queue's count of its calls, and gone once let go of.
+    let _live = node(database, "pbx-node-a").await;
+    let pools = pools_of(&test, "pbx-node-a");
+    let at = when("2026-03-02T10:00:00Z");
+    let pool = pool_of(Rule::Load, &[(bot.id.as_str(), 1, Some(2))]);
+    let place = pools
+        .choose(&tenant, &pool, &[], at)
+        .await
+        .expect("choose")
+        .expect("a place");
+    let seen = directory::load(database, &tenant, at)
+        .await
+        .expect("directory");
+    assert_eq!(seen.bot_active_calls(&VoiceBotId::from(bot.id.as_str())), 1);
+    pools.release(&tenant, &place).await.expect("release");
+    let seen = directory::load(database, &tenant, at)
+        .await
+        .expect("directory");
+    assert_eq!(seen.bot_active_calls(&VoiceBotId::from(bot.id.as_str())), 0);
     test.finish().await.expect("cleanup");
 }
 

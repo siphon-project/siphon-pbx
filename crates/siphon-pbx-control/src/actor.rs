@@ -343,6 +343,9 @@ pub enum CallInput {
     QueueOffer {
         generation: u64,
         agents: Vec<ExtensionId>,
+        /// The queue's voice bot agents among the offered, each with the most queue calls it may hold. A bot
+        /// is not rung: it takes the caller the moment it is offered one, unless it is at its maximum.
+        bots: Vec<(VoiceBotId, Option<u32>)>,
         ring_ms: u64,
     },
     /// Stop ringing the agents of this offer: the caller's wait ran out, or they left the line.
@@ -1945,11 +1948,14 @@ pub(crate) async fn run_flow(
                         calling.resume_the_hold_music(services, &tenant).await;
                         continue;
                     }
-                    Some(CallInput::QueueOffer { generation, agents, ring_ms }) => {
-                        calling
-                            .offer_the_queued_caller(generation, agents, ring_ms, services, &tenant, &directory)
-                            .await;
-                        continue;
+                    Some(CallInput::QueueOffer { generation, agents, bots, ring_ms }) => {
+                        match calling
+                            .offer_the_queued_caller(generation, agents, bots, ring_ms, services, &tenant, &directory)
+                            .await
+                        {
+                            Some(event) => event,
+                            None => continue,
+                        }
                     }
                     Some(CallInput::QueueCancelOffer { generation }) => {
                         calling.withdraw_the_queue_offer(generation, services).await;
@@ -2653,7 +2659,7 @@ struct Queued {
     /// caller with nothing driving them.
     held_failover: Option<(siphon_pbx_flow::queue::FailoverReason, Instant)>,
     /// The agent this caller was connected to, so the queue can start their wrap-up when the call ends.
-    connected_to: Option<ExtensionId>,
+    connected_to: Option<siphon_pbx_flow::queue::QueueAgent>,
     /// The organisation's SIP domain, read once when the caller joined: every offer builds an
     /// address-of-record from it, and a queue whose organisation has none can ring nobody at all — which
     /// is a flow error at the queue block rather than a caller waiting out the maximum in silence.
@@ -4395,19 +4401,30 @@ impl Calling<'_> {
         &mut self,
         generation: u64,
         agents: Vec<ExtensionId>,
+        bots: Vec<(VoiceBotId, Option<u32>)>,
         ring_ms: u64,
         services: &Services,
         tenant: &TenantId,
         directory: &StaticDirectory,
-    ) {
+    ) -> Option<Event> {
         let Some(domain) = self.queued.as_ref().map(|queued| queued.sip_domain.clone()) else {
             tracing::debug!(
                 sip_call_id = self.sip_call_id,
                 generation,
                 "an offer arrived for a caller who is no longer in the queue"
             );
-            return;
+            return None;
         };
+        // **A voice bot agent takes the caller at once**, ahead of the phones of the same offer: there is no
+        // ring to wait for, and a bot answers the instant its session can start. What decides whether it can
+        // is the place it takes on the bot's shared count of calls, which fails when the bot is at its
+        // maximum in some other flow or queue; then the offer goes on to the phones, or fails.
+        if let Some(bot) = self
+            .take_a_place_on_a_bot_agent(&bots, services, tenant)
+            .await
+        {
+            return self.connect_the_bot_agent(generation, bot, services).await;
+        }
         // An agent bound to a Microsoft Teams user is offered the caller in Teams, exactly as a ring
         // reaches them — the same target selection and so the same media profile — and the other agents of
         // the same offer at their desks, in the same dial: each Teams target names its own profile.
@@ -4431,7 +4448,7 @@ impl Calling<'_> {
             if let Some(queued) = &self.queued {
                 queued.waiting.offer_failed(generation).await;
             }
-            return;
+            return None;
         }
         self.placing_a_dial(Dialling::QueueOffer);
         // An agent's phone ringing is a phone somebody in the room may grab, so a queue's offer is
@@ -4482,6 +4499,122 @@ impl Calling<'_> {
                 }
             }
         }
+        None
+    }
+
+    /// Take a place on the first of a queue's offered voice bot agents that has room, or on none.
+    ///
+    /// **The place is the bot's own shared count** ([`siphon_pbx_core::bot_pools`]): the same row a voice
+    /// block's pool takes, so a bot at its maximum in a pool is full as a queue's agent too, on every node. A
+    /// one-bot pool is how that count is asked, so the rule is the pool's and not a second copy of it. The place
+    /// is held in the call's slot, which `Action::StopVoiceBot` and the call's end give back.
+    async fn take_a_place_on_a_bot_agent(
+        &mut self,
+        bots: &[(VoiceBotId, Option<u32>)],
+        services: &Services,
+        tenant: &TenantId,
+    ) -> Option<VoiceBotId> {
+        for (bot, max_concurrent) in bots {
+            self.release_the_slot().await;
+            let pool = siphon_pbx_flow::model::BotPool {
+                rule: siphon_pbx_flow::distribution::Rule::Load,
+                members: vec![siphon_pbx_flow::model::PoolMember {
+                    bot: bot.clone(),
+                    weight: 1,
+                    max_concurrent: *max_concurrent,
+                }],
+            };
+            match services
+                .pools
+                .choose(tenant, &pool, &[], services.clock.now())
+                .await
+            {
+                Ok(Some(place)) => {
+                    self.pool_slot = Some(PoolSlot {
+                        place,
+                        tenant: tenant.clone(),
+                        pools: Arc::clone(&services.pools),
+                        sip_call_id: self.sip_call_id.to_owned(),
+                        connected: false,
+                        counted: false,
+                        released: false,
+                    });
+                    return Some(bot.clone());
+                }
+                Ok(None) => tracing::info!(
+                    sip_call_id = self.sip_call_id,
+                    %bot,
+                    "a queue's voice bot agent is at its maximum, or gone; the offer goes on without it"
+                ),
+                Err(error) => tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    %bot,
+                    %error,
+                    "a queue's voice bot agent could not be given a place; the offer goes on without it"
+                ),
+            }
+        }
+        None
+    }
+
+    /// Whether this call is with one of `queue`'s voice bot agents now.
+    fn is_a_bot_agent_of(&self, queue: &siphon_pbx_flow::ids::QueueId) -> bool {
+        self.queued.as_ref().is_some_and(|queued| {
+            queued.waiting.queue() == queue
+                && matches!(
+                    queued.connected_to,
+                    Some(siphon_pbx_flow::queue::QueueAgent::Bot(_))
+                )
+        })
+    }
+
+    /// A voice bot agent's session on this call is over (the bot finished or the caller was handed on), so the
+    /// queue is told its call ended and the bot is free for another, without waiting for the call itself to end.
+    ///
+    /// A phone agent's call lasts as long as the call, and wrap-up starts when it ends; a bot has no wrap-up
+    /// and a transferred caller no longer occupies it, which is what lets a bot with a maximum of one answer
+    /// the next caller while the last is still talking to the person it handed them to.
+    async fn the_bot_agents_session_is_over(&mut self) {
+        let Some(queued) = self.queued.as_mut() else {
+            return;
+        };
+        if matches!(
+            queued.connected_to,
+            Some(siphon_pbx_flow::queue::QueueAgent::Bot(_))
+        ) && let Some(agent) = queued.connected_to.take()
+        {
+            queued.waiting.agent_call_ended(agent).await;
+        }
+    }
+
+    /// The bot agent has the caller: the executor is told, which starts the bot's session with the queue in
+    /// its brief, and the queue is told in the same breath (see [`Self::queue_offer_answered`]).
+    ///
+    /// Said to the executor here and not after the queue's own answer, for the reason a phone's answer is
+    /// ([`Dialling::QueueOffer`]): a round trip through the queue would leave a window in which the bot has
+    /// the caller and the executor is still parked in the line.
+    async fn connect_the_bot_agent(
+        &mut self,
+        generation: u64,
+        bot: VoiceBotId,
+        services: &Services,
+    ) -> Option<Event> {
+        let queued = self.queued.as_mut()?;
+        // The offer this answers is the one just made, so it is recorded as live for the answer to match.
+        queued.offer = Some(QueueOffer {
+            generation,
+            ring_ms: 0,
+        });
+        tracing::info!(
+            sip_call_id = self.sip_call_id,
+            %bot,
+            generation,
+            at = %services.clock.now(),
+            "a queue offered the caller to one of its voice bot agents, which takes the call"
+        );
+        Some(Event::QueueConnected {
+            by: siphon_pbx_flow::queue::QueueAgent::Bot(bot),
+        })
     }
 
     /// Stop the phones ringing for an offer the queue has withdrawn.
@@ -4626,15 +4759,7 @@ impl Calling<'_> {
         if self.queued.is_none() {
             return;
         }
-        let Some(by) = by.extension() else {
-            // Never offered one, so never answered by one; see the queue host's offer.
-            tracing::error!(
-                sip_call_id = self.sip_call_id,
-                agent = by.as_str(),
-                "a queue connected the caller to a voice bot agent, which this adapter cannot carry"
-            );
-            return;
-        };
+
         self.stop_the_hold_music().await;
         let Some(queued) = &mut self.queued else {
             return;
@@ -6326,6 +6451,7 @@ impl Calling<'_> {
                 // The conversation is over, or the bot never took the call: the place the pool held on its
                 // bot is given back, awaited so the next choice sees it free.
                 self.release_the_slot().await;
+                self.the_bot_agents_session_is_over().await;
                 Step::Next
             }
             // Tell the bot about the call and keep the caller ringing while it gets ready. The post is made
@@ -6535,12 +6661,32 @@ impl Calling<'_> {
                         Err(step) => return step,
                     }
                 };
-                match services
-                    .queues
-                    .join(tenant, &queue, self.inputs.clone())
-                    .await
-                {
+                // A call already in a queue (a bot agent's caller) joins as the same call, so the queue it joins
+                // can recognise it. See [`crate::queues::Queues::rejoin`].
+                let joined = match &self.queued {
+                    Some(held) => {
+                        services
+                            .queues
+                            .rejoin(tenant, &queue, self.inputs.clone(), &held.waiting)
+                            .await
+                    }
+                    None => {
+                        services
+                            .queues
+                            .join(tenant, &queue, self.inputs.clone())
+                            .await
+                    }
+                };
+                match joined {
                     Ok(waiting) => {
+                        // The place the caller held in the queue they came from is over: told to that queue,
+                        // so a bot agent that handed the caller on is free and nothing is left counted.
+                        self.the_bot_agents_session_is_over().await;
+                        if let Some(old) = self.queued.take()
+                            && old.waiting.queue() != waiting.queue()
+                        {
+                            old.waiting.left().await;
+                        }
                         tracing::info!(
                             sip_call_id = self.sip_call_id,
                             queue = queue.as_str(),
@@ -9076,6 +9222,18 @@ impl Calling<'_> {
             // after takes the caller off the bot. Read at this moment, not from the directory the call started
             // with. A race after this (the last agent leaves) is the queue's own failover.
             (crate::bot_transfer::Authorised::Queue(queue), _) => {
+                // **A bot that is one of this queue's agents may not send the caller back into it**: the queue
+                // would offer them to a bot again, which could transfer them again, for ever. Another queue,
+                // or this one from a bot that is not its agent, is as ever.
+                if self.is_a_bot_agent_of(&queue) {
+                    return refused(
+                        "queue_self_transfer",
+                        format!(
+                            "{to} leads to the queue this bot is answering for, so the caller cannot be \
+                             transferred back into it"
+                        ),
+                    );
+                }
                 match services.queues.admission(tenant, &queue).await {
                     Ok(Some(true)) => (
                         TransferLeg::Queue {
@@ -10958,7 +11116,7 @@ pub(crate) mod tests {
             }),
             queues: Arc::new(crate::queues::Queues::new(
                 Arc::new(FakeQueueDirectory {
-                    directory: queue_directory(&[], false, false),
+                    directory: queue_directory(&[], false, false, None),
                     after_the_first: None,
                     reads: std::sync::atomic::AtomicUsize::new(0),
                 }),
@@ -11678,6 +11836,9 @@ pub(crate) mod tests {
         /// Queue members whose phone is not registered, so the queue cannot ring them. Both of
         /// [`QUEUE_AGENTS`] are there unless named here.
         queue_members_away: Vec<&'static str>,
+        /// A voice bot that is one of the queue's agents beside the phones, at the first priority, with the most
+        /// queue calls it may hold. The bot must also be in `voice_bots` for its session to start.
+        queue_bot_agent: Option<(&'static str, Option<u32>)>,
         /// The queue is gone from the directory the host reads: one an administrator deleted between
         /// the call starting and reaching its queue block. The executor checked it against the
         /// snapshot the call arrived with, so this is the case only the adapter can answer for.
@@ -13319,11 +13480,22 @@ pub(crate) mod tests {
     ///
     /// Its own rather than the call's, because that is what the live host does — who is staffing a queue
     /// changes while somebody waits, so it reads again rather than keeping the call's snapshot.
-    fn queue_directory(away: &[&str], deleted: bool, closed_when_empty: bool) -> StaticDirectory {
+    fn queue_directory(
+        away: &[&str],
+        deleted: bool,
+        closed_when_empty: bool,
+        bot_agent: Option<(&str, Option<u32>)>,
+    ) -> StaticDirectory {
         let mut directory = StaticDirectory::new();
         if !deleted {
             let mut settings = queue_settings(QueueStrategy::RingAll);
             settings.join_when_empty = !closed_when_empty;
+            if let Some((bot, most)) = bot_agent {
+                settings
+                    .members
+                    .push(siphon_pbx_flow::queue::QueueMember::bot(bot, 1, most));
+                directory = directory.with_voice_bot(bot);
+            }
             directory = directory.with_queue(QUEUE, settings);
         }
         for agent in QUEUE_AGENTS {
@@ -13345,9 +13517,15 @@ pub(crate) mod tests {
                     &plan.queue_members_away,
                     plan.queue_deleted,
                     plan.queue_closed_when_empty,
+                    plan.queue_bot_agent,
                 ),
                 after_the_first: plan.queue_vanishes_after_the_first_read.then(|| {
-                    queue_directory(&plan.queue_members_away, true, plan.queue_closed_when_empty)
+                    queue_directory(
+                        &plan.queue_members_away,
+                        true,
+                        plan.queue_closed_when_empty,
+                        plan.queue_bot_agent,
+                    )
                 }),
                 reads: std::sync::atomic::AtomicUsize::new(0),
             }),
@@ -20764,6 +20942,180 @@ pub(crate) mod tests {
             finished.verbs.contains(&Verb::Stop),
             "the hold music is stopped when the caller is connected: {:?}",
             finished.verbs
+        );
+    }
+
+    /// A queue whose only free agent is a voice bot: the phones are away.
+    fn bot_agent_plan(most: Option<u32>) -> Plan {
+        Plan {
+            queue_bot_agent: Some((BOT_ID, most)),
+            queue_members_away: QUEUE_AGENTS.to_vec(),
+            voice_bots: vec![(BOT_ID, BOT)],
+            after_bot: vec![CallInput::VoiceReported {
+                report: VoiceReport::Finished,
+            }],
+            ..Plan::default()
+        }
+    }
+
+    /// **A queue's voice bot agent takes the caller, and its session is the call.** A place is taken on the
+    /// bot's shared count when it is offered, the day's count goes up when it connects, and the place is given
+    /// back when the conversation ends, so the bot is free for the next caller.
+    #[tokio::test(start_paused = true)]
+    async fn a_queue_connects_its_voice_bot_agent_and_the_bots_session_is_the_call() {
+        let finished = run_call(
+            Lookup::Live(queue_flow()),
+            handover(Some(NUMBER)),
+            bot_agent_plan(Some(2)),
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            finished.pool_log,
+            vec![
+                format!("choose:{BOT_ID}"),
+                format!("take:{BOT_ID}"),
+                format!("release:{BOT_ID}"),
+            ]
+        );
+        assert_eq!(finished.bot_addresses.len(), 1);
+        assert!(
+            finished.bot_addresses[0].starts_with(BOT),
+            "{:?}",
+            finished.bot_addresses
+        );
+        assert_eq!(finished.pool_places_held, 0, "the bot is free again");
+        assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::Answered));
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert!(
+            matches!(&record.outcome, Outcome::AnsweredByBot { bot } if bot.as_str() == BOT_ID),
+            "the call was answered by the bot agent: {:?}",
+            record.outcome
+        );
+        assert!(
+            finished.verbs.contains(&Verb::Stop),
+            "the hold music is stopped when the bot takes the caller: {:?}",
+            finished.verbs
+        );
+    }
+
+    /// **A bot that is one of a queue's agents may not send the caller back into that queue**: the request is
+    /// refused `queue_self_transfer` and the bot keeps the caller. The control is the same bot asking for a
+    /// destination it is allowed (a phone), which goes through, so the refusal is about the loop and nothing
+    /// else on the path.
+    #[tokio::test(start_paused = true)]
+    async fn a_voice_bot_agent_may_not_transfer_the_caller_back_into_its_own_queue() {
+        let (mut after_bot, answer) = bot_transferring(named("line"), TransferMode::Cold);
+        after_bot.push(CallInput::VoiceReported {
+            report: VoiceReport::Finished,
+        });
+        let finished = run_call(
+            Lookup::Live(queue_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                after_bot,
+                transfer_settings: destinations_with_a_queue(),
+                ..bot_agent_plan(Some(2))
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            refused_with(answer.await.expect("answered")),
+            "queue_self_transfer"
+        );
+        assert_eq!(finished.bot_addresses.len(), 1, "the bot was the agent");
+        assert_eq!(finished.live_voice_sessions, 0);
+        assert_eq!(finished.pool_places_held, 0);
+
+        let (mut after_bot, answer) = bot_transferring(named("support"), TransferMode::Cold);
+        after_bot.push(CallInput::VoiceReported {
+            report: VoiceReport::Finished,
+        });
+        let finished = run_call(
+            Lookup::Live(queue_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                ring: Some(RingResult::Answered),
+                after_bot,
+                transfer_settings: destinations_with_a_queue(),
+                ..bot_agent_plan(Some(2))
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(
+            !matches!(
+                answer.await.expect("answered"),
+                TransferAnswer::Refused { .. }
+            ),
+            "a transfer to a phone is not a loop"
+        );
+        assert_eq!(finished.pool_places_held, 0);
+    }
+
+    /// A bot at its maximum in some other flow or queue is not offered the caller, and with nobody else the
+    /// caller waits out the line to the failover route; with a place free the same queue connects the bot.
+    #[tokio::test(start_paused = true)]
+    async fn a_voice_bot_agent_at_its_maximum_is_not_given_the_caller() {
+        let mut full = bot_agent_plan(Some(1));
+        full.pool_active = vec![(BOT_ID, 1)];
+        let finished = run_call(
+            Lookup::Live(queue_flow()),
+            handover(Some(NUMBER)),
+            full,
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(
+            finished.bot_addresses.is_empty(),
+            "no session was started for a bot that is full: {:?}",
+            finished.bot_addresses
+        );
+        assert_eq!(
+            finished.path(),
+            queued_path(&["vm"]),
+            "the caller waited the line out and took the failover route"
+        );
+        // The control: a place free, the same queue gives the bot the call.
+        let mut roomy = bot_agent_plan(Some(1));
+        roomy.pool_active = vec![(BOT_ID, 0)];
+        let finished = run_call(
+            Lookup::Live(queue_flow()),
+            handover(Some(NUMBER)),
+            roomy,
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.bot_addresses.len(), 1);
+    }
+
+    /// A voice bot agent and a phone in the one tier: the bot answers at once, so it takes the call and the
+    /// phone is never rung. The bot full, the phone takes it — the other half of the same offer.
+    #[tokio::test(start_paused = true)]
+    async fn a_voice_bot_agent_at_its_maximum_leaves_the_call_to_the_phones_of_its_tier() {
+        let mut full = Plan {
+            queue_bot_agent: Some((BOT_ID, Some(1))),
+            pool_active: vec![(BOT_ID, 1)],
+            voice_bots: vec![(BOT_ID, BOT)],
+            ring: Some(RingResult::Answered),
+            ..Plan::default()
+        };
+        full.queue_members_away = Vec::new();
+        let finished = run_call(
+            Lookup::Live(queue_flow()),
+            handover(Some(NUMBER)),
+            full,
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::Answered));
+        assert!(finished.bot_addresses.is_empty());
+        assert!(
+            !presented_callers(&finished).is_empty(),
+            "a phone was rung for the caller"
         );
     }
 

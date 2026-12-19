@@ -86,19 +86,29 @@ async fn checked(
     }
     let mut seen = BTreeSet::new();
     let mut members: Vec<&str> = Vec::new();
+    let mut bots: Vec<&str> = Vec::new();
     for member in &settings.members {
         within("a member's priority", member.priority, 1..=9)?;
-        let QueueAgent::Extension(extension) = &member.agent else {
-            return Err(Error::Invalid(
-                "a voice bot cannot be a queue agent yet".to_owned(),
-            ));
-        };
-        if !seen.insert(extension) {
-            return Err(Error::Invalid(format!(
-                "extension {extension} is listed twice"
-            )));
+        if !seen.insert(&member.agent) {
+            return Err(Error::Invalid(match &member.agent {
+                QueueAgent::Extension(extension) => {
+                    format!("extension {extension} is listed twice")
+                }
+                QueueAgent::Bot(_) => "a voice bot is listed twice".to_owned(),
+            }));
         }
-        members.push(extension.as_str());
+        match &member.agent {
+            QueueAgent::Extension(extension) => members.push(extension.as_str()),
+            QueueAgent::Bot(bot) => {
+                if !is_uuid(bot.as_str()) {
+                    return Err(Error::Invalid(format!("voice bot {bot} does not exist")));
+                }
+                if let Some(most) = member.max_concurrent {
+                    within("a voice bot's maximum concurrent calls", most, 1..=1000)?;
+                }
+                bots.push(bot.as_str());
+            }
+        }
     }
     let known: BTreeSet<String> = client
         .query(
@@ -112,6 +122,22 @@ async fn checked(
     if let Some(missing) = members.iter().find(|number| !known.contains(**number)) {
         return Err(Error::Invalid(format!(
             "extension {missing} does not exist"
+        )));
+    }
+    // **A voice bot of this organisation only.** The operator's own bot is not one of the organisation's
+    // (it has no id in this table), so it cannot be a queue's agent.
+    let known_bots: BTreeSet<String> = client
+        .query(
+            "SELECT id::text FROM voice_bots WHERE tenant_id = $1::text::uuid AND id::text = ANY($2)",
+            &[&tenant.as_str(), &bots],
+        )
+        .await?
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    if let Some(missing) = bots.iter().find(|bot| !known_bots.contains(**bot)) {
+        return Err(Error::Invalid(format!(
+            "voice bot {missing} does not exist"
         )));
     }
     for reference in settings.references() {

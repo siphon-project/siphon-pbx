@@ -70,6 +70,30 @@ pub struct DestinationReading {
 pub struct QueueInput {
     pub settings: QueueSettings,
     pub line: QueueLine,
+    /// How many of the queue's voice bot agents could take a call now: the organisation still has the bot
+    /// and it holds fewer calls than its maximum. See [`bot_agents_with_room`].
+    pub bot_agents_available: u32,
+}
+
+/// How many of `settings`' voice bot agents could take a call now, given the bots the organisation has and
+/// how many calls each holds in whichever flow or queue (the one count a bot's maximum is judged by).
+pub fn bot_agents_with_room(
+    settings: &QueueSettings,
+    existing: &std::collections::BTreeSet<siphon_pbx_flow::ids::VoiceBotId>,
+    calls: &BTreeMap<siphon_pbx_flow::ids::VoiceBotId, u32>,
+) -> u32 {
+    count(
+        settings
+            .members
+            .iter()
+            .filter_map(|member| {
+                let bot = member.agent.bot()?;
+                let held = calls.get(bot).copied().unwrap_or(0);
+                (existing.contains(bot) && member.max_concurrent.is_none_or(|most| held < most))
+                    .then_some(())
+            })
+            .count(),
+    )
 }
 
 /// How each of `listed` reads, those `allowed` names only (every one for `None`, as a voice block with no
@@ -131,7 +155,8 @@ pub fn read(
                                 extensions.state_of(extension) == ExtensionState::Available
                             })
                             .count(),
-                    ),
+                    )
+                    .saturating_add(input.bot_agents_available),
                     longest_wait_secs: input.line.longest_wait_secs,
                     expected_wait_secs: None,
                 }
@@ -239,8 +264,55 @@ mod tests {
                     waiting: 3,
                     longest_wait_secs: 42,
                 },
+                bot_agents_available: 0,
             },
         )])
+    }
+
+    #[test]
+    fn a_queue_counts_a_voice_bot_agent_with_room_beside_its_free_phones() {
+        use siphon_pbx_flow::ids::VoiceBotId;
+        let mut settings = queue(&[("202", false)]);
+        settings.members.push(QueueMember::bot("bot-a", 1, Some(2)));
+        settings.members.push(QueueMember::bot("bot-b", 1, Some(1)));
+        settings.members.push(QueueMember::bot("bot-gone", 1, None));
+        let existing = std::collections::BTreeSet::from([
+            VoiceBotId::from("bot-a"),
+            VoiceBotId::from("bot-b"),
+        ]);
+        // bot-a holds one of two, bot-b is at its one, and bot-gone is no longer the organisation's.
+        let calls = BTreeMap::from([
+            (VoiceBotId::from("bot-a"), 1),
+            (VoiceBotId::from("bot-b"), 1),
+        ]);
+        assert_eq!(bot_agents_with_room(&settings, &existing, &calls), 1);
+        // The control: with bot-b's call gone it has room too.
+        assert_eq!(
+            bot_agents_with_room(&settings, &existing, &BTreeMap::new()),
+            2
+        );
+        let input = QueueInput {
+            settings,
+            line: QueueLine {
+                waiting: 0,
+                longest_wait_secs: 0,
+            },
+            bot_agents_available: 1,
+        };
+        let readings = read(
+            &[destination(
+                "sales",
+                TransferTarget::Queue(QueueId::from("sales")),
+            )],
+            None,
+            &live(),
+            &BTreeMap::from([(QueueId::from("sales"), input)]),
+        );
+        assert_eq!(
+            serde_json::to_value(&readings).expect("serialises")[0]["agents_available"],
+            2,
+            "one free phone and one bot with room"
+        );
     }
 
     #[test]

@@ -437,7 +437,8 @@ answered `200 {"outcome": "queued"}` **as soon as the caller is in the queue**. 
 that moment (the same way as at the start of a warm consult: do not wait for a stop message, and treat any end
 of the socket as the one event). A queue that cannot take the caller is refused at once, before anything moves:
 `403 {reason: "queue_closed"}` when nobody staffs it and it does not let callers join an empty line,
-`queue_not_found` when it was deleted since the destination was written. The caller stays with the bot.
+`queue_not_found` when it was deleted since the destination was written, and `queue_self_transfer` when the bot is
+one of that queue's own agents (the caller would be offered back to a bot for ever). The caller stays with the bot.
 
 The session stays valid while the caller waits, up to the queue's own maximum wait. A second transfer request in
 that time is refused `403 {reason: "transfer_under_way"}`, and a report (`choose`, `finish`) is noted and

@@ -2026,7 +2026,8 @@ only while the call is at the voice block the session was opened for.
   `not_a_number`, `outbound_flow_refuses` / `no_outbound_flow` (a number the organisation's outbound flow will
   not place), `call_limit` (the organisation's cap on calls this PBX places, shared with
   `POST /api/v1/calls`), `queue_closed` / `queue_not_found` (a queue that cannot take the caller; a queue is
-  reached cold only, so another mode is `mode_not_allowed`), `not_referable` (a REFER names one address; a ring of several has none),
+  reached cold only, so another mode is `mode_not_allowed`), `queue_self_transfer` (a bot that is one of the
+  queue's agents asking for that queue), `not_referable` (a REFER names one address; a ring of several has none),
   `not_consultable` (a warm transfer to a ring of several), `transfer_under_way` and `not_on_a_consult` (a
   consult's own bot asking to transfer). `400 {reason: "bad_request"}` for a body naming both or
   neither of `destination` and `number`.

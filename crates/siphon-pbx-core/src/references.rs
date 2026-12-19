@@ -120,7 +120,10 @@ pub async fn users_of(
     {
         users.push(describe(&flow));
     }
-    if matches!(reference, Reference::Extension(_) | Reference::Prompt(_)) {
+    if matches!(
+        reference,
+        Reference::Extension(_) | Reference::Prompt(_) | Reference::VoiceBot(_)
+    ) {
         let queues = client
             .query(
                 "SELECT settings::text FROM queues WHERE tenant_id = $1::text::uuid ORDER BY name",

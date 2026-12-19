@@ -1443,6 +1443,10 @@ const MAX_REPORTED_OPTION: usize = 40;
 /// sentence, and bounded for the same reason: it is written by the bot.
 const MAX_REPORTED_REASON: usize = 200;
 
+/// How long a voice bot agent's conversation may run, in seconds: the limit a Voice bot block sets for itself,
+/// which a queue has no block setting for.
+const BOT_AGENT_MAX_SECS: u16 = 3600;
+
 /// Why a voice block ended because its timer ran out. The block's `max_secs` is the longest the conversation
 /// may last, counted from the answer, and a bot still talking when it passes is cut: the reason says so
 /// rather than blaming a bot that was working. The block leaves by `unavailable` all the same, the port a
@@ -1610,6 +1614,14 @@ pub struct CallExecutor {
     /// resolves the same bot takes it (and tells the adapter to reuse the session); one that resolves a
     /// different bot releases it first.
     prepared_bot: Option<VoiceBotId>,
+    /// The queue block whose voice bot agent has the call, and the bot. Set when a queue connects the caller
+    /// to a bot agent and kept to the end of the call. While it is set, that block's ports are not the
+    /// bot's ports: a Queue block has no completed or unavailable port to leave by, so whatever ends the
+    /// bot's session (it finishes, fails, runs out of time, or a transfer it asked for does not leave it
+    /// anywhere to go) ends the call.
+    agent_session: Option<(NodeId, VoiceBotId)>,
+    /// When the caller joined the queue they are in now, so the bot agent can be told how long they waited.
+    queued_since: Option<Timestamp>,
 }
 
 /// Which bot a block means, or why none can be had.
@@ -1726,6 +1738,8 @@ impl CallExecutor {
             outcome: None,
             voice_bots: Vec::new(),
             prepared_bot: None,
+            agent_session: None,
+            queued_since: None,
         };
         let mut commands = Vec::new();
         match entry {
@@ -2572,6 +2586,7 @@ impl CallExecutor {
                         return;
                     }
                     self.ensure_answered(out);
+                    self.queued_since = Some(now);
                     out.push(Command::JoinQueue {
                         queue: block.queue.clone(),
                     });
@@ -2697,6 +2712,17 @@ impl CallExecutor {
         let next = self.flow.next(node, &port).cloned();
         match next {
             Some(next) => Some(next),
+            // A voice bot agent's session leaves its queue block by a port the block does not have, which
+            // is how a bot's own ending reaches here. There is nowhere further to go: the call ends, as
+            // a call the bot answered, not as a flow that could not continue.
+            None if self
+                .agent_session
+                .as_ref()
+                .is_some_and(|(held, _)| held == node) =>
+            {
+                self.end_the_bot_agents_call(now, out);
+                None
+            }
             None => {
                 self.fail(
                     Some(node.clone()),
@@ -4617,6 +4643,7 @@ impl CallExecutor {
             } => {
                 out.push(Command::DetachVoiceBot);
                 self.bot_holds_the_audio = false;
+                self.queued_since = Some(now);
                 out.push(Command::JoinQueue { queue });
                 out.push(Command::AnswerTransfer {
                     verdict: TransferVerdict::Queued,
@@ -5215,6 +5242,14 @@ impl CallExecutor {
     /// than remembered: the same reason the menu block is re-read, and it keeps the option list in one
     /// place — the flow — instead of in a copy the bot could have been told about.
     fn voice_kind(&self, node: &NodeId) -> Option<VoiceKind> {
+        // A queue's bot agent holds an open conversation, whatever block it was connected from.
+        if self
+            .agent_session
+            .as_ref()
+            .is_some_and(|(held, _)| held == node)
+        {
+            return Some(VoiceKind::Conversation);
+        }
         match self.flow.node(node).map(|node| &node.block) {
             Some(Block::VoiceBot(_)) => Some(VoiceKind::Conversation),
             Some(Block::VoiceMenu(menu)) => Some(VoiceKind::Menu(
@@ -5412,6 +5447,65 @@ impl CallExecutor {
 
     // ── queues ──────────────────────────────────────────────────────────────────────────────────
 
+    /// A queue offered the caller to one of its voice bots and the bot took them: start its session, with the
+    /// queue in its brief, as a Voice bot block would.
+    ///
+    /// **The session is the call from here.** What the bot does is what it does from a voice block (it talks,
+    /// transfers the caller to a destination or into another queue, or finishes), and it has no ports of its
+    /// own on a Queue block, so [`Self::follow`] ends the call, as one the bot answered, wherever the bot
+    /// would have left the block. A queue that sends the bot's caller back into itself is refused by the
+    /// queue ([`crate::queue::FailoverReason::Looped`]), which is why the caller cannot be passed round.
+    fn hand_the_caller_to_the_bot_agent(
+        &mut self,
+        node: NodeId,
+        bot: VoiceBotId,
+        now: Timestamp,
+        directory: &dyn Directory,
+        out: &mut Vec<Command>,
+    ) {
+        let queue = match self.flow.node(&node).map(|node| &node.block) {
+            Some(Block::Queue(block)) => directory
+                .queue(&block.queue)
+                .map(|settings| settings.name.clone()),
+            _ => None,
+        };
+        let waited_secs = self
+            .queued_since
+            .map(|since| now.duration_since(since).as_secs().max(0))
+            .unwrap_or(0);
+        let instructions = match queue {
+            Some(name) => format!(
+                "You are answering as an agent of the call queue \"{name}\". The caller has waited {waited_secs} s \
+                 in that queue and has just been connected to you. Greet them and help them; end the \
+                 conversation when they are done."
+            ),
+            None => format!(
+                "You are answering as an agent of a call queue. The caller has waited {waited_secs} s and has \
+                 just been connected to you. Greet them and help them; end the conversation when they are done."
+            ),
+        };
+        self.agent_session = Some((node.clone(), bot.clone()));
+        let conversation = Conversation {
+            instructions,
+            options: Vec::new(),
+            destinations: None,
+            max_secs: BOT_AGENT_MAX_SECS,
+        };
+        self.hand_to_bot(node, bot, conversation, None, now, out);
+    }
+
+    /// The bot agent's session is over and the call has nowhere further to go: hang up and keep the call as
+    /// one the bot answered.
+    fn end_the_bot_agents_call(&mut self, now: Timestamp, out: &mut Vec<Command>) {
+        let Some((_, bot)) = self.agent_session.clone() else {
+            return;
+        };
+        out.push(Command::Hangup {
+            cause: HangupCause::Normal,
+        });
+        self.finish(Outcome::AnsweredByBot { bot }, now);
+    }
+
     fn queue_event(
         &mut self,
         node: NodeId,
@@ -5436,7 +5530,8 @@ impl CallExecutor {
                     }
                     QueueAgent::Bot(bot) => {
                         self.record(now, Some(&node), Step::ConnectedToBot { bot: bot.clone() });
-                        self.outcome = Some(Outcome::AnsweredByBot { bot });
+                        self.hand_the_caller_to_the_bot_agent(node, bot, now, directory, out);
+                        return;
                     }
                 }
                 self.phase = Phase::Connected;

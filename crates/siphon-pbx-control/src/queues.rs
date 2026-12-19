@@ -41,7 +41,7 @@ use siphon_pbx_core::db::Database;
 use siphon_pbx_core::offer_claims::OfferClaims;
 use siphon_pbx_core::queue_lines::{LineFuture, QueueLine, QueueLines};
 use siphon_pbx_flow::directory::{Directory, StaticDirectory};
-use siphon_pbx_flow::ids::{ExtensionId, QueueId};
+use siphon_pbx_flow::ids::{ExtensionId, QueueId, VoiceBotId};
 use siphon_pbx_flow::queue::{CallKey, QueueAction, QueueAgent, QueueEngine, QueueTimerId};
 use tokio::sync::{Mutex, mpsc};
 use tokio::time::Instant;
@@ -145,12 +145,12 @@ enum Message {
     OfferAnswered {
         call: CallKey,
         generation: u64,
-        agent: ExtensionId,
+        agent: QueueAgent,
     },
     /// Nobody took the offer: every phone was busy, unreachable, or rang out.
     OfferFailed { call: CallKey, generation: u64 },
     /// An agent's queue call ended, so their wrap-up starts.
-    AgentCallEnded { call: CallKey, agent: ExtensionId },
+    AgentCallEnded { call: CallKey, agent: QueueAgent },
     /// Somebody asks how long the line is. Read-only: the engine's behaviour is not touched.
     Line {
         reply: tokio::sync::oneshot::Sender<QueueLine>,
@@ -276,6 +276,32 @@ impl Queues {
         inputs: mpsc::Sender<CallInput>,
     ) -> Result<Waiting, siphon_pbx_core::Error> {
         let call = CallKey(NEXT_CALL_KEY.fetch_add(1, Ordering::Relaxed));
+        self.join_as(tenant, queue, inputs, call).await
+    }
+
+    /// A call that already holds a place in a queue joins another, known to it by the same key.
+    ///
+    /// **The key is what lets a queue recognise a caller it already has**: a voice bot agent that transfers
+    /// its caller into the queue the bot is an agent of is the same call, and a queue that took it for a
+    /// stranger could not refuse it ([`siphon_pbx_flow::queue::QueueEngine::would_loop`]). A different queue
+    /// has never seen the key, so for it the join is an ordinary one.
+    pub async fn rejoin(
+        &self,
+        tenant: &TenantId,
+        queue: &QueueId,
+        inputs: mpsc::Sender<CallInput>,
+        held: &Waiting,
+    ) -> Result<Waiting, siphon_pbx_core::Error> {
+        self.join_as(tenant, queue, inputs, held.call).await
+    }
+
+    async fn join_as(
+        &self,
+        tenant: &TenantId,
+        queue: &QueueId,
+        inputs: mpsc::Sender<CallInput>,
+        call: CallKey,
+    ) -> Result<Waiting, siphon_pbx_core::Error> {
         // Twice, because a task that is retiring takes itself out of the registry only after it has
         // stopped reading its mailbox: a sender that was in the map a moment ago can refuse. The second
         // attempt is against a task this join started itself, so it cannot refuse the same way.
@@ -428,12 +454,17 @@ impl Waiting {
         self.call
     }
 
+    /// The queue this handle is the caller's place in.
+    pub fn queue(&self) -> &QueueId {
+        &self.queue
+    }
+
     /// One of the offered agents answered, and the caller is being joined to them.
-    pub async fn offer_answered(&self, generation: u64, agent: ExtensionId) {
+    pub async fn offer_answered(&self, generation: u64, agent: impl Into<QueueAgent>) {
         self.tell(Message::OfferAnswered {
             call: self.call,
             generation,
-            agent,
+            agent: agent.into(),
         })
         .await;
     }
@@ -453,10 +484,10 @@ impl Waiting {
     }
 
     /// The call this caller was connected to has ended, so the agent's wrap-up starts.
-    pub async fn agent_call_ended(&self, agent: ExtensionId) {
+    pub async fn agent_call_ended(&self, agent: impl Into<QueueAgent>) {
         self.tell(Message::AgentCallEnded {
             call: self.call,
-            agent,
+            agent: agent.into(),
         })
         .await;
     }
@@ -705,23 +736,37 @@ impl QueueTask {
                         .await;
                 }
                 QueueAction::Offer { call, agents } => {
-                    // The phones among the agents are rung; a voice bot agent has no live path yet, so it is
-                    // said so and left out, and an offer with nobody else to ring is one that failed.
-                    let mut phones = Vec::with_capacity(agents.len());
-                    for agent in agents {
-                        match agent {
-                            QueueAgent::Extension(extension) => phones.push(extension),
-                            QueueAgent::Bot(bot) => tracing::error!(
-                                organisation = %self.tenant,
-                                queue = self.queue.as_str(),
-                                call = call.0,
-                                bot = bot.as_str(),
-                                "a voice bot agent was offered a queued caller, and this adapter cannot start                                  a bot session for one; the offer goes to the queue's other agents"
-                            ),
-                        }
-                    }
-                    let agents = self.claim_agents(call, phones).await;
-                    if agents.is_empty() {
+                    // Phones are claimed so two nodes never ring one. A voice bot is not rung and needs no
+                    // claim: the one place its maximum is judged is the shared count of its calls, which
+                    // the call's actor takes a place on when it starts the bot's session.
+                    let (bots, phones): (Vec<QueueAgent>, Vec<QueueAgent>) = agents
+                        .into_iter()
+                        .partition(|agent| matches!(agent, QueueAgent::Bot(_)));
+                    let phones = phones
+                        .into_iter()
+                        .filter_map(|agent| match agent {
+                            QueueAgent::Extension(extension) => Some(extension),
+                            QueueAgent::Bot(_) => None,
+                        })
+                        .collect();
+                    let phones = self.claim_agents(call, phones).await;
+                    let bots: Vec<(VoiceBotId, Option<u32>)> = bots
+                        .into_iter()
+                        .filter_map(|agent| match agent {
+                            QueueAgent::Bot(bot) => {
+                                let most = self
+                                    .engine
+                                    .settings()
+                                    .members
+                                    .iter()
+                                    .find(|member| member.agent.bot() == Some(&bot))
+                                    .and_then(|member| member.max_concurrent);
+                                Some((bot, most))
+                            }
+                            QueueAgent::Extension(_) => None,
+                        })
+                        .collect();
+                    if phones.is_empty() && bots.is_empty() {
                         unclaimed.push(call);
                         continue;
                     }
@@ -732,14 +777,15 @@ impl QueueTask {
                         queue = self.queue.as_str(),
                         call = call.0,
                         generation,
-                        agents = agents.len(),
+                        agents = phones.len() + bots.len(),
                         "offering the caller at the front of the queue to its free agents"
                     );
                     self.tell(
                         call,
                         CallInput::QueueOffer {
                             generation,
-                            agents,
+                            agents: phones,
+                            bots,
                             ring_ms,
                         },
                         gone,
@@ -954,13 +1000,12 @@ async fn run(
                         task.engine.offer_failed(call, now, directory.as_ref())
                     }
                     Message::AgentCallEnded { call, agent } => {
-                        task.hold_for_wrap_up(&agent).await;
-                        task.engine.agent_call_ended(
-                            &QueueAgent::Extension(agent),
-                            call,
-                            now,
-                            directory.as_ref(),
-                        )
+                        // Only a phone wraps up, and only a phone is held for the other nodes to see.
+                        if let QueueAgent::Extension(extension) = &agent {
+                            task.hold_for_wrap_up(extension).await;
+                        }
+                        task.engine
+                            .agent_call_ended(&agent, call, now, directory.as_ref())
                     }
                     // Answered above, before the directory was read.
                     Message::Line { .. } => continue,
@@ -1559,6 +1604,67 @@ mod tests {
             0,
             "a deployment with every line empty holds no queue"
         );
+    }
+
+    /// **A voice bot agent is offered the caller as a bot, not as a phone**: the offer names the bot and its
+    /// maximum, rings nobody, claims no extension, and the bot's call ending leaves the engine holding nothing,
+    /// with no wrap-up rest afterwards. The control is a phone member of the same queue, offered as ever.
+    #[tokio::test(start_paused = true)]
+    async fn a_voice_bot_agent_is_offered_the_caller_as_a_bot_and_the_queue_drains() {
+        let bot = siphon_pbx_flow::ids::VoiceBotId::from("front-desk");
+        let mut with_a_bot = settings(QueueStrategy::Linear, &[]);
+        with_a_bot.members = vec![QueueMember::bot(bot.clone(), 1, Some(2))];
+        let (queues, source) = a_queue(with_a_bot, &[]);
+        source.change(|directory| directory.with_voice_bot(bot.clone()));
+        let (inputs, mut mailbox) = mpsc::channel(32);
+        let waiting = queues
+            .join(&tenant(), &QueueId::from("sales"), inputs)
+            .await
+            .expect("the caller joins");
+        let told_first = told(&mut mailbox).await;
+        let Some((generation, bots)) = told_first.iter().find_map(|input| match input {
+            CallInput::QueueOffer {
+                generation,
+                agents,
+                bots,
+                ..
+            } => {
+                assert!(
+                    agents.is_empty(),
+                    "a bot is not a phone to ring: {agents:?}"
+                );
+                Some((*generation, bots.clone()))
+            }
+            _ => None,
+        }) else {
+            panic!("expected an offer: {told_first:?}");
+        };
+        assert_eq!(bots, vec![(bot.clone(), Some(2))]);
+
+        waiting.offer_answered(generation, bot.clone()).await;
+        let _ = told(&mut mailbox).await;
+        waiting.agent_call_ended(bot.clone()).await;
+        // A bot has no wrap-up, so the next caller is offered it at once.
+        let (second, mut second_mailbox) = mpsc::channel(32);
+        let next = queues
+            .join(&tenant(), &QueueId::from("sales"), second)
+            .await
+            .expect("the caller joins");
+        let told_second = told(&mut second_mailbox).await;
+        assert!(
+            told_second.iter().any(|input| matches!(
+                input,
+                CallInput::QueueOffer { bots, .. } if bots.len() == 1
+            )),
+            "the bot is free again with no rest: {told_second:?}"
+        );
+        next.left().await;
+        waiting.left().await;
+        let _ = told(&mut mailbox).await;
+        let _ = told(&mut second_mailbox).await;
+        tokio::time::advance(IDLE_GRACE + Duration::from_secs(5)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(queues.running().await, 0, "the host holds nothing");
     }
 
     /// A caller whose actor has gone is taken out of the line, so the caller behind them is offered an

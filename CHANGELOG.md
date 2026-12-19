@@ -19,7 +19,11 @@ All notable changes to siphon-pbx are documented here. The format follows
   strategy and priority tiers; a bot is free while it holds fewer calls than its `max_concurrent`, counted
   across every flow and queue it serves, and has no wrap-up or retry pause. A bot agent that transfers its caller
   back into the same queue is refused, so the caller cannot loop. The simulator takes `bot_calls` and
-  `bot_agent_answers_after_ms`. Storing a bot as a queue member, and calls reaching one, follow.
+  `bot_agent_answers_after_ms`. A bot member is stored in the queue's settings (`{"bot", "priority",
+  "max_concurrent"}`) and checked against the organisation's bots; an offer to one starts a bot session on the
+  call with the queue's name and the caller's wait in its brief, its place is taken on the same count a voice block's
+  pool uses, and a bot a queue names cannot be deleted. The bot's own transfer request into its own queue is refused
+  `queue_self_transfer`.
 
 - **A voice bot can read the state of its latest transfer.** `GET /voice/sessions/{token}/transfer` answers
   `{"state", "mode", "destination" | "number", "reason"?}` with `state` one of `pending`, `queued`, `completed`,

@@ -2493,6 +2493,19 @@ fn answered_by_bot(bot: &str) -> Outcome {
     }
 }
 
+/// What the bot agent's session was started with.
+fn started_bot_session(simulation: &Simulation) -> Option<(String, String)> {
+    simulation
+        .commands
+        .iter()
+        .find_map(|timed| match &timed.command {
+            Command::StartVoiceBot {
+                bot, instructions, ..
+            } => Some((bot.as_str().to_owned(), instructions.clone())),
+            _ => None,
+        })
+}
+
 #[test]
 fn a_queue_connects_a_voice_bot_agent_who_takes_the_call() {
     let directory = queue_of(
@@ -2501,14 +2514,118 @@ fn a_queue_connects_a_voice_bot_agent_who_takes_the_call() {
     );
     let mut scenario = scenario(WEDNESDAY_1728);
     scenario.bot_agent_answers_after_ms = 1_500;
+    scenario.bot = Some(BotAnswer::Finishes { after_ms: 2_000 });
     let simulation = run_with(queue_flow("sales_q", None), &directory, &scenario);
-    assert_eq!(simulation.outcome, answered_by_bot(ASSISTANT));
-    assert_eq!(elapsed_ms(&simulation, &scenario), 1_500);
     assert_eq!(offers(&simulation), vec![vec![ASSISTANT]]);
     assert!(simulation.queue_actions.iter().any(|timed| matches!(
         &timed.action,
         QueueAction::Connect { agent: QueueAgent::Bot(bot), .. } if bot.as_str() == ASSISTANT
     )));
+    // The bot's session starts with the queue in its brief, and the call is the bot's until it finishes.
+    let (bot, instructions) = started_bot_session(&simulation).expect("a bot session was started");
+    assert_eq!(bot, ASSISTANT);
+    assert!(
+        instructions.contains("\"Sales\"") && instructions.contains("waited 1 s"),
+        "the brief names the queue and how long the caller waited: {instructions}"
+    );
+    assert_eq!(simulation.outcome, answered_by_bot(ASSISTANT));
+    assert!(issued(&simulation, |command| matches!(
+        command,
+        Command::Hangup {
+            cause: HangupCause::Normal
+        }
+    )));
+    assert_eq!(elapsed_ms(&simulation, &scenario), 3_500);
+}
+
+#[test]
+fn a_voice_bot_agent_that_cannot_serve_the_call_ends_it_and_says_so() {
+    let directory = queue_of(
+        vec![QueueMember::bot(ASSISTANT, 1, None)],
+        QueueStrategy::Linear,
+    );
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.bot = Some(BotAnswer::Unavailable {
+        reason: "socket refused".to_owned(),
+    });
+    let simulation = run_with(queue_flow("sales_q", None), &directory, &scenario);
+    assert_eq!(simulation.outcome, answered_by_bot(ASSISTANT));
+    assert_eq!(
+        simulation
+            .voice_bots
+            .last()
+            .and_then(|visit| visit.report.clone()),
+        Some(BotReport::Failed {
+            reason: "socket refused".to_owned()
+        })
+    );
+}
+
+#[test]
+fn a_voice_bot_agent_that_transfers_the_caller_to_a_phone_hands_them_over() {
+    let directory = queue_of(
+        vec![QueueMember::bot(ASSISTANT, 1, None)],
+        QueueStrategy::Linear,
+    );
+    let mut scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Available, Some(2_000)))],
+    );
+    scenario.bot = transfers(3_000, ring_201(), None);
+    let simulation = run_with(queue_flow("sales_q", None), &directory, &scenario);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::Transferred {
+            to: "support".to_owned(),
+            mode: "cold".to_owned()
+        }
+    );
+}
+
+#[test]
+fn a_voice_bot_agent_may_not_transfer_the_caller_back_into_its_own_queue() {
+    let directory = queue_of(
+        vec![
+            QueueMember::bot(ASSISTANT, 1, None),
+            QueueMember::extension("201", 2),
+        ],
+        QueueStrategy::Linear,
+    );
+    let phones = [("201", phone(PhoneState::Available, Some(1_000)))];
+    let mut looped = with_phones(scenario(WEDNESDAY_1728), &phones);
+    looped.bot = transfers(2_000, into_queue("sales_q", None), None);
+    let simulation = run_with(queue_flow("sales_q", None), &directory, &looped);
+    assert_eq!(
+        verdicts(&simulation),
+        vec![TransferVerdict::Queued, TransferVerdict::Failover],
+        "the queue refuses the join and the bot is told it failed over"
+    );
+    assert_eq!(simulation.outcome, answered_by_bot(ASSISTANT));
+    assert!(
+        simulation.queue_actions.iter().any(|timed| matches!(
+            timed.action,
+            QueueAction::Failover {
+                reason: siphon_pbx_flow::queue::FailoverReason::Looped,
+                ..
+            }
+        )),
+        "{:#?}",
+        simulation.queue_actions
+    );
+
+    // The control: the same transfer into a different queue is placed and a phone agent there answers.
+    let directory = directory.with_queue("all_q", {
+        let mut other = queue_settings(QueueStrategy::Linear, true);
+        other.members = vec![QueueMember::extension("201", 1)];
+        other
+    });
+    let mut elsewhere = with_phones(scenario(WEDNESDAY_1728), &phones);
+    elsewhere.bot = transfers(2_000, into_queue("all_q", None), None);
+    let simulation = run_with(queue_flow("sales_q", None), &directory, &elsewhere);
+    assert_eq!(
+        verdicts(&simulation),
+        vec![TransferVerdict::Queued, TransferVerdict::Completed]
+    );
 }
 
 #[test]

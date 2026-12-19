@@ -319,6 +319,11 @@ pub async fn load_with_cluster_busy(
     for bot in voice_bots::ids(database, tenant).await? {
         directory = directory.with_voice_bot(bot.as_str());
     }
+    // How many calls each of them holds right now, so a queue judges a bot agent's maximum by the same count
+    // a voice block's pool does.
+    for (bot, calls) in crate::bot_pools::active_calls(database, tenant).await? {
+        directory = directory.with_bot_active_calls(bot, calls);
+    }
     // Which announcement endpoints exist, never where any of them is: a remote announcement names one, and
     // what the validator and the simulator settle is whether it is the organisation's. Where it is, and the
     // token it is asked with, are read on the call's own path.

@@ -123,13 +123,53 @@ pub async fn destinations(
         };
         let gathered = cluster_queues::gather(&state, &owner.tenant, &wanted).await;
         unreachable.extend(gathered.unreachable);
+        // Voice bot agents are counted only when a queue has one, which is when these are worth reading.
+        let has_bot_agents = settings.iter().any(|record| {
+            record
+                .settings
+                .members
+                .iter()
+                .any(|member| member.agent.bot().is_some())
+        });
+        let (existing, held) = if has_bot_agents {
+            let ids = match siphon_pbx_core::voice_bots::ids(&state.database, &owner.tenant).await {
+                Ok(ids) => ids,
+                Err(error) => return unavailable("the organisation's voice bots", &error),
+            };
+            let held = match siphon_pbx_core::bot_pools::active_calls(
+                &state.database,
+                &owner.tenant,
+            )
+            .await
+            {
+                Ok(held) => held,
+                Err(error) => return unavailable("how many calls the voice bots hold", &error),
+            };
+            (
+                ids.iter()
+                    .map(|bot| siphon_pbx_flow::ids::VoiceBotId::from(bot.as_str()))
+                    .collect(),
+                held,
+            )
+        } else {
+            (
+                std::collections::BTreeSet::new(),
+                std::collections::BTreeMap::new(),
+            )
+        };
         for record in settings {
             if let Some(line) = gathered.lines.get(&record.id) {
+                let bot_agents_available = siphon_pbx_core::destination_state::bot_agents_with_room(
+                    &record.settings,
+                    &existing,
+                    &held,
+                );
                 queues.insert(
                     record.id,
                     siphon_pbx_core::destination_state::QueueInput {
                         settings: record.settings,
                         line: *line,
+                        bot_agents_available,
                     },
                 );
             }
