@@ -86,6 +86,7 @@ export function QueueEditor({
   };
 
   const free = directory.extensions.filter((extension) => !settings.members.some((member) => member.extension === extension.number));
+  const freeBots = directory.voiceBots.filter((bot) => !settings.members.some((member) => member.bot === bot.id));
 
   return (
     <Frame
@@ -246,13 +247,26 @@ export function QueueEditor({
         {settings.members.length === 0 ? <span className="hint">Nobody yet. A queue with no agents sends callers straight to failover.</span> : null}
         {settings.members.map((member, index) => {
           const extension = directory.extensions.find((candidate) => candidate.number === member.extension);
+          const bot = member.bot === undefined ? undefined : directory.voiceBots.find((candidate) => candidate.id === member.bot);
+          const isBot = member.bot !== undefined;
           return (
-            <div key={member.extension} className="rule-row">
+            <div key={member.extension ?? member.bot} className="rule-row">
               <span className="row" style={{ flex: 1, gap: 8, minWidth: 0 }}>
-                <span className="mono">{member.extension}</span>
-                <span className="muted" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  {extension?.name ?? "unknown extension"}
-                </span>
+                {isBot ? (
+                  <>
+                    <span className="mono">bot</span>
+                    <span className="muted" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {bot?.name ?? "unknown voice bot"}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <span className="mono">{member.extension}</span>
+                    <span className="muted" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {extension?.name ?? "unknown extension"}
+                    </span>
+                  </>
+                )}
               </span>
               <label className="row" style={{ gap: 6, fontSize: 12.5 }}>
                 <span className="faint">priority</span>
@@ -272,18 +286,42 @@ export function QueueEditor({
                   }
                 />
               </label>
-              <label className="row" style={{ gap: 6, fontSize: 12.5, whiteSpace: "nowrap" }}>
-                <input
-                  type="checkbox"
-                  checked={member.dynamic}
-                  onChange={(event) =>
-                    update({
-                      members: settings.members.map((candidate, other) => (other === index ? { ...candidate, dynamic: event.target.checked } : candidate)),
-                    })
-                  }
-                />
-                logs in
-              </label>
+              {isBot ? (
+                <label className="row" style={{ gap: 6, fontSize: 12.5, whiteSpace: "nowrap" }}>
+                  <span className="faint">calls at once</span>
+                  <input
+                    className="input mono"
+                    style={{ width: 70 }}
+                    type="number"
+                    min={1}
+                    max={1000}
+                    placeholder="any"
+                    value={member.max_concurrent ?? ""}
+                    onChange={(event) =>
+                      update({
+                        members: settings.members.map((candidate, other) =>
+                          other === index
+                            ? { ...candidate, max_concurrent: event.target.value === "" ? null : Math.max(1, Math.min(1000, Number(event.target.value) || 1)) }
+                            : candidate,
+                        ),
+                      })
+                    }
+                  />
+                </label>
+              ) : (
+                <label className="row" style={{ gap: 6, fontSize: 12.5, whiteSpace: "nowrap" }}>
+                  <input
+                    type="checkbox"
+                    checked={member.dynamic}
+                    onChange={(event) =>
+                      update({
+                        members: settings.members.map((candidate, other) => (other === index ? { ...candidate, dynamic: event.target.checked } : candidate)),
+                      })
+                    }
+                  />
+                  logs in
+                </label>
+              )}
               <button
                 className="ghost"
                 type="button"
@@ -295,24 +333,47 @@ export function QueueEditor({
             </div>
           );
         })}
-        {free.length ? (
+        {free.length || freeBots.length ? (
           <select
             className="select"
             value=""
             onChange={(event) => {
-              if (!event.target.value) return;
-              update({ members: [...settings.members, { extension: event.target.value, priority: 1, dynamic: false }] });
+              const [kind, ...rest] = event.target.value.split(":");
+              const id = rest.join(":");
+              if (!id) return;
+              update({
+                members: [
+                  ...settings.members,
+                  kind === "bot" ? { bot: id, priority: 1, dynamic: false, max_concurrent: null } : { extension: id, priority: 1, dynamic: false },
+                ],
+              });
             }}
           >
             <option value="">Add an agent…</option>
-            {free.map((extension) => (
-              <option key={extension.number} value={extension.number}>
-                {extension.number} · {extension.name}
-              </option>
-            ))}
+            {free.length ? (
+              <optgroup label="Phones">
+                {free.map((extension) => (
+                  <option key={extension.number} value={`extension:${extension.number}`}>
+                    {extension.number} · {extension.name}
+                  </option>
+                ))}
+              </optgroup>
+            ) : null}
+            {freeBots.length ? (
+              <optgroup label="Voice bots">
+                {freeBots.map((bot) => (
+                  <option key={bot.id} value={`bot:${bot.id}`}>
+                    {bot.name}
+                  </option>
+                ))}
+              </optgroup>
+            ) : null}
           </select>
         ) : null}
-        <span className="hint">An agent who logs in takes queue calls only while logged in; the others always do.</span>
+        <span className="hint">
+          An agent who logs in takes queue calls only while logged in; the others always do. A voice bot answers the moment it is offered a caller,
+          takes up to its limit at once (counted across every flow it serves) and has no wrap-up.
+        </span>
       </div>
 
       {record && removing ? (

@@ -7,6 +7,7 @@ import type { Block, BotPool, FlowNode } from "../flow/model";
 import { sharePercent } from "../flow/pool";
 import { DIVERT_REASON_LABELS, isOwnMailbox, MAILBOX_OWNER_LABELS, REJECT_CAUSE_LABELS } from "../flow/model";
 import { duration } from "../format";
+import { agentSummary } from "../queueAgents";
 import { OPERATOR_VOICE_BOT, operatorBotLabel } from "../voiceBot";
 
 function promptName(directory: Directory, id: string): string {
@@ -207,7 +208,7 @@ export function blockParams(block: Block, directory: Directory): string[] {
     case "queue": {
       const queue = directory.queues.find((candidate) => candidate.id === block.queue);
       if (!queue) return [];
-      return [`${queue.members.length} agents`, `max wait ${duration(queue.max_wait_secs * 1000)}`];
+      return [agentSummary(queue.members), `max wait ${duration(queue.max_wait_secs * 1000)}`];
     }
     case "dial_out":
       return [`${block.ring_secs} s`];

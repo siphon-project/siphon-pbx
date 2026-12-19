@@ -60,7 +60,10 @@ pub struct ScheduleChoice {
 pub struct QueueChoice {
     id: String,
     name: String,
+    /// The extension numbers of its phone agents.
     members: Vec<String>,
+    /// The ids of its voice bot agents.
+    bots: Vec<String>,
     max_wait_secs: u32,
 }
 
@@ -211,7 +214,15 @@ pub async fn get(
                 members: record
                     .settings
                     .members
-                    .into_iter()
+                    .iter()
+                    .filter(|member| member.agent.extension().is_some())
+                    .map(|member| member.agent.as_str().to_owned())
+                    .collect(),
+                bots: record
+                    .settings
+                    .members
+                    .iter()
+                    .filter(|member| member.agent.bot().is_some())
                     .map(|member| member.agent.as_str().to_owned())
                     .collect(),
             })

@@ -4,6 +4,7 @@ import { Icon } from "../components/Icon";
 import { Empty, Topbar } from "../components/Page";
 import { useDirectory } from "../directory";
 import { duration } from "../format";
+import { agentSummary } from "../queueAgents";
 import { QueueEditor, STRATEGIES } from "../resources/QueueEditor";
 
 /** What the panel beside the list shows: nothing, a new queue not saved yet, or a saved one. */
@@ -79,7 +80,7 @@ export function Queues() {
                     <span style={{ fontWeight: 600 }}>{queue.name}</span>
                   </div>
                   <div className="faint mono" style={{ fontSize: 11.5, marginTop: 8 }}>
-                    {STRATEGIES.find((entry) => entry.value === queue.strategy)?.label.toLowerCase()} · {queue.members.length} agents · max wait{" "}
+                    {STRATEGIES.find((entry) => entry.value === queue.strategy)?.label.toLowerCase()} · {agentSummary(queue.members)} · max wait{" "}
                     {duration(queue.max_wait_secs * 1000)}
                   </div>
                 </button>

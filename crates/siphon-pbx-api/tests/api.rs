@@ -28733,6 +28733,58 @@ async fn token_with(app: &mut App, name: &str, scopes: Value) -> String {
     issued.body["token"].as_str().expect("token").to_owned()
 }
 
+/// **A queue's voice bot agents travel as bots**: the queue API stores and returns `{bot, priority,
+/// max_concurrent}` beside a phone's `{extension, priority, dynamic}`, the directory the console reads lists
+/// the bot ids apart from the extension numbers, and a bot the organisation does not have is refused (the
+/// control being the real one, stored just above it).
+#[tokio::test]
+async fn a_queue_with_a_voice_bot_agent_is_stored_read_back_and_listed_apart_from_its_phones() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let bot_id = a_voice_bot(&mut office, "Front desk").await;
+    let queue = |members: Value| {
+        json!({
+            "name": "Support", "strategy": "ring_all", "max_wait_secs": 120,
+            "join_when_empty": true, "leave_when_empty": false,
+            "agent_ring_secs": 20, "agent_retry_secs": 5, "wrap_up_secs": 10,
+            "members": members
+        })
+    };
+    let refused = office
+        .json(
+            "POST",
+            "/api/v1/queues",
+            queue(json!([{ "bot": "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b", "priority": 1 }])),
+        )
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    let created = office
+        .json(
+            "POST",
+            "/api/v1/queues",
+            queue(json!([
+                { "extension": "201", "priority": 1 },
+                { "bot": bot_id, "priority": 2, "max_concurrent": 3 }
+            ])),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let members = &created.body["members"];
+    assert_eq!(members[0]["extension"], "201");
+    assert!(members[0].get("bot").is_none(), "{members}");
+    assert_eq!(members[1]["max_concurrent"], 3);
+    assert!(members[1].get("extension").is_none(), "{members}");
+    assert_eq!(created.body["members"][1]["bot"], bot_id.as_str());
+    let directory = office.get("/api/v1/directory").await;
+    assert_eq!(directory.body["queues"][0]["members"], json!(["201"]));
+    assert_eq!(directory.body["queues"][0]["bots"], json!([bot_id]));
+}
+
 /// A voice bot of `app`'s organisation; its id.
 async fn a_voice_bot(app: &mut App, name: &str) -> String {
     let bot = app
