@@ -257,6 +257,16 @@ pub trait Directory {
     /// the rest and forgot this would answer one way for every organisation, and either the simulator would
     /// show calls reaching a bot the live call never reaches, or the reverse.
     fn organisations_may_add_bots(&self) -> bool;
+    /// How many calls this voice bot holds right now, in whichever flow or queue gave them to it.
+    ///
+    /// The one count a bot's maximum is judged by, both in a voice block's pool and as a queue's agent, so the
+    /// two cannot disagree about whether the bot is full. A directory reads it from wherever the live calls
+    /// are counted (the pools' places in the database); a bot it knows nothing about holds none.
+    ///
+    /// Required rather than defaulted, for the reason [`Directory::number_plan`] is: a wrapper that forwarded
+    /// the rest and forgot this would answer "none" for every bot, and a bot at its maximum would be offered
+    /// another call.
+    fn bot_active_calls(&self, bot: &VoiceBotId) -> u32;
     /// Whether the organisation has this voice bot.
     fn has_voice_bot(&self, bot: &VoiceBotId) -> bool {
         self.voice_bots().contains(bot)
@@ -474,6 +484,7 @@ pub struct StaticDirectory {
     number_plan: Option<NumberPlan>,
     owned_numbers: Option<OwnedNumbers>,
     voice_bots: BTreeSet<VoiceBotId>,
+    bot_active_calls: BTreeMap<VoiceBotId, u32>,
     deployment_voice_bot: Option<VoiceBotId>,
     /// Inverted so the derived default is the setting's own default: organisations may add bots.
     operator_bot_only: bool,
@@ -618,6 +629,12 @@ impl StaticDirectory {
     /// Add a voice bot the organisation has.
     pub fn with_voice_bot(mut self, bot: impl Into<VoiceBotId>) -> Self {
         self.voice_bots.insert(bot.into());
+        self
+    }
+
+    /// Say how many calls a voice bot already holds, wherever they came from.
+    pub fn with_bot_active_calls(mut self, bot: impl Into<VoiceBotId>, calls: u32) -> Self {
+        self.bot_active_calls.insert(bot.into(), calls);
         self
     }
 
@@ -814,6 +831,10 @@ impl Directory for StaticDirectory {
 
     fn voice_bots(&self) -> &BTreeSet<VoiceBotId> {
         &self.voice_bots
+    }
+
+    fn bot_active_calls(&self, bot: &VoiceBotId) -> u32 {
+        self.bot_active_calls.get(bot).copied().unwrap_or(0)
     }
 
     fn deployment_voice_bot(&self) -> Option<&VoiceBotId> {

@@ -39,7 +39,7 @@ use siphon_pbx_flow::model::{
     VoiceBot, VoiceMenu, Voicemail, VoicemailTarget, port, variable,
 };
 use siphon_pbx_flow::numbers::{NumberForm, NumberPlan};
-use siphon_pbx_flow::queue::{QueueAction, QueueMember, QueueSettings, QueueStrategy};
+use siphon_pbx_flow::queue::{QueueAction, QueueAgent, QueueMember, QueueSettings, QueueStrategy};
 use siphon_pbx_flow::schedule::{
     ClockTime, Day, Holiday, HolidayHours, OverrideReset, Schedule, ScheduleOutcome,
     ScheduleOverride, WeeklyRule, ZoneName,
@@ -191,20 +191,11 @@ fn queue_settings(strategy: QueueStrategy, join_when_empty: bool) -> QueueSettin
         agent_retry_secs: 5,
         wrap_up_secs: 15,
         members: vec![
+            QueueMember::extension(ExtensionId::from("201"), 1),
+            QueueMember::extension(ExtensionId::from("202"), 1),
             QueueMember {
-                extension: ExtensionId::from("201"),
-                priority: 1,
-                dynamic: false,
-            },
-            QueueMember {
-                extension: ExtensionId::from("202"),
-                priority: 1,
-                dynamic: false,
-            },
-            QueueMember {
-                extension: ExtensionId::from("203"),
-                priority: 2,
                 dynamic: true,
+                ..QueueMember::extension(ExtensionId::from("203"), 2)
             },
         ],
     }
@@ -374,6 +365,8 @@ fn scenario(start: &str) -> Scenario {
         answered_on_arrival: false,
         unreachable_bots: std::collections::BTreeSet::new(),
         time_zone: None,
+        bot_calls: BTreeMap::new(),
+        bot_agent_answers_after_ms: 0,
     }
 }
 
@@ -2454,7 +2447,7 @@ fn offers(simulation: &Simulation) -> Vec<Vec<&str>> {
         .iter()
         .filter_map(|timed| match &timed.action {
             QueueAction::Offer { agents, .. } => {
-                Some(agents.iter().map(ExtensionId::as_str).collect())
+                Some(agents.iter().map(QueueAgent::as_str).collect())
             }
             _ => None,
         })
@@ -2485,6 +2478,122 @@ fn queue_connects_the_agent_who_answers_and_plays_hold_music_meanwhile() {
         Command::Answer,
         "a queued caller is answered"
     );
+}
+
+/// A queue of `members`, joined at once by a call that waits at most a minute for each agent.
+fn queue_of(members: Vec<QueueMember>, strategy: QueueStrategy) -> StaticDirectory {
+    let mut settings = queue_settings(strategy, true);
+    settings.members = members;
+    directory().with_queue("sales_q", settings)
+}
+
+fn answered_by_bot(bot: &str) -> Outcome {
+    Outcome::AnsweredByBot {
+        bot: VoiceBotId::from(bot),
+    }
+}
+
+#[test]
+fn a_queue_connects_a_voice_bot_agent_who_takes_the_call() {
+    let directory = queue_of(
+        vec![QueueMember::bot(ASSISTANT, 1, Some(2))],
+        QueueStrategy::Linear,
+    );
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.bot_agent_answers_after_ms = 1_500;
+    let simulation = run_with(queue_flow("sales_q", None), &directory, &scenario);
+    assert_eq!(simulation.outcome, answered_by_bot(ASSISTANT));
+    assert_eq!(elapsed_ms(&simulation, &scenario), 1_500);
+    assert_eq!(offers(&simulation), vec![vec![ASSISTANT]]);
+    assert!(simulation.queue_actions.iter().any(|timed| matches!(
+        &timed.action,
+        QueueAction::Connect { agent: QueueAgent::Bot(bot), .. } if bot.as_str() == ASSISTANT
+    )));
+}
+
+#[test]
+fn a_voice_bot_agent_at_its_limit_is_skipped_for_the_phone_behind_it() {
+    let members = vec![
+        QueueMember::bot(ASSISTANT, 1, Some(1)),
+        QueueMember::extension("201", 2),
+    ];
+    let directory = queue_of(members, QueueStrategy::Linear);
+    let phones = [("201", phone(PhoneState::Available, Some(3_000)))];
+
+    // The control: the bot holds nothing, so the same queue gives the call to the bot.
+    let free = with_phones(scenario(WEDNESDAY_1728), &phones);
+    let simulation = run_with(queue_flow("sales_q", None), &directory, &free);
+    assert_eq!(simulation.outcome, answered_by_bot(ASSISTANT));
+
+    // At its limit (a call it holds in a flow), the bot is never offered and the phone takes the call.
+    let mut full = with_phones(scenario(WEDNESDAY_1728), &phones);
+    full.bot_calls.insert(VoiceBotId::from(ASSISTANT), 1);
+    let simulation = run_with(queue_flow("sales_q", None), &directory, &full);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::Answered {
+            by: ExtensionId::from("201")
+        }
+    );
+    assert_eq!(offers(&simulation), vec![vec!["201"]]);
+}
+
+#[test]
+fn a_mixed_tier_gives_the_call_to_whichever_agent_answers_first() {
+    let directory = queue_of(
+        vec![
+            QueueMember::extension("201", 1),
+            QueueMember::bot(ASSISTANT, 1, None),
+        ],
+        QueueStrategy::RingAll,
+    );
+    let mut quick_bot = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Available, Some(4_000)))],
+    );
+    quick_bot.bot_agent_answers_after_ms = 1_000;
+    let simulation = run_with(queue_flow("sales_q", None), &directory, &quick_bot);
+    assert_eq!(offers(&simulation), vec![vec!["201", ASSISTANT]]);
+    assert_eq!(simulation.outcome, answered_by_bot(ASSISTANT));
+
+    let mut quick_phone = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Available, Some(1_000)))],
+    );
+    quick_phone.bot_agent_answers_after_ms = 4_000;
+    let simulation = run_with(queue_flow("sales_q", None), &directory, &quick_phone);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::Answered {
+            by: ExtensionId::from("201")
+        }
+    );
+}
+
+#[test]
+fn a_voice_bot_agent_that_cannot_be_reached_hands_the_call_to_the_next_tier() {
+    let directory = queue_of(
+        vec![
+            QueueMember::bot(ASSISTANT, 1, None),
+            QueueMember::extension("201", 2),
+        ],
+        QueueStrategy::Linear,
+    );
+    let phones = [("201", phone(PhoneState::Available, Some(2_000)))];
+    let mut down = with_phones(scenario(WEDNESDAY_1728), &phones);
+    down.unreachable_bots.insert(VoiceBotId::from(ASSISTANT));
+    let simulation = run_with(queue_flow("sales_q", None), &directory, &down);
+    assert_eq!(offers(&simulation), vec![vec![ASSISTANT], vec!["201"]]);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::Answered {
+            by: ExtensionId::from("201")
+        }
+    );
+    // The control: reachable, the bot takes it and the phone is never offered.
+    let up = with_phones(scenario(WEDNESDAY_1728), &phones);
+    let simulation = run_with(queue_flow("sales_q", None), &directory, &up);
+    assert_eq!(offers(&simulation), vec![vec![ASSISTANT]]);
 }
 
 #[test]

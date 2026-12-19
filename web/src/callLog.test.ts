@@ -111,6 +111,7 @@ function record(overrides: Partial<CallRecord> = {}): CallRecord {
 describe("the call log", () => {
   it("names each outcome with the tone its pill takes", () => {
     expect(outcomeView({ outcome: "answered", by: "201" })).toEqual({ label: "answered", tone: "ok" });
+    expect(outcomeView({ outcome: "answered_by_bot", bot: "bot-1" })).toEqual({ label: "answered by a bot", tone: "ok" });
     expect(outcomeView({ outcome: "voicemail_left", mailbox: "office", duration_ms: 4800 })).toEqual({
       label: "voicemail left",
       tone: "live",

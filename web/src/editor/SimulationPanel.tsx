@@ -270,6 +270,9 @@ function Outcome({ simulation }: { simulation: Simulation }) {
     case "answered":
       text = `Answered by ${outcome.by} at ${offset(simulation.duration_ms)}`;
       break;
+    case "answered_by_bot":
+      text = `Answered by a voice bot agent at ${offset(simulation.duration_ms)}`;
+      break;
     case "voicemail_left":
       text = `Message left, ${duration(outcome.duration_ms)}`;
       break;
@@ -345,6 +348,9 @@ export function steps(
     } else if (entry.step === "connected") {
       const last = list[list.length - 1];
       if (last && !last.detail) last.detail = `answered by ${entry.extension}`;
+    } else if (entry.step === "connected_to_bot") {
+      const last = list[list.length - 1];
+      if (last && !last.detail) last.detail = "answered by a voice bot agent";
     } else if (entry.step === "finished") {
       const last = list[list.length - 1];
       if (last && last.until === null) last.until = entry.offset_ms;

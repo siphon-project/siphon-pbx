@@ -94,7 +94,7 @@ use siphon_pbx_flow::model::{
 use siphon_pbx_flow::model::{BotPool, PoolMember};
 use siphon_pbx_flow::model::{CallHandlingChange, FlowDirection, ForwardKind, ForwardScope};
 use siphon_pbx_flow::numbers::NumberPlan;
-use siphon_pbx_flow::queue::{QueueMember, QueueSettings, QueueStrategy};
+use siphon_pbx_flow::queue::{QueueAgent, QueueMember, QueueSettings, QueueStrategy};
 use siphon_pbx_flow::schedule::{
     OverrideReset, Schedule, ScheduleOutcome, ScheduleOverride, ZoneName,
 };
@@ -3194,11 +3194,7 @@ async fn the_directory_sees_everything_a_flow_can_name() {
             agent_ring_secs: 20,
             agent_retry_secs: 5,
             wrap_up_secs: 15,
-            members: vec![QueueMember {
-                extension: ExtensionId::from("201"),
-                priority: 1,
-                dynamic: false,
-            }],
+            members: vec![QueueMember::extension(ExtensionId::from("201"), 1)],
         },
     )
     .await
@@ -3226,7 +3222,7 @@ async fn the_directory_sees_everything_a_flow_can_name() {
         other => panic!("expected a conflict, got {other:?}"),
     }
     let mut stranger = queue.settings.clone();
-    stranger.members[0].extension = ExtensionId::from("999");
+    stranger.members[0].agent = QueueAgent::Extension(ExtensionId::from("999"));
     assert!(matches!(
         queues::update(database, by, &tenant, &queue.id, &stranger).await,
         Err(Error::Invalid(_))

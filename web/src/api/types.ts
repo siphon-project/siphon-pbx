@@ -2806,6 +2806,7 @@ export interface SimulateRequest {
 
 export type Outcome =
   | { outcome: "answered"; by: string }
+  | { outcome: "answered_by_bot"; bot: string }
   | { outcome: "voicemail_left"; mailbox: string; duration_ms: number }
   | { outcome: "no_message_left"; mailbox: string }
   | { outcome: "hung_up"; node: string }
@@ -2838,6 +2839,7 @@ export type Step =
   | { step: "left"; port: string; reason: string }
   | { step: "note"; text: string }
   | { step: "connected"; extension: string }
+  | { step: "connected_to_bot"; bot: string }
   /** The call was handed to another flow, `version` of it. The lines after this one, until the next of these,
    *  name blocks of that flow; lines before the first name blocks of the flow the call entered. */
   | { step: "entered_flow"; flow: string; version: number }

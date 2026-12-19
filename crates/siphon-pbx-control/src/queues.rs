@@ -42,7 +42,7 @@ use siphon_pbx_core::offer_claims::OfferClaims;
 use siphon_pbx_core::queue_lines::{LineFuture, QueueLine, QueueLines};
 use siphon_pbx_flow::directory::{Directory, StaticDirectory};
 use siphon_pbx_flow::ids::{ExtensionId, QueueId};
-use siphon_pbx_flow::queue::{CallKey, QueueAction, QueueEngine, QueueTimerId};
+use siphon_pbx_flow::queue::{CallKey, QueueAction, QueueAgent, QueueEngine, QueueTimerId};
 use tokio::sync::{Mutex, mpsc};
 use tokio::time::Instant;
 
@@ -150,7 +150,7 @@ enum Message {
     /// Nobody took the offer: every phone was busy, unreachable, or rang out.
     OfferFailed { call: CallKey, generation: u64 },
     /// An agent's queue call ended, so their wrap-up starts.
-    AgentCallEnded { agent: ExtensionId },
+    AgentCallEnded { call: CallKey, agent: ExtensionId },
     /// Somebody asks how long the line is. Read-only: the engine's behaviour is not touched.
     Line {
         reply: tokio::sync::oneshot::Sender<QueueLine>,
@@ -454,7 +454,11 @@ impl Waiting {
 
     /// The call this caller was connected to has ended, so the agent's wrap-up starts.
     pub async fn agent_call_ended(&self, agent: ExtensionId) {
-        self.tell(Message::AgentCallEnded { agent }).await;
+        self.tell(Message::AgentCallEnded {
+            call: self.call,
+            agent,
+        })
+        .await;
     }
 
     /// A queue whose task has retired hears nothing, and that is not the call's problem: a task retires
@@ -701,7 +705,22 @@ impl QueueTask {
                         .await;
                 }
                 QueueAction::Offer { call, agents } => {
-                    let agents = self.claim_agents(call, agents).await;
+                    // The phones among the agents are rung; a voice bot agent has no live path yet, so it is
+                    // said so and left out, and an offer with nobody else to ring is one that failed.
+                    let mut phones = Vec::with_capacity(agents.len());
+                    for agent in agents {
+                        match agent {
+                            QueueAgent::Extension(extension) => phones.push(extension),
+                            QueueAgent::Bot(bot) => tracing::error!(
+                                organisation = %self.tenant,
+                                queue = self.queue.as_str(),
+                                call = call.0,
+                                bot = bot.as_str(),
+                                "a voice bot agent was offered a queued caller, and this adapter cannot start                                  a bot session for one; the offer goes to the queue's other agents"
+                            ),
+                        }
+                    }
+                    let agents = self.claim_agents(call, phones).await;
                     if agents.is_empty() {
                         unclaimed.push(call);
                         continue;
@@ -934,9 +953,14 @@ async fn run(
                         task.release_claims(call).await;
                         task.engine.offer_failed(call, now, directory.as_ref())
                     }
-                    Message::AgentCallEnded { agent } => {
+                    Message::AgentCallEnded { call, agent } => {
                         task.hold_for_wrap_up(&agent).await;
-                        task.engine.agent_call_ended(&agent, now, directory.as_ref())
+                        task.engine.agent_call_ended(
+                            &QueueAgent::Extension(agent),
+                            call,
+                            now,
+                            directory.as_ref(),
+                        )
                     }
                     // Answered above, before the directory was read.
                     Message::Line { .. } => continue,
@@ -1079,11 +1103,7 @@ mod tests {
             wrap_up_secs: 15,
             members: members
                 .iter()
-                .map(|extension| QueueMember {
-                    extension: ExtensionId::from(*extension),
-                    priority: 1,
-                    dynamic: false,
-                })
+                .map(|extension| QueueMember::extension(ExtensionId::from(*extension), 1))
                 .collect(),
         }
     }
@@ -1092,12 +1112,15 @@ mod tests {
     fn a_queue(settings: QueueSettings, away: &[&str]) -> (Arc<Queues>, Arc<FakeDirectory>) {
         let mut directory = StaticDirectory::new().with_queue("sales", settings.clone());
         for member in &settings.members {
-            let state = if away.contains(&member.extension.as_str()) {
+            let Some(extension) = member.agent.extension() else {
+                continue;
+            };
+            let state = if away.contains(&extension.as_str()) {
                 ExtensionState::Unavailable
             } else {
                 ExtensionState::Available
             };
-            directory = directory.with_extension_state(member.extension.clone(), state);
+            directory = directory.with_extension_state(extension.clone(), state);
         }
         let source = Arc::new(FakeDirectory::new(directory));
         let queues = Arc::new(Queues::new(

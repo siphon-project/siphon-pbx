@@ -126,8 +126,9 @@ pub fn read(
                             .members
                             .iter()
                             .filter(|member| !member.dynamic)
-                            .filter(|member| {
-                                extensions.state_of(&member.extension) == ExtensionState::Available
+                            .filter_map(|member| member.agent.extension())
+                            .filter(|extension| {
+                                extensions.state_of(extension) == ExtensionState::Available
                             })
                             .count(),
                     ),
@@ -189,9 +190,8 @@ mod tests {
             members: members
                 .iter()
                 .map(|(extension, dynamic)| QueueMember {
-                    extension: ExtensionId::from(*extension),
-                    priority: 1,
                     dynamic: *dynamic,
+                    ..QueueMember::extension(ExtensionId::from(*extension), 1)
                 })
                 .collect(),
         }

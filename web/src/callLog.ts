@@ -22,6 +22,8 @@ export function outcomeView(outcome: CallOutcome): { label: string; tone: Tone }
   switch (outcome.outcome) {
     case "answered":
       return { label: "answered", tone: "ok" };
+    case "answered_by_bot":
+      return { label: "answered by a bot", tone: "ok" };
     case "voicemail_left":
       return { label: "voicemail left", tone: "live" };
     case "no_message_left":
@@ -52,6 +54,8 @@ export function outcomeSentence(outcome: CallOutcome, directory: Directory): str
       const name = directory.extensions.find((extension) => extension.number === outcome.by)?.name;
       return name ? `Answered by ${outcome.by} ${name}.` : `Answered by ${outcome.by}.`;
     }
+    case "answered_by_bot":
+      return "A voice bot agent of the queue took the call.";
     case "voicemail_left": {
       const mailbox = directory.mailboxes.find((candidate) => candidate.id === outcome.mailbox)?.name;
       return `Left a ${duration(outcome.duration_ms)} message in ${mailbox ?? "a voicemail box"}.`;
@@ -191,6 +195,9 @@ export function callPath(trace: RecordedTraceEntry[], startedAt: string): CallPa
         break;
       case "connected":
         stepFor(node, at).connected = { extension: entry.extension, offset_ms: at };
+        break;
+      case "connected_to_bot":
+        stepFor(node, at).notes.push({ text: "connected to a voice bot agent", offset_ms: at });
         break;
       case "transfer":
         stepFor(node, at).notes.push({ text: transferNote(entry), offset_ms: at });

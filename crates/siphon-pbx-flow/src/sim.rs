@@ -24,7 +24,7 @@ use crate::ids::{
 use crate::model::{Flow, PickUpFrom};
 use crate::numbers::NumberPlan;
 use crate::queue::{
-    CallKey, FailoverReason, QueueAction, QueueEngine, QueueSettings, QueueTimerId,
+    CallKey, FailoverReason, QueueAction, QueueAgent, QueueEngine, QueueSettings, QueueTimerId,
 };
 use crate::schedule::{Schedule, ScheduleOverride};
 
@@ -199,6 +199,14 @@ pub struct Scenario {
     /// as [`Scenario::bot`] and [`Scenario::prepare`] say.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub unreachable_bots: BTreeSet<VoiceBotId>,
+    /// Calls each voice bot already holds, in whichever flow or queue gave them to it: the count a queue
+    /// judges a bot agent's maximum by. A bot not listed holds none beyond the queue's own.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bot_calls: BTreeMap<VoiceBotId, u32>,
+    /// How long a voice bot agent takes to answer an offer, once its session starts. A bot listed in
+    /// [`Scenario::unreachable_bots`] does not answer at all.
+    #[serde(default)]
+    pub bot_agent_answers_after_ms: u64,
     /// The organisation's time zone, which says what day a pool's calls are counted against. `None` is UTC.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_zone: Option<String>,
@@ -451,7 +459,7 @@ enum Pending {
     CallerHangsUp,
     QueueOfferAnswered {
         queue: QueueId,
-        by: ExtensionId,
+        by: QueueAgent,
         generation: u64,
     },
     QueueOfferFailed {
@@ -463,7 +471,7 @@ enum Pending {
         timer: QueueTimerId,
     },
     QueueConnected {
-        by: ExtensionId,
+        by: QueueAgent,
     },
     QueueFailover {
         reason: FailoverReason,
@@ -477,7 +485,7 @@ enum Delivery {
 }
 
 enum QueueInput {
-    OfferAnswered(ExtensionId),
+    OfferAnswered(QueueAgent),
     OfferFailed,
     Timer(QueueTimerId),
 }
@@ -489,6 +497,16 @@ enum RingOutcome {
     /// No phone can ring: `busy` if someone was there but on a call.
     NobodyRings { busy: bool },
     /// Phones ring but none will answer; whoever set a timeout decides.
+    Ringing,
+}
+
+/// What offering a queue's call to a set of agents leads to.
+enum OfferOutcome {
+    /// The quickest agent to answer does so after this long.
+    Answered { after_ms: u64, by: QueueAgent },
+    /// Nobody can be reached.
+    NobodyRings,
+    /// Phones ring but none will answer; the queue's own ring time decides.
     Ringing,
 }
 
@@ -1431,8 +1449,8 @@ impl<'scenario> World<'scenario> {
                 QueueAction::Offer { agents, .. } => {
                     self.offer += 1;
                     let generation = self.offer;
-                    match self.ring_outcome(agents) {
-                        RingOutcome::Answered { after_ms, by } => self.schedule(
+                    match self.offer_outcome(agents) {
+                        OfferOutcome::Answered { after_ms, by } => self.schedule(
                             offset(now, after_ms)?,
                             Pending::QueueOfferAnswered {
                                 queue: queue.clone(),
@@ -1440,14 +1458,14 @@ impl<'scenario> World<'scenario> {
                                 generation,
                             },
                         ),
-                        RingOutcome::NobodyRings { .. } => self.schedule(
+                        OfferOutcome::NobodyRings => self.schedule(
                             now,
                             Pending::QueueOfferFailed {
                                 queue: queue.clone(),
                                 generation,
                             },
                         ),
-                        RingOutcome::Ringing => {}
+                        OfferOutcome::Ringing => {}
                     }
                 }
                 QueueAction::CancelOffer { .. } => self.offer += 1,
@@ -1477,6 +1495,47 @@ impl<'scenario> World<'scenario> {
             });
         }
         Ok(())
+    }
+
+    /// What offering a queue's call to these agents leads to: its phones ring as [`World::ring_outcome`] says
+    /// and its voice bots answer after [`Scenario::bot_agent_answers_after_ms`], unless the scenario says the
+    /// bot cannot be reached. The quickest answer wins.
+    fn offer_outcome(&self, agents: &[QueueAgent]) -> OfferOutcome {
+        let phones: Vec<ExtensionId> = agents
+            .iter()
+            .filter_map(|agent| agent.extension().cloned())
+            .collect();
+        let phone_outcome = self.ring_outcome(&phones);
+        let bot_answer = agents
+            .iter()
+            .filter_map(QueueAgent::bot)
+            .find(|bot| !self.scenario.unreachable_bots.contains(*bot))
+            .map(|bot| (self.scenario.bot_agent_answers_after_ms, bot.clone()));
+        match (phone_outcome, bot_answer) {
+            (RingOutcome::Answered { after_ms, by }, Some((bot_after, bot))) => {
+                if bot_after < after_ms {
+                    OfferOutcome::Answered {
+                        after_ms: bot_after,
+                        by: QueueAgent::Bot(bot),
+                    }
+                } else {
+                    OfferOutcome::Answered {
+                        after_ms,
+                        by: QueueAgent::Extension(by),
+                    }
+                }
+            }
+            (RingOutcome::Answered { after_ms, by }, None) => OfferOutcome::Answered {
+                after_ms,
+                by: QueueAgent::Extension(by),
+            },
+            (_, Some((after_ms, bot))) => OfferOutcome::Answered {
+                after_ms,
+                by: QueueAgent::Bot(bot),
+            },
+            (RingOutcome::NobodyRings { .. }, None) => OfferOutcome::NobodyRings,
+            (RingOutcome::Ringing, None) => OfferOutcome::Ringing,
+        }
     }
 
     /// What ringing these phones leads to: the quickest to answer wins; if none can ring at all the
@@ -1669,6 +1728,7 @@ fn offset(from: Timestamp, milliseconds: u64) -> Result<Timestamp, SimulationErr
 struct ScenarioDirectory<'a> {
     inner: &'a dyn Directory,
     phones: &'a BTreeMap<ExtensionId, Phone>,
+    bot_calls: &'a BTreeMap<VoiceBotId, u32>,
     queue_logins: Option<&'a BTreeMap<QueueId, BTreeSet<ExtensionId>>>,
 }
 
@@ -1747,6 +1807,13 @@ impl Directory for ScenarioDirectory<'_> {
 
     fn voice_bots(&self) -> &std::collections::BTreeSet<crate::ids::VoiceBotId> {
         self.inner.voice_bots()
+    }
+
+    fn bot_active_calls(&self, bot: &VoiceBotId) -> u32 {
+        self.bot_calls
+            .get(bot)
+            .copied()
+            .unwrap_or_else(|| self.inner.bot_active_calls(bot))
     }
 
     fn deployment_voice_bot(&self) -> Option<&crate::ids::VoiceBotId> {
@@ -1837,6 +1904,7 @@ pub fn simulate_with_ledger(
     let directory = ScenarioDirectory {
         inner: directory,
         phones: &scenario.phones,
+        bot_calls: &scenario.bot_calls,
         queue_logins: scenario.queue_logins.as_ref(),
     };
     let mut world = World {
@@ -1897,7 +1965,10 @@ pub fn simulate_with_ledger(
     );
 
     loop {
-        let connected = matches!(executor.outcome(), Some(Outcome::Answered { .. }));
+        let connected = matches!(
+            executor.outcome(),
+            Some(Outcome::Answered { .. } | Outcome::AnsweredByBot { .. })
+        );
         if executor.is_finished() || connected {
             break;
         }

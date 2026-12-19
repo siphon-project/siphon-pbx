@@ -9,13 +9,13 @@
 //! agents are offered follows the queue's strategy, within the best priority tier that has anyone
 //! free: priority 1 agents take calls before priority 2 agents are tried at all.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::directory::{Directory, ExtensionState};
-use crate::ids::{ExtensionId, PromptId, QueueId};
+use crate::ids::{ExtensionId, PromptId, QueueId, VoiceBotId};
 use crate::model::Reference;
 
 /// Which free agents are offered the caller at the front of the line.
@@ -32,16 +32,162 @@ pub enum QueueStrategy {
     FewestCalls,
 }
 
+/// Who takes a queue's calls: a person at an extension, or a voice bot.
+///
+/// The one identity the engine, the strategy and the live adapter all use for an agent, so a bot sits in the
+/// same list, the same strategy and the same priority tiers as a phone. It orders extensions before bots, which
+/// matters only for a stable map key.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueAgent {
+    Extension(ExtensionId),
+    Bot(VoiceBotId),
+}
+
+impl QueueAgent {
+    /// The agent's id as text: the extension's number or the bot's id. For a log line; never parse it back.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Extension(extension) => extension.as_str(),
+            Self::Bot(bot) => bot.as_str(),
+        }
+    }
+
+    /// The extension, if this agent is one.
+    pub fn extension(&self) -> Option<&ExtensionId> {
+        match self {
+            Self::Extension(extension) => Some(extension),
+            Self::Bot(_) => None,
+        }
+    }
+
+    /// The voice bot, if this agent is one.
+    pub fn bot(&self) -> Option<&VoiceBotId> {
+        match self {
+            Self::Extension(_) => None,
+            Self::Bot(bot) => Some(bot),
+        }
+    }
+}
+
+impl From<ExtensionId> for QueueAgent {
+    fn from(extension: ExtensionId) -> Self {
+        Self::Extension(extension)
+    }
+}
+
+impl From<VoiceBotId> for QueueAgent {
+    fn from(bot: VoiceBotId) -> Self {
+        Self::Bot(bot)
+    }
+}
+
 /// An agent in a queue.
+///
+/// Written as `{"extension": "201", "priority": 1}` for a phone and `{"bot": "<id>", "priority": 1,
+/// "max_concurrent": 3}` for a voice bot: exactly one of `extension` and `bot`, which [`QueueMemberWire`]
+/// checks, so the stored shape of every phone member is the one it always had.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "QueueMemberWire", into = "QueueMemberWire")]
 pub struct QueueMember {
-    pub extension: ExtensionId,
+    pub agent: QueueAgent,
     /// 1 is offered first; higher numbers only when nobody at a lower number is free.
     pub priority: u8,
-    /// A dynamic member takes calls only while logged in to the queue; a static one always does.
-    #[serde(default)]
+    /// A dynamic member takes calls only while logged in to the queue; a static one always does. A voice bot
+    /// has no phone to log in from, so it is never dynamic.
     pub dynamic: bool,
+    /// How many of this queue's calls a voice bot holds at once; `None` is no maximum. Meaningless for a
+    /// phone, which takes one call at a time, and refused there.
+    pub max_concurrent: Option<u32>,
+}
+
+impl QueueMember {
+    /// A phone that is always a member.
+    pub fn extension(extension: impl Into<ExtensionId>, priority: u8) -> Self {
+        Self {
+            agent: QueueAgent::Extension(extension.into()),
+            priority,
+            dynamic: false,
+            max_concurrent: None,
+        }
+    }
+
+    /// A voice bot that takes at most `max_concurrent` calls at once.
+    pub fn bot(bot: impl Into<VoiceBotId>, priority: u8, max_concurrent: Option<u32>) -> Self {
+        Self {
+            agent: QueueAgent::Bot(bot.into()),
+            priority,
+            dynamic: false,
+            max_concurrent,
+        }
+    }
+}
+
+/// A member as written: the two kinds of agent are two optional fields, so a phone member keeps the shape it
+/// has always had. Only [`QueueMember`] is used anywhere else.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueMemberWire {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extension: Option<ExtensionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bot: Option<VoiceBotId>,
+    priority: u8,
+    #[serde(default)]
+    dynamic: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_concurrent: Option<u32>,
+}
+
+impl TryFrom<QueueMemberWire> for QueueMember {
+    type Error = String;
+
+    fn try_from(wire: QueueMemberWire) -> Result<Self, String> {
+        let agent = match (wire.extension, wire.bot) {
+            (Some(extension), None) => QueueAgent::Extension(extension),
+            (None, Some(bot)) => QueueAgent::Bot(bot),
+            (Some(_), Some(_)) => {
+                return Err("a queue member is an extension or a voice bot, not both".to_owned());
+            }
+            (None, None) => {
+                return Err("a queue member names an extension or a voice bot".to_owned());
+            }
+        };
+        match &agent {
+            QueueAgent::Extension(_) if wire.max_concurrent.is_some() => {
+                return Err("max_concurrent applies to a voice bot, not an extension".to_owned());
+            }
+            QueueAgent::Bot(_) if wire.dynamic => {
+                return Err(
+                    "a voice bot cannot be a dynamic member: it has no phone to log in from"
+                        .to_owned(),
+                );
+            }
+            _ => {}
+        }
+        Ok(Self {
+            agent,
+            priority: wire.priority,
+            dynamic: wire.dynamic,
+            max_concurrent: wire.max_concurrent,
+        })
+    }
+}
+
+impl From<QueueMember> for QueueMemberWire {
+    fn from(member: QueueMember) -> Self {
+        let (extension, bot) = match member.agent {
+            QueueAgent::Extension(extension) => (Some(extension), None),
+            QueueAgent::Bot(bot) => (None, Some(bot)),
+        };
+        Self {
+            extension,
+            bot,
+            priority: member.priority,
+            dynamic: member.dynamic,
+            max_concurrent: member.max_concurrent,
+        }
+    }
 }
 
 /// What a waiting caller hears between hold music.
@@ -88,7 +234,10 @@ impl QueueSettings {
     pub fn references(&self) -> Vec<Reference<'_>> {
         self.members
             .iter()
-            .map(|member| Reference::Extension(&member.extension))
+            .map(|member| match &member.agent {
+                QueueAgent::Extension(extension) => Reference::Extension(extension),
+                QueueAgent::Bot(bot) => Reference::VoiceBot(bot),
+            })
             .chain(self.hold_music.as_ref().map(Reference::Prompt))
             .chain(
                 self.announcements
@@ -109,9 +258,12 @@ impl QueueSettings {
 /// except for a race the live queue answers with its failover.
 pub fn admits(id: &QueueId, settings: &QueueSettings, directory: &dyn Directory) -> bool {
     settings.join_when_empty
-        || settings.members.iter().any(|member| {
-            (!member.dynamic || directory.queue_member_logged_in(id, &member.extension))
-                && is_reachable(directory, &member.extension)
+        || settings.members.iter().any(|member| match &member.agent {
+            QueueAgent::Extension(extension) => {
+                (!member.dynamic || directory.queue_member_logged_in(id, extension))
+                    && is_reachable(directory, extension)
+            }
+            QueueAgent::Bot(bot) => directory.has_voice_bot(bot),
         })
 }
 
@@ -137,6 +289,9 @@ pub enum FailoverReason {
     MaxWait,
     /// Nobody staffs the queue.
     Empty,
+    /// The caller is already with one of this queue's voice bot agents, which asked to put them back in the
+    /// same queue: joining would only send them round again.
+    Looped,
 }
 
 impl std::fmt::Display for FailoverReason {
@@ -144,6 +299,7 @@ impl std::fmt::Display for FailoverReason {
         formatter.write_str(match self {
             Self::MaxWait => "waited the maximum time",
             Self::Empty => "nobody is staffing the queue",
+            Self::Looped => "the caller is already with one of this queue's bot agents",
         })
     }
 }
@@ -168,7 +324,7 @@ pub enum QueueAction {
     /// Ring these agents for this caller. The first to answer is reported back; the others stop.
     Offer {
         call: CallKey,
-        agents: Vec<ExtensionId>,
+        agents: Vec<QueueAgent>,
     },
     /// Stop ringing agents for this caller.
     CancelOffer {
@@ -177,7 +333,7 @@ pub enum QueueAction {
     /// Connect the caller to the agent who answered.
     Connect {
         call: CallKey,
-        agent: ExtensionId,
+        agent: QueueAgent,
     },
     /// The caller leaves through the queue block's failover route.
     Failover {
@@ -207,11 +363,15 @@ struct Waiter {
     max_wait: QueueTimerId,
     announce: Option<QueueTimerId>,
     offer: Option<Offer>,
+    /// Voice bots whose offer for this caller failed, so the same caller is not offered to them again. A bot
+    /// has no retry pause to rest in, and one that cannot take a call would otherwise be offered it in a
+    /// loop; a *later* caller is offered to it as usual.
+    tried_bots: BTreeSet<VoiceBotId>,
 }
 
 #[derive(Debug)]
 struct Offer {
-    agents: Vec<ExtensionId>,
+    agents: Vec<QueueAgent>,
     timer: QueueTimerId,
 }
 
@@ -219,7 +379,8 @@ struct Offer {
 struct Agent {
     last_call_ended: Option<Timestamp>,
     calls_answered: u32,
-    talking_to: Option<CallKey>,
+    /// The queue calls the agent holds now: at most one for a phone, up to its maximum for a bot.
+    talking: BTreeSet<CallKey>,
     offered_to: Option<CallKey>,
     wrap_up_until: Option<Timestamp>,
     retry_until: Option<Timestamp>,
@@ -231,7 +392,7 @@ pub struct QueueEngine {
     id: QueueId,
     settings: QueueSettings,
     waiting: Vec<Waiter>,
-    agents: BTreeMap<ExtensionId, Agent>,
+    agents: BTreeMap<QueueAgent, Agent>,
     timers: BTreeMap<QueueTimerId, TimerPurpose>,
     recheck: Option<QueueTimerId>,
     next_timer: u64,
@@ -243,7 +404,7 @@ impl QueueEngine {
         let agents = settings
             .members
             .iter()
-            .map(|member| (member.extension.clone(), Agent::default()))
+            .map(|member| (member.agent.clone(), Agent::default()))
             .collect();
         Self {
             id,
@@ -274,6 +435,15 @@ impl QueueEngine {
         directory: &dyn Directory,
     ) -> Vec<QueueAction> {
         let mut out = Vec::new();
+        if self.would_loop(call) {
+            // Answered rather than dropped: the caller leaves by the failover route and is not left with
+            // nothing driving them. See [`QueueEngine::would_loop`].
+            out.push(QueueAction::Failover {
+                call,
+                reason: FailoverReason::Looped,
+            });
+            return out;
+        }
         if !self.settings.join_when_empty && !self.staffed(directory) {
             out.push(QueueAction::Failover {
                 call,
@@ -300,9 +470,23 @@ impl QueueEngine {
             max_wait,
             announce,
             offer: None,
+            tried_bots: BTreeSet::new(),
         });
         self.dispatch(now, directory, &mut out);
         out
+    }
+
+    /// Whether `call` is with one of this queue's voice bot agents now.
+    ///
+    /// **The self-transfer rule.** A bot agent that transfers its caller into the queue it is an agent of
+    /// would hand the caller to the same queue, which offers them to a bot again, which can transfer them
+    /// again. [`QueueEngine::join`] answers such a join with [`FailoverReason::Looped`], and the live
+    /// adapter asks this first so the bot is told its transfer was refused rather than left to wait for a
+    /// failover. A bot agent of *another* queue, or a phone agent of this one, may transfer the caller in.
+    pub fn would_loop(&self, call: CallKey) -> bool {
+        self.agents.iter().any(|(agent, state)| {
+            matches!(agent, QueueAgent::Bot(_)) && state.talking.contains(&call)
+        })
     }
 
     /// A caller leaves on their own (hung up, pressed the breakout key).
@@ -322,10 +506,11 @@ impl QueueEngine {
     pub fn offer_answered(
         &mut self,
         call: CallKey,
-        agent: ExtensionId,
+        agent: impl Into<QueueAgent>,
         now: Timestamp,
         directory: &dyn Directory,
     ) -> Vec<QueueAction> {
+        let agent = agent.into();
         let mut out = Vec::new();
         let offered = self
             .waiting
@@ -340,7 +525,7 @@ impl QueueEngine {
         // `remove_waiter` cancelled the offer for everyone; the one who answered is now talking.
         out.retain(|action| !matches!(action, QueueAction::CancelOffer { call: cancelled } if *cancelled == call));
         if let Some(state) = self.agents.get_mut(&agent) {
-            state.talking_to = Some(call);
+            state.talking.insert(call);
             state.calls_answered += 1;
         }
         out.push(QueueAction::Connect { call, agent });
@@ -359,25 +544,29 @@ impl QueueEngine {
         let mut out = Vec::new();
         if let Some(offer) = self.take_offer(call) {
             self.cancel_timer(offer.timer, &mut out);
-            self.rest_agents(&offer.agents, now);
+            self.rest_agents(call, &offer.agents, now);
         }
         self.dispatch(now, directory, &mut out);
         out
     }
 
-    /// An agent's queue call ended; wrap-up starts.
+    /// An agent's queue call `call` ended. A phone's wrap-up starts; a voice bot has none, and is free again
+    /// as soon as it holds fewer calls than its maximum.
     pub fn agent_call_ended(
         &mut self,
-        agent: &ExtensionId,
+        agent: &QueueAgent,
+        call: CallKey,
         now: Timestamp,
         directory: &dyn Directory,
     ) -> Vec<QueueAction> {
         let mut out = Vec::new();
         let wrap_up = seconds(self.settings.wrap_up_secs);
         if let Some(state) = self.agents.get_mut(agent) {
-            state.talking_to = None;
+            state.talking.remove(&call);
             state.last_call_ended = Some(now);
-            state.wrap_up_until = now.checked_add(wrap_up).ok();
+            if matches!(agent, QueueAgent::Extension(_)) {
+                state.wrap_up_until = now.checked_add(wrap_up).ok();
+            }
         }
         self.dispatch(now, directory, &mut out);
         out
@@ -435,7 +624,7 @@ impl QueueEngine {
             TimerPurpose::OfferTimeout(call) => {
                 if let Some(offer) = self.take_offer(call) {
                     out.push(QueueAction::CancelOffer { call });
-                    self.rest_agents(&offer.agents, now);
+                    self.rest_agents(call, &offer.agents, now);
                 }
             }
             TimerPurpose::Recheck => self.recheck = None,
@@ -491,12 +680,15 @@ impl QueueEngine {
     }
 
     /// The agents to offer the front caller, per the strategy, within the best free priority tier.
-    fn choose(&self, now: Timestamp, directory: &dyn Directory) -> Vec<ExtensionId> {
+    ///
+    /// Phones and voice bots share the one list: the tiers and the strategy do not care which a member is.
+    fn choose(&self, now: Timestamp, directory: &dyn Directory) -> Vec<QueueAgent> {
+        let front = self.waiting.first();
         let free: Vec<&QueueMember> = self
             .settings
             .members
             .iter()
-            .filter(|member| self.is_free(member, now, directory))
+            .filter(|member| self.is_free(member, front, now, directory))
             .collect();
         let Some(best) = free.iter().map(|member| member.priority).min() else {
             return Vec::new();
@@ -505,10 +697,10 @@ impl QueueEngine {
             .into_iter()
             .filter(|member| member.priority == best)
             .collect();
-        let agent = |member: &QueueMember| self.agents.get(&member.extension);
+        let agent = |member: &QueueMember| self.agents.get(&member.agent);
         let pick = match self.settings.strategy {
             QueueStrategy::RingAll => {
-                return tier.iter().map(|member| member.extension.clone()).collect();
+                return tier.iter().map(|member| member.agent.clone()).collect();
             }
             QueueStrategy::Linear => tier.first().copied(),
             QueueStrategy::LeastRecent => tier
@@ -520,37 +712,90 @@ impl QueueEngine {
                 .copied()
                 .min_by_key(|member| agent(member).map_or(0, |state| state.calls_answered)),
         };
-        pick.map(|member| vec![member.extension.clone()])
+        pick.map(|member| vec![member.agent.clone()])
             .unwrap_or_default()
     }
 
-    fn is_free(&self, member: &QueueMember, now: Timestamp, directory: &dyn Directory) -> bool {
-        let logged_in =
-            !member.dynamic || directory.queue_member_logged_in(&self.id, &member.extension);
-        let available = agent_state(directory, &member.extension) == ExtensionState::Available;
-        let resting = self.agents.get(&member.extension).is_some_and(|state| {
-            state.talking_to.is_some()
-                || state.offered_to.is_some()
-                || state.wrap_up_until.is_some_and(|until| until > now)
-                || state.retry_until.is_some_and(|until| until > now)
-        });
-        logged_in && available && !resting
+    /// Whether `member` can be offered `waiter` now.
+    ///
+    /// A phone is free when it is registered and idle, logged in if dynamic, and not on a queue call, being
+    /// offered one, in wrap-up or resting after an unanswered offer. A voice bot is free when the
+    /// organisation still has it, it holds fewer calls than its maximum (see [`QueueEngine::bot_load`]) and
+    /// this caller has not already been offered to it in vain. **Wrap-up and the retry pause do not apply to
+    /// a bot**: it has no desk to recover at, and it can take its next call the moment one ends.
+    fn is_free(
+        &self,
+        member: &QueueMember,
+        waiter: Option<&Waiter>,
+        now: Timestamp,
+        directory: &dyn Directory,
+    ) -> bool {
+        match &member.agent {
+            QueueAgent::Extension(extension) => {
+                let logged_in =
+                    !member.dynamic || directory.queue_member_logged_in(&self.id, extension);
+                let available = agent_state(directory, extension) == ExtensionState::Available;
+                let resting = self.agents.get(&member.agent).is_some_and(|state| {
+                    !state.talking.is_empty()
+                        || state.offered_to.is_some()
+                        || state.wrap_up_until.is_some_and(|until| until > now)
+                        || state.retry_until.is_some_and(|until| until > now)
+                });
+                logged_in && available && !resting
+            }
+            QueueAgent::Bot(bot) => {
+                let tried = waiter.is_some_and(|waiter| waiter.tried_bots.contains(bot));
+                directory.has_voice_bot(bot)
+                    && !tried
+                    && member
+                        .max_concurrent
+                        .is_none_or(|most| self.bot_load(bot, directory) < most)
+            }
+        }
     }
 
-    /// Whether anyone is staffing the queue: logged in and registered, even if busy right now.
+    /// How many calls a voice bot holds now.
+    ///
+    /// **The one count a bot's maximum is judged by is the directory's** ([`Directory::bot_active_calls`]):
+    /// every call the bot holds, whichever flow or queue gave it, which is what the same bot's pool maximum
+    /// counts. A second counter kept here would let one bot be at its maximum in a pool and free in a queue.
+    /// This queue's own calls are a floor under it: a directory that lags a call this engine has just
+    /// connected, or a snapshot taken before the connection, must not let the bot be offered one call too
+    /// many, so the load is the larger of the two. Both are counts of the same calls, never added.
+    fn bot_load(&self, bot: &VoiceBotId, directory: &dyn Directory) -> u32 {
+        let own = self
+            .agents
+            .get(&QueueAgent::Bot(bot.clone()))
+            .map_or(0, |state| {
+                state.talking.len() + usize::from(state.offered_to.is_some())
+            });
+        directory
+            .bot_active_calls(bot)
+            .max(u32::try_from(own).unwrap_or(u32::MAX))
+    }
+
+    /// Whether anyone is staffing the queue: logged in and registered, even if busy right now. A voice
+    /// bot staffs it while the organisation has the bot, however many calls it holds.
     fn staffed(&self, directory: &dyn Directory) -> bool {
-        self.settings.members.iter().any(|member| {
-            let on_a_queue_call = self
-                .agents
-                .get(&member.extension)
-                .is_some_and(|state| state.talking_to.is_some());
-            let logged_in =
-                !member.dynamic || directory.queue_member_logged_in(&self.id, &member.extension);
-            logged_in && (on_a_queue_call || is_reachable(directory, &member.extension))
-        })
+        self.settings
+            .members
+            .iter()
+            .any(|member| match &member.agent {
+                QueueAgent::Extension(extension) => {
+                    let on_a_queue_call = self
+                        .agents
+                        .get(&member.agent)
+                        .is_some_and(|state| !state.talking.is_empty());
+                    let logged_in =
+                        !member.dynamic || directory.queue_member_logged_in(&self.id, extension);
+                    logged_in && (on_a_queue_call || is_reachable(directory, extension))
+                }
+                QueueAgent::Bot(bot) => directory.has_voice_bot(bot),
+            })
     }
 
-    /// When nobody is free but someone is only resting (wrap-up, retry), wake up when they stop.
+    /// When nobody is free but someone is only resting (wrap-up, retry), wake up when they stop. Only phones
+    /// rest; a voice bot at its maximum is freed by one of its calls ending, which is its own wake-up.
     fn schedule_recheck(
         &mut self,
         now: Timestamp,
@@ -564,13 +809,17 @@ impl QueueEngine {
             .settings
             .members
             .iter()
-            .filter(|member| {
-                let logged_in = !member.dynamic
-                    || directory.queue_member_logged_in(&self.id, &member.extension);
-                logged_in && agent_state(directory, &member.extension) == ExtensionState::Available
+            .filter_map(|member| match &member.agent {
+                QueueAgent::Extension(extension) => {
+                    let logged_in =
+                        !member.dynamic || directory.queue_member_logged_in(&self.id, extension);
+                    (logged_in && agent_state(directory, extension) == ExtensionState::Available)
+                        .then(|| self.agents.get(&member.agent))
+                        .flatten()
+                }
+                QueueAgent::Bot(_) => None,
             })
-            .filter_map(|member| self.agents.get(&member.extension))
-            .filter(|state| state.talking_to.is_none() && state.offered_to.is_none())
+            .filter(|state| state.talking.is_empty() && state.offered_to.is_none())
             .filter_map(|state| {
                 [state.wrap_up_until, state.retry_until]
                     .into_iter()
@@ -623,12 +872,23 @@ impl QueueEngine {
         Some(offer)
     }
 
-    /// Agents who were offered a call and did not take it are left alone for the retry pause.
-    fn rest_agents(&mut self, agents: &[ExtensionId], now: Timestamp) {
+    /// Agents who were offered a call and did not take it. A phone is left alone for the retry pause; a
+    /// voice bot has no pause, so it is instead not offered *this caller* again.
+    fn rest_agents(&mut self, call: CallKey, agents: &[QueueAgent], now: Timestamp) {
         let retry = seconds(self.settings.agent_retry_secs);
         for agent in agents {
-            if let Some(state) = self.agents.get_mut(agent) {
-                state.retry_until = now.checked_add(retry).ok();
+            match agent {
+                QueueAgent::Extension(_) => {
+                    if let Some(state) = self.agents.get_mut(agent) {
+                        state.retry_until = now.checked_add(retry).ok();
+                    }
+                }
+                QueueAgent::Bot(bot) => {
+                    if let Some(waiter) = self.waiting.iter_mut().find(|waiter| waiter.call == call)
+                    {
+                        waiter.tried_bots.insert(bot.clone());
+                    }
+                }
             }
         }
     }
@@ -692,11 +952,7 @@ mod tests {
     const SECOND_CALLER: CallKey = CallKey(2);
 
     fn member(extension: &str, priority: u8) -> QueueMember {
-        QueueMember {
-            extension: ExtensionId::from(extension),
-            priority,
-            dynamic: false,
-        }
+        QueueMember::extension(extension, priority)
     }
 
     fn settings(strategy: QueueStrategy, members: Vec<QueueMember>) -> QueueSettings {
@@ -756,7 +1012,7 @@ mod tests {
             .iter()
             .filter_map(|action| match action {
                 QueueAction::Offer { agents, .. } => {
-                    Some(agents.iter().map(ExtensionId::as_str).collect())
+                    Some(agents.iter().map(QueueAgent::as_str).collect())
                 }
                 _ => None,
             })
@@ -883,7 +1139,7 @@ mod tests {
         );
         assert!(actions.contains(&QueueAction::Connect {
             call: CALLER,
-            agent: ExtensionId::from("201")
+            agent: QueueAgent::Extension(ExtensionId::from("201"))
         }));
         assert!(
             !actions
@@ -951,7 +1207,12 @@ mod tests {
             later(at(T0), 2),
             &directory,
         );
-        queue.agent_call_ended(&ExtensionId::from("201"), later(at(T0), 60), &directory);
+        queue.agent_call_ended(
+            &QueueAgent::Extension(ExtensionId::from("201")),
+            CALLER,
+            later(at(T0), 60),
+            &directory,
+        );
         let actions = queue.join(SECOND_CALLER, later(at(T0), 120), &directory);
         assert_eq!(offers(&actions), vec![vec!["202"]]);
     }
@@ -973,7 +1234,12 @@ mod tests {
             later(at(T0), 2),
             &directory,
         );
-        queue.agent_call_ended(&ExtensionId::from("201"), later(at(T0), 10), &directory);
+        queue.agent_call_ended(
+            &QueueAgent::Extension(ExtensionId::from("201")),
+            CALLER,
+            later(at(T0), 10),
+            &directory,
+        );
         let actions = queue.join(SECOND_CALLER, later(at(T0), 60), &directory);
         assert_eq!(offers(&actions), vec![vec!["202"]]);
     }
@@ -989,7 +1255,12 @@ mod tests {
             later(at(T0), 2),
             &directory,
         );
-        queue.agent_call_ended(&ExtensionId::from("201"), later(at(T0), 30), &directory);
+        queue.agent_call_ended(
+            &QueueAgent::Extension(ExtensionId::from("201")),
+            CALLER,
+            later(at(T0), 30),
+            &directory,
+        );
         let actions = queue.join(SECOND_CALLER, later(at(T0), 35), &directory);
         assert!(
             offers(&actions).is_empty(),
@@ -1080,9 +1351,8 @@ mod tests {
             QueueStrategy::RingAll,
             vec![
                 QueueMember {
-                    extension: ExtensionId::from("201"),
-                    priority: 1,
                     dynamic: true,
+                    ..member("201", 1)
                 },
                 member("202", 1),
             ],
@@ -1190,6 +1460,414 @@ mod tests {
         assert!(
             actions.is_empty(),
             "201's offer was withdrawn; 202 is being offered now"
+        );
+    }
+
+    // ── voice bots as agents ────────────────────────────────────────────────────────────────────
+
+    const BOT: &str = "bot-a";
+    const OTHER_BOT: &str = "bot-b";
+
+    fn bot_member(bot: &str, priority: u8, max_concurrent: Option<u32>) -> QueueMember {
+        QueueMember::bot(bot, priority, max_concurrent)
+    }
+
+    fn bot_agent(bot: &str) -> QueueAgent {
+        QueueAgent::Bot(VoiceBotId::from(bot))
+    }
+
+    fn with_bots(directory: StaticDirectory) -> StaticDirectory {
+        directory.with_voice_bot(BOT).with_voice_bot(OTHER_BOT)
+    }
+
+    fn connected_to(actions: &[QueueAction]) -> Vec<&str> {
+        actions
+            .iter()
+            .filter_map(|action| match action {
+                QueueAction::Connect { agent, .. } => Some(agent.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_voice_bot_is_offered_the_caller_and_takes_the_call() {
+        let directory = with_bots(StaticDirectory::new());
+        let mut queue = engine(settings(
+            QueueStrategy::Linear,
+            vec![bot_member(BOT, 1, Some(2))],
+        ));
+        let joined = queue.join(CALLER, at(T0), &directory);
+        assert_eq!(offers(&joined), vec![vec![BOT]]);
+        let answered = queue.offer_answered(CALLER, bot_agent(BOT), later(at(T0), 1), &directory);
+        assert_eq!(connected_to(&answered), vec![BOT]);
+        assert!(queue.waiting().is_empty());
+    }
+
+    #[test]
+    fn a_voice_bot_the_organisation_no_longer_has_is_not_offered_and_does_not_staff_the_queue() {
+        let mut closed = settings(QueueStrategy::Linear, vec![bot_member(BOT, 1, None)]);
+        closed.join_when_empty = false;
+        let mut queue = engine(closed.clone());
+        // The control: with the bot present the caller is offered to it.
+        assert_eq!(
+            offers(&queue.join(CALLER, at(T0), &with_bots(StaticDirectory::new()))),
+            vec![vec![BOT]]
+        );
+        let mut queue = engine(closed);
+        assert_eq!(
+            queue.join(CALLER, at(T0), &StaticDirectory::new()),
+            vec![QueueAction::Failover {
+                call: CALLER,
+                reason: FailoverReason::Empty
+            }]
+        );
+    }
+
+    #[test]
+    fn a_bot_at_its_maximum_is_skipped_and_free_again_below_it() {
+        let members = vec![bot_member(BOT, 1, Some(2))];
+        // At the maximum on the directory's count (calls the bot holds in other flows): not offered.
+        let full = with_bots(StaticDirectory::new()).with_bot_active_calls(BOT, 2);
+        let mut queue = engine(settings(QueueStrategy::Linear, members.clone()));
+        assert!(offers(&queue.join(CALLER, at(T0), &full)).is_empty());
+        // The control: one below the maximum, the same queue offers it.
+        let room = with_bots(StaticDirectory::new()).with_bot_active_calls(BOT, 1);
+        let mut queue = engine(settings(QueueStrategy::Linear, members));
+        assert_eq!(offers(&queue.join(CALLER, at(T0), &room)), vec![vec![BOT]]);
+    }
+
+    #[test]
+    fn a_bot_takes_calls_up_to_its_maximum_and_the_next_waits_until_one_ends() {
+        // The directory says the bot holds nothing, as a snapshot taken before the calls connected would:
+        // the queue's own count is what stops the third call.
+        let directory = with_bots(StaticDirectory::new());
+        let third = CallKey(3);
+        let mut queue = engine(settings(
+            QueueStrategy::Linear,
+            vec![bot_member(BOT, 1, Some(2))],
+        ));
+        queue.join(CALLER, at(T0), &directory);
+        queue.offer_answered(CALLER, bot_agent(BOT), later(at(T0), 1), &directory);
+        let second = queue.join(SECOND_CALLER, later(at(T0), 2), &directory);
+        assert_eq!(
+            offers(&second),
+            vec![vec![BOT]],
+            "one call held, maximum two"
+        );
+        queue.offer_answered(SECOND_CALLER, bot_agent(BOT), later(at(T0), 3), &directory);
+        let waiting = queue.join(third, later(at(T0), 4), &directory);
+        assert!(offers(&waiting).is_empty(), "two held, the maximum");
+        let freed = queue.agent_call_ended(&bot_agent(BOT), CALLER, later(at(T0), 30), &directory);
+        assert_eq!(
+            offers(&freed),
+            vec![vec![BOT]],
+            "no wrap-up: the third caller is offered the moment a call ends"
+        );
+    }
+
+    #[test]
+    fn a_bot_has_no_wrap_up_where_a_phone_beside_it_does() {
+        let directory = with_bots(states(&[("201", ExtensionState::Available)]));
+        let mut queue = engine(settings(
+            QueueStrategy::RingAll,
+            vec![member("201", 1), bot_member(BOT, 1, Some(1))],
+        ));
+        queue.join(CALLER, at(T0), &directory);
+        queue.offer_answered(
+            CALLER,
+            ExtensionId::from("201"),
+            later(at(T0), 1),
+            &directory,
+        );
+        // The bot's call is a different caller's; both end at T0+30.
+        queue.join(SECOND_CALLER, later(at(T0), 2), &directory);
+        queue.offer_answered(SECOND_CALLER, bot_agent(BOT), later(at(T0), 3), &directory);
+        queue.agent_call_ended(
+            &QueueAgent::Extension(ExtensionId::from("201")),
+            CALLER,
+            later(at(T0), 30),
+            &directory,
+        );
+        queue.agent_call_ended(
+            &bot_agent(BOT),
+            SECOND_CALLER,
+            later(at(T0), 30),
+            &directory,
+        );
+        let actions = queue.join(CallKey(3), later(at(T0), 31), &directory);
+        assert_eq!(
+            offers(&actions),
+            vec![vec![BOT]],
+            "201 wraps up for 15 s; the bot does not"
+        );
+    }
+
+    #[test]
+    fn a_bot_whose_offer_failed_is_not_offered_the_same_caller_again_but_is_offered_the_next() {
+        let directory = with_bots(StaticDirectory::new());
+        let mut queue = engine(settings(
+            QueueStrategy::Linear,
+            vec![bot_member(BOT, 1, None)],
+        ));
+        queue.join(CALLER, at(T0), &directory);
+        let failed = queue.offer_failed(CALLER, later(at(T0), 1), &directory);
+        assert!(
+            offers(&failed).is_empty(),
+            "no retry pause to wait out, so the only thing that stops a hot loop is not offering this caller again"
+        );
+        assert!(
+            failed
+                .iter()
+                .all(|action| !matches!(action, QueueAction::StartTimer { after_ms, .. } if *after_ms < 180_000)),
+            "and nothing is timed to look again"
+        );
+        let next = queue.join(SECOND_CALLER, later(at(T0), 2), &directory);
+        assert!(
+            offers(&next).is_empty(),
+            "the second caller waits behind the first, who is at the front"
+        );
+    }
+
+    #[test]
+    fn a_later_caller_is_offered_to_a_bot_that_failed_an_earlier_one() {
+        let directory = with_bots(StaticDirectory::new());
+        let mut queue = engine(settings(
+            QueueStrategy::Linear,
+            vec![bot_member(BOT, 1, None)],
+        ));
+        queue.join(CALLER, at(T0), &directory);
+        queue.offer_failed(CALLER, later(at(T0), 1), &directory);
+        queue.leave(CALLER, later(at(T0), 2), &directory);
+        let actions = queue.join(SECOND_CALLER, later(at(T0), 3), &directory);
+        assert_eq!(offers(&actions), vec![vec![BOT]]);
+    }
+
+    #[test]
+    fn a_mixed_tier_offers_phones_and_bots_by_the_one_strategy() {
+        let directory = with_bots(states(&[("201", ExtensionState::Available)]));
+        let members = vec![member("201", 1), bot_member(BOT, 1, Some(1))];
+        let mut ring_all = engine(settings(QueueStrategy::RingAll, members.clone()));
+        assert_eq!(
+            offers(&ring_all.join(CALLER, at(T0), &directory)),
+            vec![vec!["201", BOT]]
+        );
+        let mut linear = engine(settings(QueueStrategy::Linear, members));
+        assert_eq!(
+            offers(&linear.join(CALLER, at(T0), &directory)),
+            vec![vec!["201"]],
+            "member order decides, whoever the member is"
+        );
+        let reversed = vec![bot_member(BOT, 1, Some(1)), member("201", 1)];
+        let mut linear = engine(settings(QueueStrategy::Linear, reversed));
+        assert_eq!(
+            offers(&linear.join(CALLER, at(T0), &directory)),
+            vec![vec![BOT]]
+        );
+    }
+
+    #[test]
+    fn a_bot_in_a_better_tier_is_tried_first_and_a_full_one_hands_the_tier_to_the_phones() {
+        let members = vec![bot_member(BOT, 1, Some(1)), member("201", 2)];
+        let free = with_bots(states(&[("201", ExtensionState::Available)]));
+        let mut queue = engine(settings(QueueStrategy::RingAll, members.clone()));
+        assert_eq!(offers(&queue.join(CALLER, at(T0), &free)), vec![vec![BOT]]);
+
+        let full = free.clone().with_bot_active_calls(BOT, 1);
+        let mut queue = engine(settings(QueueStrategy::RingAll, members));
+        assert_eq!(
+            offers(&queue.join(CALLER, at(T0), &full)),
+            vec![vec!["201"]]
+        );
+
+        // The reverse: phones in the better tier, the bot behind them.
+        let members = vec![member("201", 1), bot_member(BOT, 2, Some(1))];
+        let busy = with_bots(states(&[("201", ExtensionState::Busy)]));
+        let mut queue = engine(settings(QueueStrategy::RingAll, members.clone()));
+        assert_eq!(offers(&queue.join(CALLER, at(T0), &busy)), vec![vec![BOT]]);
+        let mut queue = engine(settings(QueueStrategy::RingAll, members));
+        assert_eq!(
+            offers(&queue.join(CALLER, at(T0), &free)),
+            vec![vec!["201"]]
+        );
+    }
+
+    #[test]
+    fn fewest_calls_counts_a_bots_answers_beside_a_phones() {
+        let directory = with_bots(states(&[("201", ExtensionState::Available)]));
+        let mut queue = engine(settings(
+            QueueStrategy::FewestCalls,
+            vec![member("201", 1), bot_member(BOT, 1, None)],
+        ));
+        queue.join(CALLER, at(T0), &directory);
+        queue.offer_answered(
+            CALLER,
+            ExtensionId::from("201"),
+            later(at(T0), 1),
+            &directory,
+        );
+        queue.agent_call_ended(
+            &QueueAgent::Extension(ExtensionId::from("201")),
+            CALLER,
+            later(at(T0), 2),
+            &directory,
+        );
+        let actions = queue.join(SECOND_CALLER, later(at(T0), 60), &directory);
+        assert_eq!(
+            offers(&actions),
+            vec![vec![BOT]],
+            "the bot has answered fewer"
+        );
+    }
+
+    #[test]
+    fn a_bot_agent_may_not_put_its_caller_back_in_its_own_queue() {
+        let directory = with_bots(states(&[("201", ExtensionState::Available)]));
+        let mut queue = engine(settings(
+            QueueStrategy::Linear,
+            vec![bot_member(BOT, 1, Some(2)), member("201", 2)],
+        ));
+        queue.join(CALLER, at(T0), &directory);
+        queue.offer_answered(CALLER, bot_agent(BOT), later(at(T0), 1), &directory);
+        assert!(queue.would_loop(CALLER));
+
+        let refused = queue.join(CALLER, later(at(T0), 2), &directory);
+        assert_eq!(
+            refused,
+            vec![QueueAction::Failover {
+                call: CALLER,
+                reason: FailoverReason::Looped
+            }],
+            "answered, not dropped, and never put in the line"
+        );
+        assert!(queue.waiting().is_empty());
+
+        // Positive controls: another caller joins the same queue, and once the bot's call has ended the same
+        // caller may join it again.
+        assert!(!queue.would_loop(SECOND_CALLER));
+        assert!(!offers(&queue.join(SECOND_CALLER, later(at(T0), 3), &directory)).is_empty());
+        queue.agent_call_ended(&bot_agent(BOT), CALLER, later(at(T0), 10), &directory);
+        assert!(!queue.would_loop(CALLER));
+        assert!(
+            queue
+                .join(CALLER, later(at(T0), 11), &directory)
+                .iter()
+                .all(|action| !matches!(action, QueueAction::Failover { .. }))
+        );
+    }
+
+    #[test]
+    fn a_caller_with_a_phone_agent_or_another_queues_bot_may_join_this_queue() {
+        let directory = with_bots(states(&[("201", ExtensionState::Available)]));
+        let mut queue = engine(settings(
+            QueueStrategy::Linear,
+            vec![member("201", 1), bot_member(BOT, 2, None)],
+        ));
+        queue.join(CALLER, at(T0), &directory);
+        queue.offer_answered(
+            CALLER,
+            ExtensionId::from("201"),
+            later(at(T0), 1),
+            &directory,
+        );
+        assert!(
+            !queue.would_loop(CALLER),
+            "a phone agent transferring the caller on is not a loop"
+        );
+        // A different queue's engine has never held this caller with a bot.
+        let mut other = engine(settings(
+            QueueStrategy::Linear,
+            vec![bot_member(OTHER_BOT, 1, None)],
+        ));
+        assert!(!other.would_loop(CALLER));
+        assert!(!offers(&other.join(CALLER, later(at(T0), 2), &directory)).is_empty());
+    }
+
+    #[test]
+    fn a_bot_member_is_written_with_its_bot_and_a_phone_member_keeps_its_old_shape() {
+        let phone = serde_json::to_value(member("201", 1)).expect("serialize");
+        assert_eq!(
+            phone,
+            serde_json::json!({"extension": "201", "priority": 1, "dynamic": false})
+        );
+        let bot = serde_json::to_value(bot_member(BOT, 2, Some(3))).expect("serialize");
+        assert_eq!(
+            bot,
+            serde_json::json!({"bot": BOT, "priority": 2, "dynamic": false, "max_concurrent": 3})
+        );
+        let back: QueueMember = serde_json::from_value(bot).expect("parse");
+        assert_eq!(back, bot_member(BOT, 2, Some(3)));
+        let old: QueueMember =
+            serde_json::from_str(r#"{"extension":"201","priority":1}"#).expect("an older record");
+        assert_eq!(old, member("201", 1));
+    }
+
+    #[test]
+    fn a_member_must_be_exactly_one_kind_of_agent() {
+        for refused in [
+            r#"{"priority":1}"#,
+            r#"{"extension":"201","bot":"bot-a","priority":1}"#,
+            r#"{"extension":"201","priority":1,"max_concurrent":2}"#,
+            r#"{"bot":"bot-a","priority":1,"dynamic":true}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<QueueMember>(refused).is_err(),
+                "{refused} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bot_member_is_a_reference_to_the_bot_and_lets_callers_join() {
+        let sales = settings(QueueStrategy::Linear, vec![bot_member(BOT, 1, None)]);
+        let bot = VoiceBotId::from(BOT);
+        assert_eq!(sales.references()[0], Reference::VoiceBot(&bot));
+        let mut closed = sales;
+        closed.join_when_empty = false;
+        let id = QueueId::from("sales");
+        assert!(admits(&id, &closed, &with_bots(StaticDirectory::new())));
+        assert!(!admits(&id, &closed, &StaticDirectory::new()));
+    }
+
+    #[test]
+    fn the_engine_holds_nothing_once_every_call_has_come_and_gone() {
+        let directory = with_bots(states(&[("201", ExtensionState::Available)]));
+        let mut queue = engine(settings(
+            QueueStrategy::RingAll,
+            vec![member("201", 1), bot_member(BOT, 1, Some(2))],
+        ));
+        queue.join(CALLER, at(T0), &directory);
+        queue.offer_answered(CALLER, bot_agent(BOT), later(at(T0), 1), &directory);
+        queue.join(SECOND_CALLER, later(at(T0), 2), &directory);
+        queue.offer_answered(
+            SECOND_CALLER,
+            ExtensionId::from("201"),
+            later(at(T0), 3),
+            &directory,
+        );
+        queue.join(CallKey(3), later(at(T0), 4), &directory);
+        queue.leave(CallKey(3), later(at(T0), 5), &directory);
+        queue.agent_call_ended(&bot_agent(BOT), CALLER, later(at(T0), 10), &directory);
+        queue.agent_call_ended(
+            &QueueAgent::Extension(ExtensionId::from("201")),
+            SECOND_CALLER,
+            later(at(T0), 11),
+            &directory,
+        );
+        assert!(queue.waiting().is_empty());
+        assert!(
+            queue
+                .agents
+                .values()
+                .all(|state| state.talking.is_empty() && state.offered_to.is_none())
+        );
+        assert!(
+            queue
+                .timers
+                .values()
+                .all(|purpose| matches!(purpose, TimerPurpose::Recheck)),
+            "only a recheck may be left timed: {:?}",
+            queue.timers
         );
     }
 

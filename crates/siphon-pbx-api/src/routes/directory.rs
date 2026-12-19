@@ -212,7 +212,7 @@ pub async fn get(
                     .settings
                     .members
                     .into_iter()
-                    .map(|member| member.extension.to_string())
+                    .map(|member| member.agent.as_str().to_owned())
                     .collect(),
             })
             .collect(),

@@ -6,7 +6,7 @@ use std::time::SystemTime;
 use serde::Serialize;
 use siphon_pbx_flow::ids::QueueId;
 use siphon_pbx_flow::model::Reference;
-use siphon_pbx_flow::queue::QueueSettings;
+use siphon_pbx_flow::queue::{QueueAgent, QueueSettings};
 use tokio_postgres::GenericClient;
 
 use crate::audit::{self, Actor};
@@ -85,20 +85,21 @@ async fn checked(
         ));
     }
     let mut seen = BTreeSet::new();
+    let mut members: Vec<&str> = Vec::new();
     for member in &settings.members {
         within("a member's priority", member.priority, 1..=9)?;
-        if !seen.insert(&member.extension) {
+        let QueueAgent::Extension(extension) = &member.agent else {
+            return Err(Error::Invalid(
+                "a voice bot cannot be a queue agent yet".to_owned(),
+            ));
+        };
+        if !seen.insert(extension) {
             return Err(Error::Invalid(format!(
-                "extension {} is listed twice",
-                member.extension
+                "extension {extension} is listed twice"
             )));
         }
+        members.push(extension.as_str());
     }
-    let members: Vec<&str> = settings
-        .members
-        .iter()
-        .map(|member| member.extension.as_str())
-        .collect();
     let known: BTreeSet<String> = client
         .query(
             "SELECT number FROM extensions WHERE tenant_id = $1::text::uuid AND number = ANY($2)",

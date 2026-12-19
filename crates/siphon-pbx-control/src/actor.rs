@@ -539,7 +539,7 @@ impl FlowEnding {
             Outcome::HungUp { .. } => Self::HungUp,
             Outcome::CallerHungUp { .. } => Self::CallerHungUp,
             Outcome::FlowError { .. } => Self::FlowError,
-            Outcome::Answered { .. } => Self::Answered,
+            Outcome::Answered { .. } | Outcome::AnsweredByBot { .. } => Self::Answered,
             Outcome::VoicemailLeft { .. } => Self::VoicemailLeft,
             Outcome::NoMessageLeft { .. } => Self::NoMessageLeft,
             Outcome::Rejected { .. } => Self::Rejected,
@@ -4626,6 +4626,15 @@ impl Calling<'_> {
         if self.queued.is_none() {
             return;
         }
+        let Some(by) = by.extension() else {
+            // Never offered one, so never answered by one; see the queue host's offer.
+            tracing::error!(
+                sip_call_id = self.sip_call_id,
+                agent = by.as_str(),
+                "a queue connected the caller to a voice bot agent, which this adapter cannot carry"
+            );
+            return;
+        };
         self.stop_the_hold_music().await;
         let Some(queued) = &mut self.queued else {
             return;
@@ -5025,7 +5034,7 @@ impl Calling<'_> {
             // with nothing driving it. The queue is told in the same breath (`queue_offer_answered`), and
             // its `Connect` is the bookkeeping rather than the act.
             Some(Dialling::QueueOffer) => Event::QueueConnected {
-                by: self.phone_that_answered(),
+                by: siphon_pbx_flow::queue::QueueAgent::Extension(self.phone_that_answered()),
             },
             // A ring, and a dial this call never recorded a family for: the ring's answer is what the
             // flow has always been told, and naming the phone is the only part that is new.
@@ -13299,10 +13308,8 @@ pub(crate) mod tests {
             wrap_up_secs: 15,
             members: QUEUE_AGENTS
                 .iter()
-                .map(|extension| siphon_pbx_flow::queue::QueueMember {
-                    extension: ExtensionId::from(*extension),
-                    priority: 1,
-                    dynamic: false,
+                .map(|extension| {
+                    siphon_pbx_flow::queue::QueueMember::extension(ExtensionId::from(*extension), 1)
                 })
                 .collect(),
         }

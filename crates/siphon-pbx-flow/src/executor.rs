@@ -29,7 +29,7 @@ use crate::model::{
     port, variable,
 };
 use crate::numbers::{self, NumberForm};
-use crate::queue::FailoverReason;
+use crate::queue::{FailoverReason, QueueAgent};
 use crate::schedule::ScheduleOutcome;
 
 /// How many times one call may be forwarded on from an extension's own settings before the chain is cut.
@@ -988,9 +988,9 @@ pub enum Event {
     QueueJoinFailed {
         reason: String,
     },
-    /// A queue agent answered; the call is now connected to them.
+    /// A queue agent answered; the call is now connected to them: a person at an extension, or a voice bot.
     QueueConnected {
-        by: ExtensionId,
+        by: QueueAgent,
     },
     /// The queue sent the caller to its failover route.
     QueueFailover {
@@ -1014,6 +1014,8 @@ pub enum Event {
 pub enum Outcome {
     /// Connected to a person.
     Answered { by: ExtensionId },
+    /// A queue connected the caller to one of its voice bot agents.
+    AnsweredByBot { bot: VoiceBotId },
     /// The call was placed out through a trunk and answered.
     DialledOut { number: String },
     /// The caller left a message.
@@ -1122,6 +1124,8 @@ pub enum Step {
     Note { text: String },
     /// The call was connected to an extension.
     Connected { extension: ExtensionId },
+    /// A queue connected the call to one of its voice bot agents.
+    ConnectedToBot { bot: VoiceBotId },
     /// A voice bot's transfer was settled: where to (a destination's name or a number), how, and what
     /// came of it. One line per attempt, a refused or failed one included, so the call's history says
     /// every transfer the bot asked for and not only the one that worked.
@@ -4846,8 +4850,15 @@ impl CallExecutor {
             }
             // An agent answered: the caller is bridged to them and the bot's session ends, as a warm transfer that
             // the destination took.
+            // An agent answered: the caller is bridged to them. **Breakout hooks in here.** When the agent is a
+            // voice bot the caller is still the bot-that-queued-them's caller, and a breakout key pressed while
+            // the agent bot has them must hand them back to *that* bot (the one this transfer came from), never
+            // to the agent bot. Breakout from a connected queue is not built yet, so a bot agent completes the
+            // transfer as any agent does; the arm below is where it settles `BrokeOut` instead once it is.
             (TransferKind::Queue { .. }, Event::QueueConnected { by }) => {
-                TransferSettled::Completed { by: Some(by) }
+                TransferSettled::Completed {
+                    by: by.extension().cloned(),
+                }
             }
             (TransferKind::Queue { .. }, Event::QueueJoinFailed { reason }) => {
                 TransferSettled::NotCompleted {
@@ -5412,14 +5423,22 @@ impl CallExecutor {
     ) {
         match event {
             Event::QueueConnected { by } => {
-                self.record(
-                    now,
-                    Some(&node),
-                    Step::Connected {
-                        extension: by.clone(),
-                    },
-                );
-                self.outcome = Some(Outcome::Answered { by });
+                match by {
+                    QueueAgent::Extension(extension) => {
+                        self.record(
+                            now,
+                            Some(&node),
+                            Step::Connected {
+                                extension: extension.clone(),
+                            },
+                        );
+                        self.outcome = Some(Outcome::Answered { by: extension });
+                    }
+                    QueueAgent::Bot(bot) => {
+                        self.record(now, Some(&node), Step::ConnectedToBot { bot: bot.clone() });
+                        self.outcome = Some(Outcome::AnsweredByBot { bot });
+                    }
+                }
                 self.phase = Phase::Connected;
             }
             Event::QueueFailover { reason } => {
@@ -5876,6 +5895,7 @@ impl CallExecutor {
             | Outcome::AnonymousRejected { node, .. } => Some(node.clone()),
             Outcome::CallerHungUp { node } | Outcome::FlowError { node, .. } => node.clone(),
             Outcome::Answered { .. }
+            | Outcome::AnsweredByBot { .. }
             | Outcome::VoicemailLeft { .. }
             | Outcome::NoMessageLeft { .. }
             | Outcome::DialledOut { .. }

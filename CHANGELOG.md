@@ -15,6 +15,12 @@ All notable changes to siphon-pbx are documented here. The format follows
   while a voice bot holds the leg (the engine refuses a tee on a takeover call) and resumes when it lets go, and
   is re-issued after a bridge. The engine holds one tee per call, so a flow that can reach both Listen and
   Transcribe on one path is refused. Streaming a call's audio to a listener needs the parties' consent.
+- **A queue's engine can have a voice bot as an agent.** A member is an extension or a voice bot, in the same
+  strategy and priority tiers; a bot is free while it holds fewer calls than its `max_concurrent`, counted
+  across every flow and queue it serves, and has no wrap-up or retry pause. A bot agent that transfers its caller
+  back into the same queue is refused, so the caller cannot loop. The simulator takes `bot_calls` and
+  `bot_agent_answers_after_ms`. Storing a bot as a queue member, and calls reaching one, follow.
+
 - **A voice bot can read the state of its latest transfer.** `GET /voice/sessions/{token}/transfer` answers
   `{"state", "mode", "destination" | "number", "reason"?}` with `state` one of `pending`, `queued`, `completed`,
   `failover`, `declined`, `no_answer`, `busy`, `refused`, `failed`, and `404` before any transfer. The token still

@@ -2302,11 +2302,10 @@ mod tests {
             agent_ring_secs: 20,
             agent_retry_secs: 5,
             wrap_up_secs: 10,
-            members: vec![crate::queue::QueueMember {
-                extension: ExtensionId::from("204"),
-                priority: 1,
-                dynamic: false,
-            }],
+            members: vec![crate::queue::QueueMember::extension(
+                ExtensionId::from("204"),
+                1,
+            )],
         }
     }
 
@@ -2381,9 +2380,8 @@ mod tests {
     fn a_ring_all_queue_mixing_teams_users_and_phones_in_one_tier_publishes() {
         use crate::queue::{QueueMember, QueueStrategy};
         let member = |extension: &str, priority: u8| QueueMember {
-            extension: ExtensionId::from(extension),
-            priority,
             dynamic: extension == "206",
+            ..QueueMember::extension(ExtensionId::from(extension), priority)
         };
         let validate_queue = |queue: &str, strategy: QueueStrategy, members: Vec<QueueMember>| {
             let directory = directory()
