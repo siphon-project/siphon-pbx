@@ -59,7 +59,7 @@ export function extensionsInFlow(flow: Flow, directory: Directory): string[] {
     if (block.type === "ring_group" || block.type === "extension_status") for (const number of block.extensions) numbers.add(number);
     if (block.type === "queue") {
       const queue = directory.queues.find((candidate) => candidate.id === block.queue);
-      for (const member of queue?.members ?? []) numbers.add(member.extension);
+      for (const member of queue?.members ?? []) if (member.extension) numbers.add(member.extension);
     }
   }
   numbers.delete("");

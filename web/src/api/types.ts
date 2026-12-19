@@ -287,7 +287,10 @@ export interface ScheduleChoice {
 export interface QueueChoice {
   id: string;
   name: string;
+  /** The extension numbers of its phone agents. */
   members: string[];
+  /** The ids of its voice bot agents. */
+  bots: string[];
   max_wait_secs: number;
 }
 export interface ToggleChoice {
@@ -2684,10 +2687,14 @@ export interface Toggle {
 
 export type QueueStrategy = "ring_all" | "linear" | "least_recent" | "fewest_calls";
 
+/** An agent of a queue: a phone (`extension`) or a voice bot (`bot`, with the most calls it takes at once), never
+ *  both. A bot never logs in, so `dynamic` is always false for one. */
 export interface QueueMember {
-  extension: string;
+  extension?: string;
+  bot?: string;
   priority: number;
   dynamic: boolean;
+  max_concurrent?: number | null;
 }
 
 export interface QueueAnnouncements {

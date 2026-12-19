@@ -3164,6 +3164,79 @@ else
 fi
 
 fi
+if step 2 "a queue whose agent is a voice bot hands the caller to that bot, with the queue named in its brief"; then
+# The queue's only agent is a bot (no phone is registered for it to fall back on). The caller waits in the
+# queue, the bot is offered them and answers, its session is the call, and the call is kept as answered by that
+# bot. The stub bot's own summary says what it was told, so the queue's name in the brief is read off the bot
+# and not only off the PBX's record. A queue naming a bot the organisation does not have is refused, with the
+# real one stored beside it as the control.
+configure_stub_bots
+cp "$here/stub_bot.py" "$work/scenarios/stub_bot.py"
+cp "$here/invite_voice_bot_uac.xml" "$work/scenarios/invite_voice_bot_uac.xml"
+cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
+agent_queue_body() { # <bot id>: a queue whose one agent is that bot, at most one call at a time
+  jq -cn --arg bot "$1" '{
+    name: "Bot desk", strategy: "ring_all", max_wait_secs: 30, join_when_empty: true,
+    leave_when_empty: false, agent_ring_secs: 20, agent_retry_secs: 5, wrap_up_secs: 0,
+    members: [{bot: $bot, priority: 1, max_concurrent: 1}]
+  }'
+}
+[ "$(office_status_for POST /queues "$(agent_queue_body 0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b)")" = 422 ] ||
+  fail "a queue naming a voice bot the organisation does not have was not refused with 422"
+agent_queue="$(api_call POST /queues "$(agent_queue_body "$bot_id")" | jq -r .id)"
+[ -n "$agent_queue" ] && [ "$agent_queue" != null ] || fail "a queue whose agent is a voice bot was not created"
+api_call GET "/queues/$agent_queue" | jq -e --arg bot "$bot_id" \
+  '.members == [{bot: $bot, priority: 1, dynamic: false, max_concurrent: 1}]' >/dev/null ||
+  fail "the queue did not keep its bot agent as stored"
+agent_flow="$(publish_flow "$(jq -cn --arg queue "$agent_queue" '{
+  name: "Queue with a bot agent",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550171"]}},
+    {id: "line", position: {x: 200, y: 0}, block: {type: "queue", queue: $queue}},
+    {id: "no-agent", position: {x: 400, y: 0}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "line"},
+    {from: "line", port: "failover", to: "no-agent"}
+  ]
+}')")"
+agent_bot_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" --volume "$work:/out" "$python_image" \
+  python /scenarios/stub_bot.py --host "$stack_address" --port "$BOT_PORT" \
+  --pbx "http://$stack_address:8080" --secret "$bot_secret" --other-secret "$second_bot_secret" \
+  --finish --listen-secs 4 --linger-secs 1 --calls 1 --result /out/queue-agent.json)"
+for _ in $(seq 40); do
+  docker logs "$agent_bot_container" 2>&1 | grep "is listening on" >/dev/null && break
+  sleep 0.25
+done
+rm -f "$work/queue-agent.json"
+call_id="e2e-queue-bot-agent-$run@example.invalid"
+docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_voice_bot_uac.xml -i "$stack_address" -p 5085 -mi "$stack_address" -mp 6085 \
+  -s +15550171 -cid_str "$call_id" \
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1 || {
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker rm --force "$agent_bot_container" >/dev/null 2>&1 || true
+  fail "the call to the queue with a bot agent did not complete"
+}
+timeout 30 docker wait "$agent_bot_container" >/dev/null 2>&1 || true
+docker rm --force "$agent_bot_container" >/dev/null 2>&1 || true
+record="$(call_record "$call_id")"
+jq -e --arg flow "$agent_flow" --arg bot "$bot_id" '.final_code == 200 and .flow_id == $flow
+  and .outcome.outcome == "answered_by_bot" and .outcome.bot == $bot
+  and (.voice_bots | length) == 1 and .voice_bots[0].id == $bot' <<<"$record" >/dev/null ||
+  fail "the call to the queue with a bot agent was kept as $record"
+[ -s "$work/queue-agent.json" ] || fail "the bot agent wrote no summary"
+jq -e 'length == 1 and .[0].brief_status == 200
+  and (.[0].brief.instructions | contains("call queue \"Bot desk\""))' <"$work/queue-agent.json" >/dev/null ||
+  fail "the bot agent was not told which queue it answered for: $(cat "$work/queue-agent.json")"
+printf '   (the caller waited in the queue, the bot agent took the call and was told the queue it answered for)\n'
+# The flow names the queue and the queue names the bot: a later step removes every bot, so both go here, with
+# the step that made them, flow first.
+api_call DELETE "/flows/$agent_flow" >/dev/null || fail "the flow of the queue with a bot agent could not be deleted"
+api_call DELETE "/queues/$agent_queue" >/dev/null || fail "the queue with a bot agent could not be deleted"
+fi
 if step 2+13 "a bot on a private network the operator names is reached over plain ws://, and refused while none is named"; then
 # A deployment whose bot runs on another machine on its own private subnet, with no certificate, names that
 # subnet in SIPHON_PBX_VOICE_BOT_PRIVATE_NETWORKS. Proved here with the stub bot listening on the shared

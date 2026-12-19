@@ -25,6 +25,12 @@ All notable changes to siphon-pbx are documented here. The format follows
   pool uses, and a bot a queue names cannot be deleted. The bot's own transfer request into its own queue is refused
   `queue_self_transfer`.
 
+- **The queue form lists the organisation's voice bots as agents.** "Add an agent" offers its voice bots beside its
+  free phones, a bot agent has a limit of calls at once instead of a login box, and a queue is summarised as
+  `3 agents (1 bot)`. `GET /api/v1/directory` lists a queue's bot agents apart from its phones (`bots`). The
+  call-level proof is a SIPp step: a caller waits in a queue whose only agent is a bot, the bot takes the call and is
+  told the queue it answers for.
+
 - **A voice bot can read the state of its latest transfer.** `GET /voice/sessions/{token}/transfer` answers
   `{"state", "mode", "destination" | "number", "reason"?}` with `state` one of `pending`, `queued`, `completed`,
   `failover`, `declined`, `no_answer`, `busy`, `refused`, `failed`, and `404` before any transfer. The token still

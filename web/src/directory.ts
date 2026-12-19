@@ -164,7 +164,10 @@ export function fromChoices(choices: Choices): Omit<Directory, "loaded"> {
           id: queue.id,
           name: queue.name,
           max_wait_secs: queue.max_wait_secs,
-          members: queue.members.map((extension) => ({ extension, priority: 1, dynamic: false })),
+          members: [
+            ...queue.members.map((extension) => ({ extension, priority: 1, dynamic: false })),
+            ...(queue.bots ?? []).map((bot) => ({ bot, priority: 1, dynamic: false })),
+          ],
         }) as unknown as QueueRecord,
     ),
     trunks: choices.trunks as unknown as Trunk[],
