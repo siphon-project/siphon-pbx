@@ -3263,9 +3263,10 @@ weighted_queue_body() { # <strategy> <first weight field json> : two bot agents,
   fail "a weight of nothing on a queue that offers by percentage was not refused with 422"
 weighted_queue="$(api_call POST /queues "$(weighted_queue_body weighted '[{"weight": 3}, {"weight": 1}]')" | jq -r .id)"
 [ -n "$weighted_queue" ] && [ "$weighted_queue" != null ] || fail "a queue that offers by percentage was not created"
+# A weight of 1 is the default and is not written, so the second member reads back without one.
 api_call GET "/queues/$weighted_queue" | jq -e --arg first "$bot_id" --arg second "$second_bot_id" \
   '.strategy == "weighted" and .members == [{bot: $first, priority: 1, dynamic: false, weight: 3},
-                                            {bot: $second, priority: 1, dynamic: false, weight: 1}]' >/dev/null ||
+                                            {bot: $second, priority: 1, dynamic: false}]' >/dev/null ||
   fail "the queue did not keep its strategy and its weights as stored"
 weighted_flow="$(publish_flow "$(jq -cn --arg queue "$weighted_queue" '{
   name: "Queue split by percentage",
