@@ -814,6 +814,9 @@ pub enum Amendment {
     /// organisation's), or name none (`None`: the organisation's own bot, as a block that names none resolves).
     /// Changes nothing else in the flow.
     SetVoiceBot(Option<VoiceBotId>),
+    /// Name a pool of bots in the flow's voice blocks in place of the one bot they name (see
+    /// [`crate::flow_extras::set_voice_pool`]). Changes nothing else in the flow.
+    SetVoicePool(siphon_pbx_flow::model::BotPool),
 }
 
 impl Amendment {
@@ -838,6 +841,10 @@ impl Amendment {
                         .map_or("the organisation's own bot", |bot| bot.as_str())
                 ),
             ),
+            Self::SetVoicePool(pool) => (
+                "flow.voice_pool_set",
+                format!("{} bots on {flow}", pool.members.len()),
+            ),
         }
     }
 
@@ -845,6 +852,7 @@ impl Amendment {
     fn apply_to(&self, flow: &mut Flow) -> Result<bool> {
         match self {
             Self::SetVoiceBot(bot) => set_voice_bot(flow, bot.as_ref()),
+            Self::SetVoicePool(pool) => crate::flow_extras::set_voice_pool(flow, pool),
             claim => Ok(apply(inbound_block(flow)?, claim)),
         }
     }
@@ -969,7 +977,7 @@ fn apply(inbound: &mut siphon_pbx_flow::model::Inbound, amendment: &Amendment) -
             inbound.ranges.len() != before
         }
         // Not a claim: [`Amendment::apply_to`] never hands it here.
-        Amendment::SetVoiceBot(_) => false,
+        Amendment::SetVoiceBot(_) | Amendment::SetVoicePool(_) => false,
     }
 }
 
@@ -1072,6 +1080,15 @@ pub async fn amend_inbound(
         && directory.deployment_voice_bot().is_none()
     {
         return Err(Error::NoDeploymentVoiceBot);
+    }
+    // Refused naming the request's field, by the validator's own pool checks, before the publish reports them
+    // as the flow's.
+    if let Amendment::SetVoicePool(pool) = amendment {
+        crate::flow_extras::FlowExtras {
+            pool: Some(pool.clone()),
+            listen: None,
+        }
+        .check(&amended, directory)?;
     }
     refuse_pending_draft(&name, &draft, &live)?;
     let stored = to_stored("flow", &amended)?;

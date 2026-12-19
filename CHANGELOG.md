@@ -8,6 +8,7 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **The operator's default-flow, default-outbound-flow and default-placed-flow routes take an optional `pool` and `listen`.** `pool` is the editor's bot pool in place of the one bot the voice blocks name, and `listen` is its Listen step put first in the flow (both ports leading on); each is checked by the flow validator and refused as 422 naming the field. Setting `listen` is the organisation's consent to the call's audio leaving the machine for its listener.
 - **A Listen block streams a live copy of the call's audio to the organisation's own listener.** It names one of
   the organisation's voice bots and takes `direction` (caller, callee or both), `channels` (stereo or mono) and
   `sample_rate` (8000 to 48000 Hz, whole kilohertz), leaves by `next` or `failed`, and the call carries on either

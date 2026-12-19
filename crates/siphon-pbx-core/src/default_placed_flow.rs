@@ -21,13 +21,14 @@ use serde::Deserialize;
 use siphon_pbx_flow::directory::Directory;
 use siphon_pbx_flow::ids::{NodeId, PromptId, VoiceBotId};
 use siphon_pbx_flow::model::{
-    Announcement, Block, Edge, Flow, Node, Position, RecordCall, VoiceBot, port,
+    Announcement, Block, BotPool, Edge, Flow, Listen, Node, Position, RecordCall, VoiceBot, port,
 };
 use siphon_pbx_flow::validate::{DEFAULT_VOICE_SECS, check_voice_secs};
 
 use crate::audit::Actor;
 use crate::db::Database;
 use crate::error::{Error, Result};
+use crate::flow_extras::{FlowExtras, prepend_listen};
 use crate::flows::{self, Amended, PublishOutcome};
 use crate::new_organisation_flow::RECORDING_MAX_SECS;
 use crate::operators::SessionOperator;
@@ -50,20 +51,33 @@ const NO_BOT: &str = "no-bot";
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlacedFlowRequest {
-    pub voice_bot: String,
+    /// `operator` or one of the organisation's bots. Required unless `pool` is given, and then it must be absent:
+    /// the voice block names one bot or a pool.
+    #[serde(default)]
+    pub voice_bot: Option<String>,
     #[serde(default)]
     pub announcement: Option<String>,
     #[serde(default)]
     pub max_secs: Option<i64>,
     #[serde(default)]
     pub name: Option<String>,
+    /// Several bots that share the voice block's calls in place of `voice_bot`.
+    #[serde(default)]
+    pub pool: Option<BotPool>,
+    /// A listener for the call's audio, started right after the outbound entry. Setting it is the organisation's
+    /// consent to the call's audio leaving the machine for its listener.
+    #[serde(default)]
+    pub listen: Option<Listen>,
 }
 
 /// A request that has been checked against the organisation's own directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DefaultPlacedFlow {
     pub name: String,
-    pub voice_bot: VoiceBotId,
+    /// The one bot the voice block names; `None` when it names a pool.
+    pub voice_bot: Option<VoiceBotId>,
+    pub pool: Option<BotPool>,
+    pub listen: Option<Listen>,
     pub announcement: Option<PromptId>,
     pub max_secs: u16,
 }
@@ -83,17 +97,35 @@ impl PlacedFlowRequest {
                 other => other,
             })?,
         };
-        let voice_bot = VoiceBotId::from(self.voice_bot.trim());
-        if voice_bot.is_operator() {
-            if directory.deployment_voice_bot().is_none() {
-                return Err(Error::NoDeploymentVoiceBot);
+        let voice_bot = match (&self.voice_bot, &self.pool) {
+            (Some(_), Some(_)) => {
+                return Err(Error::Invalid(
+                    "pool: the flow's voice block names one bot or a pool of bots: send voice_bot or pool, not both"
+                        .to_owned(),
+                ));
             }
-        } else if !directory.has_voice_bot(&voice_bot) {
-            return Err(Error::Invalid(
-                "voice_bot: the organisation has no such bot; it takes \"operator\" or the id of one of the organisation's own bots"
-                    .to_owned(),
-            ));
-        }
+            (None, None) => {
+                return Err(Error::Invalid(
+                    "voice_bot: required, \"operator\" or the id of one of the organisation's own bots (or send pool instead)"
+                        .to_owned(),
+                ));
+            }
+            (None, Some(_)) => None,
+            (Some(voice_bot), None) => {
+                let voice_bot = VoiceBotId::from(voice_bot.trim());
+                if voice_bot.is_operator() {
+                    if directory.deployment_voice_bot().is_none() {
+                        return Err(Error::NoDeploymentVoiceBot);
+                    }
+                } else if !directory.has_voice_bot(&voice_bot) {
+                    return Err(Error::Invalid(
+                        "voice_bot: the organisation has no such bot; it takes \"operator\" or the id of one of the organisation's own bots"
+                            .to_owned(),
+                    ));
+                }
+                Some(voice_bot)
+            }
+        };
         let announcement = match &self.announcement {
             None => None,
             Some(prompt) => {
@@ -115,6 +147,8 @@ impl PlacedFlowRequest {
         Ok(DefaultPlacedFlow {
             name,
             voice_bot,
+            pool: self.pool.clone(),
+            listen: self.listen.clone(),
             announcement,
             max_secs,
         })
@@ -172,8 +206,8 @@ pub fn build(choice: &DefaultPlacedFlow) -> Flow {
         x,
         160.0,
         Block::VoiceBot(VoiceBot {
-            bot: Some(choice.voice_bot.clone()),
-            pool: None,
+            bot: choice.voice_bot.clone(),
+            pool: choice.pool.clone(),
             instructions: INSTRUCTIONS.to_owned(),
             max_secs: choice.max_secs,
             destinations: None,
@@ -186,11 +220,29 @@ pub fn build(choice: &DefaultPlacedFlow) -> Flow {
     edges.push(edge(RECORD, port::FAILED, BOT));
     edges.push(edge(BOT, port::COMPLETED, FINISHED));
     edges.push(edge(BOT, port::UNAVAILABLE, NO_BOT));
-    Flow {
+    let mut flow = Flow {
         name: choice.name.clone(),
         nodes,
         edges,
+    };
+    if let Some(listen) = &choice.listen
+        && !prepend_listen(&mut flow, listen)
+    {
+        // Cannot happen: the entry above is cabled on. Said, not swallowed, if it ever does.
+        tracing::error!(
+            "the default placed-call flow's entry has no cable, so no listener was added"
+        );
     }
+    flow
+}
+
+/// Refuse, naming the field, what the validator finds wrong with the pool or the listener of `flow`.
+fn check_extras(choice: &DefaultPlacedFlow, flow: &Flow, directory: &dyn Directory) -> Result<()> {
+    FlowExtras {
+        pool: choice.pool.clone(),
+        listen: choice.listen.clone(),
+    }
+    .check(flow, directory)
 }
 
 /// One request at a time per organisation, so the name check and the insert are one step.
@@ -242,7 +294,9 @@ pub async fn apply(
             name: choice.name,
         });
     }
-    let record = flows::insert(&transaction, Actor::Operator(by), tenant, &build(&choice)).await?;
+    let flow = build(&choice);
+    check_extras(&choice, &flow, &directory)?;
+    let record = flows::insert(&transaction, Actor::Operator(by), tenant, &flow).await?;
     let id = record.summary.id;
     match flows::publish_in(
         &transaction,
@@ -298,6 +352,7 @@ pub async fn amend(
         .await?
         .ok_or(Error::NotFound("default placed-call flow"))?;
     let flow = build(&choice);
+    check_extras(&choice, &flow, &directory)?;
     let row = transaction
         .query_one(
             "SELECT live_version, draft::text FROM flows WHERE id = $1::text::uuid",
@@ -378,6 +433,7 @@ pub async fn amend(
 mod tests {
     use std::sync::Arc;
 
+    use crate::flow_extras::FlowExtras;
     use siphon_pbx_flow::directory::StaticDirectory;
     use siphon_pbx_flow::executor::{Command, Outcome};
     use siphon_pbx_flow::sim::{AttachmentAnswer, BotAnswer, Scenario, Simulation, simulate};
@@ -397,17 +453,21 @@ mod tests {
 
     fn request(voice_bot: &str) -> PlacedFlowRequest {
         PlacedFlowRequest {
-            voice_bot: voice_bot.to_owned(),
+            voice_bot: Some(voice_bot.to_owned()),
             announcement: None,
             max_secs: None,
             name: None,
+            pool: None,
+            listen: None,
         }
     }
 
     fn choice(announcement: bool) -> DefaultPlacedFlow {
         DefaultPlacedFlow {
             name: FLOW_NAME.to_owned(),
-            voice_bot: VoiceBotId::from("operator"),
+            voice_bot: Some(VoiceBotId::from("operator")),
+            pool: None,
+            listen: None,
             announcement: announcement.then(|| PromptId::from(PROMPT)),
             max_secs: 900,
         }
@@ -637,10 +697,94 @@ mod tests {
         let read: PlacedFlowRequest =
             serde_json::from_str(r#"{"voice_bot":"operator"}"#).expect("minimal body");
         assert_eq!(read, request("operator"));
-        assert!(serde_json::from_str::<PlacedFlowRequest>("{}").is_err());
+        // A body with neither a bot nor a pool reads, and is refused by `resolve` naming `voice_bot`.
+        let empty: PlacedFlowRequest = serde_json::from_str("{}").expect("an empty body reads");
+        assert!(
+            matches!(empty.resolve(&organisation()), Err(Error::Invalid(message)) if message.starts_with("voice_bot"))
+        );
         assert!(
             serde_json::from_str::<PlacedFlowRequest>(r#"{"voice_bot":"operator","record":true}"#)
                 .is_err()
         );
+    }
+
+    const OTHER_BOT: &str = "1b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b";
+
+    fn pool() -> BotPool {
+        serde_json::from_value(serde_json::json!({
+            "rule": "percentage",
+            "members": [
+                { "bot": OWN_BOT, "weight": 3, "max_concurrent": 5 },
+                { "bot": OTHER_BOT, "weight": 1 }
+            ]
+        }))
+        .expect("a pool")
+    }
+
+    fn two_bots() -> StaticDirectory {
+        organisation().with_voice_bot(OTHER_BOT)
+    }
+
+    #[test]
+    fn a_pool_takes_the_place_of_the_bot_and_a_bot_beside_it_or_neither_is_refused() {
+        let pooled = PlacedFlowRequest {
+            voice_bot: None,
+            pool: Some(pool()),
+            ..request("operator")
+        };
+        let choice = pooled.resolve(&two_bots()).expect("a pool alone");
+        let flow = build(&choice);
+        let Block::VoiceBot(block) = &flow.nodes[flow.nodes.len() - 3].block else {
+            panic!("a voice block");
+        };
+        assert_eq!(block.bot, None);
+        assert_eq!(block.pool, Some(pool()));
+        assert!(validate(&flow, &two_bots()).is_publishable());
+        FlowExtras {
+            pool: choice.pool.clone(),
+            listen: None,
+        }
+        .check(&flow, &two_bots())
+        .expect("accepted");
+        // Both, and neither, are refused naming their field.
+        let both = PlacedFlowRequest {
+            pool: Some(pool()),
+            ..request("operator")
+        };
+        assert!(
+            matches!(both.resolve(&two_bots()), Err(Error::Invalid(message)) if message.starts_with("pool"))
+        );
+    }
+
+    #[test]
+    fn a_listener_is_the_first_block_after_the_entry_and_the_call_carries_on_through_both_its_ports()
+     {
+        let listening = PlacedFlowRequest {
+            listen: Some(
+                serde_json::from_value(serde_json::json!({ "bot": OWN_BOT })).expect("a listener"),
+            ),
+            ..request("operator")
+        };
+        let choice = listening.resolve(&organisation()).expect("resolved");
+        let flow = build(&choice);
+        assert!(validate(&flow, &organisation()).is_publishable());
+        let entry = NodeId::from(ENTRY);
+        let listener = flow
+            .next(&entry, &port::NEXT.into())
+            .expect("the entry leads on")
+            .clone();
+        assert!(matches!(
+            flow.nodes
+                .iter()
+                .find(|node| node.id == listener)
+                .map(|node| &node.block),
+            Some(Block::Listen(_))
+        ));
+        let after_next = flow.next(&listener, &port::NEXT.into());
+        assert_eq!(after_next.map(NodeId::as_str), Some(RECORD));
+        assert_eq!(flow.next(&listener, &port::FAILED.into()), after_next);
+        // Without the field the flow is what it always was.
+        let plain = request("operator").resolve(&organisation()).expect("plain");
+        assert_eq!(build(&plain).nodes.len(), flow.nodes.len() - 1);
     }
 }

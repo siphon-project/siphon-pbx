@@ -21,12 +21,13 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::default_outbound_flow::{self, DefaultOutboundFlow};
+use siphon_pbx_core::flow_extras::FlowExtras;
 use siphon_pbx_core::flows::{self, Amended, Amendment, Held};
 use siphon_pbx_core::new_organisation_flow::{self, FLOW_NAME};
 use siphon_pbx_core::numbers::{self, NumberEntry, OrganisationNumber};
 use siphon_pbx_core::{FlowId, OrganisationNumberId, TenantId, TrunkId, directory, is_uuid};
 use siphon_pbx_flow::ids::{OPERATOR_VOICE_BOT, VoiceBotId};
-use siphon_pbx_flow::model::NumberRange;
+use siphon_pbx_flow::model::{BotPool, Listen, NumberRange};
 
 use super::extensions::organisation;
 use crate::AppState;
@@ -426,6 +427,15 @@ pub struct ApplyDefaultFlow {
     /// own later does not move this flow's calls to it. Absent or `null`: the block names none.
     #[serde(default)]
     voice_bot: Option<String>,
+    /// Several bots that share the flow's voice blocks in place of one named bot ([`BotPool`], as the editor
+    /// stores it). Not together with `voice_bot`. The flow is then the operator's own and no longer the default
+    /// that bringing organisations up to date would write over.
+    #[serde(default)]
+    pool: Option<BotPool>,
+    /// A listener for the call's audio, put at the start of the flow ([`Listen`], as the editor stores it).
+    /// **Setting it is the organisation's consent to the call's audio leaving the machine** for its listener.
+    #[serde(default)]
+    listen: Option<Listen>,
 }
 
 /// Give an organisation the flow that hands every call to the deployment's voice bot, published and live: 201
@@ -434,7 +444,8 @@ pub struct ApplyDefaultFlow {
 /// 409 `flow_exists`, with the id, when the organisation has a flow of that name, so a retry recognises
 /// the flow it made; 409 `no_deployment_voice_bot` when the deployment has no bot; 409 when another flow holds
 /// every other number of the organisation; 409 `no_voice_block` when a default-flow template has no Voice bot
-/// block to name the bot in; 422 for a `voice_bot` that is not `operator` or `null`. It needs a bot, and not
+/// block to name the bot in (or a pool); 422 for a `voice_bot` that is not `operator` or `null`, and 422 naming `pool`
+/// or `listen` for one the flow validator refuses. It needs a bot, and not
 /// the setting that gives new organisations the flow: this is the operator asking for it.
 pub async fn operator_apply_default_flow(
     State(state): State<AppState>,
@@ -447,15 +458,24 @@ pub async fn operator_apply_default_flow(
     } else {
         serde_json::from_slice(&body).map_err(|error| {
             ApiError::invalid(format!(
-                "the body is optional, and is {{\"voice_bot\": \"operator\"}} or {{\"voice_bot\": null}}: {error}"
+                "the body is optional, and is {{\"voice_bot\": \"operator\"}} or {{\"voice_bot\": null}}, with an optional pool and listen: {error}"
             ))
         })?
     };
     let bot = bot_named(request.voice_bot.as_deref())?;
+    let extras = FlowExtras {
+        pool: request.pool,
+        listen: request.listen,
+    };
     let tenant = organisation(&state, &id).await?;
-    let flow =
-        new_organisation_flow::apply_to_existing(&state.database, &operator, &tenant, bot.as_ref())
-            .await?;
+    let flow = new_organisation_flow::apply_to_existing_with(
+        &state.database,
+        &operator,
+        &tenant,
+        bot.as_ref(),
+        &extras,
+    )
+    .await?;
     state.metrics.flow_published();
     tracing::info!(organisation = %tenant, operator = %operator.operator_id, %flow, voice_bot = ?bot, "the default flow was applied by the operator");
     Ok((
@@ -476,6 +496,13 @@ pub struct AmendDefaultFlow {
     /// `"operator"`, or `null` to go back to the organisation's own bot.
     #[serde(deserialize_with = "present")]
     voice_bot: Option<String>,
+    /// Several bots that share the flow's voice blocks, in place of the one bot: then `voice_bot` must be `null`.
+    #[serde(default)]
+    pool: Option<BotPool>,
+    /// Refused: amending changes the bot choice of a flow that exists, and puts no new block in it. Present
+    /// so that the refusal names the field.
+    #[serde(default)]
+    listen: Option<serde_json::Value>,
 }
 
 /// A field that may be `null` but may not be left out.
@@ -507,6 +534,16 @@ pub async fn operator_amend_default_flow(
     ApiJson(body): ApiJson<AmendDefaultFlow>,
 ) -> ApiResult<impl IntoResponse> {
     let bot = bot_named(body.voice_bot.as_deref())?;
+    if body.listen.is_some_and(|listen| !listen.is_null()) {
+        return Err(ApiError::invalid(
+            "listen: amending a default flow changes its bot choice and adds no block; send listen with POST /default-flow or /default-flow/replace",
+        ));
+    }
+    if body.pool.is_some() && bot.is_some() {
+        return Err(ApiError::invalid(
+            "pool: a flow names one bot or a pool of bots: send voice_bot null with a pool",
+        ));
+    }
     let tenant = organisation(&state, &id).await?;
     let flow = {
         let connection = state.database.get().await?;
@@ -527,7 +564,10 @@ pub async fn operator_amend_default_flow(
         Actor::Operator(&operator),
         &tenant,
         &flow,
-        &Amendment::SetVoiceBot(bot.clone()),
+        &match &body.pool {
+            Some(pool) => Amendment::SetVoicePool(pool.clone()),
+            None => Amendment::SetVoiceBot(bot.clone()),
+        },
         &seen,
     )
     .await?;
@@ -591,6 +631,13 @@ pub struct ReplaceDefaultFlow {
     /// Must be `true`: the replacement discards the flow's unpublished draft edits, so it is never done by a
     /// request that did not say so.
     pub confirm: bool,
+    /// Several bots that share the template's voice blocks in place of the one bot they name ([`BotPool`]).
+    #[serde(default)]
+    pub pool: Option<BotPool>,
+    /// A listener for the call's audio, put at the start of the flow ([`Listen`]). **Setting it is the
+    /// organisation's consent to the call's audio leaving the machine** for its listener.
+    #[serde(default)]
+    pub listen: Option<Listen>,
 }
 
 /// Replace the flow that answers the organisation's catch-all with the default-flow template, as a new
@@ -612,8 +659,17 @@ pub async fn operator_replace_default_flow(
             "replacing the default flow discards the flow's unpublished draft edits: send confirm: true to go ahead",
         ));
     }
-    let replaced =
-        new_organisation_flow::replace_with_template(&state.database, &operator, &tenant).await?;
+    let extras = FlowExtras {
+        pool: body.pool,
+        listen: body.listen,
+    };
+    let replaced = new_organisation_flow::replace_with_template_with(
+        &state.database,
+        &operator,
+        &tenant,
+        &extras,
+    )
+    .await?;
     state.metrics.flow_published();
     tracing::info!(organisation = %tenant, operator = %operator.operator_id, flow = %replaced.flow, created = replaced.created, "the default flow was replaced with the template by the operator");
     let status = if replaced.created {

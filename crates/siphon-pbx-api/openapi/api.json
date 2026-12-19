@@ -933,7 +933,7 @@
     "/operator/organisations/{id}/default-flow": {
       "post": {
         "summary": "Give the organisation the default voice bot flow",
-        "description": "Makes and publishes the flow named `Every call to the voice bot`. The body is optional: none, `{}` and `{\"voice_bot\": null}` make a flow whose voice block names no bot, which reaches the organisation's own bot as soon as it has one. `{\"voice_bot\": \"operator\"}` makes the voice block name the bot the deployment provides, so an organisation bot added later does not move this flow's calls. 409 `no_deployment_voice_bot` while the deployment has none; 422 for any other `voice_bot`.",
+        "description": "Makes and publishes the flow named `Every call to the voice bot`. The body is optional: none, `{}` and `{\"voice_bot\": null}` make a flow whose voice block names no bot, which reaches the organisation's own bot as soon as it has one. `{\"voice_bot\": \"operator\"}` makes the voice block name the bot the deployment provides, so an organisation bot added later does not move this flow's calls. 409 `no_deployment_voice_bot` while the deployment has none; 422 for any other `voice_bot`. Optionally `pool` (several bots in the voice blocks instead of one; not with `voice_bot`) and `listen` (a Listen step first in the flow; setting it is the organisation's consent to the call's audio leaving the machine for its listener); a flow made with either is the operator's own and no longer the plain default. 422 `invalid` for a wrong one, the message beginning with the field (`pool:` or `listen:`).",
         "tags": [
           "organisations"
         ],
@@ -1006,7 +1006,7 @@
       },
       "put": {
         "summary": "Change which bot the organisation's default flow hands calls to",
-        "description": "Publishes a new version of the live default flow with the bot of its voice block (and of any Prepare bot block) set to `operator`, or cleared with `null` for the organisation's own bot. Nothing else in the flow changes. 201 with the new version; 200 and no new version when the live version already says it. 404 when the organisation has no default flow; 409 `no_voice_block` when the flow has no voice block; 409 `draft_pending` when the flow has unpublished changes; 409 `no_deployment_voice_bot` when `operator` is asked for and the deployment has none. A flow changed this way is no longer reported as the unchanged default by the operator's update of default flows.",
+        "description": "Publishes a new version of the live default flow with the bot of its voice block (and of any Prepare bot block) set to `operator`, or cleared with `null` for the organisation's own bot. Nothing else in the flow changes. 201 with the new version; 200 and no new version when the live version already says it. 404 when the organisation has no default flow; 409 `no_voice_block` when the flow has no voice block; 409 `draft_pending` when the flow has unpublished changes; 409 `no_deployment_voice_bot` when `operator` is asked for and the deployment has none. A flow changed this way is no longer reported as the unchanged default by the operator's update of default flows. With `pool` (and `voice_bot: null`) the voice blocks name that pool of bots instead; a `listen` is refused here with 422 `listen:`, since an amendment adds no block.",
         "tags": [
           "organisations"
         ],
@@ -1094,7 +1094,7 @@
     "/operator/organisations/{id}/default-outbound-flow": {
       "post": {
         "summary": "Give the organisation a default outbound flow",
-        "description": "Makes, publishes and sets as the organisation's default outbound flow a flow named `Calls going out`: an outbound entry and one dial out over **every trunk of the organisation that carries calls out**, in name order, as they are when each call is placed. It names no trunk, so trunks can be added, replaced or deleted without touching it. A voice bot's transfer to a number and a bot's callback are placed through this flow, and an organisation without a default outbound flow refuses both (`no_outbound_flow`). The body chooses the form the number is sent in and the caller id, `{}` for E.164 and the trunk's own identity. With no outbound trunk yet the flow is still made; a call through it takes no route until a trunk is added. 409 `flow_exists`, carrying `flow_id`, when the organisation already has a default outbound flow, which it keeps, or a flow of that name: treat it as done.",
+        "description": "Makes, publishes and sets as the organisation's default outbound flow a flow named `Calls going out`: an outbound entry and one dial out over **every trunk of the organisation that carries calls out**, in name order, as they are when each call is placed. It names no trunk, so trunks can be added, replaced or deleted without touching it. A voice bot's transfer to a number and a bot's callback are placed through this flow, and an organisation without a default outbound flow refuses both (`no_outbound_flow`). The body chooses the form the number is sent in and the caller id, `{}` for E.164 and the trunk's own identity. With no outbound trunk yet the flow is still made; a call through it takes no route until a trunk is added. 409 `flow_exists`, carrying `flow_id`, when the organisation already has a default outbound flow, which it keeps, or a flow of that name: treat it as done. With `listen` a Listen step comes first, its `next` and `failed` ports both leading on to the dial out; setting it is the organisation's consent to the call's audio leaving the machine for its listener. `pool` is refused with 422 `pool:`: the flow has no voice bot block.",
         "tags": [
           "organisations"
         ],
@@ -1177,7 +1177,7 @@
     "/operator/organisations/{id}/default-placed-flow": {
       "post": {
         "summary": "Give the organisation the flow its placed calls run",
-        "description": "Makes and publishes an outbound flow: once the number answers, an optional announcement (`announcement`, a prompt of the organisation), then the recording, then a voice bot (`voice_bot`, `operator` or the id of one of the organisation's bots), with the conversation limited to `max_secs` (1 to 14400, 600 when absent). A call placed with `destination.flow` naming it runs these steps; a call placed with `destination.voice_bot` runs no flow and is not recorded. If the engine cannot record, the call is still handed to the bot. The flow is named `Calls we place` unless `name` says another, so an organisation can keep one per bot. 409 `flow_exists`, carrying `flow_id`, when the organisation has a flow of that name: treat it as done, or amend it with PUT. 409 `no_deployment_voice_bot` when `operator` is asked for and the deployment has none. 422 `invalid` for a wrong `voice_bot`, `announcement`, `max_secs` or `name`, the message beginning with the field.",
+        "description": "Makes and publishes an outbound flow: once the number answers, an optional announcement (`announcement`, a prompt of the organisation), then the recording, then a voice bot (`voice_bot`, `operator` or the id of one of the organisation's bots), with the conversation limited to `max_secs` (1 to 14400, 600 when absent). A call placed with `destination.flow` naming it runs these steps; a call placed with `destination.voice_bot` runs no flow and is not recorded. If the engine cannot record, the call is still handed to the bot. The flow is named `Calls we place` unless `name` says another, so an organisation can keep one per bot. 409 `flow_exists`, carrying `flow_id`, when the organisation has a flow of that name: treat it as done, or amend it with PUT. 409 `no_deployment_voice_bot` when `operator` is asked for and the deployment has none. 422 `invalid` for a wrong `voice_bot`, `announcement`, `max_secs`, `name`, `pool` or `listen`, the message beginning with the field. With `pool` in place of `voice_bot` the voice block names that pool of bots. With `listen` a Listen step comes first, its `next` and `failed` ports both leading on; setting it is the organisation's consent to the call's audio leaving the machine for its listener.",
         "tags": [
           "organisations"
         ],
@@ -5861,7 +5861,7 @@
     "/operator/organisations/{id}/default-flow/replace": {
       "post": {
         "summary": "Replace the organisation's default flow with the template",
-        "description": "The one way to bring an organisation whose default flow has no provenance (provisioned before it was kept, which 'bring organisations up to the current default' never touches) to the template. The target is the flow whose live version holds the organisation's catch-all. It is given the template as a NEW published version through the ordinary publish, so the previous version is still there and can be made live again; provenance `template/<sha256>` is recorded and the replacement is audited with the version it replaced. **The flow's draft is replaced as well, so unpublished edits in that draft are discarded** (the previous live version is kept). **The flow keeps its name and the numbers and blocks of numbers its live version claimed**: replacing what a flow does does not release what it claims. An organisation with no such flow gets one, made as 'apply the default flow' makes it (201). 422 without `confirm: true`; 409 `conflict` while no template is set; 409 `no_deployment_voice_bot` while there is no bot.",
+        "description": "The one way to bring an organisation whose default flow has no provenance (provisioned before it was kept, which 'bring organisations up to the current default' never touches) to the template. The target is the flow whose live version holds the organisation's catch-all. It is given the template as a NEW published version through the ordinary publish, so the previous version is still there and can be made live again; provenance `template/<sha256>` is recorded and the replacement is audited with the version it replaced. **The flow's draft is replaced as well, so unpublished edits in that draft are discarded** (the previous live version is kept). **The flow keeps its name and the numbers and blocks of numbers its live version claimed**: replacing what a flow does does not release what it claims. An organisation with no such flow gets one, made as 'apply the default flow' makes it (201). 422 without `confirm: true`; 409 `conflict` while no template is set; 409 `no_deployment_voice_bot` while there is no bot. Optionally `pool` and `listen`, as the apply route takes them (setting `listen` is the organisation's consent to the call's audio leaving the machine for its listener); a flow replaced with either records no provenance, so bringing organisations up to the default does not write the plain template over it.",
         "tags": [
           "organisations"
         ],
@@ -10250,6 +10250,14 @@
               "operator",
               null
             ]
+          },
+          "pool": {
+            "$ref": "#/components/schemas/BotPool",
+            "description": "Several bots that share the voice blocks' calls, in place of the one bot they name. Not together with `voice_bot`. Refused with 422 `invalid`, the message beginning `pool:`, when the flow validator refuses it."
+          },
+          "listen": {
+            "$ref": "#/components/schemas/Listen",
+            "description": "A listener for the call's audio, put as the first block after the entry: its `next` and `failed` ports both lead on to where the entry led, so the call carries on whether or not the copy starts. **Setting it is the organisation's consent to the call's audio leaving the machine** for its listener, as drawing the step in the console is. Refused with 422 `invalid`, the message beginning `listen:`, when the flow validator refuses it."
           }
         },
         "additionalProperties": false
@@ -10266,6 +10274,13 @@
               "operator",
               null
             ]
+          },
+          "pool": {
+            "$ref": "#/components/schemas/BotPool",
+            "description": "Several bots that share the voice blocks' calls in place of one: `voice_bot` must then be `null`. Refused with 422 `invalid`, the message beginning `pool:`, when the flow validator refuses it."
+          },
+          "listen": {
+            "description": "Not taken here: amending changes a flow's bot choice and adds no block. Any value but null is refused with 422 `invalid`, the message beginning `listen:`; send `listen` with POST or with replace."
           }
         },
         "required": [
@@ -13102,6 +13117,14 @@
           "confirm": {
             "type": "boolean",
             "description": "Must be true. The replacement discards the flow's unpublished draft edits."
+          },
+          "pool": {
+            "$ref": "#/components/schemas/BotPool",
+            "description": "Several bots that share the template's voice blocks in place of the one bot they name. 422 `invalid`, the message beginning `pool:`, when the flow validator refuses it."
+          },
+          "listen": {
+            "$ref": "#/components/schemas/Listen",
+            "description": "A listener for the call's audio, put as the first block after the entry, both its ports leading on. **Setting it is the organisation's consent to the call's audio leaving the machine** for its listener, as drawing the step in the console is. 422 `invalid`, the message beginning `listen:`, when the flow validator refuses it."
           }
         },
         "required": [
@@ -13109,12 +13132,101 @@
         ],
         "additionalProperties": false
       },
+      "BotPool": {
+        "type": "object",
+        "description": "Several bots that share a voice block's calls, as the flow editor stores it. Needs two to ten of the organisation's own bots, each once: the reserved `operator` bot cannot be pooled.",
+        "properties": {
+          "rule": {
+            "type": "string",
+            "enum": [
+              "percentage",
+              "load"
+            ],
+            "description": "`percentage`: the member furthest below its share (by `weight`) of the day's taken calls goes next. `load`: the member with the fewest calls active now."
+          },
+          "members": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "bot": {
+                  "type": "string",
+                  "description": "The id of one of the organisation's own bots."
+                },
+                "weight": {
+                  "type": "integer",
+                  "description": "1 to 1000. Relative weight under `percentage`; they need not add up to 100. 1 when absent. Ignored by `load`."
+                },
+                "max_concurrent": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "description": "1 to 10000. The most calls this bot may hold at once, across every flow of the organisation. A bot at its maximum is skipped. Absent or null: no limit."
+                }
+              },
+              "required": [
+                "bot"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "rule",
+          "members"
+        ],
+        "additionalProperties": false
+      },
+      "Listen": {
+        "type": "object",
+        "description": "The flow editor's Listen step: a live copy of the call's audio streamed to a WebSocket listener, one of the organisation's own voice bots. The call carries on whether or not the copy starts. A flow can hold one copy of a call's audio, so a listener and a transcript on one path are refused.",
+        "properties": {
+          "bot": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The id of the organisation's bot that listens. Absent or null: the organisation's bot while it has exactly one."
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "caller",
+              "callee",
+              "both"
+            ],
+            "description": "Whose audio is streamed. `both` when absent."
+          },
+          "channels": {
+            "type": "string",
+            "enum": [
+              "stereo",
+              "mono"
+            ],
+            "description": "`stereo` puts one party on each channel and needs `direction` `both`; `mono` mixes everything to one channel. `stereo` when absent."
+          },
+          "sample_rate": {
+            "type": "integer",
+            "description": "The wire rate in hertz, a multiple of 1000 from 8000 to 48000. 16000 when absent."
+          }
+        },
+        "additionalProperties": false
+      },
       "DefaultPlacedFlowRequest": {
         "type": "object",
         "properties": {
           "voice_bot": {
             "type": "string",
-            "description": "`operator` (the bot the deployment provides) or the id of one of the organisation's own bots."
+            "description": "`operator` (the bot the deployment provides) or the id of one of the organisation's own bots. Required unless `pool` is given, and then it must be absent."
+          },
+          "pool": {
+            "$ref": "#/components/schemas/BotPool",
+            "description": "Several bots that share the voice block's calls, in place of `voice_bot`. 422 `invalid`, the message beginning `pool:`, when the flow validator refuses it, or when `voice_bot` is also sent."
+          },
+          "listen": {
+            "$ref": "#/components/schemas/Listen",
+            "description": "A listener for the call's audio, put right after the outbound entry, its `next` and `failed` ports both leading on to the announcement or the recording. **Setting it is the organisation's consent to the call's audio leaving the machine** for its listener, as drawing the step in the console is. 422 `invalid`, the message beginning `listen:`, when the flow validator refuses it."
           },
           "announcement": {
             "type": [
@@ -13138,9 +13250,6 @@
             "description": "The flow's name, at most 80 characters, which is also what tells an organisation's flows of this kind apart. `Calls we place` when absent."
           }
         },
-        "required": [
-          "voice_bot"
-        ],
         "additionalProperties": false
       },
       "DefaultPlacedFlowAmended": {
@@ -13307,6 +13416,14 @@
                 "additionalProperties": false
               }
             ]
+          },
+          "pool": {
+            "$ref": "#/components/schemas/BotPool",
+            "description": "Refused: this flow has no voice bot block to put a pool in. 422 `invalid`, the message beginning `pool:`."
+          },
+          "listen": {
+            "$ref": "#/components/schemas/Listen",
+            "description": "A listener for the call's audio, put right after the outbound entry, its `next` and `failed` ports both leading on to the dial out. **Setting it is the organisation's consent to the call's audio leaving the machine** for its listener, as drawing the step in the console is. 422 `invalid`, the message beginning `listen:`, when the flow validator refuses it."
           }
         },
         "additionalProperties": false

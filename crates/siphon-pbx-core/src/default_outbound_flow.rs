@@ -16,13 +16,16 @@
 
 use serde::Deserialize;
 use siphon_pbx_flow::ids::NodeId;
-use siphon_pbx_flow::model::{Block, CallerId, DialOut, Edge, Flow, Node, Position, port};
+use siphon_pbx_flow::model::{
+    Block, BotPool, CallerId, DialOut, Edge, Flow, Listen, Node, Position, port,
+};
 use siphon_pbx_flow::numbers::NumberForm;
 use tokio_postgres::GenericClient;
 
 use crate::audit::Actor;
 use crate::db::Database;
 use crate::error::{Error, Result};
+use crate::flow_extras::{FlowExtras, prepend_listen};
 use crate::flows::{self, PublishOutcome};
 use crate::operators::SessionOperator;
 use crate::{FlowId, TenantId, directory, organisation, tenants};
@@ -42,6 +45,14 @@ pub struct DefaultOutboundFlow {
     pub number: NumberForm,
     #[serde(default = "trunk_identity")]
     pub caller_id: CallerId,
+    /// A pool of bots. The flow has no bot block to put one in, so a request that sets it is refused naming
+    /// the field ([`apply`]) rather than ignored.
+    #[serde(default)]
+    pub pool: Option<BotPool>,
+    /// A listener for the call's audio, started before the dial out. Setting it is the organisation's consent to
+    /// the call's audio leaving the machine for its listener. The call carries on whether or not the copy starts.
+    #[serde(default)]
+    pub listen: Option<Listen>,
 }
 
 impl Default for DefaultOutboundFlow {
@@ -49,6 +60,8 @@ impl Default for DefaultOutboundFlow {
         Self {
             number: e164(),
             caller_id: trunk_identity(),
+            pool: None,
+            listen: None,
         }
     }
 }
@@ -63,8 +76,11 @@ fn trunk_identity() -> CallerId {
 
 /// The flow: an outbound entry cabled to one dial out over every outbound trunk. Its failure ports are
 /// left open, so the caller is told what the far end said.
+///
+/// With a `listen` the Listen step is the first block after the entry, and its `next` and `failed` ports both
+/// lead on to the dial out ([`prepend_listen`]).
 pub fn build(choice: &DefaultOutboundFlow) -> Flow {
-    Flow {
+    let mut flow = Flow {
         name: FLOW_NAME.to_owned(),
         nodes: vec![
             Node {
@@ -92,7 +108,14 @@ pub fn build(choice: &DefaultOutboundFlow) -> Flow {
             port: port::NEXT.into(),
             to: NodeId::from("dial-out"),
         }],
+    };
+    if let Some(listen) = &choice.listen
+        && !prepend_listen(&mut flow, listen)
+    {
+        // Cannot happen: the entry above is cabled to the dial out. Said, not swallowed, if it ever does.
+        tracing::error!("the default outbound flow's entry has no cable, so no listener was added");
     }
+    flow
 }
 
 /// Give the organisation the default outbound flow, publish it and make it the organisation's default
@@ -114,7 +137,19 @@ pub async fn apply(
     choice: &DefaultOutboundFlow,
 ) -> Result<FlowId> {
     tenants::get(database, tenant).await?;
+    if choice.pool.is_some() {
+        return Err(Error::Invalid(
+            "pool: the outbound flow has no voice bot block to put a pool in; pools belong to the default flow and the placed-call flow"
+                .to_owned(),
+        ));
+    }
     let directory = directory::load(database, tenant, jiff::Timestamp::now()).await?;
+    let flow = build(choice);
+    FlowExtras {
+        pool: None,
+        listen: choice.listen.clone(),
+    }
+    .check(&flow, &directory)?;
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
     lock_organisation(&transaction, tenant).await?;
@@ -127,7 +162,7 @@ pub async fn apply(
             name: FLOW_NAME.to_owned(),
         });
     }
-    let record = flows::insert(&transaction, Actor::Operator(by), tenant, &build(choice)).await?;
+    let record = flows::insert(&transaction, Actor::Operator(by), tenant, &flow).await?;
     let id = record.summary.id;
     match flows::publish_in(
         &transaction,
@@ -241,5 +276,38 @@ mod tests {
         assert_eq!(read.number, NumberForm::NationalDialling);
         assert_eq!(read.caller_id, CallerId::Trunk);
         assert!(serde_json::from_str::<DefaultOutboundFlow>(r#"{"trunks":["x"]}"#).is_err());
+    }
+
+    #[test]
+    fn a_listener_starts_the_flow_and_the_call_carries_on_to_the_dial_out_through_both_its_ports() {
+        let listening: DefaultOutboundFlow = serde_json::from_str(
+            r#"{"listen":{"bot":"0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b","direction":"caller","channels":"mono"}}"#,
+        )
+        .expect("a listener");
+        let flow = build(&listening);
+        let directory =
+            StaticDirectory::new().with_voice_bot("0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b");
+        assert!(validate(&flow, &directory).is_publishable());
+        let entry = NodeId::from("outbound");
+        let listener = flow
+            .next(&entry, &port::NEXT.into())
+            .expect("the entry leads on")
+            .clone();
+        assert!(matches!(
+            flow.nodes
+                .iter()
+                .find(|node| node.id == listener)
+                .map(|node| &node.block),
+            Some(Block::Listen(_))
+        ));
+        for from_port in [port::NEXT, port::FAILED] {
+            assert_eq!(
+                flow.next(&listener, &from_port.into()).map(NodeId::as_str),
+                Some("dial-out")
+            );
+        }
+        // Without it, the two blocks and the one cable it always had.
+        let plain = build(&DefaultOutboundFlow::default());
+        assert_eq!((plain.nodes.len(), plain.edges.len()), (2, 1));
     }
 }

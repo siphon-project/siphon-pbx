@@ -3894,7 +3894,9 @@ async fn a_call_placed_onto_the_default_placed_flow_announces_records_and_briefs
     let flow = siphon_pbx_core::default_placed_flow::build(
         &siphon_pbx_core::default_placed_flow::DefaultPlacedFlow {
             name: "Calls we place".to_owned(),
-            voice_bot: siphon_pbx_flow::ids::VoiceBotId::from(BOT),
+            voice_bot: Some(siphon_pbx_flow::ids::VoiceBotId::from(BOT)),
+            pool: None,
+            listen: None,
             announcement: Some(siphon_pbx_flow::ids::PromptId::from("calls-are-recorded")),
             max_secs: 60,
         },

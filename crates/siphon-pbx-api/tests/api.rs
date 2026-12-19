@@ -55947,3 +55947,463 @@ async fn an_operator_issues_lists_and_revokes_device_credentials_with_the_right_
     );
     test.finish().await.expect("cleanup");
 }
+
+// ---- A pool of bots and a listener, on the operator's fixed-shape flows ----
+
+/// A version of a flow of the organisation, as its own console reads it.
+async fn version_of(office: &mut App, flow: &str, version: i32) -> Value {
+    let read = office
+        .get(&format!("/api/v1/flows/{flow}/versions/{version}"))
+        .await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    read.body
+}
+
+/// What `operator_token` and the organisation's two bots give the pool tests.
+struct PoolBench {
+    flows_writer: String,
+    first: String,
+    second: String,
+}
+
+async fn a_pool_bench(operator: &mut App, office: &mut App) -> PoolBench {
+    provide_a_voice_bot(operator).await;
+    let mut ids = Vec::new();
+    for (name, secret) in [
+        ("First assistant", "the-first-bots-secret"),
+        ("Second assistant", "the-second-bots-secret"),
+    ] {
+        let created = office
+            .json(
+                "POST",
+                "/api/v1/voice-bots",
+                json!({ "name": name, "endpoint": "ws://127.0.0.1:9001/stream", "secret": secret }),
+            )
+            .await;
+        assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+        ids.push(created.body["id"].as_str().expect("id").to_owned());
+    }
+    let (flows_writer, _) = operator_token(operator, "Flow writer", &["flows:write"]).await;
+    let second = ids.remove(1);
+    let first = ids.remove(0);
+    PoolBench {
+        flows_writer,
+        first,
+        second,
+    }
+}
+
+fn a_pool(first: &str, second: &str) -> Value {
+    json!({ "rule": "percentage", "members": [
+        { "bot": first, "weight": 3, "max_concurrent": 5 },
+        { "bot": second, "weight": 1 }
+    ] })
+}
+
+/// The refusal's message, which has to begin with the request field it is about.
+fn refused_naming(reply: &Reply, field: &str) {
+    assert_eq!(
+        reply.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        reply.body
+    );
+    assert_eq!(error_code(reply), "invalid", "{}", reply.body);
+    let message = reply.body["error"]["message"].as_str().expect("message");
+    assert!(message.starts_with(&format!("{field}: ")), "{message}");
+}
+
+#[tokio::test]
+async fn the_default_flow_takes_a_pool_and_a_listener_and_refuses_each_wrong_one_naming_its_field()
+{
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let bench = a_pool_bench(&mut operator, &mut office).await;
+    let path = default_flow_path(&id);
+    let pool = a_pool(&bench.first, &bench.second);
+    let listen = json!({ "bot": bench.first, "direction": "both", "channels": "stereo", "sample_rate": 16000 });
+    let unknown = "3b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b";
+
+    let mut refusals = Vec::new();
+    refusals.push(("pool", json!({ "pool": a_pool(&bench.first, unknown) })));
+    let mut heavy = pool.clone();
+    heavy["members"][1]["weight"] = json!(0);
+    refusals.push(("pool", json!({ "pool": heavy })));
+    refusals.push(("pool", json!({ "pool": a_pool(&bench.first, "operator") })));
+    refusals.push((
+        "pool",
+        json!({ "voice_bot": "operator", "pool": pool.clone() }),
+    ));
+    refusals.push((
+        "listen",
+        json!({ "listen": { "bot": bench.first, "direction": "caller", "channels": "stereo" } }),
+    ));
+    refusals.push(("listen", json!({ "listen": { "bot": unknown } })));
+    for (field, body) in refusals {
+        let refused = operator
+            .as_a_program("POST", &path, &bench.flows_writer, Some(body.clone()))
+            .await;
+        assert!(
+            refused.status == StatusCode::UNPROCESSABLE_ENTITY,
+            "{body}: {}",
+            refused.body
+        );
+        refused_naming(&refused, field);
+    }
+    assert_eq!(office.get("/api/v1/flows").await.body, json!([]));
+
+    // The control: the same route with a valid pool and a valid listener makes the flow.
+    let made = operator
+        .as_a_program(
+            "POST",
+            &path,
+            &bench.flows_writer,
+            Some(json!({ "pool": pool, "listen": listen })),
+        )
+        .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+    let flow = made.body["flow_id"].as_str().expect("id").to_owned();
+    let document = version_of(&mut office, &flow, 1).await;
+    let nodes = document["nodes"].as_array().expect("nodes");
+    let voice = nodes
+        .iter()
+        .find(|node| node["block"]["type"] == "voice_bot")
+        .expect("voice block");
+    assert_eq!(voice["block"]["pool"], pool, "{voice}");
+    assert!(voice["block"]["bot"].is_null(), "{voice}");
+    let listener = nodes
+        .iter()
+        .find(|node| node["block"]["type"] == "listen")
+        .expect("a listen block");
+    assert_eq!(listener["block"]["bot"], bench.first.as_str());
+    assert_eq!(listener["block"]["sample_rate"], 16000);
+    // The entry leads to the listener, and both of its ports lead on to what the entry led to before.
+    let edges = document["edges"].as_array().expect("edges");
+    let from = |node: &str, port: &str| {
+        edges
+            .iter()
+            .find(|edge| edge["from"] == node && edge["port"] == port)
+            .map(|edge| edge["to"].clone())
+    };
+    let entry = nodes
+        .iter()
+        .find(|node| node["block"]["type"] == "inbound")
+        .expect("the entry")["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    assert_eq!(from(&entry, "next"), Some(listener["id"].clone()));
+    let listener_id = listener["id"].as_str().expect("id");
+    let after = from(listener_id, "next");
+    assert!(after.is_some());
+    assert_eq!(from(listener_id, "failed"), after);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_default_flow_without_a_pool_or_a_listener_is_what_it_was() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let bench = a_pool_bench(&mut operator, &mut office).await;
+    let made = operator
+        .as_a_program(
+            "POST",
+            &default_flow_path(&id),
+            &bench.flows_writer,
+            Some(json!({ "voice_bot": "operator" })),
+        )
+        .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+    let flow = made.body["flow_id"].as_str().expect("id").to_owned();
+    let document = version_of(&mut office, &flow, 1).await;
+    let nodes = document["nodes"].as_array().expect("nodes");
+    assert!(
+        nodes.iter().all(|node| node["block"]["type"] != "listen"),
+        "{document}"
+    );
+    let voice = nodes
+        .iter()
+        .find(|node| node["block"]["type"] == "voice_bot")
+        .expect("voice block");
+    assert_eq!(voice["block"]["bot"], "operator");
+    assert!(voice["block"].get("pool").is_none(), "{voice}");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn amending_the_default_flow_sets_a_pool_and_refuses_a_listener_and_a_bot_beside_a_pool() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let bench = a_pool_bench(&mut operator, &mut office).await;
+    let path = default_flow_path(&id);
+    let made = operator
+        .as_a_program(
+            "POST",
+            &path,
+            &bench.flows_writer,
+            Some(json!({ "voice_bot": "operator" })),
+        )
+        .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+    let flow = made.body["flow_id"].as_str().expect("id").to_owned();
+    let pool = a_pool(&bench.first, &bench.second);
+
+    for (field, body) in [
+        (
+            "pool",
+            json!({ "voice_bot": "operator", "pool": pool.clone() }),
+        ),
+        (
+            "pool",
+            json!({ "voice_bot": null, "pool": a_pool(&bench.first, "operator") }),
+        ),
+        (
+            "listen",
+            json!({ "voice_bot": null, "listen": { "bot": bench.first } }),
+        ),
+    ] {
+        let refused = operator
+            .as_a_program("PUT", &path, &bench.flows_writer, Some(body.clone()))
+            .await;
+        refused_naming(&refused, field);
+    }
+    assert_eq!(version_count(&mut office, &flow).await, 1);
+
+    // The control: a pool and no single bot is a new version carrying it, and the same again writes nothing.
+    let body = json!({ "voice_bot": null, "pool": pool });
+    let amended = operator
+        .as_a_program("PUT", &path, &bench.flows_writer, Some(body.clone()))
+        .await;
+    assert_eq!(amended.status, StatusCode::CREATED, "{}", amended.body);
+    let voice = block_of(&mut office, &flow, 2, "voice_bot")
+        .await
+        .expect("voice");
+    assert_eq!(voice["pool"], pool);
+    assert!(voice["bot"].is_null(), "{voice}");
+    let again = operator
+        .as_a_program("PUT", &path, &bench.flows_writer, Some(body))
+        .await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    assert_eq!(version_count(&mut office, &flow).await, 2);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_default_outbound_flow_takes_a_listener_refuses_a_pool_and_each_wrong_listener() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let bench = a_pool_bench(&mut operator, &mut office).await;
+    let path = default_outbound_flow_path(&id);
+    for (field, body) in [
+        (
+            "pool",
+            json!({ "pool": a_pool(&bench.first, &bench.second) }),
+        ),
+        (
+            "listen",
+            json!({ "listen": { "bot": bench.first, "direction": "callee", "channels": "stereo" } }),
+        ),
+        (
+            "listen",
+            json!({ "listen": { "bot": "3b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b" } }),
+        ),
+        (
+            "listen",
+            json!({ "listen": { "bot": bench.first, "sample_rate": 44100 } }),
+        ),
+    ] {
+        let refused = operator
+            .as_a_program("POST", &path, &bench.flows_writer, Some(body))
+            .await;
+        refused_naming(&refused, field);
+    }
+    assert_eq!(office.get("/api/v1/flows").await.body, json!([]));
+    // The control: a valid listener makes the flow, which starts with it.
+    let made = operator
+        .as_a_program(
+            "POST",
+            &path,
+            &bench.flows_writer,
+            Some(json!({ "listen": { "bot": bench.first, "direction": "caller", "channels": "mono" } })),
+        )
+        .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+    let flow = made.body["flow_id"].as_str().expect("id").to_owned();
+    let document = version_of(&mut office, &flow, 1).await;
+    let types: Vec<&str> = document["nodes"]
+        .as_array()
+        .expect("nodes")
+        .iter()
+        .filter_map(|node| node["block"]["type"].as_str())
+        .collect();
+    assert_eq!(types, ["outbound", "dial_out", "listen"], "{document}");
+    let edges = document["edges"].as_array().expect("edges");
+    let listener_leads_on = |port: &str| {
+        edges.iter().any(|edge| {
+            edge["from"] == "listen" && edge["port"] == port && edge["to"] == "dial-out"
+        })
+    };
+    assert!(
+        listener_leads_on("next") && listener_leads_on("failed"),
+        "{edges:?}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_default_placed_flow_takes_a_pool_in_place_of_a_bot_and_a_listener() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let bench = a_pool_bench(&mut operator, &mut office).await;
+    let path = default_placed_flow_path(&id);
+    let pool = a_pool(&bench.first, &bench.second);
+    for (field, body) in [
+        (
+            "pool",
+            json!({ "voice_bot": "operator", "pool": pool.clone() }),
+        ),
+        ("pool", json!({ "pool": a_pool(&bench.first, "operator") })),
+        (
+            "listen",
+            json!({ "voice_bot": "operator", "listen": { "bot": bench.first, "direction": "caller", "channels": "stereo" } }),
+        ),
+        ("voice_bot", json!({})),
+    ] {
+        let refused = operator
+            .as_a_program("POST", &path, &bench.flows_writer, Some(body))
+            .await;
+        refused_naming(&refused, field);
+    }
+    assert_eq!(office.get("/api/v1/flows").await.body, json!([]));
+    // The control: a pool alone, with a listener, is made.
+    let body = json!({ "pool": pool, "listen": { "bot": bench.second } });
+    let made = operator
+        .as_a_program("POST", &path, &bench.flows_writer, Some(body.clone()))
+        .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+    let flow = made.body["flow_id"].as_str().expect("id").to_owned();
+    let voice = block_of(&mut office, &flow, 1, "voice_bot")
+        .await
+        .expect("voice");
+    assert_eq!(voice["pool"], pool);
+    assert!(voice["bot"].is_null(), "{voice}");
+    let listener = block_of(&mut office, &flow, 1, "listen")
+        .await
+        .expect("listener");
+    assert_eq!(listener["bot"], bench.second.as_str());
+    // Amending with the same body writes nothing.
+    let again = operator
+        .as_a_program("PUT", &path, &bench.flows_writer, Some(body))
+        .await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn replacing_the_default_flow_takes_a_listener_and_refuses_a_wrong_listener_and_a_wrong_pool()
+{
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    provide_a_voice_bot(&mut operator).await;
+    let (voice_writer, _) = operator_token(&mut operator, "Bot writer", &["voice-bot:write"]).await;
+    let (first_writer, _) = operator_token(&mut operator, "First writer", &["flows:write"]).await;
+    // The template is the default flow as it is made while the organisation has no bot of its own.
+    let made = operator
+        .as_a_program(
+            "POST",
+            &default_flow_path(&id),
+            &first_writer,
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+    let flow = made.body["flow_id"].as_str().expect("id").to_owned();
+    let current = office.get(&format!("/api/v1/flows/{flow}")).await;
+    let mut draft = current.body["draft"].clone();
+    for node in draft["nodes"].as_array_mut().expect("nodes") {
+        if node["block"]["type"] == "voice_bot" {
+            node["block"]["instructions"] = json!("You answer the telephone for {organisation}.");
+        }
+    }
+    let saved = office
+        .json(
+            "PUT",
+            &format!("/api/v1/flows/{flow}/draft"),
+            json!({ "revision": current.body["revision"], "flow": draft }),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    let published = office
+        .json(
+            "POST",
+            &format!("/api/v1/flows/{flow}/publish"),
+            json!({ "revision": saved.body["revision"] }),
+        )
+        .await;
+    assert_eq!(published.status, StatusCode::OK, "{}", published.body);
+    let template = operator
+        .as_a_program(
+            "PUT",
+            "/api/v1/operator/voice-bot/default-flow-template",
+            &voice_writer,
+            Some(json!({ "organisation_id": id, "flow_id": flow })),
+        )
+        .await;
+    assert!(template.status.is_success(), "{}", template.body);
+    let replace = format!("/api/v1/operator/organisations/{id}/default-flow/replace");
+    let unknown = "3b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b";
+    for (field, body) in [
+        (
+            "listen",
+            json!({ "confirm": true, "listen": { "direction": "callee", "channels": "stereo" } }),
+        ),
+        (
+            "pool",
+            json!({ "confirm": true, "pool": a_pool(unknown, "3c6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b") }),
+        ),
+    ] {
+        let refused = operator
+            .as_a_program("POST", &replace, &first_writer, Some(body))
+            .await;
+        refused_naming(&refused, field);
+    }
+    assert_eq!(version_count(&mut office, &flow).await, 2);
+    // The control: a valid listener replaces the flow with the template carrying it, ahead of everything else.
+    let replaced = operator
+        .as_a_program(
+            "POST",
+            &replace,
+            &first_writer,
+            Some(json!({ "confirm": true, "listen": {} })),
+        )
+        .await;
+    assert_eq!(replaced.status, StatusCode::OK, "{}", replaced.body);
+    let document = version_of(&mut office, &flow, 3).await;
+    let nodes = document["nodes"].as_array().expect("nodes");
+    assert!(nodes.iter().any(|node| node["block"]["type"] == "listen"));
+    // With neither field the replacement is the template as it was.
+    let plain = operator
+        .as_a_program(
+            "POST",
+            &replace,
+            &first_writer,
+            Some(json!({ "confirm": true })),
+        )
+        .await;
+    assert_eq!(plain.status, StatusCode::OK, "{}", plain.body);
+    let document = version_of(&mut office, &flow, 4).await;
+    assert!(
+        document["nodes"]
+            .as_array()
+            .expect("nodes")
+            .iter()
+            .all(|node| node["block"]["type"] != "listen")
+    );
+    test.finish().await.expect("cleanup");
+}

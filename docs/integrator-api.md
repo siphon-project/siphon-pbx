@@ -1167,7 +1167,8 @@ flow's: the record step plays nothing itself, and if the engine cannot record, t
 
 | Field | Default | |
 | --- | --- | --- |
-| `voice_bot` | required | `operator` (the bot the deployment provides) or the id of one of the organisation's own bots. |
+| `voice_bot` | required, unless `pool` | `operator` (the bot the deployment provides) or the id of one of the organisation's own bots. Not together with `pool`. |
+| `pool`, `listen` | none | See [A pool of bots and a listener](#a-pool-of-bots-and-a-listener-on-the-flows-these-routes-make). |
 | `announcement` | none | The id of one of the organisation's prompts (upload one with `prompts:write`), played before the recording starts. |
 | `max_secs` | `600` | The longest the conversation may last, 1 to 14400. |
 | `name` | `Calls we place` | The flow's name, at most 80 characters. **An organisation keeps one flow per name**, so a second one, for another bot, is made by giving another `name`. |
@@ -1184,8 +1185,8 @@ flow's: the record step plays nothing itself, and if the engine cannot record, t
 - 409 `no_deployment_voice_bot`: `operator` was asked for and the deployment has no voice bot.
 - 422 `invalid`: the message begins with the field that is wrong: `voice_bot` (not `operator` and not a bot of the
   organisation), `announcement` (not a prompt of the organisation), `max_secs` (outside 1 to 14400) or `name`
-  (empty, or over 80 characters). A body naming a field the route does not take, or no `voice_bot`, is 422
-  `bad_request`.
+  (empty, or over 80 characters). A body naming a field the route does not take is 422
+  `bad_request`; one with neither `voice_bot` nor `pool` is 422 `invalid` naming `voice_bot`.
 
 `PUT` on the same path **sets the flow of that name to the body** (the same fields, `voice_bot` required and the
 other settings back at their defaults when left out), as a new published version: **201** `{ "flow_id", "flow_name",
@@ -1206,6 +1207,59 @@ To place a call onto it, send the flow's id as the destination, with your own la
 to [`POST /operator/organisations/{organisation}/calls`](#post-operatororganisationsorganisationcalls). The bot
 is the flow's, so `instructions` and `max_secs` are not sent beside a `flow`; the `external_ref` reaches the bot in
 its brief.
+
+### A pool of bots and a listener on the flows these routes make
+
+These routes write flows of a fixed shape and cannot edit their blocks, so two optional fields put the two blocks
+the shape lacks into the flow they make. Both are the flow editor's own settings, with the editor's names, and
+both are checked by the flow validator: there is no separate rule set for the API. Without either field the flow
+is exactly what it was.
+
+`pool` is **several bots that share the voice block's calls**, in place of the one bot it names:
+
+```json
+{ "pool": { "rule": "percentage", "members": [
+  { "bot": "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b", "weight": 3, "max_concurrent": 5 },
+  { "bot": "1b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b", "weight": 1 } ] } }
+```
+
+`rule` is `percentage` (each member gets its `weight`'s share of the day's calls) or `load` (the member with the
+fewest calls active now). A pool has two to ten of the organisation's own bots, each once; a `weight` is 1 to
+1000 (1 when absent); `max_concurrent`, when given, is 1 to 10000 and counts calls across every flow of the
+organisation. The reserved `operator` bot cannot be in a pool. It goes in every Voice bot block of the flow, and in
+every Prepare bot block. A block names one bot or a pool, so `pool` is not sent with `voice_bot` (422 `pool:`).
+
+`listen` is **a Listen step at the start of the flow**, streaming a live copy of the call's audio to one of the
+organisation's own bots acting as a listener:
+
+```json
+{ "listen": { "bot": "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b", "direction": "both", "channels": "stereo", "sample_rate": 16000 } }
+```
+
+`bot` is the listener (absent: the organisation's bot while it has exactly one), `direction` is `caller`, `callee`
+or `both` (the default), `channels` is `stereo` (the default, one party on each channel, which needs `direction`
+`both`) or `mono`, and `sample_rate` is a multiple of 1000 from 8000 to 48000 (16000 when absent). The entry block
+leads to the step, and the step's `next` and `failed` ports both lead on to where the entry led, so the call
+carries on whether or not the copy started. A flow can hold one copy of a call's audio, so a listener and a
+transcript on one path are refused.
+
+**Setting `listen` is the organisation's consent to the call's audio leaving the machine** for its listener, exactly
+as drawing the step in the console is: the step is the only switch there is, and the operator who sets it on the
+organisation's behalf is deciding for the parties who are not asked. Send it only where the organisation has agreed.
+
+| Route | `pool` | `listen` |
+| --- | --- | --- |
+| `POST .../default-flow` | the voice blocks of the flow made | first block after the entry |
+| `PUT .../default-flow` | the voice blocks of the live flow (with `voice_bot: null`) | refused: an amendment adds no block |
+| `POST .../default-flow/replace` | the voice blocks of the template's flow | first block after the entry |
+| `POST .../default-outbound-flow` | refused: the flow has no voice bot block | first block after the entry |
+| `POST` and `PUT .../default-placed-flow` | the voice block, instead of `voice_bot` | first block after the entry |
+
+A flow made with either field is the operator's own and not the plain default, so the operator's update of default
+flows leaves it alone and does not write the plain default over it. A refusal is 422 `invalid` with the message
+beginning with the field, `pool:` or `listen:`, and nothing is written; the validator's own words follow, for
+instance a bot the organisation does not have, a weight of 0, `stereo` with one direction, or a listener beside a
+transcript.
 
 ### Effects of a write
 

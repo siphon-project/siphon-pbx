@@ -45,6 +45,7 @@ use crate::audit::Actor;
 use crate::db::Database;
 use crate::default_flow_template::{self, DefaultFlowTemplate};
 use crate::error::{Error, Result};
+use crate::flow_extras::FlowExtras;
 use crate::flows::{self, PublishOutcome};
 use crate::operators::SessionOperator;
 use crate::{
@@ -490,6 +491,26 @@ pub async fn apply_to_existing(
     tenant: &TenantId,
     bot: Option<&VoiceBotId>,
 ) -> Result<FlowId> {
+    apply_to_existing_with(database, by, tenant, bot, &FlowExtras::default()).await
+}
+
+/// [`apply_to_existing`] with a pool of bots in place of the voice block's one bot and a listener at the start
+/// of the flow, as the operator's request may ask ([`FlowExtras`]). Either makes the flow the operator's own
+/// and not the default, so no provenance is recorded for it, as for a flow that names a bot. Refused, naming the
+/// field: a `pool` beside a `bot`, and whatever the validator finds wrong with the pool or the listener.
+pub async fn apply_to_existing_with(
+    database: &Database,
+    by: &SessionOperator,
+    tenant: &TenantId,
+    bot: Option<&VoiceBotId>,
+    extras: &FlowExtras,
+) -> Result<FlowId> {
+    if bot.is_some() && extras.pool.is_some() {
+        return Err(Error::Invalid(
+            "pool: a flow names one bot or a pool of bots: send voice_bot or pool, not both"
+                .to_owned(),
+        ));
+    }
     let organisation = tenants::get(database, tenant).await?;
     let directory = directory::load(database, tenant, jiff::Timestamp::now()).await?;
     let mut connection = database.get().await?;
@@ -526,8 +547,11 @@ pub async fn apply_to_existing(
             flows::set_voice_bot(&mut flow, Some(bot))?;
             None
         }
-        None => Some(version.as_str()),
+        None if extras.is_empty() => Some(version.as_str()),
+        None => None,
     };
+    extras.apply(&mut flow)?;
+    extras.check(&flow, &directory)?;
     match insert_and_publish(&transaction, by, tenant, &flow, recorded, &directory).await? {
         Ok(id) => {
             transaction.commit().await?;
@@ -955,6 +979,19 @@ pub async fn replace_with_template(
     by: &SessionOperator,
     tenant: &TenantId,
 ) -> Result<Replaced> {
+    replace_with_template_with(database, by, tenant, &FlowExtras::default()).await
+}
+
+/// [`replace_with_template`] with a pool of bots and a listener put in the template's flow, as the operator's
+/// request may ask ([`FlowExtras`]). Such a flow is the operator's own and no longer the template, so no
+/// provenance is recorded against it: bringing organisations up to the default would otherwise write the plain
+/// template over the pool and the listener.
+pub async fn replace_with_template_with(
+    database: &Database,
+    by: &SessionOperator,
+    tenant: &TenantId,
+    extras: &FlowExtras,
+) -> Result<Replaced> {
     let organisation = tenants::get(database, tenant).await?;
     let directory = directory::load(database, tenant, jiff::Timestamp::now()).await?;
     if directory.deployment_voice_bot().is_none() {
@@ -971,7 +1008,7 @@ pub async fn replace_with_template(
                     .to_owned(),
             )
         })?;
-    let (flow, version, directory) = make_flow(
+    let (mut flow, version, directory) = make_flow(
         &transaction,
         by,
         tenant,
@@ -981,6 +1018,9 @@ pub async fn replace_with_template(
         directory,
     )
     .await?;
+    extras.apply(&mut flow)?;
+    extras.check(&flow, &directory)?;
+    let recorded = extras.is_empty().then_some(version.as_str());
     let target = transaction
         .query_opt(
             "SELECT flows.id::text, flows.name, flows.live_version, flow_versions.document::text
@@ -1028,7 +1068,6 @@ pub async fn replace_with_template(
             what: "flow version",
             reason: error.to_string(),
         })?;
-    let mut flow = flow;
     flow.name = name.clone();
     // What the flow claims by number stays claimed.
     let claimed = live.entries().find_map(|node| match &node.block {
@@ -1057,7 +1096,9 @@ pub async fn replace_with_template(
         PublishOutcome::Published {
             version: published, ..
         } => {
-            record_provenance(&transaction, tenant, &id, &version).await?;
+            if recorded.is_some() {
+                record_provenance(&transaction, tenant, &id, &version).await?;
+            }
             crate::audit::record(
                 &transaction,
                 Some(tenant),
