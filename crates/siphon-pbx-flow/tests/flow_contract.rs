@@ -106,6 +106,9 @@ fn samples() -> Vec<Value> {
                 "number": { "form": "e164" }, "caller_id": { "from": "trunk" }, "ring_secs": 30 }),
         json!({ "type": "transcribe" }),
         json!({ "type": "transcribe", "summarise": true }),
+        json!({ "type": "listen" }),
+        json!({ "type": "listen", "bot": "assistant", "direction": "caller", "channels": "mono",
+                "sample_rate": 8000 }),
         json!({ "type": "translate", "caller_language": "en",
                 "callee_language": { "kind": "answering_user", "fallback": "nl" } }),
         json!({ "type": "translate", "caller_language": "en-GB",
@@ -401,6 +404,9 @@ fn a_shape_the_model_refuses_the_schema_refuses_too() {
         json!({ "type": "translate", "caller_language": "en",
                 "callee_language": { "kind": "fixed", "language": "nl", "fallback": "de" } }),
         json!({ "type": "translate", "caller_language": "en" }),
+        // A listener's settings are closed sets and a rate the engine takes.
+        json!({ "type": "listen", "direction": "everyone" }),
+        json!({ "type": "listen", "channels": "surround" }),
         // A divert names one destination, never a mix of the two, and neither shape may be half written.
         json!({ "type": "divert", "target": { "to": "extension", "extension": "204",
                 "number": "+15550188" }, "reason": "no_answer", "ring_secs": 25 }),
@@ -466,6 +472,9 @@ fn the_schema_holds_the_limits_the_validator_holds() {
                 "reason": "no_answer", "ring_secs": 25 }),
         json!({ "type": "ring_group", "extensions": ["201"], "strategy": "all", "timeout_secs": 0 }),
         json!({ "type": "queue", "queue": "sales", "breakout_key": "x" }),
+        // The rates the engine takes are 8000 to 48000.
+        json!({ "type": "listen", "sample_rate": 7000 }),
+        json!({ "type": "listen", "sample_rate": 96000 }),
         json!({ "type": "set_variable", "name": "has space", "value": { "from": "static", "value": "y" } }),
         json!({ "type": "dial_out", "trunks": [], "every_outbound_trunk": "yes",
                 "number": { "form": "e164" }, "caller_id": { "from": "trunk" }, "ring_secs": 30 }),

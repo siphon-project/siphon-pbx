@@ -192,6 +192,10 @@ pub enum SessionKind {
     Call,
     /// Asking a destination whether it takes a caller, before the caller is connected.
     Consult,
+    /// Listening to a call through a flow's Listen step: a send-only copy of the call's audio, and nothing
+    /// to report. The brief says what call it is and who is on it; the listener is not a party to the call
+    /// and takes no part in it, so it may report nothing at all (see [`VoiceReport::is_for`]).
+    Listen,
 }
 
 /// What a consult's bot is told to do, in words, for a destination called `to` (a destination's name or a
@@ -547,6 +551,12 @@ impl VoiceReport {
     /// Whether a session of `kind` takes this report. Finishing and failing are any bot's to say; a verdict
     /// is a consult's alone, and a choice or a transfer a caller's bot's alone.
     pub fn is_for(&self, kind: SessionKind) -> bool {
+        // A listener hears a copy of the call and is not a party to it: its failing or finishing is no
+        // outcome of anything the flow is waiting on, and a verdict, a choice or a transfer from it would
+        // be a bystander steering the call.
+        if kind == SessionKind::Listen {
+            return false;
+        }
         match self {
             Self::Finished | Self::Failed { .. } => true,
             Self::Accept | Self::Decline { .. } => kind == SessionKind::Consult,

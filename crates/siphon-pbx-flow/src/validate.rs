@@ -171,6 +171,13 @@ pub enum IssueCode {
     /// it provides, so a call reaching the block goes to the operator's bot instead. A warning, not an error.
     VoiceBotReplacedByOperators,
     BotUnderATranscript,
+    /// A Listen step can be reached with another copy of the call's audio already running, or a Transcribe
+    /// step with a listener's. The media engine holds one tee per call, so the second would replace the
+    /// first without a word.
+    TwoCopiesOfOneCall,
+    /// A Listen step asks for stereo of one party. The channels are the two parties, so there is nothing for
+    /// a second one to carry.
+    ListenStereoNeedsBothParties,
     /// A voice block can be reached from a Translate step's `next` port. The media engine refuses to
     /// split a call it answered for a bot, so the translation could never start.
     BotUnderATranslation,
@@ -291,6 +298,7 @@ pub fn validate_as(flow: &Flow, own: Option<&FlowId>, directory: &dyn Directory)
     }
     check_own_mailboxes(flow, &nodes, &reached, directory, &mut validation);
     check_no_voice_block_under_a_transcript(flow, &nodes, &reached, &mut validation);
+    check_one_copy_of_the_audio(flow, &nodes, &reached, &mut validation);
     check_translate_steps(flow, &nodes, &reached, &mut validation);
     validation
 }
@@ -674,6 +682,108 @@ fn check_no_voice_block_under_a_transcript(
                 .to_owned(),
         );
     }
+}
+
+/// Whether a block starts a copy of the call's audio, and so takes the call's one tee.
+///
+/// **The one place the media engine's limit is written down, so lifting it is a change here.** siphon-sip
+/// 1.25.0 and siphon-rtp 1.7.0 hold a single tee per call: a second `stream_start` of mode `tee` replaces the
+/// first. Several tees addressed by a `stream_id` are merged upstream and not yet in a release this PBX
+/// pins. When one is, delete [`check_one_copy_of_the_audio`], the runtime refusal in the adapter's
+/// `start_listening`, and the `TwoCopiesOfOneCall` code, and give each copy its own `stream_id`.
+fn takes_the_calls_tee(kind: BlockKind) -> bool {
+    matches!(kind, BlockKind::Transcribe | BlockKind::Listen)
+}
+
+/// A Listen step may not be on one path with another copy of the audio, in either order.
+///
+/// Port-sensitive like [`check_no_voice_block_under_a_transcript`]: a step starts its copy on `next` and
+/// attaches nothing on `failed`, so the arrangement worth having stays legal, a Transcribe on the Listen
+/// step's `failed` port. Two Transcribe steps on one path are not this rule's business and stay as they
+/// were: the adapter replaces the first with the second.
+fn check_one_copy_of_the_audio(
+    flow: &Flow,
+    nodes: &BTreeMap<&NodeId, &Block>,
+    reached: &BTreeSet<&NodeId>,
+    validation: &mut Validation,
+) {
+    // The nodes a call can arrive at with a copy already running.
+    let mut copied: BTreeSet<&NodeId> = BTreeSet::new();
+    for _ in 0..=flow.nodes.len() {
+        let mut changed = false;
+        for edge in &flow.edges {
+            if !reached.contains(&edge.from) {
+                continue;
+            }
+            let Some(block) = nodes.get(&edge.from) else {
+                continue;
+            };
+            let success = edge.port.as_str() == port::NEXT;
+            let carried =
+                copied.contains(&edge.from) || (success && takes_the_calls_tee(block.kind()));
+            if carried && copied.insert(&edge.to) {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for node in &flow.nodes {
+        if !reached.contains(&node.id) || !copied.contains(&node.id) {
+            continue;
+        }
+        let kind = node.block.kind();
+        if !takes_the_calls_tee(kind) {
+            continue;
+        }
+        // Two transcripts on a path stay as they were: only a listener makes this a conflict.
+        let involves_a_listener = kind == BlockKind::Listen
+            || flow.nodes.iter().any(|other| {
+                other.block.kind() == BlockKind::Listen
+                    && reached.contains(&other.id)
+                    && flow_reaches_on_success(flow, &other.id, &node.id)
+            });
+        if !involves_a_listener {
+            continue;
+        }
+        validation.error(
+            IssueCode::TwoCopiesOfOneCall,
+            Some(&node.id),
+            None,
+            "a call can reach this step with a copy of its audio already streaming out, and the media \
+             engine holds one copy per call, so a listener and a transcript cannot share one: the second \
+             would replace the first. Put this step on the other one's failed port, or on a different \
+             path"
+                .to_owned(),
+        );
+    }
+}
+
+/// Whether a call leaving `from` by its `next` port can come to `to`, by any path.
+fn flow_reaches_on_success(flow: &Flow, from: &NodeId, to: &NodeId) -> bool {
+    let mut seen: BTreeSet<&NodeId> = BTreeSet::new();
+    let mut pending: Vec<&NodeId> = flow
+        .edges
+        .iter()
+        .filter(|edge| &edge.from == from && edge.port.as_str() == port::NEXT)
+        .map(|edge| &edge.to)
+        .collect();
+    while let Some(node) = pending.pop() {
+        if node == to {
+            return true;
+        }
+        if !seen.insert(node) {
+            continue;
+        }
+        pending.extend(
+            flow.edges
+                .iter()
+                .filter(|edge| &edge.from == node)
+                .map(|edge| &edge.to),
+        );
+    }
+    false
 }
 
 /// What a Translate step needs of the flow below it.
@@ -1312,6 +1422,42 @@ fn check_block(
         // removed. The step reports it at the moment it runs instead, and takes its `failed` port, which
         // is why that port cannot be left unwired.
         Block::Transcribe(_) => {}
+        // Which bot is checked as a voice block's is. Whether it is reachable is not checked, for the reason
+        // the Transcribe arm gives: the step reports it when it runs and takes `failed`. A bot may come
+        // before or after the step (the copy pauses under one), so there is no rule about voice blocks.
+        Block::Listen(block) => {
+            check_bot_choice(node, block.bot.as_ref(), None, directory, validation);
+            if !(crate::model::MIN_LISTEN_SAMPLE_RATE..=crate::model::MAX_LISTEN_SAMPLE_RATE)
+                .contains(&block.sample_rate)
+                || !block
+                    .sample_rate
+                    .is_multiple_of(crate::model::LISTEN_SAMPLE_RATE_STEP)
+            {
+                validation.error(
+                    IssueCode::OutOfRange,
+                    here,
+                    None,
+                    format!(
+                        "a listener's sample rate is a multiple of {} Hz from {} to {} Hz",
+                        crate::model::LISTEN_SAMPLE_RATE_STEP,
+                        crate::model::MIN_LISTEN_SAMPLE_RATE,
+                        crate::model::MAX_LISTEN_SAMPLE_RATE
+                    ),
+                );
+            }
+            if block.channels == crate::model::ListenChannels::Stereo
+                && block.direction != crate::model::ListenDirection::Both
+            {
+                validation.error(
+                    IssueCode::ListenStereoNeedsBothParties,
+                    here,
+                    None,
+                    "stereo puts one party on each channel, so it needs both parties: listen to both, \
+                     or choose mono"
+                        .to_owned(),
+                );
+            }
+        }
         // Checked with the graph around it, in `check_translate_steps`: what matters is what follows.
         Block::Translate(_) => {}
         // Whether the deployment has anywhere to write a recording is deliberately NOT checked here,

@@ -13,7 +13,9 @@ use siphon_pbx_flow::numbers::{NumberForm, NumberPlan};
 
 use super::*;
 use crate::clock::Clock;
-use crate::control::{ImsLeg, PresentedCaller, RecordingFuture, RingTarget, TeamsLeg, VerbFuture};
+use crate::control::{
+    ImsLeg, PresentedCaller, RecordingFuture, RingTarget, TeamsLeg, TeeShape, VerbFuture,
+};
 use crate::history::CallHistory;
 use crate::resolve::FlowResolver;
 use crate::resolve::{
@@ -973,7 +975,7 @@ impl CallControl for FakeControl {
     fn detach_bot(&self) -> VerbFuture<'_> {
         self.other("detach_bot")
     }
-    fn attach_tee(&self, _ws_uri: String) -> VerbFuture<'_> {
+    fn attach_tee(&self, _ws_uri: String, _shape: TeeShape) -> VerbFuture<'_> {
         self.other("attach_tee")
     }
     fn detach_tee(&self) -> VerbFuture<'_> {

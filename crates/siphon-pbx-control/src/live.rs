@@ -20,7 +20,7 @@ use crate::actor::CallInput;
 use crate::control::{
     BotLeg, CallControl, CallerOrigin, ImsLeg, OutboundLeg, PresentedCaller, RecordedSide,
     RecordingFuture, RecordingKind, RingTarget, SourcePlacement, TeamsCaller, TeamsHop, TeamsLeg,
-    VerbError, VerbFuture, WhenAnswered,
+    TeeShape, VerbError, VerbFuture, WhenAnswered,
 };
 use crate::legs::{Branch, BranchEnd};
 use siphon_pbx_core::calls::LegOutcome;
@@ -516,10 +516,10 @@ impl CallControl for LiveCall {
         })
     }
 
-    fn attach_tee(&self, ws_uri: String) -> VerbFuture<'_> {
+    fn attach_tee(&self, ws_uri: String, shape: TeeShape) -> VerbFuture<'_> {
         Box::pin(async move {
             self.call
-                .command("stream_start", tee_arguments(&ws_uri))
+                .command("stream_start", tee_arguments(&ws_uri, shape))
                 .await
                 .map(|_reply| ())
                 .map_err(verb_error)
@@ -1547,13 +1547,19 @@ fn with_media_flags(
 ///
 /// No `profile` (refused on a tee by siphon-sip — it belongs to a takeover) and no `sample_rate` (the
 /// call's own rate is what the audio actually contains; the engine announces whatever it settles on).
-fn tee_arguments(ws_uri: &str) -> serde_json::Value {
-    serde_json::json!({
+fn tee_arguments(ws_uri: &str, shape: TeeShape) -> serde_json::Value {
+    let mut arguments = serde_json::json!({
         "ws_uri": ws_uri,
         "mode": "tee",
-        "direction": "both",
-        "channels": 2,
-    })
+        "direction": shape.direction.as_str(),
+        "channels": shape.channels.count(),
+    });
+    // Only when asked for: a transcript's copy leaves the rate to the call's own, and a key the engine
+    // was not meant to see is a key it may refuse.
+    if let Some(sample_rate) = shape.sample_rate {
+        arguments["sample_rate"] = serde_json::json!(sample_rate);
+    }
+    arguments
 }
 
 /// The `play` arguments for a prompt that runs until something stops it: a queue's hold music.
@@ -2284,6 +2290,59 @@ fn outbound_arguments(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use siphon_pbx_flow::model::{ListenChannels, ListenDirection};
+
+    /// A transcript's copy is on the wire exactly as it always was: both parties on a channel each, and no
+    /// `sample_rate` key, so the rate stays the call's own.
+    #[test]
+    fn a_transcripts_tee_asks_for_both_parties_in_stereo_and_names_no_rate() {
+        assert_eq!(
+            tee_arguments("wss://t.example.invalid/c", TeeShape::transcript()),
+            serde_json::json!({
+                "ws_uri": "wss://t.example.invalid/c",
+                "mode": "tee",
+                "direction": "both",
+                "channels": 2,
+            })
+        );
+    }
+
+    /// A listener's copy carries every setting of its step, and the tokens are ones the control client's
+    /// own parsers (the server side's vocabulary) accept: a spelling of ours that they did not know would
+    /// be refused by siphon-sip with `bad_request` and the step would take `failed` on every call.
+    #[test]
+    fn a_listeners_tee_carries_direction_channels_and_rate_in_the_clients_own_vocabulary() {
+        for (direction, channels, sample_rate) in [
+            (ListenDirection::Caller, ListenChannels::Mono, 8_000),
+            (ListenDirection::Callee, ListenChannels::Mono, 24_000),
+            (ListenDirection::Both, ListenChannels::Stereo, 48_000),
+        ] {
+            let arguments = tee_arguments(
+                "wss://l.example.invalid/c",
+                TeeShape {
+                    direction,
+                    channels,
+                    sample_rate: Some(sample_rate),
+                },
+            );
+            assert_eq!(arguments["mode"], "tee");
+            assert_eq!(arguments["sample_rate"], sample_rate);
+            let named = arguments["direction"].as_str().expect("a direction");
+            assert!(
+                siphon_control_client::StreamDirection::from_name(named).is_some(),
+                "{named}"
+            );
+            assert_eq!(named, direction.as_str());
+            let count = u8::try_from(arguments["channels"].as_u64().expect("a count"))
+                .expect("a small count");
+            assert!(
+                siphon_control_client::StreamChannels::from_count(count).is_some(),
+                "{count}"
+            );
+            assert_eq!(count, channels.count());
+        }
+    }
+
     use siphon_pbx_core::siphon_sip::{
         PHONE_VOICE_BOT_BOT_TURNS_PROFILE, PHONE_VOICE_BOT_PROFILE, PHONE_VOICE_BOT_RAW_PROFILE,
         VOICE_BOT_BOT_TURNS_PROFILE, VOICE_BOT_PROFILE, VOICE_BOT_RAW_PROFILE,

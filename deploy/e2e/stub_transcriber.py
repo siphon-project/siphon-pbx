@@ -236,7 +236,7 @@ def serve_one_connection(connection: socket.socket, arguments: argparse.Namespac
     if seen["session"] and arguments.pbx:
         status, brief = call_pbx(
             arguments.pbx,
-            f"/transcription/sessions/{seen['session']}",
+            brief_path(arguments, seen["session"]),
             arguments.secret,
             None,
         )
@@ -248,7 +248,7 @@ def serve_one_connection(connection: socket.socket, arguments: argparse.Namespac
         if arguments.wrong_secret:
             wrong, _ = call_pbx(
                 arguments.pbx,
-                f"/transcription/sessions/{seen['session']}",
+                brief_path(arguments, seen["session"]),
                 arguments.wrong_secret,
                 None,
             )
@@ -301,6 +301,11 @@ def serve_one_connection(connection: socket.socket, arguments: argparse.Namespac
     except OSError:
         pass
     return seen
+
+
+def brief_path(arguments: argparse.Namespace, session: str) -> str:
+    """Where this session's brief is read: the transcription route by default, the voice route for a listener."""
+    return arguments.brief_path.replace("{session}", session)
 
 
 def call_pbx(
@@ -425,6 +430,17 @@ def main() -> int:
         default=25.0,
         help="how long to wait for each stream to be dialled before giving up and reporting what arrived",
     )
+    parser.add_argument(
+        "--brief-path",
+        default="/transcription/sessions/{session}",
+        help="the route the session's brief is read from, `{session}` standing for the token in the address. "
+        "A listener's is `/voice/sessions/{session}`",
+    )
+    parser.add_argument(
+        "--no-post",
+        action="store_true",
+        help="read the streams and report them without posting a transcript: a listener has no report route",
+    )
     parser.add_argument("--post-attempts", type=int, default=10)
     parser.add_argument("--retry-secs", type=float, default=1.0)
     parser.add_argument("--result", default="", help="a file to write what arrived into")
@@ -481,7 +497,7 @@ def main() -> int:
         (stream.get("session") for stream in streams if stream.get("session")), ""
     )
     summary: dict = {"streams": streams, "post_statuses": [], "transcript": None}
-    if session and arguments.pbx:
+    if session and arguments.pbx and not arguments.no_post:
         transcript = transcript_of(streams)
         summary["transcript"] = transcript
         summary["post_statuses"] = post_transcript(arguments, session, transcript)

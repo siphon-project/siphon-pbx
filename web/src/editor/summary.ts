@@ -114,6 +114,8 @@ export function blockTitle(block: Block, directory: Directory): string {
       // The title carries the summary, because that is the setting an operator scanning a canvas wants
       // to see: a transcript stays here, a summary goes to a second provider.
       return block.summarise ? "Transcribe and summarise" : "Transcribe";
+    case "listen":
+      return "Listen";
     case "translate":
       return "Translate";
     case "record_call":
@@ -220,6 +222,16 @@ export function blockParams(block: Block, directory: Directory): string[] {
       // Said on the block itself and not only in the form. Someone reading a flow they did not draw
       // should be able to see that this one sends the call's audio away without opening it.
       return block.summarise ? ["call audio and transcript leave"] : ["call audio leaves"];
+    case "listen": {
+      // Whose audio and in what shape, then the disclosure on the block itself, for the reason a Transcribe
+      // step says it: someone reading a flow they did not draw sees that the call's audio is streamed away.
+      const whose = { both: "both parties", caller: "the caller", callee: "the callee" }[block.direction];
+      return [
+        voiceBotLabel(directory, block.bot),
+        `${whose}, ${block.channels}, ${block.sample_rate / 1000} kHz`,
+        "call audio streams out",
+      ];
+    }
     case "translate": {
       // Said on the block itself, for the reason a Transcribe step says it: both parties' speech leaves.
       const callee =

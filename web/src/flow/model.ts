@@ -162,6 +162,15 @@ export interface BotPool {
   members: PoolMember[];
 }
 
+/** Whose audio a Listen block streams. */
+export type ListenDirection = "caller" | "callee" | "both";
+
+/** How a Listen block lays the audio out: one party per channel, or everything mixed. */
+export type ListenChannels = "stereo" | "mono";
+
+/** The wire rates a Listen block offers, in hertz. The engine takes any multiple of 1000 from 8000 to 48000. */
+export const LISTEN_SAMPLE_RATES = [8000, 16000, 24000, 32000, 48000];
+
 export type Block =
   | { type: "inbound"; numbers: string[]; ranges: NumberRange[]; catch_all: boolean }
   | { type: "outbound" }
@@ -234,6 +243,14 @@ export type Block =
       ring_secs: number;
     }
   | { type: "transcribe"; summarise: boolean }
+  // `bot` is one of the organisation's voice bots (or the reserved `operator`), null for the only one it has.
+  | {
+      type: "listen";
+      bot: string | null;
+      direction: ListenDirection;
+      channels: ListenChannels;
+      sample_rate: number;
+    }
   | { type: "translate"; caller_language: string; callee_language: CalleeLanguage }
   | { type: "record_call"; announcement: string | null; max_secs: number }
   | { type: "voicemail"; mailbox: MailboxTarget }
@@ -321,6 +338,7 @@ export function ports(block: Block): string[] {
     case "queue":
       return block.breakout_key ? ["failover", "breakout"] : ["failover"];
     case "transcribe":
+    case "listen":
     case "translate":
     case "record_call":
       return ["next", "failed"];
@@ -384,6 +402,7 @@ export function portLabel(block: Block, port: string): string {
   }
   if (block.type === "record_call" && port === "failed") return "not recorded";
   if (block.type === "translate" && port === "failed") return "not translated";
+  if (block.type === "listen" && port === "failed") return "not listened to";
   return PORT_LABELS[port] ?? port.replaceAll("_", " ");
 }
 

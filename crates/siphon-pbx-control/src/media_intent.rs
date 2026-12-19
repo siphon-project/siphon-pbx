@@ -74,7 +74,7 @@ use std::pin::Pin;
 
 use siphon_pbx_core::Error;
 
-use crate::control::{CallControl, RecordingKind, VerbError};
+use crate::control::{CallControl, RecordingKind, TeeShape, VerbError};
 use crate::recordings::Recordings;
 
 /// One part of a call's recording that the media engine has been asked for.
@@ -178,14 +178,31 @@ pub struct Tee {
     /// bridge taking a tee down and the session's replacement putting it back — and starting one in that
     /// window would be a second attach beside the one about to happen.
     pub waiting_for_audio: bool,
+    /// How the engine is asked to shape it: a transcript's, or what a Listen step chose.
+    pub shape: TeeShape,
+    /// Whether it is a listener's copy rather than a transcript's. There is one tee per call, so this is
+    /// what says which of the two holds it.
+    pub for_a_listener: bool,
+    /// Whether the copy is stood down because a voice bot holds the caller's leg.
+    ///
+    /// The engine refuses a tee on a taken-over call (`a WebSocket-takeover call (ws_uri) has no relay path
+    /// to tee`, siphon-rtp `engine/tee.rs`) and refuses a takeover on a teed one (`ws-takeover-call-is-held`),
+    /// so the copy is **detached before a bot is given the leg** and asked for again when the bot lets go
+    /// ([`MediaIntents::resume_the_tee`]). While it is set nothing re-attaches the tee, a bridge included:
+    /// the intent is kept, the audio is simply not being copied.
+    pub paused: bool,
 }
 
 impl Tee {
+    /// A transcript's copy: both parties, one channel each, at the call's own rate.
     pub fn new(ws_uri: String) -> Self {
         Self {
             ws_uri,
             attached: false,
             waiting_for_audio: false,
+            shape: TeeShape::transcript(),
+            for_a_listener: false,
+            paused: false,
         }
     }
 
@@ -194,6 +211,23 @@ impl Tee {
         Self {
             waiting_for_audio: true,
             ..Self::new(ws_uri)
+        }
+    }
+
+    /// A listener's copy, shaped as its Listen step says.
+    pub fn for_a_listener(ws_uri: String, shape: TeeShape) -> Self {
+        Self {
+            shape,
+            for_a_listener: true,
+            ..Self::new(ws_uri)
+        }
+    }
+
+    /// A listener's copy asked for on a call that has no audio yet, to be started when it has.
+    pub fn a_listener_waiting(ws_uri: String, shape: TeeShape) -> Self {
+        Self {
+            waiting_for_audio: true,
+            ..Self::for_a_listener(ws_uri, shape)
         }
     }
 }
@@ -313,7 +347,9 @@ impl MediaIntents {
             {
                 outcomes.push(reattach_recording(recording, control, workspace).await);
             }
-            if let Some(tee) = &mut self.tee {
+            // A paused copy stays paused across a bridge: whichever session the call has now, a bot
+            // still holds the leg and the engine would refuse the tee.
+            if let Some(tee) = self.tee.as_mut().filter(|tee| !tee.paused) {
                 outcomes.push(reattach_tee(tee, control).await);
             }
             // Last, so a recording and a transcript are on the relay before the parties are split: they
@@ -375,7 +411,45 @@ impl MediaIntents {
     /// Start the transcriber's copy, and only that: a Transcribe step asking for its own attachment. See
     /// [`Self::start_recording`] for why this is not [`Self::reattach`].
     pub async fn start_tee(&mut self, control: &dyn CallControl) -> Option<Reattached> {
-        let tee = self.tee.as_mut()?;
+        let tee = self.tee.as_mut().filter(|tee| !tee.paused)?;
+        Some(reattach_tee(tee, control).await)
+    }
+
+    /// Stand the copy down because a voice bot is about to hold the caller's leg.
+    ///
+    /// Detaches it when it is on, so the engine will give the bot the leg, and marks it paused so that
+    /// nothing asks for it again until [`Self::resume_the_tee`]. A copy that is only waiting for audio is
+    /// marked and left waiting. `Ok(())` when there is no tee at all. An `Err` means the engine would not
+    /// take the copy off, and then **the bot must not be given the leg**: the engine would refuse it, and
+    /// the copy is still running.
+    pub async fn pause_the_tee(&mut self, control: &dyn CallControl) -> Result<(), String> {
+        // Only a listener's. A transcript's copy is not paused for a bot: the validator refuses a bot below a
+        // running transcript, and a flow published before it did meets the engine's own refusal, which says
+        // so, rather than a transcript that silently stops.
+        let Some(tee) = self.tee.as_mut().filter(|tee| tee.for_a_listener) else {
+            return Ok(());
+        };
+        if tee.attached {
+            control
+                .detach_tee()
+                .await
+                .map_err(|error| describe(&error))?;
+            tee.attached = false;
+        }
+        tee.paused = true;
+        Ok(())
+    }
+
+    /// Start the copy again after a bot let go of the leg, and only that. `None` when no copy is paused.
+    ///
+    /// A copy that was still waiting for audio when it was paused stays waiting: starting it here would be
+    /// the attach the engine refuses on an unanswered call.
+    pub async fn resume_the_tee(&mut self, control: &dyn CallControl) -> Option<Reattached> {
+        let tee = self.tee.as_mut().filter(|tee| tee.paused)?;
+        tee.paused = false;
+        if tee.waiting_for_audio {
+            return None;
+        }
         Some(reattach_tee(tee, control).await)
     }
 
@@ -393,7 +467,10 @@ impl MediaIntents {
     /// its answer. Only the tee: a recording asked for that early is refused at its own step and leaves
     /// no intent behind, so there is never one waiting.
     pub async fn start_a_waiting_tee(&mut self, control: &dyn CallControl) -> Option<Reattached> {
-        let tee = self.tee.as_mut().filter(|tee| tee.waiting_for_audio)?;
+        let tee = self
+            .tee
+            .as_mut()
+            .filter(|tee| tee.waiting_for_audio && !tee.paused)?;
         Some(reattach_tee(tee, control).await)
     }
 
@@ -497,7 +574,7 @@ async fn reattach_tee(tee: &mut Tee, control: &dyn CallControl) -> Reattached {
         }
         tee.attached = false;
     }
-    match control.attach_tee(tee.ws_uri.clone()).await {
+    match control.attach_tee(tee.ws_uri.clone(), tee.shape).await {
         Ok(()) => {
             tee.attached = true;
             Reattached::Tee

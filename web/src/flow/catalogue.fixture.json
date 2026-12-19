@@ -305,6 +305,19 @@
       "type": "transcribe"
     },
     {
+      "description": "Stream a live copy of the call's audio to the organisation's own listener.",
+      "family": "voice_ai",
+      "name": "Listen",
+      "ports": {
+        "ports": [
+          "next",
+          "failed"
+        ],
+        "rule": "fixed"
+      },
+      "type": "listen"
+    },
+    {
       "description": "Translate the call between the caller and whoever answers.",
       "family": "voice_ai",
       "name": "Translate",

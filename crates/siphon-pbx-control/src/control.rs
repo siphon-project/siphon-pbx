@@ -21,6 +21,31 @@ pub struct BotLeg {
     pub audio: AudioSettings,
 }
 
+/// How a call's tee is shaped: whose audio it carries, on how many channels, and at what rate.
+///
+/// A transcript's copy is both parties on a channel each at the call's own rate ([`Self::transcript`]); a
+/// listener's is whatever its Listen step says. Sent on the wire exactly as given, so a setting that is
+/// not here is not something the engine was asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TeeShape {
+    pub direction: siphon_pbx_flow::model::ListenDirection,
+    pub channels: siphon_pbx_flow::model::ListenChannels,
+    /// The wire rate, or `None` for the call's own, which is what a transcript wants: upsampling a
+    /// narrowband call puts no information into it that a recogniser can use.
+    pub sample_rate: Option<u32>,
+}
+
+impl TeeShape {
+    /// Both parties, one channel each, at the call's own rate: what a transcript's copy has always been.
+    pub const fn transcript() -> Self {
+        Self {
+            direction: siphon_pbx_flow::model::ListenDirection::Both,
+            channels: siphon_pbx_flow::model::ListenChannels::Stereo,
+            sample_rate: None,
+        }
+    }
+}
+
 /// Which channel of a running stereo recording one direction of an added source is summed into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordedSide {
@@ -597,10 +622,10 @@ pub trait CallControl: Send + Sync + 'static {
     /// the caller alone, and the conversation is only ever teed by the tee that is running *after* the
     /// bridge. See [`Self::attach_tee`]'s caller for why that means re-issuing it.
     ///
-    /// No `profile` and no `sample_rate`. siphon-sip refuses `profile` on a tee outright — it belongs to a
-    /// takeover, which negotiates its own wire shape — and the rate is left to be the call's own, because
-    /// upsampling a narrowband telephone call puts no information into it that a recogniser can use.
-    /// Whatever the engine settles on is announced in the socket's own `start` frame and in
+    /// No `profile`: siphon-sip refuses it on a tee outright, as it belongs to a takeover, which negotiates
+    /// its own wire shape. `shape` carries the rest, and a `sample_rate` of `None` is left to be the
+    /// call's own (what a transcript wants: upsampling a narrowband telephone call puts no information into
+    /// it that a recogniser can use). Whatever the engine settles on is announced in the socket's own `start` frame and in
     /// `ws_tee_started`, so nothing downstream has to assume it.
     ///
     /// **Issued only when this call has no tee.** The engine documents attaching twice as a replace, but
@@ -612,7 +637,7 @@ pub trait CallControl: Send + Sync + 'static {
     /// Refused while a bot holds the call's audio (`ws-takeover-call-is-held`), while a pcap capture or a
     /// DTMF block holds the relay forward-only, and on a call pinned to opaque relay for a fax
     /// (`fax-passthrough-needs-decoded-audio`).
-    fn attach_tee(&self, ws_uri: String) -> VerbFuture<'_>;
+    fn attach_tee(&self, ws_uri: String, shape: TeeShape) -> VerbFuture<'_>;
     /// Stop streaming the copy, leaving the call itself untouched.
     ///
     /// Idempotent in the engine, but only issued on a call this side believes has a tee — for the same

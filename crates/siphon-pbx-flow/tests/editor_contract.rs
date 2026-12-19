@@ -83,6 +83,10 @@ fn samples() -> Vec<Value> {
         json!({ "type": "dial_out", "trunks": ["carrier"], "number": { "form": "e164" },
                 "caller_id": { "from": "trunk" }, "ring_secs": 45 }),
         json!({ "type": "transcribe", "summarise": false }),
+        json!({ "type": "listen", "bot": "assistant", "direction": "both", "channels": "stereo",
+                "sample_rate": 16000 }),
+        json!({ "type": "listen", "bot": null, "direction": "callee", "channels": "mono",
+                "sample_rate": 48000 }),
         // Both shapes of the callee's language: the editor draws the same two ports for either, so the
         // point of having both is the payload the web's copy of the model has to take.
         json!({ "type": "translate", "caller_language": "en",

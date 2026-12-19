@@ -208,6 +208,15 @@ pub enum Action {
     StartTranscription {
         summarise: bool,
     },
+    /// A Listen step ran: open a session that names the call to the listener (one of the organisation's
+    /// bots) and ask the media engine for a copy of the call's audio, shaped as the step says. Like a
+    /// transcript's copy there is no stop: it runs to the end of the call, pausing under a voice bot.
+    StartListening {
+        bot: VoiceBotId,
+        direction: siphon_pbx_flow::model::ListenDirection,
+        channels: siphon_pbx_flow::model::ListenChannels,
+        sample_rate: u32,
+    },
     /// A Translate step ran: record that the call is to be translated once it connects, and open the session
     /// that names it to the organisation's translator. The split itself starts at the bridge. Both languages
     /// travel with the action because the brief the translator reads is built from them.
@@ -409,6 +418,17 @@ pub fn translate(command: &Command) -> Action {
         Command::LeaveQueue => Action::LeaveQueue,
         Command::StartTranscription { summarise } => Action::StartTranscription {
             summarise: *summarise,
+        },
+        Command::StartListening {
+            bot,
+            direction,
+            channels,
+            sample_rate,
+        } => Action::StartListening {
+            bot: bot.clone(),
+            direction: *direction,
+            channels: *channels,
+            sample_rate: *sample_rate,
         },
         Command::StartTranslation {
             caller_language,
@@ -760,6 +780,30 @@ mod tests {
                 "summarise = {summarise}"
             );
         }
+    }
+
+    /// A Listen step reaches the adapter as its own action carrying every one of its settings. Asserted on
+    /// all four, because a dropped `direction` is a listener hearing a party the author left out, and a
+    /// dropped `sample_rate` is a stream at a rate the listener was never told to expect.
+    #[test]
+    fn listening_is_carried_out_and_carries_every_setting_of_the_step() {
+        use siphon_pbx_flow::model::{ListenChannels, ListenDirection};
+        let command = Command::StartListening {
+            bot: VoiceBotId::from("listener"),
+            direction: ListenDirection::Callee,
+            channels: ListenChannels::Mono,
+            sample_rate: 24_000,
+        };
+        assert_eq!(
+            translate(&command),
+            Action::StartListening {
+                bot: VoiceBotId::from("listener"),
+                direction: ListenDirection::Callee,
+                channels: ListenChannels::Mono,
+                sample_rate: 24_000,
+            }
+        );
+        assert_ne!(translate(&command), Action::Nothing);
     }
 
     /// A Translate step reaches the adapter as its own action carrying both languages, which are what the

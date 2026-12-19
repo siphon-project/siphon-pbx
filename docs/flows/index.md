@@ -79,6 +79,19 @@ Built-in variables start with `caller.` or `dialled.` and cannot be overwritten.
 value of your own for the rest of the call, and **Match variable** branches on one: on the caller's number,
 for example, to send known customers to their account manager.
 
+## Listening to a call
+
+The **Listen** block streams a live copy of the call's audio to a service your organisation runs: one of
+your voice bots, named in the block. Choose whose audio (the caller, the callee or both), stereo or mono
+(stereo keeps the two parties on separate channels and needs both), and the sample rate. The call carries on
+by the next port whether or not the copy started; wire the failed port to say what should happen when it did
+not. The listener only receives audio. While a voice bot holds the call the copy pauses, and it resumes when
+the bot lets go.
+
+**Streaming a call's audio to another service needs the consent of the people on the call.** Say so in a
+greeting or a policy before the block runs. A call carries one copy at a time, so a flow that can reach both
+Listen and Transcribe on one path cannot be published.
+
 ## After the call
 
 Every call records the path it took: each block it passed through, with timings. The call log in the

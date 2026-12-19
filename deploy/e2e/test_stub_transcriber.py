@@ -103,5 +103,15 @@ class TranscriptOf(unittest.TestCase):
         self.assertEqual(transcript["segments"], [])
 
 
+class BriefPath(unittest.TestCase):
+    def test_the_default_is_the_transcription_route_and_a_listener_names_the_voice_one(self) -> None:
+        import argparse
+
+        transcription = argparse.Namespace(brief_path="/transcription/sessions/{session}")
+        listener = argparse.Namespace(brief_path="/voice/sessions/{session}")
+        self.assertEqual(stub.brief_path(transcription, "tok"), "/transcription/sessions/tok")
+        self.assertEqual(stub.brief_path(listener, "tok"), "/voice/sessions/tok")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -77,6 +77,7 @@
         { "$ref": "#/$defs/Queue" },
         { "$ref": "#/$defs/DialOut" },
         { "$ref": "#/$defs/Transcribe" },
+        { "$ref": "#/$defs/Listen" },
         { "$ref": "#/$defs/Translate" },
         { "$ref": "#/$defs/RecordCall" },
         { "$ref": "#/$defs/Voicemail" },
@@ -714,6 +715,36 @@
           "type": "boolean",
           "default": false,
           "description": "Whether to also ask a language model to summarise the transcript once the call has ended. A separate decision from transcribing, because it sends the transcript to a second provider."
+        }
+      }
+    },
+    "Listen": {
+      "type": "object",
+      "description": "Stream a live copy of the call's audio to one of the organisation's own WebSocket listeners, a voice bot registered the usual way (address, secret, a session token for the call). The call carries straight on and never hears the copy; a listener that is slow or leaves loses frames, never the call. This step is the consent: nothing is streamed anywhere unless a flow the call ran through has one, and adding it lets the listener hear the call, so the parties to it should be told where the law or the organisation's own policy says so. The copy is paused while a voice bot holds the caller's leg, and starts again when the bot lets go and when the call is bridged. The media engine holds one copy per call, so a Listen step and a Transcribe step cannot be on one path. Output ports: next, failed (no such bot, or the media engine would not start the copy).",
+      "required": ["type"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "listen" },
+        "bot": {
+          "oneOf": [{ "$ref": "#/$defs/Id" }, { "type": "null" }],
+          "description": "Which of the organisation's voice bots listens. Omitted or null resolves exactly as a voice bot block's does: to the organisation's bot while it has exactly one, otherwise to none and the call takes failed, so name one. The reserved value \"operator\" is the bot the deployment's operator provides."
+        },
+        "direction": {
+          "enum": ["caller", "callee", "both"],
+          "default": "both",
+          "description": "Whose audio is streamed: the caller's, the party the call connects to, or both."
+        },
+        "channels": {
+          "enum": ["stereo", "mono"],
+          "default": "stereo",
+          "description": "Stereo puts the caller on channel 0 and the callee on channel 1, so which of them spoke is read off the channel, and needs both parties. Mono mixes everything to one channel."
+        },
+        "sample_rate": {
+          "type": "integer",
+          "minimum": 8000,
+          "maximum": 48000,
+          "default": 16000,
+          "description": "The wire rate in hertz, a multiple of 1000 from 8000 to 48000 (the validator refuses any other). The audio is resampled to it, so it is the listener's own rate and not the call's."
         }
       }
     },

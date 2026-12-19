@@ -123,6 +123,14 @@ const paths = {
       <path d="M10 5h4M10 8h4M10 11h2.5" />
     </>
   ),
+  // Sound arriving at an ear: the ear's open curve, and two arcs of sound reaching it. Single stroke, like the
+  // rest, so it sits beside the transcript and translate marks.
+  listen: (
+    <>
+      <path d="M11 6.5a3.5 3.5 0 0 0-7 0c0 2.2 1.5 3 2.2 4 .6.9.3 2.5 1.8 2.5 1.2 0 1.7-1 1.7-2" />
+      <path d="M1.5 4.5a6 6 0 0 1 2-2.4M1 8.5h0" />
+    </>
+  ),
   // Two speech marks, one answering the other: an arrow each way, offset, so it reads as a conversation
   // carried across rather than a swap.
   translate: (

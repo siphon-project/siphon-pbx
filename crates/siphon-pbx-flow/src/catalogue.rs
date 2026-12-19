@@ -278,6 +278,14 @@ pub const fn info(kind: BlockKind) -> BlockInfo {
                 ports: &[port::NEXT, port::FAILED],
             },
         ),
+        BlockKind::Listen => (
+            "Listen",
+            Family::VoiceAi,
+            "Stream a live copy of the call's audio to the organisation's own listener.",
+            PortRule::Fixed {
+                ports: &[port::NEXT, port::FAILED],
+            },
+        ),
         BlockKind::Translate => (
             "Translate",
             Family::VoiceAi,

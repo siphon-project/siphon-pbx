@@ -8,6 +8,13 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A Listen block streams a live copy of the call's audio to the organisation's own listener.** It names one of
+  the organisation's voice bots and takes `direction` (caller, callee or both), `channels` (stereo or mono) and
+  `sample_rate` (8000 to 48000 Hz, whole kilohertz), leaves by `next` or `failed`, and the call carries on either
+  way. The listener reads a `listen` brief on the voice session route and may report nothing. The copy pauses
+  while a voice bot holds the leg (the engine refuses a tee on a takeover call) and resumes when it lets go, and
+  is re-issued after a bridge. The engine holds one tee per call, so a flow that can reach both Listen and
+  Transcribe on one path is refused. Streaming a call's audio to a listener needs the parties' consent.
 - **A voice bot can read the state of its latest transfer.** `GET /voice/sessions/{token}/transfer` answers
   `{"state", "mode", "destination" | "number", "reason"?}` with `state` one of `pending`, `queued`, `completed`,
   `failover`, `declined`, `no_answer`, `busy`, `refused`, `failed`, and `404` before any transfer. The token still

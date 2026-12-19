@@ -120,6 +120,13 @@ pub struct Scenario {
     /// is [`AttachmentAnswer::Never`].
     #[serde(default)]
     pub transcription: Option<AttachmentAnswer>,
+    /// What the backend says when the flow asks for the call's audio to be streamed to a listener.
+    ///
+    /// `None` starts the copy, which is the ordinary case. `Some(Refused)` refuses with that reason, so a
+    /// scenario can take the Listen step's `failed` port; for the deadline there is
+    /// [`AttachmentAnswer::Never`].
+    #[serde(default)]
+    pub listening: Option<AttachmentAnswer>,
     /// What the backend says when the flow asks for the call to be translated.
     ///
     /// `None` says the organisation has a translator, which is the ordinary case. `Some(Refused)` says
@@ -1237,6 +1244,25 @@ impl<'scenario> World<'scenario> {
                             now,
                             Pending::AttachmentSettled {
                                 event: Event::TranscriptionUnavailable {
+                                    reason: reason.clone(),
+                                },
+                            },
+                        );
+                    }
+                    Some(AttachmentAnswer::Never) => {}
+                },
+                Command::StartListening { .. } => match &self.scenario.listening {
+                    None => self.schedule(
+                        now,
+                        Pending::AttachmentSettled {
+                            event: Event::ListeningStarted,
+                        },
+                    ),
+                    Some(AttachmentAnswer::Refused { reason }) => {
+                        self.schedule(
+                            now,
+                            Pending::AttachmentSettled {
+                                event: Event::ListeningUnavailable {
                                     reason: reason.clone(),
                                 },
                             },

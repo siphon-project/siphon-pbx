@@ -24,8 +24,9 @@ use crate::ids::{
 };
 use crate::model::{
     Block, BlockKind, BotPool, CallHandlingChange, CalleeLanguage, CallerId, DivertReason,
-    DivertTarget, Flow, IvrMenu, MailboxOwner, OwnMailbox, PickUpFrom, RejectCause, RingStrategy,
-    Ringing, ToggleSetting, ValueSource, VoicemailTarget, port, variable,
+    DivertTarget, Flow, IvrMenu, ListenChannels, ListenDirection, MailboxOwner, OwnMailbox,
+    PickUpFrom, RejectCause, RingStrategy, Ringing, ToggleSetting, ValueSource, VoicemailTarget,
+    port, variable,
 };
 use crate::numbers::{self, NumberForm};
 use crate::queue::FailoverReason;
@@ -333,6 +334,11 @@ pub enum HangupCause {
 /// Two seconds is long enough that a busy engine is not mistaken for a broken one.
 pub const TRANSCRIPTION_START_MS: u64 = 2_000;
 
+/// How long the flow waits for a listener's copy to be started before carrying on without it. The same
+/// reasoning as [`TRANSCRIPTION_START_MS`] and the same number: one control verb to the signalling side and
+/// one from there to the engine, and the caller is not made to wait on a copy of their own call.
+pub const LISTEN_START_MS: u64 = 2_000;
+
 /// How long a Translate step waits to be told the organisation has a translator. Asking is a lookup of
 /// the organisation's configuration, so the reasoning of [`TRANSCRIPTION_START_MS`] applies and the
 /// number is the same.
@@ -463,6 +469,19 @@ pub enum Command {
     /// which is a second provider and a second thing to have agreed to, so it travels with the command
     /// rather than being read from a setting somewhere else.
     StartTranscription { summarise: bool },
+    /// Start streaming a copy of the call's audio to `bot`'s WebSocket: the organisation's own listener.
+    /// [`Event::ListeningStarted`] follows, or [`Event::ListeningUnavailable`] with the reason it could not be.
+    ///
+    /// Additive like a transcript's copy, so it never changes what either party hears, and it belongs to
+    /// the call until the call ends. The shape of the stream travels with the command rather than being
+    /// read from a setting somewhere else, so the adapter asks the media engine for exactly what the step
+    /// says.
+    StartListening {
+        bot: VoiceBotId,
+        direction: ListenDirection,
+        channels: ListenChannels,
+        sample_rate: u32,
+    },
     /// Translate the call between its two parties once it connects: a bot sits between them and each
     /// hears only its translation. [`Event::TranslationStarted`] follows, or
     /// [`Event::TranslationUnavailable`] with the reason there is no translator.
@@ -861,6 +880,14 @@ pub enum Event {
         reason: String,
     },
     TranscriptionStarted,
+    /// The listener's copy of the call's audio is running, or will start the moment the call has audio.
+    ListeningStarted,
+    /// The call is not being streamed to the listener, and this is why: the organisation has no such bot,
+    /// the media engine refused, or nothing answered in [`LISTEN_START_MS`]. The call is unaffected and
+    /// takes the block's `failed` port.
+    ListeningUnavailable {
+        reason: String,
+    },
     /// The call will be translated once it connects: the organisation has a translator.
     TranslationStarted,
     /// The call will not be translated, and this is why: the organisation has no translator, or
@@ -1166,6 +1193,11 @@ enum Phase {
         timer: TimerId,
     },
     Transcribing {
+        node: NodeId,
+        timer: TimerId,
+    },
+    /// Waiting for the listener's copy to be started, for at most [`LISTEN_START_MS`].
+    Listening {
         node: NodeId,
         timer: TimerId,
     },
@@ -1775,6 +1807,9 @@ impl CallExecutor {
                     Phase::Transcribing { node, timer } => {
                         self.transcribing_event(node, timer, event, now, directory, out);
                     }
+                    Phase::Listening { node, timer } => {
+                        self.listening_event(node, timer, event, now, directory, out);
+                    }
                     Phase::Translating { node, timer } => {
                         self.translating_event(node, timer, event, now, directory, out);
                     }
@@ -2088,6 +2123,41 @@ impl CallExecutor {
                         node: node.id.clone(),
                         timer,
                     };
+                    return;
+                }
+                Block::Listen(block) => {
+                    // No `ensure_answered`, for the reason a Transcribe step has none: a copy of the audio
+                    // is of whatever the call already has, and answering here would silently turn a ring
+                    // into an answered call. The adapter keeps the intent until there is audio to copy.
+                    //
+                    // The bot is resolved here, against the snapshot the call started on, by the one
+                    // function a voice block asks, so the two cannot disagree about which bot a block
+                    // means. Nothing is sent when there is none, and the step takes `failed`.
+                    match resolve_voice_bot(block.bot.as_ref(), directory) {
+                        Ok(bot) => {
+                            out.push(Command::StartListening {
+                                bot,
+                                direction: block.direction,
+                                channels: block.channels,
+                                sample_rate: block.sample_rate,
+                            });
+                            let timer = self.start_timer(LISTEN_START_MS, out);
+                            self.phase = Phase::Listening {
+                                node: node.id.clone(),
+                                timer,
+                            };
+                        }
+                        Err(reason) => {
+                            self.record(
+                                now,
+                                Some(&node.id),
+                                Step::Note {
+                                    text: format!("the call is not being listened to: {reason}"),
+                                },
+                            );
+                            self.exit(&node.id, port::FAILED, reason, now, directory, out);
+                        }
+                    }
                     return;
                 }
                 Block::Translate(block) => {
@@ -3119,6 +3189,59 @@ impl CallExecutor {
                 self.exit(&node, port::FAILED, reason, now, directory, out);
             }
             _ => self.phase = Phase::Transcribing { node, timer },
+        }
+    }
+
+    // ── listening to the call ────────────────────────────────────────────────
+
+    /// The listener's copy started, or did not and why. Either way the call carries on: `next` when the copy
+    /// is running (or will be the moment there is audio), `failed` when it is not. As for a transcript, a
+    /// copy of a call is not a part of it, so nothing here is worth the call.
+    fn listening_event(
+        &mut self,
+        node: NodeId,
+        timer: TimerId,
+        event: Event,
+        now: Timestamp,
+        directory: &dyn Directory,
+        out: &mut Vec<Command>,
+    ) {
+        match event {
+            Event::ListeningStarted => {
+                out.push(Command::CancelTimer { timer });
+                self.exit(
+                    &node,
+                    port::NEXT,
+                    "listening".to_owned(),
+                    now,
+                    directory,
+                    out,
+                );
+            }
+            Event::ListeningUnavailable { reason } => {
+                out.push(Command::CancelTimer { timer });
+                self.record(
+                    now,
+                    Some(&node),
+                    Step::Note {
+                        text: format!("the call is not being listened to: {reason}"),
+                    },
+                );
+                self.exit(&node, port::FAILED, reason, now, directory, out);
+            }
+            // Nothing answered: the same exit as a refusal, for the reason the transcript's gives.
+            Event::TimerFired { timer: fired } if fired == timer => {
+                let reason = format!("nothing answered within {LISTEN_START_MS} ms");
+                self.record(
+                    now,
+                    Some(&node),
+                    Step::Note {
+                        text: format!("the call is not being listened to: {reason}"),
+                    },
+                );
+                self.exit(&node, port::FAILED, reason, now, directory, out);
+            }
+            _ => self.phase = Phase::Listening { node, timer },
         }
     }
 
@@ -5492,6 +5615,7 @@ impl CallExecutor {
             Phase::Settling(SettlingState { node, .. })
             | Phase::Voicemail(VoicemailState { node, .. })
             | Phase::Transcribing { node, .. }
+            | Phase::Listening { node, .. }
             | Phase::Translating { node, .. }
             // Nothing to undo here either, and deliberately nothing to cancel: the write is already
             // with the adapter, and whoever dialled the code meant it. Hanging up before the
@@ -5574,6 +5698,19 @@ impl CallExecutor {
                     Some(&node),
                     Step::Note {
                         text: format!("the call is not being transcribed: {reason}"),
+                    },
+                );
+                self.exit(&node, port::FAILED, reason, now, directory, out);
+                return;
+            }
+            // The same as a transcript: a listener's copy is a copy of the call and not a part of it, so a
+            // backend that cannot start one sends the call out of `failed` and does not end it.
+            Phase::Listening { node, .. } => {
+                self.record(
+                    now,
+                    Some(&node),
+                    Step::Note {
+                        text: format!("the call is not being listened to: {reason}"),
                     },
                 );
                 self.exit(&node, port::FAILED, reason, now, directory, out);
@@ -5823,6 +5960,7 @@ impl CallExecutor {
                 ..
             }) => Some(*timer),
             Phase::Transcribing { timer, .. }
+            | Phase::Listening { timer, .. }
             | Phase::Translating { timer, .. }
             | Phase::PickingUpACall { timer, .. }
             | Phase::PreparingABot { timer, .. }

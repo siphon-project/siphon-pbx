@@ -152,6 +152,9 @@ pub enum Block {
     DialOut(DialOut),
     /// Start transcribing the call. The call carries on; the transcript is made when it ends.
     Transcribe(Transcribe),
+    /// Stream a live copy of the call's audio to one of the organisation's own WebSocket listeners. The call
+    /// carries on either way.
+    Listen(Listen),
     /// Translate the call between its two parties from here on, once it connects. The call carries on;
     /// each party hears only the bot's translation.
     Translate(Translate),
@@ -192,6 +195,7 @@ pub enum BlockKind {
     Queue,
     DialOut,
     Transcribe,
+    Listen,
     Translate,
     RecordCall,
     Voicemail,
@@ -201,7 +205,7 @@ pub enum BlockKind {
 
 impl BlockKind {
     /// Every kind of block, in the order the editor lists them.
-    pub const ALL: [BlockKind; 29] = [
+    pub const ALL: [BlockKind; 30] = [
         Self::Inbound,
         Self::Outbound,
         Self::Destination,
@@ -225,6 +229,7 @@ impl BlockKind {
         Self::Voicemail,
         Self::RecordCall,
         Self::Transcribe,
+        Self::Listen,
         Self::Translate,
         Self::PrepareVoiceBot,
         Self::VoiceBot,
@@ -260,6 +265,7 @@ impl BlockKind {
             Self::Queue => "queue",
             Self::DialOut => "dial_out",
             Self::Transcribe => "transcribe",
+            Self::Listen => "listen",
             Self::Translate => "translate",
             Self::RecordCall => "record_call",
             Self::Voicemail => "voicemail",
@@ -332,9 +338,14 @@ impl BlockKind {
             // started before the bot needs nothing of the sort: siphon-rtp 0.15.4 carries it across
             // the takeover, so a Record step may precede a voice block.
             | Self::RecordCall => true,
+            // A listener's copy is taken off the engine's pipeline like a transcript's, but unlike a
+            // transcript's it does not ask a bot to hand the leg back first: it pauses while a bot holds
+            // the leg (a tee is refused on a taken-over call) and the adapter starts it again when the bot
+            // lets go, so a bot may come before or after it.
+            Self::Listen
             // Preparing a bot is a webhook and a wait: it neither plays to nor listens to the caller,
             // and it runs while the call is still ringing, before any media is anchored.
-            Self::VoiceBot
+            | Self::VoiceBot
             | Self::PrepareVoiceBot
             | Self::VoiceMenu
             | Self::HangUp
@@ -386,6 +397,7 @@ impl Block {
             Self::Queue(_) => BlockKind::Queue,
             Self::DialOut(_) => BlockKind::DialOut,
             Self::Transcribe(_) => BlockKind::Transcribe,
+            Self::Listen(_) => BlockKind::Listen,
             Self::Translate(_) => BlockKind::Translate,
             Self::RecordCall(_) => BlockKind::RecordCall,
             Self::Voicemail(_) => BlockKind::Voicemail,
@@ -516,6 +528,7 @@ impl Block {
             // author has to make, and leaving it unwired would silently carry on unrecorded. The
             // commonest answer is to carry on anyway, which is one cable to draw and says so.
             Self::Transcribe(_)
+            | Self::Listen(_)
             | Self::Translate(_)
             | Self::SetOverride(_)
             | Self::SetCallHandling(_)
@@ -1487,6 +1500,105 @@ pub struct Transcribe {
     pub summarise: bool,
 }
 
+/// Which party's audio a Listen step streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListenDirection {
+    /// The caller's audio only.
+    Caller,
+    /// The audio of whoever the call connects to, only.
+    Callee,
+    /// Both parties.
+    #[default]
+    Both,
+}
+
+impl ListenDirection {
+    /// The name the media engine's `stream_start` takes.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Caller => "caller",
+            Self::Callee => "callee",
+            Self::Both => "both",
+        }
+    }
+}
+
+/// How a Listen step lays the audio out on the socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListenChannels {
+    /// One party on each channel, the caller on channel 0 and the callee on channel 1, so which of them
+    /// spoke is read off the channel. Only meaningful for [`ListenDirection::Both`].
+    #[default]
+    Stereo,
+    /// Everything mixed to one channel.
+    Mono,
+}
+
+impl ListenChannels {
+    /// How many channels the media engine is asked for.
+    pub fn count(self) -> u8 {
+        match self {
+            Self::Stereo => 2,
+            Self::Mono => 1,
+        }
+    }
+}
+
+/// The wire rate a Listen step streams at when a flow does not say.
+pub const DEFAULT_LISTEN_SAMPLE_RATE: u32 = 16_000;
+/// The lowest wire rate the media engine takes for a tee.
+pub const MIN_LISTEN_SAMPLE_RATE: u32 = 8_000;
+/// The highest wire rate the media engine takes for a tee.
+pub const MAX_LISTEN_SAMPLE_RATE: u32 = 48_000;
+/// Wire rates are whole multiples of this, so a frame holds a whole number of samples a millisecond.
+pub const LISTEN_SAMPLE_RATE_STEP: u32 = 1_000;
+
+fn default_listen_sample_rate() -> u32 {
+    DEFAULT_LISTEN_SAMPLE_RATE
+}
+
+/// Stream a live copy of the call's audio to a WebSocket listener of the organisation's own.
+///
+/// The step starts the copy and the call carries straight on through `next`; it never holds the caller
+/// and never changes what either party hears. The listener is one of the organisation's voice bots,
+/// registered the way a voice bot is (address, signing secret, a session token for the call), and it
+/// reads the audio send-only. A listener that is slow or goes away loses frames, never the call.
+///
+/// **This step is the consent, and the only switch.** Nothing is streamed anywhere unless a flow the
+/// call ran through has one of these in it, there is no organisation-wide setting that turns it on, and
+/// a flow without the step sends nothing anywhere. Adding it is the decision to let the organisation's
+/// listener hear the call, and whoever adds it is deciding for the parties who are not asked.
+///
+/// `failed` is the copy not starting: the organisation has no such bot, or the media engine would not
+/// start it. The call carries on either way.
+///
+/// **One copy per call, for now.** The media engine holds one tee per call, so a call cannot be both
+/// listened to and transcribed: the validator refuses the two on one path.
+///
+/// **Paused under a voice bot.** A voice bot that holds the caller's leg takes it off the engine's
+/// pipeline, which the copy is taken from, so the copy stops while a bot has the leg and starts again
+/// when it lets go and when the call is bridged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Listen {
+    /// Which of the organisation's bots listens. `None` resolves to the organisation's bot while it has
+    /// exactly one, exactly as a voice block's does; see [`VoiceBot::bot`].
+    #[serde(default)]
+    pub bot: Option<VoiceBotId>,
+    /// Whose audio is streamed. Both parties unless a flow says otherwise.
+    #[serde(default)]
+    pub direction: ListenDirection,
+    /// Stereo with one party on each channel, or everything mixed to mono.
+    #[serde(default)]
+    pub channels: ListenChannels,
+    /// The wire rate in hertz: a multiple of 1000 from 8000 to 48000. The audio is resampled to it, so it
+    /// is the listener's own rate and not the call's.
+    #[serde(default = "default_listen_sample_rate")]
+    pub sample_rate: u32,
+}
+
 /// Translate the call between its two parties, from the moment it connects.
 ///
 /// A bot sits between the caller and whoever answers, and each hears only the bot's translation of what
@@ -1759,6 +1871,14 @@ impl Block {
             | Self::Translate(_)
             | Self::Reject(_)
             | Self::HangUp => Vec::new(),
+            // The listener is one of the organisation's bots, named the way a voice block names its bot:
+            // deleting a bot a flow listens through is refused, as it is for a voice block.
+            Self::Listen(block) => block
+                .bot
+                .as_ref()
+                .map(Reference::VoiceBot)
+                .into_iter()
+                .collect(),
             // A block's transfer destinations are named too, so removing one a flow narrows its bot to is
             // refused as deleting a bot it names is.
             Self::VoiceBot(block) => block

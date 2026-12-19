@@ -316,6 +316,12 @@
 #                                      `summarise: true` here, which the step above leaves off, so the
 #                                      summariser's own leg to the language model is exercised apart from
 #                                      the transcript's
+#   a listen step                    the call's audio streamed to the organisation's own listener, a voice bot
+#                                      named by the step: the engine dials it twice (the anchored leg's mono
+#                                      copy, then the stereo one re-issued after the bridge, with audio on
+#                                      both channels), its brief is read on the voice route as a listen
+#                                      session and a credential that is not its own opens nothing, and the
+#                                      call carries on through the step's next port
 #
 # The offline-ring case proves the dial verb is wired end to end against the real stack (the extension is
 # not registered, so siphon-sip answers "no contact"); the ring group above is the case where a registered
@@ -373,6 +379,9 @@ PROVIDER_PORT=9112
 # voice runtime and its provider (9111-9112), and of every port the stack binds there (5060, 5061, 8080,
 # 8081, 8090, 8888, 9060, 9091, 9092, 9109).
 TRANSCRIBER_PORT=9200
+# Where the stub listener of a Listen step listens: the same namespace, clear of the transcriber, the stub
+# bots (9101-9103) and the translator's 9201.
+LISTENER_PORT=9202
 # Where the fake carrier's registrar listens, inside the same namespace: clear of every port the stack
 # binds, of the SIPp signalling ports (5070-5086) and of the loopback carrier's 5090.
 REGISTRAR_PORT=5092
@@ -7385,6 +7394,135 @@ early_id="$(jq -r .id <<<"$early_record")"
 api_call GET "/calls/$early_id/transcript" >"$work/early-transcript-$run.json"
 python3 "$here/transcript_check.py" "$work/early-transcript-$run.json" --callee-after-the-start ||
   fail "the stored transcript is not a transcript of this conversation (the faults are above)"
+
+fi
+if step 2 "a listen step: the call's audio is streamed to the organisation's own listener, in stereo once both parties are joined, and the call carries on"; then
+# **Listen is the transcribe step's shape without a transcript.** The tee, the anchored mono copy and the
+# re-issue after the bridge are the same engine behaviour, so the streams are asserted as the transcribed
+# conversation asserts them. What is different, and asserted here: the listener is a voice bot, its brief is
+# read on the voice route and says `listen`, and nothing is posted back (a listener has no report route).
+cp "$here/stub_transcriber.py" "$work/scenarios/stub_transcriber.py"
+cp "$here/invite_transcribed_uac.xml" "$work/scenarios/invite_transcribed_uac.xml"
+cp "$here/carrier_answers_bridged_uas.xml" "$work/scenarios/carrier_answers_bridged_uas.xml"
+cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
+
+listener_secret="a-listener-secret-for-this-run"
+listener_port="$LISTENER_PORT"
+listener_bot_id="$(upsert_stub_bot "Call listener" "$listener_port" "$listener_secret")"
+[ -n "$listener_bot_id" ] || fail "the listener's voice bot was configured without an id"
+
+listen_flow="$(publish_flow "$(jq -cn --arg prompt "$prompt_id" --arg trunk "$carrier_trunk" --arg bot "$listener_bot_id" '{
+  name: "Listened to",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550192"]}},
+    {id: "greeting", position: {x: 200, y: 0}, block: {type: "announcement", prompt: $prompt}},
+    {id: "tap", position: {x: 400, y: 0}, block: {type: "listen", bot: $bot,
+      direction: "both", channels: "stereo", sample_rate: 16000}},
+    {id: "onward", position: {x: 600, y: 0}, block: {type: "dial_out", trunks: [$trunk],
+      number: {form: "e164"}, caller_id: {from: "trunk"}, ring_secs: 30}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "greeting"},
+    {from: "greeting", port: "next", to: "tap"},
+    {from: "tap", port: "next", to: "onward"},
+    {from: "tap", port: "failed", to: "onward"}
+  ]
+}')")"
+[ -n "$listen_flow" ] || fail "the listen flow was not published"
+# Both ports reach the dial out, as the transcribed conversation's do, so the assertions below tell
+# "listened to" from "not listened to" without the far end also differing.
+
+listener_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+  python /scenarios/stub_transcriber.py --host "$stack_address" --port "$listener_port" \
+  --pbx "http://$stack_address:8080" --secret "$listener_secret" \
+  --wrong-secret "a-credential-that-is-not-this-listeners" \
+  --brief-path "/voice/sessions/{session}" --no-post \
+  --connections 2 --max-secs 25)"
+listener_listening=""
+for _ in $(seq 40); do
+  if [ "$(said "$listener_container" "is listening on")" -ge 1 ]; then
+    listener_listening=1
+    break
+  fi
+  sleep 0.25
+done
+[ -n "$listener_listening" ] || {
+  docker logs "$listener_container" 2>&1 | tail -n 20 >&2
+  fail "the stub listener did not start listening"
+}
+
+listen_carrier="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/carrier_answers_bridged_uas.xml \
+  -i "$stack_address" -p 5090 -mi "$stack_address" -mp 6093 \
+  -m 10 -timeout 120s)"
+
+call_id="e2e-listened-$run@example.invalid"
+listen_reissues_before="$(logged siphon-pbx "the copy of the call's audio is running again")"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_transcribed_uac.xml \
+  -i "$stack_address" -p 5079 -mi "$stack_address" -mp 6079 \
+  -s +15550192 -cid_str "$call_id" \
+  -m 1 -timeout 90s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$listener_container" 2>&1 | tail -n 30 >&2
+  docker logs "$listen_carrier" 2>&1 | tail -n 20 >&2
+  docker rm --force "$listener_container" "$listen_carrier" >/dev/null 2>&1 || true
+  fail "the listened-to call did not complete"
+fi
+
+# Bounded, as the transcribed conversation's wait is: a listener dialled once would sit in accept().
+for _ in $(seq 60); do
+  if [ "$(docker inspect --format '{{.State.Running}}' "$listener_container" 2>/dev/null)" = false ]; then
+    break
+  fi
+  sleep 1
+done
+docker logs "$listener_container" >"$work/listener-$run.log" 2>&1 || true
+docker rm --force "$listener_container" "$listen_carrier" >/dev/null 2>&1 || true
+listener_saw="$(grep -F 'summary: ' "$work/listener-$run.log" | tail -n 1 | cut -d' ' -f2- || true)"
+[ -n "$listener_saw" ] || {
+  tail -n 40 "$work/listener-$run.log" >&2
+  fail "the stub listener printed no summary, so no copy of the call's audio reached it"
+}
+
+jq -e '.streams | length == 2' <<<"$listener_saw" >/dev/null || {
+  printf '%s\n' "$listener_saw" >&2
+  fail "the engine dialled the listener $(jq -r '.streams | length' <<<"$listener_saw") time(s): a \
+conversation needs the copy started again after the bridge takes it down"
+}
+jq -e '.streams[0] | .channels == 1 and .tracks == ["inbound"]' <<<"$listener_saw" >/dev/null ||
+  fail "the copy on the anchored leg should carry the caller alone, in mono"
+jq -e '.streams[1] | .channels == 2 and .tracks == ["inbound", "outbound"] and .sample_rate == 16000' \
+  <<<"$listener_saw" >/dev/null || {
+  printf '%s\n' "$listener_saw" >&2
+  fail "the copy re-issued after the bridge should carry both parties, interleaved, at the step's rate"
+}
+jq -e '.streams[1] | .frames > 0 and .spoke == [true, true]' <<<"$listener_saw" >/dev/null || {
+  printf '%s\n' "$listener_saw" >&2
+  fail "the listener's copy of the conversation carried no audio on both channels"
+}
+# The brief is a listen session's, read with the listener's own secret, and refused for any other.
+jq -e '.streams[0].brief_status == 200 and .streams[0].brief.kind == "listen" and .streams[0].brief.call_id != ""' \
+  <<<"$listener_saw" >/dev/null ||
+  fail "the listener could not read a listen brief: $(jq -c '.streams[0] | {brief_status, brief}' <<<"$listener_saw")"
+jq -e '.streams[0].wrong_secret_status != 200' <<<"$listener_saw" >/dev/null ||
+  fail "a credential that is not the listener's opened its live session"
+# Nothing was posted: a listener has no report route, and the stub was told not to try.
+jq -e '.post_statuses == []' <<<"$listener_saw" >/dev/null ||
+  fail "the listener posted something back: $(jq -c '.post_statuses' <<<"$listener_saw")"
+[ "$(logged siphon-pbx "the copy of the call's audio is running again")" -gt "$listen_reissues_before" ] ||
+  fail "siphon-pbx did not report re-starting the listener's copy after the two parties were joined"
+
+listen_record="$(call_record "$call_id")"
+jq -e '.trace | any(.node == "tap" and .step == "left" and .port == "next")' <<<"$listen_record" >/dev/null ||
+  fail "the listen step did not take its next port: $(jq -c '[.trace[] | select(.node == "tap")]' <<<"$listen_record")"
+printf '   (listener streams %s; conversation %s frames, peaks %s)\n' \
+  "$(jq -r '.streams | length' <<<"$listener_saw")" \
+  "$(jq -r '.streams[1].frames' <<<"$listener_saw")" \
+  "$(jq -c '.streams[1].peaks' <<<"$listener_saw")"
 
 fi
 if step 2 "a translated call: both parties are split to the translator, its brief says whose channel is whose, and the call keeps how long it was translated"; then

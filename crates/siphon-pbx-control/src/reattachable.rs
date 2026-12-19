@@ -9,7 +9,8 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use crate::control::{
     BotLeg, CallControl, CallerOrigin, ImsLeg, OutboundLeg, PresentedCaller, RecordingFuture,
-    RecordingKind, RingTarget, SourcePlacement, TeamsCaller, TeamsLeg, VerbFuture, WhenAnswered,
+    RecordingKind, RingTarget, SourcePlacement, TeamsCaller, TeamsLeg, TeeShape, VerbFuture,
+    WhenAnswered,
 };
 
 /// A [`CallControl`] whose handle on the call can be replaced.
@@ -209,9 +210,9 @@ impl CallControl for Reattachable {
         let handle = self.handle();
         Box::pin(async move { handle.detach_bot().await })
     }
-    fn attach_tee(&self, ws_uri: String) -> VerbFuture<'_> {
+    fn attach_tee(&self, ws_uri: String, shape: TeeShape) -> VerbFuture<'_> {
         let handle = self.handle();
-        Box::pin(async move { handle.attach_tee(ws_uri).await })
+        Box::pin(async move { handle.attach_tee(ws_uri, shape).await })
     }
     fn detach_tee(&self) -> VerbFuture<'_> {
         let handle = self.handle();
@@ -319,7 +320,7 @@ mod tests {
             accept_refer_out(leg: OutboundLeg, survivor: CallerOrigin) -> VerbFuture<'_>;
             accept_refer_to_teams(leg: TeamsLeg, survivor: CallerOrigin) -> VerbFuture<'_>;
             detach_bot() -> VerbFuture<'_>;
-            attach_tee(ws_uri: String) -> VerbFuture<'_>;
+            attach_tee(ws_uri: String, shape: TeeShape) -> VerbFuture<'_>;
             detach_tee() -> VerbFuture<'_>;
             attach_split(ws_uri: String, sample_rate: u32) -> VerbFuture<'_>;
             detach_split() -> VerbFuture<'_>;

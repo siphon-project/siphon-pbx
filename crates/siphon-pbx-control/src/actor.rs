@@ -33,7 +33,7 @@ use siphon_pbx_flow::model::{CallerId, Flow};
 use crate::announcements::AnnouncementSource;
 use crate::control::{
     BotLeg, CallControl, CallerOrigin, OutboundLeg, PresentedCaller, RecordingKind, RingTarget,
-    SourcePlacement, TeamsLeg, VerbError, WhenAnswered,
+    SourcePlacement, TeamsLeg, TeeShape, VerbError, WhenAnswered,
 };
 use crate::diversion;
 use crate::history::CallHistory;
@@ -58,6 +58,13 @@ use translation::TranslationCall;
 /// What siphon-sip is told a dropped call was dropped for. It reaches its log and its CDR, which
 /// records the call as ended by the control plane with no response code.
 const UNSOLICITED: &str = "unsolicited";
+
+/// What a listener's brief says it is for, in the field a voice bot reads as its instructions. A listener
+/// takes no part in the call, and saying so in the brief is what stops a bot built for conversations from
+/// answering a stream it was only meant to hear.
+const LISTENER_BRIEF: &str = "This is a send-only copy of a call's audio, streamed to you as the call goes on. \
+     You are not a party to the call: nothing you send is heard by either of them, and there is nothing to \
+     report. The copy stops while a voice bot holds the caller's leg and starts again when it lets go.";
 
 /// The `Reason` header (RFC 3326) on the BYE every leg of a call gets when an administrator ends it from
 /// the console, so the far end's log says the call was ended on purpose: Q.850 cause 16, normal clearing,
@@ -1541,6 +1548,7 @@ pub(crate) async fn run_flow(
         prepared: None,
         pool_slot: None,
         bot_attached: false,
+        listener: None,
         inputs,
         queued: None,
         alerting: None,
@@ -1858,8 +1866,8 @@ pub(crate) async fn run_flow(
                                 reason,
                                 frames_sent,
                                 frames_dropped,
-                                "the copy of the call's audio stopped before the call did, so the \
-                                 transcript will cover only part of the conversation"
+                                "the copy of the call's audio stopped before the call did, so what \
+                                 it fed (a transcript, or a listener) covers only part of the conversation"
                             );
                         } else {
                             tracing::info!(
@@ -2043,6 +2051,8 @@ pub(crate) async fn run_flow(
     // still present, so "every path" is not a thing to take on trust. Idempotent, and the adapter's tests
     // assert the store is empty by the time a call is over.
     calling.release_voice(services);
+    // And the listener's session, for the same reason: its token must not outlive the call it names.
+    calling.release_listener(services);
     calling.discard_remote_audio(services).await;
     // And a bot a Prepare bot block got ready that nothing took: a caller who hung up while it was ringing,
     // or a flow that ended there. Told once that the call is not coming, and its token dies with the call.
@@ -2357,6 +2367,9 @@ struct Calling<'a> {
     /// Conflating the two made a second voice block look like a call answered with no bot at all, and it
     /// took the refusal meant for a flow that plays a prompt first.
     bot_attached: bool,
+    /// The session a Listen step opened for this call's listener, while there is one. Closed with the call, on
+    /// every path, so its token dies with what it names; the copy it names is [`Calling::media`]'s tee.
+    listener: Option<SessionToken>,
     /// The transcription this call is having, once a Transcribe step has started one. A per-call media
     /// intent that outlives the step: the flow leaves by `next` and the copy runs to the end of the call,
     /// which is what `siphon_pbx_flow::model::Transcribe` means by "from here on" and what the validator's
@@ -6342,6 +6355,20 @@ impl Calling<'_> {
                 self.start_transcription(summarise, executor, services, directory, tenant)
                     .await
             }
+            Action::StartListening {
+                bot,
+                direction,
+                channels,
+                sample_rate,
+            } => {
+                let shape = TeeShape {
+                    direction,
+                    channels,
+                    sample_rate: Some(sample_rate),
+                };
+                self.start_listening(&bot, shape, executor, services, directory, tenant)
+                    .await
+            }
             Action::StartTranslation {
                 caller_language,
                 callee_language,
@@ -6371,6 +6398,7 @@ impl Calling<'_> {
                         sip_call_id = self.sip_call_id,
                         "the voice bot let go of the caller's audio, which is back on the media engine"
                     );
+                    self.resume_the_listener().await;
                     Step::Next
                 }
                 // Not smoothed over: the bot still has the audio, so whatever the flow does next would be
@@ -6883,6 +6911,26 @@ impl Calling<'_> {
             media: reached.media,
             audio: reached.audio,
         };
+        // A listener's copy stands down before the bot is given the leg: the engine refuses a takeover on a
+        // teed call, and a tee on a taken-over one. Not the call's failure: the copy is a record, and the bot
+        // is what the caller is waiting for. If the engine will not take the copy off, the bot would be
+        // refused the leg, so it is not asked.
+        if let Err(reason) = self.media.pause_the_tee(self.control).await {
+            self.release_voice(services);
+            tracing::error!(
+                sip_call_id = self.sip_call_id,
+                %bot,
+                reason,
+                "the listener's copy of the call could not be stood down, so the voice bot cannot be given \
+                 the caller's leg"
+            );
+            return self.bot_unavailable(
+                &format!("the listener's copy of the call could not be stood down: {reason}"),
+                executor,
+                services,
+                directory,
+            );
+        }
         let outcome = if repointing || attaching_to_the_engines_own_leg {
             // The caller's origin goes to both shapes, because both name a media profile with it: the
             // answer builds the leg from that profile, the attach reads its bridge settings off it.
@@ -6921,6 +6969,8 @@ impl Calling<'_> {
             }
             Err(error) => {
                 self.release_voice(services);
+                // The bot did not get the leg, so a listener's copy that stood down for it starts again.
+                self.resume_the_listener().await;
                 tracing::error!(
                     sip_call_id = self.sip_call_id,
                     %bot,
@@ -7280,6 +7330,27 @@ impl Calling<'_> {
         directory: &StaticDirectory,
         tenant: &TenantId,
     ) -> Step {
+        // One copy of a call's audio at a time, and a listener holds it. The validator refuses the two on one
+        // path; this is the backstop for a call that reaches both by different flows (a hand-over to another
+        // flow), and it is checked before a session is opened so a refusal leaves nothing behind.
+        if self
+            .media
+            .tee
+            .as_ref()
+            .is_some_and(|tee| tee.for_a_listener)
+        {
+            tracing::error!(
+                sip_call_id = self.sip_call_id,
+                "the call is already streaming a copy of its audio to a listener, and the media engine holds \
+                 one per call, so it is not transcribed"
+            );
+            return self.not_transcribed(
+                "the call is already streaming its audio to a listener, and only one copy is possible",
+                executor,
+                services,
+                directory,
+            );
+        }
         let ws_uri = match services
             .transcription
             .start(tenant, self.sip_call_id, summarise)
@@ -7414,6 +7485,242 @@ impl Calling<'_> {
                 media_intent::Reattached::Recording { .. } | media_intent::Reattached::Translation,
             ) => {}
         }
+    }
+
+    /// Start copying this call's audio to one of the organisation's own listeners.
+    ///
+    /// **The step is the consent and the only consent**, as a Transcribe step is: nothing is streamed unless
+    /// a flow the call ran through has a Listen step in it.
+    ///
+    /// The listener is one of the organisation's voice bots, reached and told about the call exactly as a
+    /// voice block's is: the same endpoint, the same session token naming the call, the same brief (who is
+    /// on it, as the bot's own context setting allows), the same signing secret on its own routes. What
+    /// differs is the session's kind, which takes no reports: a listener is a bystander and cannot steer
+    /// the call.
+    ///
+    /// **Every failure takes the block's `failed` port and none of them ends the call**, for the reason a
+    /// transcript's do: a copy of a call is not a part of it. The reason goes in the trace.
+    ///
+    /// **One copy per call.** The media engine holds one tee, so a second asked for here, a transcript's or
+    /// another listener's, is refused rather than allowed to replace the first without a word. The validator
+    /// refuses the arrangement on one path; this backstops a call that reaches both by different flows.
+    /// Lift both together when several tees by `stream_id` can be pinned.
+    ///
+    /// **Under a bot.** A copy asked for while a voice bot holds the leg is recorded as paused and starts
+    /// when the bot lets go; see [`MediaIntents::pause_the_tee`].
+    async fn start_listening(
+        &mut self,
+        bot: &VoiceBotId,
+        shape: TeeShape,
+        executor: &mut CallExecutor,
+        services: &Services,
+        directory: &StaticDirectory,
+        tenant: &TenantId,
+    ) -> Step {
+        if self.media.tee.is_some() {
+            tracing::error!(
+                sip_call_id = self.sip_call_id,
+                %bot,
+                "the call already has a copy of its audio streaming out, and the media engine holds one \
+                 per call, so it is not streamed to the listener"
+            );
+            return self.not_listened_to(
+                "the call is already streaming its audio somewhere else, and only one copy is possible",
+                executor,
+                services,
+                directory,
+            );
+        }
+        let reached = match services.resolver.voice_bot(tenant, bot.as_str()).await {
+            Ok(Some(reached)) => reached,
+            Ok(None) => {
+                tracing::info!(
+                    sip_call_id = self.sip_call_id,
+                    %bot,
+                    "the voice bot this Listen step names is gone, so the step takes its failed port"
+                );
+                return self.not_listened_to(
+                    "the listener is no longer configured",
+                    executor,
+                    services,
+                    directory,
+                );
+            }
+            Err(error) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    %bot,
+                    %error,
+                    "the listener's address could not be read"
+                );
+                return self.not_listened_to(
+                    &format!("the listener's address could not be read: {error}"),
+                    executor,
+                    services,
+                    directory,
+                );
+            }
+        };
+        let context = match self
+            .bot_context(reached.context, bot, None, services, tenant)
+            .await
+        {
+            Ok(context) => context,
+            Err(reason) => return self.not_listened_to(&reason, executor, services, directory),
+        };
+        let token = match services.voice_sessions.mint() {
+            Ok(token) => token,
+            Err(error) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    %error,
+                    "a listener's session token could not be created"
+                );
+                return self.not_listened_to(
+                    "a listener session could not be opened",
+                    executor,
+                    services,
+                    directory,
+                );
+            }
+        };
+        let brief = SessionBrief {
+            external_ref: self.external_ref.clone(),
+            call_id: self.sip_call_id.to_owned(),
+            instructions: LISTENER_BRIEF.to_owned(),
+            options: Vec::new(),
+            deadline_secs: 0,
+            media: reached.media,
+            audio: siphon_pbx_core::voice_bot_audio::effective(reached.media, &reached.audio),
+            context,
+            kind: siphon_pbx_core::voice_sessions::SessionKind::Listen,
+            web_call: self.call_facts.web_call.clone(),
+            summary: None,
+        };
+        let owner = SessionOwner {
+            tenant: tenant.clone(),
+            bot: siphon_pbx_core::VoiceBotId::new(bot.as_str()),
+        };
+        let ws_uri = reached.endpoint.for_call(token.as_str());
+        // A listener reports nothing, so nothing reads the channel: dropping the receiver is how the session
+        // is opened without a forwarder to leak.
+        drop(services.voice_sessions.open(token.clone(), &owner, brief));
+        self.listener = Some(token);
+        // Nothing has answered the call, so the engine has no audio to copy and would refuse the verb: the
+        // intent is kept and the copy starts the moment there is audio (`start_a_waiting_copy`). A bot
+        // that already holds the leg is the same: the copy is kept paused and starts when it lets go.
+        if !self.answered || self.bot_attached {
+            let mut tee = if self.answered {
+                media_intent::Tee::for_a_listener(ws_uri, shape)
+            } else {
+                media_intent::Tee::a_listener_waiting(ws_uri, shape)
+            };
+            tee.paused = self.bot_attached;
+            self.media.tee = Some(tee);
+            tracing::info!(
+                sip_call_id = self.sip_call_id,
+                %bot,
+                bot_holds_the_leg = self.bot_attached,
+                "the call has no audio to copy yet, so the copy for the listener starts when it has"
+            );
+            return Step::Restart(executor.handle(
+                services.clock.now(),
+                Event::ListeningStarted,
+                directory,
+            ));
+        }
+        self.media.tee = Some(media_intent::Tee::for_a_listener(ws_uri, shape));
+        let outcome = self.media.start_tee(self.control).await;
+        match Self::tee_outcome(outcome) {
+            Ok(()) => {
+                tracing::info!(
+                    sip_call_id = self.sip_call_id,
+                    %bot,
+                    "a copy of the call's audio is on its way to the listener"
+                );
+                Step::Restart(executor.handle(
+                    services.clock.now(),
+                    Event::ListeningStarted,
+                    directory,
+                ))
+            }
+            Err(error) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    %bot,
+                    %error,
+                    "the call's audio could not be copied to the listener"
+                );
+                // The flow is told the call is not listened to, so no intent may be left to be asked for at
+                // the next bridge, and the session is closed with it.
+                self.media.tee = None;
+                self.release_listener(services);
+                self.not_listened_to(
+                    &format!("the media engine would not copy the call's audio: {error}"),
+                    executor,
+                    services,
+                    directory,
+                )
+            }
+        }
+    }
+
+    /// Take the Listen block's `failed` port, with `reason` for the trace and the call log.
+    ///
+    /// Does not close the call's listener session: a refusal made before any session was opened (a second
+    /// copy asked for) must leave the first listener's alone, and the one path that opens a session and then
+    /// fails closes it itself.
+    fn not_listened_to(
+        &self,
+        reason: &str,
+        executor: &mut CallExecutor,
+        services: &Services,
+        directory: &StaticDirectory,
+    ) -> Step {
+        Step::Restart(executor.handle(
+            services.clock.now(),
+            Event::ListeningUnavailable {
+                reason: reason.to_owned(),
+            },
+            directory,
+        ))
+    }
+
+    /// Close the listener's session, if the call has one. Idempotent, and run on every path out of the call.
+    fn release_listener(&mut self, services: &Services) {
+        if let Some(token) = self.listener.take() {
+            services.voice_sessions.close(&token);
+        }
+    }
+
+    /// Start the listener's copy again after a voice bot let go of the caller's leg, or did not get it.
+    ///
+    /// Nothing to do on a call with no listener. A copy that cannot be started again is logged loudly and
+    /// dropped, never the call's failure: the flow left the Listen step long ago, so there is no port to take.
+    async fn resume_the_listener(&mut self) {
+        if !self.media.tee.as_ref().is_some_and(|tee| tee.paused) {
+            return;
+        }
+        match self.media.resume_the_tee(self.control).await {
+            Some(media_intent::Reattached::Tee) => tracing::info!(
+                sip_call_id = self.sip_call_id,
+                "the voice bot let go of the leg, so the copy of the call's audio for the listener is \
+                 running again"
+            ),
+            Some(media_intent::Reattached::Lost { what, reason }) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    what,
+                    reason,
+                    "the listener is NOT hearing the call any more: the voice bot let go of the leg and \
+                     the media engine would not start the copy again"
+                );
+                self.media.tee = None;
+            }
+            // Still waiting for audio: `start_a_waiting_copy` starts it the moment there is some.
+            Some(_) | None => {}
+        }
+        self.start_a_waiting_copy().await;
     }
 
     /// Take the Transcribe block's `failed` port, with `reason` for the trace and the call log.
@@ -8566,10 +8873,23 @@ impl Calling<'_> {
             media: voice.media,
             audio: voice.audio,
         };
-        self.control
-            .attach_bot(self.caller_origin, leg, voice.ws_uri.clone())
+        let ws_uri = voice.ws_uri.clone();
+        self.media
+            .pause_the_tee(self.control)
             .await
-            .map_err(|error| format!("the caller could not be given back to the bot: {error}"))?;
+            .map_err(|reason| {
+                format!("the listener's copy of the call could not be stood down: {reason}")
+            })?;
+        if let Err(error) = self
+            .control
+            .attach_bot(self.caller_origin, leg, ws_uri)
+            .await
+        {
+            self.resume_the_listener().await;
+            return Err(format!(
+                "the caller could not be given back to the bot: {error}"
+            ));
+        }
         self.bot_attached = true;
         self.anchored = false;
         tracing::info!(
@@ -10378,6 +10698,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::PlayTone { .. } => "play_tone",
         Command::StopPlayback => "stop_playback",
         Command::StartTranscription { .. } => "start_transcription",
+        Command::StartListening { .. } => "start_listening",
         Command::StartTranslation { .. } => "start_translation",
         Command::SetOverride { .. } => "set_override",
         Command::ChangeCallHandling { .. } => "change_call_handling",
@@ -10426,6 +10747,15 @@ fn command_arguments(command: &Command) -> String {
         Command::GoToFlow { flow } => format!("flow={flow}"),
         Command::PlayTone { tone } => format!("tone={tone:?}"),
         Command::StartTranscription { summarise } => format!("summarise={summarise}"),
+        Command::StartListening {
+            bot,
+            direction,
+            channels,
+            sample_rate,
+        } => format!(
+            "bot={bot} direction={} channels={channels:?} sample_rate={sample_rate}",
+            direction.as_str()
+        ),
         Command::StartTranslation {
             caller_language,
             callee_language,
@@ -11508,6 +11838,8 @@ pub(crate) mod tests {
         attach_tee: Result<(), VerbError>,
         detach_tee: Result<(), VerbError>,
         after_tee: Mutex<std::collections::VecDeque<Vec<CallInput>>>,
+        /// The shape each tee was asked for in, in order, so a test can read what the engine was told.
+        tee_shapes: Mutex<Vec<TeeShape>>,
         attach_split: Result<(), VerbError>,
         detach_split: Result<(), VerbError>,
         cancel_dial: Result<(), VerbError>,
@@ -11615,6 +11947,7 @@ pub(crate) mod tests {
                 attach_tee: plan.attach_tee.clone().map_or(Ok(()), Err),
                 detach_tee: plan.detach_tee.clone().map_or(Ok(()), Err),
                 after_tee: Mutex::new(plan.after_tee.clone().into()),
+                tee_shapes: Mutex::new(Vec::new()),
                 attach_split: plan.attach_split.clone().map_or(Ok(()), Err),
                 detach_split: plan.detach_split.clone().map_or(Ok(()), Err),
                 cancel_dial: plan.cancel_dial.clone().map_or(Ok(()), Err),
@@ -11656,6 +11989,14 @@ pub(crate) mod tests {
                     _ => None,
                 })
                 .collect()
+        }
+
+        /// The shape the engine was asked for each copy of the call's audio in, in order.
+        fn tee_shapes(&self) -> Vec<TeeShape> {
+            self.tee_shapes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
         }
 
         /// The addresses the engine was told to copy the call's audio to, in order.
@@ -12172,7 +12513,7 @@ pub(crate) mod tests {
             Box::pin(async move { result })
         }
 
-        fn attach_tee(&self, ws_uri: String) -> VerbFuture<'_> {
+        fn attach_tee(&self, ws_uri: String, shape: TeeShape) -> VerbFuture<'_> {
             // **As strict as the wire, which this fake was not.** siphon-sip has nowhere to attach a tee
             // on a call nothing has answered and refuses the verb as a call it cannot find; a fake that
             // took it anyway is how a Transcribe step at the top of a flow passed here and failed on the
@@ -12183,7 +12524,12 @@ pub(crate) mod tests {
                     Verb::Answer(_) | Verb::AnswerWithBot(..) | Verb::Dial(..)
                 )
             });
+            self.keep_the_brief(&ws_uri);
             self.record(Verb::AttachTee(ws_uri));
+            self.tee_shapes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(shape);
             let result = if has_audio {
                 self.attach_tee.clone()
             } else {
@@ -17092,6 +17438,506 @@ pub(crate) mod tests {
         assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::Answered));
     }
 
+    // ── the Listen step ──────────────────────────────────────────────────────────────────────────────
+
+    fn listen_settings(
+        direction: siphon_pbx_flow::model::ListenDirection,
+        channels: siphon_pbx_flow::model::ListenChannels,
+        sample_rate: u32,
+    ) -> siphon_pbx_flow::model::Listen {
+        siphon_pbx_flow::model::Listen {
+            bot: Some(VoiceBotId::from(BOT_ID)),
+            direction,
+            channels,
+            sample_rate,
+        }
+    }
+
+    /// Greeting, a Listen step, then a ring group. `next` rings the desk; `failed` leads to its own hang-up,
+    /// so the port the call took is the path it visited.
+    fn greeting_then_listen_then_ring(listen: siphon_pbx_flow::model::Listen) -> Flow {
+        flow(
+            vec![
+                node(
+                    "welcome",
+                    Block::Announcement(Announcement {
+                        prompt: PromptId::from("welcome"),
+                    }),
+                ),
+                node("listen", Block::Listen(listen)),
+                node(
+                    "desk",
+                    Block::RingGroup(siphon_pbx_flow::model::RingGroup {
+                        extensions: vec![ExtensionId::from("201")],
+                        strategy: siphon_pbx_flow::model::RingStrategy::All,
+                        timeout_secs: 20,
+                    }),
+                ),
+                node("bye", Block::HangUp),
+                node("not-listened-to", Block::HangUp),
+            ],
+            vec![
+                edge("inbound", port::NEXT, "welcome"),
+                edge("welcome", port::NEXT, "listen"),
+                edge("listen", port::NEXT, "desk"),
+                edge("listen", port::FAILED, "not-listened-to"),
+                edge("desk", port::NO_ANSWER, "bye"),
+                edge("desk", port::BUSY, "bye"),
+                edge("desk", port::UNAVAILABLE, "bye"),
+            ],
+        )
+    }
+
+    fn a_listeners_plan() -> Plan {
+        Plan {
+            voice_bots: vec![(BOT_ID, BOT)],
+            after_tee: vec![tee_on_one_leg()],
+            ring: Some(RingResult::NoAnswer),
+            ..Plan::default()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_listen_step_streams_the_call_to_its_bot_in_the_shape_the_step_chose() {
+        use siphon_pbx_flow::model::{ListenChannels, ListenDirection};
+        // **Every setting the step has, on the wire.** A listener that asked for the callee at 24 kHz mono
+        // and was sent both parties at the call's rate would read healthy from everywhere but its own
+        // decoder, so the shape the engine was asked for is asserted on all three fields, and with a
+        // second shape so that a hard-coded one cannot pass.
+        for (direction, channels, sample_rate) in [
+            (ListenDirection::Callee, ListenChannels::Mono, 24_000),
+            (ListenDirection::Both, ListenChannels::Stereo, 48_000),
+        ] {
+            let finished = run_call(
+                Lookup::Live(greeting_then_listen_then_ring(listen_settings(
+                    direction,
+                    channels,
+                    sample_rate,
+                ))),
+                handover(Some(NUMBER)),
+                a_listeners_plan(),
+                FakeHistory::default(),
+            )
+            .await;
+            assert_eq!(
+                finished.tee_shapes,
+                vec![TeeShape {
+                    direction,
+                    channels,
+                    sample_rate: Some(sample_rate),
+                }],
+                "{direction:?} {channels:?} {sample_rate}: {:?}",
+                finished.verbs
+            );
+            // It is the bot's own address with a session token for this call, not the transcriber's.
+            let [address] = finished.tee_addresses.as_slice() else {
+                panic!("one copy: {:?}", finished.verbs);
+            };
+            assert!(address.starts_with(BOT), "{address}");
+            assert!(address.contains("session="), "{address}");
+            // The brief names the call and says what the session is: a listener's, with nothing to report.
+            let [brief] = finished.briefs.as_slice() else {
+                panic!("one brief: {:?}", finished.briefs);
+            };
+            assert_eq!(
+                brief.kind,
+                siphon_pbx_core::voice_sessions::SessionKind::Listen
+            );
+            assert!(!brief.call_id.is_empty());
+            assert!(brief.options.is_empty());
+            // The step left by `next`, and the call went on to ring the desk.
+            let [record] = finished.records.as_slice() else {
+                panic!("one record: {:?}", finished.records);
+            };
+            let path = visited(record);
+            assert!(path.contains(&"desk".to_owned()), "{path:?}");
+            assert!(!path.contains(&"not-listened-to".to_owned()), "{path:?}");
+            // And its token dies with the call.
+            assert_eq!(finished.live_voice_sessions, 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_listener_may_report_nothing_so_a_bystander_cannot_steer_the_call() {
+        use siphon_pbx_core::voice_sessions::{SessionKind, VoiceReport};
+        // The positive control comes first: a call's own bot may report, so a refusal below is the kind
+        // and not a report that no session would take.
+        assert!(VoiceReport::Finished.is_for(SessionKind::Call));
+        for report in [
+            VoiceReport::Finished,
+            VoiceReport::Failed {
+                reason: "x".to_owned(),
+            },
+            VoiceReport::Chose {
+                option: "sales".to_owned(),
+            },
+            VoiceReport::Accept,
+        ] {
+            assert!(
+                !report.is_for(SessionKind::Listen),
+                "a listener must not be able to say {report:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_listeners_copy_is_reissued_in_the_same_shape_once_the_two_parties_are_joined() {
+        use siphon_pbx_flow::model::{ListenChannels, ListenDirection};
+        // The tee on the anchored leg carries the caller alone and the bridge takes it away, so the same
+        // intent has to come back after the dial, with the same address (one session) and the same shape.
+        let mut plan = a_listeners_plan();
+        plan.after_tee = vec![
+            {
+                let mut events = tee_on_one_leg();
+                events.push(tee_taken_down_by_the_bridge());
+                events
+            },
+            tee_on_the_conversation(),
+        ];
+        plan.branches = a_phone_answers_and_the_caller_hangs_up();
+        plan.ring = None;
+        let finished = run_call(
+            Lookup::Live(greeting_then_listen_then_ring(listen_settings(
+                ListenDirection::Both,
+                ListenChannels::Mono,
+                16_000,
+            ))),
+            handover(Some(NUMBER)),
+            plan,
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.tee_addresses.len(), 2, "{:?}", finished.verbs);
+        assert_eq!(finished.tee_addresses[0], finished.tee_addresses[1]);
+        assert_eq!(finished.tee_shapes.len(), 2);
+        assert_eq!(finished.tee_shapes[0], finished.tee_shapes[1]);
+        assert_eq!(finished.tee_shapes[1].channels, ListenChannels::Mono);
+        // One session for the whole call: every attach read the same brief, of the listener's kind.
+        assert!(
+            finished
+                .briefs
+                .iter()
+                .all(|brief| brief.kind == siphon_pbx_core::voice_sessions::SessionKind::Listen),
+            "{:?}",
+            finished.briefs
+        );
+        assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::Answered));
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_listen_step_the_engine_refuses_takes_its_failed_port_and_leaves_nothing_behind() {
+        use siphon_pbx_flow::model::{ListenChannels, ListenDirection};
+        let mut plan = a_listeners_plan();
+        plan.attach_tee = Some(VerbError::Refused {
+            code: "unavailable".to_owned(),
+            message: "dial: connection refused".to_owned(),
+        });
+        plan.branches = a_phone_answers_and_the_caller_hangs_up();
+        let finished = run_call(
+            Lookup::Live(greeting_then_listen_then_ring(listen_settings(
+                ListenDirection::Both,
+                ListenChannels::Stereo,
+                16_000,
+            ))),
+            handover(Some(NUMBER)),
+            plan,
+            FakeHistory::default(),
+        )
+        .await;
+        let [record] = finished.records.as_slice() else {
+            panic!("one record: {:?}", finished.records);
+        };
+        assert!(
+            visited(record).contains(&"not-listened-to".to_owned()),
+            "{:?}",
+            visited(record)
+        );
+        assert_eq!(finished.tee_addresses.len(), 1, "never asked for again");
+        assert_eq!(finished.live_voice_sessions, 0, "the session is closed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_organisation_with_no_such_bot_is_never_streamed_to() {
+        use siphon_pbx_flow::model::{ListenChannels, ListenDirection};
+        // The positive control is the test above: the same flow with the bot configured streams.
+        let mut plan = a_listeners_plan();
+        plan.voice_bots = Vec::new();
+        let finished = run_call(
+            Lookup::Live(greeting_then_listen_then_ring(listen_settings(
+                ListenDirection::Both,
+                ListenChannels::Stereo,
+                16_000,
+            ))),
+            handover(Some(NUMBER)),
+            plan,
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(finished.tee_addresses.is_empty(), "{:?}", finished.verbs);
+        assert!(finished.briefs.is_empty());
+        let [record] = finished.records.as_slice() else {
+            panic!("one record: {:?}", finished.records);
+        };
+        assert!(visited(record).contains(&"not-listened-to".to_owned()));
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_listen_step_before_a_ring_that_connects_starts_its_copy_at_the_answer() {
+        use siphon_pbx_flow::model::{ListenChannels, ListenDirection};
+        let mut flow_without_greeting = greeting_then_listen_then_ring(listen_settings(
+            ListenDirection::Both,
+            ListenChannels::Stereo,
+            16_000,
+        ));
+        flow_without_greeting.edges.retain(|edge| {
+            edge.from != NodeId::from("inbound") && edge.from != NodeId::from("welcome")
+        });
+        flow_without_greeting
+            .edges
+            .push(edge("inbound", port::NEXT, "listen"));
+        flow_without_greeting
+            .nodes
+            .retain(|node| node.id != NodeId::from("welcome"));
+        let finished = run_call(
+            Lookup::Live(flow_without_greeting),
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                after_tee: vec![tee_on_the_conversation()],
+                branches: vec![
+                    branch_created("leg-1", "sip:201@office.test"),
+                    branch_ended("leg-1", "sip:201@office.test", LegOutcome::Answered, 200),
+                    CallInput::Ended {
+                        reason: "bye".to_owned(),
+                        code: None,
+                        initiator: None,
+                    },
+                ],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let order: Vec<&Verb> = finished
+            .verbs
+            .iter()
+            .filter(|verb| matches!(verb, Verb::AttachTee(_) | Verb::Dial(..)))
+            .collect();
+        assert!(
+            matches!(order.as_slice(), [Verb::Dial(..), Verb::AttachTee(_)]),
+            "the copy starts once the phone has answered, and only once: {:?}",
+            finished.verbs
+        );
+        assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::Answered));
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    /// A greeting, a Listen step, a spoken menu, and a closing announcement once the bot has reported.
+    fn greeting_then_listen_then_a_bot() -> Flow {
+        use siphon_pbx_flow::model::{ListenChannels, ListenDirection};
+        let mut flow = spoken_menu_flow();
+        flow.nodes.push(node(
+            "welcome",
+            Block::Announcement(Announcement {
+                prompt: PromptId::from("welcome"),
+            }),
+        ));
+        flow.nodes.push(node(
+            "listen",
+            Block::Listen(listen_settings(
+                ListenDirection::Both,
+                ListenChannels::Stereo,
+                16_000,
+            )),
+        ));
+        flow.nodes.push(node(
+            "thanks",
+            Block::Announcement(Announcement {
+                prompt: PromptId::from("welcome"),
+            }),
+        ));
+        flow.nodes.push(node("not-listened-to", Block::HangUp));
+        flow.edges.retain(|edge| {
+            edge.from != NodeId::from("inbound")
+                && !(edge.from == NodeId::from("ask") && edge.port == PortId::from("sales"))
+        });
+        flow.edges.push(edge("inbound", port::NEXT, "welcome"));
+        flow.edges.push(edge("welcome", port::NEXT, "listen"));
+        flow.edges.push(edge("listen", port::NEXT, "ask"));
+        flow.edges
+            .push(edge("listen", port::FAILED, "not-listened-to"));
+        flow.edges.push(edge("ask", "sales", "thanks"));
+        flow.edges.push(edge("thanks", port::NEXT, "end-sales"));
+        flow
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_listeners_copy_pauses_while_a_voice_bot_holds_the_leg_and_resumes_when_it_lets_go() {
+        // **The engine refuses a takeover on a teed call and a tee on a taken-over one**, so the copy has to
+        // come off before the bot gets the leg and go back on when the bot gives it up. The order of the four
+        // verbs is the whole behaviour, and `DetachBot` before `Play` is what makes the second tee land on
+        // the engine's own pipeline again.
+        let mut plan = bot_reporting("sales");
+        plan.after_tee = vec![tee_on_one_leg(), tee_on_one_leg()];
+        let finished = run_call(
+            Lookup::Live(greeting_then_listen_then_a_bot()),
+            handover(Some(NUMBER)),
+            plan,
+            FakeHistory::default(),
+        )
+        .await;
+        let order: Vec<&str> = finished
+            .verbs
+            .iter()
+            .filter_map(|verb| match verb {
+                Verb::AttachTee(_) => Some("attach_tee"),
+                Verb::DetachTee => Some("detach_tee"),
+                Verb::AttachBot(..) => Some("attach_bot"),
+                Verb::DetachBot => Some("detach_bot"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                "attach_tee",
+                "detach_tee",
+                "attach_bot",
+                "detach_bot",
+                "attach_tee"
+            ],
+            "{:?}",
+            finished.verbs
+        );
+        // The same session either side of the bot: the listener is one thing for the whole call.
+        assert_eq!(finished.tee_addresses.len(), 2);
+        assert_eq!(finished.tee_addresses[0], finished.tee_addresses[1]);
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bridge_while_a_voice_bot_holds_the_leg_does_not_ask_for_a_paused_copy() {
+        // The pause is what `media_session_replaced` has to respect: asking for the tee here would be
+        // refused by the engine, and a refusal drops the intent, so the copy would never come back.
+        use siphon_pbx_flow::model::{ListenChannels, ListenDirection};
+        let mut media = media_intent::MediaIntents {
+            tee: Some(media_intent::Tee::for_a_listener(
+                "wss://listener.example.invalid/calls".to_owned(),
+                TeeShape {
+                    direction: ListenDirection::Both,
+                    channels: ListenChannels::Stereo,
+                    sample_rate: Some(16_000),
+                },
+            )),
+            ..media_intent::MediaIntents::default()
+        };
+        let (sender, _unread) = mpsc::channel(8);
+        let control = FakeControl::new(sender, &Plan::default());
+        let recordings = FakeRecordings {
+            fail: false,
+            no_audio: false,
+        };
+        let workspace = Workspace {
+            recordings: &recordings,
+            now: jiff::Timestamp::UNIX_EPOCH,
+        };
+        // Positive control: unpaused, a bridge asks for the copy.
+        control.record(Verb::Answer(CallerOrigin::RegisteredPhone));
+        let asked = media.reattach(&control, workspace).await;
+        assert_eq!(asked.len(), 1, "{:?}", control.verbs());
+        // Paused, the same bridge asks for nothing.
+        media.pause_the_tee(&control).await.expect("paused");
+        let before = control.tee_addresses().len();
+        let asked = media.reattach(&control, workspace).await;
+        assert!(asked.is_empty(), "{asked:?}");
+        assert_eq!(control.tee_addresses().len(), before);
+        // And resuming asks for it once.
+        let resumed = media.resume_the_tee(&control).await;
+        assert_eq!(resumed, Some(media_intent::Reattached::Tee));
+        assert_eq!(control.tee_addresses().len(), before + 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bot_is_not_given_the_leg_while_the_engine_will_not_take_the_listeners_copy_off() {
+        // The engine would refuse the takeover on a teed call, so asking would only fail one step later with
+        // a worse message: the bot block takes `unavailable` and says why.
+        let mut plan = bot_reporting("sales");
+        plan.after_tee = vec![tee_on_one_leg()];
+        plan.detach_tee = Some(VerbError::Refused {
+            code: "unavailable".to_owned(),
+            message: "no".to_owned(),
+        });
+        let finished = run_call(
+            Lookup::Live(greeting_then_listen_then_a_bot()),
+            handover(Some(NUMBER)),
+            plan,
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(
+            !finished
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::AttachBot(..))),
+            "{:?}",
+            finished.verbs
+        );
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_one_copy_of_a_calls_audio_is_possible_and_the_second_asker_takes_its_failed_port()
+    {
+        use siphon_pbx_flow::model::{ListenChannels, ListenDirection};
+        // A transcript is running, and a flow handed the call to another flow that listens. The validator
+        // cannot see across a hand-over, so this is the backstop: the engine holds one tee, and replacing
+        // the transcript's without a word is the failure it exists to prevent.
+        let mut transcribe_then_listen = greeting_then_listen_then_ring(listen_settings(
+            ListenDirection::Both,
+            ListenChannels::Stereo,
+            16_000,
+        ));
+        transcribe_then_listen.nodes.push(node(
+            "notes",
+            Block::Transcribe(siphon_pbx_flow::model::Transcribe { summarise: false }),
+        ));
+        transcribe_then_listen
+            .edges
+            .retain(|edge| edge.from != NodeId::from("welcome"));
+        transcribe_then_listen
+            .edges
+            .push(edge("welcome", port::NEXT, "notes"));
+        transcribe_then_listen
+            .edges
+            .push(edge("notes", port::NEXT, "listen"));
+        transcribe_then_listen
+            .edges
+            .push(edge("notes", port::FAILED, "bye"));
+        let mut plan = a_listeners_plan();
+        plan.transcriber = Some(TRANSCRIBER);
+        let finished = run_call(
+            Lookup::Live(transcribe_then_listen),
+            handover(Some(NUMBER)),
+            plan,
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            finished.tee_addresses.len(),
+            1,
+            "the transcript's copy is the only one: {:?}",
+            finished.verbs
+        );
+        assert!(finished.tee_addresses[0].starts_with(TRANSCRIBER));
+        let [record] = finished.records.as_slice() else {
+            panic!("one record: {:?}", finished.records);
+        };
+        assert!(visited(record).contains(&"not-listened-to".to_owned()));
+        assert!(finished.briefs.is_empty(), "no listener session was opened");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_copy_the_engine_refused_is_not_asked_for_again_at_the_bridge() {
         // The other half of the same fault: the step took its failed port and left the intent behind, so
@@ -18052,7 +18898,7 @@ pub(crate) mod tests {
             let result = self.detach.clone();
             Box::pin(async move { result })
         }
-        fn attach_tee(&self, _ws_uri: String) -> VerbFuture<'_> {
+        fn attach_tee(&self, _ws_uri: String, _shape: TeeShape) -> VerbFuture<'_> {
             self.did("attach_tee")
         }
         fn detach_tee(&self) -> VerbFuture<'_> {
@@ -18273,6 +19119,8 @@ pub(crate) mod tests {
         /// The addresses the media engine was told to copy the call's audio to, in order. Two on a call
         /// whose conversation is transcribed: one for the anchored leg and one after the bridge.
         tee_addresses: Vec<String>,
+        /// The shape each of those copies was asked for in.
+        tee_shapes: Vec<TeeShape>,
         /// Every session a Transcribe step opened, as (the call it names, whether a summary was asked
         /// for).
         transcription_sessions: Vec<(String, bool)>,
@@ -18798,6 +19646,7 @@ pub(crate) mod tests {
             dial_answer_handling: control.dial_answer_handling(),
             prompts_played: prompts.requested(),
             tee_addresses: control.tee_addresses(),
+            tee_shapes: control.tee_shapes(),
             transcription_sessions: transcription.opened(),
             translation: translation.seen(),
             records: history.records(),

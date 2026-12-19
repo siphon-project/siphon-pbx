@@ -509,6 +509,32 @@
   },
   {
     "block": {
+      "bot": "assistant",
+      "channels": "stereo",
+      "direction": "both",
+      "sample_rate": 16000,
+      "type": "listen"
+    },
+    "ports": [
+      "next",
+      "failed"
+    ]
+  },
+  {
+    "block": {
+      "bot": null,
+      "channels": "mono",
+      "direction": "callee",
+      "sample_rate": 48000,
+      "type": "listen"
+    },
+    "ports": [
+      "next",
+      "failed"
+    ]
+  },
+  {
+    "block": {
       "callee_language": {
         "fallback": "nl",
         "kind": "answering_user"

@@ -17,10 +17,10 @@ use siphon_pbx_flow::directory::{ForwardTarget, Forwarding, MailboxSettings, Sta
 use siphon_pbx_flow::distribution::Ledger;
 use siphon_pbx_flow::executor::{
     BotReport, CALL_HANDLING_MS, CONSULT_MS, CallExecutor, CallInfo, Command, ConsultRecord,
-    ConsultTarget, DivertTo, Event, HangupCause, LoadedFlow, MAX_FLOW_HANDOFFS, MAX_FORWARD_HOPS,
-    MEDIA_SETTLE_MS, OVERRIDE_SET_MS, Outcome, PICK_UP_MS, RECORDING_START_MS, REFER_VERDICT_MS,
-    Step, TRANSCRIPTION_START_MS, TRANSFER_RING_MS, TRANSLATION_START_MS, TimerId, TransferLeg,
-    TransferVerdict, VOICEMAIL_BEEP_GAP_MS, VoiceBotVisit, VoiceOption,
+    ConsultTarget, DivertTo, Event, HangupCause, LISTEN_START_MS, LoadedFlow, MAX_FLOW_HANDOFFS,
+    MAX_FORWARD_HOPS, MEDIA_SETTLE_MS, OVERRIDE_SET_MS, Outcome, PICK_UP_MS, RECORDING_START_MS,
+    REFER_VERDICT_MS, Step, TRANSCRIPTION_START_MS, TRANSFER_RING_MS, TRANSLATION_START_MS,
+    TimerId, TransferLeg, TransferVerdict, VOICEMAIL_BEEP_GAP_MS, VoiceBotVisit, VoiceOption,
 };
 use siphon_pbx_flow::hold::HoldAudio;
 use siphon_pbx_flow::ids::TrunkId;
@@ -31,12 +31,12 @@ use siphon_pbx_flow::ids::{
 use siphon_pbx_flow::model::{
     Announcement, Block, BlockKind, CallHandlingChange, CalleeLanguage, CallerId, DialOut, Divert,
     DivertReason, DivertTarget, DivertToExtension, DivertToNumber, Edge, ExtensionStatus, Flow,
-    FlowDirection, ForwardKind, ForwardScope, GoToFlow, Inbound, IvrMenu, IvrOption, MatchCase,
-    MatchVariable, Matcher, Node, Override, PickUp, PickUpFrom, Position, PrepareVoiceBot,
-    QueueBlock, RecordCall, Reject, RejectCause, RemoteAnnouncement, RingExtension, RingGroup,
-    RingStrategy, SetCallHandling, SetOverride, SetVariable, SpokenOption, TimeSchedule,
-    ToggleSetting, Transcribe, Translate, ValueSource, VoiceBot, VoiceMenu, Voicemail,
-    VoicemailTarget, port, variable,
+    FlowDirection, ForwardKind, ForwardScope, GoToFlow, Inbound, IvrMenu, IvrOption, Listen,
+    ListenChannels, ListenDirection, MatchCase, MatchVariable, Matcher, Node, Override, PickUp,
+    PickUpFrom, Position, PrepareVoiceBot, QueueBlock, RecordCall, Reject, RejectCause,
+    RemoteAnnouncement, RingExtension, RingGroup, RingStrategy, SetCallHandling, SetOverride,
+    SetVariable, SpokenOption, TimeSchedule, ToggleSetting, Transcribe, Translate, ValueSource,
+    VoiceBot, VoiceMenu, Voicemail, VoicemailTarget, port, variable,
 };
 use siphon_pbx_flow::numbers::{NumberForm, NumberPlan};
 use siphon_pbx_flow::queue::{QueueAction, QueueMember, QueueSettings, QueueStrategy};
@@ -355,6 +355,7 @@ fn scenario(start: &str) -> Scenario {
         caller_hangs_up_at_ms: None,
         caller_leaves_no_message: false,
         transcription: None,
+        listening: None,
         translation: None,
         override_writes: None,
         call_handling_writes: None,
@@ -13169,4 +13170,491 @@ fn a_pool_names_each_of_its_bots_as_a_reference_so_deleting_one_is_refused() {
         })
         .collect();
     assert_eq!(named, vec![ALPHA.to_owned(), BETA.to_owned()]);
+}
+
+// ── the Listen block ────────────────────────────────────────────────────────────────────────────────
+
+/// A listener of the organisation's, streaming both parties as stereo at the default rate unless a test
+/// says otherwise.
+fn listen_block() -> Listen {
+    Listen {
+        bot: Some(VoiceBotId::from(ASSISTANT)),
+        direction: ListenDirection::Both,
+        channels: ListenChannels::Stereo,
+        sample_rate: 16_000,
+    }
+}
+
+/// A flow that listens and then plays an announcement, so `next` leads somewhere recognisable.
+fn listen_flow(block: Listen) -> Arc<Flow> {
+    Build::new()
+        .node("listen", Block::Listen(block))
+        .wire("in", port::NEXT, "listen")
+        .node("greeting", announcement_block("closed"))
+        .wire("listen", port::NEXT, "greeting")
+        .finish_as_stored()
+}
+
+fn listen_left_ports(simulation: &Simulation) -> Vec<(String, String)> {
+    simulation
+        .trace
+        .iter()
+        .filter_map(|entry| match &entry.step {
+            Step::Left { port, reason } => Some((port.to_string(), reason.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn listen_notes_of(simulation: &Simulation) -> Vec<String> {
+    simulation
+        .trace
+        .iter()
+        .filter_map(|entry| match &entry.step {
+            Step::Note { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The `next` port: the copy is started, the settings the author chose travel with the command, and the
+/// call is where it would have been anyway.
+#[test]
+fn listen_starts_the_copy_with_the_authors_settings_and_the_call_carries_straight_on() {
+    let scenario = scenario(WEDNESDAY_1805);
+    let flow = listen_flow(Listen {
+        bot: Some(VoiceBotId::from(AFTER_HOURS)),
+        direction: ListenDirection::Callee,
+        channels: ListenChannels::Mono,
+        sample_rate: 24_000,
+    });
+    let simulation = run(flow, &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:greeting:next");
+    let commands: Vec<&Command> = simulation
+        .commands
+        .iter()
+        .map(|timed| &timed.command)
+        .collect();
+    assert_eq!(
+        commands[0],
+        &Command::StartListening {
+            bot: VoiceBotId::from(AFTER_HOURS),
+            direction: ListenDirection::Callee,
+            channels: ListenChannels::Mono,
+            sample_rate: 24_000,
+        }
+    );
+    assert!(
+        matches!(commands[1], Command::StartTimer { after_ms, .. } if *after_ms == LISTEN_START_MS),
+        "{commands:?}"
+    );
+    assert!(
+        matches!(commands[2], Command::CancelTimer { .. }),
+        "the deadline is called off once the backend answers: {commands:?}"
+    );
+    // Nothing is answered for it: a copy is of audio the call already has.
+    assert_eq!(commands[3], &Command::Answer);
+    assert_eq!(
+        elapsed_ms(&simulation, &scenario),
+        i128::from(MEDIA_SETTLE_MS + CLOSED_MS),
+        "listening must not cost the caller any time"
+    );
+    assert!(
+        listen_left_ports(&simulation).contains(&("next".to_owned(), "listening".to_owned())),
+        "{:?}",
+        listen_left_ports(&simulation)
+    );
+}
+
+/// The `failed` port, refused: the call carries on regardless and the reason reaches the trace.
+#[test]
+fn listen_takes_the_failed_port_when_the_backend_refuses_and_the_call_is_unharmed() {
+    let mut scenario = scenario(WEDNESDAY_1805);
+    scenario.listening = Some(AttachmentAnswer::Refused {
+        reason: "the media engine would not copy the call".to_owned(),
+    });
+    let flow = Build::new()
+        .node("listen", Block::Listen(listen_block()))
+        .wire("in", port::NEXT, "listen")
+        .node("greeting", announcement_block("closed"))
+        .wire("listen", port::NEXT, "greeting")
+        .wire("listen", port::FAILED, "greeting")
+        .finish();
+    let simulation = run(flow, &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:greeting:next");
+    assert!(
+        simulation
+            .commands
+            .iter()
+            .any(|timed| matches!(timed.command, Command::Answer)),
+        "a failed copy must not stop the call being answered"
+    );
+    assert!(
+        listen_left_ports(&simulation).contains(&(
+            "failed".to_owned(),
+            "the media engine would not copy the call".to_owned()
+        )),
+        "{:?}",
+        listen_left_ports(&simulation)
+    );
+    assert!(
+        listen_notes_of(&simulation).iter().any(|note| {
+            note.contains("not being listened to") && note.contains("would not copy")
+        }),
+        "{:?}",
+        listen_notes_of(&simulation)
+    );
+}
+
+/// The `failed` port, silence: the flow's own deadline ends the wait, not the caller's patience.
+#[test]
+fn listen_gives_up_on_its_own_deadline_when_nothing_answers() {
+    let mut scenario = scenario(WEDNESDAY_1805);
+    scenario.listening = Some(AttachmentAnswer::Never);
+    let simulation = run(listen_flow(listen_block()), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:listen:failed");
+    assert_eq!(
+        elapsed_ms(&simulation, &scenario),
+        i128::from(LISTEN_START_MS)
+    );
+    assert!(
+        listen_notes_of(&simulation)
+            .iter()
+            .any(|note| note.contains("nothing answered")),
+        "{:?}",
+        listen_notes_of(&simulation)
+    );
+}
+
+/// The `failed` port, no listener: an organisation with no bot has nothing to stream to, and nothing is
+/// asked of the backend at all.
+#[test]
+fn listen_takes_the_failed_port_without_asking_anything_when_the_organisation_has_no_bot() {
+    let scenario = scenario(WEDNESDAY_1805);
+    let flow = listen_flow(Listen {
+        bot: None,
+        ..listen_block()
+    });
+    let simulation = run_with(flow, &directory_without_bots(), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:listen:failed");
+    assert!(
+        !simulation
+            .commands
+            .iter()
+            .any(|timed| matches!(timed.command, Command::StartListening { .. })),
+        "no command may name a bot that is not there"
+    );
+    assert!(
+        listen_left_ports(&simulation)
+            .iter()
+            .any(|(port, reason)| port == "failed" && reason.contains("no voice bot")),
+        "{:?}",
+        listen_left_ports(&simulation)
+    );
+}
+
+fn listen_issue_count(flow: &Flow, code: IssueCode) -> usize {
+    validate(flow, &with_trunk()).with_code(code).count()
+}
+
+#[test]
+fn a_listener_and_a_transcript_on_one_path_are_refused_in_either_order() {
+    // Listen, then Transcribe: the Transcribe is the second copy.
+    let mut build = Build::new();
+    build
+        .node("listen", Block::Listen(listen_block()))
+        .node("notes", Block::Transcribe(Transcribe { summarise: false }))
+        .wire("in", port::NEXT, "listen")
+        .wire("listen", port::NEXT, "notes");
+    let flow = end_every_port(
+        &build,
+        &[
+            ("listen", port::FAILED),
+            ("notes", port::NEXT),
+            ("notes", port::FAILED),
+        ],
+        "listen then transcribe",
+    );
+    let validation = validate(&flow, &with_trunk());
+    let refused: Vec<_> = validation
+        .with_code(IssueCode::TwoCopiesOfOneCall)
+        .collect();
+    assert_eq!(refused.len(), 1, "{:#?}", validation.issues);
+    assert_eq!(refused[0].node.as_ref().map(NodeId::as_str), Some("notes"));
+    assert!(refused[0].message.contains("one copy per call"));
+    assert!(!validation.is_publishable());
+
+    // Transcribe, then Listen.
+    let mut build = Build::new();
+    build
+        .node("notes", Block::Transcribe(Transcribe { summarise: false }))
+        .node("listen", Block::Listen(listen_block()))
+        .wire("in", port::NEXT, "notes")
+        .wire("notes", port::NEXT, "listen");
+    let flow = end_every_port(
+        &build,
+        &[
+            ("notes", port::FAILED),
+            ("listen", port::NEXT),
+            ("listen", port::FAILED),
+        ],
+        "transcribe then listen",
+    );
+    let validation = validate(&flow, &with_trunk());
+    let refused: Vec<_> = validation
+        .with_code(IssueCode::TwoCopiesOfOneCall)
+        .collect();
+    assert_eq!(refused.len(), 1, "{:#?}", validation.issues);
+    assert_eq!(refused[0].node.as_ref().map(NodeId::as_str), Some("listen"));
+
+    // Two listeners are one copy too many for the same reason.
+    let mut build = Build::new();
+    build
+        .node("first", Block::Listen(listen_block()))
+        .node("second", Block::Listen(listen_block()))
+        .wire("in", port::NEXT, "first")
+        .wire("first", port::NEXT, "second");
+    let flow = end_every_port(
+        &build,
+        &[
+            ("first", port::FAILED),
+            ("second", port::NEXT),
+            ("second", port::FAILED),
+        ],
+        "listen twice",
+    );
+    assert_eq!(listen_issue_count(&flow, IssueCode::TwoCopiesOfOneCall), 1);
+}
+
+#[test]
+fn a_transcript_on_the_listeners_failed_port_is_allowed_because_no_copy_is_running_there() {
+    // THE POSITIVE CONTROL for the refusal above: the same two blocks, wired so that the transcript only
+    // runs when the listener could not start. Without this the test above would also pass for a rule
+    // that refused every flow holding both.
+    let mut build = Build::new();
+    build
+        .node("listen", Block::Listen(listen_block()))
+        .node("notes", Block::Transcribe(Transcribe { summarise: false }))
+        .wire("in", port::NEXT, "listen")
+        .wire("listen", port::FAILED, "notes");
+    let flow = end_every_port(
+        &build,
+        &[
+            ("listen", port::NEXT),
+            ("notes", port::NEXT),
+            ("notes", port::FAILED),
+        ],
+        "transcribe if the listener could not start",
+    );
+    let validation = validate(&flow, &with_trunk());
+    assert_eq!(
+        validation.with_code(IssueCode::TwoCopiesOfOneCall).count(),
+        0,
+        "{:#?}",
+        validation.issues
+    );
+    assert!(validation.is_publishable(), "{:#?}", validation.issues);
+
+    // And two transcripts on one path keep the behaviour they had: only a listener makes it a conflict.
+    let mut build = Build::new();
+    build
+        .node("first", Block::Transcribe(Transcribe { summarise: false }))
+        .node("second", Block::Transcribe(Transcribe { summarise: false }))
+        .wire("in", port::NEXT, "first")
+        .wire("first", port::NEXT, "second");
+    let flow = end_every_port(
+        &build,
+        &[
+            ("first", port::FAILED),
+            ("second", port::NEXT),
+            ("second", port::FAILED),
+        ],
+        "transcribe twice",
+    );
+    assert_eq!(listen_issue_count(&flow, IssueCode::TwoCopiesOfOneCall), 0);
+}
+
+#[test]
+fn a_voice_bot_may_come_before_or_after_a_listener_because_the_copy_pauses_under_it() {
+    for (first, second) in [("listen", "bot"), ("bot", "listen")] {
+        let mut build = Build::new();
+        build
+            .node("listen", Block::Listen(listen_block()))
+            .node("bot", voice_bot(120))
+            .wire("in", port::NEXT, first)
+            .wire(
+                first,
+                if first == "bot" {
+                    port::COMPLETED
+                } else {
+                    port::NEXT
+                },
+                second,
+            );
+        let spare: Vec<(&str, &str)> = vec![
+            ("listen", port::NEXT),
+            ("listen", port::FAILED),
+            ("bot", port::COMPLETED),
+            ("bot", port::UNAVAILABLE),
+        ]
+        .into_iter()
+        .filter(|(node, port_name)| {
+            !(*node == first
+                && *port_name
+                    == if first == "bot" {
+                        port::COMPLETED
+                    } else {
+                        port::NEXT
+                    })
+        })
+        .collect();
+        let flow = end_every_port(&build, &spare, "listener and bot");
+        let validation = validate(&flow, &with_trunk());
+        assert_eq!(
+            validation.with_code(IssueCode::BotUnderATranscript).count(),
+            0,
+            "{first} then {second}: {:#?}",
+            validation.issues
+        );
+        assert!(
+            validation.is_publishable(),
+            "{first} then {second}: {:#?}",
+            validation.issues
+        );
+    }
+}
+
+#[test]
+fn a_listener_is_refused_a_rate_the_engine_would_refuse_and_stereo_of_one_party() {
+    let bad_rates = [0, 7_000, 8_500, 44_100, 96_000];
+    for sample_rate in bad_rates {
+        let flow = listen_flow(Listen {
+            sample_rate,
+            ..listen_block()
+        });
+        assert_eq!(
+            listen_issue_count(&flow, IssueCode::OutOfRange),
+            1,
+            "{sample_rate} Hz must be refused"
+        );
+    }
+    // Positive control: every rate the engine takes passes, including both ends of its range.
+    for sample_rate in [8_000, 16_000, 24_000, 44_000, 48_000] {
+        let flow = listen_flow(Listen {
+            sample_rate,
+            ..listen_block()
+        });
+        assert_eq!(
+            listen_issue_count(&flow, IssueCode::OutOfRange),
+            0,
+            "{sample_rate} Hz is one the engine takes"
+        );
+    }
+    let stereo_of_one = listen_flow(Listen {
+        direction: ListenDirection::Caller,
+        channels: ListenChannels::Stereo,
+        ..listen_block()
+    });
+    assert_eq!(
+        listen_issue_count(&stereo_of_one, IssueCode::ListenStereoNeedsBothParties),
+        1
+    );
+    let mono_of_one = listen_flow(Listen {
+        direction: ListenDirection::Caller,
+        channels: ListenChannels::Mono,
+        ..listen_block()
+    });
+    assert_eq!(
+        listen_issue_count(&mono_of_one, IssueCode::ListenStereoNeedsBothParties),
+        0
+    );
+    assert!(validate(&mono_of_one, &with_trunk()).is_publishable());
+}
+
+#[test]
+fn a_listener_names_a_bot_that_exists_and_a_bot_it_names_is_a_reference() {
+    let gone = listen_flow(Listen {
+        bot: Some(VoiceBotId::from("retired")),
+        ..listen_block()
+    });
+    assert_eq!(listen_issue_count(&gone, IssueCode::UnknownVoiceBot), 1);
+    let present = listen_flow(listen_block());
+    assert_eq!(listen_issue_count(&present, IssueCode::UnknownVoiceBot), 0);
+    let block = Block::Listen(listen_block());
+    assert_eq!(block.references().len(), 1);
+    assert_eq!(
+        Block::Listen(Listen {
+            bot: None,
+            ..listen_block()
+        })
+        .references()
+        .len(),
+        0
+    );
+}
+
+/// A copy of a call is not a part of it: a backend that fails the command takes the call out of `failed`
+/// and does not end it, exactly as a transcript's does.
+#[test]
+fn a_listener_the_backend_cannot_start_takes_the_failed_port_and_keeps_the_call() {
+    let flow = Build::new()
+        .node("listen", Block::Listen(listen_block()))
+        .wire("in", port::NEXT, "listen")
+        .node("greeting", announcement_block("closed"))
+        .wire("listen", port::NEXT, "greeting")
+        .node("sorry", announcement_block("invalid"))
+        .wire("listen", port::FAILED, "sorry")
+        .finish();
+    let (mut executor, commands) = start_call(flow);
+    assert!(
+        matches!(commands.first(), Some(Command::StartListening { .. })),
+        "{commands:?}"
+    );
+    let deadline = match commands.get(1) {
+        Some(Command::StartTimer { timer, after_ms }) if *after_ms == LISTEN_START_MS => *timer,
+        other => panic!("expected the deadline to be armed, got {other:?}"),
+    };
+    let after = fail_command(&mut executor);
+    assert!(
+        executor.outcome().is_none(),
+        "a listener that cannot be started must not end the call: {:?}",
+        executor.outcome()
+    );
+    assert!(
+        after.contains(&Command::CancelTimer { timer: deadline }),
+        "{after:?}"
+    );
+    // The `failed` port leads somewhere other than `next` does, so the port it took is the evidence.
+    let played = past_settling(&mut executor, &after);
+    assert!(
+        played.iter().any(
+            |command| matches!(command, Command::Play { prompt } if prompt.as_str() == "invalid")
+        ),
+        "{played:?}"
+    );
+}
+
+#[test]
+fn a_listen_block_with_its_failed_port_unwired_cannot_be_published() {
+    let mut build = Build::new();
+    build
+        .node("listen", Block::Listen(listen_block()))
+        .wire("in", port::NEXT, "listen");
+    let unwired = end_every_port(&build, &[("listen", port::NEXT)], "unwired listener");
+    let validation = validate(&unwired, &directory());
+    assert!(!validation.is_publishable(), "{:#?}", validation.issues);
+    assert!(
+        validation.issues.iter().any(|issue| {
+            issue.port.as_ref() == Some(&PortId::from(port::FAILED))
+                && issue.node.as_ref() == Some(&NodeId::from("listen"))
+        }),
+        "{:#?}",
+        validation.issues
+    );
+    let wired = end_every_port(
+        &build,
+        &[("listen", port::NEXT), ("listen", port::FAILED)],
+        "wired listener",
+    );
+    assert!(validate(&wired, &directory()).is_publishable());
 }

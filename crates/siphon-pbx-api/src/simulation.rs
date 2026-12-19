@@ -74,6 +74,10 @@ pub struct SimulateRequest {
     /// port, which is the path an organisation with nothing set up would take on every call.
     #[serde(default)]
     transcription: Option<AttachmentAnswer>,
+    /// What the backend says when the flow asks for the call's audio to be streamed to a listener. Nothing
+    /// said starts the copy; a refusal or silence is how a scenario takes the Listen step's `failed` port.
+    #[serde(default)]
+    listening: Option<AttachmentAnswer>,
     /// What the backend says when the flow asks for the call to be translated. Nothing said means the
     /// organisation has a translator; a refusal or silence is how a scenario takes the step's `failed`
     /// port.
@@ -239,6 +243,7 @@ pub(crate) async fn run(
         caller_hangs_up_at_ms: request.caller_hangs_up_at_ms,
         caller_leaves_no_message: request.caller_leaves_no_message,
         transcription: request.transcription,
+        listening: request.listening,
         translation: request.translation,
         recording: request.recording,
         override_writes: request.override_writes,

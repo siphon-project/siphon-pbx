@@ -20,6 +20,7 @@ import { unownedBlocks, unownedClaims, useOwnedEntries } from "../ownNumbers";
 import { toastError } from "../components/Toasts";
 import { type Directory, refresh, useDirectory } from "../directory";
 import { blockInfo, CALL_VARIABLES } from "../flow/catalogue";
+import { LISTEN_SAMPLE_RATES } from "../flow/model";
 import type { Block, BotPool, CalleeLanguage, CallerId, CallHandlingChange, DivertReason, Flow, FlowNode, IvrOption, MatchCase, Matcher, NumberForm, NumberRange, RejectCause, SpokenOption } from "../flow/model";
 import {
   CALLER_ID_LABELS,
@@ -181,7 +182,11 @@ function VoiceBotPicker({
   provided,
   value,
   onChange,
+  label = "Voice bot",
+  hint = "The bot this block hands the caller to. It is stored as the bot itself rather than its name, so renaming one on the Voice bots page leaves every flow that names it running unchanged.",
 }: {
+  label?: string;
+  hint?: string;
   bots: VoiceBot[];
   /** The bot the operator provides, by name, or null. An option of its own (the reserved `operator` value)
    *  whenever there is one, so a block can name it beside the organisation's own bots; with none provided
@@ -198,7 +203,7 @@ function VoiceBotPicker({
   return (
     <div className="field">
       <label className="label" htmlFor={select}>
-        Voice bot
+        {label}
       </label>
       {bots.length || provided !== null || !known ? (
         <select
@@ -228,10 +233,7 @@ function VoiceBotPicker({
         </select>
       ) : null}
       {bots.length || provided !== null ? null : <Missing what="voice bots" to="/voice-bots" />}
-      <span className="hint">
-        The bot this block hands the caller to. It is stored as the bot itself rather than its name, so
-        renaming one on the Voice bots page leaves every flow that names it running unchanged.
-      </span>
+      <span className="hint">{hint}</span>
     </div>
   );
 }
@@ -1920,6 +1922,90 @@ function Settings({
             Which recogniser and which language model are used is set once for the organisation, under AI
             providers, so this step names neither. If none is set up the call takes the step's{" "}
             <b>not transcribed</b> output and carries on.
+          </span>
+        </>
+      );
+
+    case "listen":
+      return (
+        <>
+          <div className="notice warn">
+            <Icon name="warning" />
+            <span>
+              From this step on, <b>a live copy of the call's audio leaves this machine</b> and is streamed to the
+              listener you choose below, in the callers' own voices. <b>Adding this step is the consent</b>: nothing
+              is streamed unless a call reaches it, and the people on the call are not asked. Where the law or
+              your own policy says they must be told, put an announcement before it.
+            </span>
+          </div>
+          <VoiceBotPicker
+            label="Listener"
+            hint="One of the organisation's voice bots, used as a place to send audio: its address and secret are the ones set on the Voice bots page, and it receives the stream with a session token for this call. It only listens; nothing it sends is heard."
+            bots={directory.voiceBots}
+            provided={directory.providedVoiceBot[0]?.name ?? null}
+            value={block.bot}
+            onChange={(bot) => onChange({ ...block, bot })}
+          />
+          <Field label="Whose audio">
+            <div className="seg">
+              {(["both", "caller", "callee"] as const).map((direction) => (
+                <button
+                  key={direction}
+                  type="button"
+                  className={block.direction === direction ? "on" : ""}
+                  onClick={() =>
+                    onChange({
+                      ...block,
+                      direction,
+                      // One party has no second channel to put anyone on, so choosing one moves stereo to mono
+                      // rather than leaving a block the validator would refuse.
+                      channels: direction === "both" ? block.channels : "mono",
+                    })
+                  }
+                >
+                  {direction === "both" ? "Both parties" : direction === "caller" ? "The caller" : "The callee"}
+                </button>
+              ))}
+            </div>
+          </Field>
+          <Field
+            label="Channels"
+            hint="Stereo puts the caller on channel 0 and the callee on channel 1, so the listener can tell who spoke. Mono mixes everyone together."
+          >
+            <div className="seg">
+              <button
+                type="button"
+                disabled={block.direction !== "both"}
+                className={block.channels === "stereo" ? "on" : ""}
+                onClick={() => onChange({ ...block, channels: "stereo" })}
+              >
+                Stereo
+              </button>
+              <button type="button" className={block.channels === "mono" ? "on" : ""} onClick={() => onChange({ ...block, channels: "mono" })}>
+                Mono
+              </button>
+            </div>
+          </Field>
+          <Field label="Sample rate" hint="The rate the listener receives, whatever the call was carried at: the audio is converted to it.">
+            <div className="seg">
+              {(LISTEN_SAMPLE_RATES.includes(block.sample_rate) ? LISTEN_SAMPLE_RATES : [...LISTEN_SAMPLE_RATES, block.sample_rate]).map(
+                (rate) => (
+                  <button key={rate} type="button" className={block.sample_rate === rate ? "on" : ""} onClick={() => onChange({ ...block, sample_rate: rate })}>
+                    {rate / 1000} kHz
+                  </button>
+                ),
+              )}
+            </div>
+          </Field>
+          <span className="hint">
+            The call carries on whatever happens to the stream: a listener that is slow or goes away loses audio,
+            never the call. If the organisation has no such bot, or the media engine will not start the copy, the call
+            takes the <b>not listened to</b> output. While a voice bot holds the caller's leg the stream pauses, and
+            it starts again when the bot lets go.
+          </span>
+          <span className="hint">
+            The media engine streams one copy of a call at a time, so a flow cannot hold both a Listen and a
+            Transcribe step on one path.
           </span>
         </>
       );
