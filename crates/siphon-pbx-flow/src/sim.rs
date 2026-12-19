@@ -25,6 +25,7 @@ use crate::model::{Flow, PickUpFrom};
 use crate::numbers::NumberPlan;
 use crate::queue::{
     CallKey, FailoverReason, QueueAction, QueueAgent, QueueEngine, QueueSettings, QueueTimerId,
+    count_scope,
 };
 use crate::schedule::{Schedule, ScheduleOverride};
 
@@ -1730,6 +1731,9 @@ struct ScenarioDirectory<'a> {
     phones: &'a BTreeMap<ExtensionId, Phone>,
     bot_calls: &'a BTreeMap<VoiceBotId, u32>,
     queue_logins: Option<&'a BTreeMap<QueueId, BTreeSet<ExtensionId>>>,
+    /// What each queue's agents have answered on the day the call starts, by (queue scope, agent name): the
+    /// ledger's counts as a live queue's directory reads them from the database.
+    queue_answered: BTreeMap<(String, String), u64>,
 }
 
 impl Directory for ScenarioDirectory<'_> {
@@ -1871,6 +1875,13 @@ impl Directory for ScenarioDirectory<'_> {
         self.inner.flow(flow)
     }
 
+    fn queue_answered_today(&self, queue: &QueueId, agent: &QueueAgent) -> u64 {
+        self.queue_answered
+            .get(&(count_scope(queue), agent.count_name()))
+            .copied()
+            .unwrap_or(0)
+    }
+
     fn queue_member_logged_in(&self, queue: &QueueId, extension: &ExtensionId) -> bool {
         match self.queue_logins {
             Some(logins) => logins
@@ -1906,6 +1917,10 @@ pub fn simulate_with_ledger(
         phones: &scenario.phones,
         bot_calls: &scenario.bot_calls,
         queue_logins: scenario.queue_logins.as_ref(),
+        queue_answered: ledger.taken_on(&Day::of(
+            scenario.start,
+            scenario.time_zone.as_deref().unwrap_or("UTC"),
+        )),
     };
     let mut world = World {
         scenario,
@@ -1987,11 +2002,23 @@ pub fn simulate_with_ledger(
                 );
             }
             Delivery::Queue(queue, input) => {
+                let day = world.day(now);
                 let Some(engine) = world.call_queues.get_mut(&queue) else {
                     continue;
                 };
                 let actions = match input {
                     QueueInput::OfferAnswered(by) => {
+                        // Counted as the live host counts it, when the agent answers (a phone and a bot
+                        // alike) and before the call ends: the answerer a whole answer, and every agent who
+                        // is away its share of one.
+                        for (agent, added) in engine.answer_credits(&by, &directory) {
+                            world.ledger.credit(
+                                &count_scope(&queue),
+                                &agent.count_name(),
+                                &day,
+                                added,
+                            );
+                        }
                         engine.offer_answered(CALLER, by, now, &directory)
                     }
                     QueueInput::OfferFailed => engine.offer_failed(CALLER, now, &directory),

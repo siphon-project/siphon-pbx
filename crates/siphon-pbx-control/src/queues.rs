@@ -42,7 +42,9 @@ use siphon_pbx_core::offer_claims::OfferClaims;
 use siphon_pbx_core::queue_lines::{LineFuture, QueueLine, QueueLines};
 use siphon_pbx_flow::directory::{Directory, StaticDirectory};
 use siphon_pbx_flow::ids::{ExtensionId, QueueId, VoiceBotId};
-use siphon_pbx_flow::queue::{CallKey, QueueAction, QueueAgent, QueueEngine, QueueTimerId};
+use siphon_pbx_flow::queue::{
+    CallKey, QueueAction, QueueAgent, QueueEngine, QueueStrategy, QueueTimerId,
+};
 use tokio::sync::{Mutex, mpsc};
 use tokio::time::Instant;
 
@@ -110,7 +112,23 @@ pub type DirectoryFuture<'a> = std::pin::Pin<
 /// everything else it knows comes from the calls reporting to it.
 pub trait QueueDirectory: Send + Sync + 'static {
     fn load<'a>(&'a self, tenant: &'a TenantId, now: jiff::Timestamp) -> DirectoryFuture<'a>;
+
+    /// One of `queue`'s calls was answered at `at`: `credits` (what the engine says the answer is worth to each
+    /// agent) go onto the day's counts a queue that offers by percentage judges the agents' shares by. The snapshot [`QueueDirectory::load`] hands out carries
+    /// it from then on ([`siphon_pbx_flow::directory::Directory::queue_answered_today`]).
+    fn record_answer<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        queue: &'a QueueId,
+        credits: &'a [(QueueAgent, u64)],
+        at: jiff::Timestamp,
+    ) -> AnswerFuture<'a>;
 }
+
+/// A count written, once it is.
+pub type AnswerFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<(), siphon_pbx_core::Error>> + Send + 'a>,
+>;
 
 /// Reads it from Postgres, which is where an extension's registration and a queue's settings live.
 #[derive(Clone)]
@@ -127,6 +145,19 @@ impl DatabaseDirectory {
 impl QueueDirectory for DatabaseDirectory {
     fn load<'a>(&'a self, tenant: &'a TenantId, now: jiff::Timestamp) -> DirectoryFuture<'a> {
         Box::pin(async move { siphon_pbx_core::directory::load(&self.database, tenant, now).await })
+    }
+
+    fn record_answer<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        queue: &'a QueueId,
+        credits: &'a [(QueueAgent, u64)],
+        at: jiff::Timestamp,
+    ) -> AnswerFuture<'a> {
+        Box::pin(async move {
+            siphon_pbx_core::queue_counts::record_answer(&self.database, tenant, queue, credits, at)
+                .await
+        })
     }
 }
 
@@ -391,6 +422,7 @@ impl Queues {
             held: BTreeMap::new(),
             snapshot: Arc::new(snapshot),
             snapshot_at: Instant::now(),
+            snapshot_stale: false,
             look_again_at: None,
             idle_since: Some(Instant::now()),
         };
@@ -527,6 +559,9 @@ struct QueueTask {
     held: BTreeMap<CallKey, Vec<ExtensionId>>,
     snapshot: Arc<StaticDirectory>,
     snapshot_at: Instant,
+    /// Whether the snapshot is to be read again before it is used, whatever its age: an answer has just been
+    /// counted and the next choice must see it.
+    snapshot_stale: bool,
     /// When to look at the agents again, while anybody is waiting.
     look_again_at: Option<Instant>,
     /// Since when the line has been empty with nothing timed.
@@ -540,13 +575,14 @@ impl QueueTask {
     /// every waiting caller losing their place because a connection was busy, and a snapshot a second
     /// or two old still says who is registered.
     async fn directory(&mut self) -> Arc<StaticDirectory> {
-        if self.snapshot_at.elapsed() < SNAPSHOT_GOOD_FOR {
+        if self.snapshot_at.elapsed() < SNAPSHOT_GOOD_FOR && !self.snapshot_stale {
             return Arc::clone(&self.snapshot);
         }
         match self.source.load(&self.tenant, self.clock.now()).await {
             Ok(fresh) => {
                 self.snapshot = Arc::new(fresh);
                 self.snapshot_at = Instant::now();
+                self.snapshot_stale = false;
             }
             Err(error) => tracing::warn!(
                 organisation = %self.tenant,
@@ -556,6 +592,35 @@ impl QueueTask {
             ),
         }
         Arc::clone(&self.snapshot)
+    }
+
+    /// Count an agent's answer, if this queue offers by percentage, and have the next choice see it.
+    ///
+    /// **Counted when the agent answers, for a phone and a bot alike**, which is the one place the live queue
+    /// learns of it (`Message::OfferAnswered`): never when the call ends, which a bot with several calls at once
+    /// would lag behind its share until, and which a bot with no wrap-up has no moment for. It is done before the
+    /// engine is told, so the choice for the caller behind this one is made on counts that include this answer.
+    /// A write that fails is logged with the queue and the agent and the call carries on: the caller is already
+    /// connected to the agent, and a count that is one short corrects itself over the day's calls.
+    async fn count_answer(&mut self, agent: &QueueAgent, directory: &StaticDirectory) {
+        if self.engine.settings().strategy != QueueStrategy::Weighted {
+            return;
+        }
+        let credits = self.engine.answer_credits(agent, directory);
+        match self
+            .source
+            .record_answer(&self.tenant, &self.queue, &credits, self.clock.now())
+            .await
+        {
+            Ok(()) => self.snapshot_stale = true,
+            Err(error) => tracing::error!(
+                organisation = %self.tenant,
+                queue = self.queue.as_str(),
+                agent = agent.as_str(),
+                %error,
+                "a queue could not count an agent's answer; its percentages will be one call short"
+            ),
+        }
     }
 
     /// Carry out what the engine asked for: tell each caller it names what to do.
@@ -983,6 +1048,9 @@ async fn run(
                             continue;
                         }
                         task.release_claims(call).await;
+                        task.count_answer(&agent, directory.as_ref()).await;
+                        // Read again if the count just went up, so the next caller's choice sees it.
+                        let directory = task.directory().await;
                         task.engine.offer_answered(call, agent, now, directory.as_ref())
                     }
                     Message::OfferFailed { call, generation } => {
@@ -1067,6 +1135,8 @@ mod tests {
     struct FakeDirectory {
         directory: std::sync::Mutex<StaticDirectory>,
         reads: AtomicU64,
+        /// Every answer the queue counted, in order.
+        answers: std::sync::Mutex<Vec<(QueueId, QueueAgent)>>,
     }
 
     impl FakeDirectory {
@@ -1074,6 +1144,7 @@ mod tests {
             Self {
                 directory: std::sync::Mutex::new(directory),
                 reads: AtomicU64::new(0),
+                answers: std::sync::Mutex::new(Vec::new()),
             }
         }
 
@@ -1096,6 +1167,28 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
             Box::pin(async move { Ok(directory) })
+        }
+
+        /// What the database does: one more answer for the agent today, seen by every read after it.
+        fn record_answer<'a>(
+            &'a self,
+            _tenant: &'a TenantId,
+            queue: &'a QueueId,
+            credits: &'a [(QueueAgent, u64)],
+            _at: jiff::Timestamp,
+        ) -> AnswerFuture<'a> {
+            for (agent, added) in credits {
+                self.answers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((queue.clone(), agent.clone()));
+                let (queue, agent, added) = (queue.clone(), agent.clone(), *added);
+                self.change(move |directory| {
+                    let answered = directory.queue_answered_today(&queue, &agent);
+                    directory.with_queue_answered_today(queue, agent, answered + added)
+                });
+            }
+            Box::pin(async { Ok(()) })
         }
     }
 
@@ -1665,6 +1758,172 @@ mod tests {
         tokio::time::advance(IDLE_GRACE + Duration::from_secs(5)).await;
         tokio::task::yield_now().await;
         assert_eq!(queues.running().await, 0, "the host holds nothing");
+    }
+
+    /// The agents a caller was offered, as text, or none.
+    fn offered_to(told: &[CallInput]) -> Vec<String> {
+        offered(told).map(|(_, agents)| agents).unwrap_or_default()
+    }
+
+    /// The bots a caller was offered.
+    fn offered_bots(told: &[CallInput]) -> Vec<String> {
+        told.iter()
+            .find_map(|input| match input {
+                CallInput::QueueOffer { bots, .. } => Some(
+                    bots.iter()
+                        .map(|(bot, _)| bot.as_str().to_owned())
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    /// A queue that offers by percentage counts each answer where the choice reads it, so the next caller goes
+    /// to whoever is now furthest below their share, and a queue that does not offer that way counts nothing.
+    ///
+    /// Two voice bots, which have no wrap-up: the second caller joins the instant the first call ends, inside
+    /// the second the snapshot is good for, so it is the count's invalidation of the snapshot that makes the
+    /// second caller see the first one's answer. The control is the same two bots in a queue that offers in
+    /// order: it records no answer and offers the first bot again.
+    #[tokio::test(start_paused = true)]
+    async fn a_weighted_queue_counts_each_answer_and_the_next_caller_sees_it_at_once() {
+        let first = siphon_pbx_flow::ids::VoiceBotId::from("bot-first");
+        let second = siphon_pbx_flow::ids::VoiceBotId::from("bot-second");
+        let two_bots = |strategy: QueueStrategy| {
+            let mut queue = settings(strategy, &[]);
+            queue.members = vec![
+                QueueMember::bot(first.clone(), 1, None).with_weight(50),
+                QueueMember::bot(second.clone(), 1, None).with_weight(50),
+            ];
+            queue
+        };
+
+        let (queues, source) = a_queue(two_bots(QueueStrategy::Weighted), &[]);
+        source.change(|directory| {
+            directory
+                .with_voice_bot(first.clone())
+                .with_voice_bot(second.clone())
+        });
+        let (inputs, mut mailbox) = mpsc::channel(32);
+        let one = queues
+            .join(&tenant(), &QueueId::from("sales"), inputs)
+            .await
+            .expect("the caller joins");
+        let told_one = told(&mut mailbox).await;
+        assert_eq!(offered_bots(&told_one), vec!["bot-first".to_owned()]);
+        let (generation, _) = offered(&told_one).expect("an offer");
+        one.offer_answered(generation, first.clone()).await;
+        let _ = told(&mut mailbox).await;
+        one.agent_call_ended(first.clone()).await;
+        let (inputs, mut mailbox) = mpsc::channel(32);
+        let two = queues
+            .join(&tenant(), &QueueId::from("sales"), inputs)
+            .await
+            .expect("the caller joins");
+        let told_two = told(&mut mailbox).await;
+        assert_eq!(
+            offered_bots(&told_two),
+            vec!["bot-second".to_owned()],
+            "the first bot has answered one and the second none, so the second is next: {told_two:?}"
+        );
+        assert_eq!(
+            source
+                .answers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+            vec![(QueueId::from("sales"), QueueAgent::Bot(first.clone()))]
+        );
+        two.left().await;
+
+        // The control: offered in order, the same two bots, the same calls, and nothing is counted.
+        let (queues, source) = a_queue(two_bots(QueueStrategy::Linear), &[]);
+        source.change(|directory| {
+            directory
+                .with_voice_bot(first.clone())
+                .with_voice_bot(second.clone())
+        });
+        let (inputs, mut mailbox) = mpsc::channel(32);
+        let one = queues
+            .join(&tenant(), &QueueId::from("sales"), inputs)
+            .await
+            .expect("the caller joins");
+        let told_one = told(&mut mailbox).await;
+        let (generation, _) = offered(&told_one).expect("an offer");
+        one.offer_answered(generation, first.clone()).await;
+        let _ = told(&mut mailbox).await;
+        one.agent_call_ended(first.clone()).await;
+        let (inputs, mut mailbox) = mpsc::channel(32);
+        let two = queues
+            .join(&tenant(), &QueueId::from("sales"), inputs)
+            .await
+            .expect("the caller joins");
+        assert_eq!(
+            offered_bots(&told(&mut mailbox).await),
+            vec!["bot-first".to_owned()]
+        );
+        assert!(
+            source
+                .answers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "a queue that does not offer by percentage counts nothing"
+        );
+        two.left().await;
+    }
+
+    /// The same for a phone, which is counted when it answers and not when its call ends (the wrap-up that
+    /// follows is only the engine's own rest), and a caller whose offer was withdrawn is not counted at all.
+    #[tokio::test(start_paused = true)]
+    async fn a_weighted_queue_counts_a_phones_answer_and_not_an_offer_that_was_withdrawn() {
+        let (queues, source) = a_queue(settings(QueueStrategy::Weighted, &["201", "202"]), &[]);
+        let answers = || {
+            source
+                .answers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        };
+        let (inputs, mut mailbox) = mpsc::channel(32);
+        let one = queues
+            .join(&tenant(), &QueueId::from("sales"), inputs)
+            .await
+            .expect("the caller joins");
+        let told_one = told(&mut mailbox).await;
+        assert_eq!(offered_to(&told_one), vec!["201".to_owned()]);
+        let (generation, _) = offered(&told_one).expect("an offer");
+        // An answer to an offer that is not the live one is counted for nobody.
+        one.offer_answered(generation + 5, ExtensionId::from("202"))
+            .await;
+        let _ = told(&mut mailbox).await;
+        assert!(answers().is_empty(), "a stale answer counts nothing");
+        // The live answer is counted, once, under the phone.
+        one.offer_answered(generation, ExtensionId::from("201"))
+            .await;
+        let _ = told(&mut mailbox).await;
+        assert_eq!(
+            answers(),
+            vec![(
+                QueueId::from("sales"),
+                QueueAgent::Extension(ExtensionId::from("201"))
+            )]
+        );
+        // The call ends, the wrap-up passes, and the next caller is offered the phone with no answers.
+        one.agent_call_ended(ExtensionId::from("201")).await;
+        tokio::time::advance(Duration::from_secs(20)).await;
+        let (inputs, mut mailbox) = mpsc::channel(32);
+        let two = queues
+            .join(&tenant(), &QueueId::from("sales"), inputs)
+            .await
+            .expect("the caller joins");
+        assert_eq!(
+            offered_to(&told(&mut mailbox).await),
+            vec!["202".to_owned()]
+        );
+        assert_eq!(answers().len(), 1, "the call ending counted nothing more");
+        two.left().await;
     }
 
     /// A caller whose actor has gone is taken out of the line, so the caller behind them is offered an

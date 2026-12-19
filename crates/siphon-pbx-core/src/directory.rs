@@ -33,6 +33,7 @@ use std::time::Duration;
 use siphon_pbx_flow::directory::{ExtensionState, MailboxSettings, StaticDirectory};
 use siphon_pbx_flow::ids::{ExtensionId, MailboxId, PromptId, ToggleId, TrunkId};
 use siphon_pbx_flow::model::FlowDirection;
+use siphon_pbx_flow::queue::QueueStrategy;
 
 use crate::cluster_busy::{ClusterBusy, ClusterBusySlot};
 use crate::db::Database;
@@ -284,7 +285,25 @@ pub async fn load_with_cluster_busy(
             directory = directory.with_schedule_override(record.id, override_state);
         }
     }
-    for queue in queues::list(database, tenant).await? {
+    let queue_records = queues::list(database, tenant).await?;
+    // What a queue that offers by percentage has answered today, so its choice judges each agent's share by
+    // the same counts on every node. Read only when some queue offers that way, and carried only for those
+    // queues: the snapshot is taken on every call's setup, and no other strategy reads it.
+    let weighted: std::collections::BTreeSet<_> = queue_records
+        .iter()
+        .filter(|queue| queue.settings.strategy == QueueStrategy::Weighted)
+        .map(|queue| queue.id.clone())
+        .collect();
+    if !weighted.is_empty() {
+        for (queue, agent, answered) in
+            crate::queue_counts::answered_today(database, tenant, now).await?
+        {
+            if weighted.contains(&queue) {
+                directory = directory.with_queue_answered_today(queue, agent, answered);
+            }
+        }
+    }
+    for queue in queue_records {
         directory = directory.with_queue(queue.id, queue.settings);
     }
     for trunk in trunks::list(database, tenant).await? {

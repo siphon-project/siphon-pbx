@@ -55004,3 +55004,347 @@ async fn a_place_let_go_of_before_the_bot_took_the_call_adds_nothing_to_the_day(
     assert_eq!(taken_rows(&test).await.len(), 1);
     test.finish().await.expect("cleanup");
 }
+
+// ── a queue that offers by percentage ───────────────────────────────────────────────────────────────
+
+/// What the queues have been credited with, by day: `(queue scope, member, day, answered)` in order. Counts
+/// kept under another scope (a voice bot pool's) are not in it.
+async fn queue_rows(test: &TestDatabase) -> Vec<(String, String, String, i64)> {
+    let connection = test.database.get().await.expect("connection");
+    connection
+        .query(
+            "SELECT pool, member, local_day::text, taken FROM pool_member_taken
+             WHERE pool LIKE 'queue:%' ORDER BY local_day, pool, member",
+            &[],
+        )
+        .await
+        .expect("rows")
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+        .collect()
+}
+
+fn a_phone_agent(number: &str) -> QueueAgent {
+    QueueAgent::Extension(ExtensionId::from(number))
+}
+
+fn a_bot_agent(bot: &str) -> QueueAgent {
+    QueueAgent::Bot(VoiceBotId::from(bot))
+}
+
+#[tokio::test]
+async fn a_queues_answers_are_counted_per_local_day_for_phones_and_bots_and_apart_from_pools() {
+    use siphon_pbx_core::queue_counts;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let queue = QueueId::from("0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b");
+    let other_queue = QueueId::from("1c7d4a6f-3b5e-4f10-8b5c-2d3e4f5a6b7c");
+    let bot = "9d8e7f60-5a4b-4c3d-8e2f-1a0b9c8d7e6f";
+    // The organisation's zone is Amsterdam: 22:30 UTC on 1 January is 23:30 there, 23:30 UTC is 00:30 on the 2nd.
+    let evening = when("2026-01-01T22:30:00Z");
+    let after_midnight = when("2026-01-01T23:30:00Z");
+    for (agent, at) in [
+        (a_phone_agent("201"), evening),
+        (a_phone_agent("201"), evening),
+        (a_bot_agent(bot), evening),
+        (a_phone_agent("201"), after_midnight),
+    ] {
+        queue_counts::record_answer(database, &tenant, &queue, &[(agent, 1)], at)
+            .await
+            .expect("record");
+    }
+    queue_counts::record_answer(
+        database,
+        &tenant,
+        &other_queue,
+        &[(a_phone_agent("201"), 1)],
+        evening,
+    )
+    .await
+    .expect("record");
+    // A voice bot pool counting on the same day, in the same table, is not a queue's answer.
+    let _live = node(database, "pbx-node-a").await;
+    let pools = pools_of(&test, "pbx-node-a");
+    let pool = pool_of(Rule::Percentage, &[("alpha", 1, None), ("beta", 1, None)]);
+    let place = pools
+        .choose(&tenant, &pool, &[], evening)
+        .await
+        .expect("choose")
+        .expect("a bot");
+    pools.take(&tenant, &place, evening).await.expect("take");
+
+    let scope = format!("queue:{}", queue.as_str());
+    let other_scope = format!("queue:{}", other_queue.as_str());
+    assert_eq!(
+        queue_rows(&test).await,
+        vec![
+            (
+                scope.clone(),
+                format!("bot:{bot}"),
+                "2026-01-01".to_owned(),
+                1
+            ),
+            (
+                scope.clone(),
+                "ext:201".to_owned(),
+                "2026-01-01".to_owned(),
+                2
+            ),
+            (
+                other_scope,
+                "ext:201".to_owned(),
+                "2026-01-01".to_owned(),
+                1
+            ),
+            (scope, "ext:201".to_owned(), "2026-01-02".to_owned(), 1),
+        ]
+    );
+    // The evening's counts are the first day's, and the pool's are not among them.
+    let first = queue_counts::answered_today(database, &tenant, evening)
+        .await
+        .expect("counts");
+    assert_eq!(first.len(), 3, "{first:?}");
+    assert!(first.contains(&(queue.clone(), a_phone_agent("201"), 2)));
+    assert!(first.contains(&(queue.clone(), a_bot_agent(bot), 1)));
+    assert!(first.contains(&(other_queue.clone(), a_phone_agent("201"), 1)));
+    // Past local midnight, a new day: only the one answer given since.
+    let next = queue_counts::answered_today(database, &tenant, after_midnight)
+        .await
+        .expect("counts");
+    assert_eq!(next, vec![(queue, a_phone_agent("201"), 1)]);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_queues_day_counters_are_pruned_as_answers_come_in_and_the_table_stays_bounded() {
+    use siphon_pbx_core::bot_pools::KEEP_DAYS;
+    use siphon_pbx_core::queue_counts;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let queue = QueueId::from("0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b");
+    let agent = a_phone_agent("201");
+    // A month of answers, one a day: without pruning the table would hold thirty rows.
+    let days = 30;
+    for day in 1..=days {
+        let at = when(&format!("2026-03-{day:02}T12:00:00Z"));
+        queue_counts::record_answer(database, &tenant, &queue, &[(agent.clone(), 1)], at)
+            .await
+            .expect("record");
+    }
+    let kept = queue_rows(&test).await;
+    // Today and the KEEP_DAYS before it, and nothing older.
+    assert_eq!(kept.len(), usize::try_from(KEEP_DAYS).expect("small") + 1);
+    assert_eq!(kept.first().map(|row| row.2.as_str()), Some("2026-03-23"));
+    assert_eq!(kept.last().map(|row| row.2.as_str()), Some("2026-03-30"));
+    // And a count that is kept is the day's own: a second answer that day makes it two, not a new row.
+    queue_counts::record_answer(
+        database,
+        &tenant,
+        &queue,
+        &[(agent.clone(), 1)],
+        when("2026-03-30T13:00:00Z"),
+    )
+    .await
+    .expect("record");
+    let after = queue_rows(&test).await;
+    assert_eq!(after.len(), kept.len());
+    assert_eq!(after.last().map(|row| row.3), Some(2));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_directory_carries_a_weighted_queues_answers_today_and_only_for_such_a_queue() {
+    use siphon_pbx_core::queue_counts;
+    use siphon_pbx_flow::directory::Directory;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    for number in ["7001", "7002"] {
+        extensions::create(database, by, &tenant, &an_extension(number))
+            .await
+            .expect("extension");
+    }
+    let settings = |name: &str, strategy: QueueStrategy, weights: [u32; 2]| QueueSettings {
+        name: name.to_owned(),
+        strategy,
+        max_wait_secs: 180,
+        join_when_empty: true,
+        leave_when_empty: false,
+        hold_music: None,
+        announcements: None,
+        agent_ring_secs: 20,
+        agent_retry_secs: 5,
+        wrap_up_secs: 15,
+        members: vec![
+            QueueMember::extension(ExtensionId::from("7001"), 1).with_weight(weights[0]),
+            QueueMember::extension(ExtensionId::from("7002"), 1).with_weight(weights[1]),
+        ],
+    };
+    let weighted = queues::create(
+        database,
+        by,
+        &tenant,
+        &settings("By share", QueueStrategy::Weighted, [70, 30]),
+    )
+    .await
+    .expect("a weighted queue");
+    let linear = queues::create(
+        database,
+        by,
+        &tenant,
+        &settings("In order", QueueStrategy::Linear, [1, 1]),
+    )
+    .await
+    .expect("a linear queue");
+    // The weights are stored with the queue and read back.
+    let read = queues::get(database, &tenant, &weighted.id)
+        .await
+        .expect("get");
+    assert_eq!(
+        read.settings
+            .members
+            .iter()
+            .map(|member| member.weight)
+            .collect::<Vec<_>>(),
+        vec![70, 30]
+    );
+    let at = when("2026-03-02T10:00:00Z");
+    for queue in [&weighted.id, &linear.id] {
+        for _ in 0..2 {
+            queue_counts::record_answer(
+                database,
+                &tenant,
+                queue,
+                &[(a_phone_agent("7001"), 1)],
+                at,
+            )
+            .await
+            .expect("record");
+        }
+    }
+    let seen = directory::load(database, &tenant, at)
+        .await
+        .expect("directory");
+    assert_eq!(
+        seen.queue_answered_today(&weighted.id, &a_phone_agent("7001")),
+        2
+    );
+    assert_eq!(
+        seen.queue_answered_today(&weighted.id, &a_phone_agent("7002")),
+        0
+    );
+    // The control: a queue that does not offer by percentage reads no counts, so the snapshot every call
+    // takes costs it nothing, though counts were written under it.
+    assert_eq!(
+        seen.queue_answered_today(&linear.id, &a_phone_agent("7001")),
+        0
+    );
+    // And the next local day starts from nothing.
+    let next_day = directory::load(database, &tenant, when("2026-03-03T10:00:00Z"))
+        .await
+        .expect("directory");
+    assert_eq!(
+        next_day.queue_answered_today(&weighted.id, &a_phone_agent("7001")),
+        0
+    );
+    // Deleting a queue takes its counts with it, and leaves the other queue's.
+    queues::delete(database, by, &tenant, &weighted.id)
+        .await
+        .expect("delete");
+    let rows = queue_rows(&test).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, format!("queue:{}", linear.id.as_str()));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_member_weight_is_checked_for_a_weighted_queue_and_refused_for_any_other() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    extensions::create(database, by, &tenant, &an_extension("7001"))
+        .await
+        .expect("extension");
+    let queue_with = |strategy: QueueStrategy, weight: u32| QueueSettings {
+        name: "Sales".to_owned(),
+        strategy,
+        max_wait_secs: 180,
+        join_when_empty: true,
+        leave_when_empty: false,
+        hold_music: None,
+        announcements: None,
+        agent_ring_secs: 20,
+        agent_retry_secs: 5,
+        wrap_up_secs: 15,
+        members: vec![QueueMember::extension(ExtensionId::from("7001"), 1).with_weight(weight)],
+    };
+    for (strategy, weight, why) in [
+        (QueueStrategy::Weighted, 0, "a weight of nothing"),
+        (QueueStrategy::Weighted, 1001, "a weight past the largest"),
+        (
+            QueueStrategy::Linear,
+            5,
+            "a weight on a queue that does not offer by percentage",
+        ),
+    ] {
+        assert!(
+            matches!(
+                queues::create(database, by, &tenant, &queue_with(strategy, weight)).await,
+                Err(Error::Invalid(_))
+            ),
+            "{why} is refused"
+        );
+    }
+    // The controls: the largest weight on a weighted queue, and the default on any other, are stored.
+    queues::create(
+        database,
+        by,
+        &tenant,
+        &queue_with(QueueStrategy::Weighted, 1000),
+    )
+    .await
+    .expect("the largest weight");
+    let mut ordinary = queue_with(QueueStrategy::Linear, 1);
+    ordinary.name = "In order".to_owned();
+    queues::create(database, by, &tenant, &ordinary)
+        .await
+        .expect("the default weight on another strategy");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn one_answer_credits_the_answerer_and_the_agents_who_were_away_in_one_transaction() {
+    use siphon_pbx_core::queue_counts;
+    use siphon_pbx_flow::queue::ANSWER_UNIT;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let queue = QueueId::from("0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b");
+    let at = when("2026-03-02T10:00:00Z");
+    let credits = [
+        (a_phone_agent("201"), ANSWER_UNIT),
+        (a_phone_agent("202"), ANSWER_UNIT / 2),
+    ];
+    for _ in 0..2 {
+        queue_counts::record_answer(database, &tenant, &queue, &credits, at)
+            .await
+            .expect("record");
+    }
+    let mut counted = queue_counts::answered_today(database, &tenant, at)
+        .await
+        .expect("counts");
+    counted.sort_by_key(|(_, agent, _)| agent.as_str().to_owned());
+    assert_eq!(
+        counted,
+        vec![
+            (queue.clone(), a_phone_agent("201"), 2 * ANSWER_UNIT),
+            (queue, a_phone_agent("202"), ANSWER_UNIT),
+        ]
+    );
+    test.finish().await.expect("cleanup");
+}

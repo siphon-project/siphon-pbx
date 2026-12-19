@@ -13556,6 +13556,17 @@ pub(crate) mod tests {
             };
             Box::pin(async move { Ok(directory) })
         }
+
+        /// These tests run no queue that offers by percentage, so no answer is counted anywhere.
+        fn record_answer<'a>(
+            &'a self,
+            _tenant: &'a TenantId,
+            _queue: &'a siphon_pbx_flow::ids::QueueId,
+            _credits: &'a [(siphon_pbx_flow::queue::QueueAgent, u64)],
+            _at: jiff::Timestamp,
+        ) -> crate::queues::AnswerFuture<'a> {
+            Box::pin(async { Ok(()) })
+        }
     }
 
     /// inbound → queue (breakout `0`) → voicemail on the failover and the breakout alike, so a caller

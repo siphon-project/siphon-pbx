@@ -2713,6 +2713,271 @@ fn a_voice_bot_agent_that_cannot_be_reached_hands_the_call_to_the_next_tier() {
     assert_eq!(offers(&simulation), vec![vec![ASSISTANT]]);
 }
 
+// ── a queue that offers by percentage ─────────────────────────────────────────────────────────
+
+/// Who took the call: a phone's number, or a bot's id.
+fn taken_by(simulation: &Simulation) -> String {
+    match &simulation.outcome {
+        Outcome::Answered { by } => by.as_str().to_owned(),
+        Outcome::AnsweredByBot { bot } => bot.as_str().to_owned(),
+        other => panic!("expected the call to be answered by an agent, got {other:?}"),
+    }
+}
+
+fn weighted_phones() -> Vec<(&'static str, Phone)> {
+    vec![
+        ("201", phone(PhoneState::Available, Some(2_000))),
+        ("202", phone(PhoneState::Available, Some(2_000))),
+    ]
+}
+
+/// `calls` callers one after the other, all counted in `ledger`; who took each, in order.
+fn weighted_calls(
+    directory: &StaticDirectory,
+    scenario: &Scenario,
+    ledger: &mut Ledger,
+    calls: usize,
+) -> Vec<String> {
+    (0..calls)
+        .map(|_| {
+            taken_by(
+                &simulate_with_ledger(queue_flow("sales_q", None), directory, scenario, ledger)
+                    .expect("simulation"),
+            )
+        })
+        .collect()
+}
+
+fn how_many(taken: &[String], who: &str) -> usize {
+    taken.iter().filter(|name| name.as_str() == who).count()
+}
+
+#[test]
+fn ten_calls_at_seventy_thirty_in_a_weighted_queue_end_seven_and_three() {
+    let directory = queue_of(
+        vec![
+            QueueMember::extension("201", 1).with_weight(70),
+            QueueMember::extension("202", 1).with_weight(30),
+        ],
+        QueueStrategy::Weighted,
+    );
+    let scenario = with_phones(scenario(WEDNESDAY_1728), &weighted_phones());
+    let taken = weighted_calls(&directory, &scenario, &mut Ledger::new(), 10);
+    assert_eq!(how_many(&taken, "201"), 7, "{taken:?}");
+    assert_eq!(how_many(&taken, "202"), 3, "{taken:?}");
+    // No random number in it: the same ten calls go in the same order.
+    assert_eq!(taken.join(" "), "201 202 201 201 202 201 201 202 201 201");
+    // The control: a strategy that does not read the counts does not split them 7 and 3 (it always goes to
+    // the first free member), so the assertion above is the weighted rule's own doing.
+    let linear = queue_of(
+        vec![
+            QueueMember::extension("201", 1).with_weight(70),
+            QueueMember::extension("202", 1).with_weight(30),
+        ],
+        QueueStrategy::Linear,
+    );
+    let taken = weighted_calls(&linear, &scenario, &mut Ledger::new(), 10);
+    assert_eq!(how_many(&taken, "201"), 10);
+}
+
+#[test]
+fn weights_that_do_not_add_up_to_a_hundred_split_a_weighted_queue_by_their_ratio() {
+    let directory = queue_of(
+        vec![
+            QueueMember::extension("201", 1).with_weight(1),
+            QueueMember::extension("202", 1).with_weight(3),
+        ],
+        QueueStrategy::Weighted,
+    );
+    let scenario = with_phones(scenario(WEDNESDAY_1728), &weighted_phones());
+    let taken = weighted_calls(&directory, &scenario, &mut Ledger::new(), 8);
+    assert_eq!((how_many(&taken, "201"), how_many(&taken, "202")), (2, 6));
+}
+
+#[test]
+fn a_busy_member_of_a_weighted_queue_is_skipped_and_the_caller_goes_to_the_other() {
+    let directory = queue_of(
+        vec![
+            QueueMember::extension("201", 1).with_weight(70),
+            QueueMember::extension("202", 1).with_weight(30),
+        ],
+        QueueStrategy::Weighted,
+    );
+    // 201 is far below its share (nobody has answered) but on a call: 202 takes it.
+    let busy = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[
+            ("201", phone(PhoneState::Busy, None)),
+            ("202", phone(PhoneState::Available, Some(2_000))),
+        ],
+    );
+    let simulation = run_with(queue_flow("sales_q", None), &directory, &busy);
+    assert_eq!(taken_by(&simulation), "202");
+    assert_eq!(offers(&simulation), vec![vec!["202"]]);
+    // The control: the same standing with 201 free goes to 201.
+    let free = with_phones(scenario(WEDNESDAY_1728), &weighted_phones());
+    let simulation = run_with(queue_flow("sales_q", None), &directory, &free);
+    assert_eq!(taken_by(&simulation), "201");
+}
+
+#[test]
+fn a_new_day_restarts_the_shares_of_a_weighted_queue() {
+    let directory = queue_of(
+        vec![
+            QueueMember::extension("201", 1).with_weight(30),
+            QueueMember::extension("202", 1).with_weight(70),
+        ],
+        QueueStrategy::Weighted,
+    );
+    let monday = with_phones(scenario("2026-03-02T10:00:00Z"), &weighted_phones());
+    let tuesday = with_phones(scenario("2026-03-03T10:00:00Z"), &weighted_phones());
+    let mut ledger = Ledger::new();
+    let first_day = weighted_calls(&directory, &monday, &mut ledger, 3);
+    assert_eq!(first_day.join(" "), "201 202 202");
+    // The next day starts from nothing: a tie, which goes to the member listed first.
+    let next_day = weighted_calls(&directory, &tuesday, &mut ledger, 1);
+    assert_eq!(next_day, vec!["201".to_owned()]);
+    // The control: the same fourth call on the same day, with the three counted, goes to 202.
+    let same_day = weighted_calls(&directory, &monday, &mut ledger, 1);
+    assert_eq!(same_day, vec!["202".to_owned()]);
+}
+
+#[test]
+fn a_weighted_queue_changes_day_at_midnight_in_the_organisations_zone() {
+    let directory = queue_of(
+        vec![
+            QueueMember::extension("201", 1).with_weight(30),
+            QueueMember::extension("202", 1).with_weight(70),
+        ],
+        QueueStrategy::Weighted,
+    );
+    let in_amsterdam = |start: &str| {
+        let mut scenario = with_phones(scenario(start), &weighted_phones());
+        scenario.time_zone = Some("Europe/Amsterdam".to_owned());
+        scenario
+    };
+    // 22:30 UTC is 23:30 in Amsterdam, still the first; 23:30 UTC is 00:30, the next.
+    let before_midnight = in_amsterdam("2026-01-01T22:30:00Z");
+    let after_midnight = in_amsterdam("2026-01-01T23:30:00Z");
+    let mut ledger = Ledger::new();
+    let evening = weighted_calls(&directory, &before_midnight, &mut ledger, 3);
+    assert_eq!(evening.join(" "), "201 202 202");
+    assert_eq!(
+        weighted_calls(&directory, &after_midnight, &mut ledger, 1),
+        vec!["201".to_owned()],
+        "past local midnight the shares start again, though it is still the same UTC day"
+    );
+}
+
+#[test]
+fn a_free_member_of_a_better_tier_always_wins_in_a_weighted_queue() {
+    let directory = queue_of(
+        vec![
+            QueueMember::extension("201", 1).with_weight(10),
+            QueueMember::extension("202", 2).with_weight(90),
+        ],
+        QueueStrategy::Weighted,
+    );
+    // 202 is owed nine calls in ten, and 201 takes all of them while it is free.
+    let scenario = with_phones(scenario(WEDNESDAY_1728), &weighted_phones());
+    let taken = weighted_calls(&directory, &scenario, &mut Ledger::new(), 6);
+    assert_eq!(how_many(&taken, "201"), 6, "{taken:?}");
+    // The control: with 201 busy the better tier has nobody free, and the next tier is offered the call.
+    let busy = with_phones(
+        scenario_at_wednesday(),
+        &[
+            ("201", phone(PhoneState::Busy, None)),
+            ("202", phone(PhoneState::Available, Some(2_000))),
+        ],
+    );
+    let simulation = run_with(queue_flow("sales_q", None), &directory, &busy);
+    assert_eq!(taken_by(&simulation), "202");
+}
+
+fn scenario_at_wednesday() -> Scenario {
+    scenario(WEDNESDAY_1728)
+}
+
+#[test]
+fn ties_in_a_weighted_queue_go_to_the_member_listed_first() {
+    let members = vec![
+        QueueMember::extension("201", 1).with_weight(50),
+        QueueMember::extension("202", 1).with_weight(50),
+    ];
+    let scenario = with_phones(scenario(WEDNESDAY_1728), &weighted_phones());
+    let forward = queue_of(members.clone(), QueueStrategy::Weighted);
+    let taken = weighted_calls(&forward, &scenario, &mut Ledger::new(), 1);
+    assert_eq!(taken, vec!["201".to_owned()]);
+    let mut reversed = members;
+    reversed.reverse();
+    let backward = queue_of(reversed, QueueStrategy::Weighted);
+    let taken = weighted_calls(&backward, &scenario, &mut Ledger::new(), 1);
+    assert_eq!(taken, vec!["202".to_owned()]);
+}
+
+#[test]
+fn a_bot_holding_overlapping_calls_still_ends_at_its_share_of_a_weighted_queue() {
+    let directory = queue_of(
+        vec![
+            QueueMember::bot(ASSISTANT, 1, Some(3)).with_weight(70),
+            QueueMember::extension("201", 1).with_weight(30),
+        ],
+        QueueStrategy::Weighted,
+    );
+    // The bot already holds two calls, which a limit of three still allows, and is never counted by how
+    // many it holds: it is counted when it answers.
+    let mut overlapping = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Available, Some(2_000)))],
+    );
+    overlapping.bot_calls.insert(VoiceBotId::from(ASSISTANT), 2);
+    overlapping.bot_agent_answers_after_ms = 1_000;
+    overlapping.bot = Some(BotAnswer::Finishes { after_ms: 2_000 });
+    let taken = weighted_calls(&directory, &overlapping, &mut Ledger::new(), 10);
+    assert_eq!(how_many(&taken, ASSISTANT), 7, "{taken:?}");
+    assert_eq!(how_many(&taken, "201"), 3, "{taken:?}");
+    // The control: at its limit the bot is skipped, whatever it is owed.
+    let mut full = overlapping.clone();
+    full.bot_calls.insert(VoiceBotId::from(ASSISTANT), 3);
+    let taken = weighted_calls(&directory, &full, &mut Ledger::new(), 3);
+    assert_eq!(how_many(&taken, "201"), 3, "{taken:?}");
+}
+
+#[test]
+fn a_member_back_from_away_does_not_take_a_burst_of_calls_in_a_weighted_queue() {
+    let directory = queue_of(
+        vec![
+            QueueMember::extension("201", 1).with_weight(50),
+            QueueMember::extension("202", 1).with_weight(50),
+        ],
+        QueueStrategy::Weighted,
+    );
+    let phones = |state_202: PhoneState| {
+        with_phones(
+            scenario(WEDNESDAY_1728),
+            &[
+                ("201", phone(PhoneState::Available, Some(2_000))),
+                ("202", phone(state_202, Some(2_000))),
+            ],
+        )
+    };
+    let mut ledger = Ledger::new();
+    // 202 is not registered for four calls, and 201 takes them all.
+    let away = weighted_calls(&directory, &phones(PhoneState::Unavailable), &mut ledger, 4);
+    assert_eq!(away.join(" "), "201 201 201 201");
+    // Back, it is level with 201 rather than four calls behind: they alternate.
+    let back = weighted_calls(&directory, &phones(PhoneState::Available), &mut ledger, 4);
+    assert_eq!(back.join(" "), "201 202 201 202");
+    // The control: a member that is only BUSY is not credited, so it keeps what it is owed (see
+    // `a_busy_member_of_a_weighted_queue_is_skipped_and_the_caller_goes_to_the_other`): three calls go to 201
+    // while 202 is on a call, and 202 then takes the next three.
+    let mut ledger = Ledger::new();
+    let busy = weighted_calls(&directory, &phones(PhoneState::Busy), &mut ledger, 3);
+    assert_eq!(busy.join(" "), "201 201 201");
+    let free = weighted_calls(&directory, &phones(PhoneState::Available), &mut ledger, 3);
+    assert_eq!(free.join(" "), "202 202 202");
+}
+
 #[test]
 fn queue_moves_to_the_next_agent_when_one_does_not_answer() {
     let scenario = with_phones(

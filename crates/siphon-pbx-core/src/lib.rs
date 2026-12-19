@@ -110,6 +110,7 @@ pub mod permissions;
 pub mod prompts;
 pub mod provisioning;
 pub mod proxy_rules;
+pub mod queue_counts;
 pub mod queue_lines;
 pub mod queues;
 pub mod recording_delivery;

@@ -3237,6 +3237,100 @@ printf '   (the caller waited in the queue, the bot agent took the call and was 
 api_call DELETE "/flows/$agent_flow" >/dev/null || fail "the flow of the queue with a bot agent could not be deleted"
 api_call DELETE "/queues/$agent_queue" >/dev/null || fail "the queue with a bot agent could not be deleted"
 fi
+if step 2 "a queue that offers by percentage splits four callers three to one between its two bot agents, and refuses a weight on any other strategy"; then
+# Two bots are the queue's only agents (no phone is registered for it to fall back on), weighted 3 and 1, and
+# four callers ring in one after the other. The rule is deterministic, with no random number in it: the agent
+# furthest below its share of the day's answered calls goes next and a tie goes to the member listed first, so
+# the order is fixed (first, second, first, first) and each call's own record says which bot took it. The
+# count is written when a bot answers, not when its call ends, which is what makes the second caller find the
+# first bot already ahead. The weight is refused on a queue that does not offer this way, with the accepted
+# document beside it as the control. A split that crossed the organisation's midnight while the four calls ran
+# would restart its shares, so this is not run in the last seconds of a day.
+configure_stub_bots
+cp "$here/stub_bot.py" "$work/scenarios/stub_bot.py"
+cp "$here/invite_voice_bot_uac.xml" "$work/scenarios/invite_voice_bot_uac.xml"
+cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
+weighted_queue_body() { # <strategy> <first weight field json> : two bot agents, the first listed first
+  jq -cn --arg strategy "$1" --arg first "$bot_id" --arg second "$second_bot_id" --argjson weights "$2" '{
+    name: "Split desk", strategy: $strategy, max_wait_secs: 30, join_when_empty: true,
+    leave_when_empty: false, agent_ring_secs: 20, agent_retry_secs: 5, wrap_up_secs: 0,
+    members: [({bot: $first, priority: 1} + $weights[0]), ({bot: $second, priority: 1} + $weights[1])]
+  }'
+}
+[ "$(office_status_for POST /queues "$(weighted_queue_body ring_all '[{"weight": 3}, {"weight": 1}]')")" = 422 ] ||
+  fail "a weight on a queue that does not offer by percentage was not refused with 422"
+[ "$(office_status_for POST /queues "$(weighted_queue_body weighted '[{"weight": 0}, {"weight": 1}]')")" = 422 ] ||
+  fail "a weight of nothing on a queue that offers by percentage was not refused with 422"
+weighted_queue="$(api_call POST /queues "$(weighted_queue_body weighted '[{"weight": 3}, {"weight": 1}]')" | jq -r .id)"
+[ -n "$weighted_queue" ] && [ "$weighted_queue" != null ] || fail "a queue that offers by percentage was not created"
+api_call GET "/queues/$weighted_queue" | jq -e --arg first "$bot_id" --arg second "$second_bot_id" \
+  '.strategy == "weighted" and .members == [{bot: $first, priority: 1, dynamic: false, weight: 3},
+                                            {bot: $second, priority: 1, dynamic: false, weight: 1}]' >/dev/null ||
+  fail "the queue did not keep its strategy and its weights as stored"
+weighted_flow="$(publish_flow "$(jq -cn --arg queue "$weighted_queue" '{
+  name: "Queue split by percentage",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550169"]}},
+    {id: "line", position: {x: 200, y: 0}, block: {type: "queue", queue: $queue}},
+    {id: "no-agent", position: {x: 400, y: 0}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "line"},
+    {from: "line", port: "failover", to: "no-agent"}
+  ]
+}')")"
+rm -f "$work/queue-split-first.json" "$work/queue-split-second.json"
+# One stub per bot, each on the port and with the secret its bot was configured with, serving as many calls as it
+# is owed.
+split_first="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" --volume "$work:/out" "$python_image" \
+  python /scenarios/stub_bot.py --host "$stack_address" --port "$BOT_PORT" \
+  --pbx "http://$stack_address:8080" --secret "$bot_secret" --other-secret "$second_bot_secret" \
+  --finish --listen-secs 2 --linger-secs 1 --calls 3 --result /out/queue-split-first.json)"
+split_second="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" --volume "$work:/out" "$python_image" \
+  python /scenarios/stub_bot.py --host "$stack_address" --port "$SECOND_BOT_PORT" \
+  --pbx "http://$stack_address:8080" --secret "$second_bot_secret" --other-secret "$bot_secret" \
+  --finish --listen-secs 2 --linger-secs 1 --calls 1 --result /out/queue-split-second.json)"
+for container in "$split_first" "$split_second"; do
+  for _ in $(seq 40); do
+    docker logs "$container" 2>&1 | grep "is listening on" >/dev/null && break
+    sleep 0.25
+  done
+done
+taken_by=""
+for caller in 1 2 3 4; do
+  call_id="e2e-queue-split-$caller-$run@example.invalid"
+  docker run --rm $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf /scenarios/invite_voice_bot_uac.xml -i "$stack_address" -p 5085 -mi "$stack_address" -mp 6085 \
+    -s +15550169 -cid_str "$call_id" \
+    -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1 || {
+    tail -n 40 "$work/sipp-$call_id.log" >&2
+    docker rm --force "$split_first" "$split_second" >/dev/null 2>&1 || true
+    fail "caller $caller of the queue that offers by percentage did not complete"
+  }
+  record="$(call_record "$call_id")"
+  jq -e --arg flow "$weighted_flow" '.final_code == 200 and .flow_id == $flow
+    and .outcome.outcome == "answered_by_bot"' <<<"$record" >/dev/null || {
+    docker rm --force "$split_first" "$split_second" >/dev/null 2>&1 || true
+    fail "caller $caller of the queue that offers by percentage was kept as $record"
+  }
+  taken_by="$taken_by $(jq -r --arg first "$bot_id" 'if .outcome.bot == $first then "first" else "second" end' <<<"$record")"
+done
+timeout 30 docker wait "$split_first" "$split_second" >/dev/null 2>&1 || true
+docker rm --force "$split_first" "$split_second" >/dev/null 2>&1 || true
+# Three to one, in the order the rule gives, and each bot saw exactly the calls the records say it took.
+[ "${taken_by# }" = "first second first first" ] ||
+  fail "the four callers were taken by (${taken_by# }) rather than first second first first"
+jq -e 'length == 3' <"$work/queue-split-first.json" >/dev/null ||
+  fail "the first bot was not given three of the four calls: $(cat "$work/queue-split-first.json")"
+jq -e 'length == 1' <"$work/queue-split-second.json" >/dev/null ||
+  fail "the second bot was not given one of the four calls: $(cat "$work/queue-split-second.json")"
+printf '   (four callers, offered by percentage 3 to 1: %s)\n' "${taken_by# }"
+api_call DELETE "/flows/$weighted_flow" >/dev/null || fail "the flow of the queue split by percentage could not be deleted"
+api_call DELETE "/queues/$weighted_queue" >/dev/null || fail "the queue split by percentage could not be deleted"
+fi
 if step 2+13 "a bot on a private network the operator names is reached over plain ws://, and refused while none is named"; then
 # A deployment whose bot runs on another machine on its own private subnet, with no certificate, names that
 # subnet in SIPHON_PBX_VOICE_BOT_PRIVATE_NETWORKS. Proved here with the stub bot listening on the shared

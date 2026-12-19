@@ -14,7 +14,7 @@ use crate::ids::{
 };
 use crate::model::FlowDirection;
 use crate::numbers::NumberPlan;
-use crate::queue::QueueSettings;
+use crate::queue::{QueueAgent, QueueSettings};
 use crate::schedule::{Schedule, ScheduleOverride};
 
 /// The default longest voicemail message, in seconds, when a mailbox does not set its own.
@@ -198,6 +198,16 @@ pub trait Directory {
     fn queue(&self, queue: &QueueId) -> Option<&QueueSettings>;
     /// Whether a dynamic member is logged in to the queue.
     fn queue_member_logged_in(&self, queue: &QueueId, extension: &ExtensionId) -> bool;
+    /// How many of the queue's calls `agent` has answered today, in the organisation's own day.
+    ///
+    /// What a queue that offers by percentage ([`crate::queue::QueueStrategy::Weighted`]) judges each agent's
+    /// share by; no other strategy reads it. A directory reads it from wherever the answers are counted (the
+    /// database, for a live queue; the simulator's ledger) and an agent it knows nothing about has answered none.
+    ///
+    /// Required rather than defaulted, for the reason [`Directory::number_plan`] is: a wrapper that forwarded
+    /// the rest and forgot this would answer "none" for every agent, and a queue split 70/30 would hand every
+    /// call to whoever is listed first while the simulator showed the split.
+    fn queue_answered_today(&self, queue: &QueueId, agent: &QueueAgent) -> u64;
     /// Whether the trunk exists. The flow only names one; how it connects is the adapter's business.
     fn has_trunk(&self, trunk: &TrunkId) -> bool;
     /// Whether the trunk takes numbers shaped like the organisation's own extensions, for linking to
@@ -477,6 +487,7 @@ pub struct StaticDirectory {
     toggles: BTreeMap<ToggleId, bool>,
     queues: BTreeMap<QueueId, QueueSettings>,
     queue_logins: BTreeSet<(QueueId, ExtensionId)>,
+    queue_answered: BTreeMap<(QueueId, QueueAgent), u64>,
     trunks: BTreeSet<TrunkId>,
     trunks_carrying_extensions: BTreeSet<TrunkId>,
     /// The business numbers that can place calls to WhatsApp users, E.164.
@@ -623,6 +634,18 @@ impl StaticDirectory {
     /// to a list ([`Directory::owned_numbers`]).
     pub fn with_owned_numbers(mut self, numbers: OwnedNumbers) -> Self {
         self.owned_numbers = Some(numbers);
+        self
+    }
+
+    /// Say how many of a queue's calls `agent` has answered today.
+    pub fn with_queue_answered_today(
+        mut self,
+        queue: impl Into<QueueId>,
+        agent: impl Into<QueueAgent>,
+        answered: u64,
+    ) -> Self {
+        self.queue_answered
+            .insert((queue.into(), agent.into()), answered);
         self
     }
 
@@ -807,6 +830,13 @@ impl Directory for StaticDirectory {
     fn queue_member_logged_in(&self, queue: &QueueId, extension: &ExtensionId) -> bool {
         self.queue_logins
             .contains(&(queue.clone(), extension.clone()))
+    }
+
+    fn queue_answered_today(&self, queue: &QueueId, agent: &QueueAgent) -> u64 {
+        self.queue_answered
+            .get(&(queue.clone(), agent.clone()))
+            .copied()
+            .unwrap_or(0)
     }
 
     fn has_trunk(&self, trunk: &TrunkId) -> bool {

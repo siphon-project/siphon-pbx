@@ -1075,7 +1075,7 @@ pub struct PoolMember {
     pub max_concurrent: Option<u32>,
 }
 
-fn default_pool_weight() -> u32 {
+pub(crate) fn default_pool_weight() -> u32 {
     1
 }
 

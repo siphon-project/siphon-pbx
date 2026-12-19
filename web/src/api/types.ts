@@ -2685,7 +2685,7 @@ export interface Toggle {
   used_in: FlowUse[];
 }
 
-export type QueueStrategy = "ring_all" | "linear" | "least_recent" | "fewest_calls";
+export type QueueStrategy = "ring_all" | "linear" | "least_recent" | "fewest_calls" | "weighted";
 
 /** An agent of a queue: a phone (`extension`) or a voice bot (`bot`, with the most calls it takes at once), never
  *  both. A bot never logs in, so `dynamic` is always false for one. */
@@ -2695,6 +2695,9 @@ export interface QueueMember {
   priority: number;
   dynamic: boolean;
   max_concurrent?: number | null;
+  /** Its relative weight under `weighted`: shown as its share of the members' total. Absent is 1, and only a
+   *  `weighted` queue accepts one that is not. */
+  weight?: number;
 }
 
 export interface QueueAnnouncements {

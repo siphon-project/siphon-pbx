@@ -15,6 +15,7 @@ use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::directory::{Directory, ExtensionState};
+use crate::distribution::{Candidate, Rule, choose};
 use crate::ids::{ExtensionId, PromptId, QueueId, VoiceBotId};
 use crate::model::Reference;
 
@@ -30,6 +31,13 @@ pub enum QueueStrategy {
     LeastRecent,
     /// The free agent who has answered the fewest queue calls.
     FewestCalls,
+    /// The free agent furthest below its share (its weight over the members' total) of the queue's calls
+    /// answered today, in the organisation's day. Deterministic: no random number, and a tie goes to the
+    /// member listed first. The choice is [`crate::distribution::choose`], the rule a voice bot pool splits
+    /// its calls by. An agent who is away or logged out is left out of the split. The split is per day and
+    /// approximate across nodes (a node sees another's answers up to a second late); on one node never two
+    /// offers at once.
+    Weighted,
 }
 
 /// Who takes a queue's calls: a person at an extension, or a voice bot.
@@ -68,6 +76,36 @@ impl QueueAgent {
             Self::Bot(bot) => Some(bot),
         }
     }
+
+    /// The name the agent's answered calls are counted under, in the day counters a queue that offers by
+    /// percentage reads ([`Directory::queue_answered_today`]). The same for a phone and a bot, and stable: a
+    /// stored count is found again by it.
+    pub fn count_name(&self) -> String {
+        match self {
+            Self::Extension(extension) => format!("ext:{}", extension.as_str()),
+            Self::Bot(bot) => format!("bot:{}", bot.as_str()),
+        }
+    }
+
+    /// The agent a [count name](Self::count_name) names, or `None` for a name this never wrote.
+    pub fn from_count_name(name: &str) -> Option<Self> {
+        if let Some(extension) = name.strip_prefix("ext:") {
+            Some(Self::Extension(ExtensionId::from(extension)))
+        } else {
+            name.strip_prefix("bot:")
+                .map(|bot| Self::Bot(VoiceBotId::from(bot)))
+        }
+    }
+}
+
+/// How much one answer adds to a day's count under [`QueueStrategy::Weighted`]: a call is a thousand, so a member
+/// who was away can be credited a fraction of one ([`QueueEngine::answer_credits`]).
+pub const ANSWER_UNIT: u64 = 1000;
+
+/// What a queue's answered calls are counted under in the day counters it shares with a voice bot pool: a
+/// scope of its own, so a queue and a pool never count into each other.
+pub fn count_scope(queue: &QueueId) -> String {
+    format!("queue:{}", queue.as_str())
 }
 
 impl From<ExtensionId> for QueueAgent {
@@ -99,6 +137,9 @@ pub struct QueueMember {
     /// How many of this queue's calls a voice bot holds at once; `None` is no maximum. Meaningless for a
     /// phone, which takes one call at a time, and refused there.
     pub max_concurrent: Option<u32>,
+    /// The member's relative weight under [`QueueStrategy::Weighted`]; the console shows it as its share of
+    /// the members' total, so the weights need not add up to 100. Read by no other strategy.
+    pub weight: u32,
 }
 
 impl QueueMember {
@@ -109,7 +150,14 @@ impl QueueMember {
             priority,
             dynamic: false,
             max_concurrent: None,
+            weight: crate::model::default_pool_weight(),
         }
+    }
+
+    /// The same member with a weight.
+    pub fn with_weight(mut self, weight: u32) -> Self {
+        self.weight = weight;
+        self
     }
 
     /// A voice bot that takes at most `max_concurrent` calls at once.
@@ -119,6 +167,7 @@ impl QueueMember {
             priority,
             dynamic: false,
             max_concurrent,
+            weight: crate::model::default_pool_weight(),
         }
     }
 }
@@ -137,6 +186,16 @@ pub struct QueueMemberWire {
     dynamic: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_concurrent: Option<u32>,
+    /// Absent is 1, and 1 is not written, so the stored shape of a member that has no weight is unchanged.
+    #[serde(
+        default = "crate::model::default_pool_weight",
+        skip_serializing_if = "is_default_weight"
+    )]
+    weight: u32,
+}
+
+fn is_default_weight(weight: &u32) -> bool {
+    *weight == crate::model::default_pool_weight()
 }
 
 impl TryFrom<QueueMemberWire> for QueueMember {
@@ -170,6 +229,7 @@ impl TryFrom<QueueMemberWire> for QueueMember {
             priority: wire.priority,
             dynamic: wire.dynamic,
             max_concurrent: wire.max_concurrent,
+            weight: wire.weight,
         })
     }
 }
@@ -186,6 +246,7 @@ impl From<QueueMember> for QueueMemberWire {
             priority: member.priority,
             dynamic: member.dynamic,
             max_concurrent: member.max_concurrent,
+            weight: member.weight,
         }
     }
 }
@@ -711,9 +772,95 @@ impl QueueEngine {
                 .iter()
                 .copied()
                 .min_by_key(|member| agent(member).map_or(0, |state| state.calls_answered)),
+            QueueStrategy::Weighted => self.weighted_pick(&tier, directory),
         };
         pick.map(|member| vec![member.agent.clone()])
             .unwrap_or_default()
+    }
+
+    /// The free member of the best tier that is furthest below its share of the queue's calls answered today.
+    ///
+    /// The one rule a voice bot pool splits by, [`choose`] under [`Rule::Percentage`], so a split that holds in
+    /// a pool holds here. **The candidates are the members who are present** ([`QueueEngine::is_present`]) and
+    /// only the free ones of the best tier are eligible: a member who is busy, ringing, wrapping up or at its
+    /// maximum is skipped without the caller being held for them, and stays a candidate. **A member who is
+    /// away (not logged in, or unregistered, or on do-not-disturb) is left out entirely**, so their weight is
+    /// not in the total. Leaving them out is only half of it: the counts they would be measured against must
+    /// not have grown without them either, which [`QueueEngine::answer_credits`] sees to when each answer is
+    /// counted. The day's counts are the directory's ([`Directory::queue_answered_today`]); this never reads
+    /// or writes a counter.
+    fn weighted_pick<'a>(
+        &'a self,
+        tier: &[&QueueMember],
+        directory: &dyn Directory,
+    ) -> Option<&'a QueueMember> {
+        let present: Vec<&QueueMember> = self
+            .settings
+            .members
+            .iter()
+            .filter(|member| self.is_present(member, directory))
+            .collect();
+        let candidates: Vec<Candidate> = present
+            .iter()
+            .map(|member| Candidate {
+                weight: member.weight,
+                taken: directory.queue_answered_today(&self.id, &member.agent),
+                active: 0,
+                eligible: tier.iter().any(|free| free.agent == member.agent),
+            })
+            .collect();
+        choose(Rule::Percentage, &candidates).and_then(|index| present.get(index).copied())
+    }
+
+    /// What counting one answer by `answering` adds to each member's day, for a queue that offers by
+    /// percentage (nothing for any other strategy).
+    ///
+    /// **A day's count is in answer units, [`ANSWER_UNIT`] to an answer**, so that a member who is away can be
+    /// credited a fraction of one. The answering member gets one whole unit; **every member who is away
+    /// (not logged in, unregistered, on do-not-disturb, or a bot the organisation no longer has) is credited what its share of that answer comes to**
+    /// (`ANSWER_UNIT * its weight / the answering member's weight`), as though it had been present and taken
+    /// its share. Without that the counts of the members who answered grow while a member is gone, and on its
+    /// return it is that many calls behind and takes every call until it has caught up: the burst the daily
+    /// restart exists to prevent. A member who is only busy is not credited, since it is still owed the calls
+    /// it was skipped for. The choice is scale-free, so the units change nothing else.
+    pub fn answer_credits(
+        &self,
+        answering: &QueueAgent,
+        directory: &dyn Directory,
+    ) -> Vec<(QueueAgent, u64)> {
+        if self.settings.strategy != QueueStrategy::Weighted {
+            return Vec::new();
+        }
+        let weight_of = |agent: &QueueAgent| {
+            self.settings
+                .members
+                .iter()
+                .find(|member| &member.agent == agent)
+                .map_or(1, |member| u64::from(member.weight.max(1)))
+        };
+        let answering_weight = weight_of(answering);
+        let mut credits = vec![(answering.clone(), ANSWER_UNIT)];
+        for member in &self.settings.members {
+            if &member.agent != answering && !self.is_present(member, directory) {
+                credits.push((
+                    member.agent.clone(),
+                    ANSWER_UNIT * u64::from(member.weight.max(1)) / answering_weight,
+                ));
+            }
+        }
+        credits
+    }
+
+    /// Whether `member` is taking this queue's calls at all, as opposed to being busy with one: a phone that is
+    /// logged in (if dynamic) and registered and not on do-not-disturb, or a voice bot the organisation has.
+    fn is_present(&self, member: &QueueMember, directory: &dyn Directory) -> bool {
+        match &member.agent {
+            QueueAgent::Extension(extension) => {
+                (!member.dynamic || directory.queue_member_logged_in(&self.id, extension))
+                    && is_reachable(directory, extension)
+            }
+            QueueAgent::Bot(bot) => directory.has_voice_bot(bot),
+        }
     }
 
     /// Whether `member` can be offered `waiter` now.
@@ -1242,6 +1389,254 @@ mod tests {
         );
         let actions = queue.join(SECOND_CALLER, later(at(T0), 60), &directory);
         assert_eq!(offers(&actions), vec![vec!["202"]]);
+    }
+
+    const SALES: &str = "sales";
+
+    /// A weighted queue of 201 (70) and 202 (30), both free, with the day's answers as the directory has them.
+    fn weighted_pair(answered_201: u64, answered_202: u64) -> (QueueEngine, StaticDirectory) {
+        let directory = states(&[
+            ("201", ExtensionState::Available),
+            ("202", ExtensionState::Available),
+        ])
+        .with_queue_answered_today(SALES, ExtensionId::from("201"), answered_201)
+        .with_queue_answered_today(SALES, ExtensionId::from("202"), answered_202);
+        let queue = QueueEngine::new(
+            QueueId::from(SALES),
+            settings(
+                QueueStrategy::Weighted,
+                vec![
+                    member("201", 1).with_weight(70),
+                    member("202", 1).with_weight(30),
+                ],
+            ),
+        );
+        (queue, directory)
+    }
+
+    #[test]
+    fn weighted_offers_the_member_furthest_below_its_share_of_the_days_answers() {
+        // 201 is owed 70 of every 100 and has 5 of 10: below its share, so it goes next.
+        let (mut queue, directory) = weighted_pair(5, 5);
+        let actions = queue.join(CALLER, at(T0), &directory);
+        assert_eq!(offers(&actions), vec![vec!["201"]]);
+        // The control: with 201 already at 9 of 10 (over its 70), 202 goes next.
+        let (mut queue, directory) = weighted_pair(9, 1);
+        let actions = queue.join(CALLER, at(T0), &directory);
+        assert_eq!(offers(&actions), vec![vec!["202"]]);
+    }
+
+    #[test]
+    fn weighted_skips_a_member_who_is_not_free_and_counts_its_share_all_the_same() {
+        let directory = states(&[
+            ("201", ExtensionState::Busy),
+            ("202", ExtensionState::Available),
+        ])
+        .with_queue_answered_today(SALES, ExtensionId::from("201"), 0)
+        .with_queue_answered_today(SALES, ExtensionId::from("202"), 9);
+        let mut queue = QueueEngine::new(
+            QueueId::from(SALES),
+            settings(
+                QueueStrategy::Weighted,
+                vec![
+                    member("201", 1).with_weight(70),
+                    member("202", 1).with_weight(30),
+                ],
+            ),
+        );
+        // 201 is owed nearly everything and is busy: the caller goes to 202 rather than waiting for 201.
+        let actions = queue.join(CALLER, at(T0), &directory);
+        assert_eq!(offers(&actions), vec![vec!["202"]]);
+    }
+
+    #[test]
+    fn weighted_serves_the_best_tier_before_any_share_is_looked_at() {
+        let directory = states(&[
+            ("201", ExtensionState::Available),
+            ("202", ExtensionState::Available),
+        ])
+        .with_queue_answered_today(SALES, ExtensionId::from("201"), 50)
+        .with_queue_answered_today(SALES, ExtensionId::from("202"), 0);
+        let mut queue = QueueEngine::new(
+            QueueId::from(SALES),
+            settings(
+                QueueStrategy::Weighted,
+                vec![
+                    member("201", 1).with_weight(10),
+                    member("202", 2).with_weight(90),
+                ],
+            ),
+        );
+        let actions = queue.join(CALLER, at(T0), &directory);
+        assert_eq!(offers(&actions), vec![vec!["201"]]);
+    }
+
+    #[test]
+    fn weighted_ties_go_to_the_member_listed_first_and_never_ring_two() {
+        let directory = states(&[
+            ("201", ExtensionState::Available),
+            ("202", ExtensionState::Available),
+        ]);
+        let mut queue = QueueEngine::new(
+            QueueId::from(SALES),
+            settings(
+                QueueStrategy::Weighted,
+                vec![
+                    member("201", 1).with_weight(50),
+                    member("202", 1).with_weight(50),
+                ],
+            ),
+        );
+        let actions = queue.join(CALLER, at(T0), &directory);
+        assert_eq!(offers(&actions), vec![vec!["201"]]);
+    }
+
+    #[test]
+    fn weighted_counts_a_voice_bot_like_a_phone_and_skips_it_at_its_maximum() {
+        let directory = with_bots(states(&[("201", ExtensionState::Available)]))
+            .with_queue_answered_today(SALES, bot_agent(BOT), 0)
+            .with_queue_answered_today(SALES, ExtensionId::from("201"), 9);
+        let members = vec![
+            bot_member(BOT, 1, Some(3)).with_weight(70),
+            member("201", 1).with_weight(30),
+        ];
+        let mut queue = QueueEngine::new(
+            QueueId::from(SALES),
+            settings(QueueStrategy::Weighted, members.clone()),
+        );
+        let actions = queue.join(CALLER, at(T0), &directory);
+        assert_eq!(offers(&actions), vec![vec![BOT]]);
+        // At its maximum of three the bot is not free, however far below its share it is.
+        let full = directory.with_bot_active_calls(BOT, 3);
+        let mut queue = QueueEngine::new(
+            QueueId::from(SALES),
+            settings(QueueStrategy::Weighted, members),
+        );
+        let actions = queue.join(CALLER, at(T0), &full);
+        assert_eq!(offers(&actions), vec![vec!["201"]]);
+    }
+
+    #[test]
+    fn a_member_back_from_away_does_not_take_a_burst_of_calls_in_a_weighted_queue() {
+        let queue = QueueEngine::new(
+            QueueId::from(SALES),
+            settings(
+                QueueStrategy::Weighted,
+                vec![
+                    member("201", 1).with_weight(50),
+                    member("202", 1).with_weight(50),
+                ],
+            ),
+        );
+        let mut counts = (0u64, 0u64);
+        // One call: who is offered it given who is registered, then counted as the live host counts it.
+        let mut call = |state_202: ExtensionState| {
+            let directory = states(&[("201", ExtensionState::Available), ("202", state_202)])
+                .with_queue_answered_today(SALES, ExtensionId::from("201"), counts.0)
+                .with_queue_answered_today(SALES, ExtensionId::from("202"), counts.1);
+            let mut line = QueueEngine::new(QueueId::from(SALES), queue.settings().clone());
+            let offered = offers(&line.join(CALLER, at(T0), &directory))
+                .first()
+                .and_then(|agents| agents.first())
+                .map(|agent| (*agent).to_owned())
+                .expect("someone is offered the call");
+            let answering = QueueAgent::Extension(ExtensionId::from(offered.as_str()));
+            for (agent, added) in queue.answer_credits(&answering, &directory) {
+                if agent.as_str() == "201" {
+                    counts.0 += added;
+                } else {
+                    counts.1 += added;
+                }
+            }
+            offered
+        };
+        // 202 is away for six calls, and every one of them goes to 201.
+        let away: Vec<String> = (0..6).map(|_| call(ExtensionState::Unavailable)).collect();
+        assert!(away.iter().all(|name| name == "201"), "{away:?}");
+        // Back, it is level with 201 and not six calls behind: the calls alternate, not 202 six times over.
+        let back: Vec<String> = (0..6).map(|_| call(ExtensionState::Available)).collect();
+        assert_eq!(back.join(" "), "201 202 201 202 201 202");
+    }
+
+    #[test]
+    fn a_busy_member_is_not_credited_and_keeps_its_deficit_while_an_away_one_is() {
+        let queue = QueueEngine::new(
+            QueueId::from(SALES),
+            settings(
+                QueueStrategy::Weighted,
+                vec![
+                    member("201", 1).with_weight(70),
+                    member("202", 1).with_weight(30),
+                    member("203", 1).with_weight(35),
+                ],
+            ),
+        );
+        let directory = states(&[
+            ("201", ExtensionState::Available),
+            ("202", ExtensionState::Busy),
+            ("203", ExtensionState::Unavailable),
+        ]);
+        let credits =
+            queue.answer_credits(&QueueAgent::Extension(ExtensionId::from("201")), &directory);
+        // 201 gets a whole answer; 203, away, gets its 35/70 share of one; 202, merely busy, gets nothing.
+        assert_eq!(
+            credits
+                .iter()
+                .map(|(agent, added)| (agent.as_str().to_owned(), *added))
+                .collect::<Vec<_>>(),
+            vec![
+                ("201".to_owned(), ANSWER_UNIT),
+                ("203".to_owned(), ANSWER_UNIT / 2)
+            ]
+        );
+        // The control: a queue that does not offer by percentage credits nobody.
+        let linear = QueueEngine::new(
+            QueueId::from(SALES),
+            settings(QueueStrategy::Linear, vec![member("201", 1)]),
+        );
+        assert!(
+            linear
+                .answer_credits(&QueueAgent::Extension(ExtensionId::from("201")), &directory)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn an_agents_count_name_is_fixed_and_names_the_agent_back() {
+        assert_eq!(bot_agent(BOT).count_name(), "bot:bot-a");
+        assert_eq!(
+            QueueAgent::Extension(ExtensionId::from("201")).count_name(),
+            "ext:201"
+        );
+        assert_eq!(
+            QueueAgent::from_count_name("ext:201"),
+            Some(QueueAgent::Extension(ExtensionId::from("201")))
+        );
+        assert_eq!(
+            QueueAgent::from_count_name("bot:bot-a"),
+            Some(bot_agent(BOT))
+        );
+        assert_eq!(QueueAgent::from_count_name("201"), None);
+        assert_eq!(count_scope(&QueueId::from(SALES)), "queue:sales");
+    }
+
+    #[test]
+    fn a_member_weight_is_stored_only_when_it_is_not_the_default() {
+        let plain = serde_json::to_value(member("201", 1)).expect("serialises");
+        assert_eq!(
+            plain,
+            serde_json::json!({"extension": "201", "priority": 1, "dynamic": false})
+        );
+        let weighted = serde_json::to_value(member("201", 1).with_weight(70)).expect("serialises");
+        assert_eq!(weighted["weight"], 70);
+        let read: QueueMember =
+            serde_json::from_str(r#"{"extension":"201","priority":1,"weight":30}"#).expect("reads");
+        assert_eq!(read.weight, 30);
+        let default: QueueMember =
+            serde_json::from_str(r#"{"extension":"201","priority":1}"#).expect("reads");
+        assert_eq!(default.weight, 1);
+        let strategy: QueueStrategy = serde_json::from_str("\"weighted\"").expect("reads");
+        assert_eq!(strategy, QueueStrategy::Weighted);
     }
 
     #[test]

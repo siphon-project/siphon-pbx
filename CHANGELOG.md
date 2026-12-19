@@ -9,6 +9,18 @@ All notable changes to siphon-pbx are documented here. The format follows
 ### Added
 
 - **The operator's default-flow, default-outbound-flow and default-placed-flow routes take an optional `pool` and `listen`.** `pool` is the editor's bot pool in place of the one bot the voice blocks name, and `listen` is its Listen step put first in the flow (both ports leading on); each is checked by the flow validator and refused as 422 naming the field. Setting `listen` is the organisation's consent to the call's audio leaving the machine for its listener.
+- **A queue can offer its calls by percentage.** The strategy `weighted` ("By percentage" in the queue form) gives
+  each member a `weight` (1 to 1000, default 1; the form shows it as its share of the members' total, so the
+  weights need not add up to 100) and offers each caller to the free member of the best priority tier who is
+  furthest below its share of the day's answered queue calls. No random number: ties go to member order, a member
+  who is busy, in wrap-up, at its `max_concurrent` or not logged in is skipped, and the caller is never held for a
+  particular one. It is the rule a voice bot pool already splits by (one `choose`), for phones and voice bot
+  agents alike. An agent who is away or logged out is left out of the split, and is credited its share of each
+  answer it missed so it does not take a burst of calls on its return; one that is only busy stays in. An answer
+  is counted when the member answers, never when the call ends, in Postgres
+  (`pool_member_taken`, under the scope `queue:<id>`, so no new table), per local day of the organisation's time
+  zone, pruned after a week and removed with the queue. A weight is refused on any other strategy. The simulator
+  counts the same way, so a split holds there as on a live call.
 - **A Listen block streams a live copy of the call's audio to the organisation's own listener.** It names one of
   the organisation's voice bots and takes `direction` (caller, callee or both), `channels` (stereo or mono) and
   `sample_rate` (8000 to 48000 Hz, whole kilohertz), leaves by `next` or `failed`, and the call carries on either

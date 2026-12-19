@@ -10,6 +10,7 @@ import { Icon } from "../components/Icon";
 import { Confirm } from "../components/Modal";
 import { toast, toastError } from "../components/Toasts";
 import { refresh, remember, useDirectory } from "../directory";
+import { MAX_POOL_WEIGHT, sharePercent } from "../flow/pool";
 import type { Frame } from "./frame";
 
 export const STRATEGIES: { value: QueueStrategy; label: string; hint: string }[] = [
@@ -17,7 +18,19 @@ export const STRATEGIES: { value: QueueStrategy; label: string; hint: string }[]
   { value: "linear", label: "In member order", hint: "The first free agent in the list, every time." },
   { value: "least_recent", label: "Least recently called", hint: "The agent who has been idle longest rings next." },
   { value: "fewest_calls", label: "Fewest calls", hint: "The agent who has answered the fewest queue calls." },
+  {
+    value: "weighted",
+    label: "By percentage",
+    hint: "Each agent gets its share of the day's answered calls: the free agent furthest below its share rings next. The day restarts at midnight, organisation time.",
+  },
 ];
+
+/** The settings as the API takes them: a weight is only meaningful, and only accepted, on a queue that offers by
+ *  percentage, so any other strategy is sent without them. */
+export function forSave(settings: QueueSettings): QueueSettings {
+  if (settings.strategy === "weighted") return settings;
+  return { ...settings, members: settings.members.map(({ weight: _dropped, ...member }) => member) };
+}
 
 /** A queue not saved yet: the usual timings, no agents, and no name. */
 function newQueue(): QueueSettings {
@@ -61,7 +74,7 @@ export function QueueEditor({
   const save = async () => {
     setBusy(true);
     try {
-      const saved = record ? await api.queues.update(record.id, settings) : await api.queues.create(settings);
+      const saved = record ? await api.queues.update(record.id, forSave(settings)) : await api.queues.create(forSave(settings));
       remember("queues", saved);
       await refresh("queues");
       toast(record ? "Queue saved" : "Queue created");
@@ -87,6 +100,8 @@ export function QueueEditor({
 
   const free = directory.extensions.filter((extension) => !settings.members.some((member) => member.extension === extension.number));
   const freeBots = directory.voiceBots.filter((bot) => !settings.members.some((member) => member.bot === bot.id));
+  const weighted = settings.strategy === "weighted";
+  const shares = sharePercent(settings.members.map((member) => member.weight ?? 1));
 
   return (
     <Frame
@@ -286,6 +301,33 @@ export function QueueEditor({
                   }
                 />
               </label>
+              {weighted ? (
+                <>
+                  <label className="row" style={{ gap: 6, fontSize: 12.5, whiteSpace: "nowrap" }}>
+                    <span className="faint">weight</span>
+                    <input
+                      className="input mono"
+                      style={{ width: 70 }}
+                      type="number"
+                      min={1}
+                      max={MAX_POOL_WEIGHT}
+                      value={member.weight ?? 1}
+                      onChange={(event) =>
+                        update({
+                          members: settings.members.map((candidate, other) =>
+                            other === index
+                              ? { ...candidate, weight: Math.max(1, Math.min(MAX_POOL_WEIGHT, Math.floor(Number(event.target.value)) || 1)) }
+                              : candidate,
+                          ),
+                        })
+                      }
+                    />
+                  </label>
+                  <span className="mono faint" style={{ width: 44, textAlign: "right" }} title="Its share of the total weight">
+                    {shares[index]}%
+                  </span>
+                </>
+              ) : null}
               {isBot ? (
                 <label className="row" style={{ gap: 6, fontSize: 12.5, whiteSpace: "nowrap" }}>
                   <span className="faint">calls at once</span>
@@ -344,7 +386,9 @@ export function QueueEditor({
               update({
                 members: [
                   ...settings.members,
-                  kind === "bot" ? { bot: id, priority: 1, dynamic: false, max_concurrent: null } : { extension: id, priority: 1, dynamic: false },
+                  kind === "bot"
+                    ? { bot: id, priority: 1, dynamic: false, max_concurrent: null, ...(weighted ? { weight: 1 } : {}) }
+                    : { extension: id, priority: 1, dynamic: false, ...(weighted ? { weight: 1 } : {}) },
                 ],
               });
             }}
@@ -373,6 +417,9 @@ export function QueueEditor({
         <span className="hint">
           An agent who logs in takes queue calls only while logged in; the others always do. A voice bot answers the moment it is offered a caller,
           takes up to its limit at once (counted across every flow it serves) and has no wrap-up.
+          {weighted
+            ? " By percentage, a weight is the agent's share of the total, so the weights need not add up to 100. Priority still comes first: an agent in a better tier who is free always rings before the shares are looked at, and an agent who is busy is skipped."
+            : ""}
         </span>
       </div>
 

@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { QueueRecord } from "../api/types";
 import { allowDirectory, refresh } from "../directory";
-import { QueueEditor } from "./QueueEditor";
+import { QueueEditor, forSave } from "./QueueEditor";
 
 const BOT = "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b";
 
@@ -78,5 +78,59 @@ describe("a queue's agents", () => {
     expect(markup.match(/type="checkbox"/g)?.length).toBe(1);
     // A bot that is an agent is not offered again.
     expect(markup).not.toContain(`value="bot:${BOT}"`);
+  });
+});
+
+describe("a queue that offers by percentage", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const members: QueueRecord["members"] = [
+    { extension: "201", priority: 1, dynamic: false, weight: 70 },
+    { bot: BOT, priority: 1, dynamic: false, max_concurrent: 3, weight: 30 },
+  ];
+
+  it("lists the strategy as By percentage and shows each agent's weight as its share of the total", async () => {
+    await loadedDirectory();
+    const weighted = { ...record(members), strategy: "weighted" as const };
+    const markup = shown(weighted);
+    expect(markup).toContain(">By percentage</option>");
+    expect(markup).toContain('value="weighted" selected');
+    expect(markup).toContain(">weight</span>");
+    expect(markup).toContain('value="70"');
+    expect(markup).toContain(">70%</span>");
+    expect(markup).toContain(">30%</span>");
+  });
+
+  it("shares weights that do not add up to a hundred, and the last agent takes the rounding", async () => {
+    await loadedDirectory();
+    const thirds = {
+      ...record([
+        { extension: "201", priority: 1, dynamic: false, weight: 1 },
+        { extension: "202", priority: 1, dynamic: false, weight: 1 },
+        { bot: BOT, priority: 1, dynamic: false, max_concurrent: null, weight: 1 },
+      ]),
+      strategy: "weighted" as const,
+    };
+    const markup = shown(thirds);
+    expect(markup.match(/>33%<\/span>/g)?.length).toBe(2);
+    expect(markup).toContain(">34%</span>");
+  });
+
+  it("shows no weight box on a queue that offers any other way", async () => {
+    await loadedDirectory();
+    const markup = shown(record([{ extension: "201", priority: 1, dynamic: false }]));
+    expect(markup).not.toContain(">weight</span>");
+    expect(markup).not.toContain("%</span>");
+  });
+
+  it("sends weights only for a weighted queue, because the server refuses them anywhere else", () => {
+    const weighted = { ...record(members), strategy: "weighted" as const };
+    expect(forSave(weighted).members.map((member) => member.weight)).toEqual([70, 30]);
+    const linear = { ...weighted, strategy: "linear" as const };
+    expect(forSave(linear).members.every((member) => !("weight" in member))).toBe(true);
+    // The rest of the member is untouched.
+    expect(forSave(linear).members[1]).toEqual({ bot: BOT, priority: 1, dynamic: false, max_concurrent: 3 });
   });
 });

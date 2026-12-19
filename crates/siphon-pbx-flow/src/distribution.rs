@@ -188,6 +188,15 @@ impl Ledger {
             .or_insert(0) += 1;
     }
 
+    /// Add `amount` to what `member` is counted as having taken in `pool` on `day`: a whole call is one for a
+    /// voice bot pool, and a queue counts in the finer units of [`crate::queue::ANSWER_UNIT`].
+    pub fn credit(&mut self, pool: &str, member: &str, day: &Day, amount: u64) {
+        *self
+            .taken
+            .entry((pool.to_owned(), member.to_owned(), day.clone()))
+            .or_insert(0) += amount;
+    }
+
     /// `member` now holds one more call.
     pub fn occupy(&mut self, member: &str) {
         *self.active.entry(member.to_owned()).or_insert(0) += 1;
@@ -210,6 +219,15 @@ impl Ledger {
         } else {
             self.active.insert(member.to_owned(), count);
         }
+    }
+
+    /// Everything taken on `day`, by (pool, member): the day's counts a backend hands a directory.
+    pub fn taken_on(&self, day: &Day) -> BTreeMap<(String, String), u64> {
+        self.taken
+            .iter()
+            .filter(|((_, _, counted), _)| counted == day)
+            .map(|((pool, member, _), taken)| ((pool.clone(), member.clone()), *taken))
+            .collect()
     }
 
     /// Drop every day before `keep_from`. Returns how many counters went.
@@ -353,6 +371,20 @@ mod tests {
         assert_eq!(ledger.standing("pool", "a", &tuesday).taken, 0);
         // Another pool's count of the same member is its own.
         assert_eq!(ledger.standing("other", "a", &monday).taken, 0);
+    }
+
+    #[test]
+    fn the_ledger_hands_out_one_days_counts_and_no_other() {
+        let mut ledger = Ledger::new();
+        let monday = Day::of("2026-03-02T10:00:00Z".parse().expect("time"), "UTC");
+        let tuesday = Day::of("2026-03-03T10:00:00Z".parse().expect("time"), "UTC");
+        ledger.take("pool", "a", &monday);
+        ledger.take("pool", "a", &monday);
+        ledger.take("pool", "b", &tuesday);
+        let counts = ledger.taken_on(&monday);
+        assert_eq!(counts.get(&("pool".to_owned(), "a".to_owned())), Some(&2));
+        assert_eq!(counts.get(&("pool".to_owned(), "b".to_owned())), None);
+        assert_eq!(ledger.taken_on(&tuesday).len(), 1);
     }
 
     #[test]

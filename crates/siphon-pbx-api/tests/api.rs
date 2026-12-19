@@ -28785,6 +28785,99 @@ async fn a_queue_with_a_voice_bot_agent_is_stored_read_back_and_listed_apart_fro
     assert_eq!(directory.body["queues"][0]["bots"], json!([bot_id]));
 }
 
+/// **A queue that offers by percentage stores each agent's weight and refuses one that is not meant.** The
+/// strategy is `weighted`; a weight is 1 to 1000 on such a queue and not accepted on any other, and a weight of
+/// 1 is not written back, so a queue that has none looks as it always did. Each refusal has the accepted
+/// document beside it, so a refusal is the weight's and nothing else's.
+#[tokio::test]
+async fn a_weighted_queue_stores_its_members_weights_and_refuses_them_elsewhere() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let bot_id = a_voice_bot(&mut office, "Front desk").await;
+    let queue = |strategy: &str, members: Value| {
+        json!({
+            "name": "Support", "strategy": strategy, "max_wait_secs": 120,
+            "join_when_empty": true, "leave_when_empty": false,
+            "agent_ring_secs": 20, "agent_retry_secs": 5, "wrap_up_secs": 10,
+            "members": members
+        })
+    };
+    let members = |weights: [u32; 2]| {
+        json!([
+            { "extension": "201", "priority": 1, "weight": weights[0] },
+            { "bot": bot_id, "priority": 1, "max_concurrent": 3, "weight": weights[1] }
+        ])
+    };
+    for (strategy, weights, why) in [
+        ("weighted", [0, 30], "a weight of nothing"),
+        ("weighted", [70, 1001], "a weight past the largest"),
+        (
+            "linear",
+            [70, 30],
+            "weights on a queue that does not offer by percentage",
+        ),
+    ] {
+        let refused = office
+            .json("POST", "/api/v1/queues", queue(strategy, members(weights)))
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{why}: {}",
+            refused.body
+        );
+    }
+    // The control: the same members at 70 and 30 on a weighted queue are stored and read back.
+    let created = office
+        .json(
+            "POST",
+            "/api/v1/queues",
+            queue("weighted", members([70, 30])),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.body["strategy"], "weighted");
+    assert_eq!(created.body["members"][0]["weight"], 70);
+    assert_eq!(created.body["members"][1]["weight"], 30);
+    let id = created.body["id"].as_str().expect("id").to_owned();
+    let read = office.get(&format!("/api/v1/queues/{id}")).await;
+    assert_eq!(read.body["members"][0]["weight"], 70);
+    assert_eq!(read.body["members"][1]["weight"], 30);
+    // Changed to offer in order, the weights go with it; a weight left on is refused, one dropped is accepted.
+    let back = office
+        .json(
+            "PUT",
+            &format!("/api/v1/queues/{id}"),
+            queue("linear", members([70, 30])),
+        )
+        .await;
+    assert_eq!(
+        back.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        back.body
+    );
+    let plain = office
+        .json(
+            "PUT",
+            &format!("/api/v1/queues/{id}"),
+            queue(
+                "linear",
+                json!([
+                    { "extension": "201", "priority": 1 },
+                    { "bot": bot_id, "priority": 1, "max_concurrent": 3 }
+                ]),
+            ),
+        )
+        .await;
+    assert_eq!(plain.status, StatusCode::OK, "{}", plain.body);
+    assert!(
+        plain.body["members"][0].get("weight").is_none(),
+        "{}",
+        plain.body
+    );
+}
+
 /// A voice bot of `app`'s organisation; its id.
 async fn a_voice_bot(app: &mut App, name: &str) -> String {
     let bot = app

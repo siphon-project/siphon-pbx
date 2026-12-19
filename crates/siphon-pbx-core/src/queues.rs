@@ -5,8 +5,8 @@ use std::time::SystemTime;
 
 use serde::Serialize;
 use siphon_pbx_flow::ids::QueueId;
-use siphon_pbx_flow::model::Reference;
-use siphon_pbx_flow::queue::{QueueAgent, QueueSettings};
+use siphon_pbx_flow::model::{MAX_POOL_WEIGHT, Reference};
+use siphon_pbx_flow::queue::{QueueAgent, QueueSettings, QueueStrategy};
 use tokio_postgres::GenericClient;
 
 use crate::audit::{self, Actor};
@@ -89,6 +89,16 @@ async fn checked(
     let mut bots: Vec<&str> = Vec::new();
     for member in &settings.members {
         within("a member's priority", member.priority, 1..=9)?;
+        // A weight is the member's share under By percentage and means nothing to any other strategy, so a
+        // weight on one is refused rather than stored and ignored: nothing in the form or the API is a setting
+        // that is not read.
+        if settings.strategy == QueueStrategy::Weighted {
+            within("a member's weight", member.weight, 1..=MAX_POOL_WEIGHT)?;
+        } else if member.weight != 1 {
+            return Err(Error::Invalid(
+                "a member's weight applies only to a queue that offers by percentage".to_owned(),
+            ));
+        }
         if !seen.insert(&member.agent) {
             return Err(Error::Invalid(match &member.agent {
                 QueueAgent::Extension(extension) => {
@@ -297,6 +307,13 @@ pub async fn delete(
         .await?
         .ok_or(Error::NotFound("queue"))?
         .get(0);
+    // What the queue answered by percentage goes with it, rather than lingering until the days are pruned.
+    transaction
+        .execute(
+            "DELETE FROM pool_member_taken WHERE tenant_id = $1::text::uuid AND pool = $2",
+            &[&tenant.as_str(), &siphon_pbx_flow::queue::count_scope(id)],
+        )
+        .await?;
     audit::record(&transaction, Some(tenant), by, "queue.deleted", &name).await?;
     transaction.commit().await?;
     Ok(())
