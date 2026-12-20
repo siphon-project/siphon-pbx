@@ -498,7 +498,7 @@ jobs:
         env:
           SIPHON_PBX_E2E_PREBUILT_IMAGE: siphon-pbx:ci-${{ github.run_id }}-${{ github.run_attempt }}
           SIPHON_PBX_E2E_PART: ${{ matrix.part }}/3
-          # The pinned siphon-sip (1.25.0) has record_add_source, so the consult-in-the-recording scenario runs.
+          # The pinned siphon-sip (1.25.1) has record_add_source, so the consult-in-the-recording scenario runs.
           SIPHON_PBX_E2E_RECORD_LIVE_SOURCES: 1
           SIPHON_PBX_E2E_PROJECT: siphon-pbx-e2e-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.part }}
       # Runs even when the job is cancelled or times out, which is the one case the script's own
@@ -790,7 +790,7 @@ jobs:
           SIPHON_PBX_E2E_PREBUILT_IMAGE: siphon-pbx:ci-${{ github.run_id }}-${{ github.run_attempt }}
           HOST_NETWORK: 1
           SIPHON_PBX_E2E_PART: ${{ matrix.part }}/3
-          # The pinned siphon-sip (1.25.0) has record_add_source, so the consult-in-the-recording scenario runs.
+          # The pinned siphon-sip (1.25.1) has record_add_source, so the consult-in-the-recording scenario runs.
           SIPHON_PBX_E2E_RECORD_LIVE_SOURCES: 1
           SIPHON_PBX_E2E_PROJECT: siphon-pbx-host-e2e-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.part }}
       - name: tear the stack down

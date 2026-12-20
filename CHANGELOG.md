@@ -90,6 +90,10 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Changed
 
+- **siphon-sip 1.25.1, siphon-rtp 1.9.0, control client 0.22.0.** A bridge offer answered 491 is retried and a
+  re-INVITE waits for its ACK, and a fast 401/407 on an outbound leg is answered instead of forwarded, which
+  removes two races between nodes. A gateway setting always comes from the leg's own group. RTCP is translated
+  across rewrites, and a secure takeover leg is re-keyed when the caller re-offers.
 - **siphon-rtp 1.7.0.** Adds the `asymmetric` profile flag the hop leg uses and the takeover fix above.
 - **siphon-sip 1.25.0, control client 0.21.0.** A registration binding now records the digest username that
   registered it, and bindings can be removed per credential, which per-device credentials build on.
