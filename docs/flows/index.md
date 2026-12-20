@@ -89,8 +89,8 @@ not. The listener only receives audio. While a voice bot holds the call the copy
 the bot lets go.
 
 **Streaming a call's audio to another service needs the consent of the people on the call.** Say so in a
-greeting or a policy before the block runs. A call carries one copy at a time, so a flow that can reach both
-Listen and Transcribe on one path cannot be published.
+greeting or a policy before the block runs. A call can be listened to and transcribed at once: each is a copy
+of its own.
 
 ## After the call
 

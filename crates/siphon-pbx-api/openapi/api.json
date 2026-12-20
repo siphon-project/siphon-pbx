@@ -13180,7 +13180,7 @@
       },
       "Listen": {
         "type": "object",
-        "description": "The flow editor's Listen step: a live copy of the call's audio streamed to a WebSocket listener, one of the organisation's own voice bots. The call carries on whether or not the copy starts. A flow can hold one copy of a call's audio, so a listener and a transcript on one path are refused.",
+        "description": "The flow editor's Listen step: a live copy of the call's audio streamed to a WebSocket listener, one of the organisation's own voice bots. The call carries on whether or not the copy starts. A listener and a transcript can be on one path: each is a copy of its own.",
         "properties": {
           "bot": {
             "type": [

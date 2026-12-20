@@ -8,6 +8,7 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A call can be listened to and transcribed at once.** A Listen step and a Transcribe step may now be on one path: each copy is its own tee under its own `stream_id` (siphon-sip 1.25.1, siphon-rtp 1.9.0), both are re-attached after a bridge, and the Listen copy still pauses under a voice bot without touching the transcript.
 - **The operator's default-flow, default-outbound-flow and default-placed-flow routes take an optional `pool` and `listen`.** `pool` is the editor's bot pool in place of the one bot the voice blocks name, and `listen` is its Listen step put first in the flow (both ports leading on); each is checked by the flow validator and refused as 422 naming the field. Setting `listen` is the organisation's consent to the call's audio leaving the machine for its listener.
 - **A queue can offer its calls by percentage.** The strategy `weighted` ("By percentage" in the queue form) gives
   each member a `weight` (1 to 1000, default 1; the form shows it as its share of the members' total, so the
@@ -26,8 +27,7 @@ All notable changes to siphon-pbx are documented here. The format follows
   `sample_rate` (8000 to 48000 Hz, whole kilohertz), leaves by `next` or `failed`, and the call carries on either
   way. The listener reads a `listen` brief on the voice session route and may report nothing. The copy pauses
   while a voice bot holds the leg (the engine refuses a tee on a takeover call) and resumes when it lets go, and
-  is re-issued after a bridge. The engine holds one tee per call, so a flow that can reach both Listen and
-  Transcribe on one path is refused. Streaming a call's audio to a listener needs the parties' consent.
+  is re-issued after a bridge. Streaming a call's audio to a listener needs the parties' consent.
 - **A queue's engine can have a voice bot as an agent.** A member is an extension or a voice bot, in the same
   strategy and priority tiers; a bot is free while it holds fewer calls than its `max_concurrent`, counted
   across every flow and queue it serves, and has no wrap-up or retry pause. A bot agent that transfers its caller

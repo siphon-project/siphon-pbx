@@ -2004,8 +2004,7 @@ function Settings({
             it starts again when the bot lets go.
           </span>
           <span className="hint">
-            The media engine streams one copy of a call at a time, so a flow cannot hold both a Listen and a
-            Transcribe step on one path.
+            A Listen step and a Transcribe step can be on one path: each streams its own copy of the call.
           </span>
         </>
       );

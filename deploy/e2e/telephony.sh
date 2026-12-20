@@ -322,6 +322,9 @@
 #                                      both channels), its brief is read on the voice route as a listen
 #                                      session and a credential that is not its own opens nothing, and the
 #                                      call carries on through the step's next port
+#   a listened-to and transcribed call  both copies on one call, each its own tee: the engine dials each sink
+#                                      twice and, after the bridge detaches them, both carry audio on both
+#                                      channels again
 #
 # The offline-ring case proves the dial verb is wired end to end against the real stack (the extension is
 # not registered, so siphon-sip answers "no contact"); the ring group above is the case where a registered
@@ -7695,6 +7698,161 @@ printf '   (listener streams %s; conversation %s frames, peaks %s)\n' \
   "$(jq -r '.streams | length' <<<"$listener_saw")" \
   "$(jq -r '.streams[1].frames' <<<"$listener_saw")" \
   "$(jq -c '.streams[1].peaks' <<<"$listener_saw")"
+
+fi
+if step 2 "a call that is listened to and transcribed at once: both copies are separate tees, and both are re-attached after the bridge"; then
+# **Two tees on one call, each under its own `stream_id`.** siphon-sip 1.25.1 and siphon-rtp 1.9.0 hold up to
+# four, addressed by name, where a second used to replace the first. The bridge detaches every tee, so what is
+# proved here is the half only a real call can: both are asked for again after it, each to its own address,
+# and BOTH carry audio on both channels afterwards. A run where the second tee replaced the first, or where
+# the bridge re-attached only one of them, leaves one stub with a single stream and no conversation.
+cp "$here/stub_transcriber.py" "$work/scenarios/stub_transcriber.py"
+cp "$here/invite_transcribed_uac.xml" "$work/scenarios/invite_transcribed_uac.xml"
+cp "$here/carrier_answers_bridged_uas.xml" "$work/scenarios/carrier_answers_bridged_uas.xml"
+cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
+
+both_transcriber_secret="a-transcriber-secret-for-the-two-copies"
+both_transcriber_port="$TRANSCRIBER_PORT"
+both_listener_secret="a-listener-secret-for-the-two-copies"
+both_listener_port="$LISTENER_PORT"
+api_call PUT /transcriber "$(jq -cn --arg host "$stack_address" --arg port "$both_transcriber_port" \
+  --arg secret "$both_transcriber_secret" \
+  '{endpoint: ("ws://" + $host + ":" + $port + "/calls"), secret: $secret}')" |
+  jq -e '.transcriber.has_secret == true and .transcriber.protected == true' >/dev/null ||
+  fail "the transcriber was not configured"
+both_bot_id="$(upsert_stub_bot "Call listener for two copies" "$both_listener_port" "$both_listener_secret")"
+[ -n "$both_bot_id" ] || fail "the listener's voice bot was configured without an id"
+
+both_flow="$(publish_flow "$(jq -cn --arg prompt "$prompt_id" --arg trunk "$carrier_trunk" --arg bot "$both_bot_id" '{
+  name: "Listened to and transcribed",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550200"]}},
+    {id: "greeting", position: {x: 200, y: 0}, block: {type: "announcement", prompt: $prompt}},
+    {id: "tap", position: {x: 400, y: 0}, block: {type: "listen", bot: $bot,
+      direction: "both", channels: "stereo", sample_rate: 16000}},
+    {id: "notes", position: {x: 600, y: 0}, block: {type: "transcribe", summarise: false}},
+    {id: "onward", position: {x: 800, y: 0}, block: {type: "dial_out", trunks: [$trunk],
+      number: {form: "e164"}, caller_id: {from: "trunk"}, ring_secs: 30}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "greeting"},
+    {from: "greeting", port: "next", to: "tap"},
+    {from: "tap", port: "next", to: "notes"},
+    {from: "tap", port: "failed", to: "notes"},
+    {from: "notes", port: "next", to: "onward"},
+    {from: "notes", port: "failed", to: "onward"}
+  ]
+}')")"
+[ -n "$both_flow" ] || fail "the flow holding both copies was not published"
+
+# The anchored leg's copy and the one re-issued after the bridge, for each of the two sinks.
+both_transcriber="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+  python /scenarios/stub_transcriber.py --host "$stack_address" --port "$both_transcriber_port" \
+  --pbx "http://$stack_address:8080" --secret "$both_transcriber_secret" \
+  --wrong-secret "a-credential-that-is-not-this-transcribers" \
+  --connections 2 --max-secs 25)"
+both_listener="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+  python /scenarios/stub_transcriber.py --host "$stack_address" --port "$both_listener_port" \
+  --pbx "http://$stack_address:8080" --secret "$both_listener_secret" \
+  --wrong-secret "a-credential-that-is-not-this-listeners" \
+  --brief-path "/voice/sessions/{session}" --no-post \
+  --connections 2 --max-secs 25)"
+both_listening=""
+for _ in $(seq 40); do
+  if [ "$(said "$both_transcriber" "is listening on")" -ge 1 ] && [ "$(said "$both_listener" "is listening on")" -ge 1 ]; then
+    both_listening=1
+    break
+  fi
+  sleep 0.25
+done
+[ -n "$both_listening" ] || {
+  docker logs "$both_transcriber" 2>&1 | tail -n 20 >&2
+  docker logs "$both_listener" 2>&1 | tail -n 20 >&2
+  docker rm --force "$both_transcriber" "$both_listener" >/dev/null 2>&1 || true
+  fail "the stub transcriber and the stub listener did not both start listening"
+}
+
+both_carrier="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/carrier_answers_bridged_uas.xml \
+  -i "$stack_address" -p 5090 -mi "$stack_address" -mp 6196 \
+  -m 10 -timeout 120s)"
+
+call_id="e2e-both-copies-$run@example.invalid"
+both_reissues_before="$(logged siphon-pbx "the copy of the call's audio is running again")"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_transcribed_uac.xml \
+  -i "$stack_address" -p 5108 -mi "$stack_address" -mp 6099 \
+  -s +15550200 -cid_str "$call_id" \
+  -m 1 -timeout 90s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$both_transcriber" 2>&1 | tail -n 30 >&2
+  docker logs "$both_listener" 2>&1 | tail -n 30 >&2
+  docker rm --force "$both_transcriber" "$both_listener" "$both_carrier" >/dev/null 2>&1 || true
+  fail "the call holding both copies did not complete"
+fi
+
+# Bounded, as the single-copy steps' waits are: a sink dialled once would sit in accept() for ever.
+for _ in $(seq 60); do
+  if [ "$(docker inspect --format '{{.State.Running}}' "$both_transcriber" 2>/dev/null)" = false ] &&
+    [ "$(docker inspect --format '{{.State.Running}}' "$both_listener" 2>/dev/null)" = false ]; then
+    break
+  fi
+  sleep 1
+done
+docker logs "$both_transcriber" >"$work/both-transcriber-$run.log" 2>&1 || true
+docker logs "$both_listener" >"$work/both-listener-$run.log" 2>&1 || true
+docker rm --force "$both_transcriber" "$both_listener" "$both_carrier" >/dev/null 2>&1 || true
+both_transcriber_saw="$(grep -F 'summary: ' "$work/both-transcriber-$run.log" | tail -n 1 | cut -d' ' -f2- || true)"
+both_listener_saw="$(grep -F 'summary: ' "$work/both-listener-$run.log" | tail -n 1 | cut -d' ' -f2- || true)"
+[ -n "$both_transcriber_saw" ] || {
+  tail -n 40 "$work/both-transcriber-$run.log" >&2
+  fail "the stub transcriber printed no summary, so no copy of the call's audio reached it"
+}
+[ -n "$both_listener_saw" ] || {
+  tail -n 40 "$work/both-listener-$run.log" >&2
+  fail "the stub listener printed no summary, so no copy of the call's audio reached it"
+}
+
+# Each sink is dialled twice (the anchored leg, then after the bridge) and the second stream carries both
+# parties with audio on both channels: the transcript's and the listener's copy each survived the bridge.
+for sink in transcriber listener; do
+  saw="both_${sink}_saw"
+  jq -e '.streams | length == 2' <<<"${!saw}" >/dev/null || {
+    printf '%s\n' "${!saw}" >&2
+    fail "the engine dialled the $sink $(jq -r '.streams | length' <<<"${!saw}") time(s): with two tees on the call each must be started again after the bridge takes it down"
+  }
+  jq -e '.streams[0] | .channels == 1 and .tracks == ["inbound"]' <<<"${!saw}" >/dev/null ||
+    fail "the $sink's copy on the anchored leg should carry the caller alone, in mono"
+  jq -e '.streams[1] | .channels == 2 and .tracks == ["inbound", "outbound"]' <<<"${!saw}" >/dev/null || {
+    printf '%s\n' "${!saw}" >&2
+    fail "the $sink's copy re-issued after the bridge should carry both parties, interleaved"
+  }
+  jq -e '.streams[1] | .frames > 0 and .spoke == [true, true]' <<<"${!saw}" >/dev/null || {
+    printf '%s\n' "${!saw}" >&2
+    fail "the $sink's copy of the conversation carried no audio on both channels after the bridge"
+  }
+done
+# The listener's own rate and brief, so it is the Listen step's tee and not the transcript's twice over.
+jq -e '.streams[1].sample_rate == 16000' <<<"$both_listener_saw" >/dev/null ||
+  fail "the listener's copy lost the step's rate: $(jq -c '.streams[1].sample_rate' <<<"$both_listener_saw")"
+jq -e '.streams[0].brief_status == 200 and .streams[0].brief.kind == "listen"' <<<"$both_listener_saw" >/dev/null ||
+  fail "the listener could not read a listen brief: $(jq -c '.streams[0] | {brief_status, brief}' <<<"$both_listener_saw")"
+# Two copies put back at the bridge, not one.
+[ "$(logged siphon-pbx "the copy of the call's audio is running again")" -ge "$((both_reissues_before + 2))" ] ||
+  fail "siphon-pbx did not report re-starting both copies after the two parties were joined"
+
+both_record="$(call_record "$call_id")"
+jq -e '.trace | any(.node == "tap" and .step == "left" and .port == "next")' <<<"$both_record" >/dev/null ||
+  fail "the listen step did not take its next port: $(jq -c '[.trace[] | select(.node == "tap")]' <<<"$both_record")"
+jq -e '.trace | any(.node == "notes" and .step == "left" and .port == "next")' <<<"$both_record" >/dev/null ||
+  fail "the transcribe step did not take its next port: $(jq -c '[.trace[] | select(.node == "notes")]' <<<"$both_record")"
+printf '   (transcript %s frames, listener %s frames after the bridge)\n' \
+  "$(jq -r '.streams[1].frames' <<<"$both_transcriber_saw")" \
+  "$(jq -r '.streams[1].frames' <<<"$both_listener_saw")"
 
 fi
 if step 2 "a translated call: both parties are split to the translator, its brief says whose channel is whose, and the call keeps how long it was translated"; then

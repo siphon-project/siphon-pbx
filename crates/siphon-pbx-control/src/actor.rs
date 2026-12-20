@@ -267,6 +267,8 @@ pub enum CallInput {
     /// The copy stopped, and what the engine counted while it ran. Not a flow event either: by the time
     /// this arrives the flow is long past the Transcribe step, and there is no port for it to take.
     TeeEnded {
+        /// The `stream_id` the copy was started under, which says which of the call's copies this is.
+        stream_id: String,
         /// `detached`, `server_closed`, `server_stopped`, `call_ended` or `transport_error`.
         reason: String,
         /// Whether it ended for a reason nothing asked for. The engine's own judgement, and the
@@ -1858,6 +1860,7 @@ pub(crate) async fn run_flow(
                     // end and not only on a bad one: a tee that attaches and streams nothing reads as
                     // healthy from every other vantage point in this process.
                     Some(CallInput::TeeEnded {
+                        ref stream_id,
                         ref reason,
                         unexpected,
                         frames_sent,
@@ -1866,6 +1869,7 @@ pub(crate) async fn run_flow(
                         if unexpected {
                             tracing::error!(
                                 sip_call_id,
+                                stream_id,
                                 reason,
                                 frames_sent,
                                 frames_dropped,
@@ -1875,6 +1879,7 @@ pub(crate) async fn run_flow(
                         } else {
                             tracing::info!(
                                 sip_call_id,
+                                stream_id,
                                 reason,
                                 frames_sent,
                                 frames_dropped,
@@ -1884,8 +1889,16 @@ pub(crate) async fn run_flow(
                         // The engine has taken it down, whoever asked. Recorded so a re-issue after a
                         // bridge does not detach a tee that is already gone — and so one that is not
                         // gone is detached before a second is attached, which is the 0.11.0 replace
-                        // hazard this flag exists for.
-                        if let Some(tee) = &mut calling.media.tee {
+                        // hazard this flag exists for. Only the copy that ended: the call's other
+                        // copy, under its own `stream_id`, is still running.
+                        for tee in [
+                            calling.media.transcript.as_mut(),
+                            calling.media.listener.as_mut(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .filter(|tee| tee.stream_id == stream_id)
+                        {
                             tee.attached = false;
                         }
                         continue;
@@ -5333,8 +5346,9 @@ impl Calling<'_> {
                 ),
                 // The one line that says a transcript covers the conversation rather than only the
                 // greeting, which is the whole of what re-issuing a tee buys.
-                media_intent::Reattached::Tee => tracing::info!(
+                media_intent::Reattached::Tee { stream_id } => tracing::info!(
                     sip_call_id = self.sip_call_id,
+                    stream_id,
                     anchored,
                     "the copy of the call's audio is running again now the two parties are joined, so \
                      the transcript covers the conversation and not only what came before it"
@@ -5618,7 +5632,10 @@ impl Calling<'_> {
                     // A tee answered beside it, or nothing answered at all. Neither is the recording's
                     // own answer, and reading one as the other would report a recording that never
                     // started as running.
-                    Some(media_intent::Reattached::Tee | media_intent::Reattached::Translation)
+                    Some(
+                        media_intent::Reattached::Tee { .. }
+                        | media_intent::Reattached::Translation,
+                    )
                     | None => {
                         tracing::error!(
                             sip_call_id = self.sip_call_id,
@@ -7070,7 +7087,7 @@ impl Calling<'_> {
         // teed call, and a tee on a taken-over one. Not the call's failure: the copy is a record, and the bot
         // is what the caller is waiting for. If the engine will not take the copy off, the bot would be
         // refused the leg, so it is not asked.
-        if let Err(reason) = self.media.pause_the_tee(self.control).await {
+        if let Err(reason) = self.media.pause_the_listener(self.control).await {
             self.release_voice(services);
             tracing::error!(
                 sip_call_id = self.sip_call_id,
@@ -7485,27 +7502,6 @@ impl Calling<'_> {
         directory: &StaticDirectory,
         tenant: &TenantId,
     ) -> Step {
-        // One copy of a call's audio at a time, and a listener holds it. The validator refuses the two on one
-        // path; this is the backstop for a call that reaches both by different flows (a hand-over to another
-        // flow), and it is checked before a session is opened so a refusal leaves nothing behind.
-        if self
-            .media
-            .tee
-            .as_ref()
-            .is_some_and(|tee| tee.for_a_listener)
-        {
-            tracing::error!(
-                sip_call_id = self.sip_call_id,
-                "the call is already streaming a copy of its audio to a listener, and the media engine holds \
-                 one per call, so it is not transcribed"
-            );
-            return self.not_transcribed(
-                "the call is already streaming its audio to a listener, and only one copy is possible",
-                executor,
-                services,
-                directory,
-            );
-        }
         let ws_uri = match services
             .transcription
             .start(tenant, self.sip_call_id, summarise)
@@ -7545,7 +7541,7 @@ impl Calling<'_> {
             // flow is how an author asks for the whole call, and the whole call starts at its answer. So
             // the intent is kept and the copy is started the moment there is audio — see
             // `start_a_waiting_copy`.
-            self.media.tee = Some(media_intent::Tee::waiting(ws_uri));
+            self.media.transcript = Some(media_intent::Tee::waiting(ws_uri));
             tracing::info!(
                 sip_call_id = self.sip_call_id,
                 summarise,
@@ -7557,17 +7553,17 @@ impl Calling<'_> {
                 directory,
             ));
         }
-        // Started through the same `reattach_tee` a bridge uses (`MediaIntents::start_tee`), rather than
+        // Started through the same `reattach_tee` a bridge uses (`MediaIntents::start_transcript`), rather than
         // having its own attach path: starting the first copy and starting a later one are the same
         // operation against whatever session the call has now, and one of them having its own code is
         // how the two drift apart. It detaches first if this side thinks a tee is on — which at 0.11.0 left the new one
         // silent, a failure with no symptom, and which 0.12.1 fixed by tagging each attach — and the
         // detach's own failure is not fatal.
-        self.media.tee = Some(media_intent::Tee::new(ws_uri));
+        self.media.transcript = Some(media_intent::Tee::new(ws_uri));
         // Only the copy is started. Every attachment the call has is what a replaced session asks for;
         // here a recording a Record step opened earlier is on this session and running, and asking for it
         // again wrote a second file of the same audio and lost the first one's row.
-        let outcome = self.media.start_tee(self.control).await;
+        let outcome = self.media.start_transcript(self.control).await;
         match Self::tee_outcome(outcome) {
             Ok(()) => {
                 tracing::info!(
@@ -7596,7 +7592,7 @@ impl Calling<'_> {
                 // The flow is about to be told the call is not transcribed, so it must not be: an intent
                 // left behind here is asked for again at the next bridge, and whatever the author hung off
                 // the failed port then runs on a call that is being transcribed after all.
-                self.media.tee = None;
+                self.media.transcript = None;
                 self.not_transcribed(
                     &format!("the media engine would not copy the call's audio: {error}"),
                     executor,
@@ -7619,26 +7615,30 @@ impl Calling<'_> {
         if !self.answered {
             return;
         }
-        match self.media.start_a_waiting_tee(self.control).await {
-            None => {}
-            Some(media_intent::Reattached::Tee) => tracing::info!(
-                sip_call_id = self.sip_call_id,
-                "the call is answered, so the copy of its audio the flow asked for earlier is on its way \
-                 to the transcriber"
-            ),
-            Some(media_intent::Reattached::Lost { what, reason }) => {
-                tracing::error!(
+        for (started_as, outcome) in self.media.start_waiting_tees(self.control).await {
+            match outcome {
+                media_intent::Reattached::Tee { stream_id } => tracing::info!(
                     sip_call_id = self.sip_call_id,
-                    what,
-                    reason,
-                    "the call is NOT being transcribed: the flow asked before the call was answered and \
-                     the media engine would not start the copy once it was"
-                );
-                self.media.tee = None;
+                    stream_id,
+                    "the call is answered, so the copy of its audio the flow asked for earlier is on its \
+                     way"
+                ),
+                // The flow left the step long ago, so there is no port to take: the intent of the copy that
+                // was refused is dropped, so the bridge does not ask again, and the other copy is untouched.
+                media_intent::Reattached::Lost { what, reason } => {
+                    tracing::error!(
+                        sip_call_id = self.sip_call_id,
+                        stream_id = started_as,
+                        what,
+                        reason,
+                        "the call is NOT being copied: the flow asked before the call was answered and \
+                         the media engine would not start the copy once it was"
+                    );
+                    self.media.drop_the_tee(started_as);
+                }
+                media_intent::Reattached::Recording { .. }
+                | media_intent::Reattached::Translation => {}
             }
-            Some(
-                media_intent::Reattached::Recording { .. } | media_intent::Reattached::Translation,
-            ) => {}
         }
     }
 
@@ -7656,10 +7656,10 @@ impl Calling<'_> {
     /// **Every failure takes the block's `failed` port and none of them ends the call**, for the reason a
     /// transcript's do: a copy of a call is not a part of it. The reason goes in the trace.
     ///
-    /// **One copy per call.** The media engine holds one tee, so a second asked for here, a transcript's or
-    /// another listener's, is refused rather than allowed to replace the first without a word. The validator
-    /// refuses the arrangement on one path; this backstops a call that reaches both by different flows.
-    /// Lift both together when several tees by `stream_id` can be pinned.
+    /// **The listener's copy is its own tee**, under [`media_intent::LISTEN_STREAM_ID`], beside a transcript's
+    /// ([`media_intent::TRANSCRIPT_STREAM_ID`]) on the same call. A second Listen step re-points the first
+    /// (the engine's own rule for a name already running), so the call has at most one listener and the
+    /// engine's limit of four tees is never reached from here.
     ///
     /// **Under a bot.** A copy asked for while a voice bot holds the leg is recorded as paused and starts
     /// when the bot lets go; see [`MediaIntents::pause_the_tee`].
@@ -7672,20 +7672,6 @@ impl Calling<'_> {
         directory: &StaticDirectory,
         tenant: &TenantId,
     ) -> Step {
-        if self.media.tee.is_some() {
-            tracing::error!(
-                sip_call_id = self.sip_call_id,
-                %bot,
-                "the call already has a copy of its audio streaming out, and the media engine holds one \
-                 per call, so it is not streamed to the listener"
-            );
-            return self.not_listened_to(
-                "the call is already streaming its audio somewhere else, and only one copy is possible",
-                executor,
-                services,
-                directory,
-            );
-        }
         let reached = match services.resolver.voice_bot(tenant, bot.as_str()).await {
             Ok(Some(reached)) => reached,
             Ok(None) => {
@@ -7760,6 +7746,9 @@ impl Calling<'_> {
         // A listener reports nothing, so nothing reads the channel: dropping the receiver is how the session
         // is opened without a forwarder to leak.
         drop(services.voice_sessions.open(token.clone(), &owner, brief));
+        // A second Listen step on one call re-points the listener's tee (it is one name to the engine), so
+        // the first listener's session has nothing left to serve and is closed rather than left open.
+        self.release_listener(services);
         self.listener = Some(token);
         // Nothing has answered the call, so the engine has no audio to copy and would refuse the verb: the
         // intent is kept and the copy starts the moment there is audio (`start_a_waiting_copy`). A bot
@@ -7771,7 +7760,7 @@ impl Calling<'_> {
                 media_intent::Tee::a_listener_waiting(ws_uri, shape)
             };
             tee.paused = self.bot_attached;
-            self.media.tee = Some(tee);
+            self.media.listener = Some(tee);
             tracing::info!(
                 sip_call_id = self.sip_call_id,
                 %bot,
@@ -7784,8 +7773,8 @@ impl Calling<'_> {
                 directory,
             ));
         }
-        self.media.tee = Some(media_intent::Tee::for_a_listener(ws_uri, shape));
-        let outcome = self.media.start_tee(self.control).await;
+        self.media.listener = Some(media_intent::Tee::for_a_listener(ws_uri, shape));
+        let outcome = self.media.start_listener(self.control).await;
         match Self::tee_outcome(outcome) {
             Ok(()) => {
                 tracing::info!(
@@ -7808,7 +7797,7 @@ impl Calling<'_> {
                 );
                 // The flow is told the call is not listened to, so no intent may be left to be asked for at
                 // the next bridge, and the session is closed with it.
-                self.media.tee = None;
+                self.media.listener = None;
                 self.release_listener(services);
                 self.not_listened_to(
                     &format!("the media engine would not copy the call's audio: {error}"),
@@ -7853,11 +7842,11 @@ impl Calling<'_> {
     /// Nothing to do on a call with no listener. A copy that cannot be started again is logged loudly and
     /// dropped, never the call's failure: the flow left the Listen step long ago, so there is no port to take.
     async fn resume_the_listener(&mut self) {
-        if !self.media.tee.as_ref().is_some_and(|tee| tee.paused) {
+        if !self.media.listener.as_ref().is_some_and(|tee| tee.paused) {
             return;
         }
-        match self.media.resume_the_tee(self.control).await {
-            Some(media_intent::Reattached::Tee) => tracing::info!(
+        match self.media.resume_the_listener(self.control).await {
+            Some(media_intent::Reattached::Tee { .. }) => tracing::info!(
                 sip_call_id = self.sip_call_id,
                 "the voice bot let go of the leg, so the copy of the call's audio for the listener is \
                  running again"
@@ -7870,7 +7859,7 @@ impl Calling<'_> {
                     "the listener is NOT hearing the call any more: the voice bot let go of the leg and \
                      the media engine would not start the copy again"
                 );
-                self.media.tee = None;
+                self.media.listener = None;
             }
             // Still waiting for audio: `start_a_waiting_copy` starts it the moment there is some.
             Some(_) | None => {}
@@ -7901,7 +7890,7 @@ impl Calling<'_> {
     /// the call — so it is reported rather than ignored.
     fn tee_outcome(outcome: Option<media_intent::Reattached>) -> Result<(), String> {
         match outcome {
-            Some(media_intent::Reattached::Tee) => Ok(()),
+            Some(media_intent::Reattached::Tee { .. }) => Ok(()),
             Some(media_intent::Reattached::Lost { reason, .. }) => Err(reason),
             _ => Err("the copy of the call's audio was not asked for".to_owned()),
         }
@@ -9030,7 +9019,7 @@ impl Calling<'_> {
         };
         let ws_uri = voice.ws_uri.clone();
         self.media
-            .pause_the_tee(self.control)
+            .pause_the_listener(self.control)
             .await
             .map_err(|reason| {
                 format!("the listener's copy of the call could not be stood down: {reason}")
@@ -11618,11 +11607,12 @@ pub(crate) mod tests {
         /// any of them would be the second dial plan this feature exists not to be.
         AcceptReferOut(OutboundLeg, CallerOrigin),
         AcceptReferToTeams(TeamsLeg, CallerOrigin),
-        /// A copy of the call's audio started, to this address. The address is carried because the
-        /// session token is in it, and the same token either side of a bridge is what makes the two
-        /// stretches one transcript rather than two.
-        AttachTee(String),
-        DetachTee,
+        /// A copy of the call's audio started under this `stream_id`, to this address. The address is carried
+        /// because the session token is in it, and the same token either side of a bridge is what makes the
+        /// two stretches one transcript rather than two.
+        AttachTee(String, String),
+        /// The copy under this `stream_id` stopped, and no other.
+        DetachTee(String),
         /// Both parties handed to the translator at this address, at this rate. The address is carried
         /// because the session token is in it, and the same token either side of a re-bridge is what
         /// keeps one brief for one conversation.
@@ -12174,7 +12164,7 @@ pub(crate) mod tests {
             self.verbs()
                 .into_iter()
                 .filter_map(|verb| match verb {
-                    Verb::AttachTee(ws_uri) => Some(ws_uri),
+                    Verb::AttachTee(_, ws_uri) => Some(ws_uri),
                     _ => None,
                 })
                 .collect()
@@ -12683,7 +12673,7 @@ pub(crate) mod tests {
             Box::pin(async move { result })
         }
 
-        fn attach_tee(&self, ws_uri: String, shape: TeeShape) -> VerbFuture<'_> {
+        fn attach_tee(&self, stream_id: String, ws_uri: String, shape: TeeShape) -> VerbFuture<'_> {
             // **As strict as the wire, which this fake was not.** siphon-sip has nowhere to attach a tee
             // on a call nothing has answered and refuses the verb as a call it cannot find; a fake that
             // took it anyway is how a Transcribe step at the top of a flow passed here and failed on the
@@ -12695,7 +12685,7 @@ pub(crate) mod tests {
                 )
             });
             self.keep_the_brief(&ws_uri);
-            self.record(Verb::AttachTee(ws_uri));
+            self.record(Verb::AttachTee(stream_id, ws_uri));
             self.tee_shapes
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -12728,8 +12718,8 @@ pub(crate) mod tests {
             })
         }
 
-        fn detach_tee(&self) -> VerbFuture<'_> {
-            self.record(Verb::DetachTee);
+        fn detach_tee(&self, stream_id: String) -> VerbFuture<'_> {
+            self.record(Verb::DetachTee(stream_id));
             let result = self.detach_tee.clone();
             Box::pin(async move { result })
         }
@@ -15735,6 +15725,7 @@ pub(crate) mod tests {
     /// What the rail says when the bridge takes that tee down: an orderly end, with what it carried.
     fn tee_taken_down_by_the_bridge() -> CallInput {
         CallInput::TeeEnded {
+            stream_id: media_intent::TRANSCRIPT_STREAM_ID.to_owned(),
             reason: "detached".to_owned(),
             unexpected: false,
             frames_sent: 120,
@@ -15826,7 +15817,7 @@ pub(crate) mod tests {
             .iter()
             .enumerate()
             .filter_map(|(at, verb)| match verb {
-                Verb::AttachTee(_) | Verb::Dial(..) => Some(at),
+                Verb::AttachTee(..) | Verb::Dial(..) => Some(at),
                 _ => None,
             })
             .collect();
@@ -15864,12 +15855,12 @@ pub(crate) mod tests {
         let tee_verbs: Vec<&Verb> = finished
             .verbs
             .iter()
-            .filter(|verb| matches!(verb, Verb::AttachTee(_) | Verb::DetachTee))
+            .filter(|verb| matches!(verb, Verb::AttachTee(..) | Verb::DetachTee(_)))
             .collect();
         assert!(
             matches!(
                 tee_verbs.as_slice(),
-                [Verb::AttachTee(_), Verb::DetachTee, Verb::AttachTee(_)]
+                [Verb::AttachTee(..), Verb::DetachTee(_), Verb::AttachTee(..)]
             ),
             "a live tee must be taken off before another is put on: {tee_verbs:?}"
         );
@@ -15900,7 +15891,10 @@ pub(crate) mod tests {
         )
         .await;
         assert!(
-            !finished.verbs.contains(&Verb::DetachTee),
+            !finished
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::DetachTee(_))),
             "nothing to detach once the engine has said the tee ended: {:?}",
             finished.verbs
         );
@@ -16020,7 +16014,7 @@ pub(crate) mod tests {
             .filter(|verb| {
                 matches!(
                     verb,
-                    Verb::Answer(_) | Verb::AttachTee(_) | Verb::Play(_) | Verb::Dial(..)
+                    Verb::Answer(_) | Verb::AttachTee(..) | Verb::Play(_) | Verb::Dial(..)
                 )
             })
             .collect();
@@ -16029,10 +16023,10 @@ pub(crate) mod tests {
                 order.as_slice(),
                 [
                     Verb::Answer(_),
-                    Verb::AttachTee(_),
+                    Verb::AttachTee(..),
                     Verb::Play(_),
                     Verb::Dial(..),
-                    Verb::AttachTee(_)
+                    Verb::AttachTee(..)
                 ]
             ),
             "answer, copy, greeting, dial, copy again — got {:?}",
@@ -17624,10 +17618,10 @@ pub(crate) mod tests {
         let order: Vec<&Verb> = finished
             .verbs
             .iter()
-            .filter(|verb| matches!(verb, Verb::AttachTee(_) | Verb::Dial(..)))
+            .filter(|verb| matches!(verb, Verb::AttachTee(..) | Verb::Dial(..)))
             .collect();
         assert!(
-            matches!(order.as_slice(), [Verb::Dial(..), Verb::AttachTee(_)]),
+            matches!(order.as_slice(), [Verb::Dial(..), Verb::AttachTee(..)]),
             "the copy starts once the phone has answered, and only once: {:?}",
             finished.verbs
         );
@@ -17919,10 +17913,10 @@ pub(crate) mod tests {
         let order: Vec<&Verb> = finished
             .verbs
             .iter()
-            .filter(|verb| matches!(verb, Verb::AttachTee(_) | Verb::Dial(..)))
+            .filter(|verb| matches!(verb, Verb::AttachTee(..) | Verb::Dial(..)))
             .collect();
         assert!(
-            matches!(order.as_slice(), [Verb::Dial(..), Verb::AttachTee(_)]),
+            matches!(order.as_slice(), [Verb::Dial(..), Verb::AttachTee(..)]),
             "the copy starts once the phone has answered, and only once: {:?}",
             finished.verbs
         );
@@ -17988,8 +17982,8 @@ pub(crate) mod tests {
             .verbs
             .iter()
             .filter_map(|verb| match verb {
-                Verb::AttachTee(_) => Some("attach_tee"),
-                Verb::DetachTee => Some("detach_tee"),
+                Verb::AttachTee(..) => Some("attach_tee"),
+                Verb::DetachTee(_) => Some("detach_tee"),
                 Verb::AttachBot(..) => Some("attach_bot"),
                 Verb::DetachBot => Some("detach_bot"),
                 _ => None,
@@ -18019,7 +18013,7 @@ pub(crate) mod tests {
         // refused by the engine, and a refusal drops the intent, so the copy would never come back.
         use siphon_pbx_flow::model::{ListenChannels, ListenDirection};
         let mut media = media_intent::MediaIntents {
-            tee: Some(media_intent::Tee::for_a_listener(
+            listener: Some(media_intent::Tee::for_a_listener(
                 "wss://listener.example.invalid/calls".to_owned(),
                 TeeShape {
                     direction: ListenDirection::Both,
@@ -18044,14 +18038,19 @@ pub(crate) mod tests {
         let asked = media.reattach(&control, workspace).await;
         assert_eq!(asked.len(), 1, "{:?}", control.verbs());
         // Paused, the same bridge asks for nothing.
-        media.pause_the_tee(&control).await.expect("paused");
+        media.pause_the_listener(&control).await.expect("paused");
         let before = control.tee_addresses().len();
         let asked = media.reattach(&control, workspace).await;
         assert!(asked.is_empty(), "{asked:?}");
         assert_eq!(control.tee_addresses().len(), before);
         // And resuming asks for it once.
-        let resumed = media.resume_the_tee(&control).await;
-        assert_eq!(resumed, Some(media_intent::Reattached::Tee));
+        let resumed = media.resume_the_listener(&control).await;
+        assert_eq!(
+            resumed,
+            Some(media_intent::Reattached::Tee {
+                stream_id: media_intent::LISTEN_STREAM_ID
+            })
+        );
         assert_eq!(control.tee_addresses().len(), before + 1);
     }
 
@@ -18083,55 +18082,284 @@ pub(crate) mod tests {
         assert_eq!(finished.live_voice_sessions, 0);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn only_one_copy_of_a_calls_audio_is_possible_and_the_second_asker_takes_its_failed_port()
-    {
+    /// Transcribe, then Listen, then the ring: the two copies on one path, which the engine now holds side by
+    /// side. Built from the listener's flow, with the transcript put in front of it.
+    fn transcribe_then_listen_then_ring() -> Flow {
         use siphon_pbx_flow::model::{ListenChannels, ListenDirection};
-        // A transcript is running, and a flow handed the call to another flow that listens. The validator
-        // cannot see across a hand-over, so this is the backstop: the engine holds one tee, and replacing
-        // the transcript's without a word is the failure it exists to prevent.
-        let mut transcribe_then_listen = greeting_then_listen_then_ring(listen_settings(
+        let mut both = greeting_then_listen_then_ring(listen_settings(
             ListenDirection::Both,
             ListenChannels::Stereo,
             16_000,
         ));
-        transcribe_then_listen.nodes.push(node(
+        both.nodes.push(node(
             "notes",
             Block::Transcribe(siphon_pbx_flow::model::Transcribe { summarise: false }),
         ));
-        transcribe_then_listen
-            .edges
+        both.edges
             .retain(|edge| edge.from != NodeId::from("welcome"));
-        transcribe_then_listen
-            .edges
-            .push(edge("welcome", port::NEXT, "notes"));
-        transcribe_then_listen
-            .edges
-            .push(edge("notes", port::NEXT, "listen"));
-        transcribe_then_listen
-            .edges
-            .push(edge("notes", port::FAILED, "bye"));
+        both.edges.push(edge("welcome", port::NEXT, "notes"));
+        both.edges.push(edge("notes", port::NEXT, "listen"));
+        both.edges.push(edge("notes", port::FAILED, "bye"));
+        both
+    }
+
+    fn the_attached_stream_ids(verbs: &[Verb]) -> Vec<&str> {
+        verbs
+            .iter()
+            .filter_map(|verb| match verb {
+                Verb::AttachTee(stream_id, _) => Some(stream_id.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn the_detached_stream_ids(verbs: &[Verb]) -> Vec<&str> {
+        verbs
+            .iter()
+            .filter_map(|verb| match verb {
+                Verb::DetachTee(stream_id) => Some(stream_id.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_transcript_and_a_listener_start_as_two_tees_each_under_its_own_stream_id() {
         let mut plan = a_listeners_plan();
         plan.transcriber = Some(TRANSCRIBER);
+        plan.ring = Some(RingResult::NoAnswer);
         let finished = run_call(
-            Lookup::Live(transcribe_then_listen),
+            Lookup::Live(transcribe_then_listen_then_ring()),
+            handover(Some(NUMBER)),
+            plan,
+            FakeHistory::default(),
+        )
+        .await;
+        // Both were started, each under a name of its own, and neither took the other down.
+        assert_eq!(
+            the_attached_stream_ids(&finished.verbs),
+            vec![
+                media_intent::TRANSCRIPT_STREAM_ID,
+                media_intent::LISTEN_STREAM_ID
+            ],
+            "{:?}",
+            finished.verbs
+        );
+        assert!(
+            the_detached_stream_ids(&finished.verbs).is_empty(),
+            "starting the second copy must not stop the first: {:?}",
+            finished.verbs
+        );
+        // Two sessions, to two different places: the transcriber's and the listener's bot.
+        let [transcript, listener] = finished.tee_addresses.as_slice() else {
+            panic!("two copies: {:?}", finished.verbs);
+        };
+        assert!(transcript.starts_with(TRANSCRIBER), "{transcript}");
+        assert!(listener.starts_with(BOT), "{listener}");
+        // Neither step took its failed port: the call went on to the desk.
+        let [record] = finished.records.as_slice() else {
+            panic!("one record: {:?}", finished.records);
+        };
+        let path = visited(record);
+        assert!(path.contains(&"desk".to_owned()), "{path:?}");
+        assert!(!path.contains(&"not-listened-to".to_owned()), "{path:?}");
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bridge_puts_both_copies_back_each_under_its_own_stream_id() {
+        let mut plan = a_listeners_plan();
+        plan.transcriber = Some(TRANSCRIBER);
+        plan.ring = None;
+        plan.branches = a_phone_answers_and_the_caller_hangs_up();
+        // The bridge took both tees off, and the rail said so for each, by its own name.
+        plan.after_tee = vec![
+            vec![
+                CallInput::TeeEnded {
+                    stream_id: media_intent::TRANSCRIPT_STREAM_ID.to_owned(),
+                    reason: "detached".to_owned(),
+                    unexpected: false,
+                    frames_sent: 10,
+                    frames_dropped: 0,
+                },
+                CallInput::TeeEnded {
+                    stream_id: media_intent::LISTEN_STREAM_ID.to_owned(),
+                    reason: "detached".to_owned(),
+                    unexpected: false,
+                    frames_sent: 10,
+                    frames_dropped: 0,
+                },
+            ],
+            Vec::new(),
+        ];
+        let finished = run_call(
+            Lookup::Live(transcribe_then_listen_then_ring()),
+            handover(Some(NUMBER)),
+            plan,
+            FakeHistory::default(),
+        )
+        .await;
+        let attached = the_attached_stream_ids(&finished.verbs);
+        assert_eq!(
+            attached.len(),
+            4,
+            "two at the steps, two at the bridge: {attached:?}"
+        );
+        for stream_id in [
+            media_intent::TRANSCRIPT_STREAM_ID,
+            media_intent::LISTEN_STREAM_ID,
+        ] {
+            assert_eq!(
+                attached.iter().filter(|name| **name == stream_id).count(),
+                2,
+                "{stream_id} is started and then put back: {attached:?}"
+            );
+        }
+        // The engine said both ended, so neither is detached again: the control for the next test, where
+        // only one of them ended.
+        assert!(
+            the_detached_stream_ids(&finished.verbs).is_empty(),
+            "{:?}",
+            finished.verbs
+        );
+        // Each is re-attached to the address it had, so the transcript and the listener each stay one session.
+        assert_eq!(finished.tee_addresses.len(), 4);
+        assert_eq!(finished.tee_addresses[0], finished.tee_addresses[2]);
+        assert_eq!(finished.tee_addresses[1], finished.tee_addresses[3]);
+        assert_ne!(finished.tee_addresses[0], finished.tee_addresses[1]);
+        assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::Answered));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn when_one_copy_ends_only_the_other_is_detached_before_the_bridge_puts_them_back() {
+        let mut plan = a_listeners_plan();
+        plan.transcriber = Some(TRANSCRIBER);
+        plan.ring = None;
+        plan.branches = a_phone_answers_and_the_caller_hangs_up();
+        // Only the listener's copy is reported ended. The transcript's is still running as far as the rail
+        // has said, so putting it back means taking it off first (the engine would otherwise re-point it).
+        plan.after_tee = vec![
+            Vec::new(),
+            vec![CallInput::TeeEnded {
+                stream_id: media_intent::LISTEN_STREAM_ID.to_owned(),
+                reason: "server_closed".to_owned(),
+                unexpected: true,
+                frames_sent: 10,
+                frames_dropped: 0,
+            }],
+        ];
+        let finished = run_call(
+            Lookup::Live(transcribe_then_listen_then_ring()),
             handover(Some(NUMBER)),
             plan,
             FakeHistory::default(),
         )
         .await;
         assert_eq!(
-            finished.tee_addresses.len(),
-            1,
-            "the transcript's copy is the only one: {:?}",
+            the_detached_stream_ids(&finished.verbs),
+            vec![media_intent::TRANSCRIPT_STREAM_ID],
+            "an end named for the listener must clear the listener's flag and not the transcript's: {:?}",
             finished.verbs
         );
-        assert!(finished.tee_addresses[0].starts_with(TRANSCRIBER));
-        let [record] = finished.records.as_slice() else {
-            panic!("one record: {:?}", finished.records);
+        assert_eq!(the_attached_stream_ids(&finished.verbs).len(), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn standing_the_listener_down_for_a_bot_leaves_the_transcript_running() {
+        use siphon_pbx_flow::model::{ListenChannels, ListenDirection};
+        let mut media = media_intent::MediaIntents {
+            transcript: Some(media_intent::Tee::new(TRANSCRIBER.to_owned())),
+            listener: Some(media_intent::Tee::for_a_listener(
+                "wss://listener.example.invalid/calls".to_owned(),
+                TeeShape {
+                    direction: ListenDirection::Both,
+                    channels: ListenChannels::Stereo,
+                    sample_rate: Some(16_000),
+                },
+            )),
+            ..media_intent::MediaIntents::default()
         };
-        assert!(visited(record).contains(&"not-listened-to".to_owned()));
-        assert!(finished.briefs.is_empty(), "no listener session was opened");
+        let (sender, _unread) = mpsc::channel(8);
+        let control = FakeControl::new(sender, &Plan::default());
+        control.record(Verb::Answer(CallerOrigin::RegisteredPhone));
+        assert!(media.start_transcript(&control).await.is_some());
+        assert!(media.start_listener(&control).await.is_some());
+        // The control: both are running, each started under its own name.
+        assert_eq!(
+            the_attached_stream_ids(&control.verbs()),
+            vec![
+                media_intent::TRANSCRIPT_STREAM_ID,
+                media_intent::LISTEN_STREAM_ID
+            ]
+        );
+        media.pause_the_listener(&control).await.expect("paused");
+        assert_eq!(
+            the_detached_stream_ids(&control.verbs()),
+            vec![media_intent::LISTEN_STREAM_ID],
+            "only the listener's copy comes off for a bot"
+        );
+        assert!(
+            media
+                .transcript
+                .as_ref()
+                .is_some_and(|tee| tee.attached && !tee.paused)
+        );
+        // While it is paused a bridge puts back the transcript and not the listener.
+        let (sender, _unread) = mpsc::channel(8);
+        let after = FakeControl::new(sender, &Plan::default());
+        after.record(Verb::Answer(CallerOrigin::RegisteredPhone));
+        let recordings = FakeRecordings {
+            fail: false,
+            no_audio: false,
+        };
+        let asked = media
+            .reattach(
+                &after,
+                Workspace {
+                    recordings: &recordings,
+                    now: jiff::Timestamp::UNIX_EPOCH,
+                },
+            )
+            .await;
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(
+            the_attached_stream_ids(&after.verbs()),
+            vec![media_intent::TRANSCRIPT_STREAM_ID]
+        );
+        // And when the bot lets go, only the listener's copy is asked for.
+        let resumed = media.resume_the_listener(&after).await;
+        assert_eq!(
+            resumed,
+            Some(media_intent::Reattached::Tee {
+                stream_id: media_intent::LISTEN_STREAM_ID
+            })
+        );
+        assert_eq!(
+            the_attached_stream_ids(&after.verbs()),
+            vec![
+                media_intent::TRANSCRIPT_STREAM_ID,
+                media_intent::LISTEN_STREAM_ID
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn forgetting_one_copy_keeps_the_other_and_a_name_nobody_holds_forgets_nothing() {
+        let mut media = media_intent::MediaIntents {
+            transcript: Some(media_intent::Tee::new(TRANSCRIBER.to_owned())),
+            listener: Some(media_intent::Tee::for_a_listener(
+                "wss://listener.example.invalid/calls".to_owned(),
+                TeeShape::transcript(),
+            )),
+            ..media_intent::MediaIntents::default()
+        };
+        // The control: a name nobody holds forgets nothing.
+        media.drop_the_tee("pbx-other");
+        assert!(media.transcript.is_some() && media.listener.is_some());
+        media.drop_the_tee(media_intent::LISTEN_STREAM_ID);
+        assert!(media.transcript.is_some());
+        assert!(media.listener.is_none());
+        assert!(media.any());
     }
 
     #[tokio::test(start_paused = true)]
@@ -19094,10 +19322,15 @@ pub(crate) mod tests {
             let result = self.detach.clone();
             Box::pin(async move { result })
         }
-        fn attach_tee(&self, _ws_uri: String, _shape: TeeShape) -> VerbFuture<'_> {
+        fn attach_tee(
+            &self,
+            _stream_id: String,
+            _ws_uri: String,
+            _shape: TeeShape,
+        ) -> VerbFuture<'_> {
             self.did("attach_tee")
         }
-        fn detach_tee(&self) -> VerbFuture<'_> {
+        fn detach_tee(&self, _stream_id: String) -> VerbFuture<'_> {
             self.did("detach_tee")
         }
         fn attach_split(&self, _ws_uri: String, _sample_rate: u32) -> VerbFuture<'_> {
@@ -21943,7 +22176,7 @@ pub(crate) mod tests {
         // The positive control: the copy was started, once, so the single recording above is not the
         // result of the Transcribe step having done nothing.
         assert_eq!(
-            count(|verb| matches!(verb, Verb::AttachTee(_))),
+            count(|verb| matches!(verb, Verb::AttachTee(..))),
             1,
             "{:?}",
             finished.verbs
@@ -21977,13 +22210,13 @@ pub(crate) mod tests {
             finished.verbs
         );
         assert_eq!(
-            count(|verb| matches!(verb, Verb::AttachTee(_))),
+            count(|verb| matches!(verb, Verb::AttachTee(..))),
             1,
             "the Record step re-issued a copy that was already running: {:?}",
             finished.verbs
         );
         assert_eq!(
-            count(|verb| matches!(verb, Verb::DetachTee)),
+            count(|verb| matches!(verb, Verb::DetachTee(_))),
             0,
             "{:?}",
             finished.verbs

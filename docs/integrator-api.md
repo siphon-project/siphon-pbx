@@ -1240,8 +1240,8 @@ organisation's own bots acting as a listener:
 or `both` (the default), `channels` is `stereo` (the default, one party on each channel, which needs `direction`
 `both`) or `mono`, and `sample_rate` is a multiple of 1000 from 8000 to 48000 (16000 when absent). The entry block
 leads to the step, and the step's `next` and `failed` ports both lead on to where the entry led, so the call
-carries on whether or not the copy started. A flow can hold one copy of a call's audio, so a listener and a
-transcript on one path are refused.
+carries on whether or not the copy started. A listener and a transcript can be on one path: each is a copy of
+its own.
 
 **Setting `listen` is the organisation's consent to the call's audio leaving the machine** for its listener, exactly
 as drawing the step in the console is: the step is the only switch there is, and the operator who sets it on the

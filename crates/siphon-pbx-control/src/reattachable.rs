@@ -210,13 +210,13 @@ impl CallControl for Reattachable {
         let handle = self.handle();
         Box::pin(async move { handle.detach_bot().await })
     }
-    fn attach_tee(&self, ws_uri: String, shape: TeeShape) -> VerbFuture<'_> {
+    fn attach_tee(&self, stream_id: String, ws_uri: String, shape: TeeShape) -> VerbFuture<'_> {
         let handle = self.handle();
-        Box::pin(async move { handle.attach_tee(ws_uri, shape).await })
+        Box::pin(async move { handle.attach_tee(stream_id, ws_uri, shape).await })
     }
-    fn detach_tee(&self) -> VerbFuture<'_> {
+    fn detach_tee(&self, stream_id: String) -> VerbFuture<'_> {
         let handle = self.handle();
-        Box::pin(async move { handle.detach_tee().await })
+        Box::pin(async move { handle.detach_tee(stream_id).await })
     }
     fn attach_split(&self, ws_uri: String, sample_rate: u32) -> VerbFuture<'_> {
         let handle = self.handle();
@@ -320,8 +320,8 @@ mod tests {
             accept_refer_out(leg: OutboundLeg, survivor: CallerOrigin) -> VerbFuture<'_>;
             accept_refer_to_teams(leg: TeamsLeg, survivor: CallerOrigin) -> VerbFuture<'_>;
             detach_bot() -> VerbFuture<'_>;
-            attach_tee(ws_uri: String, shape: TeeShape) -> VerbFuture<'_>;
-            detach_tee() -> VerbFuture<'_>;
+            attach_tee(stream_id: String, ws_uri: String, shape: TeeShape) -> VerbFuture<'_>;
+            detach_tee(stream_id: String) -> VerbFuture<'_>;
             attach_split(ws_uri: String, sample_rate: u32) -> VerbFuture<'_>;
             detach_split() -> VerbFuture<'_>;
             continue_session(onward: ImsLeg) -> VerbFuture<'_>;

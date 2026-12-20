@@ -756,9 +756,8 @@ fn needs_the_organisations_own_data(code: IssueCode) -> bool {
         // "A bot cannot have the audio while a transcript's tee has it", which is fixed by moving the
         // voice block or the step that attached — the shape of the graph, not a name in the directory.
         | IssueCode::BotUnderATranscript
-        // The same for the listener's two: how many copies of the audio a path starts and how a stream is laid
-        // out are the shape of the graph and of the block's own settings, not a name in the directory.
-        | IssueCode::TwoCopiesOfOneCall
+        // The same for the listener's: how a stream is laid out is the block's own setting, not a name in the
+        // directory.
         | IssueCode::ListenStereoNeedsBothParties
         // The same for a translation, and the other two of the Translate step's checks are shape too.
         | IssueCode::BotUnderATranslation

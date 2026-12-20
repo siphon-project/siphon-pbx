@@ -516,24 +516,24 @@ impl CallControl for LiveCall {
         })
     }
 
-    fn attach_tee(&self, ws_uri: String, shape: TeeShape) -> VerbFuture<'_> {
+    fn attach_tee(&self, stream_id: String, ws_uri: String, shape: TeeShape) -> VerbFuture<'_> {
         Box::pin(async move {
             self.call
-                .command("stream_start", tee_arguments(&ws_uri, shape))
+                .command("stream_start", tee_arguments(&stream_id, &ws_uri, shape))
                 .await
                 .map(|_reply| ())
                 .map_err(verb_error)
         })
     }
 
-    fn detach_tee(&self) -> VerbFuture<'_> {
+    fn detach_tee(&self, stream_id: String) -> VerbFuture<'_> {
         Box::pin(async move {
             self.call
-                // `mode` again: the same verb serves a bridge, and leaving it out would take the bot off
-                // a call that has one. Not the same frame as `detach_bot` for exactly that reason.
-                .command("stream_stop", serde_json::json!({ "mode": "tee" }))
+                // The SDK's own frame: `mode: tee` (the same verb serves a bridge, and leaving it out would
+                // take the bot off a call that has one) plus the `stream_id`, so only this tee goes and
+                // the call's other tees keep running.
+                .stream_stop_tee(&stream_id)
                 .await
-                .map(|_reply| ())
                 .map_err(verb_error)
         })
     }
@@ -1246,6 +1246,7 @@ pub(crate) fn input_for(event: &CallEvent, channel: &str) -> Option<CallInput> {
         // feature is most likely to have — socket open, verb accepted, transcript empty — and it
         // looks identical from here to one that worked.
         SipEvent::WsTeeEnded => event.ws_tee_ended().map(|tee| CallInput::TeeEnded {
+            stream_id: tee.stream_id,
             reason: tee.reason,
             unexpected: tee.unexpected,
             frames_sent: tee.frames_sent.unwrap_or_default(),
@@ -1545,12 +1546,17 @@ fn with_media_flags(
 /// `siphon_pbx_core::ai::transcript::Speaker` reads as channel 0 and channel 1. Asking for 1 would mix
 /// them to a saturating sum and throw that away.
 ///
+/// `stream_id` because a call can carry several tees (siphon-sip 1.25.1): without a name the verb addresses
+/// the call's default tee and a second copy would replace the first. The engine echoes it on the tee's own
+/// `WsTeeStarted` / `WsTeeEnded`, which is how those are routed back to the copy they belong to.
+///
 /// No `profile` (refused on a tee by siphon-sip — it belongs to a takeover) and no `sample_rate` (the
 /// call's own rate is what the audio actually contains; the engine announces whatever it settles on).
-fn tee_arguments(ws_uri: &str, shape: TeeShape) -> serde_json::Value {
+fn tee_arguments(stream_id: &str, ws_uri: &str, shape: TeeShape) -> serde_json::Value {
     let mut arguments = serde_json::json!({
         "ws_uri": ws_uri,
         "mode": "tee",
+        "stream_id": stream_id,
         "direction": shape.direction.as_str(),
         "channels": shape.channels.count(),
     });
@@ -2297,10 +2303,15 @@ mod tests {
     #[test]
     fn a_transcripts_tee_asks_for_both_parties_in_stereo_and_names_no_rate() {
         assert_eq!(
-            tee_arguments("wss://t.example.invalid/c", TeeShape::transcript()),
+            tee_arguments(
+                "pbx-transcript",
+                "wss://t.example.invalid/c",
+                TeeShape::transcript()
+            ),
             serde_json::json!({
                 "ws_uri": "wss://t.example.invalid/c",
                 "mode": "tee",
+                "stream_id": "pbx-transcript",
                 "direction": "both",
                 "channels": 2,
             })
@@ -2318,6 +2329,7 @@ mod tests {
             (ListenDirection::Both, ListenChannels::Stereo, 48_000),
         ] {
             let arguments = tee_arguments(
+                "pbx-listen",
                 "wss://l.example.invalid/c",
                 TeeShape {
                     direction,
@@ -2326,6 +2338,7 @@ mod tests {
                 },
             );
             assert_eq!(arguments["mode"], "tee");
+            assert_eq!(arguments["stream_id"], "pbx-listen");
             assert_eq!(arguments["sample_rate"], sample_rate);
             let named = arguments["direction"].as_str().expect("a direction");
             assert!(
@@ -4268,6 +4281,7 @@ mod tests {
         assert_eq!(
             input_for(&ended, "channel-1"),
             Some(CallInput::TeeEnded {
+                stream_id: "tee-b2b-1@siphon".to_owned(),
                 reason: "detached".to_owned(),
                 unexpected: false,
                 frames_sent: 349,
@@ -4282,6 +4296,7 @@ mod tests {
         assert_eq!(
             input_for(&silent, "channel-1"),
             Some(CallInput::TeeEnded {
+                stream_id: "tee-b2b-1@siphon".to_owned(),
                 reason: "transport_error".to_owned(),
                 unexpected: true,
                 frames_sent: 0,

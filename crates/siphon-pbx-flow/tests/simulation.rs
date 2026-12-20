@@ -13849,11 +13849,48 @@ fn listen_issue_count(flow: &Flow, code: IssueCode) -> usize {
 }
 
 #[test]
-fn a_listener_and_a_transcript_on_one_path_are_refused_in_either_order() {
-    // Listen, then Transcribe: the Transcribe is the second copy.
+fn a_listener_and_a_transcript_on_one_path_are_allowed_in_either_order() {
+    // Each is a tee of its own under its own `stream_id`, so neither replaces the other.
+    for (first, second, label) in [
+        ("listen", "notes", "listen then transcribe"),
+        ("notes", "listen", "transcribe then listen"),
+    ] {
+        let mut build = Build::new();
+        build
+            .node("listen", Block::Listen(listen_block()))
+            .node("notes", Block::Transcribe(Transcribe { summarise: false }))
+            .wire("in", port::NEXT, first)
+            .wire(first, port::NEXT, second);
+        let flow = end_every_port(
+            &build,
+            &[
+                (first, port::FAILED),
+                (second, port::NEXT),
+                (second, port::FAILED),
+            ],
+            label,
+        );
+        let validation = validate(&flow, &with_trunk());
+        assert!(
+            validation.is_publishable(),
+            "{label}: {:#?}",
+            validation.issues
+        );
+    }
+
+    // THE POSITIVE CONTROL: the same arrangement with a listener that is wrong in its own right is still
+    // refused, so the acceptance above is the validator letting the pair through and not the validator
+    // having nothing to say about this flow at all.
     let mut build = Build::new();
     build
-        .node("listen", Block::Listen(listen_block()))
+        .node(
+            "listen",
+            Block::Listen(Listen {
+                direction: ListenDirection::Caller,
+                channels: ListenChannels::Stereo,
+                ..listen_block()
+            }),
+        )
         .node("notes", Block::Transcribe(Transcribe { summarise: false }))
         .wire("in", port::NEXT, "listen")
         .wire("listen", port::NEXT, "notes");
@@ -13864,105 +13901,79 @@ fn a_listener_and_a_transcript_on_one_path_are_refused_in_either_order() {
             ("notes", port::NEXT),
             ("notes", port::FAILED),
         ],
-        "listen then transcribe",
+        "listen then transcribe, listener misconfigured",
     );
-    let validation = validate(&flow, &with_trunk());
-    let refused: Vec<_> = validation
-        .with_code(IssueCode::TwoCopiesOfOneCall)
-        .collect();
-    assert_eq!(refused.len(), 1, "{:#?}", validation.issues);
-    assert_eq!(refused[0].node.as_ref().map(NodeId::as_str), Some("notes"));
-    assert!(refused[0].message.contains("one copy per call"));
-    assert!(!validation.is_publishable());
-
-    // Transcribe, then Listen.
-    let mut build = Build::new();
-    build
-        .node("notes", Block::Transcribe(Transcribe { summarise: false }))
-        .node("listen", Block::Listen(listen_block()))
-        .wire("in", port::NEXT, "notes")
-        .wire("notes", port::NEXT, "listen");
-    let flow = end_every_port(
-        &build,
-        &[
-            ("notes", port::FAILED),
-            ("listen", port::NEXT),
-            ("listen", port::FAILED),
-        ],
-        "transcribe then listen",
-    );
-    let validation = validate(&flow, &with_trunk());
-    let refused: Vec<_> = validation
-        .with_code(IssueCode::TwoCopiesOfOneCall)
-        .collect();
-    assert_eq!(refused.len(), 1, "{:#?}", validation.issues);
-    assert_eq!(refused[0].node.as_ref().map(NodeId::as_str), Some("listen"));
-
-    // Two listeners are one copy too many for the same reason.
-    let mut build = Build::new();
-    build
-        .node("first", Block::Listen(listen_block()))
-        .node("second", Block::Listen(listen_block()))
-        .wire("in", port::NEXT, "first")
-        .wire("first", port::NEXT, "second");
-    let flow = end_every_port(
-        &build,
-        &[
-            ("first", port::FAILED),
-            ("second", port::NEXT),
-            ("second", port::FAILED),
-        ],
-        "listen twice",
-    );
-    assert_eq!(listen_issue_count(&flow, IssueCode::TwoCopiesOfOneCall), 1);
+    assert!(!validate(&flow, &with_trunk()).is_publishable());
 }
 
+/// Both copies on one path: each block starts its own and the call carries on to where it was going. The
+/// two start commands are separate, which is what lets the adapter give each its own `stream_id`.
 #[test]
-fn a_transcript_on_the_listeners_failed_port_is_allowed_because_no_copy_is_running_there() {
-    // THE POSITIVE CONTROL for the refusal above: the same two blocks, wired so that the transcript only
-    // runs when the listener could not start. Without this the test above would also pass for a rule
-    // that refused every flow holding both.
-    let mut build = Build::new();
-    build
+fn a_listener_then_a_transcript_each_start_their_own_copy_and_the_call_carries_on() {
+    let scenario = scenario(WEDNESDAY_1805);
+    let flow = Build::new()
         .node("listen", Block::Listen(listen_block()))
         .node("notes", Block::Transcribe(Transcribe { summarise: false }))
         .wire("in", port::NEXT, "listen")
-        .wire("listen", port::FAILED, "notes");
-    let flow = end_every_port(
-        &build,
-        &[
-            ("listen", port::NEXT),
-            ("notes", port::NEXT),
-            ("notes", port::FAILED),
-        ],
-        "transcribe if the listener could not start",
+        .wire("listen", port::NEXT, "notes")
+        .node("greeting", announcement_block("closed"))
+        .wire("notes", port::NEXT, "greeting")
+        .finish();
+    let simulation = run(flow, &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:greeting:next");
+    let listens = simulation
+        .commands
+        .iter()
+        .filter(|timed| matches!(timed.command, Command::StartListening { .. }))
+        .count();
+    let transcripts = simulation
+        .commands
+        .iter()
+        .filter(|timed| matches!(timed.command, Command::StartTranscription { .. }))
+        .count();
+    assert_eq!((listens, transcripts), (1, 1));
+    let ports = listen_left_ports(&simulation);
+    assert!(
+        ports.contains(&("next".to_owned(), "listening".to_owned())),
+        "{ports:?}"
     );
-    let validation = validate(&flow, &with_trunk());
-    assert_eq!(
-        validation.with_code(IssueCode::TwoCopiesOfOneCall).count(),
-        0,
-        "{:#?}",
-        validation.issues
+    assert!(
+        ports.contains(&("next".to_owned(), "transcribing".to_owned())),
+        "{ports:?}"
     );
-    assert!(validation.is_publishable(), "{:#?}", validation.issues);
+}
 
-    // And two transcripts on one path keep the behaviour they had: only a listener makes it a conflict.
-    let mut build = Build::new();
-    build
-        .node("first", Block::Transcribe(Transcribe { summarise: false }))
-        .node("second", Block::Transcribe(Transcribe { summarise: false }))
-        .wire("in", port::NEXT, "first")
-        .wire("first", port::NEXT, "second");
-    let flow = end_every_port(
-        &build,
-        &[
-            ("first", port::FAILED),
-            ("second", port::NEXT),
-            ("second", port::FAILED),
-        ],
-        "transcribe twice",
+/// The failure port of one copy leaves the other's untouched: a listener the engine refuses does not stop the
+/// transcript that follows it on the failed port. The control is the test above, where the listener starts.
+#[test]
+fn a_refused_listener_does_not_stop_the_transcript_that_follows_it() {
+    let mut scenario = scenario(WEDNESDAY_1805);
+    scenario.listening = Some(AttachmentAnswer::Refused {
+        reason: "the media engine would not copy the call".to_owned(),
+    });
+    let flow = Build::new()
+        .node("listen", Block::Listen(listen_block()))
+        .node("notes", Block::Transcribe(Transcribe { summarise: false }))
+        .wire("in", port::NEXT, "listen")
+        .wire("listen", port::NEXT, "notes")
+        .wire("listen", port::FAILED, "notes")
+        .node("greeting", announcement_block("closed"))
+        .wire("notes", port::NEXT, "greeting")
+        .finish();
+    let simulation = run(flow, &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:greeting:next");
+    let ports = listen_left_ports(&simulation);
+    assert!(
+        ports.contains(&(
+            "failed".to_owned(),
+            "the media engine would not copy the call".to_owned()
+        )),
+        "{ports:?}"
     );
-    assert_eq!(listen_issue_count(&flow, IssueCode::TwoCopiesOfOneCall), 0);
+    assert!(
+        ports.contains(&("next".to_owned(), "transcribing".to_owned())),
+        "{ports:?}"
+    );
 }
 
 #[test]

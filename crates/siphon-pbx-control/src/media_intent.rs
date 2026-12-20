@@ -150,15 +150,33 @@ impl Recording {
     }
 }
 
-/// A transcript's copy of the call's audio, while the flow has asked for one.
+/// The name the call's transcript copy is started under.
+///
+/// A call can carry several tees at once (siphon-sip 1.25.1, siphon-rtp 1.9.0, at most four), each addressed
+/// by the `stream_id` it was started with: starting one that is already running re-points only that one, and
+/// stopping one leaves the others. The ids are fixed per purpose rather than minted per call, because the
+/// engine scopes them to the call already, and a stable name is what lets the engine's own start and end
+/// events be routed back to the copy they belong to. Both are inside the 1 to 64 bytes of
+/// `[A-Za-z0-9._:-]` the engine takes.
+pub const TRANSCRIPT_STREAM_ID: &str = "pbx-transcript";
+
+/// The name a Listen step's copy is started under. See [`TRANSCRIPT_STREAM_ID`].
+pub const LISTEN_STREAM_ID: &str = "pbx-listen";
+
+/// A copy of the call's audio, while the flow has asked for one: a transcript's or a listener's.
 ///
 /// **The tee is why re-attaching is not a repair but the only way the feature works at all.** A tee on
 /// the anchored leg carries the caller alone — the engine degrades `direction: both` to caller-only on a
 /// call with one party, and sends no comfort silence for a leg that is not there — so the two-party audio
 /// only ever exists after the bridge, which is precisely what takes the tee off. Re-issuing it is the
 /// moment a transcript of a conversation can begin.
+///
+/// **Each copy has its own `stream_id`** ([`TRANSCRIPT_STREAM_ID`], [`LISTEN_STREAM_ID`]), so a call can hold a
+/// transcript and a listener together and every verb and event names the one it means.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tee {
+    /// The name the engine knows this copy by: what it is started, stopped and reported under.
+    pub stream_id: &'static str,
     /// The address the engine dials, kept for the whole call. The same session token either side of a
     /// bridge, deliberately: the transcript belongs to the call rather than to one stretch of its audio,
     /// and minting a second session would post two transcripts of the same conversation.
@@ -180,15 +198,12 @@ pub struct Tee {
     pub waiting_for_audio: bool,
     /// How the engine is asked to shape it: a transcript's, or what a Listen step chose.
     pub shape: TeeShape,
-    /// Whether it is a listener's copy rather than a transcript's. There is one tee per call, so this is
-    /// what says which of the two holds it.
-    pub for_a_listener: bool,
     /// Whether the copy is stood down because a voice bot holds the caller's leg.
     ///
     /// The engine refuses a tee on a taken-over call (`a WebSocket-takeover call (ws_uri) has no relay path
     /// to tee`, siphon-rtp `engine/tee.rs`) and refuses a takeover on a teed one (`ws-takeover-call-is-held`),
     /// so the copy is **detached before a bot is given the leg** and asked for again when the bot lets go
-    /// ([`MediaIntents::resume_the_tee`]). While it is set nothing re-attaches the tee, a bridge included:
+    /// ([`MediaIntents::resume_the_listener`]). While it is set nothing re-attaches the tee, a bridge included:
     /// the intent is kept, the audio is simply not being copied.
     pub paused: bool,
 }
@@ -197,11 +212,11 @@ impl Tee {
     /// A transcript's copy: both parties, one channel each, at the call's own rate.
     pub fn new(ws_uri: String) -> Self {
         Self {
+            stream_id: TRANSCRIPT_STREAM_ID,
             ws_uri,
             attached: false,
             waiting_for_audio: false,
             shape: TeeShape::transcript(),
-            for_a_listener: false,
             paused: false,
         }
     }
@@ -217,8 +232,8 @@ impl Tee {
     /// A listener's copy, shaped as its Listen step says.
     pub fn for_a_listener(ws_uri: String, shape: TeeShape) -> Self {
         Self {
+            stream_id: LISTEN_STREAM_ID,
             shape,
-            for_a_listener: true,
             ..Self::new(ws_uri)
         }
     }
@@ -270,7 +285,10 @@ pub struct MediaIntents {
     /// The call's recording. `None` when the flow never asked for one.
     pub recording: Option<Recording>,
     /// The transcript's copy of the call's audio. `None` when the flow never asked for one.
-    pub tee: Option<Tee>,
+    pub transcript: Option<Tee>,
+    /// The listener's copy of the call's audio. `None` when the flow never asked for one. Held beside the
+    /// transcript's, not instead of it: the two are separate tees on the call.
+    pub listener: Option<Tee>,
     /// The translator both parties are handed to. `None` when the flow never asked for one.
     pub translation: Option<Translation>,
 }
@@ -293,8 +311,8 @@ pub struct Workspace<'a> {
 pub enum Reattached {
     /// It is running again, as a new part of the recording.
     Recording { position: i32 },
-    /// The copy of the call's audio is streaming again, now the two parties are joined.
-    Tee,
+    /// The copy of the call's audio named `stream_id` is streaming again, now the two parties are joined.
+    Tee { stream_id: &'static str },
     /// The two parties are split to the translator.
     Translation,
     /// It could not be started again, and this is why. The call is unaffected.
@@ -319,7 +337,10 @@ type ReattachFuture<'a> = Pin<Box<dyn Future<Output = Vec<Reattached>> + Send + 
 impl MediaIntents {
     /// Whether anything at all is attached, and so whether a replaced session needs acting on.
     pub fn any(&self) -> bool {
-        self.recording.is_some() || self.tee.is_some() || self.translation.is_some()
+        self.recording.is_some()
+            || self.transcript.is_some()
+            || self.listener.is_some()
+            || self.translation.is_some()
     }
 
     /// Ask the media engine for every attachment this call wants, against whatever session it has now.
@@ -349,7 +370,13 @@ impl MediaIntents {
             }
             // A paused copy stays paused across a bridge: whichever session the call has now, a bot
             // still holds the leg and the engine would refuse the tee.
-            if let Some(tee) = self.tee.as_mut().filter(|tee| !tee.paused) {
+            // Every copy the call has, each under its own `stream_id`: siphon-sip detaches all of them on a
+            // bridge, so all of them are asked for again.
+            for tee in [self.transcript.as_mut(), self.listener.as_mut()]
+                .into_iter()
+                .flatten()
+                .filter(|tee| !tee.paused)
+            {
                 outcomes.push(reattach_tee(tee, control).await);
             }
             // Last, so a recording and a transcript are on the relay before the parties are split: they
@@ -410,28 +437,35 @@ impl MediaIntents {
 
     /// Start the transcriber's copy, and only that: a Transcribe step asking for its own attachment. See
     /// [`Self::start_recording`] for why this is not [`Self::reattach`].
-    pub async fn start_tee(&mut self, control: &dyn CallControl) -> Option<Reattached> {
-        let tee = self.tee.as_mut().filter(|tee| !tee.paused)?;
+    pub async fn start_transcript(&mut self, control: &dyn CallControl) -> Option<Reattached> {
+        let tee = self.transcript.as_mut().filter(|tee| !tee.paused)?;
         Some(reattach_tee(tee, control).await)
     }
 
-    /// Stand the copy down because a voice bot is about to hold the caller's leg.
+    /// Start the listener's copy, and only that: a Listen step asking for its own attachment. A transcript
+    /// already running on the call is not touched, which is the point of the two having their own `stream_id`.
+    pub async fn start_listener(&mut self, control: &dyn CallControl) -> Option<Reattached> {
+        let tee = self.listener.as_mut().filter(|tee| !tee.paused)?;
+        Some(reattach_tee(tee, control).await)
+    }
+
+    /// Stand the listener's copy down because a voice bot is about to hold the caller's leg.
     ///
-    /// Detaches it when it is on, so the engine will give the bot the leg, and marks it paused so that
-    /// nothing asks for it again until [`Self::resume_the_tee`]. A copy that is only waiting for audio is
-    /// marked and left waiting. `Ok(())` when there is no tee at all. An `Err` means the engine would not
-    /// take the copy off, and then **the bot must not be given the leg**: the engine would refuse it, and
-    /// the copy is still running.
-    pub async fn pause_the_tee(&mut self, control: &dyn CallControl) -> Result<(), String> {
-        // Only a listener's. A transcript's copy is not paused for a bot: the validator refuses a bot below a
+    /// Detaches it (by its own `stream_id`, so a transcript running beside it is untouched) when it is on, so
+    /// the engine will give the bot the leg, and marks it paused so that nothing asks for it again until
+    /// [`Self::resume_the_listener`]. A copy that is only waiting for audio is marked and left waiting.
+    /// `Ok(())` when there is no listener at all. An `Err` means the engine would not take the copy off, and
+    /// then **the bot must not be given the leg**: the engine would refuse it, and the copy is still running.
+    pub async fn pause_the_listener(&mut self, control: &dyn CallControl) -> Result<(), String> {
+        // Only the listener's. A transcript's copy is not paused for a bot: the validator refuses a bot below a
         // running transcript, and a flow published before it did meets the engine's own refusal, which says
         // so, rather than a transcript that silently stops.
-        let Some(tee) = self.tee.as_mut().filter(|tee| tee.for_a_listener) else {
+        let Some(tee) = self.listener.as_mut() else {
             return Ok(());
         };
         if tee.attached {
             control
-                .detach_tee()
+                .detach_tee(tee.stream_id.to_owned())
                 .await
                 .map_err(|error| describe(&error))?;
             tee.attached = false;
@@ -440,12 +474,13 @@ impl MediaIntents {
         Ok(())
     }
 
-    /// Start the copy again after a bot let go of the leg, and only that. `None` when no copy is paused.
+    /// Start the listener's copy again after a bot let go of the leg, and only that. `None` when it is not
+    /// paused.
     ///
     /// A copy that was still waiting for audio when it was paused stays waiting: starting it here would be
     /// the attach the engine refuses on an unanswered call.
-    pub async fn resume_the_tee(&mut self, control: &dyn CallControl) -> Option<Reattached> {
-        let tee = self.tee.as_mut().filter(|tee| tee.paused)?;
+    pub async fn resume_the_listener(&mut self, control: &dyn CallControl) -> Option<Reattached> {
+        let tee = self.listener.as_mut().filter(|tee| tee.paused)?;
         tee.paused = false;
         if tee.waiting_for_audio {
             return None;
@@ -461,17 +496,46 @@ impl MediaIntents {
         Some(reattach_translation(translation, control).await)
     }
 
-    /// Start the copy a flow asked for before the call had any audio, now that it has.
+    /// Start the copies a flow asked for before the call had any audio, now that it has.
     ///
-    /// `None` when nothing is waiting, which is every call but the one whose Transcribe step ran before
-    /// its answer. Only the tee: a recording asked for that early is refused at its own step and leaves
-    /// no intent behind, so there is never one waiting.
-    pub async fn start_a_waiting_tee(&mut self, control: &dyn CallControl) -> Option<Reattached> {
-        let tee = self
-            .tee
-            .as_mut()
-            .filter(|tee| tee.waiting_for_audio && !tee.paused)?;
-        Some(reattach_tee(tee, control).await)
+    /// Empty when nothing is waiting, which is every call but the one whose Transcribe or Listen step ran
+    /// before its answer. Only the tees: a recording asked for that early is refused at its own step and
+    /// leaves no intent behind, so there is never one waiting. One outcome per copy started, so a transcript
+    /// and a listener that both waited are both started and each reported on, paired with the `stream_id` it
+    /// was started under so a refusal can be traced to the copy it belongs to.
+    pub async fn start_waiting_tees(
+        &mut self,
+        control: &dyn CallControl,
+    ) -> Vec<(&'static str, Reattached)> {
+        let mut outcomes = Vec::new();
+        for tee in [self.transcript.as_mut(), self.listener.as_mut()]
+            .into_iter()
+            .flatten()
+            .filter(|tee| tee.waiting_for_audio && !tee.paused)
+        {
+            let stream_id = tee.stream_id;
+            outcomes.push((stream_id, reattach_tee(tee, control).await));
+        }
+        outcomes
+    }
+
+    /// Forget the copy started under `stream_id`, because the engine would not start it and the flow has left
+    /// the step that asked: left behind, a bridge would ask for it again. The call's other copy is untouched.
+    pub fn drop_the_tee(&mut self, stream_id: &str) {
+        if self
+            .transcript
+            .as_ref()
+            .is_some_and(|tee| tee.stream_id == stream_id)
+        {
+            self.transcript = None;
+        }
+        if self
+            .listener
+            .as_ref()
+            .is_some_and(|tee| tee.stream_id == stream_id)
+        {
+            self.listener = None;
+        }
     }
 
     /// Note that the part the engine was writing has finished, and keep it for importing.
@@ -565,19 +629,25 @@ async fn reattach_tee(tee: &mut Tee, control: &dyn CallControl) -> Reattached {
     // answer or a bridge got there first and whether or not the engine took it.
     tee.waiting_for_audio = false;
     if tee.attached {
-        if let Err(error) = control.detach_tee().await {
+        if let Err(error) = control.detach_tee(tee.stream_id.to_owned()).await {
             tracing::warn!(
                 %error,
+                stream_id = tee.stream_id,
                 "the previous copy of the call's audio could not be stopped; attaching the next one over \
                  it would leave it silent, so this is worth knowing if the transcript is short"
             );
         }
         tee.attached = false;
     }
-    match control.attach_tee(tee.ws_uri.clone(), tee.shape).await {
+    match control
+        .attach_tee(tee.stream_id.to_owned(), tee.ws_uri.clone(), tee.shape)
+        .await
+    {
         Ok(()) => {
             tee.attached = true;
-            Reattached::Tee
+            Reattached::Tee {
+                stream_id: tee.stream_id,
+            }
         }
         Err(error) => Reattached::Lost {
             what: "the copy of the call's audio",
@@ -731,7 +801,7 @@ mod tests {
         );
         assert!(
             MediaIntents {
-                tee: Some(Tee::new("wss://transcribe.example.com/calls".to_owned())),
+                transcript: Some(Tee::new("wss://transcribe.example.com/calls".to_owned())),
                 ..MediaIntents::default()
             }
             .any()

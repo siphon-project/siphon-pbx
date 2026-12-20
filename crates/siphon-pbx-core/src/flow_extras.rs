@@ -86,13 +86,12 @@ impl FlowExtras {
                         .is_some_and(|candidate| has_pool(&candidate.block))
                 });
             let at_listener = self.listen.is_some()
-                && (issue.code == IssueCode::TwoCopiesOfOneCall
-                    || issue.node.as_ref().is_some_and(|node| {
-                        flow.nodes
-                            .iter()
-                            .find(|candidate| &candidate.id == node)
-                            .is_some_and(|candidate| matches!(candidate.block, Block::Listen(_)))
-                    }));
+                && issue.node.as_ref().is_some_and(|node| {
+                    flow.nodes
+                        .iter()
+                        .find(|candidate| &candidate.id == node)
+                        .is_some_and(|candidate| matches!(candidate.block, Block::Listen(_)))
+                });
             if at_pool {
                 messages.push(format!("pool: {}", issue.message));
             } else if at_listener {
@@ -526,7 +525,8 @@ mod tests {
     }
 
     #[test]
-    fn a_listener_beside_a_transcript_is_refused_naming_listen_and_the_transcript_alone_is_fine() {
+    fn a_listener_beside_a_transcript_is_accepted_and_a_bad_listener_beside_it_is_still_refused_naming_listen()
+     {
         let mut with_transcript = one_bot_flow();
         with_transcript.nodes.push(node(
             "transcribe",
@@ -549,8 +549,23 @@ mod tests {
             pool: None,
             listen: Some(listener()),
         };
-        extras.apply(&mut with_transcript).expect("applied");
-        let message = invalid(extras.check(&with_transcript, &directory()));
+        let mut accepted = with_transcript.clone();
+        extras.apply(&mut accepted).expect("applied");
+        extras
+            .check(&accepted, &directory())
+            .expect("a listener and a transcript are separate copies and share a path");
+        // The positive control: the same flow with a listener that is wrong in its own right is refused
+        // and named, so the acceptance above is the check letting the pair through and not the check
+        // having nothing to say.
+        let bad = FlowExtras {
+            pool: None,
+            listen: Some(Listen {
+                direction: ListenDirection::Caller,
+                ..listener()
+            }),
+        };
+        bad.apply(&mut with_transcript).expect("applied");
+        let message = invalid(bad.check(&with_transcript, &directory()));
         assert!(message.starts_with("listen: "), "{message}");
     }
 

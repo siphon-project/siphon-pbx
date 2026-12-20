@@ -1574,8 +1574,8 @@ fn default_listen_sample_rate() -> u32 {
 /// `failed` is the copy not starting: the organisation has no such bot, or the media engine would not
 /// start it. The call carries on either way.
 ///
-/// **One copy per call, for now.** The media engine holds one tee per call, so a call cannot be both
-/// listened to and transcribed: the validator refuses the two on one path.
+/// **Beside a transcript.** The copy is a tee of its own, so a call can be listened to and transcribed
+/// at once; the media engine holds up to four tees per call.
 ///
 /// **Paused under a voice bot.** A voice bot that holds the caller's leg takes it off the engine's
 /// pipeline, which the copy is taken from, so the copy stops while a bot has the leg and starts again

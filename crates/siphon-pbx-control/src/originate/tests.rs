@@ -975,10 +975,10 @@ impl CallControl for FakeControl {
     fn detach_bot(&self) -> VerbFuture<'_> {
         self.other("detach_bot")
     }
-    fn attach_tee(&self, _ws_uri: String, _shape: TeeShape) -> VerbFuture<'_> {
+    fn attach_tee(&self, _stream_id: String, _ws_uri: String, _shape: TeeShape) -> VerbFuture<'_> {
         self.other("attach_tee")
     }
-    fn detach_tee(&self) -> VerbFuture<'_> {
+    fn detach_tee(&self, _stream_id: String) -> VerbFuture<'_> {
         self.other("detach_tee")
     }
     fn attach_split(&self, _ws_uri: String, _sample_rate: u32) -> VerbFuture<'_> {

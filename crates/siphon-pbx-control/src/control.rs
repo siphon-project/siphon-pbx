@@ -634,16 +634,20 @@ pub trait CallControl: Send + Sync + 'static {
     /// gets its `start` frame and then silence. Nothing here relies on that path: the caller detaches
     /// first whenever it believes a tee is attached.
     ///
+    /// **`stream_id` names the copy**, so a call can carry a transcript's and a listener's together (up to four
+    /// tees, siphon-sip 1.25.1 and siphon-rtp 1.9.0): starting a name that is already running re-points only that
+    /// tee, and [`Self::detach_tee`] stops only the one it names. A fifth is refused (`ws-tee-limit`).
+    ///
     /// Refused while a bot holds the call's audio (`ws-takeover-call-is-held`), while a pcap capture or a
     /// DTMF block holds the relay forward-only, and on a call pinned to opaque relay for a fax
     /// (`fax-passthrough-needs-decoded-audio`).
-    fn attach_tee(&self, ws_uri: String, shape: TeeShape) -> VerbFuture<'_>;
-    /// Stop streaming the copy, leaving the call itself untouched.
+    fn attach_tee(&self, stream_id: String, ws_uri: String, shape: TeeShape) -> VerbFuture<'_>;
+    /// Stop streaming the copy named `stream_id`, leaving the call itself and any other copy untouched.
     ///
     /// Idempotent in the engine, but only issued on a call this side believes has a tee — for the same
     /// reason [`Self::detach_bot`] is: a verb whose no-op case a flow relies on is a verb whose failure
     /// nobody notices.
-    fn detach_tee(&self) -> VerbFuture<'_>;
+    fn detach_tee(&self, stream_id: String) -> VerbFuture<'_>;
     /// Hand both parties of this answered two-party call to the translator at `ws_uri`: `stream_start` with
     /// `mode: split`. The engine streams both legs to one duplex stereo socket (channel 0 the offerer,
     /// channel 1 the answerer) and **isolates the parties from each other**, so each hears only what the
