@@ -5807,7 +5807,11 @@ jq -e '.state.value.series["siphon_rtp_sessions"] | type == "number"' <<<"$media
 # packets: those are zero on every call that has no bot attached.
 jq -e '.no_packet_counters == true and .no_log_surface == true' <<<"$media_system" >/dev/null ||
   fail "the media engine's gaps are not reported: $media_system"
-jq -e '[.state.value.series | keys[] | select(test("packet|port"))] | length == 0' <<<"$media_system" >/dev/null ||
+# The per-call pcap capture series (siphon-rtp 1.9.0, `siphon_rtp_pcap_*`) count packets written to a
+# capture file, not media the engine relayed, and stay at zero on every call nobody captures: the same trap
+# as the tee frames, so they are not a packet counter either.
+jq -e '[.state.value.series | keys[] | select(test("packet|port")) | select(startswith("siphon_rtp_pcap_") | not)]
+  | length == 0' <<<"$media_system" >/dev/null ||
   fail "the media engine emitted something packet-shaped after all: $media_system"
 
 pbx_system="$(operator_call GET /operator/system/pbx)"
