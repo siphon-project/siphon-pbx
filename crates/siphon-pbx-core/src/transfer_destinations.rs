@@ -133,6 +133,11 @@ pub struct TransferDestination {
     /// is placed by the caller's own side, which the PBX cannot speak for, so it is ignored there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller_id: Option<TransferCallerId>,
+    /// For a queue destination: the key a caller presses while waiting to leave the queue and go back to the
+    /// bot that placed them there. One of `0`-`9`, `*` and `#`. Absent is no way out: the caller waits for an
+    /// agent or for the queue's own failover. Refused on any other kind of target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breakout_key: Option<char>,
 }
 
 /// An organisation's transfer settings, as written: the whole list, whether any number is allowed, and what a
@@ -393,6 +398,27 @@ fn check_caller_id(
     }
 }
 
+/// A queue destination's breakout key, when it has one: a key a phone has, on a queue and nothing else. A key on
+/// a destination that is not a queue has nothing to leave, so it is refused rather than kept and ignored.
+fn check_breakout_key(destination: &TransferDestination) -> Result<Option<char>> {
+    let Some(key) = destination.breakout_key else {
+        return Ok(None);
+    };
+    if !matches!(destination.target, TransferTarget::Queue(_)) {
+        return Err(Error::Invalid(format!(
+            "transfer destination {} sets a breakout_key, which only a queue destination has: a caller leaves a              queue by it",
+            destination.name
+        )));
+    }
+    if !key.is_ascii_digit() && key != '*' && key != '#' {
+        return Err(Error::Invalid(format!(
+            "transfer destination {}'s breakout_key {key:?} is not a key a phone has: use one of 0-9, * and #",
+            destination.name
+        )));
+    }
+    Ok(Some(key))
+}
+
 /// `settings`' destinations as they are kept, or why they are refused: each name well formed and unique, each
 /// description one line, each mode list a set, every target one of `targets`' or a dialable number, and every
 /// caller ID one a number destination may present.
@@ -437,12 +463,14 @@ pub fn check(settings: &TransferSettings, targets: &Targets) -> Result<Vec<Trans
             )));
         }
         let caller_id = check_caller_id(destination, targets)?;
+        let breakout_key = check_breakout_key(destination)?;
         checked.push(TransferDestination {
             name: destination.name.clone(),
             description,
             target: destination.target.clone(),
             modes,
             caller_id,
+            breakout_key,
         });
     }
     Ok(checked)
@@ -461,7 +489,7 @@ pub fn target_names(target: &TransferTarget, reference: &Reference<'_>) -> bool 
     }
 }
 
-const COLUMNS: &str = "name, description, target::text, modes, caller_id::text";
+const COLUMNS: &str = "name, description, target::text, modes, caller_id::text, breakout_key";
 
 fn from_row(row: &tokio_postgres::Row) -> Result<TransferDestination> {
     let modes: Vec<String> = row.get(3);
@@ -477,7 +505,23 @@ fn from_row(row: &tokio_postgres::Row) -> Result<TransferDestination> {
             .get::<_, Option<String>>(4)
             .map(|stored| parse_stored("transfer destination caller id", &stored))
             .transpose()?,
+        breakout_key: row
+            .get::<_, Option<String>>(5)
+            .map(|stored| parse_breakout_key(&stored))
+            .transpose()?,
     })
+}
+
+/// A stored breakout key: exactly one character, as the write keeps it.
+fn parse_breakout_key(stored: &str) -> Result<char> {
+    let mut characters = stored.chars();
+    match (characters.next(), characters.next()) {
+        (Some(key), None) => Ok(key),
+        _ => Err(Error::Corrupt {
+            what: "transfer destination breakout key",
+            reason: format!("{stored:?} is not one character"),
+        }),
+    }
 }
 
 /// The organisation's destinations, in the order they were listed.
@@ -652,7 +696,7 @@ fn summary(
             .iter()
             .map(|destination| {
                 format!(
-                    "{} ({}{})",
+                    "{} ({}{}{})",
                     destination.name,
                     destination
                         .modes
@@ -665,6 +709,11 @@ fn summary(
                         Some(TransferCallerId::Caller {}) => "; caller id caller",
                         Some(TransferCallerId::Number { .. }) => "; caller id number",
                         Some(TransferCallerId::Withheld {}) => "; caller id withheld",
+                    },
+                    if destination.breakout_key.is_some() {
+                        "; breakout key"
+                    } else {
+                        ""
                     }
                 )
             })
@@ -773,12 +822,13 @@ pub async fn replace(
             .as_ref()
             .map(|caller_id| to_stored("transfer destination caller id", caller_id))
             .transpose()?;
+        let breakout_key = destination.breakout_key.map(|key| key.to_string());
         let modes: Vec<&str> = destination.modes.iter().map(|mode| mode.as_str()).collect();
         transaction
             .execute(
                 "INSERT INTO transfer_destinations
-                     (tenant_id, name, description, target, modes, position, caller_id)
-                 VALUES ($1::text::uuid, $2, $3, $4::text::jsonb, $5, $6, $7::text::jsonb)",
+                     (tenant_id, name, description, target, modes, position, caller_id, breakout_key)
+                 VALUES ($1::text::uuid, $2, $3, $4::text::jsonb, $5, $6, $7::text::jsonb, $8)",
                 &[
                     &tenant.as_str(),
                     &destination.name.as_str(),
@@ -787,6 +837,7 @@ pub async fn replace(
                     &modes,
                     &position,
                     &caller_id,
+                    &breakout_key,
                 ],
             )
             .await?;
@@ -963,6 +1014,7 @@ mod tests {
             target,
             modes: vec![TransferMode::Cold],
             caller_id: None,
+            breakout_key: None,
         }
     }
 
@@ -1038,6 +1090,57 @@ mod tests {
         )
         .expect("taken");
         assert_eq!(taken.len(), 4);
+    }
+
+    #[test]
+    fn a_queue_destination_keeps_each_key_a_phone_has_as_its_breakout_key() {
+        let queue = || TransferTarget::Queue("11111111-1111-4111-8111-111111111111".into());
+        for key in "0123456789*#".chars() {
+            let mut one = destination("line", queue());
+            one.breakout_key = Some(key);
+            let kept = check(&settings(vec![one]), &targets()).expect("a key a phone has");
+            assert_eq!(kept[0].breakout_key, Some(key));
+        }
+        // The control: no key stays no key.
+        let kept = check(&settings(vec![destination("line", queue())]), &targets()).expect("kept");
+        assert_eq!(kept[0].breakout_key, None);
+    }
+
+    #[test]
+    fn a_breakout_key_that_is_not_a_phone_key_is_refused_beside_a_good_one() {
+        let queue = || TransferTarget::Queue("11111111-1111-4111-8111-111111111111".into());
+        for key in ['a', 'A', ' ', '-', '+', '\u{0661}'] {
+            let mut one = destination("line", queue());
+            one.breakout_key = Some(key);
+            let refused = check(&settings(vec![one]), &targets());
+            assert!(matches!(refused, Err(Error::Invalid(_))), "{key:?}");
+        }
+        let mut good = destination("line", queue());
+        good.breakout_key = Some('9');
+        assert!(check(&settings(vec![good]), &targets()).is_ok());
+    }
+
+    #[test]
+    fn a_breakout_key_is_refused_on_a_target_that_is_not_a_queue() {
+        let mut number = destination("sales", TransferTarget::Number("+15550100".to_owned()));
+        number.breakout_key = Some('9');
+        let mut extension = destination("desk", TransferTarget::Extension("201".into()));
+        extension.breakout_key = Some('9');
+        for refused_one in [number, extension] {
+            let name = refused_one.name.clone();
+            let refused = check(&settings(vec![refused_one]), &targets());
+            assert!(matches!(refused, Err(Error::Invalid(_))), "{name}");
+        }
+        // The control: the same destinations without a key are taken.
+        let number = destination("sales", TransferTarget::Number("+15550100".to_owned()));
+        assert!(check(&settings(vec![number]), &targets()).is_ok());
+    }
+
+    #[test]
+    fn a_stored_breakout_key_is_one_character() {
+        assert_eq!(parse_breakout_key("#").expect("one key"), '#');
+        assert!(parse_breakout_key("").is_err());
+        assert!(parse_breakout_key("12").is_err());
     }
 
     #[test]

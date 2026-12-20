@@ -1957,7 +1957,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
             125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141,
             142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158,
-            159, 160, 161, 162,
+            159, 160, 161, 162, 163,
         ]
     );
     drop(connection);
@@ -4027,7 +4027,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123,
                 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
                 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
-                156, 157, 158, 159, 160, 161, 162,
+                156, 157, 158, 159, 160, 161, 162, 163,
             ]
         );
     }
@@ -4532,6 +4532,17 @@ async fn publish_claiming(
         )
         .await
         .expect("the destination column the directory reads");
+    // And its breakout key (migration 0163), which every read of a destination selects too.
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "ALTER TABLE transfer_destinations ADD COLUMN IF NOT EXISTS breakout_key text",
+            &[],
+        )
+        .await
+        .expect("the destination breakout column the directory reads");
     // And which credential registered a binding (migration 0161), which every read of the registrations selects.
     database
         .get()
@@ -35986,6 +35997,17 @@ async fn try_claiming(
         )
         .await
         .expect("the destination column the directory reads");
+    // And its breakout key (migration 0163), which every read of a destination selects too.
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "ALTER TABLE transfer_destinations ADD COLUMN IF NOT EXISTS breakout_key text",
+            &[],
+        )
+        .await
+        .expect("the destination breakout column the directory reads");
     // And which credential registered a binding (migration 0161), which every read of the registrations selects.
     database
         .get()
@@ -42183,6 +42205,7 @@ async fn a_transfer_destinations_caller_id_is_kept_and_a_number_given_up_is_no_l
             target: TransferTarget::Number("+15550199".to_owned()),
             modes: vec![TransferMode::Cold, TransferMode::Warm],
             caller_id,
+            breakout_key: None,
         }],
         allow_any_number: false,
         hold_prompt: None,
@@ -42231,6 +42254,108 @@ async fn a_transfer_destinations_caller_id_is_kept_and_a_number_given_up_is_no_l
         .expect("read for a transfer");
     assert_eq!(used.destinations.len(), 1);
     assert_eq!(used.destinations[0].caller_id, None);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_queue_destinations_breakout_key_is_kept_and_read_back_for_a_transfer() {
+    use siphon_pbx_core::transfer_destinations::{
+        self, TransferDestination, TransferMode, TransferSettings, TransferTarget,
+    };
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let by = Actor::Operator(&operator);
+    let queue = queues::create(
+        database,
+        by,
+        &tenant,
+        &QueueSettings {
+            name: "Support".to_owned(),
+            strategy: QueueStrategy::LeastRecent,
+            max_wait_secs: 180,
+            join_when_empty: true,
+            leave_when_empty: false,
+            hold_music: None,
+            announcements: None,
+            agent_ring_secs: 20,
+            agent_retry_secs: 5,
+            wrap_up_secs: 15,
+            members: Vec::new(),
+        },
+    )
+    .await
+    .expect("a queue");
+    let settings = |target: TransferTarget, breakout_key: Option<char>| TransferSettings {
+        destinations: vec![TransferDestination {
+            name: "support".into(),
+            description: "Technical help".to_owned(),
+            target,
+            modes: vec![TransferMode::Cold],
+            caller_id: None,
+            breakout_key,
+        }],
+        allow_any_number: false,
+        hold_prompt: None,
+        silent_hold: false,
+    };
+    // A key on a destination that is not a queue is refused and nothing is written.
+    let refused = transfer_destinations::replace(
+        database,
+        by,
+        &tenant,
+        &settings(TransferTarget::Number("+15550199".to_owned()), Some('9')),
+    )
+    .await;
+    assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
+    // So is a key no phone has, on a queue.
+    let refused = transfer_destinations::replace(
+        database,
+        by,
+        &tenant,
+        &settings(TransferTarget::Queue(queue.id.clone()), Some('x')),
+    )
+    .await;
+    assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
+    assert!(
+        transfer_destinations::get(database, &tenant)
+            .await
+            .expect("settings")
+            .destinations
+            .is_empty()
+    );
+    // The control: every allowed key on the queue is kept and read back, by the editor and by a transfer.
+    for key in ['0', '9', '*', '#'] {
+        transfer_destinations::replace(
+            database,
+            by,
+            &tenant,
+            &settings(TransferTarget::Queue(queue.id.clone()), Some(key)),
+        )
+        .await
+        .expect("written");
+        let stored = transfer_destinations::get(database, &tenant)
+            .await
+            .expect("settings");
+        assert_eq!(stored.destinations[0].breakout_key, Some(key));
+        let used = transfer_destinations::for_a_transfer(database, &tenant)
+            .await
+            .expect("read for a transfer");
+        assert_eq!(used.destinations[0].breakout_key, Some(key));
+    }
+    // And none is none.
+    transfer_destinations::replace(
+        database,
+        by,
+        &tenant,
+        &settings(TransferTarget::Queue(queue.id.clone()), None),
+    )
+    .await
+    .expect("written");
+    let used = transfer_destinations::for_a_transfer(database, &tenant)
+        .await
+        .expect("read for a transfer");
+    assert_eq!(used.destinations[0].breakout_key, None);
     test.finish().await.expect("cleanup");
 }
 
@@ -44395,7 +44520,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
             105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
             122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138,
             139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
-            156, 157, 158, 159, 160, 161, 162,
+            156, 157, 158, 159, 160, 161, 162, 163,
         ]
     );
     drop(connection);
@@ -44799,7 +44924,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
             106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
             123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
             140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
-            157, 158, 159, 160, 161, 162
+            157, 158, 159, 160, 161, 162, 163
         ]
     );
     assert_eq!(report.schema_version, latest_version());
@@ -53406,6 +53531,15 @@ async fn the_device_credentials_migration_is_expanding() {
         .find(|migration| migration.version == 161)
         .expect("migration 161");
     assert_eq!(migration.compatible_from, 160, "0161 is expanding");
+}
+
+#[tokio::test]
+async fn the_transfer_destination_breakout_key_migration_is_expanding() {
+    let migration = MIGRATIONS
+        .iter()
+        .find(|migration| migration.version == 163)
+        .expect("migration 163");
+    assert_eq!(migration.compatible_from, 162, "0163 is expanding");
 }
 
 #[tokio::test]

@@ -3256,6 +3256,9 @@ export interface TransferDestination {
   /** What the party rung sees as the caller, for a number reached cold or warm. Absent: whatever the
    *  organisation's outbound flow presents. */
   caller_id?: TransferCallerId;
+  /** For a queue: the key a caller presses while waiting to leave the queue and go back to the bot that sent them
+   *  there. One of 0-9, * and #. Absent: no way out but an agent or the queue's own failover. */
+  breakout_key?: string;
 }
 
 /** The caller ID a transfer to a number presents: the original caller's number (a caller who withheld theirs stays

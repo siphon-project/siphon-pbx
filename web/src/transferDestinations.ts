@@ -78,12 +78,44 @@ export function callerIdApplies(destination: Pick<TransferDestination, "target" 
   return "number" in destination.target && destination.modes.some((mode) => mode === "cold" || mode === "warm");
 }
 
+/** Every key a caller may press to leave a queue, in the order the select offers them. */
+export const BREAKOUT_KEYS = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "#"] as const;
+
+/** Whether a destination can have a breakout key at all: only a queue, which is the one place a caller waits. */
+export function breakoutKeyApplies(destination: Pick<TransferDestination, "target">): boolean {
+  return "queue" in destination.target;
+}
+
+/** `destination` with `key` as its breakout key, or none for an empty key. */
+export function withBreakoutKey(destination: TransferDestination, key: string): TransferDestination {
+  if (key === "") {
+    const { breakout_key: _dropped, ...rest } = destination;
+    return rest;
+  }
+  return { ...destination, breakout_key: key };
+}
+
+/** A destination's breakout key, in words. */
+export function describeBreakoutKey(key: string | undefined): string {
+  return key === undefined
+    ? "No key: the caller waits for an agent or the queue's own failover"
+    : `Pressing ${key} takes the caller back to the bot`;
+}
+
 /** The destination as the card keeps it after a change: a caller ID it can no longer present (the target became
- *  an extension, or the cold and warm modes were turned off) is dropped, because the server refuses one. */
+ *  an extension, or the cold and warm modes were turned off) and a breakout key it can no longer have (the target
+ *  is no longer a queue) are dropped, because the server refuses them. */
 export function settled(destination: TransferDestination): TransferDestination {
-  if (destination.caller_id === undefined || callerIdApplies(destination)) return destination;
-  const { caller_id: _dropped, ...rest } = destination;
-  return rest;
+  let kept = destination;
+  if (kept.caller_id !== undefined && !callerIdApplies(kept)) {
+    const { caller_id: _dropped, ...rest } = kept;
+    kept = rest;
+  }
+  if (kept.breakout_key !== undefined && !breakoutKeyApplies(kept)) {
+    const { breakout_key: _dropped, ...rest } = kept;
+    kept = rest;
+  }
+  return kept;
 }
 
 /** `destination` presenting `kind`: `flow` removes the setting, `number` starts empty for the organisation's own

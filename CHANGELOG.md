@@ -8,6 +8,12 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A caller a voice bot queued can press a key to go back to it.** A transfer destination that targets a queue may set
+  `breakout_key` (`0`-`9`, `*` or `#`; migration 0163; refused 422 on any other target or key, and a field on the
+  Transfer destinations page). Pressed while the caller waits, it takes them out of the queue and hands them back
+  to the same bot session on a new socket whose `start` frame carries `"metadata": {"resumed": "breakout"}`
+  (siphon-sip 1.25.1); a first attach and a warm hand-back send no metadata. `GET .../transfer` reads `breakout`.
+  The telephony e2e proves it on the wire.
 - **A call can be listened to and transcribed at once.** A Listen step and a Transcribe step may now be on one path: each copy is its own tee under its own `stream_id` (siphon-sip 1.25.1, siphon-rtp 1.9.0), both are re-attached after a bridge, and the Listen copy still pauses under a voice bot without touching the transcript.
 - **The operator's default-flow, default-outbound-flow and default-placed-flow routes take an optional `pool` and `listen`.** `pool` is the editor's bot pool in place of the one bot the voice blocks name, and `listen` is its Listen step put first in the flow (both ports leading on); each is checked by the flow validator and refused as 422 naming the field. Setting `listen` is the organisation's consent to the call's audio leaving the machine for its listener.
 - **A queue can offer its calls by percentage.** The strategy `weighted` ("By percentage" in the queue form) gives

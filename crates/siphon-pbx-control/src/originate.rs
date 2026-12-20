@@ -1146,6 +1146,7 @@ impl Run<'_> {
                     bot: owner.bot.as_str().to_owned(),
                     media: reached.media,
                     audio: reached.audio,
+                    resumed: None,
                 }),
                 from: leg.from.clone(),
                 from_display: None,

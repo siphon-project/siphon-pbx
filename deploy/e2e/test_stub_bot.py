@@ -70,7 +70,8 @@ class TransferAnswers(unittest.TestCase):
 class _Engine:
     """The engine's half of one bot connection: the upgrade, a `start` frame, then close when told."""
 
-    def __init__(self, token: str) -> None:
+    def __init__(self, token: str, metadata: dict | None = None) -> None:
+        self.metadata = metadata
         self.ours, self.theirs = socket.socketpair()
         self.ours.sendall(
             f"GET /stream?call=c1&session={token} HTTP/1.1\r\nHost: bot\r\n"
@@ -88,7 +89,10 @@ class _Engine:
             if not chunk:
                 return
             answer += chunk
-        start = json.dumps({"type": "start", "data": {"media": {"sampleRate": 8000, "ptime": 20}}})
+        data: dict = {"media": {"sampleRate": 8000, "ptime": 20}}
+        if self.metadata is not None:
+            data["metadata"] = self.metadata
+        start = json.dumps({"type": "start", "data": data})
         self.ours.sendall(self._masked(0x1, start.encode("utf-8")))
 
     @staticmethod
@@ -181,8 +185,8 @@ class ConsultVerdict(unittest.TestCase):
             fail=False, finish=True, report="sales", originate="", originate_hold_secs=0.2,
         )
 
-    def _serve(self, token: str, consult: str) -> dict:
-        engine = _Engine(token)
+    def _serve(self, token: str, consult: str, metadata: dict | None = None) -> dict:
+        engine = _Engine(token, metadata)
         closer = threading.Timer(0.6, engine.close)
         closer.start()
         try:
@@ -206,6 +210,14 @@ class ConsultVerdict(unittest.TestCase):
         seen = self._serve("consult-3", "silent")
         self.assertIsNone(seen["report"])
         self.assertEqual(_ConsultPbx.reports, [])
+
+    def test_a_hand_backs_start_frame_metadata_is_recorded_and_a_first_attach_has_none(self) -> None:
+        first = self._serve("breakout-1", "silent")
+        self.assertNotIn("metadata", first["start"])
+        # The caller left a queue by its breakout key and is back on the same session: the `start` frame says why.
+        again = self._serve("breakout-1", "silent", {"resumed": "breakout"})
+        self.assertTrue(again["reattached"])
+        self.assertEqual(again["start"]["metadata"], {"resumed": "breakout"})
 
     def test_a_second_connection_on_a_session_is_the_caller_given_back(self) -> None:
         first = self._serve("consult-4", "silent")

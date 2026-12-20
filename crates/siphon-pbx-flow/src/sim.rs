@@ -1210,7 +1210,7 @@ impl<'scenario> World<'scenario> {
                 Command::HangUpConsult => self.consult += 1,
                 // The same bot on the same session: whatever it does next is what the scenario says it does
                 // after a transfer that did not happen, scheduled by the verdict that follows.
-                Command::ReattachVoiceBot => {}
+                Command::ReattachVoiceBot { .. } => {}
                 // Nothing in the simulated world holds the caller's audio, so there is nothing to take
                 // back. It is in the command log all the same, which is where a test reads it: a
                 // hand-back the flow should have asked for and did not is invisible on a live call until

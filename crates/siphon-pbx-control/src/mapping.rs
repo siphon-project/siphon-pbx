@@ -107,8 +107,11 @@ pub enum Action {
     ConnectConsult,
     /// Hang the consult's leg up and close its session.
     HangUpConsult,
-    /// Give the caller back to its bot, on the session it already has.
-    ReattachVoiceBot,
+    /// Give the caller back to its bot, on the session it already has. `resumed` is why, for the bot's `start`
+    /// frame.
+    ReattachVoiceBot {
+        resumed: Option<siphon_pbx_flow::executor::Resumed>,
+    },
     /// Answer the voice bot's transfer request. Touches no leg: the bot is holding a request open for it.
     AnswerTransfer {
         verdict: siphon_pbx_flow::executor::TransferVerdict,
@@ -404,7 +407,7 @@ pub fn translate(command: &Command) -> Action {
         },
         Command::ConnectConsult => Action::ConnectConsult,
         Command::HangUpConsult => Action::HangUpConsult,
-        Command::ReattachVoiceBot => Action::ReattachVoiceBot,
+        Command::ReattachVoiceBot { resumed } => Action::ReattachVoiceBot { resumed: *resumed },
         Command::AnswerTransfer { verdict, reason } => Action::AnswerTransfer {
             verdict: *verdict,
             reason: reason.clone(),

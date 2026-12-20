@@ -189,6 +189,7 @@ mod tests {
             target,
             modes: vec![TransferMode::Cold],
             caller_id: None,
+            breakout_key: None,
         }
     }
 

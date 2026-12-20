@@ -1414,6 +1414,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 161,
         sql: include_str!("../migrations/0162_bot_pools.sql"),
     },
+    Migration {
+        version: 163,
+        name: "transfer destination breakout key",
+        // **Expanding.** A nullable column the release before it never reads; a destination without a key is
+        // what that release writes, and it places no queue transfer by a key.
+        compatible_from: 162,
+        sql: include_str!("../migrations/0163_transfer_destination_breakout_key.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

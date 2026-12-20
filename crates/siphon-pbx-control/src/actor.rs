@@ -6431,7 +6431,7 @@ impl Calling<'_> {
                 self.end_the_consult(services).await;
                 Step::Next
             }
-            Action::ReattachVoiceBot => match self.reattach_the_bot().await {
+            Action::ReattachVoiceBot { resumed } => match self.reattach_the_bot(resumed).await {
                 Ok(()) => Step::Next,
                 Err(reason) => self.bot_unavailable(&reason, executor, services, directory),
             },
@@ -7082,6 +7082,7 @@ impl Calling<'_> {
             bot: bot.as_str().to_owned(),
             media: reached.media,
             audio: reached.audio,
+            resumed: None,
         };
         // A listener's copy stands down before the bot is given the leg: the engine refuses a takeover on a
         // teed call, and a tee on a taken-over one. Not the call's failure: the copy is a record, and the bot
@@ -8661,6 +8662,7 @@ impl Calling<'_> {
                 bot: bot.as_str().to_owned(),
                 media: reached.media,
                 audio: reached.audio,
+                resumed: None,
             }),
             from,
             from_display,
@@ -9004,7 +9006,10 @@ impl Calling<'_> {
     /// Give the caller back to its bot after a warm transfer that did not go through, on the session it
     /// already has: the same address the engine dialled it at, so the bot that asked hears its verdict and
     /// carries on with the same caller.
-    async fn reattach_the_bot(&mut self) -> Result<(), String> {
+    async fn reattach_the_bot(
+        &mut self,
+        resumed: Option<siphon_pbx_flow::executor::Resumed>,
+    ) -> Result<(), String> {
         let Some(voice) = self.voice.as_ref() else {
             return Err("the call has no voice session to give the caller back to".to_owned());
         };
@@ -9016,6 +9021,7 @@ impl Calling<'_> {
             bot: voice.bot.as_str().to_owned(),
             media: voice.media,
             audio: voice.audio,
+            resumed,
         };
         let ws_uri = voice.ws_uri.clone();
         self.media
@@ -9210,7 +9216,7 @@ impl Calling<'_> {
             // A queue that cannot take the caller is refused here, while the bot still holds them: what comes
             // after takes the caller off the bot. Read at this moment, not from the directory the call started
             // with. A race after this (the last agent leaves) is the queue's own failover.
-            (crate::bot_transfer::Authorised::Queue(queue), _) => {
+            (crate::bot_transfer::Authorised::Queue(queue, breakout_key), _) => {
                 // **A bot that is one of this queue's agents may not send the caller back into it**: the queue
                 // would offer them to a bot again, which could transfer them again, for ever. Another queue,
                 // or this one from a bot that is not its agent, is as ever.
@@ -9227,7 +9233,7 @@ impl Calling<'_> {
                     Ok(Some(true)) => (
                         TransferLeg::Queue {
                             queue,
-                            breakout_key: None,
+                            breakout_key,
                         },
                         0,
                         None,
@@ -9775,12 +9781,8 @@ impl Calling<'_> {
             TransferVerdict::Busy => (TransferState::Busy, None),
             TransferVerdict::Refused => (TransferState::Refused, None),
             TransferVerdict::Failed => (TransferState::Failed, None),
-            // The caller left a queue by its breakout key and is back with the bot. Nothing offers the key yet
-            // (a destination has none), so this is never reached; when it is, it has its own state.
-            TransferVerdict::Breakout => (
-                TransferState::Failed,
-                Some("the caller left the queue and is back with the bot"),
-            ),
+            // The caller left a queue by its destination's breakout key and is back with the bot.
+            TransferVerdict::Breakout => (TransferState::Breakout, None),
         };
         let Some(latest) = self.latest_transfer.as_mut() else {
             tracing::warn!(
@@ -10886,7 +10888,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::PlaceConsult { .. } => "place_consult",
         Command::ConnectConsult => "connect_consult",
         Command::HangUpConsult => "hang_up_consult",
-        Command::ReattachVoiceBot => "reattach_voice_bot",
+        Command::ReattachVoiceBot { .. } => "reattach_voice_bot",
         Command::AnswerTransfer { .. } => "answer_transfer",
     }
 }
@@ -11033,7 +11035,7 @@ fn command_arguments(command: &Command) -> String {
         | Command::ReleasePreparedVoiceBot
         | Command::ConnectConsult
         | Command::HangUpConsult
-        | Command::ReattachVoiceBot
+        | Command::ReattachVoiceBot { .. }
         | Command::LeaveQueue => String::new(),
     }
 }
@@ -24911,6 +24913,7 @@ pub(crate) mod tests {
                 target: TransferTarget::Number("+15550199".to_owned()),
                 modes: vec![TransferMode::Cold, TransferMode::Warm, TransferMode::Refer],
                 caller_id: None,
+                breakout_key: None,
             });
         }
         settings
@@ -30499,6 +30502,7 @@ pub(crate) mod tests {
                     target: TransferTarget::Extension(ExtensionId::from("201")),
                     modes: vec![TransferMode::Cold, TransferMode::Refer],
                     caller_id: None,
+                    breakout_key: None,
                 },
                 TransferDestination {
                     name: "sales".into(),
@@ -30506,6 +30510,7 @@ pub(crate) mod tests {
                     target: TransferTarget::Number("+15550199".to_owned()),
                     modes: vec![TransferMode::Cold],
                     caller_id: None,
+                    breakout_key: None,
                 },
                 TransferDestination {
                     name: "manager".into(),
@@ -30513,6 +30518,7 @@ pub(crate) mod tests {
                     target: TransferTarget::Extension(ExtensionId::from("204")),
                     modes: vec![TransferMode::Warm],
                     caller_id: None,
+                    breakout_key: None,
                 },
             ],
             any_number,
@@ -30852,6 +30858,13 @@ pub(crate) mod tests {
 
     /// The organisation's destinations with `line`, a queue reached cold, beside the usual ones.
     fn destinations_with_a_queue() -> Option<siphon_pbx_core::transfer_destinations::ForATransfer> {
+        destinations_with_a_queue_keyed(None)
+    }
+
+    /// The same, where `line` lets a caller leave the queue by `breakout_key`.
+    fn destinations_with_a_queue_keyed(
+        breakout_key: Option<char>,
+    ) -> Option<siphon_pbx_core::transfer_destinations::ForATransfer> {
         let mut settings = destinations(false)?;
         settings.destinations.push(TransferDestination {
             name: "line".into(),
@@ -30859,6 +30872,7 @@ pub(crate) mod tests {
             target: TransferTarget::Queue(siphon_pbx_flow::ids::QueueId::from(QUEUE)),
             modes: vec![TransferMode::Cold],
             caller_id: None,
+            breakout_key,
         });
         Some(settings)
     }
@@ -31280,6 +31294,136 @@ pub(crate) mod tests {
                 "drawn: {drawn}"
             );
             assert_eq!(finished.live_voice_sessions, 0, "drawn: {drawn}");
+        }
+    }
+
+    /// Every attach of the caller to a bot the call made, as the bot's leg and the address it was given.
+    fn bot_attaches(finished: &Finished) -> Vec<(BotLeg, String)> {
+        finished
+            .verbs
+            .iter()
+            .filter_map(|verb| match verb {
+                Verb::AttachBot(_, leg, uri) => Some((leg.clone(), uri.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// **The breakout key hands a queued caller back to the same bot session, and says why.** The caller is
+    /// queued by the bot, the agents' phones ring, and the destination's key is pressed: the offer is withdrawn
+    /// because the caller left, the caller is attached to the bot again on the address it already had with
+    /// `resumed: breakout` for the `start` frame, the transfer reads and is recorded `breakout`, and the store
+    /// drains.
+    #[tokio::test(start_paused = true)]
+    async fn the_breakout_key_hands_a_queued_caller_back_to_the_same_bot_session_and_says_why() {
+        let (mut after_bot, answer) = bot_transferring(named("line"), TransferMode::Cold);
+        let (read, state) = transfer_read();
+        after_bot.push(CallInput::VoiceReported {
+            report: VoiceReport::Finished,
+        });
+        let finished = run_call(
+            Lookup::Live(queue_transfer_flow(true)),
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                after_bot,
+                transfer_settings: destinations_with_a_queue_keyed(Some('9')),
+                branches: vec![branch_created("queue-offer", "sip:201@office.test")],
+                while_the_phones_ring: vec![CallInput::Digit { key: '9' }],
+                after_cancel: vec![vec![read]],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            settled(answer.await.expect("answered")),
+            TransferVerdict::Queued
+        );
+        assert_eq!(
+            finished.cancelled_dials(),
+            vec![QUEUE_CALLER_LEFT],
+            "{:?}",
+            finished.verbs
+        );
+        let attaches = bot_attaches(&finished);
+        let [(leg, address)] = attaches.as_slice() else {
+            panic!(
+                "the caller is given back to the bot once: {:?}",
+                finished.verbs
+            );
+        };
+        assert_eq!(
+            leg.resumed,
+            Some(siphon_pbx_flow::executor::Resumed::Breakout)
+        );
+        // The same session: the address is the one the bot was first dialled at.
+        assert_eq!(
+            finished.bot_addresses.clone(),
+            vec![address.clone(), address.clone()],
+            "{:?}",
+            finished.verbs
+        );
+        assert_eq!(
+            read_as(state.await.expect("answered")),
+            (TransferState::Breakout, "cold", "line".to_owned())
+        );
+        assert_eq!(
+            transfers_recorded(&finished),
+            vec![(
+                "line".to_owned(),
+                "cold".to_owned(),
+                TransferVerdict::Breakout
+            )]
+        );
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    /// **A key that is not the destination's does nothing, and a destination with no key has none.** Both leave
+    /// the caller waiting (here until the wait runs out), never attached to the bot again. The control is the
+    /// right key in the test above.
+    #[tokio::test(start_paused = true)]
+    async fn a_digit_that_is_not_the_destinations_breakout_key_leaves_the_caller_queued() {
+        for (key, pressed) in [(Some('9'), '5'), (None, '9')] {
+            let (after_bot, answer) = bot_transferring(named("line"), TransferMode::Cold);
+            let finished = run_call(
+                Lookup::Live(queue_transfer_flow(true)),
+                handover(Some(NUMBER)),
+                Plan {
+                    voice_bots: vec![(BOT_ID, BOT)],
+                    after_bot,
+                    transfer_settings: destinations_with_a_queue_keyed(key),
+                    branches: vec![branch_created("queue-offer", "sip:201@office.test")],
+                    while_the_phones_ring: vec![CallInput::Digit { key: pressed }],
+                    ..Plan::default()
+                },
+                FakeHistory::default(),
+            )
+            .await;
+            assert_eq!(
+                settled(answer.await.expect("answered")),
+                TransferVerdict::Queued
+            );
+            assert!(
+                bot_attaches(&finished).is_empty(),
+                "key {key:?}, pressed {pressed}: {:?}",
+                finished.verbs
+            );
+            assert_eq!(
+                finished.cancelled_dials(),
+                vec![QUEUE_OFFER_WITHDRAWN],
+                "the wait ran out rather than the caller leaving: {:?}",
+                finished.verbs
+            );
+            assert_eq!(
+                transfers_recorded(&finished),
+                vec![(
+                    "line".to_owned(),
+                    "cold".to_owned(),
+                    TransferVerdict::Failover
+                )]
+            );
+            assert_eq!(finished.live_voice_sessions, 0);
         }
     }
 
@@ -32043,6 +32187,7 @@ pub(crate) mod tests {
                     target: TransferTarget::Number("+15550177".to_owned()),
                     modes,
                     caller_id: None,
+                    breakout_key: None,
                 }],
                 any_number: false,
                 hold: siphon_pbx_flow::hold::HoldAudio::Silence,
@@ -32201,6 +32346,7 @@ pub(crate) mod tests {
                 target: TransferTarget::Number("+15550199".to_owned()),
                 modes: vec![TransferMode::Cold, TransferMode::Warm, TransferMode::Refer],
                 caller_id,
+                breakout_key: None,
             }],
             any_number: false,
             hold: siphon_pbx_flow::hold::HoldAudio::Silence,
@@ -33006,6 +33152,8 @@ pub(crate) mod tests {
             })
             .expect("the caller is given back to the bot");
         assert_eq!(given_back.audio, changed);
+        // A warm hand-back carries no reason: the bot's `start` frame is as a first attach's.
+        assert_eq!(given_back.resumed, None);
     }
 
     #[tokio::test(start_paused = true)]
@@ -33054,6 +33202,7 @@ pub(crate) mod tests {
                         bot: BOT_ID.to_owned(),
                         media: BotMedia::EngineTurns,
                         audio: AudioSettings::default(),
+                        resumed: None,
                     },
                     finished.bot_addresses[0].clone()
                 ),

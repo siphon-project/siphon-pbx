@@ -421,10 +421,13 @@ impl CallControl for LiveCall {
 
     fn attach_bot(&self, caller: CallerOrigin, bot: BotLeg, ws_uri: String) -> VerbFuture<'_> {
         Box::pin(async move {
-            let arguments = with_media_flags(
-                bot_bridge_arguments(caller, bot.media, &ws_uri),
-                "stream_start",
-                &bot,
+            let arguments = with_resumed(
+                with_media_flags(
+                    bot_bridge_arguments(caller, bot.media, &ws_uri),
+                    "stream_start",
+                    &bot,
+                ),
+                bot.resumed,
             );
             tracing::info!(
                 profile = bot_profile(caller, bot.media),
@@ -1485,6 +1488,29 @@ fn bot_bridge_arguments(caller: CallerOrigin, media: BotMedia, ws_uri: &str) -> 
         "mode": "bridge",
         "profile": bot_profile(caller, media),
     })
+}
+
+/// A takeover's `stream_start` arguments with the per-attach `metadata` the bot reads in the `start` frame its
+/// socket opens with (siphon-control-client's `StreamOptions::metadata`): `{"resumed": "breakout"}` when the
+/// caller is handed back after leaving a queue by its breakout key.
+///
+/// **A hand-over that resumes nothing gets the arguments back untouched**, with no `metadata` key, so a first
+/// attach and a warm transfer's hand-back send the frame they always did. siphon-sip refuses `metadata` on a
+/// tee or a split, which is why it rides only on the bridge this builds for a bot.
+fn with_resumed(
+    mut arguments: serde_json::Value,
+    resumed: Option<siphon_pbx_flow::executor::Resumed>,
+) -> serde_json::Value {
+    let Some(resumed) = resumed else {
+        return arguments;
+    };
+    if let Some(object) = arguments.as_object_mut() {
+        object.insert(
+            "metadata".to_owned(),
+            serde_json::json!({ "resumed": resumed.as_str() }),
+        );
+    }
+    arguments
 }
 
 /// A bot hand-over's arguments with siphon-sip's per-call `media_flags` beside the `profile`: exactly the
@@ -3362,6 +3388,7 @@ mod tests {
             bot: "bot-under-test".to_owned(),
             media: BotMedia::BotTurns,
             audio,
+            resumed: None,
         }
     }
 
@@ -3405,6 +3432,29 @@ mod tests {
                 .expect("json"),
             r#"{"code":181,"contact_host":"sbc.example.com","reason":"Call Is Being Forwarded"}"#
         );
+    }
+
+    #[test]
+    fn a_breakout_hand_back_names_why_in_the_metadata_and_every_other_attach_sends_none() {
+        use siphon_pbx_flow::executor::Resumed;
+        let arguments = || {
+            bot_bridge_arguments(
+                CallerOrigin::Elsewhere,
+                BotMedia::BotTurns,
+                "wss://bot.test/c",
+            )
+        };
+        // Compared as text against a literal, not against the builder's own output.
+        let resumed = with_resumed(arguments(), Some(Resumed::Breakout));
+        assert_eq!(
+            resumed["metadata"],
+            serde_json::json!({"resumed": "breakout"})
+        );
+        assert_eq!(resumed["mode"], "bridge", "the bridge is still a bridge");
+        // The control: no reason means no `metadata` key at all, byte for byte the arguments it had.
+        let plain = with_resumed(arguments(), None);
+        assert_eq!(plain, arguments());
+        assert!(plain.get("metadata").is_none(), "{plain}");
     }
 
     #[test]

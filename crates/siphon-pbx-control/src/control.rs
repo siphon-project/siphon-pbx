@@ -19,6 +19,10 @@ pub struct BotLeg {
     pub bot: String,
     pub media: BotMedia,
     pub audio: AudioSettings,
+    /// Why the caller is handed back to this bot, when they are: `metadata.resumed` in the `start` frame its
+    /// socket opens with. `None` for a first attach and for a warm transfer's hand-back, whose frame is
+    /// unchanged. Only an attach to a bot that already had the caller sets it.
+    pub resumed: Option<siphon_pbx_flow::executor::Resumed>,
 }
 
 /// How a call's tee is shaped: whose audio it carries, on how many channels, and at what rate.

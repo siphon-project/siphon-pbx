@@ -14925,6 +14925,7 @@ async fn a_bot_reads_the_state_of_its_latest_transfer_and_nothing_of_anyone_else
     for (state, reason, wire) in [
         (TransferState::Pending, None, "pending"),
         (TransferState::Completed, None, "completed"),
+        (TransferState::Breakout, None, "breakout"),
         (TransferState::Failover, None, "failover"),
         (TransferState::Declined, Some("in a meeting"), "declined"),
         (TransferState::NoAnswer, None, "no_answer"),
@@ -53748,6 +53749,129 @@ async fn four_destinations(office: &mut App) -> String {
         .await;
     assert_eq!(written.status, StatusCode::OK, "{}", written.body);
     queue_id
+}
+
+/// A queue destination's `breakout_key` is written and read back on the public API, and it is refused with a 422
+/// naming the field on any destination that is not a queue and for any key a phone has not got. The accepted
+/// case beside each refusal is the positive control.
+#[tokio::test]
+async fn a_queue_destinations_breakout_key_is_written_and_refused_elsewhere_with_a_422() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let queue_id = four_destinations(&mut office).await;
+    let path = "/api/v1/settings/transfer-destinations";
+    let put = |sales_key: Option<&str>, mobile_key: Option<&str>| {
+        let mut sales = json!({ "name": "sales", "description": "The sales queue",
+            "target": { "queue": queue_id }, "modes": ["cold"] });
+        if let Some(key) = sales_key {
+            sales["breakout_key"] = json!(key);
+        }
+        let mut mobile = json!({ "name": "mobile", "description": "A number",
+            "target": { "number": "+15550188" }, "modes": ["cold"] });
+        if let Some(key) = mobile_key {
+            mobile["breakout_key"] = json!(key);
+        }
+        transfer_settings(json!([mobile, sales]), false)
+    };
+    for key in ["0", "5", "9", "*", "#"] {
+        let written = office.json("PUT", path, put(Some(key), None)).await;
+        assert_eq!(written.status, StatusCode::OK, "{key}: {}", written.body);
+        let read = office.get(path).await;
+        let sales = read.body["destinations"]
+            .as_array()
+            .and_then(|list| list.iter().find(|entry| entry["name"] == "sales"))
+            .expect("the sales destination");
+        assert_eq!(sales["breakout_key"], key, "{}", read.body);
+    }
+    // On a number: refused, naming the field.
+    let on_a_number = office.json("PUT", path, put(Some("9"), Some("9"))).await;
+    assert_eq!(
+        on_a_number.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        on_a_number.body
+    );
+    assert_eq!(error_code(&on_a_number), "invalid");
+    assert!(
+        on_a_number.body.to_string().contains("breakout_key"),
+        "{}",
+        on_a_number.body
+    );
+    // A key no phone has, on the queue: refused, naming the field.
+    for key in ["x", "A", "#"] {
+        let refused = office.json("PUT", path, put(Some(key), None)).await;
+        if key == "#" {
+            assert_eq!(
+                refused.status,
+                StatusCode::OK,
+                "the control: {}",
+                refused.body
+            );
+        } else {
+            assert_eq!(
+                refused.status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{key}: {}",
+                refused.body
+            );
+            assert!(
+                refused.body.to_string().contains("breakout_key"),
+                "{}",
+                refused.body
+            );
+        }
+    }
+    // None is none: no key is read back.
+    let cleared = office.json("PUT", path, put(None, None)).await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
+    let read = office.get(path).await;
+    assert!(
+        read.body["destinations"]
+            .as_array()
+            .is_some_and(|list| list.iter().all(|entry| entry.get("breakout_key").is_none())),
+        "{}",
+        read.body
+    );
+
+    // The fixture the app's tests read: a queue destination with a key and one without, as answered here, with
+    // the queue's id (random per run) replaced by a fixed one.
+    let both = office
+        .json(
+            "PUT",
+            path,
+            transfer_settings(
+                json!([
+                    { "name": "sales", "description": "The sales queue",
+                      "target": { "queue": queue_id }, "modes": ["cold"], "breakout_key": "9" },
+                    { "name": "support", "description": "The support queue",
+                      "target": { "queue": queue_id }, "modes": ["cold"] }
+                ]),
+                false,
+            ),
+        )
+        .await;
+    assert_eq!(both.status, StatusCode::OK, "{}", both.body);
+    let fixture: Value = serde_json::from_str(
+        &json!({ "settings": both.body })
+            .to_string()
+            .replace(&queue_id, "11111111-1111-4111-8111-111111111111"),
+    )
+    .expect("json");
+    let expected = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&fixture).expect("json")
+    );
+    let fixture_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api/transfer-breakout-key.fixture.json");
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&fixture_path, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&fixture_path).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "web/src/api/transfer-breakout-key.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+    );
+    test.finish().await.expect("cleanup");
 }
 
 const SECRET: &str = "the-organisations-bot-secret";

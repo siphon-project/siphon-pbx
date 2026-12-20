@@ -19,8 +19,9 @@ use siphon_pbx_flow::executor::{
     BotReport, CALL_HANDLING_MS, CONSULT_MS, CallExecutor, CallInfo, Command, ConsultRecord,
     ConsultTarget, DivertTo, Event, HangupCause, LISTEN_START_MS, LoadedFlow, MAX_FLOW_HANDOFFS,
     MAX_FORWARD_HOPS, MEDIA_SETTLE_MS, OVERRIDE_SET_MS, Outcome, PICK_UP_MS, RECORDING_START_MS,
-    REFER_VERDICT_MS, Step, TRANSCRIPTION_START_MS, TRANSFER_RING_MS, TRANSLATION_START_MS,
-    TimerId, TransferLeg, TransferVerdict, VOICEMAIL_BEEP_GAP_MS, VoiceBotVisit, VoiceOption,
+    REFER_VERDICT_MS, Resumed, Step, TRANSCRIPTION_START_MS, TRANSFER_RING_MS,
+    TRANSLATION_START_MS, TimerId, TransferLeg, TransferVerdict, VOICEMAIL_BEEP_GAP_MS,
+    VoiceBotVisit, VoiceOption,
 };
 use siphon_pbx_flow::hold::HoldAudio;
 use siphon_pbx_flow::ids::TrunkId;
@@ -8196,7 +8197,7 @@ fn warm_commands(simulation: &Simulation) -> Vec<Command> {
                     | Command::StopPlayback
                     | Command::ConnectConsult
                     | Command::HangUpConsult
-                    | Command::ReattachVoiceBot
+                    | Command::ReattachVoiceBot { .. }
                     | Command::AnswerTransfer { .. }
                     | Command::StopVoiceBot
             )
@@ -8280,7 +8281,7 @@ fn a_warm_transfer_holds_the_caller_consults_the_destination_and_connects_it_whe
     // Not the hold verb, and never a consult left up: nothing hangs the consult up or gives the caller back.
     assert!(!issued(&simulation, |command| matches!(
         command,
-        Command::HangUpConsult | Command::ReattachVoiceBot | Command::Hangup { .. }
+        Command::HangUpConsult | Command::ReattachVoiceBot { .. } | Command::Hangup { .. }
     )));
     assert_eq!(
         answered_at_ms(&simulation, &scenario),
@@ -8314,7 +8315,7 @@ fn a_warm_transfer_the_destination_declines_gives_the_caller_back_to_the_bot_at_
         &[
             Command::HangUpConsult,
             Command::StopPlayback,
-            Command::ReattachVoiceBot,
+            Command::ReattachVoiceBot { resumed: None },
             Command::AnswerTransfer {
                 verdict: TransferVerdict::Declined,
                 reason: Some("the destination will not take the call".to_owned())
@@ -8374,7 +8375,8 @@ fn a_warm_transfer_nobody_answers_or_that_is_busy_gives_the_caller_back_with_the
         let simulation = run(bot_flow(300), &scenario);
         assert_eq!(verdicts(&simulation), vec![verdict], "{state:?}");
         assert!(
-            issued(&simulation, |command| *command == Command::ReattachVoiceBot),
+            issued(&simulation, |command| *command
+                == Command::ReattachVoiceBot { resumed: None }),
             "{state:?}"
         );
         assert!(issued(&simulation, |command| *command == Command::HangUpConsult));
@@ -8414,7 +8416,8 @@ fn a_consult_whose_destination_never_decides_is_given_up_on_its_deadline_and_the
         answered_at_ms(&simulation, &scenario),
         i128::from(5_000 + TRANSFER_RING_MS + CONSULT_MS)
     );
-    assert!(issued(&simulation, |command| *command == Command::ReattachVoiceBot));
+    assert!(issued(&simulation, |command| *command
+        == Command::ReattachVoiceBot { resumed: None }));
     assert_eq!(ended_at_node(&simulation), "end:bot:completed");
 }
 
@@ -8432,7 +8435,8 @@ fn a_destination_that_hangs_up_mid_consult_is_a_failed_transfer_and_the_caller_g
     scenario.consult = Some(ConsultAnswer::HangsUp { after_ms: 2_000 });
     let simulation = run(bot_flow(300), &scenario);
     assert_eq!(verdicts(&simulation), vec![TransferVerdict::Failed]);
-    assert!(issued(&simulation, |command| *command == Command::ReattachVoiceBot));
+    assert!(issued(&simulation, |command| *command
+        == Command::ReattachVoiceBot { resumed: None }));
     assert_eq!(ended_at_node(&simulation), "end:bot:completed");
     // The ringback started at the detach is stopped when the destination hangs up.
     assert!(issued(&simulation, |command| *command == Command::StopPlayback));
@@ -8500,7 +8504,7 @@ fn the_ringback_is_stopped_when_the_destination_declines() {
         .position(|command| *command == Command::StopPlayback);
     let reattach = commands
         .iter()
-        .position(|command| *command == Command::ReattachVoiceBot);
+        .position(|command| *command == Command::ReattachVoiceBot { resumed: None });
     assert!(
         play.is_some() && stop > play && stop < reattach,
         "{commands:#?}"
@@ -8590,7 +8594,8 @@ fn a_caller_who_hangs_up_mid_consult_has_the_consult_torn_down_and_the_bot_answe
     assert!(issued(&simulation, |command| *command == Command::HangUpConsult));
     assert_eq!(verdicts(&simulation), vec![TransferVerdict::Failed]);
     // Nobody to give back to: the caller is gone.
-    assert!(!issued(&simulation, |command| *command == Command::ReattachVoiceBot));
+    assert!(!issued(&simulation, |command| *command
+        == Command::ReattachVoiceBot { resumed: None }));
 }
 
 /// Driven by hand: the two cases the simulator's one consult answer cannot reach.
@@ -8636,7 +8641,10 @@ fn a_destination_that_hangs_up_after_accepting_and_before_the_join_sends_the_cal
     );
     // The music has already stopped, so it is not stopped twice; the caller goes back to the bot.
     assert!(gone.contains(&Command::HangUpConsult), "{gone:?}");
-    assert!(gone.contains(&Command::ReattachVoiceBot), "{gone:?}");
+    assert!(
+        gone.contains(&Command::ReattachVoiceBot { resumed: None }),
+        "{gone:?}"
+    );
     assert!(!gone.contains(&Command::StopPlayback), "{gone:?}");
     assert!(gone.contains(&Command::AnswerTransfer {
         verdict: TransferVerdict::Failed,
@@ -8679,7 +8687,10 @@ fn a_bot_that_goes_away_during_a_consult_that_then_fails_takes_unavailable_and_i
         },
         &directory,
     );
-    assert!(!failed.contains(&Command::ReattachVoiceBot), "{failed:?}");
+    assert!(
+        !failed.contains(&Command::ReattachVoiceBot { resumed: None }),
+        "{failed:?}"
+    );
     assert!(failed.contains(&Command::HangUpConsult));
     assert!(failed.contains(&Command::StopPlayback));
     assert_eq!(
@@ -12725,7 +12736,8 @@ fn a_queued_transfer_an_agent_answers_is_completed_and_the_bots_session_ends() {
     );
     assert!(issued(&simulation, |command| command == &Command::StopVoiceBot));
     // No new socket, and the queue is not left a second time: the agent has the caller.
-    assert!(!issued(&simulation, |command| command == &Command::ReattachVoiceBot));
+    assert!(!issued(&simulation, |command| command
+        == &Command::ReattachVoiceBot { resumed: None }));
     assert!(!issued(&simulation, |command| command == &Command::LeaveQueue));
     assert_eq!(
         left_by(&simulation, port::TRANSFERRED),
@@ -12833,7 +12845,20 @@ fn the_breakout_key_gives_the_caller_back_to_the_bot_which_goes_on_with_them() {
         1,
         "the caller leaves the queue exactly once"
     );
-    assert_eq!(issued_count(&simulation, &Command::ReattachVoiceBot), 1);
+    // Given back once, and told why: the reason is what the bot's `start` frame carries.
+    assert_eq!(
+        issued_count(
+            &simulation,
+            &Command::ReattachVoiceBot {
+                resumed: Some(Resumed::Breakout)
+            }
+        ),
+        1
+    );
+    assert_eq!(
+        issued_count(&simulation, &Command::ReattachVoiceBot { resumed: None }),
+        0
+    );
     // The bot has the caller again and finishes the conversation: the block's `completed`, not a failover.
     assert_eq!(ended_at_node(&simulation), "end:bot:completed");
     assert_eq!(elapsed_ms(&simulation, &scenario), 22_000);
@@ -12854,13 +12879,15 @@ fn only_the_destinations_own_breakout_key_leaves_the_queue() {
     wrong_key.bot = transfers(5_000, into_queue("sales_q", Some('0')), None);
     let simulation = run(bot_flow_drawing_queue_failover(), &wrong_key);
     assert_eq!(ended_at_node(&simulation), "overflow");
-    assert!(!issued(&simulation, |command| command == &Command::ReattachVoiceBot));
+    assert!(!issued(&simulation, |command| command
+        == &Command::ReattachVoiceBot { resumed: None }));
     // A destination with no breakout key has none: even `0` is only a key.
     let mut no_key = with_keys(nobody_free(), &[(20_000, '0')]);
     no_key.bot = transfers(5_000, into_queue("sales_q", None), None);
     let simulation = run(bot_flow_drawing_queue_failover(), &no_key);
     assert_eq!(ended_at_node(&simulation), "overflow");
-    assert!(!issued(&simulation, |command| command == &Command::ReattachVoiceBot));
+    assert!(!issued(&simulation, |command| command
+        == &Command::ReattachVoiceBot { resumed: None }));
 }
 
 #[test]
@@ -12930,7 +12957,10 @@ fn a_bot_that_went_away_while_the_caller_waits_has_nobody_to_take_them_back() {
     assert!(gone.is_empty(), "the wait goes on: {gone:?}");
     let pressed = executor.handle(start, Event::Digit { key: '0' }, &directory);
     assert!(pressed.contains(&Command::LeaveQueue), "{pressed:?}");
-    assert!(!pressed.contains(&Command::ReattachVoiceBot), "{pressed:?}");
+    assert!(
+        !pressed.contains(&Command::ReattachVoiceBot { resumed: None }),
+        "{pressed:?}"
+    );
     assert!(pressed.contains(&Command::StopVoiceBot));
     assert_eq!(
         executor.outcome(),
@@ -12941,7 +12971,16 @@ fn a_bot_that_went_away_while_the_caller_waits_has_nobody_to_take_them_back() {
     // The control: with the bot still there the same key hands the caller back.
     let (mut present, directory, start) = queued_by_hand(Some('0'));
     let back = present.handle(start, Event::Digit { key: '0' }, &directory);
-    assert!(back.contains(&Command::ReattachVoiceBot), "{back:?}");
+    assert!(
+        back.contains(&Command::ReattachVoiceBot {
+            resumed: Some(Resumed::Breakout)
+        }),
+        "the hand-back says why the caller is back: {back:?}"
+    );
+    assert!(
+        !back.contains(&Command::ReattachVoiceBot { resumed: None }),
+        "{back:?}"
+    );
     assert!(!present.is_finished());
 }
 
@@ -13001,7 +13040,10 @@ fn a_queue_that_could_not_be_joined_gives_the_caller_back_to_the_bot_and_tells_i
         },
         &directory,
     );
-    assert!(failed.contains(&Command::ReattachVoiceBot), "{failed:?}");
+    assert!(
+        failed.contains(&Command::ReattachVoiceBot { resumed: None }),
+        "{failed:?}"
+    );
     assert!(
         failed.contains(&Command::AnswerTransfer {
             verdict: TransferVerdict::Failed,
@@ -13028,7 +13070,10 @@ fn a_queue_that_could_not_be_joined_gives_the_caller_back_to_the_bot_and_tells_i
         },
         &directory,
     );
-    assert!(!failed.contains(&Command::ReattachVoiceBot), "{failed:?}");
+    assert!(
+        !failed.contains(&Command::ReattachVoiceBot { resumed: None }),
+        "{failed:?}"
+    );
     assert!(failed.contains(&Command::StopVoiceBot), "{failed:?}");
 }
 

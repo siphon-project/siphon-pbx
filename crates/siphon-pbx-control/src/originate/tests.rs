@@ -1633,6 +1633,7 @@ fn an_originate_to_a_bot_anchors_with_exactly_the_settings_it_changes() {
             bot: BOT.to_owned(),
             media: BotMedia::BotTurns,
             audio,
+            resumed: None,
         }),
         from: None,
         from_display: None,
@@ -2877,6 +2878,7 @@ fn destination(name: &str, target: TransferTarget, modes: &[TransferMode]) -> Tr
         target,
         modes: modes.to_vec(),
         caller_id: None,
+        breakout_key: None,
     }
 }
 
@@ -4139,6 +4141,7 @@ fn an_originate_to_whatsapp_is_barred_credentialed_and_offered_early_and_a_carri
             bot: BOT.to_owned(),
             media: BotMedia::BotTurns,
             audio: AudioSettings::default(),
+            resumed: None,
         }),
         from: Some("sip:+15550123@wa.meta.vc".to_owned()),
         from_display: None,

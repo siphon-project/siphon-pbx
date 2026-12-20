@@ -305,6 +305,8 @@ pub enum TransferState {
     Queued,
     /// The caller is with the destination.
     Completed,
+    /// The caller pressed the destination's breakout key, left the queue and is back with the bot.
+    Breakout,
     /// A queue's wait ran out or its failover fired, and the call left the bot's block.
     Failover,
     Declined,
@@ -322,6 +324,7 @@ impl TransferState {
             Self::Pending => "pending",
             Self::Queued => "queued",
             Self::Completed => "completed",
+            Self::Breakout => "breakout",
             Self::Failover => "failover",
             Self::Declined => "declined",
             Self::NoAnswer => "no_answer",

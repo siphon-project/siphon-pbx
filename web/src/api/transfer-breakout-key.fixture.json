@@ -1,0 +1,31 @@
+{
+  "settings": {
+    "allow_any_number": false,
+    "any_number_permitted": true,
+    "destinations": [
+      {
+        "breakout_key": "9",
+        "description": "The sales queue",
+        "modes": [
+          "cold"
+        ],
+        "name": "sales",
+        "target": {
+          "queue": "11111111-1111-4111-8111-111111111111"
+        }
+      },
+      {
+        "description": "The support queue",
+        "modes": [
+          "cold"
+        ],
+        "name": "support",
+        "target": {
+          "queue": "11111111-1111-4111-8111-111111111111"
+        }
+      }
+    ],
+    "hold_prompt": null,
+    "silent_hold": false
+  }
+}

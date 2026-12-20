@@ -11498,7 +11498,7 @@ jq -e '.outcome.node == "done"
 bot_transfers_audited "$call_id" '[["transfer.refused", "support (refer)"]]'
 
 fi
-if step 3 "a voice bot transfers the caller into a queue: answered queued at once, bridged when an agent answers, and out by queue_failover, or by unavailable where that port is not drawn, when the wait runs out"; then
+if step 3 "a voice bot transfers the caller into a queue: answered queued at once, bridged when an agent answers, out by queue_failover, or by unavailable where that port is not drawn, when the wait runs out, and handed back to the bot by the destination's breakout key"; then
 # **The bot hands the caller to a queue and is answered at once.** A queue's wait runs up to two hours, which no
 # proxy holds a request open for, so the request that asked is answered `queued` as soon as the caller is in the
 # line (a warm transfer keeps its held request: its verdict is minutes away at most). The bot's socket is closed
@@ -11512,6 +11512,8 @@ cp "$here/stub_bot.py" "$work/scenarios/stub_bot.py"
 cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
 cp "$here/invite_transferred_uac.xml" "$work/scenarios/invite_transferred_uac.xml"
 cp "$here/invite_voice_bot_uac.xml" "$work/scenarios/invite_voice_bot_uac.xml"
+cp "$here/invite_voice_bot_breakout_uac.xml" "$work/scenarios/invite_voice_bot_breakout_uac.xml"
+cp "$here/menu_digit_one.pcap" "$work/scenarios/menu_digit_one.pcap"
 cp "$here/phone_answers_bridged_uas.xml" "$work/scenarios/phone_answers_bridged_uas.xml"
 cp "$here/phone_rings_on_uas.xml" "$work/scenarios/phone_rings_on_uas.xml"
 # bot_queue <name> <max wait secs>: a queue the bot's desk staffs, with hold music, and its id. The ring is thirty
@@ -11529,10 +11531,13 @@ long_queue="$(bot_queue "Bot line" 120)"
 short_queue="$(bot_queue "Bot line, short wait" 10)"
 [ -n "$long_queue" ] && [ "$long_queue" != null ] && [ -n "$short_queue" ] && [ "$short_queue" != null ] ||
   fail "the queues a bot transfers into were not created"
-# queue_destination_settings <queue id> [modes json]: the organisation's destinations, `line` being the queue.
+# queue_destination_settings <queue id> [modes json] [breakout key]: the organisation's destinations, `line`
+# being the queue, which lets a caller leave it by the key where one is given.
 queue_destination_settings() {
-  api_call PUT /settings/transfer-destinations "$(jq -cn --arg queue "$1" --argjson modes "${2:-[\"cold\"]}" '{
-    destinations: [{name: "line", description: "Talk to the team", target: {queue: $queue}, modes: $modes}],
+  api_call PUT /settings/transfer-destinations "$(jq -cn --arg queue "$1" --argjson modes "${2:-[\"cold\"]}" \
+    --arg key "${3:-}" '{
+    destinations: [{name: "line", description: "Talk to the team", target: {queue: $queue}, modes: $modes}
+      + (if $key == "" then {} else {breakout_key: $key} end)],
     allow_any_number: false}')"
 }
 # A queue is reached cold only: the write refuses a queue that lists warm or refer, and the one that lists
@@ -11705,6 +11710,89 @@ jq -e --arg flow "$undrawn_flow" '.flow_id == $flow and .final_code == 200
   and ((.trace | any(.step == "left" and .node == "talk" and .port == "queue_failover")) | not)' \
   <<<"$record" >/dev/null ||
   fail "the call whose queued wait ran out with no queue_failover drawn was not kept as leaving by unavailable: $record"
+
+# ── 4. Breakout. The destination lets a caller leave by key 1. A key on a destination that is not a queue is
+# refused 422 naming the field, beside the queue that takes it (the positive control, written below). The bot
+# queues the caller and its socket is closed; the caller presses 1 while the agent's phone rings; the phone is
+# stopped, and the same session is given a new socket, whose `start` frame says the caller is back by
+# breakout and which has no such field on the first. The bot reads the transfer as `breakout`, finishes, and the
+# call leaves by `completed`.
+key_refusal="$(office_response PUT /settings/transfer-destinations "$(jq -cn '{
+  destinations: [{name: "line", description: "A number", target: {number: "+15550188"}, modes: ["cold"],
+    breakout_key: "1"}],
+  allow_any_number: false}')")"
+[ "$(tail -n 1 <<<"$key_refusal")" = 422 ] && grep -q breakout_key <<<"$key_refusal" ||
+  fail "a breakout key on a destination that is not a queue was not refused 422 naming the field: $key_refusal"
+key_refusal="$(office_response PUT /settings/transfer-destinations "$(jq -cn --arg queue "$long_queue" '{
+  destinations: [{name: "line", description: "Talk to the team", target: {queue: $queue}, modes: ["cold"],
+    breakout_key: "x"}],
+  allow_any_number: false}')")"
+[ "$(tail -n 1 <<<"$key_refusal")" = 422 ] && grep -q breakout_key <<<"$key_refusal" ||
+  fail "a breakout key no phone has was not refused 422 naming the field: $key_refusal"
+queue_destination_settings "$long_queue" '["cold"]' 1 |
+  jq -e '.destinations[0].breakout_key == "1"' >/dev/null ||
+  fail "a queue destination's breakout key was not kept"
+phone_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_rings_on_uas.xml \
+  -i "$stack_address" -p 5140 -mi "$stack_address" -mp 6240 \
+  -m 1 -timeout 120s)"
+# Two connections: the caller's first, and the caller's again once they have left the queue. The poll covers the
+# whole wait, so the states it saw end at `breakout`.
+bot_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+  python /scenarios/stub_bot.py --host "$stack_address" --port "$BOT_PORT" \
+  --pbx "http://$stack_address:8080" --secret "$bot_secret" \
+  --finish --listen-secs 2 --linger-secs 1 --calls 2 --queued-poll-secs 25 \
+  --transfer '[{"destination": "line", "mode": "cold", "summary": "wants the team"}]')"
+listening=""
+for _ in $(seq 40); do
+  if [ "$(said "$bot_container" "is listening on")" -ge 1 ]; then
+    listening=1
+    break
+  fi
+  sleep 0.25
+done
+[ -n "$listening" ] || fail "the stub bot did not start listening"
+call_id="e2e-bot-queue-breakout-$run@example.invalid"
+queue_bot_call invite_voice_bot_breakout_uac.xml +15550143 "$call_id" || {
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$phone_container" 2>&1 | tail -n 40 >&2
+  docker logs "$bot_container" 2>&1 | tail -n 20 >&2
+  docker rm --force "$phone_container" >/dev/null 2>&1 || true
+  fail "a caller a voice bot queued, who pressed the breakout key, was not given back to the bot"
+}
+phone_passed "$phone_container" "the agent's phone, stopped ringing when the queued caller pressed the breakout key"
+docker rm --force "$phone_container" >/dev/null 2>&1 || true
+timeout 120 docker wait "$bot_container" >/dev/null 2>&1 || true
+docker logs "$bot_container" >"$work/bot-$call_id.log" 2>&1 || true
+docker rm --force "$bot_container" >/dev/null 2>&1 || true
+bot_container=""
+seen="$(sed -n 's/^served: //p' "$work/bot-$call_id.log" | jq -s -c .)"
+# The first connection: queued at once, its stream closed, no metadata on its `start` frame, and the state it
+# polled ends at `breakout` (a caller who was queued and then left it by the key).
+jq -e '[.[] | select(.reattached != true)] | length == 1
+  and (.[] | select(.reattached != true)
+    | .transfers[0].body == {outcome: "queued"} and .closed_by_engine == true
+      and (.start | has("metadata") | not)
+      and (.transfer_states | .[0] == "queued" and .[-1] == "breakout"))' <<<"$seen" >/dev/null ||
+  fail "the bot was not told its transfer was queued, or did not read it end as breakout: $seen"
+# The second: the same session's token, on a new socket, whose `start` frame says why the caller is back.
+jq -e '[.[] | select(.reattached == true)] | length == 1
+  and (.[] | select(.reattached == true)
+    | .start.metadata == {resumed: "breakout"} and .report_status == 204)' \
+  <<<"$seen" >/dev/null ||
+  fail "the caller was not handed back to the bot on the same session with metadata.resumed = breakout: $seen"
+jq -e '([.[].target | capture("session=(?<token>[^&]+)").token] | unique | length) == 1' <<<"$seen" >/dev/null ||
+  fail "the hand-back was not on the session the caller was queued from: $seen"
+record="$(call_record "$call_id")"
+jq -e --arg flow "$drawn_flow" --arg desk "$bot_desk" '.flow_id == $flow and .final_code == 200
+  and .outcome.outcome == "hung_up" and .outcome.node == "done"
+  and (.trace | any(.step == "transfer" and .node == "talk" and .to == "line" and .verdict == "breakout"))
+  and (.legs | map(select(.extension_number == $desk)) | length == 1 and .[0].outcome == "cancelled")' \
+  <<<"$record" >/dev/null ||
+  fail "the call whose queued caller pressed the breakout key was kept as $record"
+bot_transfers_audited "$call_id" '[["transfer.queued", "line (cold)"], ["transfer.breakout", "line (cold)"]]'
 
 # The organisation's destinations go back to none, so nothing after this step finds a queue under one.
 api_call PUT /settings/transfer-destinations '{"destinations": [], "allow_any_number": false}' >/dev/null

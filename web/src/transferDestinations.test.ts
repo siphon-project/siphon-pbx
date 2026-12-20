@@ -1,12 +1,16 @@
 import { describe, expect, it } from "vitest";
 import { ApiError } from "./api/client";
 import callerIdFixture from "./api/transfer-caller-id.fixture.json";
+import breakoutFixture from "./api/transfer-breakout-key.fixture.json";
 import fixture from "./api/transfer-destinations.fixture.json";
 import type { Extension, QueueRecord, TransferDestination, TransferSettingsView } from "./api/types";
 import {
+  BREAKOUT_KEYS,
   anyNumberRefused,
+  breakoutKeyApplies,
   callerIdApplies,
   callerIdKind,
+  describeBreakoutKey,
   describeCallerId,
   describeModes,
   describeSubset,
@@ -14,6 +18,7 @@ import {
   emptyTarget,
   kindOf,
   settled,
+  withBreakoutKey,
   withCallerIdKind,
   withMode,
   withSubset,
@@ -129,5 +134,44 @@ describe("the caller ID a transfer destination presents", () => {
     expect(withCallerIdKind(sales, "number").caller_id).toEqual({ kind: "number", number: "+15550100" });
     expect(withCallerIdKind(named("partner"), "number").caller_id).toEqual({ kind: "number", number: "" });
     expect("caller_id" in withCallerIdKind(sales, "flow")).toBe(false);
+  });
+});
+
+describe("the key a caller presses to leave a queue a bot sent them to", () => {
+  // Read from what the API answered for a queue destination with a key and one without.
+  const written = (breakoutFixture.settings as TransferSettingsView).destinations;
+  const named = (name: string) => written.find((destination) => destination.name === name) as TransferDestination;
+
+  it("reads the key the server answered, and none where it was left out", () => {
+    expect(named("sales").breakout_key).toBe("9");
+    expect("breakout_key" in named("support")).toBe(false);
+    expect(describeBreakoutKey(named("sales").breakout_key)).toBe("Pressing 9 takes the caller back to the bot");
+    expect(describeBreakoutKey(undefined)).toBe("No key: the caller waits for an agent or the queue's own failover");
+  });
+
+  it("offers every key a phone has, and the server's own list is what it is checked against", () => {
+    expect(BREAKOUT_KEYS).toEqual(["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "#"]);
+  });
+
+  it("offers a key to a queue and to nothing else", () => {
+    expect(breakoutKeyApplies(named("sales"))).toBe(true);
+    for (const target of [{ extension: "201" }, { number: "+15550188" }, { ring_group: ["201", "202"] }]) {
+      expect(breakoutKeyApplies({ target })).toBe(false);
+    }
+  });
+
+  it("sets a key, and removes the setting for none", () => {
+    const support = named("support");
+    expect(withBreakoutKey(support, "#").breakout_key).toBe("#");
+    expect("breakout_key" in withBreakoutKey(named("sales"), "")).toBe(false);
+  });
+
+  it("drops a key the destination can no longer have, so the server is never sent one it refuses", () => {
+    const sales = named("sales");
+    expect(settled(sales)).toBe(sales);
+    expect("breakout_key" in settled({ ...sales, target: { number: "+15550188" } })).toBe(false);
+    // The control: a queue destination with none is returned untouched.
+    const plain = named("support");
+    expect(settled(plain)).toBe(plain);
   });
 });

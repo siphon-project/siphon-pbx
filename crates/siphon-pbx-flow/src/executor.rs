@@ -254,6 +254,25 @@ impl TransferLeg {
     }
 }
 
+/// Why a caller is handed back to a bot that already had them, told to the bot in the `metadata` of the `start`
+/// frame its new socket opens with, so it can tell a returning caller from a new one before any audio flows.
+/// A first attach and a warm transfer that did not go through carry none: the frame is as it always was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Resumed {
+    /// The caller pressed a queue's breakout key and left the queue the bot had sent them to.
+    Breakout,
+}
+
+impl Resumed {
+    /// The word the bot reads, as `metadata.resumed`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Breakout => "breakout",
+        }
+    }
+}
+
 /// What became of a voice bot's transfer, as the bot is answered with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -681,8 +700,10 @@ pub enum Command {
     /// caller is gone. Nothing follows; a consult already over is left alone.
     HangUpConsult,
     /// Give the caller back to the bot the flow was waiting on, on the session it already has, after a warm
-    /// transfer that did not go through. [`Event::VoiceUnavailable`] follows only if that fails.
-    ReattachVoiceBot,
+    /// transfer that did not go through, or after the caller left a queue by its breakout key. `resumed` is why,
+    /// for the bot's `start` frame: none after a warm transfer, [`Resumed::Breakout`] after a breakout.
+    /// [`Event::VoiceUnavailable`] follows only if that fails.
+    ReattachVoiceBot { resumed: Option<Resumed> },
     /// Answer the voice bot's transfer request with its verdict. Nothing reaches the call: it is the
     /// bot that is waiting on this, holding a request open.
     AnswerTransfer {
@@ -5000,7 +5021,7 @@ impl CallExecutor {
                         out.push(Command::StopPlayback);
                     }
                     if transfer.bot_gone.is_none() {
-                        out.push(Command::ReattachVoiceBot);
+                        out.push(Command::ReattachVoiceBot { resumed: None });
                         self.bot_holds_the_audio = true;
                     }
                 } else if matches!(transfer.kind, TransferKind::Queue { .. })
@@ -5008,7 +5029,7 @@ impl CallExecutor {
                 {
                     // The caller could not be put in the queue, so was never in it: the bot, detached for the
                     // join, gets them back.
-                    out.push(Command::ReattachVoiceBot);
+                    out.push(Command::ReattachVoiceBot { resumed: None });
                     self.bot_holds_the_audio = true;
                 }
                 out.push(Command::AnswerTransfer {
@@ -5217,7 +5238,9 @@ impl CallExecutor {
             self.exit(&state.node, port::UNAVAILABLE, gone, now, directory, out);
             return;
         }
-        out.push(Command::ReattachVoiceBot);
+        out.push(Command::ReattachVoiceBot {
+            resumed: Some(Resumed::Breakout),
+        });
         self.bot_holds_the_audio = true;
         out.push(Command::AnswerTransfer {
             verdict: TransferVerdict::Breakout,

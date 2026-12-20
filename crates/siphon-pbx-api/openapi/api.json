@@ -12077,6 +12077,24 @@
                 "additionalProperties": false
               }
             ]
+          },
+          "breakout_key": {
+            "type": "string",
+            "enum": [
+              "0",
+              "1",
+              "2",
+              "3",
+              "4",
+              "5",
+              "6",
+              "7",
+              "8",
+              "9",
+              "*",
+              "#"
+            ],
+            "description": "For a queue destination: the key a caller presses while waiting in the queue to leave it and go back to the voice bot that placed them there. Left out, there is no way out of the queue but an agent or the queue's own failover. Refused with 422 on a destination that is not a queue, or for any other key."
           }
         },
         "required": [

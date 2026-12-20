@@ -3,17 +3,21 @@ import { api } from "../api/client";
 import type { TransferDestination, TransferSettingsView, TransferTarget } from "../api/types";
 import { refresh, useDirectory } from "../directory";
 import {
+  BREAKOUT_KEYS,
   CALLER_ID_KINDS,
   MODES,
   TARGET_KINDS,
   type TargetKind,
   anyNumberRefused,
   blankDestination,
+  breakoutKeyApplies,
   callerIdApplies,
   callerIdKind,
+  describeBreakoutKey,
   emptyTarget,
   kindOf,
   settled,
+  withBreakoutKey,
   withCallerIdKind,
   withMode,
   type CallerIdKind,
@@ -244,10 +248,41 @@ function DestinationRow({
           ))}
         </span>
       </Field>
+      {breakoutKeyApplies(destination) ? <BreakoutKeyField destination={destination} onChange={onChange} /> : null}
       {callerIdApplies(destination) ? (
         <CallerIdField destination={destination} onChange={onChange} ownNumbers={ownNumbers} />
       ) : null}
     </div>
+  );
+}
+
+/** The key a caller presses while waiting in the queue to go back to the bot that sent them there. Offered only on
+ *  a queue: nowhere else does a caller wait. */
+function BreakoutKeyField({
+  destination,
+  onChange,
+}: {
+  destination: TransferDestination;
+  onChange: (destination: TransferDestination) => void;
+}) {
+  return (
+    <Field
+      label="Key to leave the queue"
+      hint={`${describeBreakoutKey(destination.breakout_key)}. Tell the caller which key it is before the bot sends them.`}
+    >
+      <select
+        className="select"
+        value={destination.breakout_key ?? ""}
+        onChange={(event) => onChange(withBreakoutKey(destination, event.target.value))}
+      >
+        <option value="">None</option>
+        {BREAKOUT_KEYS.map((key) => (
+          <option key={key} value={key}>
+            {key}
+          </option>
+        ))}
+      </select>
+    </Field>
   );
 }
 

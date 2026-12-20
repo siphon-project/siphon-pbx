@@ -29,8 +29,9 @@ pub enum Authorised {
     /// routed through the organisation's outbound flow, which may refuse it. The second is the caller ID the
     /// destination presents to it ([`TransferDestination::caller_id`]); none for a number the bot named.
     Number(String, Option<TransferCallerId>),
-    /// Put the caller in this queue, which has its own failover.
-    Queue(siphon_pbx_flow::ids::QueueId),
+    /// Put the caller in this queue, which has its own failover. The second is the destination's breakout key:
+    /// the key the caller presses while waiting to leave the queue and go back to the bot.
+    Queue(siphon_pbx_flow::ids::QueueId, Option<char>),
 }
 
 /// Why a transfer was not allowed: a code a bot can act on, and the words.
@@ -112,7 +113,7 @@ pub fn authorise(
                 // and a REFER names one address where a queue has none. A stored row that lists another mode is
                 // refused here as the write refuses it, so the check does not trust the row.
                 TransferTarget::Queue(queue) if mode == TransferMode::Cold => {
-                    Ok(Authorised::Queue(queue.clone()))
+                    Ok(Authorised::Queue(queue.clone(), destination.breakout_key))
                 }
                 TransferTarget::Queue(_) => Err(Refused::new(
                     "mode_not_allowed",
@@ -349,6 +350,7 @@ mod tests {
             target,
             modes: modes.to_vec(),
             caller_id: None,
+            breakout_key: None,
         }
     }
 
@@ -685,7 +687,7 @@ mod tests {
         let queue = QueueId::from("11111111-1111-4111-8111-111111111111");
         assert_eq!(
             authorise(&named("line"), TransferMode::Cold, &listed(), None, false),
-            Ok(Authorised::Queue(queue.clone()))
+            Ok(Authorised::Queue(queue.clone(), None))
         );
         // A stored row that lists every mode is still cold only, so the check does not trust the row. The
         // control beside it: the same row, cold, is taken.
@@ -707,7 +709,27 @@ mod tests {
         }
         assert_eq!(
             authorise(&named("line"), TransferMode::Cold, &every_mode, None, false),
-            Ok(Authorised::Queue(queue))
+            Ok(Authorised::Queue(queue, None))
+        );
+    }
+
+    #[test]
+    fn a_queue_destinations_breakout_key_goes_with_the_queue_and_none_stays_none() {
+        let queue = QueueId::from("11111111-1111-4111-8111-111111111111");
+        let mut with_a_key = listed();
+        for destination in &mut with_a_key {
+            if destination.name.as_str() == "line" {
+                destination.breakout_key = Some('9');
+            }
+        }
+        assert_eq!(
+            authorise(&named("line"), TransferMode::Cold, &with_a_key, None, false),
+            Ok(Authorised::Queue(queue.clone(), Some('9')))
+        );
+        // The control: the same queue with no key sends none.
+        assert_eq!(
+            authorise(&named("line"), TransferMode::Cold, &listed(), None, false),
+            Ok(Authorised::Queue(queue, None))
         );
     }
 

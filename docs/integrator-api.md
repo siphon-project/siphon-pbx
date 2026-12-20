@@ -307,6 +307,11 @@ Scope `organisations:read`. The organisation's transfer settings:
   and `_`, unique), `description` what it is told the destination is for, `target` where the call goes and never
   sent to a bot (`{"extension": "201"}`, `{"number": "+15550100"}`, `{"ring_group": ["201", "202"]}` or
   `{"queue": "<queue id>"}`), and `modes` how it may be reached (`cold`, `warm`, `refer`).
+- `breakout_key` (optional): for a destination whose target is a queue, the key a caller presses while waiting in the
+  queue to leave it and go back to the bot that sent them there (see
+  [breakout](#transferring-a-caller-into-a-queue)). One of `0`-`9`, `*` and `#`, as a one-character string. Left
+  out, a queued caller has no way out but an agent or the queue's own failover. Refused `422` (`invalid`, naming
+  `breakout_key`) on a destination that is not a queue, or for any other key.
 - `caller_id` (optional): the caller ID the party rung sees, for a destination that is a number reached `cold` or
   `warm` (a warm transfer's consult call). `{"kind": "caller"}` is the original caller's number (a caller who
   withheld theirs stays withheld), `{"kind": "number", "number": "+15550100"}` is one of the organisation's own
@@ -450,6 +455,15 @@ ignored. What comes of the wait is not another answer to the request, which has 
   block by its **`queue_failover`** exit, which the flow draws to whatever should happen to a caller no agent took.
   `queue_failover` is optional: a flow that does not draw it takes `unavailable` instead, so no published flow
   needs changing and no caller is left with nothing driving the call. The bot no longer holds the call, and its token is narrowed to the read of the transfer's state alone.
+- **The caller presses the destination's `breakout_key`.** The caller leaves the queue and is handed back to the
+  **same bot session**, as after a warm transfer that did not go through: a new socket opens to the session's own
+  address (a queued transfer has no `connect`), with the same `?call=` and the same `&session=` token, and the
+  token is valid throughout. Its `start` frame carries **`"metadata": {"resumed": "breakout"}`**, so the bot can
+  tell a caller coming back from a new one before any audio flows, and greet them accordingly. A first socket's
+  `start` frame and a warm transfer's hand-back carry no `metadata`. The transfer then reads `breakout`, and the
+  call stays in the voice block with a fresh deadline of the block's whole length. The bot may send the caller
+  into the queue again. A destination with no `breakout_key` has no such exit, and any other key is ignored.
+  The key is read from the caller's DTMF, so the bot should tell the caller which key it is before it sends them.
 - **The caller hangs up while waiting.** The call ends, the caller leaves the queue and the session closes.
 
 **Why a queued transfer answers at once when a warm one is held.** A warm transfer's verdict is at most three
@@ -469,7 +483,8 @@ and is not in the OpenAPI document, which describes `/api/v1` only.
 ```
 
 `state` is one of `pending` (a warm consult is still running, or a queue join has not been answered yet),
-`queued` (the caller waits in a queue), `completed`, `failover` (the queue's wait ran out or its failover fired),
+`queued` (the caller waits in a queue), `completed`, `breakout` (the caller left the queue by its `breakout_key` and
+is back with the bot), `failover` (the queue's wait ran out or its failover fired),
 or, for a transfer that did not go through, the value the transfer request answers with: `declined`, `no_answer`,
 `busy`, `refused`, `failed`. `reason` is there when there is one. `mode` is `cold`, `warm` or `refer`, and the
 request's `destination` or `number` is echoed back as it was sent.
@@ -486,8 +501,8 @@ request's `destination` or `number` is echoed back as it was sent.
   the polling bot: one that was told `queued` has nothing else to learn how the wait ended from. The token goes
   with the call.
 - **One cheap read:** answered from the call's own state without waiting on anything. Poll a few seconds apart,
-  not in a tight loop. When breakout ships, the socket's `start` frame will be the push signal that the caller is
-  back, and the poll is for the outcomes that do not reconnect the bot.
+  not in a tight loop. The socket's `start` frame (`metadata.resumed` is `"breakout"`) is the push signal that the
+  caller is back, and the poll is for the outcomes that do not reconnect the bot.
 
 ### Reading the state of a bot's destinations
 
