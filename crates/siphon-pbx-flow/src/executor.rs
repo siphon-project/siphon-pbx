@@ -1930,6 +1930,16 @@ impl CallExecutor {
         &self.trace
     }
 
+    /// Put a line in the call's path for something that happened to the call beside its flow, and moved
+    /// nothing in it: a listener bringing a bot into a call the flow has long since connected.
+    ///
+    /// Taken in whatever state the flow is in, the finished one included, because the call this describes
+    /// outlives the flow's last block. It is a line in the trace and never an event: nothing the flow
+    /// decides is changed by it, which is what keeps a bystander out of the flow's routing.
+    pub fn note_beside_the_flow(&mut self, now: Timestamp, text: String) {
+        self.record(now, None, Step::Note { text });
+    }
+
     /// How the call ended for the flow, once it has (connected counts as ended for the flow).
     pub fn outcome(&self) -> Option<&Outcome> {
         self.outcome.as_ref()

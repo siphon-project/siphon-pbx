@@ -14629,3 +14629,27 @@ fn a_listen_block_with_its_failed_port_unwired_cannot_be_published() {
     );
     assert!(validate(&wired, &directory()).is_publishable());
 }
+/// A line noted beside the flow reaches the call's path whatever state the flow is in, and moves nothing:
+/// no command, no outcome.
+#[test]
+fn a_note_beside_the_flow_reaches_the_path_and_moves_nothing() {
+    let flow = listen_flow(listen_block());
+    let start = at(WEDNESDAY_1728);
+    let call = CallInfo {
+        caller_number: "+15550142".to_owned(),
+        caller_withheld: false,
+        caller_name: String::new(),
+        dialled_number: "+15550100".to_owned(),
+    };
+    let directory = directory();
+    let (mut executor, _) = CallExecutor::start(flow, call, start, &directory);
+    let before = executor.trace().len();
+    let outcome_before = executor.outcome().cloned();
+    executor.note_beside_the_flow(start, "a listener brought a bot in".to_owned());
+    assert_eq!(executor.trace().len(), before + 1);
+    assert!(matches!(
+        &executor.trace().last().map(|entry| &entry.step),
+        Some(Step::Note { text }) if text == "a listener brought a bot in"
+    ));
+    assert_eq!(executor.outcome().cloned(), outcome_before);
+}

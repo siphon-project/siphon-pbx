@@ -174,6 +174,10 @@ pub struct SessionBrief {
     /// the destination. Left out of every other brief.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    /// On a session a listener's join opened, how the bot comes into the call and why, so it can open with
+    /// the right sentence. Left out of every other brief.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub join: Option<crate::call_join::JoinBrief>,
 }
 
 /// What a voice session is for.
@@ -196,6 +200,12 @@ pub enum SessionKind {
     /// to report. The brief says what call it is and who is on it; the listener is not a party to the call
     /// and takes no part in it, so it may report nothing at all (see [`VoiceReport::is_for`]).
     Listen,
+    /// A bot a listener brought into a running call (`POST /voice/sessions/{token}/join`): it takes over a
+    /// party, joins as a third voice or whispers to one. It may say it is done or cannot serve
+    /// ([`VoiceReport::Finished`], [`VoiceReport::Failed`]), which ends its turn and gives the call back to
+    /// its two parties; it may not steer the call (no choice, transfer or call back), because the flow it
+    /// came in on is long past and a bot it was not given has no business moving it.
+    Join,
 }
 
 /// What a consult's bot is told to do, in words, for a destination called `to` (a destination's name or a
@@ -246,6 +256,9 @@ pub enum VoiceReport {
         connect: Option<String>,
         record: bool,
     },
+    /// A listener asks for a bot to be brought into the call, and is waiting on the answer. Only a listener's
+    /// session takes it, and a listener's session takes nothing else: the one thing a bystander may ask.
+    Join(crate::call_join::JoinRequest),
 }
 
 /// Where a bot asks for the caller to go: one of the organisation's destinations by name, or a number.
@@ -558,7 +571,7 @@ impl VoiceReport {
         // outcome of anything the flow is waiting on, and a verdict, a choice or a transfer from it would
         // be a bystander steering the call.
         if kind == SessionKind::Listen {
-            return false;
+            return matches!(self, Self::Join(_));
         }
         match self {
             Self::Finished | Self::Failed { .. } => true,
@@ -570,6 +583,8 @@ impl VoiceReport {
             | Self::ReadTransfer(_) => kind == SessionKind::Call,
             // Never a bot's to send: [`VoiceSessions::ready`] makes it.
             Self::Ready { .. } => false,
+            // A listener's alone.
+            Self::Join(_) => false,
         }
     }
 }
@@ -974,6 +989,7 @@ mod tests {
             kind: SessionKind::Call,
             web_call: None,
             summary: None,
+            join: None,
         }
     }
 
@@ -1526,6 +1542,7 @@ mod tests {
             kind: SessionKind::Call,
             web_call: None,
             summary: None,
+            join: None,
         };
         let json = serde_json::to_value(&brief).expect("serialize");
         assert!(
