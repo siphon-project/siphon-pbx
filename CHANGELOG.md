@@ -93,6 +93,9 @@ All notable changes to siphon-pbx are documented here. The format follows
   five times.
 - **A voice bot on a WebSocket takeover hears every format its answer settled.** The takeover decoded only the first
   answered format, so a far end that sent the second had every packet refused (siphon-rtp 1.7.0).
+- **A call placed to a WhatsApp user answers Meta's challenge with the number's digits.** The digest username was
+  the business number with its `+`, where Meta's SIP guide has the digits alone (the `+` stays in From and
+  `P-Asserted-Identity`), so Meta refused every placed call.
 
 ### Changed
 

@@ -53245,7 +53245,8 @@ async fn a_whatsapp_numbers_sip_password_is_sealed_to_its_row_and_never_shown() 
         .expect("account")
     {
         OutboundAccount::Ready(credentials) => {
-            assert_eq!(credentials.username.as_str(), "+15550100123");
+            // Meta's digest username is the number's digits, without the `+` its URIs carry.
+            assert_eq!(credentials.username.as_str(), "15550100123");
             assert_eq!(credentials.password.as_str(), "meta-sip-secret-1");
             assert!(!format!("{credentials:?}").contains("meta-sip-secret-1"));
         }

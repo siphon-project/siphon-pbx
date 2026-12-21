@@ -616,7 +616,7 @@ chmod 644 "$meta_directory/key.pem" "$meta_directory/cert.pem"
 meta_log="$work/out/meta.jsonl"
 : >"$meta_log"
 meta_container="$(in_namespace --detach --volume "$meta_directory:/meta:ro" "$python_image" python /e2e/whatsapp_meta.py \
-  --listen 127.0.0.1:5099 --cert /meta/cert.pem --key /meta/key.pem --username "$outbound_number" \
+  --listen 127.0.0.1:5099 --cert /meta/cert.pem --key /meta/key.pem --username "${outbound_number#+}" \
   --password "$meta_password" --log /out/meta.jsonl --talk 6)"
 helpers="$helpers $meta_container"
 wait_logged "$meta_container" '^LISTENING' "the fake Meta edge did not start"
@@ -683,7 +683,7 @@ for _ in $(seq 20); do
   sleep 1
 done
 meta_events '[.[] | select(.event == "invite")] | .[2:]' | jq -e --arg business "$outbound_number" --arg callee "$callee_number" '
-  length == 2 and .[0].digest == "missing" and .[1].digest == "ok" and .[1].digest_username == $business
+  length == 2 and .[0].digest == "missing" and .[1].digest == "ok" and .[1].digest_username == ($business | ltrimstr("+"))
   and (.[1].uri | startswith("sip:" + $callee + "@"))
   and (.[1].from | contains("sip:" + $business + "@")) and (.[1].p_asserted_identity | contains("sip:" + $business + "@"))
   and .[1].offer.transport == "RTP/SAVP" and (.[1].offer_rtpmap | to_entries | map(.value | ascii_downcase) | any(startswith("opus/")))' \

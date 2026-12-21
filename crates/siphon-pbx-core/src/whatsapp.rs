@@ -37,12 +37,12 @@ pub struct WhatsAppNumber {
 
 /// The digest username Meta expects for a business number.
 ///
-/// **Unverified against a live Meta number.** Meta's documentation names the business phone number as the
-/// SIP user without saying whether the `+` is part of it; this is the number as E.164 with its `+`, which is
-/// also how it is stored and presented. One function, so a real-number test that finds the other form
-/// changes it here and nowhere else.
+/// Meta's SIP guide requires the digest `username` to match the user part of the From, "the fully normalized
+/// business phone number", and its example answers a challenge for `From: sip:+12145551869@...` with
+/// `username="12145551869"`: the digits without the `+`, which stays in the URIs only. Stored numbers are E.164
+/// with the `+` ([`check_number`]), so it is dropped here, the one place the username is made.
 pub fn digest_username(number: &str) -> String {
-    number.to_owned()
+    number.strip_prefix('+').unwrap_or(number).to_owned()
 }
 
 /// What a call placed from a business number has to work with.
@@ -458,5 +458,12 @@ mod tests {
         for nobodys in ["", "201", "+201", "0155501", "sip", "1555010012x"] {
             assert_eq!(delivered_number(nobodys), None, "{nobodys:?}");
         }
+    }
+
+    #[test]
+    fn the_digest_username_is_the_business_number_without_its_plus() {
+        // Meta's SIP guide: `Proxy-Authorization: Digest username="12145551869", realm="wa.meta.vc"` for a
+        // business presenting `From: sip:+12145551869@...`. The `+` stays in the URI only.
+        assert_eq!(digest_username("+15550100123"), "15550100123");
     }
 }
