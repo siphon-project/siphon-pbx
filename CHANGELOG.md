@@ -105,6 +105,9 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Changed
 
+- **siphon-sip 1.25.3.** A call an app client places keeps its data channel's media on every engine call a
+  controller dial or bridge mints for it, a call to an app whose channel is up rings on it without a wake, and an
+  originate group's losing branches are cancelled with `Reason: SIP;cause=200`.
 - **siphon-sip 1.25.1, siphon-rtp 1.9.0, control client 0.22.0.** A bridge offer answered 491 is retried and a
   re-INVITE waits for its ACK, and a fast 401/407 on an outbound leg is answered instead of forwarded, which
   removes two races between nodes. A gateway setting always comes from the leg's own group. RTCP is translated
