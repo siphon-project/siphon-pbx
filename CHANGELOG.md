@@ -84,6 +84,12 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **An inbound flow's dial out sends on a number delivered without its leading `+`.** A carrier that delivers the
+  full international number without the `+` reached the flow claiming it, but a Dial out in the E.164 or national
+  form read the digits as a desk phone's dial, found no number in them and ended the call with a 500 at
+  `no_route`. On an inbound flow the dial out now reads the number the way the router does (the delivered
+  reading `caller.number` already uses); an outbound flow still reads a phone's dial by its prefixes. The
+  telephony e2e proves it on the wire.
 - **The hop leg between two nodes no longer latches onto an old media endpoint.** A call that crosses nodes (a phone
   registered on the other node, a trunk it owns) keeps its hop leg's source gate on the signalled address and never
   learns one from media, so a re-offer moves the destination at once instead of leaving the leg refusing the new

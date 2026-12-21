@@ -8913,6 +8913,60 @@ fi
 printf '   (the carrier was sent History-Info alone)\n'
 
 fi
+if step 2+13 "a number delivered without its leading + is sent on in E.164 by an inbound flow's dial out"; then
+# A carrier commonly delivers the full international number with its `+` left off, and the router already
+# takes it as the number a flow claims in the `+` form. The dial out has to read it the same way: read as a
+# desk phone's dial it names no number in E.164, and the call used to end in a 500 at the dial out with
+# `no_route` and nothing placed. A carrier answering busy is what ends this call, so the caller's 486 proves
+# the INVITE was placed and the far end's answer relayed, where the old reading gave a 500 and no INVITE.
+# What the carrier received is read from its own log, never from what this PBX meant to send.
+mkdir -p "$work/carrier-delivered"
+chmod 777 "$work/carrier-delivered"
+cp "$here/carrier_busy_uas.xml" "$work/carrier-delivered/carrier_busy_uas.xml"
+delivered_flow="$(publish_flow "$(jq -cn --arg trunk "$carrier_trunk" '{
+  name: "Send the delivered number on",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550154"]}},
+    {id: "onward", position: {x: 200, y: 0}, block: {type: "dial_out", trunks: [$trunk],
+      number: {form: "e164"}, caller_id: {from: "trunk"}, ring_secs: 20}}
+  ],
+  edges: [{from: "inbound", port: "next", to: "onward"}]
+}')")"
+rm -f "$work"/carrier-delivered/carrier_busy_uas_*_messages.log
+carrier_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/carrier-delivered:/carrier" --workdir /carrier \
+  "$sipp_image" -sf /carrier/carrier_busy_uas.xml \
+  -i "$stack_address" -p 5090 -m 1 -timeout 120s -trace_msg -aa)"
+# `-aa` answers siphon-sip's OPTIONS probe, and the call is held back until one was seen, so the INVITE goes
+# to a gateway that is up (the reason the bot caller ID cases give).
+for _ in $(seq 140); do
+  grep -qs '^OPTIONS sip:' "$work"/carrier-delivered/carrier_busy_uas_*_messages.log 2>/dev/null && break
+  sleep 0.25
+done
+call_id="e2e-delivered-no-plus-$run@example.invalid"
+place_call 15550154 486 "$call_id"
+timeout 60 docker wait "$carrier_container" >/dev/null 2>&1 || true
+delivered_received=""
+for _ in $(seq 30); do
+  delivered_received="$(cat "$work"/carrier-delivered/carrier_busy_uas_*_messages.log 2>/dev/null | tr -d '\r' |
+    awk '/^INVITE sip:/ { keep = 1 } keep { print } keep && /^$/ { exit }')"
+  [ -n "$delivered_received" ] && break
+  sleep 0.5
+done
+docker rm --force "$carrier_container" >/dev/null 2>&1 || true
+carrier_container=""
+grep -qE '^INVITE sip:\+15550154@' <<<"$delivered_received" ||
+  fail "the carrier was not sent the delivered number in E.164: ${delivered_received:-nothing}"
+record="$(call_record "$call_id")"
+# The record names the number in E.164 and its path trace keeps the user part as the carrier delivered it
+# (the +-less DID step reads the same two), so this was the +-less delivery and not a `+` form.
+jq -e --arg flow "$delivered_flow" '.flow_id == $flow and .dialled_number == "+15550154"
+  and .final_code == 486 and ([.trace[]?.reason? // empty] | any(startswith("call to 15550154 ")))' \
+  <<<"$record" >/dev/null ||
+  fail "the call sent on from a number delivered without its + was kept as $record"
+printf '   (delivered 15550154, sent on as +15550154)\n'
+
+fi
 if step 2+13 "an extension's outbound caller ID is the number its call out presents, and never the bare extension"; then
 # What the carrier receives is what this asserts, read from the INVITE the SIPp carrier itself logged. A flow
 # whose dial out says "whoever is calling" used to send the INVITE's From user, which for a desk phone is its

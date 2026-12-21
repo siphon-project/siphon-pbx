@@ -5132,6 +5132,81 @@ fn without_a_dialling_plan_a_dial_out_still_sends_a_number_the_trunk_takes_as_di
     );
 }
 
+/// A call delivered to one of our numbers with its `+` left off, as carriers commonly send it, that an
+/// inbound flow sends straight on through a trunk in `form`.
+fn delivered_and_sent_on(form: NumberForm) -> Simulation {
+    let flow = Build::new()
+        .node(
+            "out",
+            Block::DialOut(DialOut {
+                trunks: vec![TrunkId::from("carrier")],
+                every_outbound_trunk: false,
+                whatsapp: None,
+                number: form,
+                caller_id: CallerId::Trunk,
+                ring_secs: 30,
+            }),
+        )
+        .wire("in", port::NEXT, "out")
+        .finish();
+    let scenario = Scenario {
+        dialled_number: "995550100".to_owned(),
+        caller_number: "+15550199".to_owned(),
+        outside: Some(OutsideAnswer::Answers { after_ms: 2_000 }),
+        ..scenario(WEDNESDAY_1728)
+    };
+    run_with(flow, &with_trunk(), &scenario)
+}
+
+#[test]
+fn an_inbound_dial_out_reads_a_number_delivered_without_its_plus_as_e164() {
+    let simulation = delivered_and_sent_on(NumberForm::E164);
+    assert_eq!(
+        commanded_dial_out(&simulation),
+        Some((vec![TrunkId::from("carrier")], "+995550100".to_owned()))
+    );
+    let simulation = delivered_and_sent_on(NumberForm::NationalDialling);
+    assert_eq!(
+        commanded_dial_out(&simulation),
+        Some((vec![TrunkId::from("carrier")], "05550100".to_owned()))
+    );
+}
+
+#[test]
+fn an_inbound_dial_out_sends_a_delivered_number_as_it_came_when_the_trunk_asks_for_that() {
+    let simulation = delivered_and_sent_on(NumberForm::AsDialled);
+    assert_eq!(
+        commanded_dial_out(&simulation),
+        Some((vec![TrunkId::from("carrier")], "995550100".to_owned()))
+    );
+}
+
+#[test]
+fn an_outbound_dial_out_still_reads_the_digits_the_way_a_desk_phone_dialled_them() {
+    // The same digits typed at a desk carry no prefix, so they name no number in E.164: the delivered reading
+    // belongs to inbound calls only, and a desk phone's dial is not second-guessed into a call abroad.
+    let flow = Build::outbound()
+        .node("out", dial_out_block())
+        .wire("in", port::NEXT, "out")
+        .finish();
+    let simulation = run_with(flow, &with_trunk(), &dialling("995550100"));
+    assert_eq!(
+        ended_at_node(&simulation),
+        format!("end:out:{}", port::NO_ROUTE)
+    );
+    assert_eq!(commanded_dial_out(&simulation), None);
+    // The positive control: the same flow places the number written the way a desk dials it abroad.
+    let flow = Build::outbound()
+        .node("out", dial_out_block())
+        .wire("in", port::NEXT, "out")
+        .finish();
+    let simulation = run_with(flow, &with_trunk(), &dialling("00995550100"));
+    assert_eq!(
+        commanded_dial_out(&simulation),
+        Some((vec![TrunkId::from("carrier")], "+995550100".to_owned()))
+    );
+}
+
 #[test]
 fn without_a_dialling_plan_a_dial_out_that_needs_one_says_so_on_its_no_route_port() {
     let flow = Build::outbound()
