@@ -1156,6 +1156,7 @@ impl Run<'_> {
                 kind: siphon_pbx_core::voice_sessions::SessionKind::Call,
                 web_call: None,
                 summary: None,
+                join: None,
             };
             let reports = services.voice_sessions.open(token.clone(), &owner, brief);
             let channel = self.next_channel();
@@ -1177,6 +1178,7 @@ impl Run<'_> {
                     media: reached.media,
                     audio: reached.audio,
                     resumed: None,
+                    joined: None,
                 }),
                 from: leg.from.clone(),
                 from_display: None,

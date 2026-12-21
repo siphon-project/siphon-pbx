@@ -962,6 +962,37 @@ impl CallControl for FakeControl {
             .push(ws_uri);
         self.other("attach_bot")
     }
+    fn take_over_party(
+        &self,
+        _party: siphon_pbx_core::call_join::JoinParty,
+        _origin: CallerOrigin,
+        _bot: crate::control::BotLeg,
+        _ws_uri: String,
+    ) -> VerbFuture<'_> {
+        self.other("take_over_party")
+    }
+    fn join_bot(
+        &self,
+        _whisper_to: Option<siphon_pbx_core::call_join::JoinParty>,
+        _origin: CallerOrigin,
+        _bot: crate::control::BotLeg,
+        _ws_uri: String,
+    ) -> VerbFuture<'_> {
+        self.other("join_bot")
+    }
+    fn end_join(&self) -> VerbFuture<'_> {
+        self.other("end_join")
+    }
+    fn hold_party(
+        &self,
+        _party: siphon_pbx_core::call_join::JoinParty,
+        _source: crate::control::HoldSource,
+    ) -> VerbFuture<'_> {
+        self.other("hold_party")
+    }
+    fn release_party(&self, _party: siphon_pbx_core::call_join::JoinParty) -> VerbFuture<'_> {
+        self.other("release_party")
+    }
     fn reject_refer(&self, _code: u16, _reason: &'static str) -> VerbFuture<'_> {
         self.other("reject_refer")
     }
@@ -1686,6 +1717,7 @@ fn an_originate_to_a_bot_anchors_with_exactly_the_settings_it_changes() {
             media: BotMedia::BotTurns,
             audio,
             resumed: None,
+            joined: None,
         }),
         from: None,
         from_display: None,
@@ -4322,6 +4354,7 @@ fn an_originate_to_whatsapp_is_barred_credentialed_and_offered_early_and_a_carri
             media: BotMedia::BotTurns,
             audio: AudioSettings::default(),
             resumed: None,
+            joined: None,
         }),
         from: Some("sip:+15550123@wa.meta.vc".to_owned()),
         from_display: None,

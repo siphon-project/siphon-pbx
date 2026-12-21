@@ -18,11 +18,12 @@ use tokio::sync::mpsc;
 
 use crate::actor::CallInput;
 use crate::control::{
-    BotLeg, CallControl, CallerOrigin, ImsLeg, NodeLeg, OutboundLeg, PresentedCaller, RecordedSide,
+    BotLeg, CallControl, CallerOrigin, HoldSource, ImsLeg, NodeLeg, OutboundLeg, PresentedCaller, RecordedSide,
     RecordingFuture, RecordingKind, RingTarget, SourcePlacement, TeamsCaller, TeamsHop, TeamsLeg,
     TeeShape, VerbError, VerbFuture, WhenAnswered,
 };
 use crate::legs::{Branch, BranchEnd};
+use siphon_pbx_core::call_join::JoinParty;
 use siphon_pbx_core::calls::LegOutcome;
 use siphon_pbx_core::trunks;
 use siphon_pbx_flow::executor::TransferVerdict;
@@ -437,6 +438,89 @@ impl CallControl for LiveCall {
             );
             self.call
                 .command("stream_start", arguments)
+                .await
+                .map(|_reply| ())
+                .map_err(verb_error)
+        })
+    }
+
+    fn take_over_party(
+        &self,
+        party: JoinParty,
+        origin: CallerOrigin,
+        bot: BotLeg,
+        ws_uri: String,
+    ) -> VerbFuture<'_> {
+        Box::pin(async move {
+            let arguments = take_over_arguments(party, origin, &bot, &ws_uri);
+            tracing::info!(
+                party = party.as_str(),
+                profile = bot_profile(origin, bot.media),
+                media = bot.media.as_str(),
+                media_flags = %arguments.get("media_flags").unwrap_or(&serde_json::Value::Null),
+                "handing one party of the call to a voice bot a listener brought in"
+            );
+            self.call
+                .command("stream_start", arguments)
+                .await
+                .map(|_reply| ())
+                .map_err(verb_error)
+        })
+    }
+
+    fn join_bot(
+        &self,
+        whisper_to: Option<JoinParty>,
+        origin: CallerOrigin,
+        bot: BotLeg,
+        ws_uri: String,
+    ) -> VerbFuture<'_> {
+        Box::pin(async move {
+            let arguments = join_arguments(whisper_to, origin, &bot, &ws_uri);
+            tracing::info!(
+                whisper_to = whisper_to.map(JoinParty::as_str),
+                profile = bot_profile(origin, bot.media),
+                media = bot.media.as_str(),
+                media_flags = %arguments.get("media_flags").unwrap_or(&serde_json::Value::Null),
+                "putting a voice bot a listener brought in onto the call"
+            );
+            self.call
+                .command("stream_start", arguments)
+                .await
+                .map(|_reply| ())
+                .map_err(verb_error)
+        })
+    }
+
+    fn end_join(&self) -> VerbFuture<'_> {
+        Box::pin(async move {
+            self.call
+                .command("stream_stop", end_join_arguments())
+                .await
+                .map(|_reply| ())
+                .map_err(verb_error)
+        })
+    }
+
+    fn hold_party(&self, party: JoinParty, source: HoldSource) -> VerbFuture<'_> {
+        Box::pin(async move {
+            let reply = self
+                .call
+                .command("play", hold_party_arguments(party, &source))
+                .await
+                .map_err(verb_error)?;
+            warn_if_the_loop_ends(
+                &reply,
+                "the hold music for the party a take-over left behind",
+            );
+            Ok(())
+        })
+    }
+
+    fn release_party(&self, party: JoinParty) -> VerbFuture<'_> {
+        Box::pin(async move {
+            self.call
+                .command("stop", release_party_arguments(party))
                 .await
                 .map(|_reply| ())
                 .map_err(verb_error)
@@ -1549,6 +1633,104 @@ fn with_resumed(
         );
     }
     arguments
+}
+
+/// Add to a hand-over's `metadata` why a listener brought the bot in: `{"joined": {"mode", "party"?,
+/// "reason"}}`, which the bot reads in the `start` frame its socket opens with. Merged into the `metadata`
+/// [`with_resumed`] may already have made, never replacing it; a hand-over that joined nothing gets the
+/// arguments back untouched.
+fn with_joined(
+    mut arguments: serde_json::Value,
+    joined: Option<&crate::control::JoinedAs>,
+) -> serde_json::Value {
+    let Some(joined) = joined else {
+        return arguments;
+    };
+    let mut note = serde_json::json!({
+        "mode": joined.mode.as_str(),
+        "reason": joined.reason,
+    });
+    if let (Some(party), Some(fields)) = (joined.party, note.as_object_mut()) {
+        fields.insert("party".to_owned(), party.as_str().into());
+    }
+    if let Some(object) = arguments.as_object_mut() {
+        let metadata = object
+            .entry("metadata")
+            .or_insert_with(|| serde_json::json!({}));
+        if let Some(fields) = metadata.as_object_mut() {
+            fields.insert("joined".to_owned(), note);
+        }
+    }
+    arguments
+}
+
+/// The `stream_start` arguments that give one party of a bridged call to a listener's bot: the bridge a
+/// takeover has always been, with `party` naming which of the two it replaces (siphon-sip 1.26.0).
+///
+/// **`party` is always sent, `caller` included**, so what the listener asked for is what the engine is told
+/// rather than what its default happens to be.
+fn take_over_arguments(
+    party: JoinParty,
+    origin: CallerOrigin,
+    bot: &BotLeg,
+    ws_uri: &str,
+) -> serde_json::Value {
+    let mut arguments = bot_bridge_arguments(origin, bot.media, ws_uri);
+    arguments["party"] = party.as_str().into();
+    with_joined(
+        with_resumed(
+            with_media_flags(arguments, "stream_start", bot),
+            bot.resumed,
+        ),
+        bot.joined.as_ref(),
+    )
+}
+
+/// The `stream_start` arguments that put a listener's bot onto a bridged call as a third voice
+/// (`mode: "join"`), or as one that speaks to a single party (`whisper_to`). Absent `whisper_to` is the
+/// three-way join: the field is left out, never sent as `null`.
+fn join_arguments(
+    whisper_to: Option<JoinParty>,
+    origin: CallerOrigin,
+    bot: &BotLeg,
+    ws_uri: &str,
+) -> serde_json::Value {
+    let mut arguments = serde_json::json!({
+        "ws_uri": ws_uri,
+        "mode": "join",
+        "profile": bot_profile(origin, bot.media),
+    });
+    if let Some(party) = whisper_to {
+        arguments["whisper_to"] = party.as_str().into();
+    }
+    with_joined(
+        with_resumed(
+            with_media_flags(arguments, "stream_start", bot),
+            bot.resumed,
+        ),
+        bot.joined.as_ref(),
+    )
+}
+
+/// The `stream_stop` arguments that end a join or a whisper and nothing else: `mode` names it, so a call
+/// that also carries tees and a bridge loses neither.
+fn end_join_arguments() -> serde_json::Value {
+    serde_json::json!({ "mode": "join" })
+}
+
+/// The `play` arguments for hold music to one party only: the endless play a queue's music is, with `party`.
+fn hold_party_arguments(party: JoinParty, source: &HoldSource) -> serde_json::Value {
+    let mut arguments = match source {
+        HoldSource::File(path) => looping_play_arguments(path),
+        HoldSource::Tone(tone) => looping_tone_arguments(tone),
+    };
+    arguments["party"] = party.as_str().into();
+    arguments
+}
+
+/// The `stop` arguments that stop a playback to one party only.
+fn release_party_arguments(party: JoinParty) -> serde_json::Value {
+    serde_json::json!({ "party": party.as_str() })
 }
 
 /// A bot hand-over's arguments with siphon-sip's per-call `media_flags` beside the `profile`: exactly the
@@ -3471,6 +3653,7 @@ mod tests {
             media: BotMedia::BotTurns,
             audio,
             resumed: None,
+            joined: None,
         }
     }
 
@@ -3537,6 +3720,172 @@ mod tests {
         let plain = with_resumed(arguments(), None);
         assert_eq!(plain, arguments());
         assert!(plain.get("metadata").is_none(), "{plain}");
+    }
+
+    /// What a bot a listener brought in is told, with the reason, for the arguments below.
+    fn joined_as(
+        mode: siphon_pbx_core::call_join::JoinMode,
+        party: Option<JoinParty>,
+    ) -> crate::control::JoinedAs {
+        crate::control::JoinedAs {
+            mode,
+            party,
+            reason: "keyword heard".to_owned(),
+        }
+    }
+
+    fn joining_leg(joined: Option<crate::control::JoinedAs>) -> BotLeg {
+        BotLeg {
+            joined,
+            ..leg(siphon_pbx_core::voice_bot_audio::AudioSettings::default())
+        }
+    }
+
+    /// **The exact JSON siphon-sip 1.26.0 is sent**, as text against literals: the names are the agreed ones
+    /// (`party` on the bridge) and a field that is not in the contract is a field the engine may refuse.
+    #[test]
+    fn a_take_over_sends_the_bridge_with_the_party_it_replaces_and_why_in_the_metadata() {
+        use siphon_pbx_core::call_join::JoinMode;
+        for party in [JoinParty::Caller, JoinParty::Callee] {
+            let sent = take_over_arguments(
+                party,
+                CallerOrigin::RegisteredPhone,
+                &joining_leg(Some(joined_as(JoinMode::TakeOver, Some(party)))),
+                "wss://bot.test/c",
+            );
+            // The profile's own name is the media rule's, so it is read from the one function that makes it.
+            let profile = bot_profile(CallerOrigin::RegisteredPhone, BotMedia::BotTurns);
+            assert_eq!(
+                sent,
+                serde_json::json!({
+                    "ws_uri": "wss://bot.test/c",
+                    "mode": "bridge",
+                    "profile": profile,
+                    "party": party.as_str(),
+                    "metadata": {"joined": {
+                        "mode": "take_over",
+                        "party": party.as_str(),
+                        "reason": "keyword heard"
+                    }}
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn a_join_sends_mode_join_with_no_whisper_to_and_a_whisper_names_who_hears_it() {
+        use siphon_pbx_core::call_join::JoinMode;
+        let origin = CallerOrigin::Elsewhere;
+        let profile = bot_profile(origin, BotMedia::BotTurns);
+        // The three-way join: no `whisper_to` key at all, never `null`.
+        let three_way = join_arguments(
+            None,
+            origin,
+            &joining_leg(Some(joined_as(JoinMode::Join, None))),
+            "wss://bot.test/c",
+        );
+        assert_eq!(
+            three_way,
+            serde_json::json!({
+                "ws_uri": "wss://bot.test/c",
+                "mode": "join",
+                "profile": profile,
+                "metadata": {"joined": {"mode": "join", "reason": "keyword heard"}}
+            })
+        );
+        assert!(three_way.get("whisper_to").is_none(), "{three_way}");
+        // The whisper, to each party.
+        for party in [JoinParty::Caller, JoinParty::Callee] {
+            let whisper = join_arguments(
+                Some(party),
+                origin,
+                &joining_leg(Some(joined_as(JoinMode::Whisper, Some(party)))),
+                "wss://bot.test/c",
+            );
+            assert_eq!(
+                whisper,
+                serde_json::json!({
+                    "ws_uri": "wss://bot.test/c",
+                    "mode": "join",
+                    "profile": profile,
+                    "whisper_to": party.as_str(),
+                    "metadata": {"joined": {
+                        "mode": "whisper",
+                        "party": party.as_str(),
+                        "reason": "keyword heard"
+                    }}
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn a_take_over_and_a_join_carry_the_bots_own_audio_settings_as_media_flags() {
+        use siphon_pbx_core::call_join::JoinMode;
+        let leg = BotLeg {
+            joined: Some(joined_as(JoinMode::Join, None)),
+            ..leg(echo_off())
+        };
+        for sent in [
+            take_over_arguments(JoinParty::Caller, CallerOrigin::Elsewhere, &leg, "wss://x"),
+            join_arguments(None, CallerOrigin::Elsewhere, &leg, "wss://x"),
+        ] {
+            assert_eq!(
+                sent["media_flags"],
+                serde_json::json!({"echo_cancellation": false}),
+                "{sent}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hand_over_that_joined_nothing_sends_no_joined_metadata() {
+        // The control for the above: the voice block's own attach has no `joined`, nor a `party`.
+        let plain = with_joined(
+            bot_bridge_arguments(CallerOrigin::Elsewhere, BotMedia::BotTurns, "wss://x"),
+            None,
+        );
+        assert!(plain.get("metadata").is_none(), "{plain}");
+        assert!(plain.get("party").is_none(), "{plain}");
+    }
+
+    #[test]
+    fn a_joined_reason_is_merged_into_the_metadata_a_breakout_made_and_never_replaces_it() {
+        use siphon_pbx_core::call_join::JoinMode;
+        let merged = with_joined(
+            with_resumed(
+                bot_bridge_arguments(CallerOrigin::Elsewhere, BotMedia::BotTurns, "wss://x"),
+                Some(siphon_pbx_flow::executor::Resumed::Breakout),
+            ),
+            Some(&joined_as(JoinMode::Join, None)),
+        );
+        assert_eq!(merged["metadata"]["resumed"], "breakout");
+        assert_eq!(merged["metadata"]["joined"]["mode"], "join");
+    }
+
+    #[test]
+    fn hold_music_to_one_party_is_the_endless_play_with_the_party_named() {
+        assert_eq!(
+            hold_party_arguments(
+                JoinParty::Callee,
+                &HoldSource::File("/prompts/hold.wav".into())
+            ),
+            serde_json::json!({"file": "/prompts/hold.wav", "repeat": "inf", "party": "callee"})
+        );
+        assert_eq!(
+            hold_party_arguments(JoinParty::Caller, &HoldSource::Tone("ringback_eu".into())),
+            serde_json::json!({"tone": "ringback_eu", "repeat": "inf", "party": "caller"})
+        );
+        assert_eq!(
+            release_party_arguments(JoinParty::Callee),
+            serde_json::json!({"party": "callee"})
+        );
+    }
+
+    #[test]
+    fn ending_a_join_stops_the_join_and_names_no_other_mode() {
+        // `mode: join`, so a call that also has a bridge and tees loses neither.
+        assert_eq!(end_join_arguments(), serde_json::json!({"mode": "join"}));
     }
 
     #[test]

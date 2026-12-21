@@ -52,6 +52,7 @@ use crate::unroutable::{self, UnroutableCalls};
 
 mod consult_recording;
 use consult_recording::take_a_source_off;
+mod listener_join;
 mod recording_stop;
 mod translation;
 mod trunk_limits;
@@ -232,6 +233,10 @@ pub enum CallInput {
     /// The bot reported what it made of the conversation. Untrusted: the executor checks it against the
     /// block's declared options before routing anything.
     VoiceReported { report: VoiceReport },
+    /// What the bot a listener brought into the call reported. Its own input and never the flow's: the flow
+    /// is long past, and a bot it was not given has no say in where the call goes. See the `listener_join`
+    /// module.
+    JoinBotReported { report: VoiceReport },
     /// What came of telling a bot about the call (a Prepare bot block): the bot took the post, needs none,
     /// or could not be told, with the reason. Carried into the mailbox by the task that made the post, so
     /// the actor never waits on it.
@@ -1619,6 +1624,7 @@ pub(crate) async fn run_flow(
         pool_slot: None,
         bot_attached: false,
         listener: None,
+        joined: None,
         inputs,
         queued: None,
         alerting: None,
@@ -1704,6 +1710,25 @@ pub(crate) async fn run_flow(
                     // happens to it afterwards is exactly what a ring that was answered produces — so
                     // the pickup reports its own answer and then hands the flow the same event an
                     // answer would have.
+                    // A listener asks for a voice bot to be brought into the call. Answered here and never
+                    // given to the flow: a connected call is past its flow, and the answer leaves the call
+                    // as it was whenever it is a refusal.
+                    Some(CallInput::VoiceReported { report: VoiceReport::Join(request) }) => {
+                        calling
+                            .listener_asks_to_join(request, &mut executor, services, &tenant, directory.as_ref())
+                            .await;
+                        continue;
+                    }
+                    // What the bot it brought in said, or that it is gone: its turn ends and the call goes on
+                    // between its two parties.
+                    Some(CallInput::JoinBotReported { report }) => {
+                        calling.the_joined_bot_reported(report, &mut executor, services).await;
+                        continue;
+                    }
+                    Some(CallInput::VoiceBotGone { ref reason }) if calling.joined.is_some() => {
+                        calling.the_joined_bot_is_gone(reason, &mut executor, services).await;
+                        continue;
+                    }
                     Some(CallInput::PickUpByAnotherPhone { by, channel, answer }) => {
                         match calling.taken_over_by_another_phone(by, channel, answer, services).await {
                             Some(event) => event,
@@ -2140,6 +2165,15 @@ pub(crate) async fn run_flow(
     calling.release_voice(services);
     // And the listener's session, for the same reason: its token must not outlive the call it names.
     calling.release_listener(services);
+    // And the bot that listener brought in, whose turn ends with the call: its session closes and the path
+    // says so. Nothing is sent to the engine for a call that is over.
+    calling
+        .end_the_join(
+            siphon_pbx_core::call_join::JoinEnd::CallEnded,
+            &mut executor,
+            services,
+        )
+        .await;
     calling.discard_remote_audio(services).await;
     // And a bot a Prepare bot block got ready that nothing took: a caller who hung up while it was ringing,
     // or a flow that ended there. Told once that the call is not coming, and its token dies with the call.
@@ -2478,6 +2512,9 @@ struct Calling<'a> {
     /// The session a Listen step opened for this call's listener, while there is one. Closed with the call, on
     /// every path, so its token dies with what it names; the copy it names is [`Calling::media`]'s tee.
     listener: Option<SessionToken>,
+    /// The bot that listener brought into the call, from the moment it is on until it lets go. See
+    /// [`listener_join`].
+    joined: Option<listener_join::ActiveJoin>,
     /// The transcription this call is having, once a Transcribe step has started one. A per-call media
     /// intent that outlives the step: the flow leaves by `next` and the copy runs to the end of the call,
     /// which is what `siphon_pbx_flow::model::Transcribe` means by "from here on" and what the validator's
@@ -7392,6 +7429,7 @@ impl Calling<'_> {
             kind: siphon_pbx_core::voice_sessions::SessionKind::Call,
             web_call: self.call_facts.web_call.clone(),
             summary: None,
+            join: None,
         };
         let ws_uri = endpoint.for_call(token.as_str());
         // A bot already on the line loses its session before the new one opens, so a late report from the
@@ -7466,6 +7504,7 @@ impl Calling<'_> {
             media: reached.media,
             audio: reached.audio,
             resumed: None,
+            joined: None,
         };
         // A listener's copy stands down before the bot is given the leg: the engine refuses a takeover on a
         // teed call, and a tee on a taken-over one. Not the call's failure: the copy is a record, and the bot
@@ -7721,6 +7760,7 @@ impl Calling<'_> {
             kind: siphon_pbx_core::voice_sessions::SessionKind::Call,
             web_call: self.call_facts.web_call.clone(),
             summary: None,
+            join: None,
         };
         let reports = services
             .voice_sessions
@@ -8121,15 +8161,17 @@ impl Calling<'_> {
             kind: siphon_pbx_core::voice_sessions::SessionKind::Listen,
             web_call: self.call_facts.web_call.clone(),
             summary: None,
+            join: None,
         };
         let owner = SessionOwner {
             tenant: tenant.clone(),
             bot: siphon_pbx_core::VoiceBotId::new(bot.as_str()),
         };
         let ws_uri = reached.endpoint.for_call(token.as_str());
-        // A listener reports nothing, so nothing reads the channel: dropping the receiver is how the session
-        // is opened without a forwarder to leak.
-        drop(services.voice_sessions.open(token.clone(), &owner, brief));
+        // A listener reports nothing of the call, but it may ask for a bot to be brought into it, which
+        // arrives as a report on its session. The forwarder ends by itself when the session is closed.
+        let asks = services.voice_sessions.open(token.clone(), &owner, brief);
+        tokio::spawn(forward_reports(asks, self.inputs.clone()));
         // A second Listen step on one call re-points the listener's tee (it is one name to the engine), so
         // the first listener's session has nothing left to serve and is closed rather than left open.
         self.release_listener(services);
@@ -9042,6 +9084,7 @@ impl Calling<'_> {
             kind: siphon_pbx_core::voice_sessions::SessionKind::Consult,
             web_call: None,
             summary: Some(summary),
+            join: None,
         };
         let owner = SessionOwner {
             tenant: tenant.clone(),
@@ -9065,6 +9108,7 @@ impl Calling<'_> {
                 media: reached.media,
                 audio: reached.audio,
                 resumed: None,
+                joined: None,
             }),
             from,
             from_display,
@@ -9427,6 +9471,7 @@ impl Calling<'_> {
             media: voice.media,
             audio: voice.audio,
             resumed,
+            joined: None,
         };
         let ws_uri = voice.ws_uri.clone();
         self.media
@@ -10658,6 +10703,18 @@ impl Calling<'_> {
                             .to_owned(),
                     }
                 }
+                // A listener's request to bring a bot in is answered where it arrives, and a flow has no say.
+                VoiceReport::Join(request) => {
+                    request
+                        .reply
+                        .answer(siphon_pbx_core::call_join::JoinAnswer::Refused {
+                            reason: siphon_pbx_core::call_join::JoinRefusal::NotServed,
+                            message: "the request could not be served".to_owned(),
+                        });
+                    Event::CommandFailed {
+                        reason: "a listener's request to join reached the flow unread".to_owned(),
+                    }
+                }
                 // The same for a request for a new call: answered where it arrives, never given to the flow.
                 VoiceReport::Originate(request) => {
                     request.reply.answer(OriginateAnswer::Refused {
@@ -10672,6 +10729,10 @@ impl Calling<'_> {
             },
             Some(CallInput::PrepareSettled { .. }) => Event::CommandFailed {
                 reason: "the answer to a bot's prepare post reached the flow unread".to_owned(),
+            },
+            // Read on the call's own path, where it arrives.
+            Some(CallInput::JoinBotReported { .. }) => Event::CommandFailed {
+                reason: "a joined bot's report reached the flow unread".to_owned(),
             },
             // Read on the call's own path, where it arrives.
             Some(CallInput::Consult(_)) => Event::CommandFailed {
@@ -11467,6 +11528,7 @@ pub(crate) mod tests {
     use super::*;
 
     mod call_events;
+    mod listener_join;
 
     /// The services an actor needs, with every one this PBX's placed calls do not touch answered by a fake
     /// that does nothing. For the tests of the code that places a call and then hands it to an actor
@@ -12010,6 +12072,28 @@ pub(crate) mod tests {
         /// names the media profile, and since siphon-sip 1.12.0 the attach names one too.
         AttachBot(CallerOrigin, BotLeg, String),
         DetachBot,
+        /// One party of the call given to a bot a listener brought in: which, where it came from, the bot's
+        /// leg (with why it was brought in) and the address dialled.
+        TakeOverParty(
+            siphon_pbx_core::call_join::JoinParty,
+            CallerOrigin,
+            BotLeg,
+            String,
+        ),
+        /// A bot a listener brought in as a third voice, or as a whisper to one party.
+        JoinBot(
+            Option<siphon_pbx_core::call_join::JoinParty>,
+            CallerOrigin,
+            BotLeg,
+            String,
+        ),
+        EndJoin,
+        /// Hold music to one party only.
+        HoldParty(
+            siphon_pbx_core::call_join::JoinParty,
+            crate::control::HoldSource,
+        ),
+        ReleaseParty(siphon_pbx_core::call_join::JoinParty),
         /// The final response a phone's transfer request was declined with, and the reason phrase
         /// beside it. Both are carried: the status is the decision, and the phrase is the only thing on
         /// the wire that distinguishes our answer from the `603 Decline` siphon-sip sends itself when
@@ -12151,6 +12235,17 @@ pub(crate) mod tests {
         answer_with_bot: Option<VerbError>,
         attach_bot: Option<VerbError>,
         detach_bot: Option<VerbError>,
+        /// What the engine answers a listener's bot being brought in, a take-over or a join alike.
+        join: Option<VerbError>,
+        /// What it answers the bot being let go (a detach for a take-over, a stop for a join).
+        end_join: Option<VerbError>,
+        /// What it answers hold music to one party, and stopping it.
+        hold_party: Option<VerbError>,
+        /// What reaches the call's mailbox once a listener's bot is on the call: its reports, its connection.
+        after_join: Vec<CallInput>,
+        /// Requests the listener makes **through its real session** (the registry, then the forwarder) the
+        /// moment the engine is first asked to copy the call to it.
+        listener_asks: Vec<siphon_pbx_core::call_join::JoinRequest>,
         /// Bots the engine cannot open a socket to: handed a call they never take it, whichever verb hands it.
         unreachable_bots: Vec<&'static str>,
         /// Calls other calls already hold on a pool's bots, as `(bot, count)`.
@@ -12419,6 +12514,11 @@ pub(crate) mod tests {
         unreachable_bots: Vec<&'static str>,
         attach_bot: Result<(), VerbError>,
         detach_bot: Result<(), VerbError>,
+        join: Result<(), VerbError>,
+        end_join: Result<(), VerbError>,
+        hold_party: Result<(), VerbError>,
+        after_join: Mutex<Vec<CallInput>>,
+        listener_asks: Mutex<Vec<siphon_pbx_core::call_join::JoinRequest>>,
         after_bot: Mutex<Vec<CallInput>>,
         refer: Result<(), VerbError>,
         after_refer: Vec<CallInput>,
@@ -12528,6 +12628,11 @@ pub(crate) mod tests {
                 unreachable_bots: plan.unreachable_bots.clone(),
                 attach_bot: plan.attach_bot.clone().map_or(Ok(()), Err),
                 detach_bot: plan.detach_bot.clone().map_or(Ok(()), Err),
+                join: plan.join.clone().map_or(Ok(()), Err),
+                end_join: plan.end_join.clone().map_or(Ok(()), Err),
+                hold_party: plan.hold_party.clone().map_or(Ok(()), Err),
+                after_join: Mutex::new(plan.after_join.clone()),
+                listener_asks: Mutex::new(plan.listener_asks.clone()),
                 after_bot: Mutex::new(plan.after_bot.clone()),
                 refer: plan.refer.clone().map_or(Ok(()), Err),
                 after_refer: plan.after_refer.clone(),
@@ -13117,6 +13222,51 @@ pub(crate) mod tests {
             Box::pin(async move { result })
         }
 
+        fn take_over_party(
+            &self,
+            party: siphon_pbx_core::call_join::JoinParty,
+            origin: CallerOrigin,
+            bot: BotLeg,
+            ws_uri: String,
+        ) -> VerbFuture<'_> {
+            self.keep_the_brief(&ws_uri);
+            self.record(Verb::TakeOverParty(party, origin, bot, ws_uri));
+            self.joined_result()
+        }
+
+        fn join_bot(
+            &self,
+            whisper_to: Option<siphon_pbx_core::call_join::JoinParty>,
+            origin: CallerOrigin,
+            bot: BotLeg,
+            ws_uri: String,
+        ) -> VerbFuture<'_> {
+            self.keep_the_brief(&ws_uri);
+            self.record(Verb::JoinBot(whisper_to, origin, bot, ws_uri));
+            self.joined_result()
+        }
+
+        fn end_join(&self) -> VerbFuture<'_> {
+            self.record(Verb::EndJoin);
+            let result = self.end_join.clone();
+            Box::pin(async move { result })
+        }
+
+        fn hold_party(
+            &self,
+            party: siphon_pbx_core::call_join::JoinParty,
+            source: crate::control::HoldSource,
+        ) -> VerbFuture<'_> {
+            self.record(Verb::HoldParty(party, source));
+            let result = self.hold_party.clone();
+            Box::pin(async move { result })
+        }
+
+        fn release_party(&self, party: siphon_pbx_core::call_join::JoinParty) -> VerbFuture<'_> {
+            self.record(Verb::ReleaseParty(party));
+            Box::pin(async move { Ok(()) })
+        }
+
         fn attach_tee(&self, stream_id: String, ws_uri: String, shape: TeeShape) -> VerbFuture<'_> {
             // **As strict as the wire, which this fake was not.** siphon-sip has nowhere to attach a tee
             // on a call nothing has answered and refuses the verb as a call it cannot find; a fake that
@@ -13139,6 +13289,32 @@ pub(crate) mod tests {
             } else {
                 Err(VerbError::Gone)
             };
+            // The listener asks for a bot **on its own session**, as its HTTP route does: through the
+            // registry, so what is proven is that the session's report reaches this call's actor.
+            let mut listener_asked = false;
+            if result.is_ok()
+                && let Some(sessions) = self.sessions.clone()
+                && let Some((_, token)) =
+                    ws_uri_of_the_last_tee(&self.verbs()).rsplit_once("session=")
+            {
+                let token = SessionToken::new(token);
+                let asks: Vec<_> = self
+                    .listener_asks
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .drain(..)
+                    .collect();
+                if let Some(owner) = sessions.owner(&token) {
+                    listener_asked = !asks.is_empty();
+                    for request in asks {
+                        // Put in the session's queue before this verb returns, so the call cannot have moved
+                        // on past it by the time it is read.
+                        sessions
+                            .report(&token, &owner, VoiceReport::Join(request))
+                            .expect("the listener's session takes a join request");
+                    }
+                }
+            }
             // What the rail sends back for a tee the engine took: the shape it settled on, and later what
             // it counted. **Scripted per attach, not once per call, and that is the whole point of the
             // queue**: a tee on the anchored leg is caller-only mono and the one after the bridge is
@@ -13155,6 +13331,13 @@ pub(crate) mod tests {
             };
             let events = self.events.clone();
             Box::pin(async move {
+                if listener_asked {
+                    // Let the session's forwarder carry the request into the call's mailbox ahead of what
+                    // follows, as a request made while the call is up would be.
+                    for _ in 0..8 {
+                        tokio::task::yield_now().await;
+                    }
+                }
                 for event in follow {
                     let _ = events.send(event).await;
                 }
@@ -13227,7 +13410,47 @@ pub(crate) mod tests {
         }
     }
 
+    /// The address of the tee the engine was last asked to attach, from the verbs it has been sent.
+    fn ws_uri_of_the_last_tee(verbs: &[Verb]) -> String {
+        verbs
+            .iter()
+            .rev()
+            .find_map(|verb| match verb {
+                Verb::AttachTee(_, uri) => Some(uri.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
     impl FakeControl {
+        /// What bringing a listener's bot onto the call settles to: its scripted answer, and once it is on, the
+        /// events the plan says follow (its reports, its connection closing).
+        fn joined_result(&self) -> VerbFuture<'_> {
+            let result = self.join.clone();
+            let follow = if result.is_ok() {
+                let mut events = vec![CallInput::VoiceBotAttached {
+                    stream_id: "ws-test-join".to_owned(),
+                    sample_rate: 16_000,
+                }];
+                events.extend(
+                    self.after_join
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .drain(..),
+                );
+                events
+            } else {
+                Vec::new()
+            };
+            let events = self.events.clone();
+            Box::pin(async move {
+                for event in follow {
+                    let _ = events.send(event).await;
+                }
+                result
+            })
+        }
+
         /// What every dial — a ring, a divert or a call out — settles to, and the events that follow it.
         ///
         /// Shared so a call out records the one verb it placed: it used to reach this through `dial`,
@@ -19793,6 +20016,37 @@ pub(crate) mod tests {
             _ws_uri: String,
         ) -> VerbFuture<'_> {
             self.did("attach_bot")
+        }
+        fn take_over_party(
+            &self,
+            _party: siphon_pbx_core::call_join::JoinParty,
+            _origin: CallerOrigin,
+            _bot: BotLeg,
+            _ws_uri: String,
+        ) -> VerbFuture<'_> {
+            self.did("take_over_party")
+        }
+        fn join_bot(
+            &self,
+            _whisper_to: Option<siphon_pbx_core::call_join::JoinParty>,
+            _origin: CallerOrigin,
+            _bot: BotLeg,
+            _ws_uri: String,
+        ) -> VerbFuture<'_> {
+            self.did("join_bot")
+        }
+        fn end_join(&self) -> VerbFuture<'_> {
+            self.did("end_join")
+        }
+        fn hold_party(
+            &self,
+            _party: siphon_pbx_core::call_join::JoinParty,
+            _source: crate::control::HoldSource,
+        ) -> VerbFuture<'_> {
+            self.did("hold_party")
+        }
+        fn release_party(&self, _party: siphon_pbx_core::call_join::JoinParty) -> VerbFuture<'_> {
+            self.did("release_party")
         }
         fn reject_refer(&self, _code: u16, _reason: &'static str) -> VerbFuture<'_> {
             self.did("reject_refer")
@@ -27203,6 +27457,7 @@ pub(crate) mod tests {
                     kind: siphon_pbx_core::voice_sessions::SessionKind::Call,
                     web_call: None,
                     summary: None,
+                    join: None,
                 },
             );
             sessions.brief(&token, &owner).expect("the brief")
@@ -34432,6 +34687,7 @@ pub(crate) mod tests {
                         media: BotMedia::EngineTurns,
                         audio: AudioSettings::default(),
                         resumed: None,
+                        joined: None,
                     },
                     finished.bot_addresses[0].clone()
                 ),

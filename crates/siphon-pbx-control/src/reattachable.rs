@@ -8,10 +8,11 @@
 use std::sync::{Arc, PoisonError, RwLock};
 
 use crate::control::{
-    BotLeg, CallControl, CallerOrigin, ImsLeg, NodeLeg, OutboundLeg, PresentedCaller,
+    BotLeg, CallControl, CallerOrigin, HoldSource, ImsLeg, NodeLeg, OutboundLeg, PresentedCaller,
     RecordingFuture, RecordingKind, RingTarget, SourcePlacement, TeamsCaller, TeamsLeg, TeeShape,
     VerbFuture, WhenAnswered,
 };
+use siphon_pbx_core::call_join::JoinParty;
 
 /// A [`CallControl`] whose handle on the call can be replaced.
 pub struct Reattachable {
@@ -181,6 +182,38 @@ impl CallControl for Reattachable {
         let handle = self.handle();
         Box::pin(async move { handle.attach_bot(caller, bot, ws_uri).await })
     }
+    fn take_over_party(
+        &self,
+        party: JoinParty,
+        origin: CallerOrigin,
+        bot: BotLeg,
+        ws_uri: String,
+    ) -> VerbFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move { handle.take_over_party(party, origin, bot, ws_uri).await })
+    }
+    fn join_bot(
+        &self,
+        whisper_to: Option<JoinParty>,
+        origin: CallerOrigin,
+        bot: BotLeg,
+        ws_uri: String,
+    ) -> VerbFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move { handle.join_bot(whisper_to, origin, bot, ws_uri).await })
+    }
+    fn end_join(&self) -> VerbFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move { handle.end_join().await })
+    }
+    fn hold_party(&self, party: JoinParty, source: HoldSource) -> VerbFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move { handle.hold_party(party, source).await })
+    }
+    fn release_party(&self, party: JoinParty) -> VerbFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move { handle.release_party(party).await })
+    }
     fn reject_refer(&self, code: u16, reason: &'static str) -> VerbFuture<'_> {
         let handle = self.handle();
         Box::pin(async move { handle.reject_refer(code, reason).await })
@@ -330,6 +363,11 @@ mod tests {
             cancel_dial(reason: &'static str) -> VerbFuture<'_>;
             answer_with_bot(caller: CallerOrigin, bot: BotLeg, ws_uri: String) -> VerbFuture<'_>;
             attach_bot(caller: CallerOrigin, bot: BotLeg, ws_uri: String) -> VerbFuture<'_>;
+            take_over_party(party: JoinParty, origin: CallerOrigin, bot: BotLeg, ws_uri: String) -> VerbFuture<'_>;
+            join_bot(whisper_to: Option<JoinParty>, origin: CallerOrigin, bot: BotLeg, ws_uri: String) -> VerbFuture<'_>;
+            end_join() -> VerbFuture<'_>;
+            hold_party(party: JoinParty, source: HoldSource) -> VerbFuture<'_>;
+            release_party(party: JoinParty) -> VerbFuture<'_>;
             reject_refer(code: u16, reason: &'static str) -> VerbFuture<'_>;
             refer(to: String) -> VerbFuture<'_>;
             accept_refer_to_node(leg: NodeLeg, presented: Option<PresentedCaller>, survivor: CallerOrigin) -> VerbFuture<'_>;

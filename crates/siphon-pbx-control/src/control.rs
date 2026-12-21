@@ -23,6 +23,28 @@ pub struct BotLeg {
     /// socket opens with. `None` for a first attach and for a warm transfer's hand-back, whose frame is
     /// unchanged. Only an attach to a bot that already had the caller sets it.
     pub resumed: Option<siphon_pbx_flow::executor::Resumed>,
+    /// Why a listener brought this bot into a call that was already running, and how: `metadata.joined` in the
+    /// `start` frame its socket opens with, beside the brief it reads. `None` for every other hand-over.
+    pub joined: Option<JoinedAs>,
+}
+
+/// How and why a bot was brought into a running call by a listener: what the bot's `start` frame tells it so
+/// it can open with the right sentence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinedAs {
+    pub mode: siphon_pbx_core::call_join::JoinMode,
+    /// The party replaced or whispered to; `None` for a three-way join.
+    pub party: Option<siphon_pbx_core::call_join::JoinParty>,
+    pub reason: String,
+}
+
+/// What a party left behind by a take-over hears until the bot lets go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HoldSource {
+    /// A prompt file on the volume the media engine reads, looped.
+    File(String),
+    /// A ringback preset, looped.
+    Tone(String),
 }
 
 /// How a call's tee is shaped: whose audio it carries, on how many channels, and at what rate.
@@ -507,6 +529,46 @@ pub trait CallControl: Send + Sync + 'static {
     ///
     /// The bot's own audio settings go with the profile, as on [`Self::answer_with_bot`].
     fn attach_bot(&self, caller: CallerOrigin, bot: BotLeg, ws_uri: String) -> VerbFuture<'_>;
+    /// Give the bot at `ws_uri` the place of one party of an answered, bridged two-party call, leaving the
+    /// other party on the call: `stream_start {mode: "bridge", party}` (siphon-sip 1.26.0, siphon-rtp 1.10.0).
+    ///
+    /// The takeover a listener asks for. `origin` is where the replaced party came from, which picks the media
+    /// profile exactly as it does for [`Self::attach_bot`], so a bot that takes a party over hears the call the
+    /// way one that was handed the caller does. The tees and the recording on the call survive it, which is
+    /// why nothing is detached first. [`Self::detach_bot`] gives the party back.
+    fn take_over_party(
+        &self,
+        party: siphon_pbx_core::call_join::JoinParty,
+        origin: CallerOrigin,
+        bot: BotLeg,
+        ws_uri: String,
+    ) -> VerbFuture<'_>;
+    /// Put the bot at `ws_uri` into an answered, bridged two-party call without taking either party off it:
+    /// `stream_start {mode: "join"}` with `whisper_to` when the bot is to be heard by one party only
+    /// (siphon-sip 1.26.0, siphon-rtp 1.11.0). Absent, both parties hear it and it hears both.
+    ///
+    /// The profile and the bot's own settings go as they do for [`Self::attach_bot`]. [`Self::end_join`] ends
+    /// it, with no re-INVITE.
+    fn join_bot(
+        &self,
+        whisper_to: Option<siphon_pbx_core::call_join::JoinParty>,
+        origin: CallerOrigin,
+        bot: BotLeg,
+        ws_uri: String,
+    ) -> VerbFuture<'_>;
+    /// End a join or a whisper: `stream_stop {mode: "join"}`. The call goes on between its two parties and
+    /// every tee and recording on it is untouched.
+    fn end_join(&self) -> VerbFuture<'_>;
+    /// Loop `source` to one party only, until [`Self::release_party`]: `play {repeat: "inf", party}`. What the
+    /// party a take-over leaves behind hears. Refused by the engine for the party a bot holds, because it
+    /// would cut the bot.
+    fn hold_party(
+        &self,
+        party: siphon_pbx_core::call_join::JoinParty,
+        source: HoldSource,
+    ) -> VerbFuture<'_>;
+    /// Stop what is playing to one party only: `stop {party}`.
+    fn release_party(&self, party: siphon_pbx_core::call_join::JoinParty) -> VerbFuture<'_>;
     /// Decline the REFER a phone is waiting on, with this final response.
     ///
     /// A transfer a phone asks for reaches siphon-pbx as a pending REFER that siphon-sip holds

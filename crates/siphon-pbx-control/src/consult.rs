@@ -139,7 +139,8 @@ pub async fn pump(
                     | VoiceReport::Originate(_)
                     | VoiceReport::StopRecording(_)
                     | VoiceReport::ReadTransfer(_)
-                    | VoiceReport::Ready { .. },
+                    | VoiceReport::Ready { .. }
+                    | VoiceReport::Join(_),
                 ) => continue,
                 None => {
                     reports_open = false;
