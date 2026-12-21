@@ -13989,6 +13989,7 @@ fn open_a_session(
             kind: siphon_pbx_core::voice_sessions::SessionKind::Call,
             web_call: None,
             summary: None,
+            join: None,
         },
     )
 }
@@ -14021,6 +14022,7 @@ fn open_a_consult(
             kind: siphon_pbx_core::voice_sessions::SessionKind::Consult,
             web_call: None,
             summary: Some("wants to change an order".to_owned()),
+            join: None,
         },
     )
 }
@@ -14061,6 +14063,7 @@ async fn open_a_session_with_context(
             kind: siphon_pbx_core::voice_sessions::SessionKind::Call,
             web_call: None,
             summary: None,
+            join: None,
         },
     )
 }
@@ -14668,6 +14671,414 @@ async fn a_bot_stops_its_calls_recording_and_is_told_what_became_of_it() {
         .session_request(path, secret, Some(json!({})), None)
         .await;
     assert_eq!(gone.status, StatusCode::NOT_FOUND);
+    test.finish().await.expect("cleanup");
+}
+
+/// A live session of `bot` for one call of `organisation`, of the given `kind`: a listener's, or the session of
+/// a bot a listener brought in.
+fn open_a_session_of_kind(
+    app: &App,
+    token: &str,
+    organisation: &str,
+    bot: &str,
+    kind: siphon_pbx_core::voice_sessions::SessionKind,
+) -> tokio::sync::mpsc::Receiver<siphon_pbx_core::voice_sessions::VoiceReport> {
+    app.state.voice_sessions.open(
+        siphon_pbx_core::voice_sessions::SessionToken::new(token),
+        &siphon_pbx_core::voice_sessions::SessionOwner {
+            tenant: siphon_pbx_core::TenantId::new(organisation),
+            bot: siphon_pbx_core::VoiceBotId::new(bot),
+        },
+        siphon_pbx_core::voice_sessions::SessionBrief {
+            external_ref: None,
+            call_id: format!("b2b-{token}@example.invalid"),
+            instructions: "A copy of the call.".to_owned(),
+            options: Vec::new(),
+            deadline_secs: 0,
+            media: siphon_pbx_core::voice_bot_media::BotMedia::EngineTurns,
+            audio: siphon_pbx_core::voice_bot_audio::effective(
+                siphon_pbx_core::voice_bot_media::BotMedia::EngineTurns,
+                &siphon_pbx_core::voice_bot_audio::AudioSettings::default(),
+            ),
+            context: None,
+            kind,
+            web_call: None,
+            summary: None,
+            join: None,
+        },
+    )
+}
+
+/// The join route: a listener asks for a bot and is answered by what the call says, a bot's own token may not
+/// ask (and the call never hears of it), a body that cannot be right never reaches the call, and a call that
+/// ended answers `410`.
+#[tokio::test]
+async fn a_listener_brings_a_bot_into_the_call_and_a_bot_may_not() {
+    use siphon_pbx_core::call_join::{JoinAnswer, JoinMode, JoinParty, JoinRefusal, OtherParty};
+    use siphon_pbx_core::voice_sessions::{SessionKind, VoiceReport};
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let secret = "the-assistants-own-secret";
+    let bot_id = a_bot_with_secret(&mut office, secret).await;
+    let mut listener = open_a_session_of_kind(
+        &office,
+        "00000000000000e1",
+        &office_id,
+        &bot_id,
+        SessionKind::Listen,
+    );
+    let _serving = open_a_session(&office, "00000000000000e2", &office_id, &bot_id);
+    let _joined = open_a_session_of_kind(
+        &office,
+        "00000000000000e3",
+        &office_id,
+        &bot_id,
+        SessionKind::Join,
+    );
+    let _consulting = open_a_consult(&office, "00000000000000e4", &office_id, &bot_id);
+    let path = "/voice/sessions/00000000000000e1/join";
+    // Stands in for the call's actor: answers each request the listener's session delivers, in order, and
+    // hands back what each asked for.
+    let call = tokio::spawn(async move {
+        let script = [
+            JoinAnswer::Started {
+                mode: JoinMode::TakeOver,
+                party: Some(JoinParty::Caller),
+            },
+            JoinAnswer::Started {
+                mode: JoinMode::Join,
+                party: None,
+            },
+            JoinAnswer::Refused {
+                reason: JoinRefusal::NoAnswerer,
+                message: "the call is not connected to a second party yet".to_owned(),
+            },
+            JoinAnswer::Refused {
+                reason: JoinRefusal::BotUnavailable,
+                message: "that voice bot is no longer configured".to_owned(),
+            },
+            JoinAnswer::Refused {
+                reason: JoinRefusal::Unsupported,
+                message: "no".to_owned(),
+            },
+        ];
+        let mut asked = Vec::new();
+        for answer in script {
+            let Some(VoiceReport::Join(request)) = listener.recv().await else {
+                break;
+            };
+            asked.push((
+                request.bot.clone(),
+                request.mode,
+                request.party,
+                request.other_party,
+                request.reason.clone(),
+            ));
+            request.reply.answer(answer);
+        }
+        // A request that reaches here after the script is a request that should not have been delivered.
+        let stray = tokio::time::timeout(std::time::Duration::from_millis(200), listener.recv())
+            .await
+            .ok()
+            .flatten();
+        (asked, stray.is_some())
+    });
+
+    // A wrong secret and none reach nothing: the bare `404`, with no body.
+    for credential in ["not-the-secret", ""] {
+        let wrong = office
+            .session_request(
+                path,
+                credential,
+                Some(json!({"bot": bot_id, "mode": "join"})),
+                None,
+            )
+            .await;
+        assert_eq!(wrong.status, StatusCode::NOT_FOUND, "{credential:?}");
+        assert_eq!(wrong.body, Value::Null);
+    }
+
+    // **A bot's token is refused**, whichever kind of bot session it is, and the call never hears of it. The
+    // positive control follows: the listener's own token, the same secret, is taken.
+    for token in ["00000000000000e2", "00000000000000e3", "00000000000000e4"] {
+        let refused = office
+            .session_request(
+                &format!("/voice/sessions/{token}/join"),
+                secret,
+                Some(json!({"bot": bot_id, "mode": "join"})),
+                None,
+            )
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::FORBIDDEN,
+            "{token}: {}",
+            refused.body
+        );
+        assert_eq!(refused.body["outcome"], "refused");
+        assert_eq!(refused.body["reason"], "not_a_listener");
+    }
+    let started = office
+        .session_request(
+            path,
+            secret,
+            Some(json!({
+                "bot": bot_id,
+                "mode": "take_over",
+                "party": "caller",
+                "reason": "  the caller asked to cancel  "
+            })),
+            None,
+        )
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.body);
+    assert_eq!(
+        started.body,
+        json!({"outcome": "started", "mode": "take_over", "party": "caller"})
+    );
+    assert_eq!(started.cache_control.as_deref(), Some("no-store"));
+
+    // A three-way join names no party in its answer.
+    let joined = office
+        .session_request(
+            path,
+            secret,
+            Some(json!({"bot": "operator", "mode": "join"})),
+            None,
+        )
+        .await;
+    assert_eq!(joined.status, StatusCode::OK, "{}", joined.body);
+    assert_eq!(joined.body, json!({"outcome": "started", "mode": "join"}));
+
+    // The call's own refusals, each with a status that says whose it is and the reason the listener acts on.
+    let busy = office
+        .session_request(
+            path,
+            secret,
+            Some(json!({"bot": bot_id, "mode": "join"})),
+            None,
+        )
+        .await;
+    assert_eq!(busy.status, StatusCode::CONFLICT, "{}", busy.body);
+    assert_eq!(busy.body["outcome"], "refused");
+    assert_eq!(busy.body["reason"], "no_answerer");
+    let gone = office
+        .session_request(
+            path,
+            secret,
+            Some(json!({"bot": "removed", "mode": "join"})),
+            None,
+        )
+        .await;
+    assert_eq!(
+        gone.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        gone.body
+    );
+    assert_eq!(gone.body["reason"], "bot_unavailable");
+    let unsupported = office
+        .session_request(
+            path,
+            secret,
+            Some(json!({"bot": bot_id, "mode": "join"})),
+            None,
+        )
+        .await;
+    assert_eq!(unsupported.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(unsupported.body["reason"], "unsupported");
+
+    // **What can be wrong with the request alone never reaches the call.** The script above is used up, so a
+    // request delivered now would be seen as a stray.
+    for (what, body) in [
+        (
+            "a take over names no party",
+            json!({"bot": bot_id, "mode": "take_over"}),
+        ),
+        (
+            "a join names a party",
+            json!({"bot": bot_id, "mode": "join", "party": "callee"}),
+        ),
+        (
+            "other_party is for a take over",
+            json!({"bot": bot_id, "mode": "whisper", "other_party": "silence"}),
+        ),
+        ("no bot", json!({"mode": "join"})),
+        ("an empty bot", json!({"bot": "  ", "mode": "join"})),
+        ("an unknown mode", json!({"bot": bot_id, "mode": "barge"})),
+        (
+            "an unknown party",
+            json!({"bot": bot_id, "mode": "whisper", "party": "supervisor"}),
+        ),
+        (
+            "a field the route does not have",
+            json!({"bot": bot_id, "mode": "join", "volume": 11}),
+        ),
+    ] {
+        let refused = office.session_request(path, secret, Some(body), None).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{what}: {}",
+            refused.body
+        );
+        assert_eq!(refused.body["outcome"], "refused", "{what}");
+        assert_eq!(refused.body["reason"], "bad_request", "{what}");
+    }
+    let (asked, stray) = call.await.expect("the call's side");
+    assert!(!stray, "a request that could not be right reached the call");
+    assert_eq!(
+        asked,
+        vec![
+            (
+                bot_id.clone(),
+                JoinMode::TakeOver,
+                Some(JoinParty::Caller),
+                OtherParty::Hold,
+                "the caller asked to cancel".to_owned()
+            ),
+            (
+                "operator".to_owned(),
+                JoinMode::Join,
+                None,
+                OtherParty::Hold,
+                String::new()
+            ),
+            (
+                bot_id.clone(),
+                JoinMode::Join,
+                None,
+                OtherParty::Hold,
+                String::new()
+            ),
+            (
+                "removed".to_owned(),
+                JoinMode::Join,
+                None,
+                OtherParty::Hold,
+                String::new()
+            ),
+            (
+                bot_id.clone(),
+                JoinMode::Join,
+                None,
+                OtherParty::Hold,
+                String::new()
+            ),
+        ],
+        "the call was asked exactly what was sent, a take over's other party defaulting to hold"
+    );
+
+    // A call that ended before it read the request: the answer channel closed, `410 call_ended`.
+    let mut ended = open_a_session_of_kind(
+        &office,
+        "00000000000000e5",
+        &office_id,
+        &bot_id,
+        SessionKind::Listen,
+    );
+    let dropper = tokio::spawn(async move {
+        // Reads the request and drops it unanswered, as a call that ends does.
+        let _ = ended.recv().await;
+    });
+    let moved_on = office
+        .session_request(
+            "/voice/sessions/00000000000000e5/join",
+            secret,
+            Some(json!({"bot": bot_id, "mode": "join"})),
+            None,
+        )
+        .await;
+    assert_eq!(moved_on.status, StatusCode::GONE, "{}", moved_on.body);
+    assert_eq!(moved_on.body["outcome"], "call_ended");
+    dropper.await.expect("the dropping side");
+
+    // Once the session is gone the route names nothing.
+    office
+        .state
+        .voice_sessions
+        .close(&siphon_pbx_core::voice_sessions::SessionToken::new(
+            "00000000000000e1",
+        ));
+    let nothing = office
+        .session_request(
+            path,
+            secret,
+            Some(json!({"bot": bot_id, "mode": "join"})),
+            None,
+        )
+        .await;
+    assert_eq!(nothing.status, StatusCode::NOT_FOUND);
+    test.finish().await.expect("cleanup");
+}
+
+/// A bot that was brought in may say it is done or cannot serve, and nothing else: its token takes the
+/// reports that end its turn and refuses the ones that would steer the call.
+#[tokio::test]
+async fn a_bot_that_was_brought_in_may_finish_and_may_not_steer_the_call() {
+    use siphon_pbx_core::voice_sessions::{SessionKind, VoiceReport};
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let secret = "the-assistants-own-secret";
+    let bot_id = a_bot_with_secret(&mut office, secret).await;
+    let mut joined = open_a_session_of_kind(
+        &office,
+        "00000000000000f1",
+        &office_id,
+        &bot_id,
+        SessionKind::Join,
+    );
+    let base = "/voice/sessions/00000000000000f1";
+    let reported = office
+        .session_request(
+            &format!("{base}/report"),
+            secret,
+            Some(json!({"outcome": "finished"})),
+            None,
+        )
+        .await;
+    assert_eq!(reported.status, StatusCode::NO_CONTENT, "{}", reported.body);
+    assert!(matches!(joined.recv().await, Some(VoiceReport::Finished)));
+    let failed = office
+        .session_request(
+            &format!("{base}/report"),
+            secret,
+            Some(json!({"outcome": "failed", "reason": "the model went away"})),
+            None,
+        )
+        .await;
+    assert_eq!(failed.status, StatusCode::NO_CONTENT);
+    assert!(matches!(
+        joined.recv().await,
+        Some(VoiceReport::Failed { .. })
+    ));
+    // What would steer the call is the bare 404 a refused report is, and reaches nothing.
+    let chose = office
+        .session_request(
+            &format!("{base}/report"),
+            secret,
+            Some(json!({"outcome": "chose", "option": "sales"})),
+            None,
+        )
+        .await;
+    assert_eq!(chose.status, StatusCode::NOT_FOUND);
+    let transfer = office
+        .session_request(
+            &format!("{base}/transfer"),
+            secret,
+            Some(json!({"destination": "support", "mode": "cold"})),
+            None,
+        )
+        .await;
+    assert_ne!(transfer.status, StatusCode::OK, "{}", transfer.body);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(200), joined.recv())
+            .await
+            .is_err(),
+        "nothing that steers the call reached it"
+    );
     test.finish().await.expect("cleanup");
 }
 
@@ -15366,6 +15777,7 @@ fn open_a_preparing_session(
             kind: siphon_pbx_core::voice_sessions::SessionKind::Call,
             web_call: None,
             summary: None,
+            join: None,
         },
     )
 }
@@ -15991,6 +16403,7 @@ async fn a_consult_brief_is_the_shape_published_for_bot_authors() {
             kind: siphon_pbx_core::voice_sessions::SessionKind::Consult,
             web_call: None,
             summary: Some("wants to change an order".to_owned()),
+            join: None,
         },
     );
     let read = office
@@ -54211,6 +54624,7 @@ async fn the_destinations_route_is_authenticated_like_the_transfer_route_and_ref
             kind: siphon_pbx_core::voice_sessions::SessionKind::Call,
             web_call: None,
             summary: None,
+            join: None,
         },
     );
     // The positive control: the right secret on a live session reads.

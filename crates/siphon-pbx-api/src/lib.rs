@@ -385,6 +385,10 @@ fn voice_router() -> Router<AppState> {
         )
         .route("/voice/sessions/{token}/ready", post(routes::voice::ready))
         .route(
+            "/voice/sessions/{token}/join",
+            post(routes::voice_join::join),
+        )
+        .route(
             "/voice/sessions/{token}/transfer",
             post(routes::voice::transfer).get(routes::voice_transfer_state::transfer_state),
         )

@@ -518,6 +518,7 @@ pub(super) enum SessionRoute {
     Originate,
     Ready,
     RecordingStop,
+    Join,
 }
 
 /// The longest a transfer request is held open waiting for its verdict: 210 s.
@@ -622,6 +623,7 @@ pub(super) async fn answered_elsewhere(
         SessionRoute::RecordingStop => {
             format!("http://{target}/voice/sessions/{token}/recording/stop")
         }
+        SessionRoute::Join => format!("http://{target}/voice/sessions/{token}/join"),
     };
     let request = match route {
         SessionRoute::Brief | SessionRoute::Destinations | SessionRoute::TransferState => {
@@ -631,9 +633,8 @@ pub(super) async fn answered_elsewhere(
         | SessionRoute::Transfer
         | SessionRoute::Originate
         | SessionRoute::Ready
-        | SessionRoute::RecordingStop => {
-            https::Request::post(&url, "application/json", body.to_vec())
-        }
+        | SessionRoute::RecordingStop
+        | SessionRoute::Join => https::Request::post(&url, "application/json", body.to_vec()),
     }
     .and_then(|request| request.secret_header("authorization", &format!("Bearer {presented}")))
     .and_then(|request| request.header(FORWARDED_HEADER, forwarding.node().as_str()))
@@ -649,6 +650,8 @@ pub(super) async fn answered_elsewhere(
         // A transfer is held open on the owning node until it is settled, so its forward waits as long.
         deadline: match route {
             SessionRoute::Transfer => TRANSFER_ANSWER_DEADLINE + FORWARD_DEADLINE,
+            // Held open on the owning node until the media engine has said yes or no.
+            SessionRoute::Join => super::voice_join::JOIN_ANSWER_DEADLINE + FORWARD_DEADLINE,
             SessionRoute::Brief
             | SessionRoute::Destinations
             | SessionRoute::TransferState
@@ -708,6 +711,25 @@ pub(super) async fn answered_elsewhere(
             Some(
                 (
                     StatusCode::from_u16(answer.status).unwrap_or(StatusCode::OK),
+                    no_store(),
+                    [(
+                        axum::http::header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    )],
+                    answer.body,
+                )
+                    .into_response(),
+            )
+        }
+        // A join's outcome, its refusal and a request it could not read carry the owning node's own answer,
+        // which says nothing about whether a session exists that the listener has not already proved.
+        Ok(answer)
+            if matches!(route, SessionRoute::Join)
+                && matches!(answer.status, 200 | 403 | 409 | 410 | 422 | 503) =>
+        {
+            Some(
+                (
+                    StatusCode::from_u16(answer.status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
                     no_store(),
                     [(
                         axum::http::header::CONTENT_TYPE,
@@ -1253,7 +1275,8 @@ pub async fn transfer(
             return transfer_refused(
                 StatusCode::FORBIDDEN,
                 "not_on_a_consult",
-                "a bot consulting a destination cannot transfer anyone; report accept or decline",
+                "this session cannot transfer anyone: a bot consulting a destination reports accept or \
+                 decline, and one a listener brought into a call reports finished or failed",
             );
         }
         tracing::debug!(
