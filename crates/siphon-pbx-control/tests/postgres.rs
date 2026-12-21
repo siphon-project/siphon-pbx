@@ -9128,7 +9128,11 @@ async fn a_whatsapp_route_is_found_only_for_a_bound_number_with_its_password_sto
         panic!("a bound number with a password has a route");
     };
     assert_eq!(route.proxy_host, "wa.meta.vc");
-    assert_eq!(route.credentials.username, BUSINESS_NUMBER);
+    // Meta's digest username is the business number's digits, without the `+` its URIs carry.
+    assert_eq!(
+        route.credentials.username,
+        BUSINESS_NUMBER.trim_start_matches('+')
+    );
     assert_eq!(route.credentials.password, "meta-secret");
     let without_key = whatsapp_resolver(database);
     assert!(matches!(
