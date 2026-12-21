@@ -798,7 +798,7 @@ export function TeamsBinding({ number }: { number: string }) {
   );
 }
 
-/** An extension bound to an Arnacon app identity. Calls are not wired to it yet. */
+/** An extension bound to an Arnacon app identity, whose app rings beside its phones. */
 export function ArnaconBinding({ identity }: { identity: string }) {
   return (
     <div className="stack-tight">
@@ -808,7 +808,7 @@ export function ArnaconBinding({ identity }: { identity: string }) {
         <span className="mono">{identity}</span>
       </span>
       <span className="hint">
-        This app identity is bound to the extension; calls from the app are not routed yet. Change it on the{" "}
+        The app rings beside the extension's phones; calls from the app are not routed yet. Change it on the{" "}
         <Link to="/arnacon">Arnacon</Link> page.
       </span>
     </div>

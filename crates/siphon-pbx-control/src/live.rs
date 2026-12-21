@@ -1701,6 +1701,10 @@ fn ring_arguments(
                     (RingTarget::Node(leg), presented) => {
                         node_target(leg, headers, presented, when_answered, caller, teams_caller)
                     }
+                    // An Arnacon app, through siphon-sip's app listener, shown the caller as a phone is.
+                    (RingTarget::App(uri), presented) => {
+                        app_target(uri, presented, when_answered, caller, teams_caller)
+                    }
                 })
                 .collect(),
             "parallel",
@@ -1934,6 +1938,37 @@ fn node_target(
         "headers": header_object(&carried),
         "profile": node_profile(caller, teams_caller),
         "contact_host": leg.contact_host,
+    });
+    if let Some(caller) = presented {
+        target["from"] = serde_json::json!(caller.uri);
+        target["from_display"] = serde_json::json!(caller.display);
+    }
+    if when_answered != WhenAnswered::ConnectTheWaitingCaller {
+        target["offer"] = serde_json::json!("early");
+    }
+    target
+}
+
+/// An Arnacon app as a `dial` target: `sip:<identity>@<app listener domain>`, which siphon-sip's app listener
+/// takes, wakes the app for, and rings over the app's data channel.
+///
+/// **The leg is a hop to siphon-sip's own engine**, not to the app: the listener answers the leg's offer on
+/// an engine call of its own, bound to the app's data channel, and the app negotiates WebRTC media there. So
+/// the leg is offered plain RTP to a known peer, the profile a leg to another node's engine takes
+/// ([`node_profile`]), whoever the caller is. A connecting dial names no `offer`, since siphon-sip settles an
+/// app target's offer early itself (it cannot ring an app without the caller's media); a bridging dial
+/// names it early, as for every other target.
+fn app_target(
+    uri: &str,
+    presented: Option<&PresentedCaller>,
+    when_answered: WhenAnswered,
+    caller: CallerOrigin,
+    teams_caller: bool,
+) -> serde_json::Value {
+    let mut target = serde_json::json!({
+        "uri": uri,
+        "to": uri,
+        "profile": node_profile(caller, teams_caller),
     });
     if let Some(caller) = presented {
         target["from"] = serde_json::json!(caller.uri);
@@ -4973,6 +5008,50 @@ mod tests {
                 targets[1]["uri"],
                 "sip:+15550101@sip.pstnhub.microsoft.com;user=phone"
             );
+        }
+    }
+
+    /// **An Arnacon app is rung beside a phone in one parallel dial, on a hop to siphon-sip's own engine**:
+    /// its target names the app's URI as both Request-URI and `To`, shows it the caller as a phone is shown,
+    /// and names the engine-to-engine profile ([`node_profile`]), because the app listener re-anchors the leg
+    /// on an engine call of its own. A connecting dial offers it nothing (siphon-sip settles an app target's
+    /// offer early itself); a bridging dial offers it early, as every other target. The phone beside it is
+    /// unchanged.
+    #[test]
+    fn an_app_is_rung_beside_a_phone_on_a_hop_to_the_app_listener() {
+        use siphon_pbx_core::siphon_sip::{PHONE_PROFILE, PHONE_TO_TRUNK_TO_NODE_PROFILE};
+        let app = "sip:alice.example.global@app.example.test";
+        let presented = PresentedCaller::at("+15550142", "Test Caller", "office.test")
+            .expect("a presentable caller");
+        for (when_answered, early) in [
+            (WhenAnswered::ConnectTheWaitingCaller, false),
+            (WhenAnswered::BridgeOntoTheCallersAnchor, true),
+        ] {
+            let arguments = ring_arguments(
+                &[aor("sip:202@office.test"), RingTarget::App(app.to_owned())],
+                20_000,
+                &[],
+                Some(&presented),
+                when_answered,
+                CallerOrigin::RegisteredPhone,
+                false,
+            );
+            assert_eq!(arguments["strategy"], "parallel");
+            assert_eq!(arguments["profile"], PHONE_PROFILE);
+            let targets = arguments["targets"].as_array().expect("targets");
+            assert_eq!(targets.len(), 2, "{arguments}");
+            let mut expected = serde_json::json!({
+                "uri": app,
+                "to": app,
+                "profile": PHONE_TO_TRUNK_TO_NODE_PROFILE,
+                "from": presented.uri,
+                "from_display": presented.display,
+            });
+            if early {
+                expected["offer"] = serde_json::json!("early");
+            }
+            assert_eq!(targets[1], expected, "{arguments}");
+            assert_eq!(targets[0]["aor"], "sip:202@office.test");
         }
     }
 

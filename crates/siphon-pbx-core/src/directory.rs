@@ -371,6 +371,12 @@ pub async fn load_with_cluster_busy(
     for line in teams::list(database, tenant).await? {
         directory = directory.with_teams_line(line.extension);
     }
+    // Which extensions ring an Arnacon app beside their phones, and as which identity. Read whether or not
+    // this deployment runs an app listener, for the reason Teams lines are: the live call is what knows
+    // whether the app can be reached.
+    for line in crate::arnacon::list(database, tenant).await? {
+        directory = directory.with_app_line(line.extension, line.identity);
+    }
     // Which extensions have an IMS line: a forward from one to a number outside leaves through the core,
     // so it needs no trunk of the organisation's own.
     for line in crate::ims_lines::list(database, tenant).await? {

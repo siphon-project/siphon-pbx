@@ -925,10 +925,11 @@ block set to a WhatsApp user, through the `whatsapp` gateway group with per-leg 
 ### With Arnacon
 
 Arnacon is a sponsor whose phone app calls over HTTPS and a WebRTC data channel instead of SIP. siphon-sip
-terminates that protocol on one app listener (its `app_clients`, upstream P34, in no released siphon-sip yet),
-and the PBX binds each app identity to an extension, the way it binds a Teams user. **Calls from the app and to
-it are not wired yet:** the bindings, the listener's rendering, the webhooks it asks, the signature check, the
-push and the revocation below exist, and a later change adds the call routing.
+terminates that protocol on one app listener (its `app_clients`, upstream P34, since siphon-sip 1.23.0), and
+the PBX binds each app identity to an extension, the way it binds a Teams user. **Ringing an extension rings
+its app beside its phones; calls from the app are not routed yet**: the media engine refuses a call that rides
+the app's data call when its other leg is a WebRTC browser, so an app user could not reach a colleague's
+browser, and routing them waits for that fix there.
 
 - **One deployment domain.** `SIPHON_PBX_ARNACON_DOMAIN` names the SIP domain the app listener is served under;
   an identity is addressed `sip:<identity>@<domain>`. Set, the deployment is an Arnacon endpoint; unset, binding
@@ -979,6 +980,20 @@ push and the revocation below exist, and a later change adds the call routing.
   A step to Apple's push service goes over HTTP/2 (TLS with ALPN `h2`, which the server must agree to), the only
   protocol it speaks; every other step is HTTP/1.1. A step that fails either way falls to its `fallbackUrl`.
   A DID has no wallet on the chain, so it has no device here.
+- **Ringing the app.** Every ring of an extension (a Ring block, a ring group, a queue's offer, a divert) adds
+  `sip:<identity>@<domain>` to the same parallel dial as the extension's phones, so the first to answer takes
+  the call and siphon-sip cancels the rest. The identity comes from the directory the call runs against (read
+  whether or not the listener runs), the domain from `SIPHON_PBX_ARNACON_DOMAIN`; with no domain the app is not
+  rung and a `warn!` says so. siphon-sip's listener wakes the app and re-anchors the leg on an engine call of its
+  own bound to the app's data channel, so the leg is offered plain RTP to a known peer (the profile a leg to
+  another node's engine takes). An app that cannot be reached (`480 App Not Reached`, `Wake Failed`,
+  `Channel Lost`, also what siphon-sip answers for an app busy on another call) ends only its own branch. An app
+  that declines answers `603`, which settles the ring and cancels the phones (RFC 3261 §16.7), so the flow takes
+  its unanswered path. A queue counts an agent with an app as reachable although no phone of theirs is
+  registered, unless they are on do-not-disturb. A transfer to the extension rings its phones only (a transfer
+  has one target), and a call placed for the extension (originate, a bot's consult) does not ring the app. In a
+  simulation the scenario's phone stands for everything an extension rings, its app included. One node only:
+  siphon-sip's app front doors are per process, so a woken app must answer the node that holds the call.
 - **Revocation.** Taking a line away, rebinding it, deleting its extension, and disabling or deleting its
   organisation record the identities in `app_identity_changes` (migration 0159, sharing the credential changes'
   generation), and every node asks its own siphon-sip to end their sessions

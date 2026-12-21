@@ -2,8 +2,8 @@
 //
 // The sponsor's phone app calls over HTTPS and a data channel instead of SIP. The administrator binds each
 // app identity to one of the organisation's extensions; an identity is one extension's across the whole
-// deployment, so one another organisation holds is refused. Calls from the app are not wired to these
-// bindings yet, and the page says so rather than reading as finished.
+// deployment, so one another organisation holds is refused. Ringing a bound extension rings its app beside its
+// phones; calls from the app are not routed yet, and the page says so rather than reading as finished.
 
 import { type FormEvent, useEffect, useState } from "react";
 import { api } from "../api/client";
@@ -101,8 +101,8 @@ export function ArnaconView({
         <div className="notice">
           <Icon name="warning" />
           <span>
-            Calls from the app are not routed yet. Binding an identity records which extension it will be; no call
-            reaches it until calls are wired in.
+            Ringing a bound extension rings its app beside its phones, and the first to answer takes the call.
+            Calls from the app are not routed yet.
           </span>
         </div>
       </div>

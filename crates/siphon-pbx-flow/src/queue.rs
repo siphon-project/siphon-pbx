@@ -1122,11 +1122,22 @@ fn seconds(value: u16) -> SignedDuration {
 /// a queue that went by that alone would never offer a caller to anybody who works in Teams. Teams' own
 /// presence is not something this PBX reads, so the honest answer is "reachable": a Teams user who is busy
 /// declines the offer, and the queue rests them as it rests a busy desk phone.
+///
+/// **An agent with an Arnacon app counts as available although no phone of theirs is registered**: the app
+/// is rung beside the phones and woken by a push, so a switched-off desk phone does not make the agent
+/// unreachable. Do-not-disturb still keeps them out, and a phone on a call still makes them busy.
 fn agent_state(directory: &dyn Directory, extension: &ExtensionId) -> ExtensionState {
     if directory.rings_teams(extension) {
-        ExtensionState::Available
-    } else {
-        directory.extension_state(extension)
+        return ExtensionState::Available;
+    }
+    match directory.extension_state(extension) {
+        ExtensionState::Unavailable
+            if directory.app_identity(extension).is_some()
+                && !directory.extension_do_not_disturb(extension) =>
+        {
+            ExtensionState::Available
+        }
+        state => state,
     }
 }
 
@@ -1247,6 +1258,48 @@ mod tests {
             prompt: PromptId::from("hold")
         }));
         assert_eq!(offers(&actions), vec![vec!["201", "202"]]);
+    }
+
+    #[test]
+    fn an_agent_with_an_app_is_offered_though_no_phone_of_theirs_is_registered_unless_on_do_not_disturb()
+     {
+        // 201 has an Arnacon app and no phone registered: the app is woken by a push, so the agent is
+        // reachable. 202 is an ordinary phone that is switched off.
+        let directory = states(&[
+            ("201", ExtensionState::Unavailable),
+            ("202", ExtensionState::Unavailable),
+        ])
+        .with_app_line("201", "alice.example.global");
+        let mut queue = engine(settings(
+            QueueStrategy::RingAll,
+            vec![member("201", 1), member("202", 1)],
+        ));
+        assert_eq!(
+            offers(&queue.join(CALLER, at(T0), &directory)),
+            vec![vec!["201"]]
+        );
+        // On do-not-disturb the agent takes no call, on the app either.
+        let resting = states(&[
+            ("201", ExtensionState::Unavailable),
+            ("202", ExtensionState::Unavailable),
+        ])
+        .with_app_line("201", "alice.example.global")
+        .with_do_not_disturb("201");
+        let mut queue = engine(settings(
+            QueueStrategy::RingAll,
+            vec![member("201", 1), member("202", 1)],
+        ));
+        assert!(offers(&queue.join(CALLER, at(T0), &resting)).is_empty());
+        // And an agent with an app whose phone is on a call is busy, as the phone says.
+        let busy = states(&[
+            ("201", ExtensionState::Busy),
+            ("202", ExtensionState::Unavailable),
+        ])
+        .with_app_line("201", "alice.example.global");
+        assert_eq!(
+            agent_state(&busy, &ExtensionId::from("201")),
+            ExtensionState::Busy
+        );
     }
 
     #[test]

@@ -1250,6 +1250,8 @@ async fn serve(
                     .with_teams(siphon_pbx_control::resolve::TeamsPolicy::from_config(
                         &config.teams,
                     ))
+                    // An extension bound to an Arnacon identity rings its app under the listener's domain.
+                    .with_arnacon(config.arnacon.domain())
                     .with_whatsapp(siphon_pbx_control::resolve::WhatsAppPolicy::from_config(
                         &config.whatsapp,
                     ))

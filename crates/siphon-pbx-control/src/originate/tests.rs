@@ -325,6 +325,10 @@ impl FlowResolver for FakeResolver {
         Box::pin(async { Ok(None) })
     }
 
+    fn app_domain(&self) -> Option<&str> {
+        None
+    }
+
     fn teams_reach<'a>(
         &'a self,
         _tenant: &'a TenantId,

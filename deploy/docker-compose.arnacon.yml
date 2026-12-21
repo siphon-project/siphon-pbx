@@ -1,8 +1,7 @@
 # Arnacon app endpoint: an opt-in layer that has siphon-sip serve the Arnacon app protocol.
 #
-# **Needs a siphon-sip with `app_clients` (upstream P34), which no released siphon-sip has yet.** The stock
-# image this stack pins refuses to start on a file carrying that key, so do not add this layer until the
-# telephony layer pins a release that has it.
+# Needs a siphon-sip with `app_clients` (upstream P34), which every release from 1.23.0 has; the telephony
+# layer pins one.
 #
 # Add it after the telephony layer, and before the host layer when there is one:
 #
@@ -14,15 +13,17 @@
 # listener asks siphon-pbx's internal routes whose signature an app's request carries and whether its
 # identity is still bound to a line, and asks it to wake an app that is not connected, with the shared
 # registration token. Nothing publishes the port: the TLS layer's proxy serves HTTPS for the domain and
-# carries it there. siphon-pbx itself reads SIPHON_PBX_ARNACON_DOMAIN from the base file, so line bindings
-# and the proxy's site work without this layer; only siphon-sip's listener needs it.
+# carries it there. siphon-pbx itself reads SIPHON_PBX_ARNACON_DOMAIN from the base file, for the line
+# bindings, the proxy's site and ringing an extension's app; only siphon-sip's listener needs this layer.
+# **Set the domain only with this layer**: siphon-pbx rings a bound extension's app under the domain, and
+# without the listener that branch of every ring fails.
 #
 #   SIPHON_PBX_ARNACON_DOMAIN   the app listener's SIP domain, which the proxy also serves. Required here.
 #   SIPHON_PBX_ARNACON_LISTEN   where the listener binds; default 0.0.0.0:9443. The host layer moves it to
 #                               the internal address.
 #
-# Until siphon-pbx can verify a signature and push to a device, every sign-in and every wake is refused.
-# Calls from the app are not routed yet either.
+# Ringing an extension rings its app beside its phones; the first to answer takes the call. Calls from the
+# app are not routed yet.
 #
 # **Adding this layer to a running stack restarts siphon-sip** (a new listener cannot be reloaded), which
 # drops every registration until each phone refreshes. Announce it.

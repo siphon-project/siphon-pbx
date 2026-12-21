@@ -291,6 +291,13 @@ pub trait Directory {
     /// the rest and forgot this would answer "no Teams user anywhere", and a call would then ring a desk
     /// address nobody registers at instead of the Teams user the extension belongs to.
     fn rings_teams(&self, extension: &ExtensionId) -> bool;
+    /// The Arnacon identity bound to this extension, whose app is rung beside the extension's phones
+    /// whenever the extension is rung. `None` for an extension with no app. Read whether or not this
+    /// deployment runs an app listener: the live call decides whether it can reach the app.
+    ///
+    /// Required rather than defaulted, for the reason [`Directory::rings_teams`] is: a wrapper that forwarded
+    /// the rest and forgot this would silently never ring anyone's app.
+    fn app_identity(&self, extension: &ExtensionId) -> Option<&str>;
     /// Whether the extension has an IMS line: its calls are carried by an IMS core, which also owns the
     /// breakout for a call forwarded to a number outside. Such an extension's forward to a number needs no
     /// trunk of the organisation's own, so the executor places it without one and the backend decides where
@@ -500,6 +507,7 @@ pub struct StaticDirectory {
     /// Inverted so the derived default is the setting's own default: organisations may add bots.
     operator_bot_only: bool,
     teams_lines: BTreeSet<ExtensionId>,
+    app_lines: BTreeMap<ExtensionId, String>,
     ims_lines: BTreeSet<ExtensionId>,
     transfer_destinations: BTreeSet<TransferDestinationName>,
     announcement_endpoints: BTreeSet<AnnouncementEndpointId>,
@@ -676,6 +684,16 @@ impl StaticDirectory {
     /// Bind an extension to a Microsoft Teams user, so ringing it rings Teams.
     pub fn with_teams_line(mut self, extension: impl Into<ExtensionId>) -> Self {
         self.teams_lines.insert(extension.into());
+        self
+    }
+
+    /// Bind an extension to the app of an Arnacon `identity`, so ringing it rings the app beside its phones.
+    pub fn with_app_line(
+        mut self,
+        extension: impl Into<ExtensionId>,
+        identity: impl Into<String>,
+    ) -> Self {
+        self.app_lines.insert(extension.into(), identity.into());
         self
     }
 
@@ -879,6 +897,10 @@ impl Directory for StaticDirectory {
         self.teams_lines.contains(extension)
     }
 
+    fn app_identity(&self, extension: &ExtensionId) -> Option<&str> {
+        self.app_lines.get(extension).map(String::as_str)
+    }
+
     fn extension_has_ims_line(&self, extension: &ExtensionId) -> bool {
         self.ims_lines.contains(extension)
     }
@@ -932,6 +954,23 @@ mod tests {
         // The control: an extension of the same organisation with no Teams user rings its phone.
         assert!(!directory.rings_teams(&ExtensionId::from("201")));
         assert!(!directory.rings_teams(&ExtensionId::from("299")));
+    }
+
+    #[test]
+    fn only_an_extension_bound_to_an_app_rings_it_beside_its_phones() {
+        let directory = StaticDirectory::new()
+            .with_extension("201", true)
+            .with_extension("202", true)
+            .with_app_line("202", "alice.example.global");
+        assert_eq!(
+            directory.app_identity(&ExtensionId::from("202")),
+            Some("alice.example.global")
+        );
+        // An app is rung beside the phones, never instead of them, so it says nothing about Teams.
+        assert!(!directory.rings_teams(&ExtensionId::from("202")));
+        // The control: an extension of the same organisation with no app has none.
+        assert_eq!(directory.app_identity(&ExtensionId::from("201")), None);
+        assert_eq!(directory.app_identity(&ExtensionId::from("299")), None);
     }
 
     #[test]

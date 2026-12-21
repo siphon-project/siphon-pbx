@@ -72,8 +72,8 @@ export function ArnaconDeploymentCard({ deployment }: { deployment: ArnaconDeplo
           <div className="notice">
             <Icon name="warning" />
             <span>
-              Sign-in and wake are refused for now: this release cannot yet check an app's signature or push to
-              its device, and calls from the app are not routed yet.
+              Ringing an extension bound to an app identity rings its app beside its phones. Calls from the app are
+              not routed yet.
             </span>
           </div>
         </>

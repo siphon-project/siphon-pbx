@@ -47,8 +47,10 @@ describe("the Arnacon page", () => {
     expect(html).toContain("<form");
   });
 
-  it("says plainly that calls from the app are not routed yet", () => {
-    expect(page(connection)).toContain("Calls from the app are not routed yet");
+  it("says ringing an extension rings its app, and plainly that calls from the app are not routed yet", () => {
+    const html = page(connection);
+    expect(html).toContain("Ringing a bound extension rings its app beside its phones");
+    expect(html).toContain("Calls from the app are not routed yet");
   });
 
   it("says a PBX with no app domain is not set up for Arnacon, with no form to fill in", () => {
@@ -61,9 +63,10 @@ describe("the Arnacon page", () => {
 });
 
 describe("an extension bound to Arnacon", () => {
-  it("shows the app identity and that calls are not routed yet", () => {
+  it("shows the app identity, that it rings beside the phones, and that calls from it are not routed yet", () => {
     const html = renderToStaticMarkup(createElement(ArnaconBinding, { identity: "alice.example.global" }));
     expect(html).toContain("alice.example.global");
+    expect(html).toContain("rings beside the extension");
     expect(html).toContain("not routed yet");
   });
 });

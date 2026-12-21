@@ -1832,6 +1832,14 @@ impl Directory for ScenarioDirectory<'_> {
         self.inner.rings_teams(extension)
     }
 
+    /// None, whatever the directory binds: **in a simulation the scenario's phone stands for everything an
+    /// extension rings, its app included**, so its state alone says whether the extension rings and
+    /// answers. Reporting the app as well would make a queue offer a caller to an agent the scenario says
+    /// rings nothing, and the run would diverge from the scenario it was given.
+    fn app_identity(&self, _extension: &ExtensionId) -> Option<&str> {
+        None
+    }
+
     fn extension_has_ims_line(&self, extension: &ExtensionId) -> bool {
         self.inner.extension_has_ims_line(extension)
     }

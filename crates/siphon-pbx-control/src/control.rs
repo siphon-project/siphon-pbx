@@ -696,6 +696,9 @@ pub enum RingTarget {
     Teams(TeamsLeg),
     /// A phone registered on another siphon-pbx node, rung through that node's siphon-sip with a signed hop.
     Node(NodeLeg),
+    /// An Arnacon app, `sip:<identity>@<app listener domain>`: siphon-sip's app listener takes the INVITE,
+    /// wakes the app and rings it over its data channel. Rung beside the extension's phones, never instead.
+    App(String),
 }
 
 impl RingTarget {
@@ -719,6 +722,7 @@ impl RingTarget {
             Self::Ims(leg) => &leg.uri,
             Self::Teams(leg) => &leg.first_hop().uri,
             Self::Node(leg) => &leg.uri,
+            Self::App(uri) => uri,
         }
     }
 
@@ -731,7 +735,9 @@ impl RingTarget {
                 .chain(&leg.hops)
                 .map(|hop| hop.uri.as_str())
                 .collect(),
-            Self::Aor(_) | Self::Browser(_) | Self::Ims(_) | Self::Node(_) => vec![self.key()],
+            Self::Aor(_) | Self::Browser(_) | Self::Ims(_) | Self::Node(_) | Self::App(_) => {
+                vec![self.key()]
+            }
         }
     }
 }

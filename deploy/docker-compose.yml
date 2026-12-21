@@ -163,8 +163,9 @@ services:
       SIPHON_PBX_TRUSTED_PROXY_SOURCES: ${SIPHON_PBX_TRUSTED_PROXY_SOURCES:-}
       SIPHON_PBX_TRUSTED_PROXY_SECRET_FILE: ${SIPHON_PBX_TRUSTED_PROXY_SECRET_FILE:-}
       # The SIP domain of the Arnacon app listener, which makes this deployment an Arnacon endpoint: an
-      # organisation can then bind its extensions to app identities. Blank is unset. Calls from the app are
-      # not routed yet. Set, it needs SIPHON_PBX_ARNACON_RPC_URL too.
+      # organisation can then bind its extensions to app identities, and ringing one rings its app beside its
+      # phones. Blank is unset. Set it only with docker-compose.arnacon.yml, which runs the listener. Calls
+      # from the app are not routed yet. Set, it needs SIPHON_PBX_ARNACON_RPC_URL too.
       SIPHON_PBX_ARNACON_DOMAIN: ${SIPHON_PBX_ARNACON_DOMAIN:-}
       # The Polygon JSON-RPC endpoint an app's signature is checked against (who owns its name), https://.
       # A provider's key often sits in its path, so it is never logged. It is also where a woken app's push

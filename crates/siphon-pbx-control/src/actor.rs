@@ -5043,8 +5043,33 @@ impl Calling<'_> {
                         .map(|target| (target, extension.clone())),
                 );
             }
+            if let Some(app) = self.app_ring_target(extension, directory, services) {
+                rung.push((app, extension.clone()));
+            }
         }
         rung
+    }
+
+    /// The Arnacon app an extension rings beside its phones, in the same dial, so the first to answer takes
+    /// the call: `sip:<identity>@<app listener domain>`. None for an extension with no app, and none where
+    /// this deployment runs no app listener, said so: without one the INVITE would go looking for the
+    /// identity's domain in DNS.
+    fn app_ring_target(
+        &self,
+        extension: &ExtensionId,
+        directory: &StaticDirectory,
+        services: &Services,
+    ) -> Option<RingTarget> {
+        let identity = directory.app_identity(extension)?;
+        let Some(app_domain) = services.resolver.app_domain() else {
+            tracing::warn!(
+                sip_call_id = self.sip_call_id,
+                extension = extension.as_str(),
+                "an extension bound to an Arnacon identity rings no app: this deployment runs no app listener"
+            );
+            return None;
+        };
+        Some(RingTarget::App(format!("sip:{identity}@{app_domain}")))
     }
 
     async fn teams_ring_targets(
@@ -6121,9 +6146,13 @@ impl Calling<'_> {
                                 }
                             }
                         }
+                        // Diverted to at its phones, and at its app where it has one.
                         None => {
-                            self.targets_for(&extension, &domain, services, tenant)
-                                .await
+                            let mut targets = self
+                                .targets_for(&extension, &domain, services, tenant)
+                                .await;
+                            targets.extend(self.app_ring_target(&extension, directory, services));
+                            targets
                         }
                     };
                     self.dialled_at = dialled_at(
@@ -11513,6 +11542,8 @@ pub(crate) mod tests {
     const FLOW: &str = "5d0c1b2a-3e4f-4a5b-8c6d-7e8f9a0b1c2d";
     /// The fixture organisation's Microsoft Teams derived trunk, `<label>.<base>`.
     const TEAMS_TRUNK: &str = "office.sbc.example.test";
+    /// The domain of the deployment's Arnacon app listener.
+    const APP_DOMAIN: &str = "app.example.test";
     /// The proxy a ring to Teams goes through: the first the deployment configures.
     const TEAMS_PROXY: &str = "sip.pstnhub.microsoft.com";
 
@@ -13682,6 +13713,10 @@ pub(crate) mod tests {
         /// call runs against and the reach lookup answer from this one list, as the live directory and
         /// resolver answer from one table.
         teams_lines: Vec<(&'static str, &'static str)>,
+        /// Which extensions ring an Arnacon app beside their phones, and as which identity.
+        app_lines: Vec<(&'static str, &'static str)>,
+        /// The domain of this deployment's Arnacon app listener; none where it runs none.
+        app_domain: Option<&'static str>,
         /// Business numbers the directory says may place calls to WhatsApp.
         whatsapp_calling: Vec<&'static str>,
         /// What the organisation's bots are set to be told about a call.
@@ -13758,6 +13793,8 @@ pub(crate) mod tests {
                 teams: None,
                 routed: None,
                 teams_lines: Vec::new(),
+                app_lines: Vec::new(),
+                app_domain: Some(APP_DOMAIN),
                 whatsapp_calling: Vec::new(),
                 bot_context: BotContext::None,
                 bot_media: BotMedia::EngineTurns,
@@ -13857,6 +13894,18 @@ pub(crate) mod tests {
             self
         }
 
+        /// These extensions ring an Arnacon app beside their phones, as these identities.
+        fn with_app_lines(mut self, lines: &[(&'static str, &'static str)]) -> Self {
+            self.app_lines = lines.to_vec();
+            self
+        }
+
+        /// The deployment runs no Arnacon app listener, so no app can be reached.
+        fn without_an_app_listener(mut self) -> Self {
+            self.app_domain = None;
+            self
+        }
+
         /// The directory the call runs against: the fixture's, with this organisation's Teams lines.
         fn directory(&self) -> StaticDirectory {
             let directory = self
@@ -13864,6 +13913,12 @@ pub(crate) mod tests {
                 .iter()
                 .fold(directory(), |directory, (extension, _)| {
                     directory.with_teams_line(*extension)
+                });
+            let directory = self
+                .app_lines
+                .iter()
+                .fold(directory, |directory, (extension, identity)| {
+                    directory.with_app_line(*extension, *identity)
                 });
             let directory = self
                 .whatsapp_calling
@@ -14200,6 +14255,10 @@ pub(crate) mod tests {
 
         /// Microsoft's three proxies, as the deployment's defaults name them, at the fixture's derived
         /// trunk.
+        fn app_domain(&self) -> Option<&str> {
+            self.app_domain
+        }
+
         fn teams_reach<'a>(
             &'a self,
             _tenant: &'a TenantId,
@@ -28523,6 +28582,107 @@ pub(crate) mod tests {
         );
     }
 
+    fn app_target(identity: &str) -> RingTarget {
+        RingTarget::App(format!("sip:{identity}@{APP_DOMAIN}"))
+    }
+
+    /// **An extension bound to an Arnacon identity rings its app beside its phone, in one dial**, so the
+    /// first of the two to answer takes the call. The control is the colleague in the same group with no app,
+    /// whose phone alone rings.
+    #[tokio::test]
+    async fn ringing_an_extension_bound_to_arnacon_rings_its_phone_and_its_app_in_one_dial() {
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(ring_group_flow()))
+                .called_in_from_elsewhere()
+                .with_app_lines(&[("201", "alice.example.global")]),
+            handover(Some(NUMBER)),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            rings(&finished),
+            vec![vec![
+                RingTarget::Aor("sip:201@office.test".to_owned()),
+                app_target("alice.example.global"),
+                RingTarget::Aor("sip:202@office.test".to_owned()),
+            ]],
+            "{:?}",
+            finished.verbs
+        );
+    }
+
+    /// **On a deployment with no app listener the app is not rung**, and the extension's phone still is: a
+    /// binding is not a promise the deployment can keep. The control is the same call where a listener runs.
+    #[tokio::test]
+    async fn an_extension_bound_to_arnacon_rings_its_phone_alone_where_no_app_listener_runs() {
+        let run = |resolver: FakeResolver| async move {
+            rings(
+                &run_call_with(
+                    resolver
+                        .called_in_from_elsewhere()
+                        .with_app_lines(&[("201", "alice.example.global")]),
+                    handover(Some(NUMBER)),
+                    Plan {
+                        ring: Some(RingResult::NoAnswer),
+                        ..Plan::default()
+                    },
+                    FakeHistory::default(),
+                )
+                .await,
+            )
+        };
+        assert_eq!(
+            run(FakeResolver::new(Lookup::Live(ring_flow())).without_an_app_listener()).await,
+            vec![vec![RingTarget::Aor("sip:201@office.test".to_owned())]]
+        );
+        assert_eq!(
+            run(FakeResolver::new(Lookup::Live(ring_flow()))).await,
+            vec![vec![
+                RingTarget::Aor("sip:201@office.test".to_owned()),
+                app_target("alice.example.global"),
+            ]]
+        );
+    }
+
+    /// **The app that answers is recorded as its extension**, named by the Request-URI siphon-sip reports
+    /// its branch by, so the call's record says which colleague took it on their app.
+    #[tokio::test]
+    async fn an_app_that_answers_is_recorded_as_its_extension() {
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(ring_flow()))
+                .called_in_from_elsewhere()
+                .with_app_lines(&[("201", "alice.example.global")]),
+            handover(Some(NUMBER)),
+            Plan {
+                ring: Some(RingResult::Answered),
+                branches: vec![CallInput::Branch(crate::legs::Branch {
+                    leg_id: "leg-2".to_owned(),
+                    sip_call_id: "b2b-leg-2@example.invalid".to_owned(),
+                    target: format!("sip:alice.example.global@{APP_DOMAIN}"),
+                    aor: None,
+                    ended: None,
+                })],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let record = finished.records.first().expect("a record");
+        assert_eq!(
+            record
+                .legs
+                .iter()
+                .map(|leg| leg.extension_number.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("201")],
+            "{record:?}"
+        );
+    }
+
     /// **A ring after a prompt reaches Teams as a bridging dial**, which is the dial whose Teams legs are
     /// offered early; the same ring with nothing played first connects. Both reach the Teams user.
     #[tokio::test]
@@ -28638,6 +28798,68 @@ pub(crate) mod tests {
         )
         .await;
         assert_eq!(rings(&finished), vec![vec![teams_target(TEAMS_USER_201)]]);
+    }
+
+    /// **A divert to an extension bound to Arnacon rings its phone and its app**, in one dial. The control is
+    /// the same divert to the extension with no app, which rings its phone alone.
+    #[tokio::test]
+    async fn a_divert_to_an_extension_bound_to_arnacon_rings_its_phone_and_its_app() {
+        let divert = |lines: &'static [(&'static str, &'static str)]| async move {
+            rings(
+                &run_call_with(
+                    FakeResolver::new(Lookup::Live(divert_to_extension_flow()))
+                        .called_in_from_elsewhere()
+                        .with_app_lines(lines),
+                    handover(Some("+15550100")),
+                    Plan {
+                        ring: Some(RingResult::NoAnswer),
+                        ..Plan::default()
+                    },
+                    FakeHistory::default(),
+                )
+                .await,
+            )
+        };
+        assert_eq!(
+            divert(&[("204", "alice.example.global")]).await,
+            vec![vec![
+                RingTarget::Aor("sip:204@office.test".to_owned()),
+                app_target("alice.example.global"),
+            ]]
+        );
+        assert_eq!(
+            divert(&[]).await,
+            vec![vec![RingTarget::Aor("sip:204@office.test".to_owned())]]
+        );
+    }
+
+    /// **A queue's offer to an agent bound to Arnacon rings the agent's phone and app in one dial**, beside
+    /// the other agent's phone, and the caller is connected by whichever answers.
+    #[tokio::test(start_paused = true)]
+    async fn a_queue_offer_to_an_agent_bound_to_arnacon_rings_their_phone_and_app() {
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(queue_flow()))
+                .called_in_from_elsewhere()
+                .with_app_lines(&[("201", "alice.example.global")]),
+            handover(Some(NUMBER)),
+            Plan {
+                ring: Some(RingResult::Answered),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            rings(&finished),
+            vec![vec![
+                RingTarget::Aor("sip:201@office.test".to_owned()),
+                app_target("alice.example.global"),
+                RingTarget::Aor("sip:202@office.test".to_owned()),
+            ]],
+            "{:?}",
+            finished.verbs
+        );
+        assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::Answered));
     }
 
     /// A Teams user who answers through the second proxy, after the first never rang them, is still

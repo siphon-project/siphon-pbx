@@ -858,6 +858,9 @@ pub trait FlowResolver: LiveFlows {
     /// How one of the organisation's extensions is reached in Microsoft Teams, if it is: what ringing an
     /// extension bound to a Teams user rings.
     fn teams_reach<'a>(&'a self, tenant: &'a TenantId, extension: &'a str) -> TeamsReachFuture<'a>;
+    /// The domain of this deployment's Arnacon app listener, under which an app is rung as
+    /// `sip:<identity>@<domain>`. `None` where no listener runs, and then no app is rung.
+    fn app_domain(&self) -> Option<&str>;
     /// The IMS line of one of the organisation's extensions, if it has one: what ringing that extension
     /// reaches on a call an S-CSCF handed over.
     fn ims_line<'a>(&'a self, tenant: &'a TenantId, extension: &'a str) -> ImsLineFuture<'a>;
@@ -1030,6 +1033,8 @@ pub struct DatabaseResolver {
     isc: IscPolicy,
     /// The deployment as a Microsoft Teams SBC; off by default.
     teams: TeamsPolicy,
+    /// The domain of the deployment's Arnacon app listener; none by default, and then no app is rung.
+    app_domain: Option<String>,
     /// The deployment as a WhatsApp Business Calling endpoint; off by default.
     whatsapp: WhatsAppPolicy,
     /// This node among the others on its database; a single node by default.
@@ -1065,6 +1070,7 @@ impl DatabaseResolver {
             voice_runtime,
             isc,
             teams: TeamsPolicy::default(),
+            app_domain: None,
             whatsapp: WhatsAppPolicy::default(),
             cluster: Arc::new(ClusterPolicy::alone(
                 siphon_pbx_core::instances::NodeId::default(),
@@ -1134,6 +1140,13 @@ impl DatabaseResolver {
     /// The same resolver on a deployment that is a Microsoft Teams Direct Routing SBC.
     pub fn with_teams(mut self, teams: TeamsPolicy) -> Self {
         self.teams = teams;
+        self
+    }
+
+    /// The same resolver on a deployment whose siphon-sip runs an Arnacon app listener for `domain`, so an
+    /// extension bound to an Arnacon identity rings its app beside its phones.
+    pub fn with_arnacon(mut self, domain: Option<String>) -> Self {
+        self.app_domain = domain;
         self
     }
 
@@ -2385,6 +2398,10 @@ impl FlowResolver for DatabaseResolver {
 
     fn ims_line<'a>(&'a self, tenant: &'a TenantId, extension: &'a str) -> ImsLineFuture<'a> {
         Box::pin(async move { ims_lines::for_extension(&self.database, tenant, extension).await })
+    }
+
+    fn app_domain(&self) -> Option<&str> {
+        self.app_domain.as_deref()
     }
 
     fn teams_reach<'a>(&'a self, tenant: &'a TenantId, extension: &'a str) -> TeamsReachFuture<'a> {

@@ -8,6 +8,13 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **Ringing an extension bound to an Arnacon identity rings its app beside its phones.** A Ring block, a ring
+  group, a queue's offer and a divert add `sip:<identity>@<SIPHON_PBX_ARNACON_DOMAIN>` to the same dial as the
+  extension's phones, so the first to answer takes the call; siphon-sip's app listener wakes the app. An app that
+  cannot be reached ends only its own branch; an app that declines ends the ring, as a `603` does. A queue
+  counts an agent with an app as reachable with no phone registered, unless on do-not-disturb. A transfer to the
+  extension, a placed call and a bot's consult ring its phones only, and only a single node is supported. Calls
+  from the app are not routed yet. Covered by unit and simulator tests; the end-to-end test against the stack comes next.
 - **On a cluster, a queue is one line, kept by one node.** One node owns each (organisation, queue) through a Postgres
   lease (migration 0164, six-second term, renewed every two). A caller on another node keeps their call and hold
   music there, and their call drives the owner's engine over the signed node-to-node request: join, report, act. So

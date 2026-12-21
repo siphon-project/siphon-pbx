@@ -703,7 +703,7 @@ export interface ArnaconDeployment {
   domain: string | null;
 }
 
-/** An extension an Arnacon app identity calls as. Calls are not wired to it yet. */
+/** An extension an Arnacon app identity calls as. Its app rings beside its phones; calls from the app are not routed yet. */
 export interface ArnaconLine {
   extension: string;
   /** The app identity, lower case: an ENS-style name (`alice.example.global`) or a DID (digits only). */

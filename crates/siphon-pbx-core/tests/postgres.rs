@@ -4600,9 +4600,41 @@ async fn publish_claiming(
             .await
             .expect("the table the directory reads");
     }
+    // And the extensions bound to Arnacon identities (migration 0158), which the directory reads to say which
+    // extension rings an app.
+    let apps_stood_in = database
+        .get()
+        .await
+        .expect("connection")
+        .query_one("SELECT to_regclass('arnacon_lines') IS NULL", &[])
+        .await
+        .expect("whether the table is there")
+        .get::<_, bool>(0);
+    if apps_stood_in {
+        database
+            .get()
+            .await
+            .expect("connection")
+            .execute(
+                "CREATE TABLE arnacon_lines \
+                 (tenant_id uuid NOT NULL, extension_number text NOT NULL, identity text NOT NULL)",
+                &[],
+            )
+            .await
+            .expect("the table the directory reads");
+    }
     let seen = directory::load(database, tenant, now())
         .await
         .expect("directory");
+    if apps_stood_in {
+        database
+            .get()
+            .await
+            .expect("connection")
+            .execute("DROP TABLE arnacon_lines", &[])
+            .await
+            .expect("the stand-in table removed");
+    }
     // Gone again when it was only a stand-in: the migrations this test goes on to run create it.
     if stood_in {
         database
@@ -33239,6 +33271,68 @@ async fn the_directory_says_which_extensions_ring_a_teams_user() {
     test.finish().await.expect("cleanup");
 }
 
+/// **The directory a flow runs against knows which extensions ring an Arnacon app**, and as which identity,
+/// from the organisation's own bindings and nobody else's: what the live ring adds beside the desk phones.
+#[tokio::test]
+async fn the_directory_names_the_app_identity_of_an_extension_bound_to_arnacon() {
+    use siphon_pbx_core::arnacon::{self, NewArnaconLine};
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
+        .await
+        .expect("second organisation");
+    for (organisation, number) in [(&tenant, "251"), (&tenant, "252"), (&other, "252")] {
+        extensions::create(
+            database,
+            Actor::Operator(&operator),
+            organisation,
+            &NewExtension {
+                number: ExtensionId::from(number),
+                name: "Sam Carter".to_owned(),
+                voicemail: false,
+            },
+        )
+        .await
+        .expect("extension");
+    }
+    for (organisation, number, identity) in [
+        (&tenant, "251", "alice.example.global"),
+        // Another organisation's 252 is bound; this one's 252 must not read as bound because of it.
+        (&other, "252", "bob.example.global"),
+    ] {
+        arnacon::bind(
+            database,
+            Actor::Operator(&operator),
+            organisation,
+            number,
+            &NewArnaconLine {
+                identity: identity.to_owned(),
+            },
+        )
+        .await
+        .expect("bind");
+    }
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    assert_eq!(
+        seen.app_identity(&ExtensionId::from("251")),
+        Some("alice.example.global")
+    );
+    // The control: an extension of the same organisation with no app.
+    assert_eq!(seen.app_identity(&ExtensionId::from("252")), None);
+    let theirs = directory::load(database, &other, now())
+        .await
+        .expect("directory");
+    assert_eq!(
+        theirs.app_identity(&ExtensionId::from("252")),
+        Some("bob.example.global")
+    );
+    assert_eq!(theirs.app_identity(&ExtensionId::from("251")), None);
+    test.finish().await.expect("cleanup");
+}
+
 /// **The directory a flow runs against knows which extensions have an IMS line**, from the organisation's
 /// own lines and nobody else's: a forward from one leaves through the core and needs no trunk.
 #[tokio::test]
@@ -36065,9 +36159,41 @@ async fn try_claiming(
             .await
             .expect("the table the directory reads");
     }
+    // And the extensions bound to Arnacon identities (migration 0158), which the directory reads to say which
+    // extension rings an app.
+    let apps_stood_in = database
+        .get()
+        .await
+        .expect("connection")
+        .query_one("SELECT to_regclass('arnacon_lines') IS NULL", &[])
+        .await
+        .expect("whether the table is there")
+        .get::<_, bool>(0);
+    if apps_stood_in {
+        database
+            .get()
+            .await
+            .expect("connection")
+            .execute(
+                "CREATE TABLE arnacon_lines \
+                 (tenant_id uuid NOT NULL, extension_number text NOT NULL, identity text NOT NULL)",
+                &[],
+            )
+            .await
+            .expect("the table the directory reads");
+    }
     let seen = directory::load(database, tenant, now())
         .await
         .expect("directory");
+    if apps_stood_in {
+        database
+            .get()
+            .await
+            .expect("connection")
+            .execute("DROP TABLE arnacon_lines", &[])
+            .await
+            .expect("the stand-in table removed");
+    }
     // Gone again when it was only a stand-in: the migrations this test goes on to run create it.
     if stood_in {
         database

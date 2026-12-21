@@ -9,8 +9,10 @@
 //! Taking an identity's binding away (here, or by deleting its extension or disabling its organisation) is
 //! recorded in `credential_changes`, so every node ends the app sessions of it on its own siphon-sip.
 //!
-//! **Calls are not wired to these bindings yet.** This module is the data model: nothing routes a call by
-//! it until the calls change lands.
+//! **Ringing an extension rings its app beside its phones**: the directory a call runs against names each
+//! extension's identity, and the live ring adds `sip:<identity>@<listener domain>` to the dial. **Calls from
+//! the app are not routed yet**: the media engine cannot yet face a WebRTC browser on the other leg of a call
+//! that rides the app's data call.
 
 use serde::{Deserialize, Serialize};
 use siphon_pbx_flow::ids::ExtensionId;
@@ -332,6 +334,25 @@ mod tests {
             check_identity(&longest_label).expect("the longest label"),
             longest_label
         );
+    }
+
+    /// **A stored identity is a SIP user part as it stands**: an app is rung at `sip:<identity>@<domain>`
+    /// with the identity unescaped, so it may only hold what RFC 3261 §25.1 lets a `user` carry unescaped and
+    /// siphon-sip's app listener passes through as is (letters, digits, `-` and `.` among them). A wider
+    /// identity form would need escaping here first, and this fails before it ships.
+    #[test]
+    fn every_stored_identity_is_a_sip_user_part_needing_no_escape() {
+        let unreserved = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.';
+        for typed in [
+            "alice.example.global",
+            "Alice.Team-1.Example.GLOBAL",
+            "7.8.global",
+            "15550100",
+            &"9".repeat(MAX_DID),
+        ] {
+            let stored = check_identity(typed).expect("an identity");
+            assert!(stored.bytes().all(unreserved), "{stored:?}");
+        }
     }
 
     #[test]

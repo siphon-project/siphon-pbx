@@ -2821,6 +2821,46 @@ fn a_busy_member_of_a_weighted_queue_is_skipped_and_the_caller_goes_to_the_other
     assert_eq!(taken_by(&simulation), "201");
 }
 
+/// **In a simulation an extension with an Arnacon app is exactly as reachable as its scenario says**: the
+/// scenario's phone stands for everything the extension rings, its app included. So an agent bound to an
+/// app whose scenario rings nothing is not offered the caller, as the same agent unbound is not; and the
+/// same agent ringing in the scenario answers, as unbound.
+#[test]
+fn a_queue_agent_with_an_app_is_as_reachable_as_the_scenario_says() {
+    let members = || {
+        vec![
+            QueueMember::extension("201", 1),
+            QueueMember::extension("202", 1),
+        ]
+    };
+    let with_app =
+        queue_of(members(), QueueStrategy::RingAll).with_app_line("201", "alice.example.global");
+    let unbound = queue_of(members(), QueueStrategy::RingAll);
+    let unreachable = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[
+            ("201", phone(PhoneState::Unavailable, None)),
+            ("202", phone(PhoneState::Available, Some(2_000))),
+        ],
+    );
+    for directory in [&with_app, &unbound] {
+        let simulation = run_with(queue_flow("sales_q", None), directory, &unreachable);
+        assert_eq!(offers(&simulation), vec![vec!["202"]]);
+        assert_eq!(taken_by(&simulation), "202");
+    }
+    let ringing = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[
+            ("201", phone(PhoneState::Available, Some(1_000))),
+            ("202", phone(PhoneState::Available, Some(2_000))),
+        ],
+    );
+    for directory in [&with_app, &unbound] {
+        let simulation = run_with(queue_flow("sales_q", None), directory, &ringing);
+        assert_eq!(taken_by(&simulation), "201");
+    }
+}
+
 #[test]
 fn a_new_day_restarts_the_shares_of_a_weighted_queue() {
     let directory = queue_of(
