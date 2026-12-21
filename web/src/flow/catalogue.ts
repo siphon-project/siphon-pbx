@@ -49,7 +49,7 @@ export const CATALOGUE: BlockInfo[] = [
   { type: "voicemail", name: "Voicemail", family: "message", icon: "voicemail", description: "Let the caller leave a message." },
   { type: "record_call", name: "Record", family: "message", icon: "record", description: "Record the call, and tell the parties first if you like." },
   { type: "transcribe", name: "Transcribe", family: "voice_ai", icon: "transcript", description: "Transcribe the call, and optionally summarise it." },
-  { type: "listen", name: "Listen", family: "voice_ai", icon: "listen", description: "Stream a live copy of the call's audio to the organisation's own listener." },
+  { type: "listen", name: "Listen", family: "voice_ai", icon: "listen", description: "Stream a live copy of the call's audio to the organisation's own listener, which can bring a voice bot into the call." },
   { type: "translate", name: "Translate", family: "voice_ai", icon: "translate", description: "Translate the call between the caller and whoever answers." },
   { type: "prepare_voice_bot", name: "Prepare bot", family: "voice_ai", icon: "prepare_bot", description: "Ring the caller while a voice bot gets ready, then carry on." },
   { type: "voice_bot", name: "Voice bot", family: "voice_ai", icon: "bot", description: "Let the caller talk to a voice bot." },

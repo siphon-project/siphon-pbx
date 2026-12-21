@@ -305,7 +305,7 @@
       "type": "transcribe"
     },
     {
-      "description": "Stream a live copy of the call's audio to the organisation's own listener.",
+      "description": "Stream a live copy of the call's audio to the organisation's own listener, which can bring a voice bot into the call.",
       "family": "voice_ai",
       "name": "Listen",
       "ports": {

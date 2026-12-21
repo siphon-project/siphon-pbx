@@ -281,7 +281,7 @@ pub const fn info(kind: BlockKind) -> BlockInfo {
         BlockKind::Listen => (
             "Listen",
             Family::VoiceAi,
-            "Stream a live copy of the call's audio to the organisation's own listener.",
+            "Stream a live copy of the call's audio to the organisation's own listener, which can bring a voice bot into the call.",
             PortRule::Fixed {
                 ports: &[port::NEXT, port::FAILED],
             },

@@ -85,8 +85,19 @@ The **Listen** block streams a live copy of the call's audio to a service your o
 your voice bots, named in the block. Choose whose audio (the caller, the callee or both), stereo or mono
 (stereo keeps the two parties on separate channels and needs both), and the sample rate. The call carries on
 by the next port whether or not the copy started; wire the failed port to say what should happen when it did
-not. The listener only receives audio. While a voice bot holds the call the copy pauses, and it resumes when
-the bot lets go.
+not. The listener receives audio, and may ask the PBX to bring one of your voice bots into the call. While a
+voice block's bot holds the call the copy pauses, and it resumes when the bot lets go.
+
+**The listener can bring a bot in.** The service that receives the copy is given a session token for the
+call. With it, it may ask for one of your voice bots to **take over** the caller or the callee (the other
+party hears the hold music, or nothing), to **join** as a third voice both parties hear, or to **whisper** to
+one party only. The copy keeps running while the bot is on the call, the call is recorded as before, and
+when the bot hangs up or fails the call carries on between its two parties. The request can only be made
+while the call is connected to a second party, and is refused, with the call untouched, in a prompt, a queue,
+a transfer or while a voice block's bot has the call. **That sends the audio of the party or parties the bot
+is given, and the reason the listener gave, to that bot's endpoint**, so the Listen block is the consent for
+it as well as for the copy. The call's path records when the bot came in, which bot, how and why, and when
+it let go.
 
 **Streaming a call's audio to another service needs the consent of the people on the call.** Say so in a
 greeting or a policy before the block runs. A call can be listened to and transcribed at once: each is a copy

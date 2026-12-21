@@ -153,7 +153,8 @@ pub enum Block {
     /// Start transcribing the call. The call carries on; the transcript is made when it ends.
     Transcribe(Transcribe),
     /// Stream a live copy of the call's audio to one of the organisation's own WebSocket listeners. The call
-    /// carries on either way.
+    /// carries on either way. The listener may ask for one of the organisation's voice bots to be brought
+    /// into the call (take over a party, join as a third voice, or whisper to one party).
     Listen(Listen),
     /// Translate the call between its two parties from here on, once it connects. The call carries on;
     /// each party hears only the bot's translation.
@@ -1576,6 +1577,13 @@ fn default_listen_sample_rate() -> u32 {
 ///
 /// **Beside a transcript.** The copy is a tee of its own, so a call can be listened to and transcribed
 /// at once; the media engine holds up to four tees per call.
+///
+/// **The listener may bring a bot in.** With the session token it is given, the listener may ask the PBX
+/// to put one of the organisation's voice bots into the running two-party call: to take one party over,
+/// to join as a third voice, or to whisper to one party. The bot is reached exactly as a voice block's
+/// is, so what it is sent is the audio of the party or parties it is given and the reason the listener
+/// stated; adding this step is the consent for that too. The listener's copy keeps running while the bot
+/// is on, and the call goes on between its two parties when the bot lets go.
 ///
 /// **Paused under a voice bot.** A voice bot that holds the caller's leg takes it off the engine's
 /// pipeline, which the copy is taken from, so the copy stops while a bot has the leg and starts again

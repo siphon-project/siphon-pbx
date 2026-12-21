@@ -513,6 +513,60 @@ request's `destination` or `number` is echoed back as it was sent.
   not in a tight loop. The socket's `start` frame (`metadata.resumed` is `"breakout"`) is the push signal that the
   caller is back, and the poll is for the outcomes that do not reconnect the bot.
 
+### Bringing a bot into a listened call
+
+A Listen step gives the organisation's own listener a send-only copy of the call's audio and a session token for
+the call. With that token the listener may ask for one of the organisation's voice bots to enter the running
+two-party call:
+
+`POST /voice/sessions/{token}/join`, body
+
+```json
+{ "bot": "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b", "mode": "take_over", "party": "caller",
+  "other_party": "hold", "reason": "the caller asked to cancel the contract" }
+```
+
+- `bot` is one of the organisation's voice bots by id, or `operator` for the bot the deployment provides. It is
+  resolved by the same rule a Voice bot block's is, so an operator that does not let organisations add bots of
+  their own answers with its own.
+- `mode` is `take_over` (the bot replaces one party), `join` (the bot is a third voice both parties hear, and it
+  hears both) or `whisper` (the bot speaks to one party only, and hears both).
+- `party` is `caller` or `callee`. It is **required** for `take_over` (the party the bot replaces), **refused** for
+  `join`, and for `whisper` is the party spoken to, the callee (the organisation's own side) when absent.
+- `other_party`, for a `take_over` only (refused for the others): what the party left behind hears while the bot
+  has the other, `hold` (the organisation's hold music, looped; the default) or `silence`.
+- `reason` is up to 500 characters, optional. The bot is told it in its brief (`kind: "join"`, and `join` with
+  the `mode`, the `party` and the `reason`) and in the `metadata.joined` of the `start` frame its socket opens
+  with, so it can open with the right sentence.
+
+The listener's own bearer secret and session token authenticate it, as every session route is. **Only a
+listener's token takes it**: a token of a bot serving the call, of a consult, or of a bot that was itself brought
+in is `403 {"outcome":"refused","reason":"not_a_listener"}` and nothing is sent to the call. The request is held
+open until the bot is on the call or the reason it is not is known:
+
+| Status | Body | Meaning |
+|---|---|---|
+| `200` | `{"outcome":"started","mode","party"?}` | The bot is on the call. |
+| `409` | `{"outcome":"refused","reason"}` | `not_answered`, `no_answerer` (answered, but not connected to a second party: a prompt, a menu), `bot_on_the_call` (a voice block's bot has the call), `already_joined`, `call_busy` (a queue, a transfer's consult, a translation or a pickup owns the media), or `invalid_state` (the media engine refused for the state of the call's media). |
+| `422` | `{"outcome":"refused","reason"}` | `bad_request` (a `party` that does not go with the `mode`, an unreadable body) or `bot_unavailable` (the bot is gone, or not one the organisation can reach). |
+| `503` | `{"outcome":"refused","reason"}` | `unsupported` (this deployment's media engine does not offer joining) or `not_served`. |
+| `410` | `{"outcome":"call_ended"}` | The call ended before the request was read, or while the bot was being brought in. |
+
+**A refusal leaves the call exactly as it was**, and nothing a bot does can end the call. The bot's turn ends
+when it reports `{"outcome":"finished"}` or `failed` on its own session (`POST /voice/sessions/{token}/report`),
+or when its socket closes, and the call goes on between its two parties: a take-over gives the party back and
+stops the hold music, a join or a whisper is stopped. A joined bot may report nothing else: it cannot choose,
+transfer or place a call.
+
+**The listener's copy keeps running** for as long as the bot is on, and so does the call's recording. The call's
+path records when the bot came in (which bot, how, which party, why) and when it let go.
+
+**What leaves the machine.** The audio of the party or parties the bot is given goes to the bot's own endpoint,
+under the same transport rules and per-bot secret as any voice bot's, with its brief: the call id, what the bot's
+`context` setting allows, and the `reason` the listener gave. Nothing else, and to nowhere else. The Listen step is
+the organisation's consent for it, as it is for the copy. The route is not in the OpenAPI document, which describes
+`/api/v1` only.
+
 ### Reading the state of a bot's destinations
 
 `GET /voice/sessions/{token}/destinations` tells a bot, before it commits a caller, whether each place it may send
@@ -1348,7 +1402,9 @@ or `both` (the default), `channels` is `stereo` (the default, one party on each 
 `both`) or `mono`, and `sample_rate` is a multiple of 1000 from 8000 to 48000 (16000 when absent). The entry block
 leads to the step, and the step's `next` and `failed` ports both lead on to where the entry led, so the call
 carries on whether or not the copy started. A listener and a transcript can be on one path: each is a copy of
-its own.
+its own. The listener may ask for one of the organisation's bots to be brought into the call, which sends that
+bot the call's audio (see [Bringing a bot into a listened call](#bringing-a-bot-into-a-listened-call)); the step
+is the consent for that as well.
 
 **Setting `listen` is the organisation's consent to the call's audio leaving the machine** for its listener, exactly
 as drawing the step in the console is: the step is the only switch there is, and the operator who sets it on the
