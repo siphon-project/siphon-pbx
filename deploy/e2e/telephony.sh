@@ -7866,6 +7866,151 @@ printf '   (listener streams %s; conversation %s frames, peaks %s)\n' \
   "$(jq -c '.streams[1].peaks' <<<"$listener_saw")"
 
 fi
+if [ -n "${LISTENER_JOIN_E2E:-}" ] && step 2 "a listener brings a voice bot into the call: take over, join and whisper each start, the listener's copy keeps flowing, and the call resumes when the bot lets go"; then
+# **Not enabled in CI, and not yet run**: it runs only with LISTENER_JOIN_E2E set. It needs the stack on siphon-sip 1.26.0 and siphon-rtp 1.10.0 / 1.11.0,
+# which carry the `party` argument, the join mode of `stream_start` and `stream_stop` for it. On an engine without
+# them the join is refused `unsupported` (503) and this step fails there, by name, which is the intended failure.
+#
+# One listened-to call per mode. In each, the listener (the stub transcriber) asks for the join on its own
+# session two seconds into the stream that carries both parties, and the bot it names is a second stub bot that
+# reads its brief (kind `join`, with the mode and the reason), then finishes. Asserted on the wire and not on the
+# answer alone: the listener's copy still carries audio on both channels after the join was answered (the tee
+# survives it), the brought-in bot was dialled once and told why, and the call's path says the join started and
+# ended and the call then carried on to its own end.
+cp "$here/stub_transcriber.py" "$work/scenarios/stub_transcriber.py"
+cp "$here/stub_bot.py" "$work/scenarios/stub_bot.py"
+cp "$here/invite_transcribed_uac.xml" "$work/scenarios/invite_transcribed_uac.xml"
+cp "$here/carrier_answers_bridged_uas.xml" "$work/scenarios/carrier_answers_bridged_uas.xml"
+cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
+
+join_listener_secret="a-listener-secret-for-the-join-run"
+join_listener_port="$LISTENER_PORT"
+join_listener_bot_id="$(upsert_stub_bot "Call listener that joins" "$join_listener_port" "$join_listener_secret")"
+[ -n "$join_listener_bot_id" ] || fail "the joining listener's voice bot was configured without an id"
+join_bot_id="$(upsert_stub_bot "Brought in bot" "$BOT_PORT" "$bot_secret")"
+[ -n "$join_bot_id" ] || fail "the brought-in voice bot was configured without an id"
+
+join_flow="$(publish_flow "$(jq -cn --arg prompt "$prompt_id" --arg trunk "$carrier_trunk" --arg bot "$join_listener_bot_id" '{
+  name: "Listened to, bot may join",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550192"]}},
+    {id: "greeting", position: {x: 200, y: 0}, block: {type: "announcement", prompt: $prompt}},
+    {id: "tap", position: {x: 400, y: 0}, block: {type: "listen", bot: $bot,
+      direction: "both", channels: "stereo", sample_rate: 16000}},
+    {id: "onward", position: {x: 600, y: 0}, block: {type: "dial_out", trunks: [$trunk],
+      number: {form: "e164"}, caller_id: {from: "trunk"}, ring_secs: 30}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "greeting"},
+    {from: "greeting", port: "next", to: "tap"},
+    {from: "tap", port: "next", to: "onward"},
+    {from: "tap", port: "failed", to: "onward"}
+  ]
+}')")"
+[ -n "$join_flow" ] || fail "the flow a bot may join was not published"
+
+for join_case in take_over_caller take_over_callee join whisper; do
+  case "$join_case" in
+    take_over_caller) join_mode="take_over"; join_party="caller" ;;
+    take_over_callee) join_mode="take_over"; join_party="callee" ;;
+    join) join_mode="join"; join_party="" ;;
+    whisper) join_mode="whisper"; join_party="callee" ;;
+  esac
+  join_reason="the $join_case case of the end to end run"
+  join_body="$(jq -cn --arg bot "$join_bot_id" --arg mode "$join_mode" --arg party "$join_party" \
+    --arg reason "$join_reason" \
+    '{bot: $bot, mode: $mode, reason: $reason} + (if $party == "" then {} else {party: $party} end)')"
+
+  listener_container="$(docker run --detach $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+    python /scenarios/stub_transcriber.py --host "$stack_address" --port "$join_listener_port" \
+    --pbx "http://$stack_address:8080" --secret "$join_listener_secret" \
+    --brief-path "/voice/sessions/{session}" --no-post \
+    --join-body "$join_body" --join-after 2 \
+    --connections 2 --max-secs 25)"
+  joined_bot_container="$(docker run --detach $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+    python /scenarios/stub_bot.py --host "$stack_address" --port "$BOT_PORT" \
+    --pbx "http://$stack_address:8080" --secret "$bot_secret" \
+    --finish --listen-secs 3 --linger-secs 1 --calls 1)"
+  join_listening=""
+  for _ in $(seq 40); do
+    if [ "$(said "$listener_container" "is listening on")" -ge 1 ] &&
+      docker logs "$joined_bot_container" 2>&1 | grep -q "is listening on"; then
+      join_listening=1
+      break
+    fi
+    sleep 0.25
+  done
+  [ -n "$join_listening" ] || {
+    docker logs "$listener_container" 2>&1 | tail -n 20 >&2
+    docker rm --force "$listener_container" "$joined_bot_container" >/dev/null 2>&1 || true
+    fail "the listener or the brought-in bot did not start listening ($join_case)"
+  }
+  join_carrier="$(docker run --detach $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf /scenarios/carrier_answers_bridged_uas.xml \
+    -i "$stack_address" -p 5090 -mi "$stack_address" -mp 6093 \
+    -m 10 -timeout 120s)"
+
+  call_id="e2e-joined-$join_case-$run@example.invalid"
+  if ! docker run --rm $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf /scenarios/invite_transcribed_uac.xml \
+    -i "$stack_address" -p 5079 -mi "$stack_address" -mp 6079 \
+    -s +15550192 -cid_str "$call_id" \
+    -m 1 -timeout 90s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+    tail -n 40 "$work/sipp-$call_id.log" >&2
+    docker logs "$listener_container" 2>&1 | tail -n 30 >&2
+    docker rm --force "$listener_container" "$joined_bot_container" "$join_carrier" >/dev/null 2>&1 || true
+    fail "the call a bot was brought into did not complete ($join_case)"
+  fi
+  for _ in $(seq 60); do
+    if [ "$(docker inspect --format '{{.State.Running}}' "$listener_container" 2>/dev/null)" = false ]; then
+      break
+    fi
+    sleep 1
+  done
+  timeout 30 docker wait "$joined_bot_container" >/dev/null 2>&1 || true
+  docker logs "$listener_container" >"$work/listener-$join_case-$run.log" 2>&1 || true
+  docker logs "$joined_bot_container" >"$work/joined-bot-$join_case-$run.log" 2>&1 || true
+  docker rm --force "$listener_container" "$joined_bot_container" "$join_carrier" >/dev/null 2>&1 || true
+  listener_saw="$(grep -F 'summary: ' "$work/listener-$join_case-$run.log" | tail -n 1 | cut -d' ' -f2- || true)"
+  [ -n "$listener_saw" ] || fail "the listener printed no summary ($join_case)"
+
+  # The answer, read off the listener's own session: started, with the mode and the party it was asked for.
+  jq -e --arg mode "$join_mode" '.streams[1].join.status == 200 and .streams[1].join.body.outcome == "started"
+    and .streams[1].join.body.mode == $mode' <<<"$listener_saw" >/dev/null || {
+    printf '%s\n' "$(jq -c '.streams[1].join' <<<"$listener_saw")" >&2
+    fail "the join was not started ($join_case)"
+  }
+  # And the listener's copy kept flowing, on both channels, after the answer: a join that stood the tee down
+  # leaves no frames after it.
+  jq -e '.streams[1].frames_after_join > 0 and .streams[1].spoke == [true, true]' <<<"$listener_saw" >/dev/null ||
+    fail "the listener's copy of the call stopped when the bot was brought in ($join_case): $(jq -c '.streams[1] | {frames, frames_after_join, spoke}' <<<"$listener_saw")"
+
+  # The bot that was brought in was told why, on its own brief.
+  joined_bot_saw="$(sed -n 's/^served: //p' "$work/joined-bot-$join_case-$run.log" | tail -n 1)"
+  [ -n "$joined_bot_saw" ] || fail "the brought-in bot served no call ($join_case)"
+  jq -e --arg mode "$join_mode" --arg reason "$join_reason" \
+    '.brief.kind == "join" and .brief.join.mode == $mode and .brief.join.reason == $reason' \
+    <<<"$joined_bot_saw" >/dev/null ||
+    fail "the brought-in bot's brief did not say why it was there ($join_case): $(jq -c '.brief' <<<"$joined_bot_saw")"
+
+  # The call's path carries the join and its end, and the call went on to its own end after them.
+  join_record="$(call_record "$call_id")"
+  jq -e '.trace | map(select(.step == "note") | .text) | (any(startswith("a listener brought the voice bot")))' \
+    <<<"$join_record" >/dev/null ||
+    fail "the call's path does not say a bot was brought in ($join_case): $(jq -c '[.trace[] | select(.step == "note")]' <<<"$join_record")"
+  jq -e '.trace | map(select(.step == "note") | .text) | (any(startswith("the voice bot a listener brought onto the call let go")))' \
+    <<<"$join_record" >/dev/null ||
+    fail "the call's path does not say the bot left ($join_case)"
+  jq -e '.trace | any(.node == "onward")' <<<"$join_record" >/dev/null ||
+    fail "the call did not carry on to its dial out after the bot let go ($join_case)"
+  printf '   (%s: started, copy flowing after, bot told why, call resumed)\n' "$join_case"
+done
+
+fi
 if step 2 "a call that is listened to and transcribed at once: both copies are separate tees, and both are re-attached after the bridge"; then
 # **Two tees on one call, each under its own `stream_id`.** siphon-sip 1.25.1 and siphon-rtp 1.9.0 hold up to
 # four, addressed by name, where a second used to replace the first. The bridge detaches every tee, so what is

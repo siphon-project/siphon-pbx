@@ -40,6 +40,7 @@ import os
 import socket
 import struct
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -272,7 +273,24 @@ def serve_one_connection(connection: socket.socket, arguments: argparse.Namespac
     channels = max(1, seen["channels"])
     found = [0] * channels
 
-    deadline = time.monotonic() + arguments.max_secs
+    # **A listener bringing a bot into the call**, on the stream that carries both parties: the join is asked
+    # for from a thread so this loop keeps reading, which is what shows the listener's copy still flowing
+    # after the bot is on (`frames_after_join`) and not stood down by it.
+    joined: dict = {}
+    joiner = None
+    started_at = time.monotonic()
+
+    def ask_to_join() -> None:
+        time.sleep(max(0.0, arguments.join_after))
+        joined["frames_when_asked"] = seen["frames"]
+        joined.update(join_request(arguments, seen["session"]))
+        joined["frames_when_answered"] = seen["frames"]
+
+    if arguments.join_body and seen["session"] and arguments.pbx and seen["channels"] >= 2:
+        joiner = threading.Thread(target=ask_to_join, daemon=True)
+        joiner.start()
+
+    deadline = started_at + arguments.max_secs
     while time.monotonic() < deadline:
         connection.settimeout(max(0.1, deadline - time.monotonic()))
         try:
@@ -296,6 +314,11 @@ def serve_one_connection(connection: socket.socket, arguments: argparse.Namespac
             break
     seen["peaks"] = found
     seen["spoke"] = [peak >= SPEECH_PEAK for peak in found]
+    if joiner is not None:
+        joiner.join(timeout=1.0)
+        seen["join"] = dict(joined)
+        if "frames_when_answered" in joined:
+            seen["frames_after_join"] = seen["frames"] - joined["frames_when_answered"]
     try:
         write_frame(connection, OPCODE_CLOSE, b"")
     except OSError:
@@ -331,10 +354,27 @@ def call_pbx(
             raw = answer.read()
             return answer.status, (json.loads(raw) if raw else None)
     except urllib.error.HTTPError as error:
-        return error.code, None
+        # A refusal says why in its body (a join's `{"outcome": "refused", "reason": ...}`), so it is read.
+        try:
+            raw = error.read()
+            return error.code, (json.loads(raw) if raw else None)
+        except (ValueError, OSError):
+            return error.code, None
     except OSError as error:
         print(f"the PBX could not be reached: {error}", file=sys.stderr, flush=True)
         return 0, None
+
+
+def join_request(arguments: argparse.Namespace, session: str) -> dict:
+    """Ask siphon-pbx, on the listener's own session, to bring a bot into the call: what it answered."""
+    try:
+        body = json.loads(arguments.join_body)
+    except ValueError as error:
+        return {"status": 0, "error": f"the join body is not JSON: {error}"}
+    status, answer = call_pbx(
+        arguments.pbx, f"/voice/sessions/{session}/join", arguments.secret, body
+    )
+    return {"status": status, "body": answer}
 
 
 def transcript_of(streams: list[dict]) -> dict:
@@ -441,6 +481,14 @@ def main() -> int:
         action="store_true",
         help="read the streams and report them without posting a transcript: a listener has no report route",
     )
+    parser.add_argument(
+        "--join-body",
+        default="",
+        help="a JSON body to post to the listener's own `/voice/sessions/{session}/join` once the stream that "
+        "carries both parties has run for --join-after seconds; the status and body it was answered with "
+        "go in that stream's `join`, and the frames read since in `frames_after_join`",
+    )
+    parser.add_argument("--join-after", type=float, default=2.0)
     parser.add_argument("--post-attempts", type=int, default=10)
     parser.add_argument("--retry-secs", type=float, default=1.0)
     parser.add_argument("--result", default="", help="a file to write what arrived into")

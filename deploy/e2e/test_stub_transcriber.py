@@ -18,6 +18,7 @@ because a transcript with a caller and no callee is exactly what a tee that was 
 bridge yields.
 """
 
+import json
 import struct
 import unittest
 
@@ -111,6 +112,66 @@ class BriefPath(unittest.TestCase):
         listener = argparse.Namespace(brief_path="/voice/sessions/{session}")
         self.assertEqual(stub.brief_path(transcription, "tok"), "/transcription/sessions/tok")
         self.assertEqual(stub.brief_path(listener, "tok"), "/voice/sessions/tok")
+
+
+class JoinRequest(unittest.TestCase):
+    """A listener's request to bring a bot in, as it reaches the PBX: the route, the credential and the body,
+    and what a refusal says."""
+
+    def serve(self, status: int, answer: dict) -> tuple[str, list]:
+        import http.server
+        import threading
+
+        received: list = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("content-length", "0"))
+                received.append(
+                    (self.path, self.headers.get("authorization"), json.loads(self.rfile.read(length)))
+                )
+                payload = json.dumps(answer).encode("utf-8")
+                self.send_response(status)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *_: object) -> None:
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}", received
+
+    def arguments(self, base: str, body: str):
+        import argparse
+
+        return argparse.Namespace(pbx=base, secret="the-listeners-secret", join_body=body)
+
+    def test_the_request_goes_to_the_listeners_own_session_with_its_secret_in_a_header(self) -> None:
+        base, received = self.serve(200, {"outcome": "started", "mode": "join"})
+        body = json.dumps({"bot": "operator", "mode": "join"})
+        answer = stub.join_request(self.arguments(base, body), "tok")
+        self.assertEqual(answer, {"status": 200, "body": {"outcome": "started", "mode": "join"}})
+        self.assertEqual(
+            received,
+            [("/voice/sessions/tok/join", "Bearer the-listeners-secret", {"bot": "operator", "mode": "join"})],
+        )
+
+    def test_a_refusal_keeps_its_reason_rather_than_dropping_the_body(self) -> None:
+        # The control beside the 200 above: a refusal and a start are told apart by the status and the reason.
+        base, _ = self.serve(409, {"outcome": "refused", "reason": "no_answerer"})
+        answer = stub.join_request(self.arguments(base, '{"bot": "operator", "mode": "join"}'), "tok")
+        self.assertEqual(answer["status"], 409)
+        self.assertEqual(answer["body"]["reason"], "no_answerer")
+
+    def test_a_body_that_is_not_json_is_reported_not_sent(self) -> None:
+        base, received = self.serve(200, {})
+        answer = stub.join_request(self.arguments(base, "not json"), "tok")
+        self.assertEqual(answer["status"], 0)
+        self.assertEqual(received, [])
 
 
 if __name__ == "__main__":
