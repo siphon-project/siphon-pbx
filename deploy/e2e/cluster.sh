@@ -85,7 +85,13 @@
 #   Q1  one queue, callers on both   a queue of one agent (202, on the second node) with a caller waiting on each
 #       nodes                            node: the agent's phone, which refuses every ring so the queue keeps
 #                                        offering, never has two INVITEs open at once, and was rung more than
-#                                        once (the control: an agent nobody rang would also pass)
+#                                        once (the control: an agent nobody rang would also pass). The queue is one
+#                                        line kept by one owning node, with the callers of the other driving it.
+#   Q2  the queue's owner killed       the first node (which took the queue's lease first) killed outright with a
+#       outright                         caller waiting on each node: the second node's caller stays up, is
+#                                        re-joined to the second node as the new owner with the time already
+#                                        waited (a log line only the owner model writes, the control against a
+#                                        per-node line), and the agent is rung again and never for two at once
 #   R1  (valkey only) the bindings      each phone's binding is in the Valkey under the prefix of the node it
 #       in the Valkey                    registered on, and no key is under any other prefix
 #   R2  the second node's siphon-sip    restarted after B, then 203 registers there: with the Valkey the
@@ -1506,6 +1512,54 @@ jq -e '.invites >= 2' <<<"$summary" >/dev/null ||
 jq -e '.max_concurrent == 1' <<<"$summary" >/dev/null ||
   fail "the agent was rung for two callers at the same moment: $summary"
 step "a queue shared by callers on both nodes rings its agent once at a time: passed"
+
+# ── Q2: the queue's owner killed outright ─────────────────────────────────────────────────────────────────
+
+step "Q2: the first node, which owns the queue, is killed; the caller on the second node keeps their call and is re-joined to the new owner"
+# A queue is one line kept by one node, the one that took its lease first. A caller on the first node joins
+# first, so the first node owns the queue; a caller on the second node waits in its line, their call and hold
+# music on the second node. The first node's siphon-pbx is then killed with no clean stop (its siphon-sip is left
+# up), so its lease is still held and its heartbeat has not lapsed: the second node's caller must stay up through
+# the lease running out, be re-joined to the second node as the new owner with the time already waited
+# (the log line only the owner model writes, which is the positive control that this run was not the per-node
+# line), and be offered the agent from there. The agent, 202, is registered on the second node, so the new owner
+# rings it directly. The same agent's phone counts INVITEs again: it is rung (the control) and never for two at
+# once, across the change of owner.
+counter="$(docker run --detach --network host --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+  python /scenarios/queue_agent_counter.py --host "$second_address" --port 5081 --ring-seconds 3 --duration 45)"
+phone_containers+=("$counter")
+sleep 2
+owners_caller="$(sipp_detached -sf /scenarios/invite_queue_waits_uac.xml -i "$first_address" -p 5303 \
+  -mi "$first_address" -mp 6303 -s +15550150 -m 1 -timeout 90s -timeout_error "$first_address:5060")"
+sleep 3
+survivor="$(sipp_detached -sf /scenarios/invite_queue_waits_uac.xml -i "$second_address" -p 5304 \
+  -mi "$second_address" -mp 6304 -s +15550150 -m 1 -timeout 90s -timeout_error "$second_address:5060")"
+sleep 3
+first kill siphon-pbx >/dev/null
+rejoined=""
+for _ in $(seq 60); do
+  rejoined="$(second_pbx_log | grep -c "re-joined to the queue's owner with the time they had waited" || true)"
+  [ "${rejoined:-0}" -ge 1 ] && break
+  sleep 1
+done
+[ "${rejoined:-0}" -ge 1 ] ||
+  fail "the second node's caller was not re-joined to the new owner within 60s of the owner being killed"
+# The second node's caller is still on their call through all of it: the scenario hangs up itself at the end of
+# its twenty seconds and fails on any BYE or timeout before.
+phone_passed "$survivor" "the caller on the second node kept their call through the owner being killed"
+phone_passed "$counter" "the agent's phone counted its INVITEs across the change of owner"
+summary="$(docker logs "$counter" 2>&1 | sed -n 's/^SUMMARY //p' | tail -n 1)"
+printf '   (the agent saw: %s)\n' "$summary"
+[ -n "$summary" ] || fail "the agent's phone reported nothing: $(docker logs "$counter" 2>&1 | tail -n 20)"
+jq -e '.invites >= 2' <<<"$summary" >/dev/null ||
+  fail "the agent was rung fewer than twice across the change of owner, so nothing was measured: $summary"
+jq -e '.max_concurrent == 1' <<<"$summary" >/dev/null ||
+  fail "the agent was rung for two callers at the same moment across the change of owner: $summary"
+# The first node's caller is gone with its node's controller; the scenario's own verdict on it is not asserted.
+docker rm --force "$owners_caller" >/dev/null 2>&1 || true
+first start siphon-pbx >/dev/null
+wait_until_connected "$first_address"
+step "the owner of a queue killed outright: its caller on the other node stays up and is re-joined to the new owner: passed"
 
 # ── R2: the second node's siphon-sip restarted ────────────────────────────────────────────────────────────
 
