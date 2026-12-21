@@ -421,6 +421,9 @@ enum TimerPurpose {
 #[derive(Debug)]
 struct Waiter {
     call: CallKey,
+    /// When the caller joined the line, which is what orders it. For a caller taken over from another
+    /// owner it is the original join time, not the moment this engine heard of them.
+    joined_at: Timestamp,
     max_wait: QueueTimerId,
     announce: Option<QueueTimerId>,
     offer: Option<Offer>,
@@ -495,6 +498,34 @@ impl QueueEngine {
         now: Timestamp,
         directory: &dyn Directory,
     ) -> Vec<QueueAction> {
+        self.join_waited(call, now, directory, None)
+    }
+
+    /// A caller who was already waiting arrives, `waited_ms` into their wait: the owner of the queue they
+    /// were in is gone and this engine takes them over.
+    ///
+    /// **They keep what they had.** Their place in the line is the one their original join time gives them
+    /// (never ahead of the caller at the front while that one is being offered to agents, whose ring is not
+    /// to be pulled out from under them), their maximum wait is what remains of it, and **they are not
+    /// started on hold music again**: it has been playing where the caller is all along, and starting it
+    /// would gap it.
+    pub fn join_resumed(
+        &mut self,
+        call: CallKey,
+        now: Timestamp,
+        directory: &dyn Directory,
+        waited_ms: u64,
+    ) -> Vec<QueueAction> {
+        self.join_waited(call, now, directory, Some(waited_ms))
+    }
+
+    fn join_waited(
+        &mut self,
+        call: CallKey,
+        now: Timestamp,
+        directory: &dyn Directory,
+        resumed: Option<u64>,
+    ) -> Vec<QueueAction> {
         let mut out = Vec::new();
         if self.would_loop(call) {
             // Answered rather than dropped: the caller leaves by the failover route and is not left with
@@ -512,11 +543,14 @@ impl QueueEngine {
             });
             return out;
         }
-        if let Some(prompt) = self.settings.hold_music.clone() {
+        if resumed.is_none()
+            && let Some(prompt) = self.settings.hold_music.clone()
+        {
             out.push(QueueAction::StartHoldMusic { call, prompt });
         }
+        let waited_ms = resumed.unwrap_or(0);
         let max_wait = self.start_timer(
-            u64::from(self.settings.max_wait_secs) * 1000,
+            (u64::from(self.settings.max_wait_secs) * 1000).saturating_sub(waited_ms),
             TimerPurpose::MaxWait(call),
             &mut out,
         );
@@ -526,13 +560,30 @@ impl QueueEngine {
             .as_ref()
             .map(|announcements| u64::from(announcements.every_secs) * 1000)
             .map(|every_ms| self.start_timer(every_ms, TimerPurpose::Announce(call), &mut out));
-        self.waiting.push(Waiter {
+        let joined_at = i64::try_from(waited_ms)
+            .ok()
+            .and_then(|waited| now.checked_sub(SignedDuration::from_millis(waited)).ok())
+            .unwrap_or(now);
+        let waiter = Waiter {
             call,
+            joined_at,
             max_wait,
             announce,
             offer: None,
             tried_bots: BTreeSet::new(),
-        });
+        };
+        // After everyone who joined at or before this caller did, and never before a front caller who holds
+        // an offer. A new caller joins "now", which is never before anyone, so for them this is the end.
+        let held_front = usize::from(
+            self.waiting
+                .first()
+                .is_some_and(|front| front.offer.is_some()),
+        );
+        let place = self
+            .waiting
+            .partition_point(|other| other.joined_at <= joined_at)
+            .max(held_front);
+        self.waiting.insert(place, waiter);
         self.dispatch(now, directory, &mut out);
         out
     }
@@ -2264,6 +2315,98 @@ mod tests {
             "only a recheck may be left timed: {:?}",
             queue.timers
         );
+    }
+
+    fn started_timers(actions: &[QueueAction]) -> Vec<u64> {
+        actions
+            .iter()
+            .filter_map(|action| match action {
+                QueueAction::StartTimer { after_ms, .. } => Some(*after_ms),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_caller_resumed_on_a_new_owner_is_not_given_the_hold_music_again() {
+        let directory = states(&[("201", ExtensionState::Available)]);
+        let mut queue = engine(settings(QueueStrategy::Linear, vec![member("201", 1)]));
+        let actions = queue.join_resumed(CALLER, at(T0), &directory, 60_000);
+        // The music is still playing where the caller is, and starting it again would gap it.
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, QueueAction::StartHoldMusic { .. })),
+            "{actions:?}"
+        );
+        // The control: it is still offered to the free agent, and a caller who is new does get the music.
+        assert_eq!(offers(&actions), vec![vec!["201"]]);
+        let mut fresh = engine(settings(QueueStrategy::Linear, vec![member("201", 1)]));
+        assert!(
+            fresh
+                .join(CALLER, at(T0), &directory)
+                .iter()
+                .any(|action| matches!(action, QueueAction::StartHoldMusic { .. }))
+        );
+    }
+
+    #[test]
+    fn a_resumed_caller_waits_only_what_is_left_of_the_maximum() {
+        let directory = states(&[("201", ExtensionState::Busy)]);
+        let mut queue = engine(settings(QueueStrategy::Linear, vec![member("201", 1)]));
+        let actions = queue.join_resumed(CALLER, at(T0), &directory, 100_000);
+        // 180 s maximum, 100 s already waited.
+        assert!(started_timers(&actions).contains(&80_000), "{actions:?}");
+        let timer = timer_for(&actions, 80_000);
+        let fired = queue.timer_fired(timer, later(at(T0), 80), &directory);
+        assert!(fired.contains(&QueueAction::Failover {
+            call: CALLER,
+            reason: FailoverReason::MaxWait
+        }));
+        // The control: a caller who is new waits the whole 180 s.
+        let mut fresh = engine(settings(QueueStrategy::Linear, vec![member("201", 1)]));
+        assert!(started_timers(&fresh.join(CALLER, at(T0), &directory)).contains(&180_000));
+    }
+
+    #[test]
+    fn a_caller_who_had_already_waited_the_maximum_fails_over_at_once_when_resumed() {
+        let directory = states(&[("201", ExtensionState::Busy)]);
+        let mut queue = engine(settings(QueueStrategy::Linear, vec![member("201", 1)]));
+        let actions = queue.join_resumed(CALLER, at(T0), &directory, 500_000);
+        let timer = timer_for(&actions, 0);
+        let fired = queue.timer_fired(timer, at(T0), &directory);
+        assert!(fired.contains(&QueueAction::Failover {
+            call: CALLER,
+            reason: FailoverReason::MaxWait
+        }));
+    }
+
+    #[test]
+    fn a_resumed_caller_takes_the_place_their_original_join_time_gives_them() {
+        // Nobody is free, so nobody holds an offer and the order is the line's alone.
+        let directory = states(&[("201", ExtensionState::Busy)]);
+        let mut queue = engine(settings(QueueStrategy::Linear, vec![member("201", 1)]));
+        queue.join(CallKey(10), later(at(T0), 30), &directory);
+        queue.join(CallKey(11), later(at(T0), 31), &directory);
+        // Waited 25 s as of T0+40, so it joined at T0+15: ahead of both.
+        queue.join_resumed(CallKey(12), later(at(T0), 40), &directory, 25_000);
+        // Waited 5 s as of T0+40, so it joined at T0+35: behind both.
+        queue.join_resumed(CallKey(13), later(at(T0), 40), &directory, 5_000);
+        assert_eq!(
+            queue.waiting(),
+            vec![CallKey(12), CallKey(10), CallKey(11), CallKey(13)]
+        );
+    }
+
+    #[test]
+    fn a_resumed_caller_never_takes_the_front_from_a_caller_being_offered() {
+        let directory = states(&[("201", ExtensionState::Available)]);
+        let mut queue = engine(settings(QueueStrategy::Linear, vec![member("201", 1)]));
+        let first = queue.join(CallKey(10), later(at(T0), 30), &directory);
+        assert_eq!(offers(&first), vec![vec!["201"]]);
+        // Joined earlier than the caller at the front, but the front is already ringing an agent.
+        queue.join_resumed(CallKey(11), later(at(T0), 40), &directory, 30_000);
+        assert_eq!(queue.waiting(), vec![CallKey(10), CallKey(11)]);
     }
 
     #[test]

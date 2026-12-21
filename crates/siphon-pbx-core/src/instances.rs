@@ -141,6 +141,10 @@ pub struct Role {
     /// The URIs this node's TURN relay is reached at (`SIPHON_PBX_TURN_URIS`); empty where it has none.
     /// Written with every heartbeat, so [`live_turn_uris`] knows every live node's.
     pub turn_uris: Vec<String>,
+    /// Whether it takes part in queue ownership ([`crate::queue_leases`]): runs the engine of a queue it owns
+    /// and drives the owner's for a queue it does not. Written once, at registration. Every live member must
+    /// have it before any node relies on a queue having one owner.
+    pub queue_owner: bool,
 }
 
 /// This process's registration: its own row, the node it registered as, and its role.
@@ -165,8 +169,9 @@ pub async fn register(
     let row = connection
         .query_one(
             "INSERT INTO instances
-                 (node_id, release, schema_version, registers_trunks, cluster_address, turn_uris)
-             VALUES ($1, $2, $3, $4, $5, $6)
+                 (node_id, release, schema_version, registers_trunks, cluster_address, turn_uris,
+                  queue_owner)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
              RETURNING id::text",
             &[
                 &node.as_str(),
@@ -175,6 +180,7 @@ pub async fn register(
                 &role.registers_trunks,
                 &cluster_address,
                 &turn_uris,
+                &role.queue_owner,
             ],
         )
         .await?;
@@ -202,8 +208,9 @@ pub async fn heartbeat(
     connection
         .execute(
             "INSERT INTO instances
-                 (id, node_id, release, schema_version, registers_trunks, cluster_address, turn_uris)
-             VALUES ($1::text::uuid, $2, $3, $4, $5, $6, $7)
+                 (id, node_id, release, schema_version, registers_trunks, cluster_address, turn_uris,
+                  queue_owner)
+             VALUES ($1::text::uuid, $2, $3, $4, $5, $6, $7, $8)
              ON CONFLICT (id) DO UPDATE SET last_seen = now(), turn_uris = EXCLUDED.turn_uris",
             &[
                 &registration.id,
@@ -213,6 +220,7 @@ pub async fn heartbeat(
                 &registration.role.registers_trunks,
                 &cluster_address,
                 &turn_uris,
+                &registration.role.queue_owner,
             ],
         )
         .await?;

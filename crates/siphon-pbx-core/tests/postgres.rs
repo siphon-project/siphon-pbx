@@ -1957,7 +1957,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
             125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141,
             142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158,
-            159, 160, 161, 162, 163,
+            159, 160, 161, 162, 163, 164,
         ]
     );
     drop(connection);
@@ -4027,7 +4027,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123,
                 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
                 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
-                156, 157, 158, 159, 160, 161, 162, 163,
+                156, 157, 158, 159, 160, 161, 162, 163, 164,
             ]
         );
     }
@@ -44520,7 +44520,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
             105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
             122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138,
             139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
-            156, 157, 158, 159, 160, 161, 162, 163,
+            156, 157, 158, 159, 160, 161, 162, 163, 164,
         ]
     );
     drop(connection);
@@ -44924,7 +44924,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
             106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
             123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
             140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
-            157, 158, 159, 160, 161, 162, 163
+            157, 158, 159, 160, 161, 162, 163, 164
         ]
     );
     assert_eq!(report.schema_version, latest_version());
@@ -44965,6 +44965,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
     expected.insert("password_failures".to_owned(), 0);
     expected.insert("deployment_security_policy".to_owned(), 1);
     expected.insert("queue_agent_claims".to_owned(), 0);
+    expected.insert("queue_owner_leases".to_owned(), 0);
     expected.insert("whatsapp_numbers".to_owned(), 0);
     expected.insert("extension_device_credentials".to_owned(), 0);
     expected.insert("pool_member_taken".to_owned(), 0);
@@ -52618,6 +52619,340 @@ async fn migration_0153_sends_every_registering_trunks_calls_out_from_its_owner_
         .find(|migration| migration.version == 153)
         .expect("migration 153");
     assert_eq!(migration.compatible_from, 152, "0153 is expanding");
+    test.finish().await.expect("cleanup");
+}
+
+/// A process of `node` that takes part in queue ownership, and the leases it would hold as that process.
+async fn lease_holder(
+    test: &TestDatabase,
+    node_name: &str,
+) -> (
+    siphon_pbx_core::queue_leases::DatabaseQueueLeases,
+    instances::Registration,
+) {
+    let registration = instances::register(
+        &test.database,
+        &instances::NodeId::parse(node_name).expect("node id"),
+        &instances::Role {
+            queue_owner: true,
+            ..instances::Role::default()
+        },
+        "test",
+        latest_version(),
+    )
+    .await
+    .expect("register");
+    let leases = siphon_pbx_core::queue_leases::DatabaseQueueLeases::new(
+        test.database.clone(),
+        registration.id.clone(),
+        registration.node.clone(),
+    );
+    (leases, registration)
+}
+
+fn sales() -> siphon_pbx_flow::ids::QueueId {
+    siphon_pbx_flow::ids::QueueId::from("sales")
+}
+
+const LEASE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[tokio::test]
+async fn the_migration_that_adds_queue_owner_leases_is_expanding() {
+    let migration = MIGRATIONS
+        .iter()
+        .find(|migration| migration.version == 164)
+        .expect("migration 164");
+    assert_eq!(migration.compatible_from, 163, "0164 is expanding");
+}
+
+/// Two nodes taking one queue at the same moment: exactly one owns it, however often it is run, and both
+/// are told the same owner and the same epoch.
+///
+/// The lease is one statement, so the loser's update is decided against the row the winner wrote. A
+/// read-then-write would let both read "free" and both write, which is two engines for one queue.
+#[tokio::test]
+async fn two_nodes_taking_one_queue_at_once_give_exactly_one_owner() {
+    use siphon_pbx_core::queue_leases::QueueLeases;
+    let (test, tenant, _) = set_up().await;
+    let (first, _) = lease_holder(&test, "pbx-node-a").await;
+    let (second, _) = lease_holder(&test, "pbx-node-b").await;
+    for round in 0..20 {
+        let queue = siphon_pbx_flow::ids::QueueId::from(format!("round-{round}").as_str());
+        let (one, other) = tokio::join!(
+            first.acquire(&tenant, &queue, LEASE_TTL),
+            second.acquire(&tenant, &queue, LEASE_TTL)
+        );
+        let (one, other) = (
+            one.expect("acquire").expect("an owner"),
+            other.expect("acquire").expect("an owner"),
+        );
+        assert_eq!(
+            [one.mine, other.mine].iter().filter(|mine| **mine).count(),
+            1,
+            "round {round}: exactly one node owns the queue"
+        );
+        assert_eq!(one.owner, other.owner, "round {round}: they agree who");
+        assert_eq!(one.epoch, other.epoch, "round {round}: and on which term");
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_live_lease_names_its_owner_to_the_other_node_and_its_holder_keeps_the_term_when_it_asks_again()
+ {
+    use siphon_pbx_core::queue_leases::QueueLeases;
+    let (test, tenant, _) = set_up().await;
+    let (holder, _) = lease_holder(&test, "pbx-node-a").await;
+    let (other, _) = lease_holder(&test, "pbx-node-b").await;
+    let taken = holder
+        .acquire(&tenant, &sales(), LEASE_TTL)
+        .await
+        .expect("acquire")
+        .expect("lease");
+    assert!(taken.mine);
+    assert_eq!(taken.epoch, 1);
+    // The positive control: the holder asking again is still the owner, in the same term.
+    let again = holder
+        .acquire(&tenant, &sales(), LEASE_TTL)
+        .await
+        .expect("acquire")
+        .expect("lease");
+    assert!(again.mine);
+    assert_eq!(again.epoch, 1);
+    // The other node is told who owns it, and gets nothing.
+    let seen = other
+        .acquire(&tenant, &sales(), LEASE_TTL)
+        .await
+        .expect("acquire")
+        .expect("lease");
+    assert!(!seen.mine);
+    assert_eq!(seen.owner.as_str(), "pbx-node-a");
+    assert_eq!(seen.epoch, 1);
+    // Another queue of the same organisation is a different lease.
+    let elsewhere = other
+        .acquire(
+            &tenant,
+            &siphon_pbx_flow::ids::QueueId::from("support"),
+            LEASE_TTL,
+        )
+        .await
+        .expect("acquire")
+        .expect("lease");
+    assert!(elsewhere.mine);
+    // Only the owner's renewal counts, and only for its own term.
+    assert!(
+        holder
+            .renew(&tenant, &sales(), 1, LEASE_TTL)
+            .await
+            .expect("renew")
+    );
+    assert!(
+        !other
+            .renew(&tenant, &sales(), 1, LEASE_TTL)
+            .await
+            .expect("renew")
+    );
+    assert!(
+        !holder
+            .renew(&tenant, &sales(), 2, LEASE_TTL)
+            .await
+            .expect("renew")
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_lapsed_lease_is_taken_over_in_the_next_term_and_the_old_owner_can_no_longer_renew() {
+    use siphon_pbx_core::queue_leases::QueueLeases;
+    let (test, tenant, _) = set_up().await;
+    let (old, _) = lease_holder(&test, "pbx-node-a").await;
+    let (new, _) = lease_holder(&test, "pbx-node-b").await;
+    old.acquire(&tenant, &sales(), std::time::Duration::from_millis(500))
+        .await
+        .expect("acquire")
+        .expect("lease");
+    let before = new
+        .acquire(&tenant, &sales(), LEASE_TTL)
+        .await
+        .expect("acquire")
+        .expect("lease");
+    assert!(!before.mine, "before it lapses the lease holds");
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    assert!(
+        new.current(&tenant, &sales())
+            .await
+            .expect("current")
+            .is_none(),
+        "a lapsed lease names nobody"
+    );
+    let taken = new
+        .acquire(&tenant, &sales(), LEASE_TTL)
+        .await
+        .expect("acquire")
+        .expect("lease");
+    assert!(taken.mine);
+    assert_eq!(taken.epoch, 2, "a change of owner is a new term");
+    assert!(
+        !old.renew(&tenant, &sales(), 1, LEASE_TTL)
+            .await
+            .expect("renew"),
+        "the engine that lost the lease is told so"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// An owner whose process stopped beating loses the queue without waiting for the lease to lapse: the
+/// lease is for a process, and a process that is gone owns nothing.
+#[tokio::test]
+async fn a_lease_held_by_a_process_that_stopped_beating_is_taken_over_before_it_lapses() {
+    use siphon_pbx_core::queue_leases::QueueLeases;
+    let (test, tenant, _) = set_up().await;
+    let (dead, dead_registration) = lease_holder(&test, "pbx-node-a").await;
+    let (live, _) = lease_holder(&test, "pbx-node-b").await;
+    dead.acquire(&tenant, &sales(), LEASE_TTL)
+        .await
+        .expect("acquire")
+        .expect("lease");
+    assert!(
+        !live
+            .acquire(&tenant, &sales(), LEASE_TTL)
+            .await
+            .expect("acquire")
+            .expect("lease")
+            .mine,
+        "while its holder beats, the lease holds"
+    );
+    let connection = test.database.get().await.expect("connection");
+    connection
+        .execute(
+            "UPDATE instances SET last_seen = now() - interval '1 hour' WHERE id = $1::text::uuid",
+            &[&dead_registration.id],
+        )
+        .await
+        .expect("age the process");
+    assert!(
+        live.current(&tenant, &sales())
+            .await
+            .expect("current")
+            .is_none()
+    );
+    let taken = live
+        .acquire(&tenant, &sales(), LEASE_TTL)
+        .await
+        .expect("acquire")
+        .expect("lease");
+    assert!(taken.mine);
+    assert_eq!(taken.epoch, 2);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_released_lease_is_free_to_the_next_node_in_the_next_term_and_only_its_owner_can_release_it()
+ {
+    use siphon_pbx_core::queue_leases::QueueLeases;
+    let (test, tenant, _) = set_up().await;
+    let (owner, _) = lease_holder(&test, "pbx-node-a").await;
+    let (other, _) = lease_holder(&test, "pbx-node-b").await;
+    owner
+        .acquire(&tenant, &sales(), LEASE_TTL)
+        .await
+        .expect("acquire");
+    // Not the owner's: ignored.
+    other.release(&tenant, &sales(), 1).await.expect("release");
+    assert!(
+        !other
+            .acquire(&tenant, &sales(), LEASE_TTL)
+            .await
+            .expect("acquire")
+            .expect("lease")
+            .mine
+    );
+    // The owner's term, only: a release for another term is ignored too.
+    owner.release(&tenant, &sales(), 7).await.expect("release");
+    assert!(
+        owner
+            .current(&tenant, &sales())
+            .await
+            .expect("current")
+            .is_some()
+    );
+    owner.release(&tenant, &sales(), 1).await.expect("release");
+    assert!(
+        owner
+            .current(&tenant, &sales())
+            .await
+            .expect("current")
+            .is_none()
+    );
+    let taken = other
+        .acquire(&tenant, &sales(), LEASE_TTL)
+        .await
+        .expect("acquire")
+        .expect("lease");
+    assert!(taken.mine);
+    assert_eq!(
+        taken.epoch, 2,
+        "the term keeps counting up across a release"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// A process that lets its own lease lapse and asks again starts an engine that remembers nothing, so it is a
+/// new term; one that renews in time is not.
+#[tokio::test]
+async fn the_same_process_taking_its_own_released_lease_is_a_new_term_and_renewing_after_a_lapse_is_not()
+ {
+    use siphon_pbx_core::queue_leases::QueueLeases;
+    let (test, tenant, _) = set_up().await;
+    let (owner, _) = lease_holder(&test, "pbx-node-a").await;
+    owner
+        .acquire(&tenant, &sales(), std::time::Duration::from_millis(500))
+        .await
+        .expect("acquire");
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    // Nobody took it, so the running engine's renewal still stands, in the same term.
+    assert!(
+        owner
+            .renew(&tenant, &sales(), 1, LEASE_TTL)
+            .await
+            .expect("renew")
+    );
+    owner.release(&tenant, &sales(), 1).await.expect("release");
+    let fresh = owner
+        .acquire(&tenant, &sales(), LEASE_TTL)
+        .await
+        .expect("acquire")
+        .expect("lease");
+    assert_eq!(fresh.epoch, 2);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_owner_model_waits_for_every_live_member_to_take_part() {
+    use siphon_pbx_core::queue_leases::QueueLeases;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let observer = siphon_pbx_core::queue_leases::DatabaseQueueLeases::new(
+        test.database.clone(),
+        "00000000-0000-0000-0000-000000000000".to_owned(),
+        instances::NodeId::parse("pbx-node-a").expect("node id"),
+    );
+    assert!(
+        !observer.every_member_takes_part().await.expect("read"),
+        "a cluster with no member says nothing takes part"
+    );
+    let _ = lease_holder(&test, "pbx-node-a").await;
+    assert!(observer.every_member_takes_part().await.expect("read"));
+    // A release before this one: registers without the capability.
+    let old = node(&test.database, "pbx-node-b").await;
+    assert!(
+        !observer.every_member_takes_part().await.expect("read"),
+        "one member without it keeps every node on its own engine"
+    );
+    // And it is not a member once it stops beating, which is how a rolling upgrade ends.
+    instances::deregister(&test.database, &old)
+        .await
+        .expect("deregister");
+    assert!(observer.every_member_takes_part().await.expect("read"));
     test.finish().await.expect("cleanup");
 }
 

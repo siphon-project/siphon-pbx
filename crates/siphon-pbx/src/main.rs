@@ -940,6 +940,7 @@ async fn serve(
         registers_trunks: registration_token.is_some(),
         cluster_address: config.cluster_address,
         turn_uris: config.turn.effective_uris(),
+        queue_owner: false,
     };
     let registration =
         instances::register(&database, &config.node_id, &role, RELEASE, latest_version())

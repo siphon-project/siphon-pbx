@@ -1422,6 +1422,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 162,
         sql: include_str!("../migrations/0163_transfer_destination_breakout_key.sql"),
     },
+    Migration {
+        version: 164,
+        name: "queue owner leases",
+        // **Expanding.** A table and a defaulted column the release before it never reads; it keeps running
+        // its own engine per queue, which is why the owner model waits for every member to take part.
+        compatible_from: 163,
+        sql: include_str!("../migrations/0164_queue_owner_leases.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their
