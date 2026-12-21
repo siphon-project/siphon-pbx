@@ -379,6 +379,25 @@ pub fn outgoing_delivered(
     }
 }
 
+/// The number a dial out sends, in `form`, read the way the call's number was written.
+///
+/// On an inbound call (`delivered`) a carrier wrote it, often in full international form with its `+` left
+/// off: the router already took it as one of our numbers under that reading, so the dial out has to read it
+/// the same way ([`outgoing_delivered`]), or a call routed in could not be sent on. On an outbound call a
+/// person dialled it, and their prefixes are what say which country it is in ([`outgoing`]).
+pub fn outgoing_for_call(
+    delivered: bool,
+    plan: Option<&NumberPlan>,
+    dialled: &str,
+    form: &NumberForm,
+) -> Result<String, Unwritable> {
+    if delivered {
+        outgoing_delivered(plan, dialled, form)
+    } else {
+        outgoing(plan, dialled, form)
+    }
+}
+
 /// What can be said about a dialled number with no plan to read it against: nothing places it in a
 /// country, so it reaches [`Destination::Other`], and it has an E.164 form only when it was written with
 /// its `+`.

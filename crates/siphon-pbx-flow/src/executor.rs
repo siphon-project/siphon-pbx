@@ -1562,7 +1562,7 @@ fn whatsapp_number_to_dial(
             "{dialled:?} is shaped like an extension, which is never sent to WhatsApp, so it was never placed"
         ));
     }
-    let number = dial_out_number(
+    let number = numbers::outgoing_for_call(
         delivered,
         directory.number_plan(),
         dialled,
@@ -1575,25 +1575,6 @@ fn whatsapp_number_to_dial(
         ));
     }
     Ok(number)
-}
-
-/// The number a dial out sends, in `form`, read the way the call's number was written.
-///
-/// On an inbound call the number was **delivered** by a carrier, often in full international form with its
-/// `+` left off: the router already took it as one of our numbers under that reading, so the dial out has to
-/// read it the same way, or a call routed in could not be sent on. On an outbound call a person dialled it,
-/// and their prefixes are what say which country it is in.
-fn dial_out_number(
-    delivered: bool,
-    plan: Option<&numbers::NumberPlan>,
-    dialled: &str,
-    form: &NumberForm,
-) -> Result<String, numbers::Unwritable> {
-    if delivered {
-        numbers::outgoing_delivered(plan, dialled, form)
-    } else {
-        numbers::outgoing(plan, dialled, form)
-    }
 }
 
 fn no_trunk_carries_extensions(number: &str) -> String {
@@ -2506,7 +2487,7 @@ impl CallExecutor {
                                 out,
                             )
                         } else {
-                            match dial_out_number(
+                            match numbers::outgoing_for_call(
                                 delivered,
                                 directory.number_plan(),
                                 &dialled,
