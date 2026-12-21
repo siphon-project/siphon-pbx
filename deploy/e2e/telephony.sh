@@ -8933,19 +8933,29 @@ delivered_flow="$(publish_flow "$(jq -cn --arg trunk "$carrier_trunk" '{
   edges: [{from: "inbound", port: "next", to: "onward"}]
 }')")"
 rm -f "$work"/carrier-delivered/carrier_busy_uas_*_messages.log
+# Started the way the divert step above starts its carrier, which passes in the same part: `-m 10`, because
+# siphon-sip health-probes the gateway with an OPTIONS on this port and SIPp aborts that call instance rather
+# than answering it, so a probe must not use up the one call the carrier is here for.
 carrier_container="$(docker run --detach $(sipp_network) \
   --volume "$work/carrier-delivered:/carrier" --workdir /carrier \
   "$sipp_image" -sf /carrier/carrier_busy_uas.xml \
-  -i "$stack_address" -p 5090 -m 1 -timeout 120s -trace_msg -aa)"
-# `-aa` answers siphon-sip's OPTIONS probe, and the call is held back until one was seen, so the INVITE goes
-# to a gateway that is up (the reason the bot caller ID cases give).
-for _ in $(seq 140); do
-  grep -qs '^OPTIONS sip:' "$work"/carrier-delivered/carrier_busy_uas_*_messages.log 2>/dev/null && break
-  sleep 0.25
-done
+  -i "$stack_address" -p 5090 -m 10 -timeout 120s -trace_msg)"
+# delivered_carrier_log: what the carrier received, kept beside the other logs so a failure shows it.
+delivered_carrier_log() {
+  cat "$work"/carrier-delivered/carrier_busy_uas_*_messages.log >"$work/sipp-carrier-delivered.log" 2>/dev/null || true
+}
 call_id="e2e-delivered-no-plus-$run@example.invalid"
-place_call 15550154 486 "$call_id"
-timeout 60 docker wait "$carrier_container" >/dev/null 2>&1 || true
+sed "s/EXPECTED_STATUS/486/" "$here/invite_final_uac.xml" >"$work/scenarios/invite_486.xml"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_486.xml -i "$stack_address" -p 5070 -s 15550154 -cid_str "$call_id" \
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  delivered_carrier_log
+  tail -n 60 "$work/sipp-carrier-delivered.log" >&2
+  docker rm --force "$carrier_container" >/dev/null 2>&1 || true
+  fail "the call to 15550154 did not end in the carrier's 486"
+fi
 delivered_received=""
 for _ in $(seq 30); do
   delivered_received="$(cat "$work"/carrier-delivered/carrier_busy_uas_*_messages.log 2>/dev/null | tr -d '\r' |
@@ -8953,6 +8963,7 @@ for _ in $(seq 30); do
   [ -n "$delivered_received" ] && break
   sleep 0.5
 done
+delivered_carrier_log
 docker rm --force "$carrier_container" >/dev/null 2>&1 || true
 carrier_container=""
 grep -qE '^INVITE sip:\+15550154@' <<<"$delivered_received" ||
