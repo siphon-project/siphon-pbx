@@ -39,6 +39,7 @@ use siphon_pbx_core::TenantId;
 use siphon_pbx_core::cluster_busy::ClusterBusy;
 use siphon_pbx_core::db::Database;
 use siphon_pbx_core::offer_claims::OfferClaims;
+use siphon_pbx_core::queue_leases::QueueLeases;
 use siphon_pbx_core::queue_lines::{LineFuture, QueueLine, QueueLines};
 use siphon_pbx_flow::directory::{Directory, StaticDirectory};
 use siphon_pbx_flow::ids::{ExtensionId, QueueId, VoiceBotId};
@@ -50,6 +51,10 @@ use tokio::time::Instant;
 
 use crate::actor::{CallInput, sleep_until};
 use crate::clock::Clock;
+
+mod owner;
+
+pub use owner::OwnershipConfig;
 
 /// How many messages may wait for one queue's task before the sender has to wait too.
 ///
@@ -94,8 +99,16 @@ static NEXT_CALL_KEY: AtomicU64 = AtomicU64::new(1);
 /// Which organisation's queue a task is for.
 type Key = (TenantId, QueueId);
 
+/// One queue's running task: how to reach it, and the term of the lease it runs under (`0` for a queue this
+/// process runs for itself, as every queue was before one node owned each).
+#[derive(Debug, Clone)]
+struct Task {
+    messages: mpsc::Sender<Message>,
+    epoch: u64,
+}
+
 /// The queues running in this process, by organisation and queue.
-type Registry = Arc<Mutex<HashMap<Key, mpsc::Sender<Message>>>>;
+type Registry = Arc<Mutex<HashMap<Key, Task>>>;
 
 /// A directory read, once it arrives.
 pub type DirectoryFuture<'a> = std::pin::Pin<
@@ -164,10 +177,12 @@ impl QueueDirectory for DatabaseDirectory {
 /// Something that happened to a queue, delivered to its task.
 #[derive(Debug)]
 enum Message {
-    /// A caller arrives, with the mailbox the queue reaches them on.
+    /// A caller arrives, with the mailbox the queue reaches them on. `waited_ms` is set for a caller taken
+    /// over from an owner that is gone: they keep their place and what is left of their wait.
     Join {
         call: CallKey,
         inputs: mpsc::Sender<CallInput>,
+        waited_ms: Option<u64>,
     },
     /// A caller is out of the line: they hung up, pressed the breakout key, or were connected.
     Left { call: CallKey },
@@ -189,11 +204,15 @@ enum Message {
 }
 
 /// Every live queue in this process.
+#[derive(Clone)]
 pub struct Queues {
     live: Registry,
     source: Arc<dyn QueueDirectory>,
     clock: Arc<dyn Clock>,
     cluster: Cluster,
+    /// How this process takes part in one node owning each queue. `None` for a process that is not
+    /// clustered, which runs every queue itself as before.
+    ownership: Option<Arc<owner::Ownership>>,
 }
 
 /// What a queue asks of the rest of the cluster before it rings an agent: whether the agent is busy
@@ -268,7 +287,19 @@ impl Queues {
             source,
             clock,
             cluster: Cluster::alone(),
+            ownership: None,
         }
+    }
+
+    /// Take part in one node owning each queue: this process asks `leases` who owns a queue, runs the engine
+    /// of the queues it owns, and drives the owner's through `transport` for the callers it carries of the
+    /// others. A queue is run this way only while every live member of the cluster takes part
+    /// ([`QueueLeases::every_member_takes_part`]); otherwise it runs here as it did before, guarded by the
+    /// agent claims.
+    #[must_use]
+    pub fn with_ownership(mut self, config: OwnershipConfig) -> Self {
+        self.ownership = Some(Arc::new(owner::Ownership::new(config)));
+        self
     }
 
     /// Coordinate with the other nodes of the cluster: `busy` says whether an agent is on a call or
@@ -306,8 +337,7 @@ impl Queues {
         queue: &QueueId,
         inputs: mpsc::Sender<CallInput>,
     ) -> Result<Waiting, siphon_pbx_core::Error> {
-        let call = CallKey(NEXT_CALL_KEY.fetch_add(1, Ordering::Relaxed));
-        self.join_as(tenant, queue, inputs, call).await
+        self.enter(tenant, queue, inputs, None).await
     }
 
     /// A call that already holds a place in a queue joins another, known to it by the same key.
@@ -323,7 +353,27 @@ impl Queues {
         inputs: mpsc::Sender<CallInput>,
         held: &Waiting,
     ) -> Result<Waiting, siphon_pbx_core::Error> {
-        self.join_as(tenant, queue, inputs, held.call).await
+        self.enter(tenant, queue, inputs, Some(held)).await
+    }
+
+    /// Where a caller goes in: the owner's engine when the queue has one owner, this process's own otherwise.
+    async fn enter(
+        &self,
+        tenant: &TenantId,
+        queue: &QueueId,
+        inputs: mpsc::Sender<CallInput>,
+        held: Option<&Waiting>,
+    ) -> Result<Waiting, siphon_pbx_core::Error> {
+        if let Some(ownership) = self.ownership_in_use().await {
+            return self
+                .join_attended(&ownership, tenant, queue, inputs, held)
+                .await;
+        }
+        let call = held.map_or_else(
+            || CallKey(NEXT_CALL_KEY.fetch_add(1, Ordering::Relaxed)),
+            |held| held.call,
+        );
+        self.join_as(tenant, queue, inputs, call).await
     }
 
     async fn join_as(
@@ -337,11 +387,12 @@ impl Queues {
         // stopped reading its mailbox: a sender that was in the map a moment ago can refuse. The second
         // attempt is against a task this join started itself, so it cannot refuse the same way.
         for attempt in 0..2u8 {
-            let messages = self.task_for(tenant, queue).await?;
+            let messages = self.task_for(tenant, queue, None).await?.messages;
             if messages
                 .send(Message::Join {
                     call,
                     inputs: inputs.clone(),
+                    waited_ms: None,
                 })
                 .await
                 .is_ok()
@@ -349,7 +400,7 @@ impl Queues {
                 return Ok(Waiting {
                     call,
                     queue: queue.clone(),
-                    messages,
+                    route: Route::Direct(messages),
                 });
             }
             tracing::debug!(
@@ -387,11 +438,16 @@ impl Queues {
     }
 
     /// The task for one queue, started if it is not running.
+    ///
+    /// `epoch` is the term of the lease the task is to run under: `None` for a queue this process runs for
+    /// itself. A task already running under another term is not the one asked for and is replaced, so a caller
+    /// is never put in an engine whose lease is not the owner's now.
     async fn task_for(
         &self,
         tenant: &TenantId,
         queue: &QueueId,
-    ) -> Result<mpsc::Sender<Message>, siphon_pbx_core::Error> {
+        epoch: Option<u64>,
+    ) -> Result<Task, siphon_pbx_core::Error> {
         let key = (tenant.clone(), queue.clone());
         // Read before the lock is taken, so nothing is awaited while it is held.
         let now = self.clock.now();
@@ -400,11 +456,17 @@ impl Queues {
             return Err(siphon_pbx_core::Error::NotFound("queue"));
         };
         let mut live = self.live.lock().await;
-        if let Some(messages) = live.get(&key) {
-            return Ok(messages.clone());
+        if let Some(task) = live.get(&key)
+            && epoch.is_none_or(|epoch| task.epoch == epoch)
+        {
+            return Ok(task.clone());
         }
         let (messages, mailbox) = mpsc::channel(MAILBOX_DEPTH);
-        live.insert(key, messages.clone());
+        let handle = Task {
+            messages: messages.clone(),
+            epoch: epoch.unwrap_or(0),
+        };
+        live.insert(key, handle.clone());
         // The settings are taken once, as the task starts, and the callers already waiting keep them: a
         // line somebody joined under one maximum wait is not re-timed under another halfway through. A
         // change an administrator makes is picked up the next time the queue's task starts.
@@ -415,7 +477,13 @@ impl Queues {
             callers: BTreeMap::new(),
             joined: BTreeMap::new(),
             timers: BTreeMap::new(),
-            offer: 0,
+            // A generation names an offer and nothing else may be mistaken for it, so a term's offers are
+            // numbered from the term: an answer to an offer a previous owner made is never this owner's.
+            offer: epoch.unwrap_or(0) << 32,
+            epoch: epoch.unwrap_or(0),
+            lease: epoch.and_then(|_| self.ownership.as_ref().map(|ownership| ownership.lease())),
+            next_renewal: epoch.map(|_| Instant::now() + owner::LEASE_RENEW_EVERY),
+            lease_renewed: Instant::now(),
             source: Arc::clone(&self.source),
             clock: Arc::clone(&self.clock),
             cluster: self.cluster.clone(),
@@ -426,8 +494,8 @@ impl Queues {
             look_again_at: None,
             idle_since: Some(Instant::now()),
         };
-        tokio::spawn(run(task, mailbox, messages.clone(), Arc::clone(&self.live)));
-        Ok(messages)
+        tokio::spawn(run(task, mailbox, messages, Arc::clone(&self.live)));
+        Ok(handle)
     }
 }
 
@@ -447,7 +515,7 @@ impl QueueLines for Queues {
                 .lock()
                 .await
                 .get(&(tenant.clone(), queue.clone()))
-                .cloned()
+                .map(|task| task.messages.clone())
             else {
                 return QueueLine::default();
             };
@@ -477,7 +545,29 @@ impl QueueLines for Queues {
 pub struct Waiting {
     call: CallKey,
     queue: QueueId,
-    messages: mpsc::Sender<Message>,
+    route: Route,
+}
+
+/// How a call's reports reach the engine that has it.
+#[derive(Debug, Clone)]
+enum Route {
+    /// To the task of a queue this process runs for itself.
+    Direct(mpsc::Sender<Message>),
+    /// Through the call's attendant, which keeps it in the owner's engine wherever that is and re-joins it
+    /// to the next owner if this one goes ([`owner`]). `place` is where the caller is in that engine now.
+    Attended {
+        commands: mpsc::Sender<owner::Command>,
+        place: Arc<std::sync::Mutex<siphon_pbx_core::queue_hop::Place>>,
+    },
+}
+
+/// What a call's actor reports about its place in the line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Report {
+    OfferAnswered { generation: u64, agent: QueueAgent },
+    OfferFailed { generation: u64 },
+    AgentCallEnded { agent: QueueAgent },
+    Left,
 }
 
 impl Waiting {
@@ -491,10 +581,21 @@ impl Waiting {
         &self.queue
     }
 
+    /// Where the owner's engine has this caller, for a caller whose queue has one owner.
+    fn place(&self) -> Option<siphon_pbx_core::queue_hop::Place> {
+        match &self.route {
+            Route::Direct(_) => None,
+            Route::Attended { place, .. } => Some(
+                *place
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            ),
+        }
+    }
+
     /// One of the offered agents answered, and the caller is being joined to them.
     pub async fn offer_answered(&self, generation: u64, agent: impl Into<QueueAgent>) {
-        self.tell(Message::OfferAnswered {
-            call: self.call,
+        self.report(Report::OfferAnswered {
             generation,
             agent: agent.into(),
         })
@@ -503,22 +604,17 @@ impl Waiting {
 
     /// Nobody took the offer.
     pub async fn offer_failed(&self, generation: u64) {
-        self.tell(Message::OfferFailed {
-            call: self.call,
-            generation,
-        })
-        .await;
+        self.report(Report::OfferFailed { generation }).await;
     }
 
     /// The caller is out of the line.
     pub async fn left(&self) {
-        self.tell(Message::Left { call: self.call }).await;
+        self.report(Report::Left).await;
     }
 
     /// The call this caller was connected to has ended, so the agent's wrap-up starts.
     pub async fn agent_call_ended(&self, agent: impl Into<QueueAgent>) {
-        self.tell(Message::AgentCallEnded {
-            call: self.call,
+        self.report(Report::AgentCallEnded {
             agent: agent.into(),
         })
         .await;
@@ -526,8 +622,27 @@ impl Waiting {
 
     /// A queue whose task has retired hears nothing, and that is not the call's problem: a task retires
     /// only once its line is empty and nothing is timed, so there is nothing left for it to act on.
-    async fn tell(&self, message: Message) {
-        if self.messages.send(message).await.is_err() {
+    async fn report(&self, report: Report) {
+        let sent = match &self.route {
+            Route::Direct(messages) => {
+                let call = self.call;
+                let message = match report {
+                    Report::OfferAnswered { generation, agent } => Message::OfferAnswered {
+                        call,
+                        generation,
+                        agent,
+                    },
+                    Report::OfferFailed { generation } => Message::OfferFailed { call, generation },
+                    Report::AgentCallEnded { agent } => Message::AgentCallEnded { call, agent },
+                    Report::Left => Message::Left { call },
+                };
+                messages.send(message).await.is_ok()
+            }
+            Route::Attended { commands, .. } => {
+                commands.send(owner::Command::Report(report)).await.is_ok()
+            }
+        };
+        if !sent {
             tracing::debug!(
                 queue = self.queue.as_str(),
                 call = self.call.0,
@@ -552,6 +667,14 @@ struct QueueTask {
     /// Which offer is live. Bumped on every offer **and** every withdrawal, so anything arriving from a
     /// withdrawn offer carries a generation that is no longer this one.
     offer: u64,
+    /// The term of the lease this task runs under; `0` for a queue this process runs for itself.
+    epoch: u64,
+    /// How the lease is kept, for a queue this process owns.
+    lease: Option<owner::LeaseKeeper>,
+    /// When the lease is next to be renewed.
+    next_renewal: Option<Instant>,
+    /// When the lease was last renewed: how long a database that will not answer has been tolerated.
+    lease_renewed: Instant,
     source: Arc<dyn QueueDirectory>,
     clock: Arc<dyn Clock>,
     cluster: Cluster,
@@ -994,8 +1117,10 @@ async fn run(
     tracing::debug!(
         organisation = %task.tenant,
         queue = task.queue.as_str(),
+        epoch = task.epoch,
         "a queue is running"
     );
+    let mut fenced = false;
     loop {
         let retire_at = task.idle_since.map(|since| since + IDLE_GRACE);
         tokio::select! {
@@ -1010,11 +1135,21 @@ async fn run(
                 let directory = task.directory().await;
                 let now = task.clock.now();
                 let actions = match message {
-                    Message::Join { call, inputs } => {
+                    Message::Join { call, inputs, waited_ms } => {
                         task.callers.insert(call, inputs);
-                        task.joined.insert(call, Instant::now());
+                        // A caller taken over from an owner that is gone has been waiting since before this
+                        // task heard of them.
+                        let joined = waited_ms
+                            .and_then(|waited| Instant::now().checked_sub(Duration::from_millis(waited)))
+                            .unwrap_or_else(Instant::now);
+                        task.joined.insert(call, joined);
                         task.idle_since = None;
-                        let actions = task.engine.join(call, now, directory.as_ref());
+                        let actions = match waited_ms {
+                            Some(waited) => {
+                                task.engine.join_resumed(call, now, directory.as_ref(), waited)
+                            }
+                            None => task.engine.join(call, now, directory.as_ref()),
+                        };
                         tracing::info!(
                             organisation = %task.tenant,
                             queue = task.queue.as_str(),
@@ -1096,8 +1231,27 @@ async fn run(
                 let actions = task.engine.agents_changed(now, directory.as_ref());
                 task.carry_out(actions).await;
             }
+            () = sleep_until(task.next_renewal) => {
+                if !task.keep_the_lease().await {
+                    fenced = true;
+                    break;
+                }
+            }
             () = sleep_until(retire_at) => break,
         }
+    }
+    // Let go of the lease first and leave the registry after, so a caller arriving in between finds the lease
+    // free and a task of its own to start, rather than this one that is going.
+    if fenced {
+        tracing::error!(
+            organisation = %task.tenant,
+            queue = task.queue.as_str(),
+            epoch = task.epoch,
+            waiting = task.engine.waiting().len(),
+            "a queue lost its lease and stops; the callers in it are re-joined to the new owner"
+        );
+    } else {
+        task.give_up_the_lease().await;
     }
     // Out of the registry only if the sender there is still this task's: a join that raced the retire
     // may already have put a newer task's sender in its place, and removing that would leave the
@@ -1105,7 +1259,7 @@ async fn run(
     let mut live = registry.lock().await;
     if live
         .get(&key)
-        .is_some_and(|messages| messages.same_channel(&own))
+        .is_some_and(|task| task.messages.same_channel(&own))
     {
         live.remove(&key);
     }

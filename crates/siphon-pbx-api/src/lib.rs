@@ -18,6 +18,7 @@ mod cluster_calls;
 mod cluster_logs;
 mod cluster_operator;
 mod cluster_overview;
+mod cluster_queue_hop;
 mod cluster_queues;
 mod cluster_system;
 mod cluster_trunks;
@@ -60,6 +61,7 @@ use siphon_pbx_core::seal::MasterKey;
 pub use client_address::{ClientAddress, FORWARDED_FOR, client_address};
 pub use cluster_busy::ClusterBusyView;
 pub use cluster_calls::{Clock, DeadPeers, monotonic_clock};
+pub use cluster_queue_hop::ClusterQueueTransport;
 pub use error::ApiError;
 pub use metrics::{Metrics, router as metrics_router};
 pub use openapi::DOCUMENT as OPENAPI_DOCUMENT;
@@ -204,6 +206,10 @@ pub struct AppState {
     /// How long the lines of the queues this node runs are, which a voice bot's destination state adds to the
     /// other nodes' (`cluster_queues`). Shared with the live adapter's queue host.
     pub queue_lines: Arc<dyn siphon_pbx_core::queue_lines::QueueLines>,
+    /// What another node's message about a queue is handed to: the queue host, for a queue this node owns and
+    /// for a caller of another's that waits here (the `cluster_queue_hop` routes). Until it is set every such message is
+    /// refused as not being for this node.
+    pub queue_endpoint: Arc<dyn siphon_pbx_core::queue_hop::QueueEndpoint>,
     /// Which extensions have dialogs and which phones are watching them, shared with the live adapter:
     /// the adapter is told a dialog changed and pushes, this side accepts the subscriptions. In memory,
     /// because everything in it is derived from state that cannot outlive siphon-sip's own process —
@@ -356,6 +362,7 @@ fn cluster_calls_router() -> Router<AppState> {
             post(cluster_calls::translate_here),
         )
         .layer(DefaultBodyLimit::max(4 * 1024))
+        .merge(cluster_queue_hop::router())
 }
 
 fn voice_router() -> Router<AppState> {

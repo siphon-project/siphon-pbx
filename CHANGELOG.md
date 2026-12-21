@@ -8,6 +8,13 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **On a cluster, a queue is one line, kept by one node.** One node owns each (organisation, queue) through a Postgres
+  lease (migration 0164, six-second term, renewed every two). A caller on another node keeps their call and hold
+  music there, and their call drives the owner's engine over the signed node-to-node request: join, report, act. So
+  FIFO order and announced positions hold across nodes, and a free agent is offered to one caller. If the owner dies
+  its callers re-join the next owner with their original join time and remaining wait, and the music does not
+  restart. A node without the capability keeps the per-node line and the 1.0.14 claims until every node runs this
+  release.
 - **A caller a voice bot queued can press a key to go back to it.** A transfer destination that targets a queue may set
   `breakout_key` (`0`-`9`, `*` or `#`; migration 0163; refused 422 on any other target or key, and a field on the
   Transfer destinations page). Pressed while the caller waits, it takes them out of the queue and hands them back

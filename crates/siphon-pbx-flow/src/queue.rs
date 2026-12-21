@@ -343,7 +343,7 @@ pub struct CallKey(pub u64);
 pub struct QueueTimerId(pub u64);
 
 /// Why a caller leaves the queue through its failover route.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FailoverReason {
     /// Waited the queue's maximum.

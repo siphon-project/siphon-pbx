@@ -111,6 +111,7 @@ pub mod prompts;
 pub mod provisioning;
 pub mod proxy_rules;
 pub mod queue_counts;
+pub mod queue_hop;
 pub mod queue_leases;
 pub mod queue_lines;
 pub mod queues;

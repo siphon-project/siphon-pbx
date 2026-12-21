@@ -1605,9 +1605,26 @@ died is taken over once it has expired. A caller who loses the claim is treated 
 agent rests for the retry pause and the next agent is tried. The same table carries an agent's **wrap-up**
 across nodes: the node whose queue call ended writes a hold lasting the queue's wrap-up. A node that cannot be
 asked which agents are busy is named in a warning and the offer goes ahead, **failing open**, since the claim,
-which every node reaches through the one database, still guards against a double ring. What this does not give
-is one line across the nodes: first come, first served order and announced positions hold per node only, and
-wait for a single owning node per queue.
+which every node reaches through the one database, still guards against a double ring. Those checks are what
+a cluster of mixed releases runs on, and what still guards the seconds around an owner changing.
+
+**Once every live node takes part, a queue is one line, kept by one node.** Each node advertises the capability
+on its heartbeat (`instances.queue_owner`); the owner model is in force only while every live member has it.
+The owner of a (organisation, queue) is the holder of a lease (`siphon_pbx_core::queue_leases`, table
+`queue_owner_leases`): one statement takes it when it is free, has lapsed, or its holder is no longer a live
+instance, and the term (`epoch`) goes up on every change of owner. The owner renews every two seconds for a
+six-second term, and lets go by expiring it, so terms stay monotonic. The owning node runs the one engine. A
+caller on another node keeps their call, their hold music and their agent offers on that node: a small
+attendant task beside the caller's call actor relays the engine's instructions to the call and the call's
+reports (offer answered, offer failed, agent call ended, caller left) to the engine, over the signed
+node-to-node request (`/cluster/queues/owner` and `/cluster/queues/caller`, in `siphon_pbx_core::queue_hop`).
+A message is honoured only from the node and in the term the receiver expects, and is otherwise refused with
+409. An offer's generation carries the term in its high bits, so a withdrawal from a dead owner cannot be taken
+for a new one's. When the owner dies, or the lease is seen to change hands, each attendant withdraws the ring in
+flight and re-joins the new owner with the time the caller had already waited: the engine puts them back where
+their original join time says, skips the hold music (it has been playing where the caller is all along) and
+counts the maximum wait from what is left. A caller who cannot be re-joined takes the queue's failover route,
+with an error logged, and is never left with nothing driving the call.
 
 A queue's periodic announcement plays its prompt; the caller's place in the line is recorded against the
 call and **not read out**, because speaking a number needs number audio this release does not have, and

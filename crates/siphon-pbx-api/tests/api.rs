@@ -131,6 +131,8 @@ impl App {
             // is not clustered and runs no queue.
             cluster_busy: Arc::new(siphon_pbx_core::cluster_busy::ClusterBusySlot::default()),
             queue_lines: Arc::new(siphon_pbx_core::queue_lines::QueueLinesSlot::default()),
+            // No queue host behind the node-to-node queue routes: they refuse until one is set.
+            queue_endpoint: Arc::new(siphon_pbx_core::queue_hop::QueueEndpointSlot::default()),
             dialog_presence: Arc::default(),
             // No voice runtime, so this server runs no bots of its own — the ordinary state of a stack
             // without the voice overlay. The tests that need one build it with `running_voice_bots`.

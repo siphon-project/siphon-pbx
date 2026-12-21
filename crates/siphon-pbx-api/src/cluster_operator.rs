@@ -140,5 +140,7 @@ pub(crate) async fn verify(
     let target = uri
         .path_and_query()
         .map_or_else(|| uri.path(), |target| target.as_str());
-    crate::cluster_calls::from_a_node(state, headers, method, target, body).await
+    crate::cluster_calls::from_a_node(state, headers, method, target, body)
+        .await
+        .map(|_| ())
 }

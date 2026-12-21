@@ -940,7 +940,10 @@ async fn serve(
         registers_trunks: registration_token.is_some(),
         cluster_address: config.cluster_address,
         turn_uris: config.turn.effective_uris(),
-        queue_owner: false,
+        // A node takes part in one node owning each queue when it can reach the others and be reached: it has a
+        // cluster address and the master key the requests between nodes are signed under. Until every live
+        // member does, each node runs its own engine, guarded by the agent claims, as before.
+        queue_owner: config.cluster_address.is_some() && master_key.is_some(),
     };
     let registration =
         instances::register(&database, &config.node_id, &role, RELEASE, latest_version())
@@ -1157,6 +1160,11 @@ async fn serve(
     // The queue host's own lines, for the voice bot's destination state. The API's state is built before the
     // host is reachable, so it holds a slot the host is put in.
     let queue_lines = Arc::new(siphon_pbx_core::queue_lines::QueueLinesSlot::default());
+    // The same for the messages between a queue's owner and the nodes whose callers wait in it: the queue host
+    // is what receives them and the API's state is what reaches the other nodes with, and each is built before
+    // the other exists.
+    let queue_endpoint = Arc::new(siphon_pbx_core::queue_hop::QueueEndpointSlot::default());
+    let queue_transport = Arc::new(siphon_pbx_core::queue_hop::QueueTransportSlot::default());
     // Each organisation's own access rules, one copy for the whole process: the API forgets an
     // organisation's entry when its rules change, and the call resolver reads the same copy, so a rule saved
     // on this node refuses the next call as well as the next request.
@@ -1320,11 +1328,28 @@ async fn serve(
                             Arc::clone(&cluster_busy)
                                 as Arc<dyn siphon_pbx_core::cluster_busy::ClusterBusy>,
                             Arc::clone(&offer_claims),
+                        )
+                        // One node runs each queue's engine, by a lease this process holds as itself.
+                        .with_ownership(
+                            siphon_pbx_control::queues::OwnershipConfig {
+                                leases: Arc::new(
+                                    siphon_pbx_core::queue_leases::DatabaseQueueLeases::new(
+                                        database.clone(),
+                                        registration.id.clone(),
+                                        registration.node.clone(),
+                                    ),
+                                ),
+                                transport: Arc::clone(&queue_transport)
+                                    as Arc<dyn siphon_pbx_core::queue_hop::QueueTransport>,
+                            },
                         ),
                     );
                     queue_lines
                         .set(Arc::clone(&queues)
                             as Arc<dyn siphon_pbx_core::queue_lines::QueueLines>);
+                    queue_endpoint
+                        .set(Arc::clone(&queues)
+                            as Arc<dyn siphon_pbx_core::queue_hop::QueueEndpoint>);
                     queues
                 },
                 // The same reasoning, one feature along: which of the organisation's calls are ringing
@@ -1560,6 +1585,8 @@ async fn serve(
         cluster_busy: Arc::clone(&cluster_busy)
             as Arc<dyn siphon_pbx_core::cluster_busy::ClusterBusy>,
         queue_lines: Arc::clone(&queue_lines) as Arc<dyn siphon_pbx_core::queue_lines::QueueLines>,
+        queue_endpoint: Arc::clone(&queue_endpoint)
+            as Arc<dyn siphon_pbx_core::queue_hop::QueueEndpoint>,
         voice_forwarding,
         dialog_presence,
         voice_runtime,
@@ -1608,6 +1635,10 @@ async fn serve(
     cluster_busy.set(Arc::new(ClusterBusyView::new(
         state.clone(),
         Arc::clone(&offer_claims),
+    )));
+    // And what reaches the other nodes with a queue's messages, over the same signed requests.
+    queue_transport.set(Arc::new(siphon_pbx_api::ClusterQueueTransport::new(
+        state.clone(),
     )));
     let metrics = match config.metrics_listen {
         Some(address) => Some(serve_metrics(address, state.clone()).await?),

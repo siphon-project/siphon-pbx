@@ -538,8 +538,9 @@ registration address, number or caller** is in it.
 - `queue`: `waiting` callers in line, `agents_available` (members free now), `longest_wait_secs` (the caller who
   has waited longest), summed over every node that runs the queue. `expected_wait_secs` is **always `null` for now**:
   the queue does not estimate a wait yet, and a made-up number would be worse than none; an estimate will fill it
-  in without changing the shape. A queue's callers are still in one line **per node** until a queue is owned by
-  one node, so the numbers are cluster-wide but the order of callers is not.
+  in without changing the shape. A queue is one line kept by one owning node once every live node of the cluster
+  takes part; until then (a rolling upgrade) its callers are in one line **per node**, so the numbers are
+  cluster-wide but the order of callers is not.
 - `partial` is `true` when a live node of the cluster did not answer, so a call it carries or callers waiting on
   it are not counted: what is listed is what is known, and a count may be short. A bot may say less about it.
   `false` when every live node answered, and always on a deployment of one node.

@@ -507,7 +507,7 @@ pub(crate) async fn from_a_node(
     method: &str,
     target: &str,
     body: &[u8],
-) -> Result<(), StatusCode> {
+) -> Result<NodeId, StatusCode> {
     let master = state.master_key.as_deref().ok_or(StatusCode::NOT_FOUND)?;
     let header = headers
         .get(cluster_request::HEADER)
@@ -528,7 +528,7 @@ pub(crate) async fn from_a_node(
         tracing::warn!(%from, "a cluster request named a node that is not another live member");
         return Err(StatusCode::NOT_FOUND);
     }
-    Ok(())
+    Ok(from)
 }
 
 #[derive(Deserialize)]
