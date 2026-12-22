@@ -183,6 +183,9 @@ enum Message {
         call: CallKey,
         inputs: mpsc::Sender<CallInput>,
         waited_ms: Option<u64>,
+        /// Told the moment the task has the caller, and dropped unspoken with the message if the task
+        /// stops without reading it ([`send_join`]).
+        accepted: Accepted,
     },
     /// A caller is out of the line: they hung up, pressed the breakout key, or were connected.
     Left { call: CallKey },
@@ -203,6 +206,44 @@ enum Message {
     },
 }
 
+/// The task's word to a joining caller that it has them.
+#[derive(Debug)]
+struct Accepted(Option<tokio::sync::oneshot::Sender<()>>);
+
+impl Accepted {
+    fn accept(&mut self) {
+        if let Some(sender) = self.0.take() {
+            let _ = sender.send(());
+        }
+    }
+}
+
+/// Put a caller in a queue's task and wait until the task has them.
+///
+/// **A send that succeeds says only that the task's mailbox was open**, and a task that is retiring (its
+/// line empty for the grace) or fenced (its lease lost) still has one for a moment after it has stopped
+/// reading, so a caller sent into it would wait on hold music with no engine behind them. The task says
+/// it has the caller by reading the message; one that stops without reading drops it, and that is
+/// `Err` here, which every caller treats as a refused send: look again for the task that runs the queue.
+async fn send_join(
+    messages: &mpsc::Sender<Message>,
+    call: CallKey,
+    inputs: mpsc::Sender<CallInput>,
+    waited_ms: Option<u64>,
+) -> Result<(), ()> {
+    let (accepted, taken) = tokio::sync::oneshot::channel();
+    messages
+        .send(Message::Join {
+            call,
+            inputs,
+            waited_ms,
+            accepted: Accepted(Some(accepted)),
+        })
+        .await
+        .map_err(|_| ())?;
+    taken.await.map_err(|_| ())
+}
+
 /// Every live queue in this process.
 #[derive(Clone)]
 pub struct Queues {
@@ -213,6 +254,20 @@ pub struct Queues {
     /// How this process takes part in one node owning each queue. `None` for a process that is not
     /// clustered, which runs every queue itself as before.
     ownership: Option<Arc<owner::Ownership>>,
+    /// Pauses a task between deciding to retire and closing its mailbox, so a test can put a join exactly
+    /// there.
+    #[cfg(test)]
+    retire_hook: Option<Arc<RetireHook>>,
+}
+
+/// A test's hold on the moment a queue task has decided to retire.
+#[cfg(test)]
+#[derive(Default)]
+struct RetireHook {
+    /// Notified by the task when it has stopped, about to retire.
+    reached: tokio::sync::Notify,
+    /// Waited on by the task before it goes on.
+    proceed: tokio::sync::Notify,
 }
 
 /// What a queue asks of the rest of the cluster before it rings an agent: whether the agent is busy
@@ -288,6 +343,8 @@ impl Queues {
             clock,
             cluster: Cluster::alone(),
             ownership: None,
+            #[cfg(test)]
+            retire_hook: None,
         }
     }
 
@@ -388,12 +445,7 @@ impl Queues {
         // attempt is against a task this join started itself, so it cannot refuse the same way.
         for attempt in 0..2u8 {
             let messages = self.task_for(tenant, queue, None).await?.messages;
-            if messages
-                .send(Message::Join {
-                    call,
-                    inputs: inputs.clone(),
-                    waited_ms: None,
-                })
+            if send_join(&messages, call, inputs.clone(), None)
                 .await
                 .is_ok()
             {
@@ -409,10 +461,15 @@ impl Queues {
                 attempt,
                 "the queue's task was retiring as a caller joined it; starting it again"
             );
-            self.live
-                .lock()
-                .await
-                .remove(&(tenant.clone(), queue.clone()));
+            // Only the task that refused: another join may already have put a running one there.
+            let mut live = self.live.lock().await;
+            let key = (tenant.clone(), queue.clone());
+            if live
+                .get(&key)
+                .is_some_and(|task| task.messages.same_channel(&messages))
+            {
+                live.remove(&key);
+            }
         }
         Err(siphon_pbx_core::Error::Invalid(format!(
             "queue {queue} could not be reached"
@@ -493,6 +550,8 @@ impl Queues {
             snapshot_stale: false,
             look_again_at: None,
             idle_since: Some(Instant::now()),
+            #[cfg(test)]
+            retire_hook: self.retire_hook.clone(),
         };
         tokio::spawn(run(task, mailbox, messages, Arc::clone(&self.live)));
         Ok(handle)
@@ -689,6 +748,8 @@ struct QueueTask {
     look_again_at: Option<Instant>,
     /// Since when the line has been empty with nothing timed.
     idle_since: Option<Instant>,
+    #[cfg(test)]
+    retire_hook: Option<Arc<RetireHook>>,
 }
 
 impl QueueTask {
@@ -1126,6 +1187,11 @@ async fn run(
         tokio::select! {
             message = mailbox.recv() => {
                 let Some(message) = message else { break };
+                let mut message = message;
+                // The caller is told they are in before anything slow is done on their behalf.
+                if let Message::Join { accepted, .. } = &mut message {
+                    accepted.accept();
+                }
                 // A question about the line is answered from what the task holds, without reading the
                 // directory or touching the engine.
                 if let Message::Line { reply } = message {
@@ -1135,7 +1201,7 @@ async fn run(
                 let directory = task.directory().await;
                 let now = task.clock.now();
                 let actions = match message {
-                    Message::Join { call, inputs, waited_ms } => {
+                    Message::Join { call, inputs, waited_ms, .. } => {
                         task.callers.insert(call, inputs);
                         // A caller taken over from an owner that is gone has been waiting since before this
                         // task heard of them.
@@ -1238,6 +1304,45 @@ async fn run(
                 }
             }
             () = sleep_until(retire_at) => break,
+        }
+    }
+    #[cfg(test)]
+    if let Some(hook) = task.retire_hook.clone() {
+        hook.reached.notify_one();
+        hook.proceed.notified().await;
+    }
+    // Shut the door before looking behind it: from here every send is refused, so what is in the mailbox
+    // now is all there will ever be.
+    mailbox.close();
+    while let Ok(message) = mailbox.try_recv() {
+        match message {
+            // Dropped with the message, which is what tells the joiner to look for another task. Not
+            // served here: the handle they would hold names this mailbox, which is closed.
+            Message::Join { call, .. } => {
+                if fenced {
+                    tracing::error!(
+                        organisation = %task.tenant,
+                        queue = task.queue.as_str(),
+                        epoch = task.epoch,
+                        call = call.0,
+                        "a caller joined a queue as it lost its lease; they are sent to the current owner"
+                    );
+                } else {
+                    tracing::debug!(
+                        organisation = %task.tenant,
+                        queue = task.queue.as_str(),
+                        call = call.0,
+                        "a caller joined a queue as its task retired; they are put in a new one"
+                    );
+                }
+            }
+            // Nobody is in the line, so there is nothing for these to act on; a question is read as empty.
+            other => tracing::debug!(
+                organisation = %task.tenant,
+                queue = task.queue.as_str(),
+                message = ?other,
+                "a retiring queue dropped a message for a line that is empty"
+            ),
         }
     }
     // Let go of the lease first and leave the registry after, so a caller arriving in between finds the lease
@@ -2155,6 +2260,187 @@ mod tests {
             .expect("the next caller joins a queue that had retired");
         assert!(offered(&told(&mut second_mailbox).await).is_some());
         again.left().await;
+    }
+
+    /// A lease table of one node that is the owner of every queue.
+    struct ThisNodeOwnsEverything;
+
+    impl ThisNodeOwnsEverything {
+        fn lease() -> siphon_pbx_core::queue_leases::Lease {
+            siphon_pbx_core::queue_leases::Lease {
+                owner: siphon_pbx_core::instances::NodeId::parse("node-a").expect("a node id"),
+                epoch: 1,
+                mine: true,
+            }
+        }
+    }
+
+    impl QueueLeases for ThisNodeOwnsEverything {
+        fn acquire<'a>(
+            &'a self,
+            _: &'a TenantId,
+            _: &'a QueueId,
+            _: Duration,
+        ) -> siphon_pbx_core::queue_leases::LeaseFuture<
+            'a,
+            Option<siphon_pbx_core::queue_leases::Lease>,
+        > {
+            Box::pin(async { Ok(Some(Self::lease())) })
+        }
+
+        fn renew<'a>(
+            &'a self,
+            _: &'a TenantId,
+            _: &'a QueueId,
+            _: u64,
+            _: Duration,
+        ) -> siphon_pbx_core::queue_leases::LeaseFuture<'a, bool> {
+            Box::pin(async { Ok(true) })
+        }
+
+        fn release<'a>(
+            &'a self,
+            _: &'a TenantId,
+            _: &'a QueueId,
+            _: u64,
+        ) -> siphon_pbx_core::queue_leases::LeaseFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn current<'a>(
+            &'a self,
+            _: &'a TenantId,
+            _: &'a QueueId,
+        ) -> siphon_pbx_core::queue_leases::LeaseFuture<
+            'a,
+            Option<siphon_pbx_core::queue_leases::Lease>,
+        > {
+            Box::pin(async { Ok(Some(Self::lease())) })
+        }
+
+        fn every_member_takes_part(&self) -> siphon_pbx_core::queue_leases::LeaseFuture<'_, bool> {
+            Box::pin(async { Ok(true) })
+        }
+    }
+
+    /// A cluster of one: nothing is ever sent to another node.
+    struct NoOtherNode;
+
+    impl siphon_pbx_core::queue_hop::QueueTransport for NoOtherNode {
+        fn ask_owner<'a>(
+            &'a self,
+            _: &'a siphon_pbx_core::instances::NodeId,
+            _: &'a TenantId,
+            _: &'a QueueId,
+            _: siphon_pbx_core::queue_hop::OwnerRequest,
+        ) -> siphon_pbx_core::queue_hop::HopFuture<
+            'a,
+            Option<siphon_pbx_core::queue_hop::JoinGranted>,
+        > {
+            Box::pin(async { Err(siphon_pbx_core::queue_hop::HopError::NotOwner) })
+        }
+
+        fn push_to_caller<'a>(
+            &'a self,
+            _: &'a siphon_pbx_core::instances::NodeId,
+            _: &'a TenantId,
+            _: &'a QueueId,
+            _: siphon_pbx_core::queue_hop::CallerPush,
+        ) -> siphon_pbx_core::queue_hop::HopFuture<'a, ()> {
+            Box::pin(async { Err(siphon_pbx_core::queue_hop::HopError::NotOwner) })
+        }
+    }
+
+    /// A queue whose line has emptied, parked at the moment its task has decided to retire.
+    async fn a_queue_about_to_retire(owned: bool) -> (Arc<Queues>, Arc<RetireHook>) {
+        let (queues, _) = a_queue(settings(QueueStrategy::Linear, &["201"]), &[]);
+        let hook = Arc::new(RetireHook::default());
+        let mut queues = Arc::into_inner(queues).expect("nobody else holds the queues yet");
+        queues.retire_hook = Some(Arc::clone(&hook));
+        if owned {
+            queues = queues.with_ownership(OwnershipConfig {
+                leases: Arc::new(ThisNodeOwnsEverything),
+                transport: Arc::new(NoOtherNode),
+            });
+        }
+        let queues = Arc::new(queues);
+        let (inputs, mut mailbox) = mpsc::channel(32);
+        let waiting = queues
+            .join(&tenant(), &QueueId::from("sales"), inputs)
+            .await
+            .expect("the caller joins");
+        let _ = told(&mut mailbox).await;
+        waiting.left().await;
+        let _ = told(&mut mailbox).await;
+        tokio::time::advance(IDLE_GRACE + Duration::from_secs(5)).await;
+        hook.reached.notified().await;
+        (queues, hook)
+    }
+
+    /// **A caller who joins in the instant a queue's task has decided to retire is served**, not left on hold
+    /// music with an engine nobody is running. The send into the task's mailbox succeeds because the task has
+    /// not yet dropped it, and the message was then dropped with it unread.
+    #[tokio::test(start_paused = true)]
+    async fn a_caller_joining_as_the_task_retires_is_still_served() {
+        a_caller_racing_the_retire_is_served(false).await;
+    }
+
+    /// The same, for a queue this node owns: the caller's attendant joins the task through the lease, and
+    /// is turned back to find the task that runs the queue now.
+    #[tokio::test(start_paused = true)]
+    async fn a_caller_joining_an_owned_queue_as_its_task_retires_is_still_served() {
+        a_caller_racing_the_retire_is_served(true).await;
+    }
+
+    async fn a_caller_racing_the_retire_is_served(owned: bool) {
+        let (queues, hook) = a_queue_about_to_retire(owned).await;
+        let (inputs, mut mailbox) = mpsc::channel(32);
+        let joiner = {
+            let queues = Arc::clone(&queues);
+            tokio::spawn(async move {
+                queues
+                    .join(&tenant(), &QueueId::from("sales"), inputs)
+                    .await
+            })
+        };
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        hook.proceed.notify_one();
+        let waiting = joiner
+            .await
+            .expect("the join task ran")
+            .expect("the caller joins");
+        assert!(
+            offered(&told(&mut mailbox).await).is_some(),
+            "the caller who raced the retire is offered an agent"
+        );
+        waiting.left().await;
+        let _ = told(&mut mailbox).await;
+        tokio::time::advance(IDLE_GRACE + Duration::from_secs(5)).await;
+        // The second task retires too, so it is let through its own pause.
+        hook.reached.notified().await;
+        hook.proceed.notify_one();
+        tokio::task::yield_now().await;
+        assert_eq!(
+            queues.running().await,
+            0,
+            "and the process holds nothing after"
+        );
+    }
+
+    /// The control for the one above: with nobody joining in that instant the task retires as ever and
+    /// leaves nothing in the registry.
+    #[tokio::test(start_paused = true)]
+    async fn a_task_retiring_with_nothing_buffered_still_retires() {
+        for owned in [false, true] {
+            let (queues, hook) = a_queue_about_to_retire(owned).await;
+            hook.proceed.notify_one();
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(queues.running().await, 0, "the registry holds nothing");
+        }
     }
 
     /// An agent who registers while somebody waits is offered that caller, rather than the caller

@@ -344,14 +344,14 @@ impl Queues {
         };
         // No push from another node is for this caller now.
         ownership.attended().remove(&attach.origin.0);
-        task.messages
-            .send(Message::Join {
-                call,
-                inputs: attach.engine_sender.clone(),
-                waited_ms: attach.waited_ms,
-            })
-            .await
-            .map_err(|_| Attempt::Retry("the queue's task was retiring".to_owned()))?;
+        super::send_join(
+            &task.messages,
+            call,
+            attach.engine_sender.clone(),
+            attach.waited_ms,
+        )
+        .await
+        .map_err(|()| Attempt::Retry("the queue's task was retiring".to_owned()))?;
         Ok(Bound::Local {
             messages: task.messages,
             call,
@@ -1067,14 +1067,9 @@ impl QueueEndpoint for Queues {
                         origin_call,
                         lease.epoch,
                     );
-                    task.messages
-                        .send(Message::Join {
-                            call,
-                            inputs,
-                            waited_ms,
-                        })
+                    super::send_join(&task.messages, call, inputs, waited_ms)
                         .await
-                        .map_err(|_| HopError::NotOwner)?;
+                        .map_err(|()| HopError::NotOwner)?;
                     Ok(Some(JoinGranted {
                         place: Place {
                             epoch: lease.epoch,

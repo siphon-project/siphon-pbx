@@ -91,6 +91,10 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A caller joining a queue in the instant its task retires is no longer left on hold music with no engine.** The
+  send into the task's mailbox succeeded because the task had not dropped it yet, and the message was dropped unread.
+  A join now waits for the task to say it has the caller; a task that stops (idle retire or lost lease) closes its
+  mailbox first and drops what it never read, so the join looks for the task that runs the queue now.
 - **An inbound flow's dial out sends on a number delivered without its leading `+`.** A carrier that delivers the
   full international number without the `+` reached the flow claiming it, but a Dial out in the E.164 or national
   form read the digits as a desk phone's dial, found no number in them and ended the call with a 500 at
