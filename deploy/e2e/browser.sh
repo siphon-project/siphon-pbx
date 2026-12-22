@@ -1374,10 +1374,12 @@ phone_x="$(in_namespace --detach "$browser_image" python3 -I /e2e/desk_phone.py 
   --refer-to sip:203@sip.office.test --refer-after 2)"
 helpers="$helpers $phone_x"
 wait_logged "$phone_x" '^REGISTERED' "the transferring desk phone did not register over TLS through the proxy"
+# The browser talks longer than the caller does: the caller's scenario holds the transferred call 4 s and hangs up
+# itself, and a browser that hung up first would end the call under it (an unexpected BYE fails the scenario).
 browser_x="$(in_namespace --detach "$browser_image" python3 -I /e2e/browser_run.py \
   --server wss://office.test/sip --realm sip.office.test --map-host "office.test=$caddy_address" \
   --spki "$spki" --owner "$(id -u):$(id -g)" --keep /out/x --user 203 --password "$password_203" \
-  --action answer --talk-seconds 3 --wait-seconds 60)"
+  --action answer --talk-seconds 15 --wait-seconds 60)"
 helpers="$helpers $browser_x"
 wait_logged "$browser_x" '"event": "registered"' "the browser did not register over WSS for extension 203"
 # The transfer's target is browser-only and the transferor is not: the two registrations the fix tells apart.
