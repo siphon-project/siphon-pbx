@@ -7,19 +7,17 @@
 //! node's siphon-sip with the signed hop ([`NodeLeg`]), and that node rings its own binding with the media it
 //! needs (a phone's or a browser's).
 //!
-//! **And a browser answers only DTLS-SRTP with ICE**, which no desk-phone profile offers. A call that this node
-//! anchors toward an extension registered here only from browsers takes a profile of its own
-//! (`siphon_pbx_core::siphon_sip::BROWSER_CALLEE_ANCHOR_PROFILE` and the bot profiles beside it), and the
-//! engine makes the offer itself, because a browser is not asked to offer in a 2xx.
+//! An extension registered on this node only from browsers is still placed with the desk-phone profile, which a
+//! browser cannot answer. Offering it the browser's media needs the bridge that later joins the leg to keep the
+//! browser's DTLS association, which siphon-sip's anchored bridge does not yet do (the re-anchored leg is offered
+//! the engine's same certificate on a new engine call, the browser keeps its old keys, and the joined call is
+//! silent), so it waits on that rather than ringing a browser into a call that cannot carry audio.
 //!
-//! One decision, read from the one registrar answer a ring and a transfer read, so the four ways in cannot
-//! disagree about where an extension is.
+//! One decision, read from the one registrar answer a ring and a transfer read, so the ways in cannot disagree
+//! about where an extension is.
 
 use siphon_pbx_core::TenantId;
-use siphon_pbx_core::siphon_sip::{
-    ANCHOR_PROFILE, BROWSER_CALLEE_ANCHOR_PROFILE, PHONE_ANCHOR_PROFILE,
-    browser_callee_voice_bot_profile_name, voice_bot_profile_name,
-};
+use siphon_pbx_core::siphon_sip::{ANCHOR_PROFILE, PHONE_ANCHOR_PROFILE, voice_bot_profile_name};
 use siphon_pbx_core::voice_bot_media::BotMedia;
 
 use crate::control::{CallerOrigin, NodeLeg, RingTarget};
@@ -30,9 +28,8 @@ use crate::resolve::FlowResolver;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExtensionReach {
     /// Registered on this node (or not registered anywhere, in which case the address built from the
-    /// organisation's domain, which a call reports unreachable): rung at `aor`, `browser_only` when every
-    /// contact under it is a browser's.
-    Here { aor: String, browser_only: bool },
+    /// organisation's domain, which a call reports unreachable): rung at `aor`.
+    Here { aor: String },
     /// Registered only on another node: rung through that node.
     Node(NodeLeg),
 }
@@ -53,12 +50,11 @@ pub async fn reach_extension(
 /// [`reach_extension`] over the targets the registrar answered.
 fn reach_of(targets: &[RingTarget], extension: &str, domain: &str) -> ExtensionReach {
     let here = targets.iter().find_map(|target| match target {
-        RingTarget::Aor(aor) => Some((aor.clone(), false)),
-        RingTarget::Browser(aor) => Some((aor.clone(), true)),
+        RingTarget::Aor(aor) | RingTarget::Browser(aor) => Some(aor.clone()),
         _ => None,
     });
-    if let Some((aor, browser_only)) = here {
-        return ExtensionReach::Here { aor, browser_only };
+    if let Some(aor) = here {
+        return ExtensionReach::Here { aor };
     }
     let node = targets.iter().find_map(|target| match target {
         RingTarget::Node(leg) => Some(leg.clone()),
@@ -68,7 +64,6 @@ fn reach_of(targets: &[RingTarget], extension: &str, domain: &str) -> ExtensionR
         Some(leg) => ExtensionReach::Node(leg),
         None => ExtensionReach::Here {
             aor: format!("sip:{extension}@{domain}"),
-            browser_only: false,
         },
     }
 }
@@ -86,8 +81,8 @@ pub struct Approach {
     pub headers: Vec<(String, String)>,
     /// This node's cluster address as its Contact host, for a leg through another node.
     pub contact_host: Option<String>,
-    /// Whether the engine makes the INVITE's offer: a browser is not asked to offer in a 2xx, and a hop's far
-    /// node anchors an offer it was sent as it does for a ring.
+    /// Whether the engine makes the INVITE's offer: a hop's far node anchors an offer it was sent as it does for
+    /// a ring.
     pub early_offer: bool,
     kind: Kind,
 }
@@ -95,7 +90,6 @@ pub struct Approach {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Phone,
-    Browser,
     Node,
 }
 
@@ -103,10 +97,7 @@ impl Approach {
     /// How to place a leg to an extension found at `reach`.
     pub fn of(reach: ExtensionReach) -> Self {
         match reach {
-            ExtensionReach::Here {
-                aor,
-                browser_only: false,
-            } => Self {
+            ExtensionReach::Here { aor } => Self {
                 target: Target::Aor(aor.clone()),
                 aor,
                 next_hop: None,
@@ -114,18 +105,6 @@ impl Approach {
                 contact_host: None,
                 early_offer: false,
                 kind: Kind::Phone,
-            },
-            ExtensionReach::Here {
-                aor,
-                browser_only: true,
-            } => Self {
-                target: Target::Aor(aor.clone()),
-                aor,
-                next_hop: None,
-                headers: Vec::new(),
-                contact_host: None,
-                early_offer: true,
-                kind: Kind::Browser,
             },
             ExtensionReach::Node(leg) => Self {
                 target: Target::Uri(leg.uri.clone()),
@@ -142,12 +121,11 @@ impl Approach {
         }
     }
 
-    /// The media profile of a bot's consult leg: a desk phone's, a browser's, or the plain one a node's engine
-    /// is faced with (a known peer that signals the address its media leaves).
+    /// The media profile of a bot's consult leg: a desk phone's, or the plain one a node's engine is faced with
+    /// (a known peer that signals the address its media leaves).
     pub fn consult_profile(&self, media: BotMedia) -> &'static str {
         match self.kind {
             Kind::Phone => voice_bot_profile_name(media, true),
-            Kind::Browser => browser_callee_voice_bot_profile_name(media),
             Kind::Node => voice_bot_profile_name(media, false),
         }
     }
@@ -156,7 +134,6 @@ impl Approach {
     pub fn anchor_profile(&self) -> &'static str {
         match self.kind {
             Kind::Phone => PHONE_ANCHOR_PROFILE,
-            Kind::Browser => BROWSER_CALLEE_ANCHOR_PROFILE,
             Kind::Node => ANCHOR_PROFILE,
         }
     }
@@ -165,7 +142,6 @@ impl Approach {
     pub fn origin(&self) -> CallerOrigin {
         match self.kind {
             Kind::Phone => CallerOrigin::RegisteredPhone,
-            Kind::Browser => CallerOrigin::RegisteredBrowser,
             Kind::Node => CallerOrigin::ClusterNode,
         }
     }
@@ -174,9 +150,7 @@ impl Approach {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use siphon_pbx_core::siphon_sip::{
-        BROWSER_CALLEE_VOICE_BOT_PROFILE, PHONE_VOICE_BOT_PROFILE, VOICE_BOT_PROFILE,
-    };
+    use siphon_pbx_core::siphon_sip::{PHONE_VOICE_BOT_PROFILE, VOICE_BOT_PROFILE};
 
     fn node_leg() -> NodeLeg {
         NodeLeg::new(
@@ -260,9 +234,10 @@ mod tests {
         assert!(matches!(reach, ExtensionReach::Here { .. }), "{reach:?}");
     }
 
+    /// A browser registered here is reached here, never through another node; it is still offered the desk
+    /// phone's media, which waits on the anchored bridge keeping a browser's DTLS association (see the module).
     #[test]
-    fn an_extension_registered_here_only_from_a_browser_takes_the_browsers_media_and_an_early_offer()
-     {
+    fn an_extension_registered_here_only_from_a_browser_is_reached_here_without_a_hop() {
         let reach = reach_of(
             &[RingTarget::Browser("sip:203@office.test".to_owned())],
             "203",
@@ -273,13 +248,9 @@ mod tests {
             approach.target,
             Target::Aor("sip:203@office.test".to_owned())
         );
-        assert!(approach.early_offer);
-        assert_eq!(approach.origin(), CallerOrigin::RegisteredBrowser);
-        assert_eq!(
-            approach.consult_profile(BotMedia::EngineTurns),
-            BROWSER_CALLEE_VOICE_BOT_PROFILE
-        );
-        assert_eq!(approach.anchor_profile(), BROWSER_CALLEE_ANCHOR_PROFILE);
+        assert!(approach.next_hop.is_none() && approach.headers.is_empty());
+        assert!(!approach.early_offer);
+        assert_eq!(approach.anchor_profile(), PHONE_ANCHOR_PROFILE);
     }
 
     #[test]
@@ -289,7 +260,6 @@ mod tests {
             reach,
             ExtensionReach::Here {
                 aor: "sip:209@office.test".to_owned(),
-                browser_only: false
             }
         );
     }

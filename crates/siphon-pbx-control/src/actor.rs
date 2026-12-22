@@ -2593,8 +2593,8 @@ struct ConsultDestination {
     next_hop: Option<String>,
     headers: Vec<(String, String)>,
     contact_host: Option<String>,
-    /// The engine offers in the INVITE: a Teams user refuses one without SDP, and a browser or another node
-    /// is not asked to offer in a 2xx.
+    /// The engine offers in the INVITE: a Teams user refuses one without SDP, and another node is not asked to
+    /// offer in a 2xx.
     early_offer: bool,
     /// The account of the trunk a consult to a number goes through, when it has one.
     credentials: Option<siphon_pbx_core::trunks::DigestAccount>,
@@ -8578,8 +8578,8 @@ impl Calling<'_> {
                         );
                     };
                     // Where the extension is registered decides how it is reached: this node's phones by
-                    // address-of-record, a browser's with the browser's media, a phone held only by another
-                    // node through that node ([`crate::extension_reach`]).
+                    // address-of-record, a phone held only by another node through that node
+                    // ([`crate::extension_reach`]).
                     let reach = crate::extension_reach::reach_extension(
                         services.resolver.as_ref(),
                         tenant,
@@ -33698,46 +33698,6 @@ pub(crate) mod tests {
             crate::originate::Target::Aor("sip:204@office.test:5061".to_owned())
         );
         assert!(both.next_hop.is_none() && both.headers.is_empty());
-    }
-
-    /// **A bot's warm-transfer consult to an extension registered only from a browser is offered what a
-    /// browser takes**: the browser callee's bot profile, with the engine making the offer, because the desk
-    /// phone's profile offers neither ICE nor DTLS-SRTP. The positive control is the same consult to a desk
-    /// phone, which keeps the phone profile and goes out offerless.
-    #[tokio::test(start_paused = true)]
-    async fn a_warm_transfer_consults_an_extension_registered_only_from_a_browser_with_the_browsers_media()
-     {
-        let (browser, _) = the_consult_to_an_extension_registered_as(
-            FakeResolver::new(Lookup::Live(conversation_flow()))
-                .with_registered_browser_aor("sip:204@office.test"),
-        )
-        .await;
-        assert_eq!(
-            browser.target,
-            crate::originate::Target::Aor("sip:204@office.test".to_owned())
-        );
-        assert_eq!(
-            browser.profile,
-            siphon_pbx_core::siphon_sip::browser_callee_voice_bot_profile_name(
-                BotMedia::EngineTurns
-            )
-        );
-        assert!(
-            browser.early_offer,
-            "a browser is not asked to offer in a 2xx"
-        );
-        assert!(browser.next_hop.is_none() && browser.headers.is_empty());
-
-        let (phone, _) = the_consult_to_an_extension_registered_as(
-            FakeResolver::new(Lookup::Live(conversation_flow()))
-                .with_registered_aor("sip:204@office.test:5061"),
-        )
-        .await;
-        assert_eq!(
-            phone.profile,
-            siphon_pbx_core::siphon_sip::voice_bot_profile_name(BotMedia::EngineTurns, true)
-        );
-        assert!(!phone.early_offer);
     }
 
     #[tokio::test(start_paused = true)]

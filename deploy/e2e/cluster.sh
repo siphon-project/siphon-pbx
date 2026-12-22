@@ -1613,6 +1613,13 @@ b5_bot_address="$first_prefix.4"
 b5_bot_port=9004
 b5_bot_secret="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 cp "$here/phone_takes_consult_uas.xml" "$work/scenarios/phone_takes_consult_uas.xml"
+# 202 is rung by the second node's hop, which offers a desk phone the phone profile's SDES-SRTP as every ring
+# there does (B4's 202 answers the same way); 204's consult on this node mirrors the engine's plain offer. So the
+# destination on the far node answers in SDES, on the INVITE and on the bridge's re-INVITE alike.
+sed -e 's|RTP/AVP 0 101|RTP/SAVP 0 101\na=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:PS1uQCVeeCFCanVmcjpPywjNWhcYD0mXXtxaVBR/|' \
+  "$here/phone_takes_consult_uas.xml" >"$work/scenarios/phone_takes_consult_sdes_uas.xml"
+[ "$(grep -c 'a=crypto' "$work/scenarios/phone_takes_consult_sdes_uas.xml")" -eq 2 ] ||
+  fail "the SDES variant of the consult's destination does not answer with a key on both offers"
 b5_bot_id="$(api_call POST /voice-bots "$(jq -cn --arg endpoint "ws://$b5_bot_address:$b5_bot_port/stream" \
   --arg secret "$b5_bot_secret" '{name: "Consulting assistant", endpoint: $endpoint, secret: $secret}')" | jq -r .id)"
 [ -n "$b5_bot_id" ] && [ "$b5_bot_id" != null ] || fail "the voice bot of B5 was not configured"
@@ -1641,12 +1648,13 @@ api_call PUT "/flows/$b5_flow/draft" "$(jq -cn --arg bot "$b5_bot_id" --arg numb
 api_call POST "/flows/$b5_flow/publish" '{"revision": 2}' | jq -e '.result == "published"' >/dev/null ||
   fail "the consulting assistant flow was not published"
 # b5_consult <destination name> <extension> <stack function of its node> <its address> <its sipp port> <its media
-# port> <our sipp port>: the caller reaches the bot on the first node, which asks for a warm transfer to the
-# destination; the extension's phone takes the consult and the call.
+# port> <our sipp port> <the phone's scenario>: the caller reaches the bot on the first node, which asks for a warm
+# transfer to the destination; the extension's phone takes the consult and the call.
 b5_consult() {
   local destination="$1" extension="$2" node="$3" address="$4" phone_port="$5" media_port="$6" caller_port="$7"
+  local scenario="$8"
   local phone bot call_id seen engine_before_first engine_before_node first_legs node_legs caller_in phone_out
-  phone="$(sipp_detached -sf /scenarios/phone_takes_consult_uas.xml \
+  phone="$(sipp_detached -sf "/scenarios/$scenario.xml" \
     -i "$address" -p "$phone_port" -mi "$address" -mp "$media_port" -m 1 -timeout 150s)"
   bot="$(docker run --detach --network host --volume "$work/scenarios:/scenarios:ro" "$python_image" \
     python /scenarios/stub_bot.py --host "$b5_bot_address" --port "$b5_bot_port" \
@@ -1720,7 +1728,7 @@ b5_record_holds_the_consult_to() {
 }
 
 b5_hops_start="$(metric second "$second_address" 'siphon_pbx_calls_ended_total{outcome="cluster_hop"}')"
-b5_consult far 202 second "$second_address" 5081 6081 5088
+b5_consult far 202 second "$second_address" 5081 6081 5088 phone_takes_consult_sdes_uas
 b5_record_holds_the_consult_to 202 far
 # The audio crossed both engines: the first engine sent toward the second node and the second received it.
 b5_across_out="$(leg_counter "$B5_FIRST_LEGS" "leg=\"far\".*remote=$(escaped "$second_prefix")\." packets_out)"
@@ -1737,7 +1745,7 @@ done
 # The control: the same consult of an extension registered on the first node takes no hop, which is what makes the
 # hop above the thing 202 needed rather than something every consult does.
 b5_hops_to_202="$(metric second "$second_address" 'siphon_pbx_calls_ended_total{outcome="cluster_hop"}')"
-b5_consult near 204 first "$first_address" 5072 6072 5084
+b5_consult near 204 first "$first_address" 5072 6072 5084 phone_takes_consult_uas
 b5_record_holds_the_consult_to 204 near
 sleep 2
 [ "$(metric second "$second_address" 'siphon_pbx_calls_ended_total{outcome="cluster_hop"}')" = "$b5_hops_to_202" ] ||

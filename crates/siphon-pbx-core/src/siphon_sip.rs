@@ -375,39 +375,6 @@ pub fn browser_voice_bot_profile_name(media: BotMedia) -> &'static str {
     }
 }
 
-/// The single leg of a call **this PBX places to a browser**: a call placed through the API to an extension
-/// registered only from browsers, anchored at the engine ([`PHONE_ANCHOR_PROFILE`]'s twin for a callee that
-/// is a browser).
-///
-/// Every `browser_*` profile above faces a browser that is the **caller**. A leg this node originates is the
-/// other way round: the engine makes the INVITE's offer itself (`offer: "early"`, from the `answer` half,
-/// siphon-sip 1.25.3 `make_engine_offer`) and the browser answers it, so the browser must be offered what it
-/// takes (ICE, DTLS-SRTP over `UDP/TLS/RTP/SAVPF`, RTCP multiplexed, Opus) and the desk-phone anchor offers
-/// none of it. **Both halves face the browser**, because a bridge that later joins the leg to another party
-/// re-offers it from the `offer` half; that half also adds Opus to what it offers, as a ring to a browser
-/// does, since the party it is joined to has no Opus in its own codecs. No source hint on either: ICE is what
-/// verifies a browser's address.
-pub const BROWSER_CALLEE_ANCHOR_PROFILE: &str = "browser_callee_anchor";
-/// [`VOICE_BOT_PROFILE`] for a voice bot's warm-transfer consult to a browser. See
-/// [`browser_callee_voice_bot_profile_name`].
-pub const BROWSER_CALLEE_VOICE_BOT_PROFILE: &str = "browser_callee_voice_bot";
-/// [`VOICE_BOT_BOT_TURNS_PROFILE`] toward a browser callee.
-pub const BROWSER_CALLEE_VOICE_BOT_BOT_TURNS_PROFILE: &str = "browser_callee_voice_bot_bot_turns";
-/// [`VOICE_BOT_RAW_PROFILE`] toward a browser callee.
-pub const BROWSER_CALLEE_VOICE_BOT_RAW_PROFILE: &str = "browser_callee_voice_bot_raw";
-
-/// The rendered profile a voice bot's consult to a browser is placed with, one per media setting of the bot:
-/// the bot profile a consult to anyone else takes, with both halves faced at the browser
-/// ([`BROWSER_CALLEE_ANCHOR_PROFILE`]). Rendered by the same walk as the others, so a name this answers is
-/// always a profile siphon-sip was started with.
-pub fn browser_callee_voice_bot_profile_name(media: BotMedia) -> &'static str {
-    match media {
-        BotMedia::EngineTurns => BROWSER_CALLEE_VOICE_BOT_PROFILE,
-        BotMedia::BotTurns => BROWSER_CALLEE_VOICE_BOT_BOT_TURNS_PROFILE,
-        BotMedia::Raw => BROWSER_CALLEE_VOICE_BOT_RAW_PROFILE,
-    }
-}
-
 /// The anchored answer of a caller that came through WhatsApp Business Calling, rendered only when the
 /// deployment takes WhatsApp calls ([`Telephony::whatsapp`]).
 ///
@@ -2753,16 +2720,6 @@ fn browser_voice_bot_profile(media: BotMedia) -> MediaProfile {
     }
 }
 
-/// `plain` with **both** halves faced at a browser, for a leg this node originates toward one: the `answer`
-/// half shapes the engine's early offer, the `offer` half the re-offer of a bridge that joins the leg. See
-/// [`BROWSER_CALLEE_ANCHOR_PROFILE`].
-fn browser_callee_profile(plain: MediaProfile) -> MediaProfile {
-    MediaProfile {
-        offer: faced_at_browser(plain.offer, true),
-        answer: faced_at_browser(plain.answer, false),
-    }
-}
-
 /// A call placed by a caller whose own leg is faced by `face_caller`, toward a party that is not a browser:
 /// the dialled party is offered `dialled_transport` and [`BROWSER_FAR_SIDE_CODECS`], the caller is answered
 /// as `face_caller` shapes it.
@@ -3248,15 +3205,7 @@ fn media_profiles(
             browser_voice_bot_profile_name(media),
             browser_voice_bot_profile(media),
         );
-        profiles.insert(
-            browser_callee_voice_bot_profile_name(media),
-            browser_callee_profile(voice_bot_media_profile(media, false)),
-        );
     }
-    profiles.insert(
-        BROWSER_CALLEE_ANCHOR_PROFILE,
-        browser_callee_profile(anchor_profile(false)),
-    );
     if teams {
         profiles.insert(
             BROWSER_TO_TEAMS_PROFILE,
@@ -6557,10 +6506,6 @@ mod tests {
             profile_names(&config),
             vec![
                 "browser_anchor",
-                "browser_callee_anchor",
-                "browser_callee_voice_bot",
-                "browser_callee_voice_bot_bot_turns",
-                "browser_callee_voice_bot_raw",
                 "browser_to_browser",
                 "browser_to_phone",
                 "browser_to_trunk",
@@ -8052,7 +7997,7 @@ mod tests {
     // ── A browser on one leg ────────────────────────────────────────────────────────────────────────
 
     /// Every profile that faces a browser on at least one half, with the halves that do.
-    const BROWSER_FACING: [(&str, &[&str]); 14] = [
+    const BROWSER_FACING: [(&str, &[&str]); 10] = [
         (BROWSER_ANCHOR_PROFILE, &["answer"]),
         (BROWSER_TO_PHONE_PROFILE, &["answer"]),
         (BROWSER_TO_TRUNK_PROFILE, &["answer"]),
@@ -8063,13 +8008,6 @@ mod tests {
         (BROWSER_VOICE_BOT_PROFILE, &["answer"]),
         (BROWSER_VOICE_BOT_BOT_TURNS_PROFILE, &["answer"]),
         (BROWSER_VOICE_BOT_RAW_PROFILE, &["answer"]),
-        (BROWSER_CALLEE_ANCHOR_PROFILE, &["offer", "answer"]),
-        (BROWSER_CALLEE_VOICE_BOT_PROFILE, &["offer", "answer"]),
-        (
-            BROWSER_CALLEE_VOICE_BOT_BOT_TURNS_PROFILE,
-            &["offer", "answer"],
-        ),
-        (BROWSER_CALLEE_VOICE_BOT_RAW_PROFILE, &["offer", "answer"]),
     ];
 
     fn strings(value: &Value) -> Vec<&str> {
@@ -8122,10 +8060,6 @@ mod tests {
             TO_BROWSER_PROFILE,
             PHONE_TO_BROWSER_PROFILE,
             BROWSER_TO_BROWSER_PROFILE,
-            BROWSER_CALLEE_ANCHOR_PROFILE,
-            BROWSER_CALLEE_VOICE_BOT_PROFILE,
-            BROWSER_CALLEE_VOICE_BOT_BOT_TURNS_PROFILE,
-            BROWSER_CALLEE_VOICE_BOT_RAW_PROFILE,
         ] {
             assert_eq!(
                 strings(&profiles[name]["offer"]["codec"]["transcode"]),
@@ -8142,67 +8076,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    /// What a leg this node places to a browser changes from the plain profile it is the twin of is exactly
-    /// what faces a browser (ICE, DTLS-SRTP, multiplexed RTCP, Opus), on both halves, and nothing else: the
-    /// bot's wire rate, detector and gate are kept, and no source hint is added. The positive control is the
-    /// desk-phone anchor, whose answer half does carry the hint, so the check can tell one from none.
-    #[test]
-    fn a_leg_placed_to_a_browser_differs_from_its_plain_twin_only_in_what_faces_a_browser() {
-        const FACING: [&str; 5] = ["ice", "dtls", "transport_protocol", "rtcp_mux", "codec"];
-        let config = rendered();
-        let profiles = &config["media"]["profiles"];
-        let without_facing = |value: &Value| {
-            let mut kept = value.clone();
-            if let Some(object) = kept.as_object_mut() {
-                for key in FACING {
-                    object.remove(key);
-                }
-            }
-            kept
-        };
-        let mut pairs = vec![(BROWSER_CALLEE_ANCHOR_PROFILE, ANCHOR_PROFILE)];
-        for media in BotMedia::ALL {
-            pairs.push((
-                browser_callee_voice_bot_profile_name(media),
-                voice_bot_profile_name(media, false),
-            ));
-        }
-        for (name, plain) in pairs {
-            for half in ["offer", "answer"] {
-                assert_eq!(
-                    without_facing(&profiles[name][half]),
-                    without_facing(&profiles[plain][half]),
-                    "{name} {half}: only the browser's own fields differ from {plain}"
-                );
-                assert!(
-                    profiles[name][half]["received_from"].is_null(),
-                    "{name} {half}: ICE verifies a browser's address, so it takes no source hint"
-                );
-            }
-        }
-        assert_eq!(
-            profiles[PHONE_ANCHOR_PROFILE]["answer"]["received_from"],
-            Value::Bool(true),
-            "the control: the desk-phone anchor is hinted, so an absent hint above means something"
-        );
-    }
-
-    /// The renderer walks the same names the control plane answers with: a browser callee's profile that the
-    /// adapter could name but siphon-sip was not started with would fail every such call on the wire.
-    #[test]
-    fn every_browser_callee_profile_the_control_plane_can_name_is_rendered() {
-        let names = rendered_profile_names(false, false, false);
-        for name in std::iter::once(BROWSER_CALLEE_ANCHOR_PROFILE).chain(
-            BotMedia::ALL
-                .into_iter()
-                .map(browser_callee_voice_bot_profile_name),
-        ) {
-            assert!(names.contains(&name), "{name}");
-        }
-        // The control: a name nothing renders is not in the list.
-        assert!(!names.contains(&"browser_callee_nothing"));
     }
 
     /// A ring of one address-of-record reaches a browser and a desk phone under one profile, so the half

@@ -4,9 +4,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use siphon_pbx_core::api_tokens::{Scope, TokenGrant};
-use siphon_pbx_core::siphon_sip::{
-    BROWSER_CALLEE_ANCHOR_PROFILE, PHONE_ANCHOR_PROFILE, VOICE_BOT_PROFILE,
-};
+use siphon_pbx_core::siphon_sip::{PHONE_ANCHOR_PROFILE, VOICE_BOT_PROFILE};
 use siphon_pbx_core::{ApiTokenId, FlowId};
 use siphon_pbx_flow::directory::StaticDirectory;
 use siphon_pbx_flow::ids::{NodeId, PortId};
@@ -2325,46 +2323,6 @@ async fn a_call_placed_to_an_extension_registered_only_on_another_node_goes_thro
         Target::Aor("sip:201@office.test:5061".to_owned())
     );
     assert!(both.next_hop.is_none() && both.headers.is_empty());
-}
-
-/// **A call placed to an extension registered only from a browser is offered what a browser takes.** The desk
-/// phone's anchor offers none of ICE and DTLS-SRTP, which is all a browser answers, so the leg is anchored on
-/// the browser callee profile and the engine makes the offer itself. The positive control is the same call to
-/// a desk phone, which keeps its profile and goes out offerless.
-#[tokio::test]
-async fn a_call_placed_to_an_extension_registered_only_from_a_browser_takes_the_browsers_media() {
-    let (browser, verbs) =
-        an_extension_called_when_registered_as(vec![crate::control::RingTarget::Browser(
-            "sip:201@office.test".to_owned(),
-        )])
-        .await;
-    assert_eq!(
-        browser.target,
-        Target::Aor("sip:201@office.test".to_owned())
-    );
-    assert_eq!(browser.profile, BROWSER_CALLEE_ANCHOR_PROFILE);
-    assert!(
-        browser.early_offer,
-        "a browser is not asked to offer in a 2xx"
-    );
-    assert!(browser.next_hop.is_none() && browser.headers.is_empty());
-    assert!(
-        matches!(
-            verbs.as_slice(),
-            [Verb::DialOut {
-                caller: CallerOrigin::RegisteredBrowser,
-                ..
-            }]
-        ),
-        "the number is dialled onto a browser's leg: {verbs:?}"
-    );
-
-    let (phone, _) = an_extension_called_when_registered_as(vec![crate::control::RingTarget::Aor(
-        "sip:201@office.test:5061".to_owned(),
-    )])
-    .await;
-    assert_eq!(phone.profile, PHONE_ANCHOR_PROFILE);
-    assert!(!phone.early_offer);
 }
 
 #[test]

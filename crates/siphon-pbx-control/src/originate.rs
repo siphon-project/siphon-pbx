@@ -125,8 +125,8 @@ pub struct Placement {
     pub whatsapp: bool,
     /// Have the media engine make the INVITE's offer itself, from the profile's `offer` half (siphon-sip
     /// 1.24.0, `offer: "early"`), for a callee that refuses an INVITE without SDP (a Microsoft Teams user, since
-    /// Direct Routing does) or does not offer in its 2xx (a browser, and another node's siphon-sip, which anchors an
-    /// offer as it does for a ring). Every other leg goes out offerless, as every originate here always has.
+    /// Direct Routing does) or does not offer in its 2xx (another node's siphon-sip, which anchors an offer as it does
+    /// for a ring). Every other leg goes out offerless, as every originate here always has.
     pub early_offer: bool,
 }
 
@@ -1733,7 +1733,7 @@ impl Run<'_> {
             }
         };
         // Where the extension is registered decides how it is reached: this node's phones by address-of-record,
-        // a browser's with the browser's media, a phone held only by another node through that node.
+        // a phone held only by another node through that node.
         let reach = match crate::extension_reach::reach_extension(
             services.resolver.as_ref(),
             self.tenant(),
