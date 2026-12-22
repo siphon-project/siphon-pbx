@@ -1520,6 +1520,9 @@ step "a queue shared by callers on both nodes rings its agent once at a time: pa
 queue_owner_killed() {
 wait_until_connected "$first_address"
 wait_until_connected "$second_address"
+# 202's binding from the start of the run may have lapsed by now, or gone with a restart, so it registers again
+# from the contact the agent's counting phone binds; without it nothing rings and nothing is measured.
+register "$second_address" 202 "$password_202" 5081
 step "Q2: the first node, which owns the queue, is killed; the caller on the second node keeps their call and is re-joined to the new owner"
 # A queue is one line kept by one node, the one that took its lease first. A caller on the first node joins
 # first, so the first node owns the queue; a caller on the second node waits in its line, their call and hold
