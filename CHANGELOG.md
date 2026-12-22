@@ -6,6 +6,8 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.19] - 2026-12-22
+
 ### Added
 
 - **A trunk can limit its calls: how many at once, and how many may start per second.** Set on the trunk's
