@@ -1222,10 +1222,10 @@ pickup_caller_container=""
 pickup_legs=""
 for _ in $(seq 30); do
   pickup_legs="$(engine_log | tail -n +"$((engine_lines_before + 1))" | grep -E 'leg="(near|far)"' || true)"
-  printf '%s\n' "$pickup_legs" | grep -q 'leg="far"' && break
+  printf '%s\n' "$pickup_legs" | grep >/dev/null 'leg="far"' && break
   sleep 1
 done
-printf '%s\n' "$pickup_legs" | grep -q 'leg="far"' ||
+printf '%s\n' "$pickup_legs" | grep >/dev/null 'leg="far"' ||
   fail "siphon-rtp reported no two-leg call for the pickup: $pickup_legs"
 # <address> <media port> <counter>: that party's own leg, last reported.
 pickup_field() {

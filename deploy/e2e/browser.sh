@@ -344,7 +344,7 @@ browser_call() {
 # wait_logged <container> <pattern> <what> [seconds]: the container's output holds the pattern.
 wait_logged() {
   for _ in $(seq "${4:-90}"); do
-    if docker logs "$1" 2>&1 | grep -q "$2"; then
+    if docker logs "$1" 2>&1 | grep >/dev/null "$2"; then
       return 0
     fi
     if [ -z "$(docker ps --quiet --filter "id=$1")" ]; then
@@ -1126,7 +1126,7 @@ fi
 # authority, and the console, served from the same host and port, is still answered (the positive control).
 for name in office.test; do
   openssl s_client -connect "127.0.0.1:$https_port" -servername "$name" -CAfile "$root" -verify_hostname "$name" \
-    -verify_return_error </dev/null 2>"$work/s_client-$name.err" | grep -q 'Verify return code: 0 (ok)' ||
+    -verify_return_error </dev/null 2>"$work/s_client-$name.err" | grep >/dev/null 'Verify return code: 0 (ok)' ||
     fail "the handshake on 443 for SNI $name did not verify: $(cat "$work/s_client-$name.err")"
 done
 api_call GET /extensions/registrations >/dev/null || fail "the console is not served on 443 beside the relay"

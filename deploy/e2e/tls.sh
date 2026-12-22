@@ -485,7 +485,7 @@ if [ "$acme" = 1 ]; then
     fail "Caddy could not start a listener for its challenge server: $(grep -m 1 'could not start listener for challenge server' "$caddy_log")"
   fi
   for name in pbx.test office.test fresh.test; do
-    grep -E '"msg":"certificate obtained successfully"' "$caddy_log" | grep -q "\"identifier\":\"$name\"" ||
+    grep -E '"msg":"certificate obtained successfully"' "$caddy_log" | grep >/dev/null "\"identifier\":\"$name\"" ||
       fail "Caddy did not log a certificate obtained for $name"
   done
   grep -q 'validations succeeded\|authorization finalized' "$caddy_log" || fail "Caddy logged no ACME challenge answered"
@@ -553,7 +553,7 @@ compose exec -T caddy caddy reload --config /tmp/variant.Caddyfile --adapter cad
   cat "$work/reload-variant.log" >&2
   fail "Caddy did not take the variant configuration over its admin socket"
 }
-office_headers | grep -qi '^x-e2e-variant: loaded' ||
+office_headers | grep >/dev/null -i '^x-e2e-variant: loaded' ||
   fail "the variant configuration is not what office.test is served with"
 
 applied="$(compose exec -T siphon-pbx siphon-pbx proxy apply /proxy 2>&1)" || {
@@ -630,7 +630,7 @@ compose exec -T caddy caddy reload --config /tmp/previous-release.Caddyfile --ad
 compose exec -T caddy sh -c 'cat > /proxy/Caddyfile' <"$work/previous-release.Caddyfile"
 # The positive control: before the upgrade the live Caddy and its file are on the previous render, so the
 # assertions after it can only pass if the upgrade changed them.
-office_headers | grep -qi '^x-e2e-variant: previous-release' ||
+office_headers | grep >/dev/null -i '^x-e2e-variant: previous-release' ||
   fail "the previous release's render is not what office.test is served with before the upgrade"
 compose exec -T caddy grep -q 'X-E2E-Variant previous-release' /proxy/Caddyfile ||
   fail "the previous release's render is not the proxy's file before the upgrade"
@@ -647,7 +647,7 @@ init_after="$(compose_next ps --all --quiet init-proxy)"
   fail "init-proxy was recreated on another image than the next release's"
 upgraded=""
 for _ in $(seq 30); do
-  if ! office_headers | grep -qi '^x-e2e-variant'; then
+  if ! office_headers | grep >/dev/null -i '^x-e2e-variant'; then
     upgraded=1
     break
   fi
@@ -1013,7 +1013,7 @@ if [ "$host_network" != 1 ]; then
     sh "$sip_address" || true
   refused=""
   for _ in $(seq 20); do
-    if compose logs --no-color siphon-sip 2>&1 | grep -F 'TLS refusing' | grep -qF "$probe_address"; then
+    if compose logs --no-color siphon-sip 2>&1 | grep -F 'TLS refusing' | grep >/dev/null -F "$probe_address"; then
       refused=1
       break
     fi
@@ -1023,7 +1023,7 @@ if [ "$host_network" != 1 ]; then
     compose logs --no-color --tail 30 siphon-sip >&2
     fail "siphon-sip did not refuse a PROXY header from $probe_address, a container beside the proxy"
   }
-  if compose logs --no-color siphon-sip 2>&1 | grep -F 'TLS refusing' | grep -qF "$caddy_address"; then
+  if compose logs --no-color siphon-sip 2>&1 | grep -F 'TLS refusing' | grep >/dev/null -F "$caddy_address"; then
     fail "siphon-sip refused the proxy itself ($caddy_address)"
   fi
   printf 'a PROXY header from %s, beside the proxy on %s, was refused\n' "$probe_address" "$caddy_address"
@@ -1173,7 +1173,7 @@ else
   sip_ws_log="$(compose logs --no-color siphon-sip 2>&1)"
   for extension in 202 203; do
     grep -F "REGISTER $extension@sip.office.test" <<<"$sip_ws_log" | grep -F ' accepted' |
-      grep -qE "from ${ws_address[$extension]//./\\.}:[0-9]+/wss? accepted" ||
+      grep >/dev/null -E "from ${ws_address[$extension]//./\\.}:[0-9]+/wss? accepted" ||
       fail "siphon-sip logged no accepted REGISTER for $extension from ${ws_address[$extension]} over ws"
   done
   printf 'two WebSocket phones registered through the proxy, from %s and %s, each listed under its own address\n' \
@@ -1232,7 +1232,7 @@ for line in urllib.request.urlopen("http://siphon-pbx:9109/metrics").read().deco
   done
   # What the proxy refused is in siphon-pbx's log with the origin that was refused.
   pbx_log="$(compose logs --no-color siphon-pbx 2>&1)"
-  grep -F 'https://evil.example' <<<"$pbx_log" | grep -qi 'websocket upgrade' ||
+  grep -F 'https://evil.example' <<<"$pbx_log" | grep >/dev/null -i 'websocket upgrade' ||
     fail "siphon-pbx logged no refused websocket upgrade for https://evil.example"
   grep -F 'a websocket upgrade from an origin the organisation does not list was refused' <<<"$pbx_log" | tail -n 2
   printf 'with a list set: a listed Origin, none and the organisation own hostname are 101; another site, null and http are 403, counted\n'
@@ -1293,7 +1293,7 @@ else
   what_caddy_runs_adapts() {
     compose exec -T caddy caddy adapt --config /proxy/Caddyfile --adapter caddyfile --validate \
       >"$work/adapt.log" 2>&1 || { cat "$work/adapt.log" >&2; fail "Caddy's adapter refuses the render it runs"; }
-    compose exec -T caddy cat /proxy/Caddyfile | grep -qF "$1" ||
+    compose exec -T caddy cat /proxy/Caddyfile | grep >/dev/null -F "$1" ||
       fail "the file Caddy restarts on does not hold: $1"
   }
   # limited_rules <events> <window seconds>: no address lists, and a rate limit.
@@ -1435,7 +1435,7 @@ else
   status="$(addresses_put "$(rules "" "" "")")"
   [ "$status" = 200 ] || fail "removing the rate limit answered $status: $(cat "$work/addresses.json")"
   jq -e '.rules.rate_limit == null' "$work/addresses.json" >/dev/null || fail "the rate limit is still stored: $(cat "$work/addresses.json")"
-  if compose exec -T caddy cat /proxy/Caddyfile | grep -q rate_limit; then fail "the proxy's file still holds the rate limit"; fi
+  if compose exec -T caddy cat /proxy/Caddyfile | grep >/dev/null rate_limit; then fail "the proxy's file still holds the rate limit"; fi
   [ "$(stranger_status office.test /api/v1/status)" = 200 ] || fail "the stranger is still refused with no rate limit"
   # Set again, for proxy reset to clear.
   status="$(addresses_put "$(limited_rules 100 60)")"

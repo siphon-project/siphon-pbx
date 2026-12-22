@@ -1020,7 +1020,7 @@ second_legs=""
 for _ in $(seq 30); do
   first_legs="$(engine_log first | tail -n +"$((first_engine_before + 1))")"
   second_legs="$(engine_log second | tail -n +"$((second_engine_before + 1))")"
-  printf '%s\n' "$first_legs" | grep -q 'leg="far"' && printf '%s\n' "$second_legs" | grep -q 'leg="far"' && break
+  printf '%s\n' "$first_legs" | grep >/dev/null 'leg="far"' && printf '%s\n' "$second_legs" | grep >/dev/null 'leg="far"' && break
   sleep 1
 done
 # The caller's leg by its own tag: its SDP names a NAT'd address, so its remote is not where it sends from.
@@ -1672,7 +1672,7 @@ place_through_the_operator_api() {
     "$(jq -cn --arg bot "$placed_bot" '{to: "+15550188", destination: {voice_bot: $bot, instructions: "Say hello."}}')")" ||
     fail "the second node did not accept the call placed through the operator API ($1): $reply"
   for _ in $(seq 45); do
-    carrier_saw "$since" | grep -q '^ok ' && break
+    carrier_saw "$since" | grep >/dev/null '^ok ' && break
     sleep 1
   done
   carrier_saw "$since"
@@ -3009,7 +3009,7 @@ if [ "$registrar_mode" = valkey ]; then
   fi
   # The carrier answered that retry 200: its "accepted" line is the one written just before the 200 goes out.
   docker logs "$carrier" 2>&1 | tail -n "+$((mark + 1))" |
-    grep -q "^accepted .*expires=0 source=$second_address\$" ||
+    grep >/dev/null "^accepted .*expires=0 source=$second_address\$" ||
     fail "the carrier did not accept the authorised de-REGISTER"
   # Nothing it was sent was wrong, and the first node, which does not own the trunk, took no part.
   [ "$(docker logs "$carrier" 2>&1 | tail -n "+$((mark + 1))" | grep -c 'digest=bad' || true)" = 0 ] ||
@@ -3181,7 +3181,7 @@ if [ "$registrar_mode" = valkey ]; then
     [ "$wildcard_challenged_cseq" -gt "$wildcard_fetch_cseq" ] && [ "$wildcard_authorised_cseq" -gt "$wildcard_challenged_cseq" ] ||
       fail "the de-REGISTER's challenge (CSeq $wildcard_challenged_cseq) is not between the fetch ($wildcard_fetch_cseq) and the retry ($wildcard_authorised_cseq)"
   fi
-  docker logs "$carrier" 2>&1 | tail -n "+$((kill_mark + 1))" | grep -q "^accepted .*expires=0 source=[^ ]*\$" ||
+  docker logs "$carrier" 2>&1 | tail -n "+$((kill_mark + 1))" | grep >/dev/null "^accepted .*expires=0 source=[^ ]*\$" ||
     fail "the carrier did not accept the authorised de-REGISTER"
   [ "$(docker logs "$carrier" 2>&1 | tail -n "+$((kill_mark + 1))" | grep -c 'digest=bad' || true)" = 0 ] ||
     fail "the carrier was answered with a wrong credential"
@@ -3364,10 +3364,10 @@ if [ "$registrar_mode" = valkey ]; then
   [[ ",$stop_listed," == *",$stop_contact,"* ]] ||
     fail "the shutdown fetch was answered with $stop_listed, without the node's own Contact $stop_contact"
   for _ in $(seq 15); do
-    docker logs "$carrier" 2>&1 | tail -n "+$((stop_mark + 1))" | grep -q "^accepted .*expires=0 source=[^ ]*\$" && break
+    docker logs "$carrier" 2>&1 | tail -n "+$((stop_mark + 1))" | grep >/dev/null "^accepted .*expires=0 source=[^ ]*\$" && break
     sleep 1
   done
-  docker logs "$carrier" 2>&1 | tail -n "+$((stop_mark + 1))" | grep -q "^accepted .*expires=0 source=[^ ]*\$" || {
+  docker logs "$carrier" 2>&1 | tail -n "+$((stop_mark + 1))" | grep >/dev/null "^accepted .*expires=0 source=[^ ]*\$" || {
     docker logs "$carrier" 2>&1 | tail -n "+$((stop_mark + 1))" >&2
     fail "the stopped node's Expires 0 was not accepted although the carrier listed its own Contact"
   }

@@ -180,7 +180,7 @@ done
 [ -n "$table" ] || fail "no table inet siphon appeared: siphon-sip was not given the capability, or was not told to use it"
 grep -q -E 'ip +saddr +@banned4 +drop' <<<"$table" || fail "the table has no drop rule for banned4: $table"
 grep -q -F 'set banned4' <<<"$table" || fail "the table has no banned4 set: $table"
-if compose logs --no-color siphon-sip 2>&1 | grep -q -F 'kernel firewall (nf_tables) unavailable'; then
+if compose logs --no-color siphon-sip 2>&1 | grep >/dev/null -F 'kernel firewall (nf_tables) unavailable'; then
   fail "siphon-sip reports the kernel firewall unavailable"
 fi
 
@@ -203,7 +203,7 @@ for _ in $(seq 60); do
   sleep 1
 done
 grep -q -F "$banned_address" <<<"$elements" || fail "$banned_address never reached banned4: $elements"
-grep -F "$banned_address" <<<"$elements" | grep -q -F 'expires' ||
+grep -F "$banned_address" <<<"$elements" | grep >/dev/null -F 'expires' ||
   fail "the kernel element for $banned_address has no expiry: $elements"
 # The negative beside the positive above: the trusted source sent the same requests before the scanner
 # did, and the set that holds the scanner does not hold it. The third address sent nothing, and is there

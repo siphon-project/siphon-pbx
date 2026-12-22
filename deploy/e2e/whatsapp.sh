@@ -281,7 +281,7 @@ resolved_from_whatsapp() {
 # wait_logged <container> <pattern> <what> [seconds]: the container's output holds the pattern.
 wait_logged() {
   for _ in $(seq "${4:-90}"); do
-    if docker logs "$1" 2>&1 | grep -q "$2"; then
+    if docker logs "$1" 2>&1 | grep >/dev/null "$2"; then
       return 0
     fi
     if [ -z "$(docker ps --quiet --filter "id=$1")" ]; then
@@ -551,7 +551,7 @@ jq -e '.authenticated > 20 and .sent > 20' <<<"$phone_json" >/dev/null ||
   fail "the fallback phone did not carry the call both ways: $phone_json"
 [ "$(grep -c '^INVITE' "$carrier_log" || true)" = 0 ] ||
   fail "a WhatsApp call reached a carrier: $(cat "$carrier_log")"
-compose logs --no-color --no-log-prefix siphon-pbx 2>&1 | grep -q 'a WhatsApp call may not leave through an outside line' ||
+compose logs --no-color --no-log-prefix siphon-pbx 2>&1 | grep >/dev/null 'a WhatsApp call may not leave through an outside line' ||
   fail "siphon-pbx did not log the refusal of the breakout"
 api_call GET /calls | jq -e --arg flow "$outside_flow" 'map(select(.flow_id == $flow and .outcome.outcome == "answered"
   and .outcome.by == "203")) | length >= 1' >/dev/null || fail "no answered call by 203 on the outside-line flow: $(api_call GET /calls)"
@@ -660,7 +660,7 @@ jq -e '.final >= 300' "$work/out/h1.json" >/dev/null ||
   fail "a call from a number with no password was not refused: $(cat "$work/out/h1.json")"
 [ "$(meta_events '[.[] | select(.event == "invite")] | length')" = 0 ] ||
   fail "Meta received an INVITE from a number holding no password: $(cat "$meta_log")"
-compose logs --no-color --no-log-prefix siphon-pbx 2>&1 | grep -q 'holds no SIP password' ||
+compose logs --no-color --no-log-prefix siphon-pbx 2>&1 | grep >/dev/null 'holds no SIP password' ||
   fail "siphon-pbx did not log why the call could not be placed"
 
 printf '   h2: a wrong password: challenged, the digest refused, the caller gets a final failure\n'

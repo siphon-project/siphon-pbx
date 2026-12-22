@@ -1246,7 +1246,7 @@ translated_legs() {
   local legs=""
   for _ in $(seq 30); do
     legs="$(engine_log | tail -n +"$(($1 + 1))" | grep -E 'leg="(near|far)"' || true)"
-    if printf '%s\n' "$legs" | grep -q 'leg="far"'; then
+    if printf '%s\n' "$legs" | grep >/dev/null 'leg="far"'; then
       break
     fi
     sleep 1
@@ -1377,7 +1377,7 @@ translation_cap_pair() {
     wait_for_translation_listed "$second_id" on
   fi
   for container in "$second_container" "$lead_container"; do
-    if ! timeout 90 docker wait "$container" | grep -q '^0$'; then
+    if ! timeout 90 docker wait "$container" | grep >/dev/null '^0$'; then
       docker logs "$container" 2>&1 | tail -n 40 >&2 || true
       docker rm --force "$translator_container" "$translated_carrier" "$second_container" "$lead_container" >/dev/null 2>&1 || true
       fail "a call of the capped pair did not run to its end ($label)"
@@ -2838,7 +2838,7 @@ serve_one_bot_call() {
     --report "$reported" $flags --listen-secs 4 --linger-secs 1 --calls 1)"
   local listening=""
   for _ in $(seq 40); do
-    if docker logs "$bot_container" 2>&1 | grep -q "is listening on"; then
+    if docker logs "$bot_container" 2>&1 | grep >/dev/null "is listening on"; then
       listening=1
       break
     fi
@@ -4136,7 +4136,7 @@ serve_prepared_call() {
     $flags --listen-secs 4 --linger-secs 1 --calls "$connections")"
   local listening=""
   for _ in $(seq 40); do
-    if docker logs "$bot_container" 2>&1 | grep -q "is listening on"; then
+    if docker logs "$bot_container" 2>&1 | grep >/dev/null "is listening on"; then
       listening=1
       break
     fi
@@ -5496,7 +5496,7 @@ jq -e --arg flow "$local_flow" '.flow_id == $flow and .outcome.node == "no-bot"
   and (.trace | any(.node == "ask" and .step == "left" and .port == "unavailable"))' \
   <<<"$record" >/dev/null ||
   fail "a bot asking for a model this image does not carry did not take the unavailable port: $record"
-compose logs --no-color voice-runtime | grep -q "built without the models that run in its own process" ||
+compose logs --no-color voice-runtime | grep >/dev/null "built without the models that run in its own process" ||
   fail "the runtime did not say why it could not serve a local model"
 # And it refused before reaching the provider for anything, which is what "instead of half-serving" means.
 [ ! -s "$work/provider-local.json" ] ||
@@ -5990,7 +5990,7 @@ jq -e --arg id "e2e-live-$run" '.outcome == "call_ended" and .call_id == $id' <<
   fail "the call was not ended: $ended"
 # The side effect, not the answer: the caller really got a final response and the call really left the list.
 # An endpoint that answered this and tore nothing down is the stub shape.
-if ! docker wait "$ringing_container" | grep -q '^0$'; then
+if ! docker wait "$ringing_container" | grep >/dev/null '^0$'; then
   docker logs "$ringing_container" 2>&1 | tail -n 30 >&2
   fail "the caller did not get the 603 the teardown sends"
 fi
@@ -6177,12 +6177,12 @@ docker logs "$carrier_container" >"$work/sipp-carrier.log" 2>&1 || true
 call_legs=""
 for _ in $(seq 30); do
   call_legs="$(engine_log | tail -n +"$((engine_lines_before + 1))" | grep -E 'leg="(near|far)"' || true)"
-  if printf '%s\n' "$call_legs" | grep -q 'leg="far"'; then
+  if printf '%s\n' "$call_legs" | grep >/dev/null 'leg="far"'; then
     break
   fi
   sleep 1
 done
-printf '%s\n' "$call_legs" | grep -q 'leg="far"' ||
+printf '%s\n' "$call_legs" | grep >/dev/null 'leg="far"' ||
   fail "siphon-rtp reported no two-leg call for the call out: $call_legs"
 leg_field() { printf '%s\n' "$call_legs" | grep "leg=\"$1\"" | grep -o "$2=[0-9]\+" | cut -d= -f2 | tail -n 1; }
 near_in="$(leg_field near packets_in)"
@@ -6194,7 +6194,7 @@ far_out="$(leg_field far packets_out)"
 # The far leg is the SIPp carrier's own media socket, so the call this step reads is the call it placed.
 # The carrier was started on this run's address, so that is the address to expect; its dots are escaped
 # because this is a regular expression, where an unescaped one matches any character.
-printf '%s\n' "$call_legs" | grep 'leg="far"' | grep -q "remote=${stack_address//./\\.}:6090" ||
+printf '%s\n' "$call_legs" | grep 'leg="far"' | grep >/dev/null "remote=${stack_address//./\\.}:6090" ||
   fail "the far leg of the call out is not the carrier's media socket: $call_legs"
 [ "$far_in" -gt 0 ] ||
   fail "the carrier sent no media, so the reverse direction proves nothing: $call_legs"
@@ -6387,7 +6387,7 @@ done
   fail "the stranger's call to an extension was not dropped: the drop counter went from $dropped_before to $dropped_after"
 # And the desk phone never rang: it listens on the port it registered from and logs what reaches it.
 sleep 2
-if cat "$work"/stranger-phone/*_messages.log 2>/dev/null | grep -q '^INVITE sip:'; then
+if cat "$work"/stranger-phone/*_messages.log 2>/dev/null | grep >/dev/null '^INVITE sip:'; then
   docker rm --force "$phone_container" >/dev/null 2>&1 || true
   fail "extension $ring_extension's phone was rung by a stranger writing the organisation's SIP domain"
 fi
@@ -6855,7 +6855,7 @@ else
   srv_unresolved_after="$(logged siphon-sip "cannot resolve a destination for")"
   [ "$srv_unresolved_after" -gt "$srv_unresolved_before" ] ||
     fail "siphon-sip did not log that it could not resolve the carrier for the trunk with a port ($srv_unresolved_before before, $srv_unresolved_after after)"
-  compose logs --no-color siphon-sip | grep -F "cannot resolve a destination for" | grep -qF "carrier.test:5060" ||
+  compose logs --no-color siphon-sip | grep -F "cannot resolve a destination for" | grep >/dev/null -F "carrier.test:5060" ||
     fail "the resolution failure siphon-sip logged does not name carrier.test:5060"
   printf '   (the same trunk with port 5060: siphon-sip could not resolve it and answered 503)\n'
 
@@ -7967,7 +7967,7 @@ $(jq -c '.streams[0].brief' <<<"$translator_saw")"
   fail "siphon-pbx did not report handing the two parties to the translator once they were joined"
 # The engine's own counters for each leg: both were sent audio (the stub's tones) and both sent some.
 translated_legs="$(translated_legs "$engine_lines_before")"
-printf '%s\n' "$translated_legs" | grep -q 'leg="far"' ||
+printf '%s\n' "$translated_legs" | grep >/dev/null 'leg="far"' ||
   fail "siphon-rtp reported no two-leg call for the translated call: $translated_legs"
 for leg in near far; do
   [ "$(translated_leg_field "$translated_legs" "$leg" packets_in)" -gt 0 ] &&
@@ -8024,7 +8024,7 @@ jq -e '.streams | length == 1 and (.[0].closed_by == "the translator") and (.[0]
 [ "$(logged siphon-pbx "the split was stopped and the call carries on untranslated")" -gt "$lifted_before" ] ||
   fail "siphon-pbx did not stop the split, so the parties would have stayed silent"
 closed_legs="$(translated_legs "$engine_lines_before")"
-printf '%s\n' "$closed_legs" | grep -q 'leg="far"' ||
+printf '%s\n' "$closed_legs" | grep >/dev/null 'leg="far"' ||
   fail "siphon-rtp reported no two-leg call: $closed_legs"
 # **Audio flowed after the split was lifted.** The stub sent a tone for three seconds, and the caller streams
 # for about four more: both legs have to have sent well past what three seconds alone is (150 packets at
@@ -8170,7 +8170,7 @@ off_answer="$(switch_translation DELETE "$call_id")"
 }
 wait_for_translation_listed "$call_id" off
 # The caller's half ran to its end, which is the call staying up through both switches.
-if ! timeout 90 docker wait "$caller_container" | grep -q '^0$'; then
+if ! timeout 90 docker wait "$caller_container" | grep >/dev/null '^0$'; then
   docker logs "$caller_container" 2>&1 | tail -n 40 >&2 || true
   docker rm --force "$translator_container" "$translated_carrier" "$caller_container" >/dev/null 2>&1 || true
   fail "the call that was switched to the translator and back did not run to its end"
@@ -8211,7 +8211,7 @@ jq -e --arg call "$call_id" '.streams[0].brief_status == 200 and (.streams[0].br
 # relay carrying the parties to each other. The capture is twelve seconds, the split about three and a half of
 # them: the floor is five seconds' worth, of which at most the second before the split is not after it.
 midcall_legs="$(translated_legs "$engine_lines_before")"
-printf '%s\n' "$midcall_legs" | grep -q 'leg="far"' ||
+printf '%s\n' "$midcall_legs" | grep >/dev/null 'leg="far"' ||
   fail "siphon-rtp reported no two-leg call for the switched call: $midcall_legs"
 tone_packets="$(jq -r '.streams[0].sent_frames' <<<"$midcall_saw")"
 for leg in near far; do
@@ -8265,7 +8265,7 @@ refused="$(switch_translation_on_when_connected "$call_id" "$languages")"
   fail "switching a call of an organisation with no translator was answered $refused"
 }
 # The call carries on direct to its own end.
-if ! timeout 90 docker wait "$caller_container" | grep -q '^0$'; then
+if ! timeout 90 docker wait "$caller_container" | grep >/dev/null '^0$'; then
   docker logs "$caller_container" 2>&1 | tail -n 40 >&2 || true
   docker rm --force "$translator_container" "$translated_carrier" "$caller_container" >/dev/null 2>&1 || true
   fail "the call whose translation was refused did not run to its end"
@@ -8534,7 +8534,7 @@ unsettled_trunk="$(unsettled_call POST /trunks '{
 # The sweep that cannot resolve it names the organisation and the trunk, not only the host.
 warned=""
 for _ in $(seq 60); do
-  if compose logs --no-color siphon-pbx 2>&1 | grep -qF "Unsettled Office/Unresolvable carrier (sip.unresolvable.invalid)"; then
+  if compose logs --no-color siphon-pbx 2>&1 | grep >/dev/null -F "Unsettled Office/Unresolvable carrier (sip.unresolvable.invalid)"; then
     warned=1
     break
   fi
@@ -8592,7 +8592,7 @@ shared_trunk="$(unsettled_call POST /trunks "$(jq -cn --arg proxy "sip:$carrier_
 wait_for_logged siphon-pbx "resolved the addresses of the trunks named by DNS" $((resolutions + 1))
 [ "$(logged siphon-pbx 'a trunk host named by DNS could not be resolved')" = "$unresolved_warnings" ] ||
   fail "the sweep looked up the proxied trunk's registrar domain instead of its proxy"
-! compose logs --no-color siphon-pbx 2>&1 | grep -qF "(carrier.invalid)" ||
+! compose logs --no-color siphon-pbx 2>&1 | grep >/dev/null -F "(carrier.invalid)" ||
   fail "the sweep named the proxied trunk's registrar domain as unresolved"
 # The positive control for that: with every name resolved a stranger is dropped, which nothing unresolved
 # would allow.
@@ -9230,7 +9230,7 @@ refused_call_out_from_201() {
   fi
   # Give a call that was wrongly placed the time it would have taken to arrive before reading the log.
   sleep 2
-  if cat "$work"/carrier/carrier_uas_*_messages.log 2>/dev/null | grep -q '^INVITE sip:'; then
+  if cat "$work"/carrier/carrier_uas_*_messages.log 2>/dev/null | grep >/dev/null '^INVITE sip:'; then
     docker rm --force "$carrier_container" >/dev/null 2>&1 || true
     fail "the carrier received an INVITE for a call 201's own outbound flow refused"
   fi
@@ -9355,7 +9355,7 @@ if ! docker run --rm $(sipp_network) \
 fi
 # Give an INVITE that was wrongly sent the time it would have taken to arrive before reading the log.
 sleep 2
-if cat "$work"/registration-phone/*_messages.log 2>/dev/null | grep -q '^INVITE sip:'; then
+if cat "$work"/registration-phone/*_messages.log 2>/dev/null | grep >/dev/null '^INVITE sip:'; then
   docker rm --force "$phone_container" >/dev/null 2>&1 || true
   fail "the phone of extension $registration_extension was rung with its registration switched off"
 fi
@@ -9596,7 +9596,7 @@ handling_phone() {
 # INVITE that was wrongly sent has had the time it would have taken to arrive.
 handling_rung() {
   sleep 2
-  cat "$work"/handling-"$1"/*_messages.log 2>/dev/null | grep -q '^INVITE sip:'
+  cat "$work"/handling-"$1"/*_messages.log 2>/dev/null | grep >/dev/null '^INVITE sip:'
 }
 # handling_call <name> <dialled number> <caller scenario> [caller port] [caller media port]: a caller dials the
 # extension at the organisation's SIP domain. The Call-ID is left in `call_id`.
@@ -10933,7 +10933,7 @@ $(jq -c '[.streams[].brief.callee]' <<<"$transfer_saw")"
 # from siphon-pbx's, whose delivery of that first end is not guaranteed: siphon-sip routes it by the engine
 # call id, which can already be released when the end is published.
 transfer_split_lines="$(engine_log | tail -n +"$((translated_transfer_engine_lines + 1))" | grep -F "ws split" || true)"
-printf '%s\n' "$transfer_split_lines" | grep -F "ws split ended" | grep -qF "reason=CallDeleted" ||
+printf '%s\n' "$transfer_split_lines" | grep -F "ws split ended" | grep >/dev/null -F "reason=CallDeleted" ||
   fail "the engine did not end the first split because its call was deleted: $transfer_split_lines"
 [ "$(printf '%s\n' "$transfer_split_lines" | grep -o 'call_id="[^"]*"' | sort -u | grep -c "")" -ge 2 ] ||
   fail "the second split was not attached on a different engine call: $transfer_split_lines"
@@ -11040,13 +11040,13 @@ transfer_legs=""
 for _ in $(seq 40); do
   transfer_legs="$(engine_log | tail -n +"$((engine_lines_before + 1))" |
     grep -E 'leg="(near|far)"' || true)"
-  if printf '%s\n' "$transfer_legs" | grep -q 'leg="far"'; then
+  if printf '%s\n' "$transfer_legs" | grep >/dev/null 'leg="far"'; then
     break
   fi
   sleep 1
 done
 docker rm --force "$carrier_container" >/dev/null 2>&1 || true
-printf '%s\n' "$transfer_legs" | grep -q 'leg="far"' ||
+printf '%s\n' "$transfer_legs" | grep >/dev/null 'leg="far"' ||
   fail "siphon-rtp reported no two-leg call for the transferred call: $transfer_legs"
 transfer_leg_field() {
   printf '%s\n' "$transfer_legs" | grep "leg=\"$1\"" | grep -o "$2=[0-9]\+" | cut -d= -f2 | tail -n 1
@@ -11186,7 +11186,7 @@ engine_legs_since() {
   local legs=""
   for _ in $(seq 30); do
     legs="$(engine_log | tail -n +"$(($1 + 1))" | grep -E 'leg="(near|far)"' || true)"
-    if printf '%s\n' "$legs" | grep -q 'leg="far"'; then
+    if printf '%s\n' "$legs" | grep >/dev/null 'leg="far"'; then
       break
     fi
     sleep 1
@@ -11204,7 +11204,7 @@ engine_call_report() {
   local report=""
   for _ in $(seq 40); do
     report="$(engine_log | tail -n +"$(($2 + 1))" | grep -F "$1" || true)"
-    if printf '%s\n' "$report" | grep -q 'call finished' && printf '%s\n' "$report" | grep -q 'leg="near"'; then
+    if printf '%s\n' "$report" | grep >/dev/null 'call finished' && printf '%s\n' "$report" | grep >/dev/null 'leg="near"'; then
       printf '%s\n' "$report"
       return 0
     fi
@@ -12257,7 +12257,7 @@ off_answer="$(switch_translation DELETE "$call_id")"
   fail "the warm-transferred translated call was not switched off: $off_answer"
 }
 wait_for_translation_listed "$call_id" off
-if ! timeout 120 docker wait "$caller_container" | grep -q '^0$'; then
+if ! timeout 120 docker wait "$caller_container" | grep >/dev/null '^0$'; then
   docker logs "$caller_container" 2>&1 | tail -n 40 >&2 || true
   warm_translated_cleanup
   fail "the warm-transferred call that was switched to the translator and back did not run to its end"
@@ -15270,12 +15270,12 @@ docker rm --force "$pickup_caller_container" >/dev/null 2>&1 || true
 pickup_legs=""
 for _ in $(seq 30); do
   pickup_legs="$(engine_log | tail -n +"$((engine_lines_before + 1))" | grep -E 'leg="(near|far)"' || true)"
-  if printf '%s\n' "$pickup_legs" | grep -q 'leg="far"'; then
+  if printf '%s\n' "$pickup_legs" | grep >/dev/null 'leg="far"'; then
     break
   fi
   sleep 1
 done
-printf '%s\n' "$pickup_legs" | grep -q 'leg="far"' ||
+printf '%s\n' "$pickup_legs" | grep >/dev/null 'leg="far"' ||
   fail "siphon-rtp reported no two-leg call for the pickup: $pickup_legs"
 # <media port> <counter>: that party's own leg, last reported. The dots of the address are escaped
 # because this is a regular expression, where an unescaped one matches any character.
@@ -15467,7 +15467,7 @@ jq -e --arg flow "$live_flow" --arg extension "$live_extension" \
   fail "the connected call was not ended through the API"
 # The side effect, not the answer: BOTH legs were sent a BYE (each SIPp scenario answers it 200 and exits
 # non-zero without one), and the caller's names why.
-if ! timeout 60 docker wait "$live_caller_container" | grep -q '^0$'; then
+if ! timeout 60 docker wait "$live_caller_container" | grep >/dev/null '^0$'; then
   docker logs "$live_caller_container" 2>&1 | tail -n 40 >&2 || true
   fail "the caller was not sent a BYE naming why, though the API said the call was ended"
 fi
@@ -16767,7 +16767,7 @@ number_request_uri="$(grep -E '^REGISTER ' <<<"$number_received" | tail -n 1 | a
   fail "the retried REGISTER's Request-URI is $number_request_uri, not the registrar domain"
 grep -qF "uri=\"$number_request_uri\"" <<<"$number_authorization" ||
   fail "the retry's Authorization uri is not the REGISTER's Request-URI $number_request_uri: $number_authorization"
-! grep -qiE 'algorithm=' <<<"$number_authorization" || grep -qiE 'algorithm="?MD5"?' <<<"$number_authorization" ||
+! grep -qiE 'algorithm=' <<<"$number_authorization" || grep >/dev/null -iE 'algorithm="?MD5"?' <<<"$number_authorization" ||
   fail "the retry's Authorization names an algorithm other than the challenge's MD5: $number_authorization"
 # The Contact's user is the number too, and not the username: this is what the carrier is told to call.
 grep -qiE '^(Contact|m):.*<?sip:\+15550123@' <<<"$number_received" ||
