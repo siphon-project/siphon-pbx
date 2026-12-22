@@ -967,6 +967,7 @@ impl CallControl for FakeControl {
         _aor: String,
         _presented: Option<PresentedCaller>,
         _survivor: CallerOrigin,
+        _browser_only: bool,
     ) -> VerbFuture<'_> {
         self.other("accept_refer_to_aor")
     }

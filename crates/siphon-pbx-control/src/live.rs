@@ -461,13 +461,14 @@ impl CallControl for LiveCall {
         aor: String,
         presented: Option<PresentedCaller>,
         survivor: CallerOrigin,
+        browser_only: bool,
     ) -> VerbFuture<'_> {
         Box::pin(async move {
             self.call
                 .accept_refer_dialling(
                     Some(&TransferTarget::Aor(aor)),
                     Some(TERMINATE),
-                    Some(transfer_to_phone_profile(survivor)),
+                    Some(transfer_to_phone_profile(survivor, browser_only)),
                     &transfer_dial_to_a_phone(presented.as_ref()),
                 )
                 .await
@@ -2130,11 +2131,20 @@ fn header_object(headers: &[(String, String)]) -> serde_json::Value {
 /// each, and presenting the wrong one leaves the carrier challenging the INVITE however correct the
 /// digest is. siphon-sip resolves a target's identity against the dial's field by field, and injects
 /// the asserted identity after the header policy, so a preset that strips `P-*` cannot drop it.
-/// The media profile a transfer to a phone of the organisation is dialled with: the phone's own, and Meta's
-/// half toward the phone when the party that stays is a WhatsApp caller, so the engine transcodes its Opus
-/// for the new phone and the transfer never asks Meta to renegotiate anything.
-fn transfer_to_phone_profile(survivor: CallerOrigin) -> &'static str {
-    if survivor.is_whatsapp() {
+/// The media profile a transfer to an extension of the organisation is dialled with: the phone's own, and
+/// Meta's half toward the phone when the party that stays is a WhatsApp caller, so the engine transcodes its
+/// Opus for the new phone and the transfer never asks Meta to renegotiate anything.
+///
+/// **An extension registered only from browsers is dialled the browser's media form**
+/// ([`browser_callee_profile`], the one a ring to it takes), because a browser answers only DTLS-SRTP with
+/// ICE and the phone profile offers neither. A transfer has the one target, so there is no mixed fork to
+/// split. The party that stays picks the variant as it does for a ring, so a WhatsApp caller handed to a
+/// browser gets `WHATSAPP_TO_BROWSER_PROFILE`: Meta's Opus over SDES on its half, DTLS-SRTP and ICE on the
+/// browser's, the engine transcoding between them.
+fn transfer_to_phone_profile(survivor: CallerOrigin, browser_only: bool) -> &'static str {
+    if browser_only {
+        browser_callee_profile(survivor)
+    } else if survivor.is_whatsapp() {
         siphon_pbx_core::siphon_sip::WHATSAPP_TO_PHONE_PROFILE
     } else {
         siphon_pbx_core::siphon_sip::PHONE_PROFILE
@@ -5729,8 +5739,14 @@ mod tests {
         assert_eq!(mixed["targets"][1]["profile"], WHATSAPP_TO_BROWSER_PROFILE);
         // A transfer to a phone, and a call out (or a forward) through a carrier, by what the carrier takes.
         assert_eq!(
-            transfer_to_phone_profile(whatsapp),
+            transfer_to_phone_profile(whatsapp, false),
             WHATSAPP_TO_PHONE_PROFILE
+        );
+        // Handed to a browser, the same WhatsApp caller is answered as Meta takes it on its half and the
+        // browser gets its own, as a ring to a browser gives it.
+        assert_eq!(
+            transfer_to_phone_profile(whatsapp, true),
+            WHATSAPP_TO_BROWSER_PROFILE
         );
         assert_eq!(
             outbound_profile(whatsapp, trunks::CarrierMedia::Plain, false),
@@ -5745,13 +5761,61 @@ mod tests {
             for name in [
                 anchor_profile(other),
                 bot_profile(other, BotMedia::EngineTurns),
-                transfer_to_phone_profile(other),
+                transfer_to_phone_profile(other, false),
+                transfer_to_phone_profile(other, true),
                 outbound_profile(other, trunks::CarrierMedia::Plain, false),
                 teams_profile(other),
                 browser_callee_profile(other),
             ] {
                 assert!(!name.starts_with("whatsapp"), "{other:?} named {name}");
             }
+        }
+    }
+
+    /// A transfer to an extension registered only from browsers is dialled what a browser answers
+    /// (DTLS-SRTP and ICE), by who stays on the call, exactly as a ring to that browser is. The positive
+    /// control is the same survivor handed to a phone, which keeps the phone's profile (and a WhatsApp
+    /// survivor its own variant), so the browser form is what `browser_only` decides and nothing else.
+    #[test]
+    fn a_transfer_to_a_browser_only_extension_is_dialled_the_browser_profile_and_a_phone_keeps_its_own()
+     {
+        use siphon_pbx_core::siphon_sip::{
+            BROWSER_TO_BROWSER_PROFILE, PHONE_PROFILE, PHONE_TO_BROWSER_PROFILE,
+            TO_BROWSER_PROFILE, WHATSAPP_TO_BROWSER_PROFILE, WHATSAPP_TO_PHONE_PROFILE,
+        };
+        for (survivor, to_browser, to_phone) in [
+            (CallerOrigin::Elsewhere, TO_BROWSER_PROFILE, PHONE_PROFILE),
+            (
+                CallerOrigin::RegisteredPhone,
+                PHONE_TO_BROWSER_PROFILE,
+                PHONE_PROFILE,
+            ),
+            (
+                CallerOrigin::RegisteredBrowser,
+                BROWSER_TO_BROWSER_PROFILE,
+                PHONE_PROFILE,
+            ),
+            (
+                CallerOrigin::WhatsApp,
+                WHATSAPP_TO_BROWSER_PROFILE,
+                WHATSAPP_TO_PHONE_PROFILE,
+            ),
+        ] {
+            assert_eq!(
+                transfer_to_phone_profile(survivor, true),
+                to_browser,
+                "{survivor:?} handed to a browser"
+            );
+            assert_eq!(
+                transfer_to_phone_profile(survivor, false),
+                to_phone,
+                "{survivor:?} handed to a phone"
+            );
+            assert_eq!(
+                transfer_to_phone_profile(survivor, true),
+                browser_callee_profile(survivor),
+                "a transfer and a ring offer a browser the same media"
+            );
         }
     }
 
@@ -5810,7 +5874,8 @@ mod tests {
         let whatsapp = CallerOrigin::WhatsApp;
         let mut named = vec![
             anchor_profile(whatsapp),
-            transfer_to_phone_profile(whatsapp),
+            transfer_to_phone_profile(whatsapp, false),
+            transfer_to_phone_profile(whatsapp, true),
             teams_profile(whatsapp),
             browser_callee_profile(whatsapp),
         ];

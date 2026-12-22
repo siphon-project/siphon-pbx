@@ -557,6 +557,10 @@ pub trait CallControl: Send + Sync + 'static {
     /// ([`PresentedCaller`]): the party being handed over, at the organisation's own SIP domain, so the
     /// phone shows and keeps a number that means something when it is called back.
     ///
+    /// `browser_only` is whether every contact registered under `aor` is a browser's
+    /// ([`RingTarget::registered_here`]): the new leg is then offered what a browser takes (DTLS-SRTP and
+    /// ICE), exactly as a ring to it is, because a desk phone's plain RTP leaves a browser unable to answer.
+    ///
     /// Refused `not_found` when nobody is registered at `aor` — the extension exists and its phone is
     /// switched off — which reaches this crate as [`VerbError::TargetNotFound`] and is answered to the
     /// phone rather than left to the deadline. Also `not_found` when no REFER is pending any more.
@@ -565,6 +569,7 @@ pub trait CallControl: Send + Sync + 'static {
         aor: String,
         presented: Option<PresentedCaller>,
         survivor: CallerOrigin,
+        browser_only: bool,
     ) -> VerbFuture<'_>;
     /// Carry out the transfer a phone asked for by placing the call out through `leg`, and hand the
     /// call's other party to it.

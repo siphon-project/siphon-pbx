@@ -12,6 +12,10 @@
 #      while the desk phone is offered no ICE and no DTLS and answers PCMA; both ends hear the other's tone.
 #   b  a SIP caller rings an extension whose only registered contact is a browser. The browser is offered a
 #      WebRTC leg and answers it; the caller's leg stays plain RTP (PCMU); the audio runs both ways.
+#   x  a desk phone answers a SIP caller and transfers the call (a blind REFER) to an extension whose only contact is a
+#      browser. The transfer is offered the browser's media form (full ICE, DTLS-SRTP, Opus), the browser answers
+#      and hears the caller, the desk phone is told 200 on the REFER's subscription and released, and the call's
+#      record holds an answered transfer leg at the browser's extension. Wireshark reads the DTLS and ICE.
 #   c  a browser calls a number a flow hands to a voice bot: the bot hears the browser's audio and the
 #      browser hears the bot's.
 #   d  Wireshark decodes the DTLS handshake (with the use_srtp extension) and the STUN connectivity checks
@@ -1355,5 +1359,98 @@ jq -e '.direction == "inbound" and .final_code == 200' <<<"$record" >/dev/null |
 docker rm --force "$browser_b" >/dev/null 2>&1 || true
 api_call DELETE "/trunks/$direct_trunk" >/dev/null
 printf 'b: the SIP caller rang the browser, which answered over WebRTC and heard the caller while the caller stayed on plain RTP\n'
+
+# ── x: a desk phone transfers a call to a browser ───────────────────────────────────────────────────────────
+
+step "x: a desk phone hands a call it answered to an extension whose only contact is a browser, and the browser answers it"
+# The same three parties as telephony.sh's transfer step, with the target a browser: a SIP caller that stays (plain
+# RTP, PCMU), the desk phone that answers and then REFERs, and the browser the transfer rings. Before the fix the
+# transfer was dialled the desk-phone media profile whatever the target was, an SDES-SRTP offer with no ICE and no
+# DTLS, which a browser cannot answer: the transfer failed and the caller stayed with the phone.
+mkdir -p "$work/out/x"
+phone_x="$(in_namespace --detach "$browser_image" python3 -I /e2e/desk_phone.py \
+  --host "$caddy_address" --port 5061 --sni sip.office.test --user 202 --realm sip.office.test \
+  --password "$password_202" --talk-seconds 20 --invite-wait 90 \
+  --refer-to sip:203@sip.office.test --refer-after 2)"
+helpers="$helpers $phone_x"
+wait_logged "$phone_x" '^REGISTERED' "the transferring desk phone did not register over TLS through the proxy"
+browser_x="$(in_namespace --detach "$browser_image" python3 -I /e2e/browser_run.py \
+  --server wss://office.test/sip --realm sip.office.test --map-host "office.test=$caddy_address" \
+  --spki "$spki" --owner "$(id -u):$(id -g)" --keep /out/x --user 203 --password "$password_203" \
+  --action answer --talk-seconds 3 --wait-seconds 60)"
+helpers="$helpers $browser_x"
+wait_logged "$browser_x" '"event": "registered"' "the browser did not register over WSS for extension 203"
+# The transfer's target is browser-only and the transferor is not: the two registrations the fix tells apart.
+api_call GET /extensions/registrations |
+  jq -e '[.[] | select(.number == "203") | .contacts[].source // ""] | any(test("transport=wss?"))' >/dev/null ||
+  fail "extension 203 is not registered over WebSocket: $(api_call GET /extensions/registrations)"
+api_call GET /extensions/registrations |
+  jq -e '[.[] | select(.number == "202") | .contacts[].source // ""] | any(test("transport=tls"))' >/dev/null ||
+  fail "extension 202 is not registered over TLS: $(api_call GET /extensions/registrations)"
+
+direct_trunk="$(api_call POST /trunks '{"name": "Direct-dial carrier", "direction": "inbound", "host": "127.0.0.1",
+  "port": 5090, "transport": "udp", "authentication": "ip", "source_networks": ["127.0.0.1"]}' | jq -r .id)"
+[ -n "$direct_trunk" ] && [ "$direct_trunk" != null ] || fail "the direct-dial carrier trunk was not created"
+sed -e 's/@\[remote_ip\]:\[remote_port\]/@sip.office.test/' -e 's/@\[remote_ip\]/@sip.office.test/' \
+  "$here/invite_transferred_uac.xml" >"$work/scenarios/invite_transferred_domain_uac.xml"
+grep -q 'sip:\[service\]@sip.office.test SIP/2.0' "$work/scenarios/invite_transferred_domain_uac.xml" ||
+  fail "the caller's scenario was not addressed to the organisation's SIP domain"
+x_call_id="e2e-browser-transfer-$run@example.invalid"
+docker run --rm --network "container:$netns" --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_transferred_domain_uac.xml -i 127.0.0.1 -p 5092 -mi 127.0.0.1 -mp 6092 -s 202 \
+  -cid_str "$x_call_id" -m 1 -timeout 90s -timeout_error 127.0.0.1:5060 >"$work/x-sipp.log" 2>&1 ||
+  fail "the party that stays on the call was not moved onto the browser: $(tail -n 30 "$work/x-sipp.log")"
+for _ in $(seq 60); do
+  if grep -q '^RESULT' <(docker logs "$browser_x" 2>&1); then
+    break
+  fi
+  [ -z "$(docker ps --quiet --filter "id=$browser_x")" ] && break
+  sleep 1
+done
+docker logs "$browser_x" >"$work/x.log" 2>&1 || true
+sed -n 's/^RESULT //p' "$work/x.log" >"$work/x.json"
+[ -s "$work/x.json" ] || fail "the browser run x produced no result"
+wait_logged "$phone_x" '^SUMMARY' "the transferring desk phone never reported what it saw" 40
+docker logs "$phone_x" >"$work/x-phone.log" 2>&1 || true
+sed -n 's/^SUMMARY //p' "$work/x-phone.log" >"$work/x-phone.json"
+printf 'browser: %s\n' "$(jq -c '.done.final.stats' "$work/x.json")"
+printf 'desk phone: %s\n' "$(cat "$work/x-phone.json")"
+
+# The transferor's own view of the REFER, which is where the outcome is reported: accepted, then a NOTIFY
+# carrying 200 (the only message in RFC 3515's ladder that says the target answered), then its leg released.
+jq -e '.transfer.refer_status == 202 and (.transfer.progress | last) == "SIP/2.0 200 OK"
+  and .ended_by == "released_after_transfer"' "$work/x-phone.json" >/dev/null ||
+  fail "the desk phone's transfer to the browser did not complete: $(cat "$work/x-phone.json")"
+# What the browser was rung with: a full-ICE DTLS-SRTP leg with Opus first, which is what a browser answers and
+# which the desk-phone profile (RTP/SAVP, SDES, no ICE) is not.
+jq -e '.done.outcome == "measured" or .done.outcome == "ended"' "$work/x.json" >/dev/null ||
+  fail "the browser did not answer the transferred call: $(jq -c '.done' "$work/x.json")"
+jq -e '.done.final.remote.transport == "UDP/TLS/RTP/SAVPF" and (.done.final.remote.iceLite | not)
+  and .done.final.remote.iceUfrag and .done.final.remote.fingerprint and .done.final.remote.rtcpMux' "$work/x.json" >/dev/null ||
+  fail "the transfer did not offer the browser a full-ICE DTLS-SRTP leg: $(jq -c '.done.final.remote' "$work/x.json")"
+jq -e '.done.final.remote.codecs[0] | ascii_downcase | startswith("opus/")' "$work/x.json" >/dev/null ||
+  fail "the transfer did not offer the browser Opus first: $(jq -c '.done.final.remote.codecs' "$work/x.json")"
+# The browser's own view: DTLS up, a pair nominated, and audio both ways in Opus, with sound in what it heard.
+jq -e '.done.final.stats.dtlsState == "connected" and .done.final.stats.pairSucceeded
+  and .done.final.stats.inbound.packets > 50 and .done.final.stats.outbound.packets > 50
+  and .done.final.stats.inbound.energy > 0
+  and (.done.final.stats.inbound.codec | ascii_downcase) == "audio/opus"' "$work/x.json" >/dev/null ||
+  fail "the browser's media after the transfer was not up both ways in Opus: $(jq -c '.done.final.stats' "$work/x.json")"
+# Wireshark, a third reader: the DTLS-SRTP handshake and the ICE checks of the browser's leg, which only a leg
+# offered in the browser's own form carries.
+jq -e '.wire.dtls.client_hello >= 1 and .wire.dtls.server_hello >= 1 and .wire.dtls.use_srtp >= 2
+  and .wire.stun.requests >= 2 and .wire.stun.successes >= 1' "$work/x.json" >/dev/null ||
+  fail "Wireshark did not read the transferred leg's DTLS handshake and ICE checks: $(jq -c '.wire' "$work/x.json")"
+record="$(call_record "$x_call_id")"
+# The record is what separates a transfer that landed from a call that merely rang: the leg the REFER placed is
+# kept as a `transfer` leg answered at the browser's extension, and the transferor's own leg stays a branch.
+jq -e '.direction == "inbound" and .final_code == 200 and .outcome.outcome == "answered" and .outcome.by == "202"
+  and ([.legs[] | select(.extension_number == "202") | [.kind, .outcome]] == [["branch", "answered"]])
+  and ([.legs[] | select(.kind == "transfer") | [.extension_number, .outcome]] == [["203", "answered"]])' \
+  <<<"$record" >/dev/null ||
+  fail "the transferred call was kept as $record"
+docker rm --force "$browser_x" "$phone_x" >/dev/null 2>&1 || true
+api_call DELETE "/trunks/$direct_trunk" >/dev/null
+printf 'x: the desk phone transferred the caller to the browser, which answered over WebRTC with the caller'"'"'s audio\n'
 
 step "the browser run is complete"

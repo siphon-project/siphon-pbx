@@ -3746,9 +3746,32 @@ impl Calling<'_> {
         // own and travels only with the caller's number — a party the call dialled has no display name
         // of ours to show, and lending it the caller's would name the wrong person.
         let presented = PresentedCaller::at(&survivor.0, &survivor.1, &domain);
+        // Whether every phone under that address is a browser, which only the registrar knows and which
+        // decides the media the new leg is offered: a browser answers DTLS-SRTP with ICE and nothing the
+        // desk-phone profile offers. The same answer a ring to the extension reads, so the two agree.
+        let browser_only = match services
+            .resolver
+            .registered_targets(tenant, extension.as_str(), services.clock.now())
+            .await
+        {
+            Ok(targets) => targets.iter().any(
+                |target| matches!(target, RingTarget::Browser(registered) if *registered == aor),
+            ),
+            Err(error) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    extension = extension.as_str(),
+                    aor,
+                    %error,
+                    "whether a transfer's target is registered only from browsers could not be read; \
+                     offering it the desk-phone media"
+                );
+                false
+            }
+        };
         match self
             .control
-            .accept_refer_to_aor(aor.clone(), presented, self.caller_origin)
+            .accept_refer_to_aor(aor.clone(), presented, self.caller_origin, browser_only)
             .await
         {
             Ok(()) => {
@@ -11632,7 +11655,9 @@ pub(crate) mod tests {
         /// and who that phone is shown as calling. Both are carried because both are the feature: the
         /// address-of-record is the only form that reaches a phone registered over TLS behind a proxy,
         /// and the presented caller is the party being handed over rather than the referrer.
-        AcceptReferToAor(String, Option<PresentedCaller>, CallerOrigin),
+        /// The last field is whether the extension is registered only from browsers, which decides the
+        /// media the new leg is offered.
+        AcceptReferToAor(String, Option<PresentedCaller>, CallerOrigin, bool),
         /// A transfer carried out to a number outside the organisation: the leg as the adapter built it
         /// from the organisation's own outbound flow, and where the party that stays came from. The
         /// whole leg is carried because every field of it is a decision the outbound flow made — the
@@ -12481,8 +12506,14 @@ pub(crate) mod tests {
             aor: String,
             presented: Option<PresentedCaller>,
             survivor: CallerOrigin,
+            browser_only: bool,
         ) -> VerbFuture<'_> {
-            self.record(Verb::AcceptReferToAor(aor, presented, survivor));
+            self.record(Verb::AcceptReferToAor(
+                aor,
+                presented,
+                survivor,
+                browser_only,
+            ));
             let result = self.accept_refer.clone();
             Box::pin(async move { result })
         }
@@ -13661,6 +13692,8 @@ pub(crate) mod tests {
         lookup: Lookup,
         sip_domain: Option<String>,
         registered_aor: Option<String>,
+        /// Whether every contact under that address-of-record is a browser's.
+        registered_browser_only: bool,
         /// What ringing an extension reaches on other nodes, after the local AoR above.
         node_targets: Vec<RingTarget>,
         /// What a call carrying a hop header is. `None` refuses it, as a node with no cluster does.
@@ -13766,6 +13799,7 @@ pub(crate) mod tests {
                 lookup,
                 sip_domain: Some("office.test".to_owned()),
                 registered_aor: None,
+                registered_browser_only: false,
                 node_targets: Vec::new(),
                 hop: None,
                 web_call: None,
@@ -14040,6 +14074,14 @@ pub(crate) mod tests {
 
         fn with_registered_aor(mut self, aor: &str) -> Self {
             self.registered_aor = Some(aor.to_owned());
+            self
+        }
+
+        /// The extension is registered at `aor` from a browser alone, so ringing it reaches a
+        /// [`RingTarget::Browser`].
+        fn with_registered_browser_aor(mut self, aor: &str) -> Self {
+            self.registered_aor = Some(aor.to_owned());
+            self.registered_browser_only = true;
             self
         }
     }
@@ -14394,7 +14436,7 @@ pub(crate) mod tests {
                 .registered_aor
                 .iter()
                 .cloned()
-                .map(RingTarget::Aor)
+                .map(|aor| RingTarget::registered_here(aor, self.registered_browser_only))
                 .collect();
             targets.extend(self.node_targets.iter().cloned());
             Box::pin(async move { Ok(targets) })
@@ -19366,6 +19408,7 @@ pub(crate) mod tests {
             _aor: String,
             _presented: Option<PresentedCaller>,
             _survivor: CallerOrigin,
+            _browser_only: bool,
         ) -> VerbFuture<'_> {
             self.did("accept_refer")
         }
@@ -24328,7 +24371,9 @@ pub(crate) mod tests {
             .verbs
             .iter()
             .filter_map(|verb| match verb {
-                Verb::AcceptReferToAor(aor, presented, _) => Some((aor.clone(), presented.clone())),
+                Verb::AcceptReferToAor(aor, presented, _, _) => {
+                    Some((aor.clone(), presented.clone()))
+                }
                 _ => None,
             })
             .collect()
@@ -24509,7 +24554,7 @@ pub(crate) mod tests {
                 .verbs
                 .iter()
                 .filter_map(|verb| match verb {
-                    Verb::AcceptReferToAor(_, _, survivor) => Some(*survivor),
+                    Verb::AcceptReferToAor(_, _, survivor, _) => Some(*survivor),
                     _ => None,
                 })
                 .collect()
@@ -24552,6 +24597,52 @@ pub(crate) mod tests {
         assert_eq!(
             aor, "sip:202@office.test:5061",
             "the registrar's own address-of-record is the only form that reaches a phone on TLS"
+        );
+    }
+
+    /// A transfer to an extension whose every phone is a browser says so to the control plane, so the new
+    /// leg is offered what a browser answers. The positive control is the same transfer to a desk phone,
+    /// which is not said to be one. The adapter's choice of profile, by who stays and whether the target is
+    /// a browser, is `live`'s `a_transfer_to_a_browser_only_extension_is_dialled_the_browser_profile...`.
+    #[tokio::test]
+    async fn a_transfer_to_a_browser_only_extension_says_so_and_one_to_a_phone_does_not() {
+        let flags = |finished: &Finished| -> Vec<(CallerOrigin, bool)> {
+            finished
+                .verbs
+                .iter()
+                .filter_map(|verb| match verb {
+                    Verb::AcceptReferToAor(_, _, survivor, browser_only) => {
+                        Some((*survivor, *browser_only))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let browser = transferred(
+            FakeResolver::new(Lookup::Live(ring_flow()))
+                .placed_by("201")
+                .with_registered_browser_aor("sip:202@office.test"),
+            "sip:202@office.test",
+        )
+        .await;
+        assert_eq!(
+            flags(&browser),
+            vec![(CallerOrigin::RegisteredPhone, true)],
+            "{:?}",
+            browser.verbs
+        );
+        let phone = transferred(
+            FakeResolver::new(Lookup::Live(ring_flow()))
+                .placed_by("201")
+                .with_registered_aor("sip:202@office.test"),
+            "sip:202@office.test",
+        )
+        .await;
+        assert_eq!(
+            flags(&phone),
+            vec![(CallerOrigin::RegisteredPhone, false)],
+            "{:?}",
+            phone.verbs
         );
     }
 

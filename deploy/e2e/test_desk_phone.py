@@ -126,6 +126,78 @@ class Offer(unittest.TestCase):
         self.assertNotIn(offer["inline"], answer, "the answer is keyed with this phone's key, not the offer's")
 
 
+INVITE = "\r\n".join(
+    [
+        "INVITE sip:202@198.51.100.7:5061;transport=tls SIP/2.0",
+        "Via: SIP/2.0/TLS 192.0.2.10:5061;branch=z9hG4bKabc",
+        "Record-Route: <sip:192.0.2.10:5061;transport=tls;lr>",
+        "Record-Route: <sip:192.0.2.11:5061;transport=tls;lr>",
+        'From: "Test Caller" <sip:+15550142@office.test>;tag=caller1',
+        "To: <sip:202@office.test>",
+        "Call-ID: call-1@example.invalid",
+        "CSeq: 1 INVITE",
+        "Contact: <sip:+15550142@192.0.2.10:5061;transport=tls>",
+        "Content-Length: 0",
+        "",
+        "",
+    ]
+)
+
+
+class Transfer(unittest.TestCase):
+    """The REFER this phone sends and the NOTIFY it reads, against what RFC 3515 and RFC 3261 section 12.2.1.1
+    fix, written out by hand rather than built by the code under test."""
+
+    def request(self):
+        return desk_phone.refer_request(
+            INVITE,
+            "<sip:202@198.51.100.7:5061;transport=tls>",
+            "phonetag",
+            "sip:203@office.test",
+            "z9hG4bKnew",
+            "198.51.100.7:5061",
+        )
+
+    def test_the_refer_goes_down_the_dialog_the_phone_answered_with_the_roles_swapped(self):
+        lines = self.request().split("\r\n")
+        self.assertEqual(lines[0], "REFER sip:+15550142@192.0.2.10:5061;transport=tls SIP/2.0")
+        self.assertIn("Via: SIP/2.0/TLS 198.51.100.7:5061;branch=z9hG4bKnew", lines)
+        self.assertIn("From: <sip:202@office.test>;tag=phonetag", lines)
+        self.assertIn('To: "Test Caller" <sip:+15550142@office.test>;tag=caller1', lines)
+        self.assertIn("Call-ID: call-1@example.invalid", lines)
+        self.assertIn("CSeq: 1 REFER", lines)
+
+    def test_the_refer_names_the_target_and_the_referrer_and_follows_the_route_set_in_the_order_received(self):
+        lines = self.request().split("\r\n")
+        self.assertIn("Refer-To: <sip:203@office.test>", lines)
+        self.assertIn("Referred-By: <sip:202@office.test>", lines)
+        routes = [line for line in lines if line.startswith("Route:")]
+        self.assertEqual(
+            routes,
+            ["Route: <sip:192.0.2.10:5061;transport=tls;lr>", "Route: <sip:192.0.2.11:5061;transport=tls;lr>"],
+        )
+        self.assertTrue(self.request().endswith("Content-Length: 0\r\n\r\n"))
+
+    def test_a_dialog_with_no_record_route_gets_no_route(self):
+        # The control for the route test: nothing in the INVITE, nothing invented.
+        bare = INVITE.replace("Record-Route: <sip:192.0.2.10:5061;transport=tls;lr>\r\n", "").replace(
+            "Record-Route: <sip:192.0.2.11:5061;transport=tls;lr>\r\n", ""
+        )
+        request = desk_phone.refer_request(bare, "<sip:202@198.51.100.7:5061>", "t", "sip:203@x", "b", "h:1")
+        self.assertNotIn("Route:", request)
+
+    def test_it_reads_the_status_a_notify_reports_from_its_sipfrag(self):
+        notify = "NOTIFY sip:x SIP/2.0\r\nContent-Type: message/sipfrag\r\n\r\nSIP/2.0 200 OK\r\n"
+        self.assertEqual(desk_phone.sipfrag_status(notify), "SIP/2.0 200 OK")
+        trying = "NOTIFY sip:x SIP/2.0\r\n\r\nSIP/2.0 100 Trying\r\n"
+        self.assertEqual(desk_phone.sipfrag_status(trying), "SIP/2.0 100 Trying")
+
+    def test_a_notify_with_no_sipfrag_reports_no_status(self):
+        self.assertIsNone(desk_phone.sipfrag_status("NOTIFY sip:x SIP/2.0\r\nContent-Length: 0\r\n\r\n"))
+        self.assertIsNone(desk_phone.sipfrag_status("NOTIFY sip:x SIP/2.0\r\n\r\nnot a status line\r\n"))
+        self.assertIsNone(desk_phone.sipfrag_status("NOTIFY sip:x SIP/2.0\r\n"))
+
+
 class MediaAgainstTheEngine(unittest.TestCase):
     """The phone's media thread talking to a socket standing in for the engine, with the keys the way round
     SDES gives them: the engine sent its key in the offer, the phone sent its own in the answer."""

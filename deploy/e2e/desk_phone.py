@@ -22,7 +22,12 @@ It prints one marker per line and a final `SUMMARY <json>`:
 
 Usage:
   desk_phone.py --host H --port P --sni NAME --user 202 --realm sip.example.test --password SECRET \
-                [--contact-host 127.0.0.1] [--talk-seconds 8] [--invite-wait 60]
+                [--contact-host 127.0.0.1] [--talk-seconds 8] [--invite-wait 60] \
+                [--refer-to sip:203@sip.example.test --refer-after 2]
+
+With --refer-to the phone hands the call on (a blind REFER, RFC 3515) once it has talked for --refer-after
+seconds, prints REFER_SENT and REFER_ANSWERED <status>, answers the NOTIFYs, and ends when the PBX releases
+its leg; the SUMMARY then carries `transfer.refer_status` and `transfer.progress` (each NOTIFY's status line).
 """
 
 import argparse
@@ -45,11 +50,13 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import srtp  # noqa: E402
 from tls_phone import (  # noqa: E402
     Connection,
+    all_headers,
     digest_authorization,
     header,
     parse_challenge,
     request_method,
     status_code,
+    uri_of,
 )
 
 PCMU = 0
@@ -271,6 +278,46 @@ def plain_reply(request, status):
     )
 
 
+def refer_request(invite, contact, to_tag, refer_to, branch, local):
+    """The blind transfer this phone asks for once it has answered `invite`: an in-dialog REFER (RFC 3515).
+
+    The request goes down the dialog this phone is the answering side of (RFC 3261 section 12.2.1.1): to the
+    INVITE's Contact (the remote target), from the INVITE's `To` under the tag this phone answered with, to the
+    INVITE's `From` under the tag it already carries. The route set is the INVITE's Record-Route in the order it
+    arrived, which is what a UAS does (a UAC reverses it). `local` is `host:port` of this phone's connection.
+    """
+    target = uri_of(header(invite, "Contact"))
+    caller = header(invite, "From")
+    own = header(invite, "To")
+    lines = ["REFER %s SIP/2.0" % target, "Via: SIP/2.0/TLS %s;branch=%s" % (local, branch)]
+    lines += ["Route: %s" % route for route in all_headers(invite, "Record-Route")]
+    lines += [
+        "Max-Forwards: 70",
+        "From: %s;tag=%s" % (own, to_tag),
+        "To: %s" % caller,
+        "Call-ID: %s" % header(invite, "Call-ID"),
+        "CSeq: 1 REFER",
+        "Contact: %s" % contact,
+        "Refer-To: <%s>" % refer_to,
+        "Referred-By: %s" % own,
+        "User-Agent: siphon-pbx-e2e-desk-phone",
+        "Content-Length: 0",
+        "",
+        "",
+    ]
+    return "\r\n".join(lines)
+
+
+def sipfrag_status(notify):
+    """The status line a transfer's NOTIFY reports (RFC 3515 section 2.4.5): the first line of its
+    `message/sipfrag` body, or `None` for a NOTIFY that carries none."""
+    if "\r\n\r\n" not in notify:
+        return None
+    body = notify.split("\r\n\r\n", 1)[1].strip()
+    first = body.split("\r\n", 1)[0].strip() if body else ""
+    return first if re.match(r"SIP/2\.0\s+\d{3}", first) else None
+
+
 def register(connection, arguments):
     aor = "sip:%s@%s" % (arguments.user, arguments.realm)
     registrar = "sip:%s" % arguments.realm
@@ -352,21 +399,54 @@ def serve_one_call(connection, arguments, contact):
     media.start(offer, payload_type)
     call_ended = time.monotonic() + arguments.talk_seconds
     ended_by = "talk_seconds"
+    # With --refer-to this phone hands the call on once it has talked for --refer-after seconds, and then
+    # stays until the PBX releases its leg, which is what says the transfer went through.
+    refer_at = time.monotonic() + arguments.refer_after if arguments.refer_to else None
+    transfer = {"refer_status": None, "progress": []}
     try:
         while time.monotonic() < call_ended:
-            connection.sock.settimeout(max(0.1, call_ended - time.monotonic()))
+            if refer_at is not None and time.monotonic() >= refer_at:
+                connection.send(
+                    refer_request(
+                        message,
+                        contact,
+                        to_tag,
+                        arguments.refer_to,
+                        "z9hG4bK-%s" % secrets.token_hex(8),
+                        "%s:%d" % (arguments.contact_host, arguments.contact_port),
+                    )
+                )
+                print("REFER_SENT %s" % arguments.refer_to, flush=True)
+                refer_at = None
+            wait = call_ended - time.monotonic()
+            if refer_at is not None:
+                wait = min(wait, max(0.0, refer_at - time.monotonic()))
+            connection.sock.settimeout(max(0.05, wait))
             try:
                 follow = connection.read_message()
             except socket.timeout:
+                if refer_at is not None:
+                    continue
                 break
-            if request_method(follow) == "BYE":
+            method = request_method(follow)
+            if method == "BYE":
                 connection.send(plain_reply(follow, "SIP/2.0 200 OK"))
-                ended_by = "caller_hung_up"
+                ended_by = "released_after_transfer" if transfer["progress"] else "caller_hung_up"
                 break
+            if method == "NOTIFY":
+                connection.send(plain_reply(follow, "SIP/2.0 200 OK"))
+                transfer["progress"].append(sipfrag_status(follow))
+            elif method == "OPTIONS":
+                connection.send(plain_reply(follow, "SIP/2.0 200 OK"))
+            elif (header(follow, "CSeq") or "").endswith("REFER") and status_code(follow) is not None:
+                transfer["refer_status"] = status_code(follow)
+                print("REFER_ANSWERED %d" % transfer["refer_status"], flush=True)
     finally:
         media.finish()
     print("ENDED %s" % ended_by, flush=True)
     summary = media.summary()
+    if arguments.refer_to:
+        summary["transfer"] = transfer
     summary["offered_transport"] = offer["transport"]
     summary["offered_webrtc"] = offer["webrtc"]
     summary["offered_payload_types"] = offer["payload_types"]
@@ -388,7 +468,13 @@ def main():
     parser.add_argument("--contact-port", type=int, default=5061)
     parser.add_argument("--talk-seconds", type=float, default=8.0)
     parser.add_argument("--invite-wait", type=float, default=60.0)
+    # Hand the call on: the URI the REFER names, and how long after answering. --talk-seconds then bounds the
+    # whole call, so it has to leave room for the transfer to finish.
+    parser.add_argument("--refer-to", default="")
+    parser.add_argument("--refer-after", type=float, default=2.0)
     arguments = parser.parse_args()
+    if arguments.refer_to and arguments.refer_after + 5.0 > arguments.talk_seconds:
+        parser.error("--talk-seconds must leave 5 seconds after --refer-after for the transfer to finish")
 
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.check_hostname = False

@@ -98,6 +98,13 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A transfer to an extension registered only from a browser is offered the browser's media.** The new leg was
+  always dialled with the desk-phone profile (SDES-SRTP, no ICE, no DTLS), which a browser cannot answer, so the
+  transfer failed and the caller stayed where they were. It now takes the form a ring to that browser takes (full
+  ICE, DTLS-SRTP, Opus), chosen by who stays on the call: a WhatsApp caller handed to a browser keeps Meta's Opus
+  over SDES on its own half. A transfer to a phone is unchanged. The browser e2e now transfers a call to a browser.
+  Part of #615. A transfer to an extension registered only on another node still rings this node's registrar and
+  reaches nobody; that is not fixed here.
 - **A caller joining a queue in the instant its task retires is no longer left on hold music with no engine.** The
   send into the task's mailbox succeeded because the task had not dropped it yet, and the message was dropped unread.
   A join now waits for the task to say it has the caller; a task that stops (idle retire or lost lease) closes its
