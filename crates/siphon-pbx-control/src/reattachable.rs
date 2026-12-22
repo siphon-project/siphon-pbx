@@ -8,9 +8,9 @@
 use std::sync::{Arc, PoisonError, RwLock};
 
 use crate::control::{
-    BotLeg, CallControl, CallerOrigin, ImsLeg, OutboundLeg, PresentedCaller, RecordingFuture,
-    RecordingKind, RingTarget, SourcePlacement, TeamsCaller, TeamsLeg, TeeShape, VerbFuture,
-    WhenAnswered,
+    BotLeg, CallControl, CallerOrigin, ImsLeg, NodeLeg, OutboundLeg, PresentedCaller,
+    RecordingFuture, RecordingKind, RingTarget, SourcePlacement, TeamsCaller, TeamsLeg, TeeShape,
+    VerbFuture, WhenAnswered,
 };
 
 /// A [`CallControl`] whose handle on the call can be replaced.
@@ -203,6 +203,15 @@ impl CallControl for Reattachable {
                 .await
         })
     }
+    fn accept_refer_to_node(
+        &self,
+        leg: NodeLeg,
+        presented: Option<PresentedCaller>,
+        survivor: CallerOrigin,
+    ) -> VerbFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move { handle.accept_refer_to_node(leg, presented, survivor).await })
+    }
     fn accept_refer_out(&self, leg: OutboundLeg, survivor: CallerOrigin) -> VerbFuture<'_> {
         let handle = self.handle();
         Box::pin(async move { handle.accept_refer_out(leg, survivor).await })
@@ -323,6 +332,7 @@ mod tests {
             attach_bot(caller: CallerOrigin, bot: BotLeg, ws_uri: String) -> VerbFuture<'_>;
             reject_refer(code: u16, reason: &'static str) -> VerbFuture<'_>;
             refer(to: String) -> VerbFuture<'_>;
+            accept_refer_to_node(leg: NodeLeg, presented: Option<PresentedCaller>, survivor: CallerOrigin) -> VerbFuture<'_>;
             accept_refer_out(leg: OutboundLeg, survivor: CallerOrigin) -> VerbFuture<'_>;
             accept_refer_to_teams(leg: TeamsLeg, survivor: CallerOrigin) -> VerbFuture<'_>;
             detach_bot() -> VerbFuture<'_>;

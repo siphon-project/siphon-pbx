@@ -222,7 +222,7 @@ for scenario in register_uac.xml invite_out_nat_uac.xml phone_answers_uas.xml \
   invite_final_uac.xml stub_bot.py invite_voice_bot_uac.xml invite_contact_answered_uac.xml \
   stub_translator.py stub_transcriber.py invite_queue_waits_uac.xml queue_agent_counter.py \
   invite_transferred_uac.xml invite_transferred_challenged_uac.xml invite_transferred_unchallenged_uac.xml carrier_strict_media_uas.xml \
-  invite_transferred_refused_uac.xml carrier_consult_hung_up_uas.xml; do
+  invite_transferred_refused_uac.xml carrier_consult_hung_up_uas.xml phone_transfers_uas.xml; do
   cp "$here/$scenario" "$work/scenarios/$scenario"
 done
 sipp_image="ctaloi/sipp:latest@sha256:c459f2340443ddcc159227efc798217dbdaad0dbe88b76b78b1a876aa271986a"
@@ -1459,6 +1459,136 @@ second_pbx_log() { second logs --no-color siphon-pbx | sed "s/$(printf '\033')\[
   fail "the hop with a bad MAC was not refused for its signature"
 
 step "both nodes ring each other's phones, and refuse forged hops: passed"
+
+# ── B4: a blind transfer to an extension registered on the other node ───────────────────────────────────
+
+step "B4: a call answered by 201 on the first node is blind-transferred to 202 on the second, and to 204 on the first as the control"
+# siphon-sip resolves an `{aor}` transfer target against its own node's registrar, so before the hop 202 here
+# was refused 480. The transfer now goes to the second node's siphon-sip with the signed hop, which rings 202
+# from its own registrar. 204 is registered on the first node: the same transfer there is the control, and
+# takes no hop.
+api_call POST /trunks/numbers '{"from": "+15550113"}' >/dev/null || fail "+15550113 was not added to the organisation's numbers"
+api_call POST /extensions '{"number": "204", "name": "Casey Reed", "voicemail": false}' >/dev/null ||
+  fail "extension 204 was not created"
+password_204="$(api_call POST /extensions/204/credential | jq -r .password)"
+[ -n "$password_204" ] && [ "$password_204" != null ] || fail "extension 204 has no SIP password"
+register "$first_address" 204 "$password_204" 5072
+b4_held=""
+for _ in $(seq 40); do
+  b4_held="$(api_call GET /extensions/registrations |
+    jq -r '[.[] | select(.number == "204") | .contacts[0].node] | join(",")')"
+  [ "$b4_held" = "$first_node" ] && break
+  sleep 0.5
+done
+[ "$b4_held" = "$first_node" ] || fail "204 is not held by the first node it registered on (got: $b4_held)"
+flow="$(api_call POST /flows '{"name": "Transfer line"}' | jq -r .id)"
+api_call PUT "/flows/$flow/draft" "$(jq -cn '{revision: 1, flow: {
+  name: "Transfer line",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550113"]}},
+    {id: "desk", position: {x: 200, y: 0}, block: {type: "ring_extension", extension: "201", timeout_secs: 30}},
+    {id: "bye", position: {x: 400, y: 0}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "desk"},
+    {from: "desk", port: "no_answer", to: "bye"},
+    {from: "desk", port: "busy", to: "bye"},
+    {from: "desk", port: "unavailable", to: "bye"}
+  ]}}')" | jq -e '.validation.issues == []' >/dev/null || fail "the transfer line flow does not validate"
+api_call POST "/flows/$flow/publish" '{"revision": 2}' | jq -e '.result == "published"' >/dev/null ||
+  fail "the transfer line flow was not published"
+first_pbx_log() { first logs --no-color siphon-pbx | sed "s/$(printf '\033')\[[0-9;]*m//g"; }
+# b4_transfer <target extension> <target node's stack function> <target address> <target sip port> <media port>:
+# the caller (a carrier-style party, which stays) calls the flow, 201 answers and REFERs to the target, the target
+# answers; the terminating NOTIFY carries 200, the caller is re-anchored onto the target and its audio crosses.
+b4_transfer() {
+  local target="$1" target_stack="$2" target_address="$3" target_port="$4" target_media="$5"
+  local placed_before declined_before call_id transferor phone engine_before target_before
+  sed -e "s#REFER_TARGET#sip:$target@office.test#" -e 's#EXPECTED_SIPFRAG#SIP/2\\.0 200#' \
+    "$here/phone_transfers_uas.xml" >"$work/scenarios/phone_transfers_to_$target.xml"
+  placed_before="$(first_pbx_log | grep -c 'a phone asked to transfer this call and the transfer was placed' || true)"
+  declined_before="$(first_pbx_log | grep -c 'a phone asked to transfer this call and it was declined' || true)"
+  engine_before="$(engine_log first | wc -l)"
+  target_before="$(engine_log "$target_stack" | wc -l)"
+  transferor="$(sipp_detached -sf "/scenarios/phone_transfers_to_$target.xml" \
+    -i "$first_address" -p 5071 -mi "$first_address" -mp 6071 -m 1 -timeout 120s)"
+  phone="$(sipp_detached -sf /scenarios/phone_answers_uas.xml \
+    -i "$target_address" -p "$target_port" -mi "$target_address" -mp "$target_media" -m 1 -timeout 120s)"
+  call_id="cluster-b4-$target-$(date +%s%N)@example.invalid"
+  sipp -sf /scenarios/invite_transferred_uac.xml -i "$first_address" -p 5086 -mi "$first_address" -mp 6086 \
+    -s +15550113 -cid_str "$call_id" -m 1 -timeout 90s -timeout_error "$first_address:5060" \
+    >"$work/sipp-b4-$target.log" 2>&1 || {
+    tail -n 40 "$work/sipp-b4-$target.log" >&2
+    docker logs "$transferor" 2>&1 | tail -n 40 >&2
+    docker logs "$phone" 2>&1 | tail -n 40 >&2
+    fail "the party that stays on a call transferred to $target was not moved onto it"
+  }
+  # The transferor's own verdict carries the 202, the terminating sipfrag 200 (the only message that says the
+  # transfer succeeded) and its own release; the target's is that it was rung and answered.
+  phone_passed "$transferor" "201 transferred the call it answered to $target"
+  phone_passed "$phone" "$target answers the transferred call"
+  [ "$(first_pbx_log | grep -c 'a phone asked to transfer this call and the transfer was placed' || true)" \
+    -eq "$((placed_before + 1))" ] ||
+    fail "the first node did not record placing the transfer to $target"
+  [ "$(first_pbx_log | grep -c 'a phone asked to transfer this call and it was declined' || true)" \
+    -eq "$declined_before" ] || fail "the transfer to $target was also logged as declined"
+  # The audio: the caller's own leg on the first engine, and the target's leg on the engine that holds it.
+  local first_legs="" target_legs="" caller_in="" phone_out=""
+  for _ in $(seq 30); do
+    first_legs="$(engine_log first | tail -n +"$((engine_before + 1))")"
+    target_legs="$(engine_log "$target_stack" | tail -n +"$((target_before + 1))")"
+    caller_in="$(leg_counter "$first_legs" 'leg="near" tag="[0-9]+SIPpTag' packets_in)"
+    phone_out="$(leg_counter "$target_legs" "remote=$(escaped "$target_address"):$target_media" packets_out)"
+    [ "${caller_in:-0}" -gt 0 ] && [ "${phone_out:-0}" -gt 0 ] && break
+    sleep 1
+  done
+  printf '   (to %s: caller in %s on the first engine, the engine toward the target %s)\n' \
+    "$target" "${caller_in:-?}" "${phone_out:-?}"
+  [ "${caller_in:-0}" -gt 0 ] || fail "no audio from the party that stays reached the first node's engine: $first_legs"
+  [ "${phone_out:-0}" -gt 0 ] || fail "no audio reached $target through its node's engine: $target_legs"
+  B4_CALL_ID="$call_id"
+  B4_FIRST_LEGS="$first_legs"
+  B4_TARGET_LEGS="$target_legs"
+}
+# The record names the transfer's leg at the target, answered and with a Call-ID of its own: the CDR's evidence
+# that the transfer was placed and took the call.
+b4_record_holds_the_transfer_to() {
+  local record=""
+  for _ in $(seq 45); do
+    record="$(api_call GET "/calls?call_id=$(uri_encoded "$B4_CALL_ID")" | jq -c '.[0] // empty')"
+    [ -n "$record" ] && jq -e --arg to "$1" '[.legs[] | select(.kind == "transfer")
+      | [.extension_number, .outcome, (.sip_call_id | length > 0)]] == [[$to, "answered", true]]' \
+      <<<"$record" >/dev/null && return 0
+    sleep 1
+  done
+  fail "the record of the transfer to $1 does not hold its answered transfer leg: $record"
+}
+
+b4_hops_start="$(metric second "$second_address" 'siphon_pbx_calls_ended_total{outcome="cluster_hop"}')"
+b4_transfer 202 second "$second_address" 5081 6081
+b4_record_holds_the_transfer_to 202
+# The audio crossed both engines: the first engine sent toward the second node and the second received it.
+across_out="$(leg_counter "$B4_FIRST_LEGS" "leg=\"far\".*remote=$(escaped "$second_prefix")\." packets_out)"
+across_in="$(leg_counter "$B4_TARGET_LEGS" "leg=\"near\".*remote=$(escaped "$first_prefix")\." packets_in)"
+[ "${across_out:-0}" -gt 0 ] || fail "the first node's engine sent nothing toward the second node: $B4_FIRST_LEGS"
+[ "${across_in:-0}" -gt 0 ] || fail "the second node's engine received nothing from the first: $B4_TARGET_LEGS"
+for _ in $(seq 20); do
+  b4_hops="$(($(metric second "$second_address" 'siphon_pbx_calls_ended_total{outcome="cluster_hop"}') - b4_hops_start))"
+  [ "$b4_hops" -ge 1 ] && break
+  sleep 1
+done
+[ "${b4_hops:-0}" -ge 1 ] || fail "the second node served no hop for the transfer to 202"
+
+# The control: the same transfer to an extension registered on the first node takes no hop, which is what makes
+# the hop above the thing 202 needed rather than something every transfer does.
+b4_hops_to_202="$(metric second "$second_address" 'siphon_pbx_calls_ended_total{outcome="cluster_hop"}')"
+b4_transfer 204 first "$first_address" 5072 6072
+b4_record_holds_the_transfer_to 204
+sleep 2
+[ "$(metric second "$second_address" 'siphon_pbx_calls_ended_total{outcome="cluster_hop"}')" = "$b4_hops_to_202" ] ||
+  fail "a transfer to 204, registered on the first node, was served as a hop by the second"
+
+step "a blind transfer to an extension registered on the other node goes through that node, and to one here does not: passed"
 
 # ── Q1: one queue, callers on both nodes, one agent ──────────────────────────────────────────────────────
 

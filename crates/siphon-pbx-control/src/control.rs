@@ -571,6 +571,23 @@ pub trait CallControl: Send + Sync + 'static {
         survivor: CallerOrigin,
         browser_only: bool,
     ) -> VerbFuture<'_>;
+    /// Carry out the transfer a phone asked for to an extension whose phones are registered **only on
+    /// another node**: the new leg goes to that node's siphon-sip as a `{uri}` target with the signed hop
+    /// header, exactly as a ring reaches it ([`NodeLeg`]), and the receiving node rings its own binding with
+    /// the profile that binding needs (a browser's or a phone's).
+    ///
+    /// **Why [`Self::accept_refer_to_aor`] cannot serve it.** An `{aor}` target is resolved against the
+    /// registrar of the node siphon-sip runs on, and every node's registrar is its own, so an address that
+    /// is registered elsewhere resolves to nothing there and the transfer is refused `not_found`.
+    ///
+    /// `presented` and `survivor` are what they are for [`Self::accept_refer_to_aor`]; the media profile is
+    /// the hop leg's, picked by `survivor` as a ring's is.
+    fn accept_refer_to_node(
+        &self,
+        leg: NodeLeg,
+        presented: Option<PresentedCaller>,
+        survivor: CallerOrigin,
+    ) -> VerbFuture<'_>;
     /// Carry out the transfer a phone asked for by placing the call out through `leg`, and hand the
     /// call's other party to it.
     ///

@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 
 use crate::actor::CallInput;
 use crate::control::{
-    BotLeg, CallControl, CallerOrigin, ImsLeg, OutboundLeg, PresentedCaller, RecordedSide,
+    BotLeg, CallControl, CallerOrigin, ImsLeg, NodeLeg, OutboundLeg, PresentedCaller, RecordedSide,
     RecordingFuture, RecordingKind, RingTarget, SourcePlacement, TeamsCaller, TeamsHop, TeamsLeg,
     TeeShape, VerbError, VerbFuture, WhenAnswered,
 };
@@ -476,6 +476,25 @@ impl CallControl for LiveCall {
         })
     }
 
+    fn accept_refer_to_node(
+        &self,
+        leg: NodeLeg,
+        presented: Option<PresentedCaller>,
+        survivor: CallerOrigin,
+    ) -> VerbFuture<'_> {
+        Box::pin(async move {
+            self.call
+                .accept_refer_dialling(
+                    Some(&TransferTarget::Uri(leg.uri.clone())),
+                    Some(TERMINATE),
+                    Some(node_profile(survivor, false)),
+                    &transfer_dial_to_a_node(&leg, presented.as_ref()),
+                )
+                .await
+                .map_err(verb_error)
+        })
+    }
+
     fn accept_refer_out(&self, leg: OutboundLeg, survivor: CallerOrigin) -> VerbFuture<'_> {
         Box::pin(async move {
             refuse_a_breakout(survivor, std::slice::from_ref(&leg))?;
@@ -629,6 +648,24 @@ fn transfer_dial_to_a_phone(presented: Option<&PresentedCaller>) -> TransferDial
             ..TransferDial::default()
         },
         None => TransferDial::default(),
+    }
+}
+
+/// How a transfer's new leg reaches an extension registered on another node: that node's siphon-sip as the
+/// `next_hop`, the signed hop header the other node's controller serves it by, and this node's cluster
+/// address as the Contact host, which is what [`node_target`] sends for a ring. The phone is shown the party
+/// handed over, as it is for a phone on this node ([`transfer_dial_to_a_phone`]).
+fn transfer_dial_to_a_node(leg: &NodeLeg, presented: Option<&PresentedCaller>) -> TransferDial {
+    TransferDial {
+        next_hop: Some(leg.next_hop.clone()),
+        from: presented.map(|caller| caller.uri.clone()),
+        from_display: presented.map(|caller| caller.display.clone()),
+        headers: vec![(
+            siphon_pbx_core::cluster_hop::HEADER.to_owned(),
+            leg.hop.clone(),
+        )],
+        contact_host: Some(leg.contact_host.clone()),
+        ..TransferDial::default()
     }
 }
 
@@ -5817,6 +5854,56 @@ mod tests {
                 "a transfer and a ring offer a browser the same media"
             );
         }
+    }
+
+    /// A transfer to a phone on another node is dialled as a ring reaches it: the same hop header, next hop
+    /// and Contact host a [`node_target`] carries, and the party handed over as the identity shown. The
+    /// positive control is a transfer to a phone on this node, which carries none of them, since siphon-sip
+    /// refuses a `next_hop` beside an `{aor}` target.
+    #[test]
+    fn a_transfer_to_a_phone_on_another_node_carries_the_hop_the_ring_carries_and_a_local_one_none()
+    {
+        let leg = NodeLeg::new(
+            "sip:202@office.test:5061",
+            "node-b",
+            "198.51.100.2".parse().expect("address"),
+            "198.51.100.1".parse().expect("address"),
+            "v1;signed".to_owned(),
+        );
+        let shown = PresentedCaller::at("+15550100", "Alice", "office.test");
+        let dial = transfer_dial_to_a_node(&leg, shown.as_ref());
+        let ring = node_target(
+            &leg,
+            &[],
+            shown.as_ref(),
+            WhenAnswered::ConnectTheWaitingCaller,
+            CallerOrigin::RegisteredPhone,
+            false,
+        );
+        assert_eq!(dial.next_hop.as_deref(), ring["next_hop"].as_str());
+        assert_eq!(dial.contact_host.as_deref(), ring["contact_host"].as_str());
+        assert_eq!(dial.from.as_deref(), ring["from"].as_str());
+        assert_eq!(dial.from_display.as_deref(), ring["from_display"].as_str());
+        assert_eq!(
+            dial.headers,
+            vec![(
+                siphon_pbx_core::cluster_hop::HEADER.to_owned(),
+                "v1;signed".to_owned()
+            )]
+        );
+        assert_eq!(
+            ring["headers"][siphon_pbx_core::cluster_hop::HEADER],
+            "v1;signed"
+        );
+        assert_eq!(
+            ring["uri"], leg.uri,
+            "the transfer dials the ring's Request-URI"
+        );
+        // The positive control: a phone on this node takes neither a next hop nor a hop header.
+        let local = transfer_dial_to_a_phone(shown.as_ref());
+        assert!(
+            local.next_hop.is_none() && local.headers.is_empty() && local.contact_host.is_none()
+        );
     }
 
     #[test]

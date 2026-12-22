@@ -14,7 +14,7 @@ use siphon_pbx_flow::numbers::{NumberForm, NumberPlan};
 use super::*;
 use crate::clock::Clock;
 use crate::control::{
-    ImsLeg, PresentedCaller, RecordingFuture, RingTarget, TeamsLeg, TeeShape, VerbFuture,
+    ImsLeg, NodeLeg, PresentedCaller, RecordingFuture, RingTarget, TeamsLeg, TeeShape, VerbFuture,
 };
 use crate::history::CallHistory;
 use crate::resolve::FlowResolver;
@@ -970,6 +970,14 @@ impl CallControl for FakeControl {
         _browser_only: bool,
     ) -> VerbFuture<'_> {
         self.other("accept_refer_to_aor")
+    }
+    fn accept_refer_to_node(
+        &self,
+        _leg: NodeLeg,
+        _presented: Option<PresentedCaller>,
+        _survivor: CallerOrigin,
+    ) -> VerbFuture<'_> {
+        self.other("accept_refer_to_node")
     }
     fn accept_refer_out(&self, _leg: OutboundLeg, _survivor: CallerOrigin) -> VerbFuture<'_> {
         self.other("accept_refer_out")

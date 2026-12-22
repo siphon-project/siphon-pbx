@@ -32,8 +32,8 @@ use siphon_pbx_flow::model::{CallerId, Flow};
 
 use crate::announcements::AnnouncementSource;
 use crate::control::{
-    BotLeg, CallControl, CallerOrigin, OutboundLeg, PresentedCaller, RecordingKind, RingTarget,
-    SourcePlacement, TeamsLeg, TeeShape, VerbError, WhenAnswered,
+    BotLeg, CallControl, CallerOrigin, NodeLeg, OutboundLeg, PresentedCaller, RecordingKind,
+    RingTarget, SourcePlacement, TeamsLeg, TeeShape, VerbError, WhenAnswered,
 };
 use crate::diversion;
 use crate::history::CallHistory;
@@ -3720,6 +3720,49 @@ impl Calling<'_> {
             );
             return unplaced();
         };
+        // Who the rung phone is shown as calling: the party being handed over, named at the
+        // organisation's own domain for the reason a ring names one. The display name is the caller's
+        // own and travels only with the caller's number — a party the call dialled has no display name
+        // of ours to show, and lending it the caller's would name the wrong person.
+        let presented = PresentedCaller::at(&survivor.0, &survivor.1, &domain);
+        // Where the extension is registered, which only the registrar knows: the same answer a ring to the
+        // extension reads, so the two agree about where it is and what media its phones take.
+        let targets = match services
+            .resolver
+            .registered_targets(tenant, extension.as_str(), services.clock.now())
+            .await
+        {
+            Ok(targets) => targets,
+            Err(error) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    extension = extension.as_str(),
+                    %error,
+                    "where a transfer's target is registered could not be read; offering the address \
+                     this node's registrar keys it by, with the desk-phone media"
+                );
+                Vec::new()
+            }
+        };
+        // **An extension registered only on another node is reached through that node.** An `{aor}` target
+        // is resolved against the registrar of the node siphon-sip runs on, which is its own, so the
+        // address of a phone registered elsewhere resolves to nothing and the transfer would be refused
+        // `not_found` for a phone that is on. It goes the way a ring goes: a `{uri}` target at that node's
+        // siphon-sip with the signed hop, and that node rings its own binding with the profile it needs. A
+        // phone registered here as well is reached here, as a ring would reach it first.
+        let registered_here = targets
+            .iter()
+            .any(|target| matches!(target, RingTarget::Aor(_) | RingTarget::Browser(_)));
+        if !registered_here
+            && let Some(leg) = targets.iter().find_map(|target| match target {
+                RingTarget::Node(leg) => Some(leg.clone()),
+                _ => None,
+            })
+        {
+            return self
+                .transfer_to_a_node(leg, extension, survivor, presented, asking, services)
+                .await;
+        }
         // The registrar's own key for the phone, else the built address-of-record: the same two steps
         // a ring takes, in the same order, through the same resolver.
         let built = format!("sip:{}@{domain}", extension.as_str());
@@ -3741,34 +3784,11 @@ impl Calling<'_> {
                 built
             }
         };
-        // Who the rung phone is shown as calling: the party being handed over, named at the
-        // organisation's own domain for the reason a ring names one. The display name is the caller's
-        // own and travels only with the caller's number — a party the call dialled has no display name
-        // of ours to show, and lending it the caller's would name the wrong person.
-        let presented = PresentedCaller::at(&survivor.0, &survivor.1, &domain);
-        // Whether every phone under that address is a browser, which only the registrar knows and which
-        // decides the media the new leg is offered: a browser answers DTLS-SRTP with ICE and nothing the
-        // desk-phone profile offers. The same answer a ring to the extension reads, so the two agree.
-        let browser_only = match services
-            .resolver
-            .registered_targets(tenant, extension.as_str(), services.clock.now())
-            .await
-        {
-            Ok(targets) => targets.iter().any(
-                |target| matches!(target, RingTarget::Browser(registered) if *registered == aor),
-            ),
-            Err(error) => {
-                tracing::error!(
-                    sip_call_id = self.sip_call_id,
-                    extension = extension.as_str(),
-                    aor,
-                    %error,
-                    "whether a transfer's target is registered only from browsers could not be read; \
-                     offering it the desk-phone media"
-                );
-                false
-            }
-        };
+        // Whether every phone under that address is a browser, which decides the media the new leg is
+        // offered: a browser answers DTLS-SRTP with ICE and nothing the desk-phone profile offers.
+        let browser_only = targets
+            .iter()
+            .any(|target| matches!(target, RingTarget::Browser(registered) if *registered == aor));
         match self
             .control
             .accept_refer_to_aor(aor.clone(), presented, self.caller_origin, browser_only)
@@ -3798,6 +3818,53 @@ impl Calling<'_> {
                     "the transfer to an extension could not be placed"
                 );
                 unplaced()
+            }
+        }
+    }
+
+    /// Carry out a blind transfer to an extension registered only on another node, on `leg`: siphon-sip dials
+    /// that node's siphon-sip with the signed hop and hands the party that stays over when its phone answers.
+    /// Everything else about the transfer is a local one's: who the phone is shown, the leg opened for the
+    /// call record, and the refusal answered to the referrer when the other node could not place it.
+    async fn transfer_to_a_node(
+        &mut self,
+        leg: NodeLeg,
+        extension: &ExtensionId,
+        survivor: &(String, String),
+        presented: Option<PresentedCaller>,
+        asking: Option<&ExtensionId>,
+        services: &Services,
+    ) -> Option<crate::transfer::Refusal> {
+        match self
+            .control
+            .accept_refer_to_node(leg.clone(), presented, self.caller_origin)
+            .await
+        {
+            Ok(()) => {
+                if !self.caller_number.is_empty() && survivor.0 == self.caller_number {
+                    self.transferred_to = Some(extension.as_str().to_owned());
+                }
+                self.open_a_transfer_leg(
+                    leg.uri,
+                    Some(leg.aor),
+                    Some(extension.as_str().to_owned()),
+                    services.clock.now(),
+                );
+                None
+            }
+            Err(error) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    extension = extension.as_str(),
+                    referring_extension = asking.map(ExtensionId::as_str),
+                    node = leg.node,
+                    aor = leg.aor,
+                    %error,
+                    "the transfer to an extension on another node could not be placed"
+                );
+                Some(crate::transfer::Refusal::NotPlaced {
+                    asked: crate::transfer::Asked::ToExtension(extension.clone()),
+                })
             }
         }
     }
@@ -11658,6 +11725,7 @@ pub(crate) mod tests {
         /// The last field is whether the extension is registered only from browsers, which decides the
         /// media the new leg is offered.
         AcceptReferToAor(String, Option<PresentedCaller>, CallerOrigin, bool),
+        AcceptReferToNode(NodeLeg, Option<PresentedCaller>, CallerOrigin),
         /// A transfer carried out to a number outside the organisation: the leg as the adapter built it
         /// from the organisation's own outbound flow, and where the party that stays came from. The
         /// whole leg is carried because every field of it is a decision the outbound flow made — the
@@ -12514,6 +12582,17 @@ pub(crate) mod tests {
                 survivor,
                 browser_only,
             ));
+            let result = self.accept_refer.clone();
+            Box::pin(async move { result })
+        }
+
+        fn accept_refer_to_node(
+            &self,
+            leg: NodeLeg,
+            presented: Option<PresentedCaller>,
+            survivor: CallerOrigin,
+        ) -> VerbFuture<'_> {
+            self.record(Verb::AcceptReferToNode(leg, presented, survivor));
             let result = self.accept_refer.clone();
             Box::pin(async move { result })
         }
@@ -19412,6 +19491,14 @@ pub(crate) mod tests {
         ) -> VerbFuture<'_> {
             self.did("accept_refer")
         }
+        fn accept_refer_to_node(
+            &self,
+            _leg: NodeLeg,
+            _presented: Option<PresentedCaller>,
+            _survivor: CallerOrigin,
+        ) -> VerbFuture<'_> {
+            self.did("accept_refer")
+        }
         fn accept_refer_out(&self, _leg: OutboundLeg, _survivor: CallerOrigin) -> VerbFuture<'_> {
             self.did("accept_refer")
         }
@@ -24643,6 +24730,143 @@ pub(crate) mod tests {
             vec![(CallerOrigin::RegisteredPhone, false)],
             "{:?}",
             phone.verbs
+        );
+    }
+
+    /// The transfers a finished call asked the control plane to place at another node, by the leg and who stays.
+    fn transfers_to_a_node(
+        finished: &Finished,
+    ) -> Vec<(NodeLeg, Option<PresentedCaller>, CallerOrigin)> {
+        finished
+            .verbs
+            .iter()
+            .filter_map(|verb| match verb {
+                Verb::AcceptReferToNode(leg, presented, survivor) => {
+                    Some((leg.clone(), presented.clone(), *survivor))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// **A blind transfer to an extension registered only on another node goes through that node.** siphon-sip
+    /// resolves an `{aor}` target against its own node's registrar, so the address of a phone registered
+    /// elsewhere would be refused `not_found`; the transfer carries the signed hop to the other node's
+    /// siphon-sip instead, as a ring does, and no `{aor}` transfer is asked for. The positive control is the
+    /// same transfer to an extension registered here, which still takes `{aor}` and no hop.
+    #[tokio::test]
+    async fn a_transfer_to_an_extension_registered_only_on_another_node_goes_through_that_node_with_the_signed_hop()
+     {
+        let remote = transferred_by(
+            {
+                let mut resolver = FakeResolver::new(Lookup::Live(ring_flow())).placed_by("201");
+                resolver.node_targets = vec![a_phone_on_another_node()];
+                resolver
+            },
+            pressed_transfer_from_the_leg("leg-1", "sip:202@office.test"),
+            Plan {
+                branches: vec![
+                    branch_created("leg-1", "sip:202@office.test:5061;x-siphon-node=node-b"),
+                    branch_ended(
+                        "leg-1",
+                        "sip:202@office.test:5061;x-siphon-node=node-b",
+                        LegOutcome::Answered,
+                        200,
+                    ),
+                ],
+                ..Plan::default()
+            },
+        )
+        .await;
+        let placed = transfers_to_a_node(&remote);
+        let [(leg, presented, survivor)] = placed.as_slice() else {
+            panic!(
+                "expected one transfer through a node, got {:?}",
+                remote.verbs
+            );
+        };
+        assert_eq!(leg.node, "node-b");
+        assert_eq!(leg.aor, "sip:202@office.test:5061");
+        assert_eq!(
+            leg.hop, "v1;signed",
+            "the signed hop header travels with the leg"
+        );
+        assert_eq!(leg.next_hop, "sip:198.51.100.2:5060;transport=tcp");
+        assert_eq!(leg.contact_host, "198.51.100.1");
+        assert_eq!(*survivor, CallerOrigin::RegisteredPhone);
+        assert_eq!(
+            presented.as_ref().map(|shown| shown.uri.as_str()),
+            Some("sip:+15550142@office.test"),
+            "the phone is shown the party that stays, the caller"
+        );
+        assert!(
+            transfers_to_a_phone(&remote).is_empty(),
+            "an `{{aor}}` transfer would be refused by a node that does not hold the registration: {:?}",
+            remote.verbs
+        );
+        assert!(declines(&remote).is_empty(), "{:?}", remote.verbs);
+
+        // The positive control: registered here, the same transfer is `{aor}` and takes no hop.
+        let local = transferred(
+            FakeResolver::new(Lookup::Live(ring_flow()))
+                .placed_by("201")
+                .with_registered_aor("sip:202@office.test:5061"),
+            "sip:202@office.test",
+        )
+        .await;
+        assert_eq!(transfers_to_a_phone(&local).len(), 1, "{:?}", local.verbs);
+        assert!(transfers_to_a_node(&local).is_empty(), "{:?}", local.verbs);
+
+        // And an extension registered here and elsewhere is reached here, as a ring reaches it first.
+        let both = transferred(
+            {
+                let mut resolver = FakeResolver::new(Lookup::Live(ring_flow()))
+                    .placed_by("201")
+                    .with_registered_aor("sip:202@office.test:5061");
+                resolver.node_targets = vec![a_phone_on_another_node()];
+                resolver
+            },
+            "sip:202@office.test",
+        )
+        .await;
+        assert_eq!(transfers_to_a_phone(&both).len(), 1, "{:?}", both.verbs);
+        assert!(transfers_to_a_node(&both).is_empty(), "{:?}", both.verbs);
+    }
+
+    /// A transfer through another node that the control plane refuses is answered to the referrer as
+    /// unavailable, not left to the deadline, and the call is untouched. The positive control is the accepted
+    /// transfer above, which is answered with nothing.
+    #[tokio::test]
+    async fn a_transfer_through_another_node_that_cannot_be_placed_is_answered_as_unavailable() {
+        let refused = transferred_by(
+            {
+                let mut resolver = FakeResolver::new(Lookup::Live(ring_flow())).placed_by("201");
+                resolver.node_targets = vec![a_phone_on_another_node()];
+                resolver
+            },
+            pressed_transfer("sip:202@office.test"),
+            Plan {
+                accept_refer: Some(VerbError::TargetNotFound(
+                    "no registered contact".to_owned(),
+                )),
+                ..Plan::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            declines(&refused),
+            vec![(480, "Transfer Target Unavailable")]
+        );
+        assert_eq!(
+            transfers_to_a_node(&refused).len(),
+            1,
+            "{:?}",
+            refused.verbs
+        );
+        assert!(
+            !refused.verbs.contains(&Verb::Hangup),
+            "{:?}",
+            refused.verbs
         );
     }
 

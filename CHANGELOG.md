@@ -98,6 +98,12 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **On a cluster, a blind transfer to an extension registered only on another node no longer fails `480`.** The
+  transfer asked siphon-sip for `{aor}`, which it resolves against its own node's registrar, so a phone registered
+  elsewhere was refused as unavailable. It now goes to that node's siphon-sip with the signed hop, as a ring does,
+  and that node rings its own binding with the profile it needs (phone or browser). An extension registered on the
+  node that holds the call is still transferred by `{aor}`. A bot's cold transfer already rang through the hop.
+  A warm transfer's consult and a bot's placed call to an extension still use `{aor}` on this node only.
 - **A transfer to an extension registered only from a browser is offered the browser's media.** The new leg was
   always dialled with the desk-phone profile (SDES-SRTP, no ICE, no DTLS), which a browser cannot answer, so the
   transfer failed and the caller stayed where they were. It now takes the form a ring to that browser takes (full
