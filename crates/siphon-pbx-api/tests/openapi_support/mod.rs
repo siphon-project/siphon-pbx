@@ -6,7 +6,8 @@
 //! not use** (`unsupported_keywords` finds them), so a schema cannot pass because the validator skipped part
 //! of it. Supported: `type` (a name or a list of names, `null` included), `properties`, `required`,
 //! `additionalProperties` (`false` or a schema), `enum`, `items`, `oneOf` (exactly one branch must match),
-//! `$ref` (to `#/components/...`) and `format` (`date-time`, `uuid`). `description`, `title`, `example`,
+//! `$ref` (to `#/components/...`), `format` (`date-time`, `uuid`) and `minimum` / `maximum` (inclusive, on a
+//! number). `description`, `title`, `example`,
 //! `examples` and `deprecated` are annotations and are ignored on purpose.
 #![allow(dead_code, clippy::expect_used, clippy::unwrap_used)]
 
@@ -15,7 +16,7 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 
 /// Keywords the validator checks.
-const CHECKED: [&str; 9] = [
+const CHECKED: [&str; 11] = [
     "type",
     "properties",
     "required",
@@ -25,6 +26,8 @@ const CHECKED: [&str; 9] = [
     "oneOf",
     "$ref",
     "format",
+    "minimum",
+    "maximum",
 ];
 
 /// Keywords that say something to a reader and nothing to a validator.
@@ -161,6 +164,18 @@ fn check(document: &Value, schema: &Value, value: &Value, at: &str) -> Result<()
         };
         if !fits {
             return Err(format!("{at}: {text:?} is not a {format}"));
+        }
+    }
+    if let Some(number) = value.as_f64() {
+        if let Some(minimum) = schema.get("minimum").and_then(Value::as_f64)
+            && number < minimum
+        {
+            return Err(format!("{at}: {value} is below the minimum {minimum}"));
+        }
+        if let Some(maximum) = schema.get("maximum").and_then(Value::as_f64)
+            && number > maximum
+        {
+            return Err(format!("{at}: {value} is above the maximum {maximum}"));
         }
     }
     if let Some(branches) = schema.get("oneOf").and_then(Value::as_array) {

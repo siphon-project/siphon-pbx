@@ -197,6 +197,16 @@ Every other package is answered `489 Bad Event`, with `Allow-Events` naming the 
   (siphon-sip keeps its own address, transport and token), so a call the carrier sends to that Contact
   arrives for the number and resolves to the flow that owns it (`flows::live_for_number`, which matches with
   or without a leading `+`). A trunk without a number leaves the key out and the Contact is the username's.
+- **A trunk's call limits are counted by siphon-pbx, not siphon-sip** (`max_concurrent_calls`,
+  `max_calls_per_second`, one pool for calls in and out). siphon-sip's gateway `inbound_limit` counts by source
+  address, so trunks of two organisations on one carrier host would count, and refuse, each other's calls, and it
+  sees only calls in. Instead every call over a limited trunk holds a row in `trunk_call_slots`, taken under a
+  per-trunk advisory lock so two nodes cannot both pass the last slot, naming the node and process that holds
+  it; a slot counts only while that process is live, so a node that dies stops counting within the liveness
+  window. A call in over a full trunk is refused `503` before its flow runs; a call out (a dial out, a divert, a
+  transfer, a consult, a placed call) skips a full trunk, and a dial over several holds a slot on each and gives
+  back all but the answering one. A limit that cannot be read refuses rather than guesses. An unlimited trunk
+  holds no rows at all.
 - siphon-sip reads secrets only literally or from its environment, so the **control token and the
   engine secret are in that file**. It is readable by root alone, on a volume only siphon-sip mounts.
 - **SIP credentials** live in siphon-pbx's Postgres. siphon-sip reads them for REGISTER through a

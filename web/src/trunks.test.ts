@@ -1,12 +1,14 @@
 import { createElement, type ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import trunkLimitsFixture from "./api/trunk-limits.fixture.json";
 import trunkProxyFixture from "./api/trunk-proxy.fixture.json";
 import trunkRegistrationNumberFixture from "./api/trunk-registration-number.fixture.json";
 import type { Reading, Trunk, TrunkHealth, TrunkRegistration } from "./api/types";
 import { clearDirectory, emptyDirectory, refresh, useDirectory } from "./directory";
 import {
   blankTrunkForm,
+  callsAtOnce,
   healthByTrunk,
   healthPill,
   registrationByTrunk,
@@ -73,6 +75,9 @@ const storedRegistrar: Trunk = {
   presented_number: null,
   proxy: null,
   registration_user: null,
+  max_concurrent_calls: null,
+  max_calls_per_second: null,
+  calls_up: null,
 };
 
 describe("a trunk form as settings", () => {
@@ -105,6 +110,8 @@ describe("a trunk form as settings", () => {
       carries_extensions: false,
       proxy: null,
       registration_user: null,
+      max_concurrent_calls: null,
+      max_calls_per_second: null,
     });
   });
 
@@ -170,6 +177,43 @@ describe("a trunk form as settings", () => {
     expect(trunkForm(emitted).registrationUser).toBe("+15550124");
     expect(trunkSettings(trunkForm(emitted)).registration_user).toBe("+15550124");
     expect(trunkSettings(trunkForm(emitted)).username).toBe("office-pbx");
+  });
+
+  it("reads a trunk's call limits as the server emitted them (api/trunk-limits.fixture.json) and sends them back", () => {
+    const emitted = trunkLimitsFixture as Trunk;
+    expect(emitted.max_concurrent_calls).toBe(2);
+    expect(emitted.max_calls_per_second).toBe(100000);
+    expect(emitted.calls_up).toBe(1);
+    expect(callsAtOnce(emitted)).toBe("1 of 2 up");
+    const sent = trunkSettings(trunkForm(emitted));
+    expect(sent.max_concurrent_calls).toBe(2);
+    expect(sent.max_calls_per_second).toBe(100000);
+    // calls_up is the server's: read, never sent.
+    expect("calls_up" in sent).toBe(false);
+  });
+
+  it("sends a blank limit as no limit, which lifts one the trunk had", () => {
+    const stored: Trunk = { ...storedRegistrar, max_concurrent_calls: 30, max_calls_per_second: null, calls_up: 4 };
+    expect(trunkForm(stored).maxConcurrentCalls).toBe("30");
+    expect(trunkForm(stored).maxCallsPerSecond).toBe("");
+    expect(trunkSettings({ ...trunkForm(stored), maxConcurrentCalls: " " }).max_concurrent_calls).toBeNull();
+    expect(trunkSettings(blankTrunkForm()).max_calls_per_second).toBeNull();
+    expect(callsAtOnce(stored)).toBe("4 of 30 up");
+    expect(callsAtOnce(storedRegistrar)).toBe("no limit");
+  });
+
+  it("refuses a call limit the server would, beside the same limit in range", () => {
+    expect(trunkProblems({ ...addressForm, maxConcurrentCalls: "1", maxCallsPerSecond: "100000" }, null)).toEqual([]);
+    for (const [field, refused] of [
+      ["maxConcurrentCalls", "0"],
+      ["maxConcurrentCalls", "100001"],
+      ["maxConcurrentCalls", "ten"],
+      ["maxCallsPerSecond", "0"],
+      ["maxCallsPerSecond", "-1"],
+    ] as const) {
+      const problems = trunkProblems({ ...addressForm, [field]: refused }, null);
+      expect(problems.some((problem) => problem.includes("limit of")), `${field} ${refused}`).toBe(true);
+    }
   });
 
   it("sends calls out from the registering node only for a trunk that registers", () => {
@@ -269,6 +313,8 @@ describe("a stored trunk as a form", () => {
       carriesExtensions: true,
       proxy: "",
       registrationUser: "",
+      maxConcurrentCalls: "",
+      maxCallsPerSecond: "",
     });
   });
 
@@ -329,6 +375,8 @@ describe("a stored trunk as a form", () => {
       carries_extensions: true,
       proxy: null,
       registration_user: null,
+      max_concurrent_calls: null,
+      max_calls_per_second: null,
     });
   });
 

@@ -27,6 +27,25 @@ fn the_document_uses_no_keyword_the_validator_does_not_check() {
 }
 
 #[test]
+fn a_number_outside_its_minimum_or_maximum_is_refused_and_one_on_either_bound_passes() {
+    let (document, schema) = with_schema(json!({
+        "type": ["integer", "null"],
+        "minimum": 1,
+        "maximum": 100000
+    }));
+    for refused in [json!(0), json!(-3), json!(100_001)] {
+        assert!(
+            validate(&document, &schema, &refused).is_err(),
+            "{refused} should be refused"
+        );
+    }
+    // The positive control: both bounds are inclusive, and null is not a number the bounds speak to.
+    for passed in [json!(1), json!(100_000), json!(42), Value::Null] {
+        assert_eq!(validate(&document, &schema, &passed), Ok(()), "{passed}");
+    }
+}
+
+#[test]
 fn every_reference_in_the_document_points_at_something() {
     fn walk(document: &Value, value: &Value, found: &mut usize) {
         match value {

@@ -135,12 +135,17 @@ trunk name in a path (`Main carrier` is `Main%20carrier`).
   "outbound_via_owner": true,
   "carries_extensions": false,
   "proxy": null,
-  "registration_user": null
+  "registration_user": null,
+  "max_concurrent_calls": 30,
+  "max_calls_per_second": null,
+  "calls_up": 4
 }
 ```
 
-**The password is never in an answer.** `has_password` says whether one is stored. `contact_user`, `owner_node`
-and `handoff_node` are the server's: they are read, never written.
+**The password is never in an answer.** `has_password` says whether one is stored. `contact_user`, `owner_node`,
+`handoff_node` and `calls_up` are the server's: they are read, never written. `calls_up` is the calls the trunk
+carries now, across every node, as its limits count them; it is null for a trunk with no limit, which counts
+nothing.
 
 ### The trunk, as it is written
 
@@ -169,6 +174,8 @@ may be left out.
 | `carries_extensions` | boolean | Optional, false. Not for an `inbound` trunk. |
 | `proxy` | string | Optional outbound proxy: a SIP URI such as `sip:sbc.example.com:5060;transport=udp` (`sips:` is TLS), no user part, no parameter but `transport`. Every request of the trunk is sent there while `host` stays the registrar and account domain, for a carrier whose domain has no DNS record. Resolved by A/AAAA, never SRV: with no port it goes to 5060 (5061 over TLS), so give a port when the carrier's is not that. An inbound call is recognised as the trunk's when it comes from the proxy's addresses, and `host` is then not looked up at all. Empty or null: none. Changing it on a trunk that holds a password needs `trunks:secrets`. |
 | `registration_user` | string | Optional registration number: the user part of the address of record the trunk registers under (`sip:<registration number>@<host>`, the To and From of its REGISTER), for a carrier that wants a phone number there while `username` is used only in the Digest `Authorization`. A SIP user part of at most 64 characters: letters, digits, ``-_.!~*'()&=+$,?/`` and `%HH` escapes (a leading `+` is fine); no `@`, `:`, `;` or whitespace. Empty or null: the `username` is the user part. Not for an `ip` trunk. Changing it on a trunk that holds a password needs `trunks:secrets`. |
+| `max_concurrent_calls` | integer | Optional, no limit if left out or null. 1 to 100000. The most calls, in and out together, the trunk carries at once, counted across every node: a call in past it is refused `503` before any flow runs, and a call out skips the trunk for the next one the flow names (or leaves by `no_route` when none has room). Counted per organisation, so two organisations' trunks on one carrier never count each other's calls. A limit set while calls are up counts only the calls that start after it. |
+| `max_calls_per_second` | integer | Optional, no limit if left out or null. 1 to 100000. The most new calls, in and out together, the trunk takes in any one second, refused and skipped the same way. |
 
 **The password.** A `digest` trunk needs one when it is created. On a change, a body with no `password` (or an
 empty one) keeps the stored password. A body with a `password` replaces it. A change to `ip` authentication clears

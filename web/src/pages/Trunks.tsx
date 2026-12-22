@@ -22,6 +22,7 @@ import {
   TRANSPORTS,
   type TrunkForm,
   blankTrunkForm,
+  callsAtOnce,
   healthByTrunk,
   healthPill,
   registrationByTrunk,
@@ -492,6 +493,16 @@ function TrunkDetail({
         </div>
 
         <div className="stack-tight">
+          <span className="section-title">Call limits</span>
+          <dl className="review">
+            <dt>Calls at once</dt>
+            <dd className="mono">{callsAtOnce(trunk)}</dd>
+            <dt>New calls a second</dt>
+            <dd className="mono">{trunk.max_calls_per_second ?? "no limit"}</dd>
+          </dl>
+        </div>
+
+        <div className="stack-tight">
           <span className="section-title">Authentication</span>
           {trunk.authentication === "digest" ? (
             <dl className="review">
@@ -816,6 +827,33 @@ function TrunkEditor({ stored, onSaved, onClose }: { stored: Trunk | null; onSav
               spellCheck={false}
             />
           </Field>
+        </div>
+
+        <div className="stack-tight">
+          <span className="section-title">Call limits</span>
+          <div className="grid-2">
+            <Field
+              label="Calls at once"
+              hint="Calls in and out together, across every node. A call in past it is refused (503); a call out takes the next trunk. Blank: no limit."
+            >
+              <input
+                className="input mono"
+                inputMode="numeric"
+                value={form.maxConcurrentCalls}
+                onChange={(event) => update({ maxConcurrentCalls: event.target.value })}
+                placeholder="No limit"
+              />
+            </Field>
+            <Field label="New calls a second" hint="Calls in and out together. Blank: no limit.">
+              <input
+                className="input mono"
+                inputMode="numeric"
+                value={form.maxCallsPerSecond}
+                onChange={(event) => update({ maxCallsPerSecond: event.target.value })}
+                placeholder="No limit"
+              />
+            </Field>
+          </div>
         </div>
 
         <div className="stack-tight">

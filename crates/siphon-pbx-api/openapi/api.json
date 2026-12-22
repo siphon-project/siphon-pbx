@@ -12318,6 +12318,27 @@
               "null"
             ],
             "description": "The registration number: the user part of the address of record the trunk registers under (sip:<registration number>@<host>), when it is not the username. Null registers under the username."
+          },
+          "max_concurrent_calls": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The most calls, in and out together, the trunk carries at once. Null is no limit."
+          },
+          "max_calls_per_second": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The most new calls, in and out together, the trunk takes in any one second. Null is no limit."
+          },
+          "calls_up": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The calls the trunk carries now, across every node, as its limits count them. Null for a trunk with no limit, which counts nothing; a limit set while calls are up counts only the calls that start after it."
           }
         },
         "required": [
@@ -12344,6 +12365,9 @@
           "registers",
           "registration_interval_secs",
           "registration_user",
+          "max_concurrent_calls",
+          "max_calls_per_second",
+          "calls_up",
           "source_networks",
           "transport",
           "updated_at",
@@ -12474,6 +12498,24 @@
               "null"
             ],
             "description": "The registration number: the user part of the address of record the trunk registers under (sip:<registration number>@<host>, the To and From of its REGISTER), for a carrier that wants a phone number there while username is used only in the Digest Authorization. A SIP user part of at most 64 characters: letters, digits, -_.!~*'()&=+$,?/ and %HH escapes, so a leading + is fine; no @, :, ; or whitespace. Empty or null: the username is the user part. Only for a digest trunk. Changing it on a trunk that holds a password needs trunks:secrets."
+          },
+          "max_concurrent_calls": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 100000,
+            "description": "The most calls, in and out together, the trunk carries at once, across every node: a call in past it is refused 503 before any flow runs, and a call out skips the trunk for the next one. From 1 to 100000; null or left out is no limit."
+          },
+          "max_calls_per_second": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 100000,
+            "description": "The most new calls, in and out together, the trunk takes in any one second, refused and skipped the same way. From 1 to 100000; null or left out is no limit."
           }
         },
         "required": [

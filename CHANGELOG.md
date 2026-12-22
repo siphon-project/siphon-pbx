@@ -8,6 +8,15 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A trunk can limit its calls: how many at once, and how many may start per second.** Set on the trunk's
+  editor or with `max_concurrent_calls` / `max_calls_per_second` on the trunk API (1 to 100000, blank or `null`
+  for no limit; migration 0165). Both count calls in and calls out together, across every node. A call in over a
+  full trunk is refused 503 before its flow runs; a dial out, divert or transfer skips a full trunk for the next
+  one it names, and leaves by `no_route` (503 unwired) when none has room; a placed call tries the next trunk or
+  fails. A trunk read carries `calls_up`, the calls it holds now. Calls already up when a limit is set are not
+  counted, and a limited trunk needs a source address no other trunk of its organisation shares. If the limits
+  cannot be read the call is refused 503 rather than let through. The telephony e2e proves both directions on
+  the wire.
 - **Ringing an extension bound to an Arnacon identity rings its app beside its phones.** A Ring block, a ring
   group, a queue's offer and a divert add `sip:<identity>@<SIPHON_PBX_ARNACON_DOMAIN>` to the same dial as the
   extension's phones, so the first to answer takes the call; siphon-sip's app listener wakes the app. An app that

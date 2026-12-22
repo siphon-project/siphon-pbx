@@ -6328,6 +6328,91 @@ fi
 printf '   (250 was refused 404; the carrier received the control call and nothing for 250)\n'
 
 fi
+if step 2 "a trunk at its call limit refuses a call in with 503 and leaves a call out unsent, and with room it carries both"; then
+# The limit on the wire, both ways round, over the loopback carrier: it is an outbound trunk whose source is
+# this stack's own address, so the hang-up flow's number arrives over it as well (an inbound trunk is matched
+# by source, whatever its direction). The trunk is filled by one slot held by the live siphon-pbx process
+# rather than by a call kept up, so the step does not depend on holding a SIPp dialog open across others.
+#
+# Refused: the call in gets 503 before any flow runs (the hang-up flow would have answered 480), and the
+# phone's call out finds no trunk with room, so the dial out leaves by no_route, which unwired answers 503,
+# and the carrier, listening throughout, receives nothing. The control is the same two calls once the slot is
+# gone: 480 from the flow, and the call out reaching the carrier and being answered.
+limited_trunk_settings() {
+  jq -cn --arg host "$stack_address" --argjson limit "$1" '{
+    name: "Loopback carrier",
+    direction: "outbound",
+    host: $host,
+    port: 5090,
+    transport: "udp",
+    authentication: "ip",
+    source_networks: [$host],
+    max_concurrent_calls: $limit
+  }'
+}
+api_call PUT "/trunks/$carrier_trunk" "$(limited_trunk_settings 1)" |
+  jq -e '.max_concurrent_calls == 1 and .calls_up == 0' >/dev/null ||
+  fail "the carrier trunk did not take a limit of one call, or counted a call nobody placed"
+compose exec -T postgres psql -U siphon_pbx -d siphon_pbx -Atc "INSERT INTO trunk_call_slots
+  (tenant_id, trunk_id, direction, call_id, node_id, instance_id, held_at)
+  SELECT trunks.tenant_id, trunks.id, 'in', 'e2e-held-slot', live.node_id, live.id, now()
+  FROM trunks, (SELECT id, node_id FROM instances ORDER BY last_seen DESC LIMIT 1) AS live
+  WHERE trunks.id = '$carrier_trunk'" >/dev/null
+api_call GET "/trunks/$carrier_trunk" | jq -e '.calls_up == 1' >/dev/null ||
+  fail "the slot held by the live process is not counted as a call up on the carrier trunk"
+mkdir -p "$work/limit-carrier"
+rm -f "$work"/limit-carrier/carrier_uas_*_messages.log
+cp "$here/carrier_uas.xml" "$work/limit-carrier/carrier_uas.xml"
+sed "s/EXPECTED_STATUS/503/" "$here/invite_out_final_uac.xml" >"$work/scenarios/invite_out_503_uac.xml"
+cp "$here/invite_out_nat_uac.xml" "$work/scenarios/invite_out_nat_uac.xml"
+# `-m 10` for the reason the call out above gives: siphon-sip probes a gateway with an OPTIONS on this port.
+limit_carrier="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" --volume "$work/limit-carrier:/carrier" --workdir /carrier \
+  "$sipp_image" -sf /carrier/carrier_uas.xml \
+  -i "$stack_address" -p 5090 -mi "$stack_address" -mp 6090 -m 10 -timeout 120s -trace_msg)"
+call_id="e2e-limit-in-full-$run@example.invalid"
+place_call +15550100 503 "$call_id"
+captured operator_call /operator/captures "$call_id" 'any(startswith("INVITE ")) and any(startswith("SIP/2.0 503"))'
+full_out_call_id="e2e-limit-out-full-$run@example.invalid"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_out_503_uac.xml \
+  -i "$stack_address" -p 5075 -mi "$stack_address" -mp 6075 \
+  -s +15550187 -cid_str "$full_out_call_id" -key caller_extension 201 \
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$full_out_call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$full_out_call_id.log" >&2
+  fail "a phone's call out over the full carrier trunk did not end in 503"
+fi
+# The controls: the slot released, the same two calls are carried.
+compose exec -T postgres psql -U siphon_pbx -d siphon_pbx -Atc \
+  "DELETE FROM trunk_call_slots WHERE call_id = 'e2e-held-slot'" >/dev/null
+api_call GET "/trunks/$carrier_trunk" | jq -e '.calls_up == 0' >/dev/null ||
+  fail "the carrier trunk still counts a call after its slot was released"
+place_call +15550100 480 "e2e-limit-in-room-$run@example.invalid"
+room_out_call_id="e2e-limit-out-room-$run@example.invalid"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_out_nat_uac.xml \
+  -i "$stack_address" -p 5075 -mi "$stack_address" -mp 6075 \
+  -s +15550186 -cid_str "$room_out_call_id" -key caller_extension 201 \
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$room_out_call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$room_out_call_id.log" >&2
+  fail "the control call out, over the carrier trunk with room again, did not complete"
+fi
+docker logs "$limit_carrier" >"$work/sipp-limit-carrier.log" 2>&1 || true
+docker rm --force "$limit_carrier" >/dev/null 2>&1 || true
+limit_received="$(cat "$work"/limit-carrier/carrier_uas_*_messages.log 2>/dev/null | tr -d '\r' || true)"
+grep -qE '^INVITE sip:\+15550186@' <<<"$limit_received" ||
+  fail "the carrier never received the control call, so its silence while full proves nothing: $limit_received"
+if grep -qE '^INVITE sip:\+15550187@' <<<"$limit_received"; then
+  fail "the carrier was offered a call while the trunk was at its limit: $limit_received"
+fi
+api_call PUT "/trunks/$carrier_trunk" "$(limited_trunk_settings null)" |
+  jq -e '.max_concurrent_calls == null and .calls_up == null' >/dev/null ||
+  fail "the carrier trunk's limit could not be lifted again"
+printf '   (full: the call in got 503 and the carrier saw nothing; with room: 480 and the call out answered)\n'
+
+fi
 if step 2 "an extension is rung only by its organisation's phones and carriers: a stranger addressing its domain rings nothing, the carrier's identical call rings"; then
 # siphon-pbx never challenges an INVITE, so the only thing that says who is calling is the source, and the
 # Request-URI host and the From are the sender's to write. An INVITE to sip:<extension>@office.test from a source

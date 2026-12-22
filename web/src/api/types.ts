@@ -1404,6 +1404,12 @@ export interface TrunkSettings {
    *  Digest `Authorization`. A SIP user part of at most 64 characters, such as `+15550123`. Null, empty or left
    *  out: the username is the user part. Digest trunks only. */
   registration_user?: string | null;
+  /** The most calls, in and out together, the trunk carries at once: a call in past it is refused 503 and a call
+   *  out skips the trunk. 1 to 100000; null or left out is no limit. */
+  max_concurrent_calls?: number | null;
+  /** The most new calls, in and out together, the trunk takes in any one second. 1 to 100000; null or left out
+   *  is no limit. */
+  max_calls_per_second?: number | null;
 }
 
 /** A trunk as read back: whether it has a password, never the password. */
@@ -1450,6 +1456,13 @@ export interface Trunk {
   /** The registration number the trunk registers under instead of its username; null registers under the
    *  username. */
   registration_user: string | null;
+  /** The most calls the trunk carries at once; null is no limit. */
+  max_concurrent_calls: number | null;
+  /** The most new calls the trunk takes in a second; null is no limit. */
+  max_calls_per_second: number | null;
+  /** The calls the trunk carries now, across every node, as its limits count them; null for a trunk with no
+   *  limit, which counts nothing. Read only. */
+  calls_up: number | null;
 }
 
 /** A number the organisation owns, or a block of consecutive numbers (`from` and `to` are the same for a single

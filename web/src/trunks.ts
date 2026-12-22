@@ -194,7 +194,14 @@ export interface TrunkForm {
   /** The registration number, the user part of the address of record when it is not the username; blank for
    *  none. */
   registrationUser: string;
+  /** The most calls at once, as typed; blank for no limit. */
+  maxConcurrentCalls: string;
+  /** The most new calls a second, as typed; blank for no limit. */
+  maxCallsPerSecond: string;
 }
+
+/** The highest call limit the server takes, at once or a second. */
+export const MAX_CALL_LIMIT = 100_000;
 
 /** A host with a port after it: a name or an IPv4 address, or an IPv6 address in brackets. */
 const HOST_WITH_PORT = /^([^\s:[\]]+|\[[^\]]*\]):\d+$/;
@@ -232,6 +239,8 @@ export function blankTrunkForm(): TrunkForm {
     carriesExtensions: false,
     proxy: "",
     registrationUser: "",
+    maxConcurrentCalls: "",
+    maxCallsPerSecond: "",
   };
 }
 
@@ -260,6 +269,8 @@ export function trunkForm(trunk: Trunk): TrunkForm {
     carriesExtensions: trunk.carries_extensions,
     proxy: trunk.proxy ?? "",
     registrationUser: trunk.registration_user ?? "",
+    maxConcurrentCalls: trunk.max_concurrent_calls === null ? "" : String(trunk.max_concurrent_calls),
+    maxCallsPerSecond: trunk.max_calls_per_second === null ? "" : String(trunk.max_calls_per_second),
   };
 }
 
@@ -267,6 +278,14 @@ export function trunkForm(trunk: Trunk): TrunkForm {
  *  has no port and is found by DNS. */
 export function trunkAddress(trunk: Trunk): string {
   return trunk.port === null ? trunk.host : `${trunk.host}:${trunk.port}`;
+}
+
+/** A trunk's calls at once as its page says it: `4 of 30 up`, `no limit` — and for a trunk that counts only by
+ *  the second, the calls up it counts all the same, since its slots are held either way. */
+export function callsAtOnce(trunk: Trunk): string {
+  if (trunk.max_concurrent_calls !== null) return `${trunk.calls_up ?? 0} of ${trunk.max_concurrent_calls} up`;
+  if (trunk.calls_up !== null) return `no limit (${trunk.calls_up} up)`;
+  return "no limit";
 }
 
 /** How often a registration is renewed, as a table says it: `every 1 h`, `every 10 min`, `every 90 s`. */
@@ -337,6 +356,9 @@ export function trunkSettings(form: TrunkForm): TrunkSettings {
     // Blank is none, which puts the username back as the address of record's user. A trunk known by its
     // addresses does not register, and the server refuses a number on one.
     registration_user: digest ? filled(form.registrationUser) : null,
+    // Blank is no limit, which lifts one the trunk had.
+    max_concurrent_calls: wholeNumber(form.maxConcurrentCalls),
+    max_calls_per_second: wholeNumber(form.maxCallsPerSecond),
   };
 }
 
@@ -363,6 +385,15 @@ export function trunkProblems(form: TrunkForm, stored: Trunk | null): string[] {
   const port = wholeNumber(form.port);
   if (form.port.trim() && (port === null || port < 1 || port > 65_535)) {
     problems.push("The port is a whole number from 1 to 65535.");
+  }
+  for (const [typed, what] of [
+    [form.maxConcurrentCalls, "calls at once"],
+    [form.maxCallsPerSecond, "new calls a second"],
+  ] as const) {
+    const limit = wholeNumber(typed);
+    if (typed.trim() && (limit === null || limit < 1 || limit > MAX_CALL_LIMIT)) {
+      problems.push(`The limit of ${what} is a whole number from 1 to ${MAX_CALL_LIMIT}, or blank for no limit.`);
+    }
   }
   if (form.authentication === "digest") {
     if (!form.username.trim()) problems.push("A trunk with digest authentication needs a username.");

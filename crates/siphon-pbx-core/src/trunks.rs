@@ -484,6 +484,14 @@ pub struct Trunk {
     /// The user part of the address-of-record the trunk registers under, when it is not [`Self::username`]:
     /// the number the carrier knows the account by. None registers under the username.
     pub registration_user: Option<String>,
+    /// The most calls, in and out together, the trunk carries at once ([`crate::trunk_slots`]). None is no
+    /// limit.
+    pub max_concurrent_calls: Option<u32>,
+    /// The most new calls, in and out together, the trunk takes in any one second. None is no limit.
+    pub max_calls_per_second: Option<u32>,
+    /// The calls the trunk carries now, across every node, as its limits count them. None for a trunk with no
+    /// limit, which counts nothing: a limit set while calls are up counts only the calls that start after it.
+    pub calls_up: Option<u32>,
 }
 
 /// A trunk as created or changed.
@@ -558,6 +566,14 @@ pub struct TrunkSettings {
     /// the user part, as before this was a setting. Only for a digest trunk.
     #[serde(default)]
     pub registration_user: Option<String>,
+    /// The most calls, in and out together, the trunk carries at once: a call in past it is refused `503`, and
+    /// a call out skips the trunk. From 1 to [`crate::trunk_slots::MAX_LIMIT`]; none if not given, no limit.
+    #[serde(default)]
+    pub max_concurrent_calls: Option<u32>,
+    /// The most new calls, in and out together, the trunk takes in any one second, refused and skipped the same
+    /// way. From 1 to [`crate::trunk_slots::MAX_LIMIT`]; none if not given, no limit.
+    #[serde(default)]
+    pub max_calls_per_second: Option<u32>,
 }
 
 impl TrunkSettings {
@@ -753,6 +769,8 @@ struct Checked<'a> {
     carries_extensions: bool,
     proxy: Option<String>,
     registration_user: Option<String>,
+    max_concurrent_calls: Option<i32>,
+    max_calls_per_second: Option<i32>,
 }
 
 /// Check every setting on its own, then that they fit together: a trunk by IP has no credentials and
@@ -773,6 +791,8 @@ fn checked(settings: &TrunkSettings) -> Result<Checked<'_>> {
     let proxy = crate::outbound_proxy::checked(settings.proxy.as_deref())?;
     let registration_user =
         crate::registration_user::checked(settings.registration_user.as_deref())?;
+    let max_concurrent_calls = checked_limit("calls at once", settings.max_concurrent_calls)?;
+    let max_calls_per_second = checked_limit("new calls a second", settings.max_calls_per_second)?;
     if preferred_node.is_some() && !settings.registers {
         return Err(Error::Invalid(
             "only a trunk that registers is registered from a node, so only one that registers can prefer one"
@@ -853,7 +873,26 @@ fn checked(settings: &TrunkSettings) -> Result<Checked<'_>> {
         carries_extensions: settings.carries_extensions,
         proxy,
         registration_user,
+        max_concurrent_calls,
+        max_calls_per_second,
     })
+}
+
+/// A call limit as given: none for no limit, else from 1 to [`crate::trunk_slots::MAX_LIMIT`]. A limit of 0
+/// would refuse every call, which is a trunk turned off, not a limit.
+fn checked_limit(what: &str, limit: Option<u32>) -> Result<Option<i32>> {
+    let Some(limit) = limit else {
+        return Ok(None);
+    };
+    if !(1..=crate::trunk_slots::MAX_LIMIT).contains(&limit) {
+        return Err(Error::Invalid(format!(
+            "a trunk's limit of {what} is from 1 to {}, or none for no limit",
+            crate::trunk_slots::MAX_LIMIT
+        )));
+    }
+    i32::try_from(limit)
+        .map(Some)
+        .map_err(|_| Error::Invalid(format!("a trunk's limit of {what} is out of range")))
 }
 
 /// A preferred node as typed; none if left blank.
@@ -907,6 +946,13 @@ fn check_id(id: &TrunkId) -> Result<()> {
 /// Every column a [`Trunk`] is read from. The password itself is never selected. The networks are
 /// ordered by the stored `cidr`, IPv4 before IPv6: a bare `network` in that ORDER BY would name the
 /// text the subquery selects, and order them as strings.
+fn columns() -> String {
+    format!(
+        "{COLUMNS}, trunks.max_concurrent_calls, trunks.max_calls_per_second, {}",
+        crate::trunk_slots::calls_up("trunks")
+    )
+}
+
 const COLUMNS: &str = "trunks.id::text, trunks.name, trunks.direction, trunks.host, trunks.port,
     trunks.transport, trunks.authentication, trunks.carrier_identifies_us_by,
     trunks.diversion_headers, trunks.media, trunks.username,
@@ -919,6 +965,17 @@ const COLUMNS: &str = "trunks.id::text, trunks.name, trunks.direction, trunks.ho
     trunks.created_at, trunks.updated_at, trunks.owner_node, trunks.handoff_node,
     trunks.preferred_node, trunks.outbound_via_owner, trunks.carries_extensions,
     trunks.presented_number, trunks.proxy, trunks.registration_user";
+
+/// A stored call limit, which the column's own check keeps from 1 to [`crate::trunk_slots::MAX_LIMIT`].
+fn limit_from(stored: Option<i32>, what: &str) -> Result<Option<u32>> {
+    stored
+        .map(u32::try_from)
+        .transpose()
+        .map_err(|_| Error::Corrupt {
+            what: "trunk",
+            reason: format!("its limit of {what} is out of range"),
+        })
+}
 
 fn from_row(row: &Row) -> Result<Trunk> {
     let corrupt = |reason: String| Error::Corrupt {
@@ -962,6 +1019,13 @@ fn from_row(row: &Row) -> Result<Trunk> {
         presented_number: row.get(24),
         proxy: row.get(25),
         registration_user: row.get(26),
+        max_concurrent_calls: limit_from(row.get(27), "calls at once")?,
+        max_calls_per_second: limit_from(row.get(28), "new calls a second")?,
+        calls_up: row
+            .get::<_, Option<i64>>(29)
+            .map(u32::try_from)
+            .transpose()
+            .map_err(|_| corrupt("the calls up are out of range".to_owned()))?,
     })
 }
 
@@ -973,8 +1037,9 @@ pub(crate) async fn fetch(
     let row = client
         .query_opt(
             &format!(
-                "SELECT {COLUMNS} FROM trunks
-                 WHERE trunks.tenant_id = $1::text::uuid AND trunks.id = $2::text::uuid"
+                "SELECT {} FROM trunks
+                 WHERE trunks.tenant_id = $1::text::uuid AND trunks.id = $2::text::uuid",
+                columns()
             ),
             &[&tenant.as_str(), &id.as_str()],
         )
@@ -1069,8 +1134,9 @@ pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<Trunk>> 
     let rows = connection
         .query(
             &format!(
-                "SELECT {COLUMNS} FROM trunks WHERE trunks.tenant_id = $1::text::uuid
-                 ORDER BY trunks.name"
+                "SELECT {} FROM trunks WHERE trunks.tenant_id = $1::text::uuid
+                 ORDER BY trunks.name",
+                columns()
             ),
             &[&tenant.as_str()],
         )
@@ -1966,9 +2032,9 @@ pub async fn create(
                                  authentication, carrier_identifies_us_by, diversion_headers,
                                  media, username, password, realm, registers, registration_interval,
                                  preferred_node, outbound_via_owner, carries_extensions, proxy,
-                                 registration_user)
+                                 registration_user, max_concurrent_calls, max_calls_per_second)
              VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
-                     $14, $15, $16, $17, $18, $19, $20, $21)",
+                     $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)",
             &[
                 &id.as_str(),
                 &tenant.as_str(),
@@ -1991,6 +2057,8 @@ pub async fn create(
                 &checked.carries_extensions,
                 &checked.proxy,
                 &checked.registration_user,
+                &checked.max_concurrent_calls,
+                &checked.max_calls_per_second,
             ],
         )
         .await
@@ -2061,7 +2129,8 @@ pub async fn update(
                  password = CASE WHEN $13::boolean THEN password ELSE $14::bytea END,
                  realm = $15, registers = $16, registration_interval = $17, preferred_node = $18,
                  outbound_via_owner = $19, carries_extensions = $20, proxy = $21,
-                 registration_user = $22, updated_at = now()
+                 registration_user = $22, max_concurrent_calls = $23, max_calls_per_second = $24,
+                 updated_at = now()
              WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
             &[
                 &tenant.as_str(),
@@ -2086,6 +2155,8 @@ pub async fn update(
                 &checked.carries_extensions,
                 &checked.proxy,
                 &checked.registration_user,
+                &checked.max_concurrent_calls,
+                &checked.max_calls_per_second,
             ],
         )
         .await
@@ -2317,6 +2388,8 @@ mod tests {
 
     fn settings(authentication: Authentication) -> TrunkSettings {
         TrunkSettings {
+            max_concurrent_calls: None,
+            max_calls_per_second: None,
             preferred_node: None,
             outbound_via_owner: Some(false),
             carries_extensions: false,

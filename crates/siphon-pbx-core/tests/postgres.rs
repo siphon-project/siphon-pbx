@@ -4482,6 +4482,38 @@ fn block_of(from: &str, to: &str) -> NumberRange {
 
 /// Create, draft and publish a flow of `tenant` claiming `claim`; the flow's id, or why publishing was
 /// refused.
+/// On a schema older than 0165, what every read and write of a trunk now names: its two call limits (columns
+/// 0165 adds only if they are not there, so the migration later finds them) and the slots table its count of
+/// calls up reads. Whether the table was only a stand-in, which the caller drops before migrating past 0165.
+async fn stand_in_trunk_limits(database: &siphon_pbx_core::db::Database) -> bool {
+    let connection = database.get().await.expect("connection");
+    for column in ["max_concurrent_calls", "max_calls_per_second"] {
+        connection
+            .execute(
+                &format!("ALTER TABLE trunks ADD COLUMN IF NOT EXISTS {column} integer"),
+                &[],
+            )
+            .await
+            .expect("the trunk limit column");
+    }
+    let stood_in = connection
+        .query_one("SELECT to_regclass('trunk_call_slots') IS NULL", &[])
+        .await
+        .expect("whether the table is there")
+        .get::<_, bool>(0);
+    if stood_in {
+        connection
+            .execute(
+                "CREATE TABLE trunk_call_slots (trunk_id uuid NOT NULL, node_id text NOT NULL, \
+                 instance_id uuid, released_at timestamptz)",
+                &[],
+            )
+            .await
+            .expect("the stand-in slots table");
+    }
+    stood_in
+}
+
 async fn publish_claiming(
     test: &TestDatabase,
     tenant: &TenantId,
@@ -4623,9 +4655,19 @@ async fn publish_claiming(
             .await
             .expect("the table the directory reads");
     }
+    let slots_stood_in = stand_in_trunk_limits(database).await;
     let seen = directory::load(database, tenant, now())
         .await
         .expect("directory");
+    if slots_stood_in {
+        database
+            .get()
+            .await
+            .expect("connection")
+            .execute("DROP TABLE trunk_call_slots", &[])
+            .await
+            .expect("the stand-in table removed");
+    }
     if apps_stood_in {
         database
             .get()
@@ -13382,6 +13424,8 @@ async fn an_existing_tls_trunk_keeps_the_plain_media_it_was_already_being_offere
 
 fn ip_trunk(name: &str, networks: &[&str]) -> TrunkSettings {
     TrunkSettings {
+        max_concurrent_calls: None,
+        max_calls_per_second: None,
         preferred_node: None,
         outbound_via_owner: Some(false),
         carries_extensions: false,
@@ -52668,6 +52712,8 @@ async fn a_view_in_an_organisation_is_the_operators_activity_and_ends_with_their
 async fn migration_0153_sends_every_registering_trunks_calls_out_from_its_owner_and_no_others() {
     let (test, tenant, _) = set_up_at(152).await;
     let database = &test.database;
+    // This test migrates no further than 0153, so the stand-in is never in a migration's way.
+    stand_in_trunk_limits(database).await;
     let administrator = the_administrator(&test, &tenant).await;
     let key = MasterKey::new([9; 32]);
     let create = async |settings: TrunkSettings| {

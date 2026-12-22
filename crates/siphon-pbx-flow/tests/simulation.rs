@@ -4913,6 +4913,55 @@ fn an_uncaught_port_with_nothing_said_falls_back_to_the_response_it_stands_for()
     }
 }
 
+/// **The simulator twin of the live stack's trunk-limit step**: a dial out whose only trunk is at its limit, with
+/// nothing wired to `no_route`, answers the caller 503 although the carrier would have answered. The control is
+/// the same flow with the trunk's limit not reached, which the carrier answers.
+#[test]
+fn an_uncaught_dial_out_over_a_trunk_at_its_limit_answers_503_and_with_room_it_is_answered() {
+    let flow = Arc::new(Flow {
+        name: "uncaught".to_owned(),
+        nodes: vec![
+            Node {
+                id: NodeId::from("in"),
+                position: Position::default(),
+                label: None,
+                block: Block::Outbound,
+            },
+            Node {
+                id: NodeId::from("out"),
+                position: Position::default(),
+                label: None,
+                block: dial_out_block(),
+            },
+        ],
+        edges: vec![Edge {
+            from: NodeId::from("in"),
+            port: PortId::from(port::NEXT),
+            to: NodeId::from("out"),
+        }],
+    });
+    let over = |at_limit: &[&str]| {
+        let scenario = Scenario {
+            outside: Some(OutsideAnswer::Answers { after_ms: 2_000 }),
+            trunks_at_limit: at_limit.iter().map(|trunk| TrunkId::from(*trunk)).collect(),
+            ..dialling("0015550100")
+        };
+        run_with(Arc::clone(&flow), &with_trunk(), &scenario)
+    };
+    let full = over(&["carrier"]);
+    assert!(
+        matches!(&full.outcome, Outcome::Relayed { code: 503, .. }),
+        "{:?}",
+        full.outcome
+    );
+    let room = over(&[]);
+    assert!(
+        matches!(&room.outcome, Outcome::DialledOut { .. }),
+        "{:?}",
+        room.outcome
+    );
+}
+
 #[test]
 fn a_caught_port_still_wins_over_relaying() {
     // Wiring the port is how a flow says it has something better to do than pass the answer on.

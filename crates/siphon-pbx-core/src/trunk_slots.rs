@@ -185,10 +185,10 @@ pub async fn hold(
     let counted = transaction
         .query_one(
             &format!(
-                "SELECT count(*) FILTER (WHERE released_at IS NULL AND {}),
+                "SELECT count(*) FILTER (WHERE {}),
                         count(*) FILTER (WHERE held_at > $2::text::timestamptz - {RATE_WINDOW})
                  FROM trunk_call_slots WHERE trunk_id = $1::text::uuid",
-                instances::held_by_a_live_process()
+                held_now()
             ),
             &[&trunk.as_str(), &now],
         )
@@ -235,6 +235,26 @@ pub async fn hold(
         id,
         trunk: trunk.clone(),
     }))
+}
+
+/// The SQL condition that a slot counts towards its trunk's calls at once now: not released, and held by a live
+/// process. The one rule [`hold`] counts by and a trunk's read shows.
+fn held_now() -> String {
+    format!(
+        "released_at IS NULL AND {}",
+        instances::held_by_a_live_process()
+    )
+}
+
+/// A scalar subquery for the calls up on the trunk whose row is `trunks` in the outer query, as [`hold`]
+/// counts them, or NULL for a trunk with no limit, which holds no slots and so counts nothing.
+pub(crate) fn calls_up(trunks: &str) -> String {
+    format!(
+        "CASE WHEN {trunks}.max_concurrent_calls IS NULL AND {trunks}.max_calls_per_second IS NULL THEN NULL
+         ELSE (SELECT count(*) FROM trunk_call_slots
+               WHERE trunk_call_slots.trunk_id = {trunks}.id AND {}) END",
+        held_now()
+    )
 }
 
 /// Let go of `slot`, because its call ended or did not go out over its trunk after all. `true` when it was

@@ -51515,6 +51515,120 @@ async fn an_operator_sets_a_trunks_registration_number_by_name_and_it_is_the_sha
     test.finish().await.expect("cleanup");
 }
 
+// ── a trunk's call limits ────────────────────────────────────────────────────────────────────────────
+
+/// **A trunk's call limits are set and read back with the calls it carries now**, counted as the call actors
+/// count them: a slot held by a live process shows in `calls_up`, and one given back does not. A trunk with no
+/// limit counts nothing, so its `calls_up` is null rather than a zero that would read as counted. A limit out of
+/// range is refused 422, and the control beside each refusal is the same body in range, accepted. The shape is
+/// the one the web app reads (`web/src/api/trunk-limits.fixture.json`); regenerate with
+/// SIPHON_PBX_WRITE_FIXTURES=1.
+#[tokio::test]
+async fn a_trunks_call_limits_are_set_and_read_back_with_the_calls_it_carries_now() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let limited = |concurrent: Value, rate: Value| {
+        let mut trunk = address_trunk("Carrier", &["198.51.100.0/24"]);
+        trunk["max_concurrent_calls"] = concurrent;
+        trunk["max_calls_per_second"] = rate;
+        trunk
+    };
+    for (concurrent, rate) in [
+        (json!(0), Value::Null),
+        (json!(100_001), Value::Null),
+        (Value::Null, json!(0)),
+    ] {
+        let refused = office
+            .json(
+                "POST",
+                "/api/v1/trunks",
+                limited(concurrent.clone(), rate.clone()),
+            )
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{concurrent} at once, {rate} a second: {}",
+            refused.body
+        );
+    }
+    let created = office
+        .json("POST", "/api/v1/trunks", limited(json!(2), json!(100_000)))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.body["max_concurrent_calls"], 2);
+    assert_eq!(created.body["max_calls_per_second"], 100_000);
+    assert_eq!(created.body["calls_up"], 0);
+    let id = created.body["id"].as_str().expect("id").to_owned();
+
+    // A call held on the trunk by a live process shows; given back, it does not.
+    let tenant = tenant_of(&test, "office.test").await;
+    let holder = siphon_pbx_core::instances::register(
+        &test.database,
+        &siphon_pbx_core::instances::NodeId::parse("pbx-node-a").expect("a node id"),
+        &siphon_pbx_core::instances::Role::default(),
+        "test",
+        siphon_pbx_core::migrate::latest_version(),
+    )
+    .await
+    .expect("register");
+    let hold = siphon_pbx_core::trunk_slots::hold(
+        &test.database,
+        &tenant,
+        &siphon_pbx_core::TrunkId::new(id.clone()),
+        siphon_pbx_core::trunk_slots::Direction::In,
+        "call-1@example.invalid",
+        siphon_pbx_core::trunk_slots::Owner {
+            node: &holder.node,
+            instance: Some(&holder.id),
+        },
+        jiff::Timestamp::now(),
+    )
+    .await
+    .expect("hold");
+    let siphon_pbx_core::trunk_slots::Hold::Held(slot) = hold else {
+        panic!("a trunk with room holds a slot, got {hold:?}");
+    };
+    let read = office.get(&format!("/api/v1/trunks/{id}")).await;
+    assert_eq!(read.body["calls_up"], 1, "{}", read.body);
+
+    let mut shape = read.body.clone();
+    shape["id"] = json!("00000000-0000-4000-8000-000000000001");
+    shape["contact_user"] = json!("00000000000040008000000000000001");
+    shape["created_at"] = json!("2026-12-01T10:00:00Z");
+    shape["updated_at"] = json!("2026-12-01T10:00:00Z");
+    let expected = format!("{}\n", serde_json::to_string_pretty(&shape).expect("json"));
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api/trunk-limits.fixture.json");
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "web/src/api/trunk-limits.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+    );
+
+    siphon_pbx_core::trunk_slots::release(&test.database, &slot, jiff::Timestamp::now())
+        .await
+        .expect("release");
+    let read = office.get(&format!("/api/v1/trunks/{id}")).await;
+    assert_eq!(read.body["calls_up"], 0, "{}", read.body);
+
+    // Lifted, the trunk counts nothing: null, not zero.
+    let lifted = office
+        .json(
+            "PUT",
+            &format!("/api/v1/trunks/{id}"),
+            limited(Value::Null, Value::Null),
+        )
+        .await;
+    assert_eq!(lifted.status, StatusCode::OK, "{}", lifted.body);
+    assert_eq!(lifted.body["max_concurrent_calls"], Value::Null);
+    assert_eq!(lifted.body["calls_up"], Value::Null);
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn the_operator_approves_a_wide_trunk_network_waiting_for_it_and_withdraws_the_approval() {
     let test = TestDatabase::migrated().await.expect("test database");

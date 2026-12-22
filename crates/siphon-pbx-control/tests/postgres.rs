@@ -1810,6 +1810,8 @@ async fn carrier_on(
         tenant,
         Some(&MasterKey::new([7; 32])),
         &TrunkSettings {
+            max_concurrent_calls: None,
+            max_calls_per_second: None,
             preferred_node: None,
             outbound_via_owner: Some(false),
             carries_extensions: false,
@@ -2096,6 +2098,8 @@ async fn registering_trunk(
         tenant,
         Some(&MasterKey::new([7; 32])),
         &TrunkSettings {
+            max_concurrent_calls: None,
+            max_calls_per_second: None,
             preferred_node: None,
             outbound_via_owner: Some(false),
             carries_extensions: false,
@@ -2605,6 +2609,8 @@ async fn a_number_nothing_claims_is_owed_a_response_only_where_the_source_is_kno
         &tenant,
         Some(&key),
         &TrunkSettings {
+            max_concurrent_calls: None,
+            max_calls_per_second: None,
             preferred_node: None,
             outbound_via_owner: Some(false),
             carries_extensions: false,
@@ -2645,6 +2651,8 @@ async fn a_number_nothing_claims_is_owed_a_response_only_where_the_source_is_kno
         &tenant,
         Some(&key),
         &TrunkSettings {
+            max_concurrent_calls: None,
+            max_calls_per_second: None,
             preferred_node: None,
             outbound_via_owner: Some(false),
             carries_extensions: false,
@@ -2852,6 +2860,8 @@ async fn a_carrier_known_only_by_a_name_is_owed_a_response_until_its_addresses_a
         &tenant,
         Some(&key),
         &TrunkSettings {
+            max_concurrent_calls: None,
+            max_calls_per_second: None,
             preferred_node: None,
             outbound_via_owner: Some(false),
             carries_extensions: false,
@@ -3036,6 +3046,8 @@ async fn trunks_sharing_one_carrier_host_each_route_with_their_own_account_and_a
     };
     let settings = |name: &str, username: Option<&str>, realm: Option<&str>, networks: &[&str]| {
         TrunkSettings {
+            max_concurrent_calls: None,
+            max_calls_per_second: None,
             preferred_node: None,
             outbound_via_owner: Some(false),
             carries_extensions: false,
@@ -3165,6 +3177,8 @@ async fn a_trunks_route_carries_what_its_carrier_recognises_the_call_by() {
     };
     let by = Actor::User(&administrator);
     let settings = |carrier_identifies_us_by| TrunkSettings {
+        max_concurrent_calls: None,
+        max_calls_per_second: None,
         preferred_node: None,
         outbound_via_owner: Some(false),
         carries_extensions: false,
@@ -5944,6 +5958,8 @@ async fn a_registering_trunk_saved_without_the_setting_leaves_from_its_owner_and
         role: Role::Admin,
     };
     let settings = |name: &str, outbound_via_owner| TrunkSettings {
+        max_concurrent_calls: None,
+        max_calls_per_second: None,
         preferred_node: None,
         outbound_via_owner,
         carries_extensions: false,
@@ -6101,6 +6117,8 @@ async fn a_call_out_through_a_trunk_another_node_owns_leaves_from_that_node_alon
         role: Role::Admin,
     };
     let settings = |outbound_via_owner| TrunkSettings {
+        max_concurrent_calls: None,
+        max_calls_per_second: None,
         preferred_node: None,
         outbound_via_owner: Some(outbound_via_owner),
         carries_extensions: false,
@@ -7055,6 +7073,8 @@ async fn a_short_number_nobody_owns_reaches_the_outbound_flow_while_a_trunk_carr
     let by = Actor::Operator(&operator);
     let key = MasterKey::new([7; 32]);
     let settings = |carries_extensions| TrunkSettings {
+        max_concurrent_calls: None,
+        max_calls_per_second: None,
         preferred_node: None,
         outbound_via_owner: Some(false),
         carries_extensions,

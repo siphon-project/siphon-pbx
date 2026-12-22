@@ -1,5 +1,6 @@
 {
   "authentication": "digest",
+  "calls_up": null,
   "carrier_identifies_us_by": "number",
   "carries_extensions": false,
   "contact_user": "00000000000040008000000000000001",
@@ -10,6 +11,8 @@
   "has_password": true,
   "host": "carrier.invalid",
   "id": "00000000-0000-4000-8000-000000000001",
+  "max_calls_per_second": null,
+  "max_concurrent_calls": null,
   "media": "auto",
   "name": "Carrier",
   "outbound_via_owner": true,
