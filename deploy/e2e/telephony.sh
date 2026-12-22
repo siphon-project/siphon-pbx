@@ -15895,6 +15895,10 @@ cdr_other_token="$(operator_call POST /operator/tokens '{"name": "No CDRs", "sco
   fail "the operator tokens for pulling records were not issued"
 [ "$(token_call "$cdr_other_token" GET "/operator/cdrs" | tail -n 1)" = 403 ] ||
   fail "an operator token without cdrs:read was not refused the records"
+# The delivered set is taken BEFORE paging: calls of earlier steps may still be settling, and a record delivered
+# after the last page was read was never owed to this pull. Read afterwards, it would look missing.
+cdr_delivered_before="$(jq -s -r '[.[] | select(.status == 200) | .cdr_id] | unique | .[]' "$cdr_dir/received.jsonl")"
+[ -n "$cdr_delivered_before" ] || fail "nothing was delivered before the pull, so comparing the two proves nothing"
 cdr_pulled="$work/cdr-pulled.jsonl"
 : >"$cdr_pulled"
 cdr_cursor=""
@@ -15920,7 +15924,7 @@ jq -e -s 'length == (map(.cdr_id) | unique | length)' "$cdr_pulled" >/dev/null |
 while IFS= read -r cdr_delivered; do
   jq -e -s --arg id "$cdr_delivered" 'any(.[]; .cdr_id == $id)' "$cdr_pulled" >/dev/null ||
     fail "the record $cdr_delivered was delivered by the webhook and is not in the pull"
-done < <(jq -s -r '[.[] | select(.status == 200) | .cdr_id] | unique | .[]' "$cdr_dir/received.jsonl")
+done <<<"$cdr_delivered_before"
 for cdr_call in "$cdr_answered:answered" "$cdr_unanswered:no_answer"; do
   jq -e -s --arg call "${cdr_call%%:*}" --arg disposition "${cdr_call##*:}" --arg ref "$cdr_external_ref" \
     'any(.[]; .sip_call_id == $call and .disposition == $disposition and .organisation.external_ref == $ref and .version == 1)' \
