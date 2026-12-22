@@ -157,6 +157,7 @@ pub mod translation_sessions;
 pub mod translators;
 pub mod trunk_hosts;
 pub mod trunk_ownership;
+pub mod trunk_slots;
 pub mod trunks;
 pub mod trusted_proxy;
 pub mod turn_config;

@@ -1430,6 +1430,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 163,
         sql: include_str!("../migrations/0164_queue_owner_leases.sql"),
     },
+    Migration {
+        version: 165,
+        name: "trunk call slots",
+        // **Expanding.** Two nullable columns and a table the release before it never reads; it limits no
+        // trunk, which is what a trunk with no limit set is.
+        compatible_from: 164,
+        sql: include_str!("../migrations/0165_trunk_call_slots.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

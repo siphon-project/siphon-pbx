@@ -1957,7 +1957,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
             125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141,
             142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158,
-            159, 160, 161, 162, 163, 164,
+            159, 160, 161, 162, 163, 164, 165,
         ]
     );
     drop(connection);
@@ -4027,7 +4027,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123,
                 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
                 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
-                156, 157, 158, 159, 160, 161, 162, 163, 164,
+                156, 157, 158, 159, 160, 161, 162, 163, 164, 165,
             ]
         );
     }
@@ -44646,7 +44646,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
             105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
             122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138,
             139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
-            156, 157, 158, 159, 160, 161, 162, 163, 164,
+            156, 157, 158, 159, 160, 161, 162, 163, 164, 165,
         ]
     );
     drop(connection);
@@ -45050,7 +45050,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
             106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
             123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
             140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
-            157, 158, 159, 160, 161, 162, 163, 164
+            157, 158, 159, 160, 161, 162, 163, 164, 165
         ]
     );
     assert_eq!(report.schema_version, latest_version());
@@ -45096,6 +45096,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
     expected.insert("extension_device_credentials".to_owned(), 0);
     expected.insert("pool_member_taken".to_owned(), 0);
     expected.insert("pool_member_places".to_owned(), 0);
+    expected.insert("trunk_call_slots".to_owned(), 0);
     assert_eq!(row_counts(&*connection, "siphon_pbx").await, expected);
     let partitions: i64 = connection
         .query_one(
@@ -55943,4 +55944,471 @@ async fn one_answer_credits_the_answerer_and_the_agents_who_were_away_in_one_tra
         ]
     );
     test.finish().await.expect("cleanup");
+}
+
+// ── a trunk's call limits ────────────────────────────────────────────────────────────────────────────────
+
+mod trunk_call_slots {
+    use super::*;
+    use siphon_pbx_core::TrunkId;
+    use siphon_pbx_core::trunk_slots::{self, Direction, Hold, Limit, Owner, Reached, Slot};
+
+    /// A trunk of `tenant` on the carrier host every test trunk shares, with no limit, set up by the operator
+    /// (who can, in an organisation that has no administrator yet).
+    async fn a_trunk(test: &TestDatabase, tenant: &TenantId, name: &str) -> TrunkId {
+        let operator = the_operator(test).await;
+        trunks::create(
+            &test.database,
+            Actor::Operator(&operator),
+            SecretAuthority::Granted,
+            tenant,
+            None,
+            &ip_trunk(name, &[]),
+        )
+        .await
+        .expect("trunk")
+        .id
+    }
+
+    async fn limit(
+        test: &TestDatabase,
+        trunk: &TrunkId,
+        concurrent: Option<i32>,
+        rate: Option<i32>,
+    ) {
+        test.database
+            .get()
+            .await
+            .expect("connection")
+            .execute(
+                "UPDATE trunks SET max_concurrent_calls = $2, max_calls_per_second = $3
+                 WHERE id = $1::text::uuid",
+                &[&trunk.as_str(), &concurrent, &rate],
+            )
+            .await
+            .expect("limit");
+    }
+
+    fn owner(holder: &instances::Registration) -> Owner<'_> {
+        Owner {
+            node: &holder.node,
+            instance: Some(&holder.id),
+        }
+    }
+
+    async fn hold_at(
+        test: &TestDatabase,
+        tenant: &TenantId,
+        trunk: &TrunkId,
+        holder: &instances::Registration,
+        call: &str,
+        at: jiff::Timestamp,
+    ) -> Hold {
+        trunk_slots::hold(
+            &test.database,
+            tenant,
+            trunk,
+            Direction::In,
+            call,
+            owner(holder),
+            at,
+        )
+        .await
+        .expect("hold")
+    }
+
+    fn held(hold: Hold) -> Slot {
+        match hold {
+            Hold::Held(slot) => slot,
+            other => panic!("the call should have been let through holding a slot, got {other:?}"),
+        }
+    }
+
+    async fn rows(test: &TestDatabase) -> i64 {
+        test.database
+            .get()
+            .await
+            .expect("connection")
+            .query_one("SELECT count(*) FROM trunk_call_slots", &[])
+            .await
+            .expect("count")
+            .get(0)
+    }
+
+    /// A trunk's concurrent limit refuses the call past it and names itself, and each refusal has its accepted
+    /// twin: the call one below the limit goes through, so does the next once one ends, and so does a call over
+    /// another organisation's trunk on the very same carrier host, which a limit counted by source address would
+    /// have refused with it.
+    #[tokio::test]
+    async fn a_trunks_concurrent_limit_refuses_the_call_past_it_and_lets_the_one_below_it_through()
+    {
+        let (test, tenant, _) = set_up().await;
+        let database = &test.database;
+        let operator = the_operator(&test).await;
+        let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
+            .await
+            .expect("second organisation");
+        let holder = node(database, "pbx-node-a").await;
+        let ours = a_trunk(&test, &tenant, "Carrier").await;
+        let theirs = a_trunk(&test, &other, "Carrier").await;
+        let now = jiff::Timestamp::now();
+
+        // No limit: the call goes through and nothing is written.
+        assert_eq!(
+            hold_at(&test, &tenant, &ours, &holder, "free@example.invalid", now).await,
+            Hold::Unlimited
+        );
+        assert_eq!(rows(&test).await, 0, "an unlimited trunk holds nothing");
+
+        limit(&test, &ours, Some(2), None).await;
+        limit(&test, &theirs, Some(1), None).await;
+        let first = held(hold_at(&test, &tenant, &ours, &holder, "one@example.invalid", now).await);
+        held(hold_at(&test, &tenant, &ours, &holder, "two@example.invalid", now).await);
+        assert_eq!(
+            hold_at(&test, &tenant, &ours, &holder, "three@example.invalid", now).await,
+            Hold::Refused(Reached {
+                limit: Limit::Concurrent,
+                most: 2
+            })
+        );
+        // The other organisation's trunk on the same host is a pool of its own.
+        held(
+            hold_at(
+                &test,
+                &other,
+                &theirs,
+                &holder,
+                "theirs@example.invalid",
+                now,
+            )
+            .await,
+        );
+
+        // Letting one go makes room for exactly one.
+        assert!(
+            trunk_slots::release(database, &first, now)
+                .await
+                .expect("release")
+        );
+        assert!(
+            !trunk_slots::release(database, &first, now)
+                .await
+                .expect("release again"),
+            "a slot is let go once"
+        );
+        held(hold_at(&test, &tenant, &ours, &holder, "three@example.invalid", now).await);
+        assert!(matches!(
+            hold_at(&test, &tenant, &ours, &holder, "four@example.invalid", now).await,
+            Hold::Refused(_)
+        ));
+        test.finish().await.expect("cleanup");
+    }
+
+    /// The rate counts the calls that started in the last second, ended or not, and stops counting them once
+    /// the second has passed; the accepted twin of each refusal is the call a second later.
+    #[tokio::test]
+    async fn a_trunks_rate_limit_counts_the_calls_that_started_in_the_last_second_ended_or_not() {
+        let (test, tenant, _) = set_up().await;
+        let holder = node(&test.database, "pbx-node-a").await;
+        let trunk = a_trunk(&test, &tenant, "Carrier").await;
+        limit(&test, &trunk, None, Some(2)).await;
+        let start = jiff::Timestamp::now();
+
+        let first = held(
+            hold_at(
+                &test,
+                &tenant,
+                &trunk,
+                &holder,
+                "one@example.invalid",
+                start,
+            )
+            .await,
+        );
+        let second = held(
+            hold_at(
+                &test,
+                &tenant,
+                &trunk,
+                &holder,
+                "two@example.invalid",
+                start,
+            )
+            .await,
+        );
+        let refused = Hold::Refused(Reached {
+            limit: Limit::Rate,
+            most: 2,
+        });
+        assert_eq!(
+            hold_at(
+                &test,
+                &tenant,
+                &trunk,
+                &holder,
+                "three@example.invalid",
+                start
+            )
+            .await,
+            refused
+        );
+        // Ending both calls frees no rate: they still started in this second.
+        trunk_slots::release(&test.database, &first, start)
+            .await
+            .expect("release");
+        trunk_slots::release(&test.database, &second, start)
+            .await
+            .expect("release");
+        let a_moment_later = start + jiff::SignedDuration::from_millis(500);
+        assert_eq!(
+            hold_at(
+                &test,
+                &tenant,
+                &trunk,
+                &holder,
+                "three@example.invalid",
+                a_moment_later
+            )
+            .await,
+            refused
+        );
+        let past_the_second = start + jiff::SignedDuration::from_millis(1100);
+        held(
+            hold_at(
+                &test,
+                &tenant,
+                &trunk,
+                &holder,
+                "three@example.invalid",
+                past_the_second,
+            )
+            .await,
+        );
+        test.finish().await.expect("cleanup");
+    }
+
+    /// A slot held by a process that stopped beating stops counting, with nothing having to release it. The
+    /// control: while that process is a member, its slot holds the trunk at its limit against another node too.
+    #[tokio::test]
+    async fn a_slot_held_by_a_process_that_is_gone_stops_counting_against_the_trunk() {
+        let (test, tenant, _) = set_up().await;
+        let database = &test.database;
+        let on_a = node(database, "pbx-node-a").await;
+        let on_b = node(database, "pbx-node-b").await;
+        let trunk = a_trunk(&test, &tenant, "Carrier").await;
+        limit(&test, &trunk, Some(1), None).await;
+        let now = jiff::Timestamp::now();
+
+        held(hold_at(&test, &tenant, &trunk, &on_a, "on-a@example.invalid", now).await);
+        assert!(
+            matches!(
+                hold_at(&test, &tenant, &trunk, &on_b, "on-b@example.invalid", now).await,
+                Hold::Refused(_)
+            ),
+            "the control: node a's call holds the trunk at its limit for node b too"
+        );
+        database
+            .get()
+            .await
+            .expect("connection")
+            .execute(
+                "UPDATE instances SET last_seen = now() - interval '5 minutes' WHERE node_id = 'pbx-node-a'",
+                &[],
+            )
+            .await
+            .expect("age the node");
+        held(hold_at(&test, &tenant, &trunk, &on_b, "on-b@example.invalid", now).await);
+        test.finish().await.expect("cleanup");
+    }
+
+    /// Many calls racing for the last place on a trunk, from several connections at once: exactly one is let
+    /// through. Without the trunk's lock each would count the same zero and all would be.
+    #[tokio::test]
+    async fn calls_racing_for_a_trunks_last_place_let_exactly_one_through() {
+        let (test, tenant, _) = set_up().await;
+        let holder = node(&test.database, "pbx-node-a").await;
+        let trunk = a_trunk(&test, &tenant, "Carrier").await;
+        limit(&test, &trunk, Some(1), None).await;
+        let now = jiff::Timestamp::now();
+
+        let racers = (0..8).map(|index| {
+            let database = test.database.clone();
+            let tenant = tenant.clone();
+            let trunk = trunk.clone();
+            let node = holder.node.clone();
+            let instance = holder.id.clone();
+            tokio::spawn(async move {
+                trunk_slots::hold(
+                    &database,
+                    &tenant,
+                    &trunk,
+                    Direction::Out,
+                    &format!("racer-{index}@example.invalid"),
+                    Owner {
+                        node: &node,
+                        instance: Some(&instance),
+                    },
+                    now,
+                )
+                .await
+                .expect("hold")
+            })
+        });
+        let mut through = 0;
+        let mut refused = 0;
+        for racer in racers.collect::<Vec<_>>() {
+            match racer.await.expect("racer") {
+                Hold::Held(_) => through += 1,
+                Hold::Refused(_) => refused += 1,
+                Hold::Unlimited => panic!("the trunk is limited"),
+            }
+        }
+        assert_eq!((through, refused), (1, 7));
+        test.finish().await.expect("cleanup");
+    }
+
+    /// The store drains: once calls have ended and their second has passed, a slot taken on the trunk deletes
+    /// what is spent, and `prune` deletes it on a trunk nobody calls over. A call still up is never deleted.
+    #[tokio::test]
+    async fn spent_slots_are_deleted_and_a_call_still_up_keeps_its_slot() {
+        let (test, tenant, _) = set_up().await;
+        let database = &test.database;
+        let holder = node(database, "pbx-node-a").await;
+        let busy = a_trunk(&test, &tenant, "Busy").await;
+        let idle = a_trunk(&test, &tenant, "Idle").await;
+        limit(&test, &busy, Some(100), None).await;
+        limit(&test, &idle, Some(100), None).await;
+        let start = jiff::Timestamp::now();
+
+        for index in 0..5 {
+            let slot = held(
+                hold_at(
+                    &test,
+                    &tenant,
+                    &busy,
+                    &holder,
+                    &format!("busy-{index}@example.invalid"),
+                    start,
+                )
+                .await,
+            );
+            trunk_slots::release(database, &slot, start)
+                .await
+                .expect("release");
+        }
+        let still_up =
+            held(hold_at(&test, &tenant, &idle, &holder, "up@example.invalid", start).await);
+        for index in 0..3 {
+            let slot = held(
+                hold_at(
+                    &test,
+                    &tenant,
+                    &idle,
+                    &holder,
+                    &format!("idle-{index}@example.invalid"),
+                    start,
+                )
+                .await,
+            );
+            trunk_slots::release(database, &slot, start)
+                .await
+                .expect("release");
+        }
+        assert_eq!(rows(&test).await, 9);
+
+        let later = start + jiff::SignedDuration::from_secs(5);
+        // A call over the busy trunk deletes its five spent slots and holds one: the idle trunk's stay.
+        let next = held(
+            hold_at(
+                &test,
+                &tenant,
+                &busy,
+                &holder,
+                "next@example.invalid",
+                later,
+            )
+            .await,
+        );
+        assert_eq!(rows(&test).await, 5, "1 new on busy, 4 on idle");
+        // Prune takes the idle trunk's three spent slots and leaves the two calls that are up.
+        assert_eq!(trunk_slots::prune(database, later).await.expect("prune"), 3);
+        assert_eq!(rows(&test).await, 2);
+
+        trunk_slots::release(database, &still_up, later)
+            .await
+            .expect("release");
+        trunk_slots::release(database, &next, later)
+            .await
+            .expect("release");
+        let after = later + jiff::SignedDuration::from_secs(5);
+        assert_eq!(trunk_slots::prune(database, after).await.expect("prune"), 2);
+        assert_eq!(rows(&test).await, 0, "back to the baseline");
+        test.finish().await.expect("cleanup");
+    }
+
+    /// Another organisation's trunk is not found, however it is limited; the control is the same call over the
+    /// organisation's own trunk.
+    #[tokio::test]
+    async fn a_slot_is_only_taken_on_the_organisations_own_trunk() {
+        let (test, tenant, _) = set_up().await;
+        let database = &test.database;
+        let operator = the_operator(&test).await;
+        let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
+            .await
+            .expect("second organisation");
+        let holder = node(database, "pbx-node-a").await;
+        let theirs = a_trunk(&test, &other, "Carrier").await;
+        limit(&test, &theirs, Some(5), None).await;
+        let now = jiff::Timestamp::now();
+
+        let refused = trunk_slots::hold(
+            database,
+            &tenant,
+            &theirs,
+            Direction::Out,
+            "stranger@example.invalid",
+            owner(&holder),
+            now,
+        )
+        .await;
+        assert!(
+            matches!(refused, Err(Error::NotFound("trunk"))),
+            "{refused:?}"
+        );
+        held(hold_at(&test, &other, &theirs, &holder, "own@example.invalid", now).await);
+        test.finish().await.expect("cleanup");
+    }
+
+    /// The database refuses a limit of zero or one past the maximum, so no path can store a trunk that refuses
+    /// every call by accident; the control is the maximum itself.
+    #[tokio::test]
+    async fn a_trunk_limit_outside_one_to_the_maximum_is_refused_by_the_database() {
+        let (test, tenant, _) = set_up().await;
+        let trunk = a_trunk(&test, &tenant, "Carrier").await;
+        let connection = test.database.get().await.expect("connection");
+        let most = i32::try_from(trunk_slots::MAX_LIMIT).expect("fits");
+        for column in ["max_concurrent_calls", "max_calls_per_second"] {
+            for refused in [0, most + 1] {
+                assert!(
+                    connection
+                        .execute(
+                            &format!("UPDATE trunks SET {column} = $2 WHERE id = $1::text::uuid"),
+                            &[&trunk.as_str(), &refused],
+                        )
+                        .await
+                        .is_err(),
+                    "{column} = {refused}"
+                );
+            }
+            connection
+                .execute(
+                    &format!("UPDATE trunks SET {column} = $2 WHERE id = $1::text::uuid"),
+                    &[&trunk.as_str(), &most],
+                )
+                .await
+                .expect("the maximum is a limit");
+        }
+        drop(connection);
+        test.finish().await.expect("cleanup");
+    }
 }

@@ -88,16 +88,13 @@ pub struct Owner<'a> {
 /// The SQL condition that a session row holds a slot a running process stands behind, for a query over
 /// `translation_sessions` with the time as `$1` (text, cast to timestamptz).
 ///
-/// A row naming its process is alive while that process is a live member. A row naming only a node is judged by
-/// the node. **Never by the node of a row that names its process**: the old and the new release of an upgrade in
-/// place share a node id, and the old one's calls are live.
+/// A row naming its process is alive while that process is a live member, by
+/// [`instances::held_by_a_live_process`].
 fn holding() -> String {
     format!(
         "(node_id IS NOT NULL AND released_at IS NULL AND expires_at > $1::text::timestamptz
-          AND ((instance_id IS NOT NULL AND instance_id IN ({}))
-               OR (instance_id IS NULL AND node_id IN ({}))))",
-        instances::live_instances(),
-        instances::live_nodes()
+          AND {})",
+        instances::held_by_a_live_process()
     )
 }
 

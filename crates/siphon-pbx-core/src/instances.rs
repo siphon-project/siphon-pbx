@@ -348,6 +348,18 @@ pub fn live_nodes() -> String {
     )
 }
 
+/// The SQL condition that a row naming its process in `instance_id` and its node in `node_id` is still stood
+/// behind by a live member: the process, when the row names one, otherwise the node. **Never the node of a row
+/// that names its process**: the old and the new release of an upgrade in place share a node id, and the old
+/// one's calls are live. The one rule every per-call slot (a translated call's, a trunk call's) is counted by.
+pub(crate) fn held_by_a_live_process() -> String {
+    format!(
+        "((instance_id IS NOT NULL AND instance_id IN ({})) OR (instance_id IS NULL AND node_id IN ({})))",
+        live_instances(),
+        live_nodes()
+    )
+}
+
 /// A subquery naming the node id of every member that serves a siphon-sip: the nodes that take part in
 /// [`crate::trunk_ownership`]. Membership by the same rule as [`live_nodes`].
 pub fn live_trunk_nodes() -> String {
