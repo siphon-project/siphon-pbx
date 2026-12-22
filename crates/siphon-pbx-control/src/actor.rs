@@ -511,7 +511,8 @@ pub enum Ending {
     /// Nothing claimed the number and the call came from a source no organisation has any
     /// relationship with, so it was abandoned without being answered.
     Dropped,
-    /// The number's flow could not be looked up.
+    /// Something the call needed before its flow could not be looked up: the number's flow, or the limits of
+    /// the trunk it came in on.
     LookupFailed,
     /// The call was to or from an organisation the operator has disabled, and was refused.
     OrganisationDisabled,
@@ -1310,21 +1311,14 @@ pub async fn run(
     .await
     {
         Arrival::Through { trunk, slot } => (trunk, slot),
-        Arrival::Refused { trunk, reached } => {
-            tracing::info!(
-                sip_call_id = handover.sip_call_id,
-                %number,
-                organisation = %tenant,
-                trunk = trunk.as_str(),
-                %reached,
-                "the call came in over a trunk at its limit; refusing it 503"
-            );
+        // Logged where it was decided, with the trunk and the limit or the error.
+        Arrival::Refused(ending) => {
             return refuse(
                 control,
                 &handover.sip_call_id,
                 503,
                 "Service Unavailable",
-                Ending::TrunkAtLimit,
+                ending,
             )
             .await;
         }
@@ -3208,8 +3202,8 @@ impl Calling<'_> {
 
     /// Ask `trunk`'s limits to let a call out of this one through it. `true` when it may go, holding the
     /// trunk's slot when the trunk is limited, for as long as `until` says; `false` when a limit refuses it
-    /// now, so the trunk is skipped as one that cannot take the call. A failure to ask lets it through
-    /// uncounted, loudly: see [`admit_from_its_trunk`] for why a limit never fails closed.
+    /// now, or when the limits cannot be read, so the trunk is skipped as one that cannot take the call: see
+    /// [`admit_from_its_trunk`] for why a limit that cannot be checked refuses.
     async fn may_go_out_through(
         &mut self,
         services: &Services,
@@ -3252,9 +3246,9 @@ impl Calling<'_> {
                     sip_call_id = self.sip_call_id,
                     trunk = trunk.as_str(),
                     %error,
-                    "the trunk's call limits could not be checked; the call goes out through it uncounted"
+                    "the trunk's call limits could not be checked; skipping it"
                 );
-                true
+                false
             }
         }
     }
@@ -10819,11 +10813,10 @@ enum Arrival {
         trunk: InboundTrunk,
         slot: Option<crate::trunk_slots::HeldTrunk>,
     },
-    /// The trunk is at a limit now: the call is refused before any flow runs.
-    Refused {
-        trunk: siphon_pbx_core::TrunkId,
-        reached: siphon_pbx_core::trunk_slots::Reached,
-    },
+    /// Refused `503` before any flow runs, ending as this says: [`Ending::TrunkAtLimit`] for a trunk at a
+    /// limit now, [`Ending::LookupFailed`] when which trunk it came in on, or that trunk's limits, could not
+    /// be read, since whether a limit allows it cannot then be told.
+    Refused(Ending),
 }
 
 /// Find the trunk a call from outside came in over and let it through that trunk's limits.
@@ -10833,9 +10826,9 @@ enum Arrival {
 /// organisation's own one at the source (`FlowResolver::inbound_trunk`), never any trunk at that address: two
 /// organisations on one carrier are two pools of channels, and a call to one never counts against the other.
 ///
-/// **A failure lets the call through, loudly.** A limit is a carrier's capacity, not a gate a stranger is
-/// kept out by: a carrier past it refuses the call itself. Refusing every call from outside while the
-/// database is away would take the telephony down for a deployment that limits no trunk at all.
+/// **A failure refuses the call** (logged at error level here): a limit is never exceeded on a guess. The
+/// price, chosen deliberately, is that calls from outside are refused while the database is away, on a
+/// trunk with no limit too, since which trunk it is cannot be read either.
 async fn admit_from_its_trunk(
     services: &Services,
     tenant: &TenantId,
@@ -10858,10 +10851,12 @@ async fn admit_from_its_trunk(
         Err(error) => {
             tracing::error!(
                 sip_call_id,
+                organisation = %tenant,
+                %source,
                 %error,
-                "the trunk this call came in on could not be looked up; it is let through uncounted and its record leaves the trunk unnamed"
+                "the trunk this call came in on could not be looked up, so its limits cannot be checked; refusing the call 503"
             );
-            None
+            return Arrival::Refused(Ending::LookupFailed);
         }
     };
     let Some(trunk) = trunk else {
@@ -10888,18 +10883,24 @@ async fn admit_from_its_trunk(
             trunk: InboundTrunk::Asked(Some(trunk)),
             slot,
         },
-        Ok(crate::trunk_slots::Admission::Refused(reached)) => Arrival::Refused { trunk, reached },
+        Ok(crate::trunk_slots::Admission::Refused(reached)) => {
+            tracing::info!(
+                sip_call_id,
+                organisation = %tenant,
+                trunk = trunk.as_str(),
+                %reached,
+                "the call came in over a trunk at its limit; refusing it 503"
+            );
+            Arrival::Refused(Ending::TrunkAtLimit)
+        }
         Err(error) => {
             tracing::error!(
                 sip_call_id,
                 trunk = trunk.as_str(),
                 %error,
-                "the trunk's call limits could not be checked; the call is let through uncounted"
+                "the trunk's call limits could not be checked; refusing the call 503"
             );
-            Arrival::Through {
-                trunk: InboundTrunk::Asked(Some(trunk)),
-                slot: None,
-            }
+            Arrival::Refused(Ending::LookupFailed)
         }
     }
 }
@@ -36449,25 +36450,25 @@ pub(crate) mod tests {
         assert_eq!(the_only_record(&finished).details.outbound_trunk, None);
     }
 
+    /// **A call whose trunk cannot be looked up is refused `503`**: which trunk's limits apply cannot be told,
+    /// and a limit is never exceeded on a guess. The control is the same call with the lookup working, which
+    /// runs its flow and names the trunk (above).
     #[tokio::test(start_paused = true)]
-    async fn a_trunk_that_cannot_be_looked_up_leaves_the_record_unnamed_and_the_call_recorded() {
-        let mut from_a_carrier = handover(Some(NUMBER));
-        from_a_carrier.call.source_address = Some("192.0.2.10".parse().expect("address"));
+    async fn a_call_whose_trunk_cannot_be_looked_up_is_refused_503_and_not_recorded() {
         let mut resolver =
             FakeResolver::new(Lookup::Live(hang_up_flow())).called_in_from_elsewhere();
         resolver.inbound_trunk_fails = true;
-        let finished = run_call_with(
-            resolver,
-            from_a_carrier,
+        let finished = carrier_call(resolver, Plan::default()).await;
+        assert_eq!(finished.rejects, vec![(503, "Service Unavailable")]);
+        assert_eq!(finished.summary.ending, Ending::LookupFailed);
+        assert!(finished.records.is_empty());
+
+        let finished = carrier_call(
+            FakeResolver::new(Lookup::Live(hang_up_flow())).called_in_from_elsewhere(),
             Plan::default(),
-            FakeHistory::default(),
         )
         .await;
-        let record = the_only_record(&finished);
-        assert_eq!(record.details.inbound_trunk, None);
-        // Still a whole record: the answer to the caller and the path were not lost with the lookup.
-        assert_eq!(record.final_code, Some(480));
-        assert_eq!(visited(record), vec!["inbound", "bye"]);
+        assert_eq!(visited(the_only_record(&finished)), vec!["inbound", "bye"]);
     }
 
     // ── a trunk's call limits ─────────────────────────────────────────────────────────────────────────
@@ -36547,26 +36548,29 @@ pub(crate) mod tests {
         assert!(finished.trunk_slots_taken.is_empty());
     }
 
-    /// A limit that cannot be checked lets the call through, uncounted: a limit is a carrier's capacity, and the
-    /// telephony does not go down with the database. The trunk is still named in the record.
+    /// **A trunk whose limits cannot be read refuses the call `503`**, before any flow runs: a limit is never
+    /// exceeded on a guess. The control is the same call, on the same trunk with room, once the limits read.
     #[tokio::test(start_paused = true)]
-    async fn a_trunk_limit_that_cannot_be_checked_lets_the_call_through_uncounted() {
-        let finished = carrier_call(
-            FakeResolver::new(Lookup::Live(hang_up_flow())).called_in_from_elsewhere(),
-            Plan {
-                trunk_limits: vec![(TRUNK_ID, 0)],
-                trunk_slots_fail: true,
-                ..Plan::default()
-            },
-        )
-        .await;
-        let record = the_only_record(&finished);
-        assert_eq!(visited(record), vec!["inbound", "bye"]);
-        assert_eq!(
-            record.details.inbound_trunk,
-            Some(siphon_pbx_core::TrunkId::new(TRUNK_ID))
-        );
-        assert!(finished.trunk_slots_taken.is_empty());
+    async fn a_call_over_a_trunk_whose_limits_cannot_be_read_is_refused_503() {
+        let over = |unreadable: bool| {
+            carrier_call(
+                FakeResolver::new(Lookup::Live(hang_up_flow())).called_in_from_elsewhere(),
+                Plan {
+                    trunk_limits: vec![(TRUNK_ID, 5)],
+                    trunk_slots_fail: unreadable,
+                    ..Plan::default()
+                },
+            )
+        };
+        let refused = over(true).await;
+        assert_eq!(refused.rejects, vec![(503, "Service Unavailable")]);
+        assert_eq!(refused.summary.ending, Ending::LookupFailed);
+        assert!(refused.records.is_empty(), "no flow ran");
+        assert!(refused.trunk_slots_taken.is_empty());
+
+        let through = over(false).await;
+        assert_eq!(visited(the_only_record(&through)), vec!["inbound", "bye"]);
+        assert_eq!(through.trunk_slots_taken.len(), 1);
     }
 
     /// A dial out over two trunks, `first` and `second`.
@@ -36663,6 +36667,33 @@ pub(crate) mod tests {
         )
         .await;
         assert_eq!(finished.trunk_slots_taken.len(), 2);
+        assert_eq!(finished.trunk_slots_left, 0);
+    }
+
+    /// A dial out skips a trunk whose limits cannot be read, as one with no room, and goes out through the next.
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_out_skips_a_trunk_whose_limits_cannot_be_read() {
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(dial_out_over_two_trunks())),
+            handover(Some("0015550100")),
+            Plan {
+                ring: Some(RingResult::Answered),
+                trunk_limits: vec![("first", 5), ("second", 5)],
+                // The first hold, on `first`, fails.
+                trunk_slots_fail: true,
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.dials_out[0].len(), 1, "{:?}", finished.dials_out);
+        assert_eq!(
+            finished.trunk_slots_taken,
+            vec![(
+                "second".to_owned(),
+                siphon_pbx_core::trunk_slots::Direction::Out
+            )]
+        );
         assert_eq!(finished.trunk_slots_left, 0);
     }
 
