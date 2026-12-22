@@ -37,6 +37,16 @@
 #   B2e a source blocked on both     the same source fails digest authentication against both nodes and is listed
 #       nodes                            by either node's System view once per node; one lift through the first
 #                                        node is reported done by both, and neither node's ban store holds it
+#   B4  a blind transfer to the         201 on the first node answers a carrier-style caller and REFERs to 202 on
+#       other node                       the second: the transfer goes through the second node's hop and the
+#                                        caller's audio crosses both engines; 204, on the first node, is the
+#                                        control and takes no hop.
+#   B5  a bot's warm consult of an      the same shape with a voice bot: the bot asks for a warm transfer to 202
+#       extension on the other node      (second node) and then to 204 (first node). The consult is an originate
+#                                        the first node places itself, so it carries the signed hop to the
+#                                        second node, 202 takes it and is joined to the caller, the audio
+#                                        crosses both engines and the second node counts one hop; the consult
+#                                        of 204 takes none.
 #   B3  forged hops                     a hop header from outside the cluster network, and one with a bad MAC
 #                                        from inside it, are both dropped without an answer and counted; the
 #                                        valid hops of B1 and B2 beside them are the positive control
@@ -1589,6 +1599,151 @@ sleep 2
   fail "a transfer to 204, registered on the first node, was served as a hop by the second"
 
 step "a blind transfer to an extension registered on the other node goes through that node, and to one here does not: passed"
+
+# ── B5: a voice bot's warm consult of an extension on the other node ─────────────────────────────────────
+
+step "B5: a voice bot on the first node consults 202 on the second through the signed hop, and 204 on the first without one"
+# The consult is an `originate` this node places itself. siphon-sip resolves an `{aor}` originate against its own
+# registrar, so before the hop the consult to 202 (registered on the second node) was refused and the caller was
+# given back to the bot for a destination that was on. It now goes to the second node's siphon-sip with the signed
+# hop, which rings 202 from its own registrar; the bot's accept joins the caller to it. 204 is registered on the
+# first node: the same consult there is the control, and takes no hop.
+b5_number="+15550117"
+b5_bot_address="$first_prefix.4"
+b5_bot_port=9004
+b5_bot_secret="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+cp "$here/phone_takes_consult_uas.xml" "$work/scenarios/phone_takes_consult_uas.xml"
+b5_bot_id="$(api_call POST /voice-bots "$(jq -cn --arg endpoint "ws://$b5_bot_address:$b5_bot_port/stream" \
+  --arg secret "$b5_bot_secret" '{name: "Consulting assistant", endpoint: $endpoint, secret: $secret}')" | jq -r .id)"
+[ -n "$b5_bot_id" ] && [ "$b5_bot_id" != null ] || fail "the voice bot of B5 was not configured"
+api_call PUT /settings/transfer-destinations '{"destinations": [
+  {"name": "far", "description": "A desk on the other node", "target": {"extension": "202"}, "modes": ["warm"]},
+  {"name": "near", "description": "A desk on this node", "target": {"extension": "204"}, "modes": ["warm"]}],
+  "allow_any_number": false}' | jq -e '.destinations | length == 2' >/dev/null ||
+  fail "the warm transfer destinations for the bot of B5 were not set"
+api_call POST /trunks/numbers "$(jq -cn --arg number "$b5_number" '{from: $number}')" >/dev/null ||
+  fail "$b5_number was not added to the organisation's numbers"
+b5_flow="$(api_call POST /flows '{"name": "Assistant that consults"}' | jq -r .id)"
+api_call PUT "/flows/$b5_flow/draft" "$(jq -cn --arg bot "$b5_bot_id" --arg number "$b5_number" '{revision: 1, flow: {
+  name: "Assistant that consults",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: [$number]}},
+    {id: "talk", position: {x: 200, y: 0}, block: {type: "voice_bot", bot: $bot,
+      instructions: "Help the caller, and hand them on to a desk if they ask.", max_secs: 90}},
+    {id: "done", position: {x: 400, y: 0}, block: {type: "hang_up"}},
+    {id: "no-bot", position: {x: 400, y: 100}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "talk"},
+    {from: "talk", port: "completed", to: "done"},
+    {from: "talk", port: "unavailable", to: "no-bot"}
+  ]}}')" | jq -e '.validation.issues == []' >/dev/null || fail "the consulting assistant flow does not validate"
+api_call POST "/flows/$b5_flow/publish" '{"revision": 2}' | jq -e '.result == "published"' >/dev/null ||
+  fail "the consulting assistant flow was not published"
+# b5_consult <destination name> <extension> <stack function of its node> <its address> <its sipp port> <its media
+# port> <our sipp port>: the caller reaches the bot on the first node, which asks for a warm transfer to the
+# destination; the extension's phone takes the consult and the call.
+b5_consult() {
+  local destination="$1" extension="$2" node="$3" address="$4" phone_port="$5" media_port="$6" caller_port="$7"
+  local phone bot call_id seen engine_before_first engine_before_node first_legs node_legs caller_in phone_out
+  phone="$(sipp_detached -sf /scenarios/phone_takes_consult_uas.xml \
+    -i "$address" -p "$phone_port" -mi "$address" -mp "$media_port" -m 1 -timeout 150s)"
+  bot="$(docker run --detach --network host --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+    python /scenarios/stub_bot.py --host "$b5_bot_address" --port "$b5_bot_port" \
+    --pbx "http://$first_address:$port" --secret "$b5_bot_secret" \
+    --finish --listen-secs 2 --linger-secs 1 --calls 2 --consult accept \
+    --transfer "$(jq -cn --arg destination "$destination" \
+      '[{destination: $destination, mode: "warm", summary: "wants to change an order"}]')")"
+  phone_containers+=("$bot")
+  local listening=""
+  for _ in $(seq 40); do
+    [ "$(docker logs "$bot" 2>&1 | grep -c "is listening on" || true)" -ge 1 ] && listening=1 && break
+    sleep 0.25
+  done
+  [ -n "$listening" ] || fail "the stub bot of B5 did not start listening"
+  engine_before_first="$(engine_log first | wc -l)"
+  engine_before_node="$(engine_log "$node" | wc -l)"
+  call_id="cluster-b5-$extension-$(date +%s%N)@example.invalid"
+  sipp -sf /scenarios/invite_transferred_uac.xml -i "$first_address" -p "$caller_port" \
+    -mi "$first_address" -mp "$((caller_port + 1000))" -s "$b5_number" -cid_str "$call_id" \
+    -m 1 -timeout 120s -timeout_error "$first_address:5060" >"$work/sipp-b5-$extension.log" 2>&1 || {
+    tail -n 40 "$work/sipp-b5-$extension.log" >&2
+    docker logs "$phone" 2>&1 | tail -n 40 >&2
+    docker logs "$bot" 2>&1 | tail -n 20 >&2
+    fail "the caller of the bot was not joined to $extension by the bot's warm transfer"
+  }
+  phone_passed "$phone" "$extension takes the bot's consult and is joined to the caller"
+  timeout 60 docker wait "$bot" >/dev/null 2>&1 || true
+  docker logs "$bot" >"$work/b5-bot-$extension.txt" 2>&1 || true
+  seen="$(sed -n 's/^served: //p' "$work/b5-bot-$extension.txt" | jq -s -c .)"
+  # The caller's own bot is told the transfer completed and the consult's is asked once and accepts, on a
+  # session of its own; a consult that was refused would have given the caller back to the bot instead.
+  jq -e '[.[] | select(.consult != true and .reattached != true)] | length == 1 and (.[0]
+    | .transfers[0].status == 200 and .transfers[0].body == {outcome: "completed"})' <<<"$seen" >/dev/null ||
+    fail "the caller's bot was not told its warm transfer to $extension completed: $seen"
+  jq -e '[.[] | select(.reattached == true)] | length == 0' <<<"$seen" >/dev/null ||
+    fail "the caller was given back to the bot after the warm transfer to $extension: $seen"
+  jq -e '[.[] | select(.consult == true)] | length == 1 and (.[0] | .brief.kind == "consult"
+    and .report == {outcome: "accept"} and .report_status == 204)' <<<"$seen" >/dev/null ||
+    fail "the consult to $extension did not reach a bot on a session of its own that accepted: $seen"
+  # The audio: the caller's own leg on the first node's engine, and the extension's leg on the engine of the node
+  # that holds it.
+  for _ in $(seq 30); do
+    first_legs="$(engine_log first | tail -n +"$((engine_before_first + 1))")"
+    node_legs="$(engine_log "$node" | tail -n +"$((engine_before_node + 1))")"
+    caller_in="$(leg_counter "$first_legs" 'leg="near" tag="[0-9]+SIPpTag' packets_in)"
+    phone_out="$(leg_counter "$node_legs" "remote=$(escaped "$address"):$media_port" packets_out)"
+    [ "${caller_in:-0}" -gt 0 ] && [ "${phone_out:-0}" -gt 0 ] && break
+    sleep 1
+  done
+  printf '   (consult of %s: caller in %s on the first engine, the engine toward the extension %s)\n' \
+    "$extension" "${caller_in:-?}" "${phone_out:-?}"
+  [ "${caller_in:-0}" -gt 0 ] || fail "no audio from the caller reached the first node's engine: $first_legs"
+  [ "${phone_out:-0}" -gt 0 ] || fail "no audio reached $extension through its node's engine: $node_legs"
+  B5_CALL_ID="$call_id"
+  B5_FIRST_LEGS="$first_legs"
+  B5_NODE_LEGS="$node_legs"
+}
+# b5_record_holds_the_consult_to <extension> <destination>: the record's evidence that the transfer was the bot's
+# warm one to that destination and that the consult leg to the extension was placed and answered.
+b5_record_holds_the_consult_to() {
+  local record=""
+  for _ in $(seq 45); do
+    record="$(api_call GET "/calls?call_id=$(uri_encoded "$B5_CALL_ID")" | jq -c '.[0] // empty')"
+    [ -n "$record" ] && jq -e --arg to "$1" --arg destination "$2" \
+      '.outcome == {outcome: "transferred", to: $destination, mode: "warm"}
+       and ([.legs[] | select(.extension_number == $to and .outcome == "answered")] | length >= 1)' \
+      <<<"$record" >/dev/null && return 0
+    sleep 1
+  done
+  fail "the record of the warm transfer to $1 does not hold its answered consult leg: $record"
+}
+
+b5_hops_start="$(metric second "$second_address" 'siphon_pbx_calls_ended_total{outcome="cluster_hop"}')"
+b5_consult far 202 second "$second_address" 5081 6081 5088
+b5_record_holds_the_consult_to 202 far
+# The audio crossed both engines: the first engine sent toward the second node and the second received it.
+b5_across_out="$(leg_counter "$B5_FIRST_LEGS" "leg=\"far\".*remote=$(escaped "$second_prefix")\." packets_out)"
+b5_across_in="$(leg_counter "$B5_NODE_LEGS" "leg=\"near\".*remote=$(escaped "$first_prefix")\." packets_in)"
+[ "${b5_across_out:-0}" -gt 0 ] || fail "the first node's engine sent nothing toward the second node: $B5_FIRST_LEGS"
+[ "${b5_across_in:-0}" -gt 0 ] || fail "the second node's engine received nothing from the first: $B5_NODE_LEGS"
+for _ in $(seq 20); do
+  b5_hops="$(($(metric second "$second_address" 'siphon_pbx_calls_ended_total{outcome="cluster_hop"}') - b5_hops_start))"
+  [ "$b5_hops" -ge 1 ] && break
+  sleep 1
+done
+[ "${b5_hops:-0}" -ge 1 ] || fail "the second node served no hop for the consult of 202"
+
+# The control: the same consult of an extension registered on the first node takes no hop, which is what makes the
+# hop above the thing 202 needed rather than something every consult does.
+b5_hops_to_202="$(metric second "$second_address" 'siphon_pbx_calls_ended_total{outcome="cluster_hop"}')"
+b5_consult near 204 first "$first_address" 5072 6072 5084
+b5_record_holds_the_consult_to 204 near
+sleep 2
+[ "$(metric second "$second_address" 'siphon_pbx_calls_ended_total{outcome="cluster_hop"}')" = "$b5_hops_to_202" ] ||
+  fail "a consult of 204, registered on the first node, was served as a hop by the second"
+
+step "a bot's warm consult of an extension on the other node goes through that node, and of one here does not: passed"
 
 # ── Q1: one queue, callers on both nodes, one agent ──────────────────────────────────────────────────────
 

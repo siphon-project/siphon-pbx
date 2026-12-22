@@ -2593,10 +2593,14 @@ struct ConsultDestination {
     next_hop: Option<String>,
     headers: Vec<(String, String)>,
     contact_host: Option<String>,
-    /// The engine offers in the INVITE: a Teams user refuses one without SDP.
+    /// The engine offers in the INVITE: a Teams user refuses one without SDP, and a browser or another node
+    /// is not asked to offer in a 2xx.
     early_offer: bool,
     /// The account of the trunk a consult to a number goes through, when it has one.
     credentials: Option<siphon_pbx_core::trunks::DigestAccount>,
+    /// The address-of-record the leg is recorded under: the phones' own, or the one a hop rings on the other
+    /// node. A Teams user or a number is a URI, and has none.
+    aor: Option<String>,
 }
 
 /// A warm transfer's consult: its own leg, placed on this call's control connection, and the consult
@@ -8573,40 +8577,43 @@ impl Calling<'_> {
                                 .to_owned(),
                         );
                     };
-                    let aor = match services
-                        .resolver
-                        .registered_aor(tenant, extension.as_str())
-                        .await
-                    {
-                        Ok(Some(aor)) => aor,
-                        Ok(None) => format!("sip:{extension}@{domain}"),
-                        Err(error) => {
-                            return Err(format!(
-                                "the destination's registration could not be read: {error}"
-                            ));
-                        }
-                    };
+                    // Where the extension is registered decides how it is reached: this node's phones by
+                    // address-of-record, a browser's with the browser's media, a phone held only by another
+                    // node through that node ([`crate::extension_reach`]).
+                    let reach = crate::extension_reach::reach_extension(
+                        services.resolver.as_ref(),
+                        tenant,
+                        extension.as_str(),
+                        domain,
+                        services.clock.now(),
+                    )
+                    .await
+                    .map_err(|error| {
+                        format!("the destination's registration could not be read: {error}")
+                    })?;
+                    let approach = crate::extension_reach::Approach::of(reach);
                     // The phone is shown the caller it is being asked about, at the organisation's domain.
                     let shown = self.presented_caller(domain);
-                    (
-                        crate::originate::Target::Aor(aor),
-                        Some(extension.clone()),
-                        siphon_pbx_core::siphon_sip::voice_bot_profile_name(media, true),
-                        shown.as_ref().map(|shown| shown.uri.clone()),
-                        shown.map(|_| {
+                    return Ok(ConsultDestination {
+                        profile: approach.consult_profile(media),
+                        target: approach.target,
+                        extension: Some(extension.clone()),
+                        from: shown.as_ref().map(|shown| shown.uri.clone()),
+                        from_display: shown.map(|_| {
                             if self.caller_name.is_empty() {
                                 self.caller_number.clone()
                             } else {
                                 self.caller_name.clone()
                             }
                         }),
-                        None,
-                        None,
-                        Vec::new(),
-                        None,
-                        false,
-                        None,
-                    )
+                        p_asserted_identity: None,
+                        next_hop: approach.next_hop,
+                        headers: approach.headers,
+                        contact_host: approach.contact_host,
+                        early_offer: approach.early_offer,
+                        credentials: None,
+                        aor: Some(approach.aor),
+                    });
                 }
             },
             ConsultTarget::Number {
@@ -8655,6 +8662,7 @@ impl Calling<'_> {
             contact_host,
             early_offer,
             credentials,
+            aor: None,
         })
     }
 
@@ -8735,6 +8743,7 @@ impl Calling<'_> {
             contact_host,
             early_offer,
             credentials,
+            aor: recorded_aor,
         } = self
             .consult_destination(&target, reached.media, domain.as_deref(), services, tenant)
             .await
@@ -8742,7 +8751,6 @@ impl Calling<'_> {
         let target_text = match &placement_target {
             crate::originate::Target::Uri(uri) | crate::originate::Target::Aor(uri) => uri.clone(),
         };
-        let rung_at_an_aor = matches!(placement_target, crate::originate::Target::Aor(_));
         let brief = SessionBrief {
             external_ref: self.external_ref.clone(),
             // Named once siphon-sip has placed the leg.
@@ -8845,7 +8853,7 @@ impl Calling<'_> {
             sip_call_id: sip_call_id.clone(),
             target: target_text.clone(),
             // An address-of-record only when the phones were rung at one: a Teams user is a URI.
-            aor: rung_at_an_aor.then(|| target_text.clone()),
+            aor: recorded_aor,
             extension_number: extension.as_ref().map(|e| e.as_str().to_owned()),
             started_at,
             ended: None,
@@ -33557,6 +33565,179 @@ pub(crate) mod tests {
             placement.profile,
             siphon_pbx_core::siphon_sip::voice_bot_profile_name(BotMedia::EngineTurns, true)
         );
+    }
+
+    /// The one consult a bot's warm transfer to extension 204 placed, with the extension registered as
+    /// `resolver` says, and the consult's leg as the call's record kept it.
+    async fn the_consult_to_an_extension_registered_as(
+        resolver: FakeResolver,
+    ) -> (
+        crate::originate::Placement,
+        Vec<(Option<String>, Option<String>)>,
+    ) {
+        use crate::consult::ConsultInput;
+        let (after_bot, answer) = bot_transferring(named("manager"), TransferMode::Warm);
+        let finished = run_call_with(
+            resolver,
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                after_bot,
+                transfer_settings: destinations_holding(
+                    false,
+                    siphon_pbx_flow::hold::HoldAudio::Prompt {
+                        prompt: PromptId::from("hold"),
+                    },
+                ),
+                after_consult: vec![
+                    consult(ConsultInput::Answered),
+                    consult(ConsultInput::Accepted),
+                    CallInput::MediaSessionReplaced { anchored: true },
+                    CallInput::Ended {
+                        reason: "bye".to_owned(),
+                        code: None,
+                        initiator: None,
+                    },
+                ],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            settled(answer.await.expect("the bot was answered")),
+            TransferVerdict::Completed
+        );
+        let [placement] = finished.consult_placements.as_slice() else {
+            panic!(
+                "expected one consult, got {:?}",
+                finished.consult_placements
+            );
+        };
+        let record = finished.records.first().expect("recorded");
+        let legs = record
+            .legs
+            .iter()
+            .filter(|leg| leg.kind == siphon_pbx_core::calls::LegKind::Consult)
+            .map(|leg| (leg.extension_number.clone(), leg.aor.clone()))
+            .collect();
+        (placement.clone(), legs)
+    }
+
+    /// **A bot's warm-transfer consult to an extension registered only on another node goes through that
+    /// node.** siphon-sip resolves an `{aor}` originate against its own registrar, so a phone held elsewhere
+    /// was refused `not_found` and the caller was given back to the bot for a destination that was on. The
+    /// consult carries the signed hop as a ring does, the bot's own plain profile for a node's engine, and an
+    /// early offer. The positive controls are the same consult to a phone registered here (unchanged) and to
+    /// one registered here and elsewhere (stays local).
+    #[tokio::test(start_paused = true)]
+    async fn a_warm_transfer_consults_an_extension_registered_only_on_another_node_through_that_node()
+     {
+        let mut remote = FakeResolver::new(Lookup::Live(conversation_flow()));
+        remote.node_targets = vec![a_phone_on_another_node()];
+        let (placement, legs) = the_consult_to_an_extension_registered_as(remote).await;
+        assert_eq!(
+            placement.target,
+            crate::originate::Target::Uri(
+                "sip:202@office.test:5061;x-siphon-node=node-b".to_owned()
+            )
+        );
+        assert_eq!(
+            placement.next_hop.as_deref(),
+            Some("sip:198.51.100.2:5060;transport=tcp")
+        );
+        assert_eq!(
+            placement.headers,
+            vec![("X-Siphon-Cluster".to_owned(), "v1;signed".to_owned())]
+        );
+        assert_eq!(placement.contact_host.as_deref(), Some("198.51.100.1"));
+        assert_eq!(
+            placement.profile,
+            siphon_pbx_core::siphon_sip::voice_bot_profile_name(BotMedia::EngineTurns, false)
+        );
+        assert!(placement.early_offer);
+        assert!(placement.ws_uri.is_some(), "the consult is still the bot's");
+        assert_eq!(
+            placement.from.as_deref(),
+            Some("sip:+15550142@office.test"),
+            "the phone on the other node is shown the caller it is being asked about"
+        );
+        assert_eq!(
+            legs,
+            vec![(
+                Some("204".to_owned()),
+                Some("sip:202@office.test:5061".to_owned())
+            )],
+            "the record names the extension and the address the other node rang"
+        );
+
+        // The control: registered here, the consult is what it always was.
+        let (local, _) = the_consult_to_an_extension_registered_as(
+            FakeResolver::new(Lookup::Live(conversation_flow()))
+                .with_registered_aor("sip:204@office.test:5061"),
+        )
+        .await;
+        assert_eq!(
+            local.target,
+            crate::originate::Target::Aor("sip:204@office.test:5061".to_owned())
+        );
+        assert!(local.next_hop.is_none() && local.headers.is_empty());
+        assert!(local.contact_host.is_none() && !local.early_offer);
+        assert_eq!(
+            local.profile,
+            siphon_pbx_core::siphon_sip::voice_bot_profile_name(BotMedia::EngineTurns, true)
+        );
+
+        // And a phone registered here and elsewhere is consulted here.
+        let mut both = FakeResolver::new(Lookup::Live(conversation_flow()))
+            .with_registered_aor("sip:204@office.test:5061");
+        both.node_targets = vec![a_phone_on_another_node()];
+        let (both, _) = the_consult_to_an_extension_registered_as(both).await;
+        assert_eq!(
+            both.target,
+            crate::originate::Target::Aor("sip:204@office.test:5061".to_owned())
+        );
+        assert!(both.next_hop.is_none() && both.headers.is_empty());
+    }
+
+    /// **A bot's warm-transfer consult to an extension registered only from a browser is offered what a
+    /// browser takes**: the browser callee's bot profile, with the engine making the offer, because the desk
+    /// phone's profile offers neither ICE nor DTLS-SRTP. The positive control is the same consult to a desk
+    /// phone, which keeps the phone profile and goes out offerless.
+    #[tokio::test(start_paused = true)]
+    async fn a_warm_transfer_consults_an_extension_registered_only_from_a_browser_with_the_browsers_media()
+     {
+        let (browser, _) = the_consult_to_an_extension_registered_as(
+            FakeResolver::new(Lookup::Live(conversation_flow()))
+                .with_registered_browser_aor("sip:204@office.test"),
+        )
+        .await;
+        assert_eq!(
+            browser.target,
+            crate::originate::Target::Aor("sip:204@office.test".to_owned())
+        );
+        assert_eq!(
+            browser.profile,
+            siphon_pbx_core::siphon_sip::browser_callee_voice_bot_profile_name(
+                BotMedia::EngineTurns
+            )
+        );
+        assert!(
+            browser.early_offer,
+            "a browser is not asked to offer in a 2xx"
+        );
+        assert!(browser.next_hop.is_none() && browser.headers.is_empty());
+
+        let (phone, _) = the_consult_to_an_extension_registered_as(
+            FakeResolver::new(Lookup::Live(conversation_flow()))
+                .with_registered_aor("sip:204@office.test:5061"),
+        )
+        .await;
+        assert_eq!(
+            phone.profile,
+            siphon_pbx_core::siphon_sip::voice_bot_profile_name(BotMedia::EngineTurns, true)
+        );
+        assert!(!phone.early_offer);
     }
 
     #[tokio::test(start_paused = true)]

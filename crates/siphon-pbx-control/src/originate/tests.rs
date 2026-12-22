@@ -4,7 +4,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use siphon_pbx_core::api_tokens::{Scope, TokenGrant};
-use siphon_pbx_core::siphon_sip::VOICE_BOT_PROFILE;
+use siphon_pbx_core::siphon_sip::{
+    BROWSER_CALLEE_ANCHOR_PROFILE, PHONE_ANCHOR_PROFILE, VOICE_BOT_PROFILE,
+};
 use siphon_pbx_core::{ApiTokenId, FlowId};
 use siphon_pbx_flow::directory::StaticDirectory;
 use siphon_pbx_flow::ids::{NodeId, PortId};
@@ -173,9 +175,18 @@ struct FakeResolver {
     unopenable: Vec<&'static str>,
     /// The one extension bound to a Teams user, and how Teams reaches them. None unless a test says.
     teams: Option<(&'static str, crate::resolve::TeamsDestination)>,
+    /// What the registrar answers for every extension: one phone at `sip:<number>@office.test:5061` unless a
+    /// test says where the extension is.
+    registered: Option<Vec<crate::control::RingTarget>>,
 }
 
 impl FakeResolver {
+    /// Every extension is registered as `targets` say, on this node, another node, or both.
+    fn registered_as(mut self, targets: Vec<crate::control::RingTarget>) -> Self {
+        self.registered = Some(targets);
+        self
+    }
+
     /// Extension `extension` is bound to the Teams user `number`, reached through Microsoft's first proxy
     /// at the organisation's derived trunk.
     fn with_teams_user(mut self, extension: &'static str, number: &str) -> Self {
@@ -206,6 +217,7 @@ impl FakeResolver {
             accounts: Vec::new(),
             unopenable: Vec::new(),
             teams: None,
+            registered: None,
         }
     }
 
@@ -371,8 +383,12 @@ impl FlowResolver for FakeResolver {
         number: &'a str,
         _now: jiff::Timestamp,
     ) -> crate::resolve::RegisteredTargetsFuture<'a> {
-        let aor = format!("sip:{number}@office.test:5061");
-        Box::pin(async move { Ok(vec![crate::control::RingTarget::Aor(aor)]) })
+        let targets = self.registered.clone().unwrap_or_else(|| {
+            vec![crate::control::RingTarget::Aor(format!(
+                "sip:{number}@office.test:5061"
+            ))]
+        });
+        Box::pin(async move { Ok(targets) })
     }
 
     fn classify_hop<'a>(
@@ -2190,6 +2206,165 @@ async fn a_teams_bound_extension_is_rung_through_microsoft_first_and_the_number_
             number: "+15550100".to_owned()
         }
     );
+}
+
+/// The placement of the call `201` is put through to a number with, when its phones are registered as
+/// `registered` says, and the verbs the control plane was then given. The phone answers at once and the number
+/// is dialled onto it.
+async fn an_extension_called_when_registered_as(
+    registered: Vec<crate::control::RingTarget>,
+) -> (Placement, Vec<Verb>) {
+    let harness = harness(
+        FakeResolver::new(Some(outbound(&[FIRST_TRUNK]))).registered_as(registered),
+        vec![Script::Placed {
+            first: vec![answered()],
+            on_hangup: vec![ended("bye", None)],
+            on_dial_out: vec![Heard::Ended {
+                reason: "bye".to_owned(),
+                code: None,
+                initiator: Some(crate::actor::HangupParty::Callee),
+            }],
+            report: None,
+        }],
+    );
+    let _ = harness.run(from_extension()).await;
+    let mut placements = harness.placer.placements();
+    assert_eq!(placements.len(), 1, "{placements:?}");
+    (placements.remove(0), harness.placer.verbs())
+}
+
+fn a_phone_on_another_node() -> crate::control::RingTarget {
+    crate::control::RingTarget::Node(crate::control::NodeLeg::new(
+        "sip:201@office.test:5061",
+        "node-b",
+        "198.51.100.2".parse().expect("address"),
+        "198.51.100.1".parse().expect("address"),
+        "v1;signed".to_owned(),
+    ))
+}
+
+/// **A call placed to an extension registered only on another node goes through that node.** siphon-sip
+/// resolves `originate {aor}` against its own registrar, so the address of a phone held elsewhere would be
+/// refused `not_found`; the leg carries the signed hop to the other node's siphon-sip as a ring does, and the
+/// number is then dialled onto it as onto a node's leg. The positive controls are the same call to a phone
+/// registered here, which is unchanged (an address-of-record, no hop, the desk phone's media), and to one
+/// registered here and elsewhere, which stays local.
+#[tokio::test]
+async fn a_call_placed_to_an_extension_registered_only_on_another_node_goes_through_that_node() {
+    let (remote, verbs) =
+        an_extension_called_when_registered_as(vec![a_phone_on_another_node()]).await;
+    assert_eq!(
+        remote.target,
+        Target::Uri("sip:201@office.test:5061;x-siphon-node=node-b".to_owned())
+    );
+    assert_eq!(
+        remote.next_hop.as_deref(),
+        Some("sip:198.51.100.2:5060;transport=tcp")
+    );
+    assert_eq!(
+        remote.headers,
+        vec![("X-Siphon-Cluster".to_owned(), "v1;signed".to_owned())]
+    );
+    assert_eq!(remote.contact_host.as_deref(), Some("198.51.100.1"));
+    assert_eq!(
+        remote.profile, ANCHOR_PROFILE,
+        "a node's engine is a known peer: plain RTP"
+    );
+    assert!(
+        remote.early_offer,
+        "the other node anchors an offer, as it does for a ring"
+    );
+    assert_eq!(
+        remote.from.as_deref(),
+        Some("sip:+15550100@office.test"),
+        "the phone on the other node is shown the number it is about to be put through to"
+    );
+    assert!(
+        matches!(
+            verbs.as_slice(),
+            [Verb::DialOut {
+                caller: CallerOrigin::ClusterNode,
+                ..
+            }]
+        ),
+        "the number is dialled onto a leg that faces another node's engine: {verbs:?}"
+    );
+
+    // The control: registered here, the call is what it always was.
+    let (local, verbs) =
+        an_extension_called_when_registered_as(vec![crate::control::RingTarget::Aor(
+            "sip:201@office.test:5061".to_owned(),
+        )])
+        .await;
+    assert_eq!(
+        local.target,
+        Target::Aor("sip:201@office.test:5061".to_owned())
+    );
+    assert_eq!(local.profile, PHONE_ANCHOR_PROFILE);
+    assert!(local.next_hop.is_none() && local.headers.is_empty() && local.contact_host.is_none());
+    assert!(!local.early_offer);
+    assert!(
+        matches!(
+            verbs.as_slice(),
+            [Verb::DialOut {
+                caller: CallerOrigin::RegisteredPhone,
+                ..
+            }]
+        ),
+        "{verbs:?}"
+    );
+
+    // And a phone registered here and elsewhere is reached here, as a ring reaches it first.
+    let (both, _) = an_extension_called_when_registered_as(vec![
+        a_phone_on_another_node(),
+        crate::control::RingTarget::Aor("sip:201@office.test:5061".to_owned()),
+    ])
+    .await;
+    assert_eq!(
+        both.target,
+        Target::Aor("sip:201@office.test:5061".to_owned())
+    );
+    assert!(both.next_hop.is_none() && both.headers.is_empty());
+}
+
+/// **A call placed to an extension registered only from a browser is offered what a browser takes.** The desk
+/// phone's anchor offers none of ICE and DTLS-SRTP, which is all a browser answers, so the leg is anchored on
+/// the browser callee profile and the engine makes the offer itself. The positive control is the same call to
+/// a desk phone, which keeps its profile and goes out offerless.
+#[tokio::test]
+async fn a_call_placed_to_an_extension_registered_only_from_a_browser_takes_the_browsers_media() {
+    let (browser, verbs) =
+        an_extension_called_when_registered_as(vec![crate::control::RingTarget::Browser(
+            "sip:201@office.test".to_owned(),
+        )])
+        .await;
+    assert_eq!(
+        browser.target,
+        Target::Aor("sip:201@office.test".to_owned())
+    );
+    assert_eq!(browser.profile, BROWSER_CALLEE_ANCHOR_PROFILE);
+    assert!(
+        browser.early_offer,
+        "a browser is not asked to offer in a 2xx"
+    );
+    assert!(browser.next_hop.is_none() && browser.headers.is_empty());
+    assert!(
+        matches!(
+            verbs.as_slice(),
+            [Verb::DialOut {
+                caller: CallerOrigin::RegisteredBrowser,
+                ..
+            }]
+        ),
+        "the number is dialled onto a browser's leg: {verbs:?}"
+    );
+
+    let (phone, _) = an_extension_called_when_registered_as(vec![crate::control::RingTarget::Aor(
+        "sip:201@office.test:5061".to_owned(),
+    )])
+    .await;
+    assert_eq!(phone.profile, PHONE_ANCHOR_PROFILE);
+    assert!(!phone.early_offer);
 }
 
 #[test]

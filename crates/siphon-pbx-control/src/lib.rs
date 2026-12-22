@@ -15,6 +15,7 @@ pub mod cluster;
 pub mod consult;
 pub mod control;
 pub mod diversion;
+pub mod extension_reach;
 #[cfg(test)]
 mod fake_pools;
 pub mod history;

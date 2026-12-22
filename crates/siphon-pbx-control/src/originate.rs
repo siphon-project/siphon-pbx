@@ -48,8 +48,7 @@ use siphon_pbx_core::originate::{
     Destination, Limits, Originate, Permit, Refusal, Request, Requester,
 };
 use siphon_pbx_core::siphon_sip::{
-    ANCHOR_PROFILE, PHONE_ANCHOR_PROFILE, TEAMS_ANCHOR_PROFILE, voice_bot_profile_name,
-    whatsapp_voice_bot_profile_name,
+    ANCHOR_PROFILE, TEAMS_ANCHOR_PROFILE, voice_bot_profile_name, whatsapp_voice_bot_profile_name,
 };
 use siphon_pbx_core::voice_sessions::{SessionBrief, SessionOwner, SessionToken};
 use siphon_pbx_flow::executor::{Outcome, Step, TraceEntry};
@@ -125,8 +124,9 @@ pub struct Placement {
     /// without SDP).
     pub whatsapp: bool,
     /// Have the media engine make the INVITE's offer itself, from the profile's `offer` half (siphon-sip
-    /// 1.24.0, `offer: "early"`), for a callee that refuses an INVITE without SDP: a Microsoft Teams user,
-    /// since Direct Routing does. Every other leg goes out offerless, as every originate here always has.
+    /// 1.24.0, `offer: "early"`), for a callee that refuses an INVITE without SDP (a Microsoft Teams user, since
+    /// Direct Routing does) or does not offer in its 2xx (a browser, and another node's siphon-sip, which anchors an
+    /// offer as it does for a ring). Every other leg goes out offerless, as every originate here always has.
     pub early_offer: bool,
 }
 
@@ -1732,41 +1732,52 @@ impl Run<'_> {
                 )));
             }
         };
-        let aor = match services
-            .resolver
-            .registered_aor(self.tenant(), extension)
-            .await
+        // Where the extension is registered decides how it is reached: this node's phones by address-of-record,
+        // a browser's with the browser's media, a phone held only by another node through that node.
+        let reach = match crate::extension_reach::reach_extension(
+            services.resolver.as_ref(),
+            self.tenant(),
+            extension,
+            &domain,
+            services.clock.now(),
+        )
+        .await
         {
-            Ok(Some(aor)) => aor,
-            Ok(None) => format!("sip:{extension}@{domain}"),
+            Ok(reach) => reach,
             Err(error) => {
+                tracing::error!(
+                    extension,
+                    %error,
+                    "where an extension is registered could not be read, so the call placed to it is not made"
+                );
                 return Err(Ending::failed(format!(
                     "the extension's registration could not be read: {error}"
                 )));
             }
         };
+        let approach = crate::extension_reach::Approach::of(reach);
         let channel = self.next_channel();
         // The phone is shown the number it is about to be put through to, at the organisation's own domain,
         // so its display and its call log name the party rather than this PBX.
         let shown = crate::control::PresentedCaller::at(&self.request.to, "", &domain);
         let placement = Placement {
             channel,
-            target: Target::Aor(aor.clone()),
-            profile: PHONE_ANCHOR_PROFILE,
+            profile: approach.anchor_profile(),
+            target: approach.target.clone(),
             ws_uri: None,
             bot: None,
             from: shown.as_ref().map(|shown| shown.uri.clone()),
             from_display: shown.map(|_| self.request.to.clone()),
             p_asserted_identity: None,
-            next_hop: None,
+            next_hop: approach.next_hop.clone(),
             credentials: None,
-            headers: Vec::new(),
+            headers: approach.headers.clone(),
             timeout_secs: EXTENSION_RING_SECS,
-            contact_host: None,
+            contact_host: approach.contact_host.clone(),
             whatsapp: false,
-            early_offer: false,
+            early_offer: approach.early_offer,
         };
-        Ok((placement, aor, CallerOrigin::RegisteredPhone))
+        Ok((placement, approach.aor.clone(), approach.origin()))
     }
 
     /// Wait for the extension to answer, then dial the number onto it. `origin` is what the extension's leg

@@ -16,6 +16,8 @@
 #      browser. The transfer is offered the browser's media form (full ICE, DTLS-SRTP, Opus), the browser answers
 #      and hears the caller, the desk phone is told 200 on the REFER's subscription and released, and the call's
 #      record holds an answered transfer leg at the browser's extension. Wireshark reads the DTLS and ICE.
+#   y  a voice bot's warm transfer to an extension whose only contact is a browser: the consult is offered the browser's
+#      media form (full ICE, DTLS-SRTP, Opus first), the browser answers it, the bot accepts and the caller is joined.
 #   c  a browser calls a number a flow hands to a voice bot: the bot hears the browser's audio and the
 #      browser hears the bot's.
 #   d  Wireshark decodes the DTLS handshake (with the use_srtp extension) and the STUN connectivity checks
@@ -1454,5 +1456,116 @@ jq -e '.direction == "inbound" and .final_code == 200 and .outcome.outcome == "a
 docker rm --force "$browser_x" "$phone_x" >/dev/null 2>&1 || true
 api_call DELETE "/trunks/$direct_trunk" >/dev/null
 printf 'x: the desk phone transferred the caller to the browser, which answered over WebRTC with the caller'"'"'s audio\n'
+
+# ── y: a voice bot's warm transfer to a browser ─────────────────────────────────────────────────────────────
+
+step "y: a voice bot consults an extension whose only contact is a browser, which answers the consult over WebRTC and is joined to the caller"
+# The consult is an `originate` the PBX places itself. It used to be dialled the desk-phone bot profile (SDES-SRTP,
+# no ICE, no DTLS) whatever the destination was, which a browser cannot answer: the browser was never rung
+# successfully and the caller was handed back to the bot for a destination that was on. It now takes the browser
+# callee's bot profile, and the engine makes the offer (a full-ICE DTLS-SRTP leg with Opus first).
+mkdir -p "$work/out/y"
+y_bot_port=9102
+y_bot_secret="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+y_bot_id="$(api_call POST /voice-bots "$(jq -cn --arg endpoint "ws://127.0.0.1:$y_bot_port/stream" \
+  --arg secret "$y_bot_secret" '{name: "Consulting assistant", endpoint: $endpoint, secret: $secret}')" | jq -r .id)"
+[ -n "$y_bot_id" ] && [ "$y_bot_id" != null ] || fail "the voice bot of y was not configured"
+api_call PUT /settings/transfer-destinations '{"destinations": [{"name": "desk", "description": "A browser desk",
+  "target": {"extension": "203"}, "modes": ["warm"]}], "allow_any_number": false}' |
+  jq -e '.destinations | length == 1' >/dev/null || fail "the transfer destination for the bot of y was not set"
+y_flow="$(publish_flow "$(jq -cn --arg bot "$y_bot_id" '{
+  name: "Assistant that consults a browser",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550114"]}},
+    {id: "talk", position: {x: 200, y: 0}, block: {type: "voice_bot", bot: $bot,
+      instructions: "Help the caller, and hand them on to the desk if they ask.", max_secs: 90}},
+    {id: "done", position: {x: 400, y: 0}, block: {type: "hang_up"}},
+    {id: "no-bot", position: {x: 400, y: 100}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "talk"},
+    {from: "talk", port: "completed", to: "done"},
+    {from: "talk", port: "unavailable", to: "no-bot"}
+  ]
+}')")"
+browser_y="$(in_namespace --detach "$browser_image" python3 -I /e2e/browser_run.py \
+  --server wss://office.test/sip --realm sip.office.test --map-host "office.test=$caddy_address" \
+  --spki "$spki" --owner "$(id -u):$(id -g)" --keep /out/y --user 203 --password "$password_203" \
+  --action answer --talk-seconds 15 --wait-seconds 60)"
+helpers="$helpers $browser_y"
+wait_logged "$browser_y" '"event": "registered"' "the browser did not register over WSS for extension 203"
+api_call GET /extensions/registrations |
+  jq -e '[.[] | select(.number == "203") | .contacts[].source // ""] | all(test("transport=wss?"))' >/dev/null ||
+  fail "extension 203 is not registered over WebSocket alone: $(api_call GET /extensions/registrations)"
+# The bot serves the caller's connection and the consult's, and accepts the consult.
+y_bot="$(in_namespace --detach "$browser_image" python3 -I /e2e/stub_bot.py \
+  --host 127.0.0.1 --port "$y_bot_port" --pbx http://127.0.0.1:8080 --secret "$y_bot_secret" \
+  --finish --listen-secs 2 --linger-secs 1 --calls 2 --consult accept \
+  --transfer '[{"destination": "desk", "mode": "warm", "summary": "wants to change an order"}]')"
+helpers="$helpers $y_bot"
+wait_logged "$y_bot" 'is listening on' "the stub bot of y did not start listening" 30
+direct_trunk="$(api_call POST /trunks '{"name": "Direct-dial carrier", "direction": "inbound", "host": "127.0.0.1",
+  "port": 5090, "transport": "udp", "authentication": "ip", "source_networks": ["127.0.0.1"]}' | jq -r .id)"
+[ -n "$direct_trunk" ] && [ "$direct_trunk" != null ] || fail "the direct-dial carrier trunk was not created"
+sed -e 's/@\[remote_ip\]:\[remote_port\]/@sip.office.test/' -e 's/@\[remote_ip\]/@sip.office.test/' \
+  "$here/invite_transferred_uac.xml" >"$work/scenarios/invite_transferred_domain_uac.xml"
+grep -q 'sip:\[service\]@sip.office.test SIP/2.0' "$work/scenarios/invite_transferred_domain_uac.xml" ||
+  fail "the caller's scenario was not addressed to the organisation's SIP domain"
+# The caller hangs up itself (the scenario holds the joined call a few seconds), and the browser talks longer than
+# that, so nobody but the caller ends the call and the browser's measurement is taken before its own hang-up.
+y_call_id="e2e-browser-consult-$run@example.invalid"
+docker run --rm --network "container:$netns" --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_transferred_domain_uac.xml -i 127.0.0.1 -p 5093 -mi 127.0.0.1 -mp 6093 -s +15550114 \
+  -cid_str "$y_call_id" -m 1 -timeout 120s -timeout_error 127.0.0.1:5060 >"$work/y-sipp.log" 2>&1 ||
+  fail "the caller of the bot was not joined to the browser by the bot's warm transfer: $(tail -n 30 "$work/y-sipp.log")"
+for _ in $(seq 60); do
+  if grep -q '^RESULT' <(docker logs "$browser_y" 2>&1); then
+    break
+  fi
+  [ -z "$(docker ps --quiet --filter "id=$browser_y")" ] && break
+  sleep 1
+done
+docker logs "$browser_y" >"$work/y.log" 2>&1 || true
+sed -n 's/^RESULT //p' "$work/y.log" >"$work/y.json"
+[ -s "$work/y.json" ] || fail "the browser run y produced no result"
+timeout 40 docker wait "$y_bot" >/dev/null 2>&1 || true
+docker logs "$y_bot" >"$work/y-bot.log" 2>&1 || true
+y_seen="$(sed -n 's/^served: //p' "$work/y-bot.log" | jq -s -c .)"
+printf 'browser: %s\nbot: %s\n' "$(jq -c '.done.final.stats' "$work/y.json")" "$y_seen"
+
+# The bot's side: the caller's bot is told the transfer completed (and not given the caller back), and the consult's
+# bot is asked on a session of its own and accepts.
+jq -e '[.[] | select(.consult != true and .reattached != true)] | length == 1 and (.[0]
+  | .transfers[0].status == 200 and .transfers[0].body == {outcome: "completed"})' <<<"$y_seen" >/dev/null ||
+  fail "the caller's bot was not told its warm transfer to the browser completed: $y_seen"
+jq -e '[.[] | select(.reattached == true)] | length == 0' <<<"$y_seen" >/dev/null ||
+  fail "the caller was given back to the bot after the warm transfer to the browser: $y_seen"
+jq -e '[.[] | select(.consult == true)] | length == 1 and (.[0] | .brief.kind == "consult"
+  and .report == {outcome: "accept"} and .report_status == 204)' <<<"$y_seen" >/dev/null ||
+  fail "the consult to the browser did not reach a bot on a session of its own that accepted: $y_seen"
+# What the browser was rung with: a full-ICE DTLS-SRTP leg with Opus first, which is what a browser answers and which
+# the desk-phone bot profile (RTP/SAVP, SDES, no ICE) is not.
+jq -e '.done.outcome == "measured" or .done.outcome == "ended"' "$work/y.json" >/dev/null ||
+  fail "the browser did not answer the consult: $(jq -c '.done' "$work/y.json")"
+jq -e '.done.final.remote.transport == "UDP/TLS/RTP/SAVPF" and (.done.final.remote.iceLite | not)
+  and .done.final.remote.iceUfrag and .done.final.remote.fingerprint and .done.final.remote.rtcpMux' "$work/y.json" >/dev/null ||
+  fail "the consult did not offer the browser a full-ICE DTLS-SRTP leg: $(jq -c '.done.final.remote' "$work/y.json")"
+jq -e '.done.final.remote.codecs[0] | ascii_downcase | startswith("opus/")' "$work/y.json" >/dev/null ||
+  fail "the consult did not offer the browser Opus first: $(jq -c '.done.final.remote.codecs' "$work/y.json")"
+jq -e '.done.final.stats.dtlsState == "connected" and .done.final.stats.pairSucceeded
+  and .done.final.stats.inbound.packets > 25 and .done.final.stats.outbound.packets > 25
+  and (.done.final.stats.inbound.codec | ascii_downcase) == "audio/opus"' "$work/y.json" >/dev/null ||
+  fail "the browser's media on the consult was not up both ways in Opus: $(jq -c '.done.final.stats' "$work/y.json")"
+jq -e '.wire.dtls.client_hello >= 1 and .wire.dtls.server_hello >= 1 and .wire.dtls.use_srtp >= 2
+  and .wire.stun.requests >= 2 and .wire.stun.successes >= 1' "$work/y.json" >/dev/null ||
+  fail "Wireshark did not read the consult leg's DTLS handshake and ICE checks: $(jq -c '.wire' "$work/y.json")"
+y_record="$(call_record "$y_call_id")"
+jq -e '.outcome == {outcome: "transferred", to: "desk", mode: "warm"}
+  and ([.legs[] | select(.extension_number == "203" and .outcome == "answered")] | length >= 1)' \
+  <<<"$y_record" >/dev/null ||
+  fail "the warm transfer to the browser was kept as $y_record"
+docker rm --force "$browser_y" "$y_bot" >/dev/null 2>&1 || true
+api_call DELETE "/trunks/$direct_trunk" >/dev/null
+printf 'y: the bot consulted the browser over WebRTC, which answered and was joined to the caller\n'
 
 step "the browser run is complete"
