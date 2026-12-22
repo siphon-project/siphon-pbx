@@ -694,6 +694,8 @@ struct Run<'a> {
     ended_by: Option<EndedBy>,
     /// The status and reason of the last attempt's `StasisEnd`.
     hangup: Option<HangupCause>,
+    /// The slots this call holds on the limited trunks it goes out through, given back when it is over.
+    trunk_slots: Vec<crate::trunk_slots::HeldTrunk>,
 }
 
 /// Drive one call from its request to its record.
@@ -719,6 +721,7 @@ async fn drive(request: Request, context: &Context, permit: Permit) {
         answered_at: None,
         ended_by: None,
         hangup: None,
+        trunk_slots: Vec::new(),
     };
     let asked = match &request.requested_by {
         Requester::Token(grant) => format!(
@@ -761,6 +764,7 @@ async fn drive(request: Request, context: &Context, permit: Permit) {
     // The call's place under the organisation's cap is given back the moment it is over, before the record
     // is written: a slow database must not hold the organisation's next call out.
     drop(permit);
+    run.release_the_trunks_but(None).await;
     run.record(ending).await;
 }
 
@@ -1075,6 +1079,11 @@ impl Run<'_> {
             .chain(routing.whatsapp.iter().map(|leg| (None, leg)))
             .collect();
         for (trunk, leg) in attempts {
+            if let Some(trunk) = trunk
+                && !self.may_go_out_through(trunk).await
+            {
+                continue;
+            }
             self.trunk = trunk.cloned();
             let context = match reached.context {
                 BotContext::None => None,
@@ -1191,6 +1200,7 @@ impl Run<'_> {
             match attempt {
                 Attempt::Over(ending) => return ending,
                 Attempt::NextTrunk(ending) => {
+                    self.release_the_trunks_but(None).await;
                     self.note(format!(
                         "trunk {} did not take the call ({}); a phone's call out would move on, and so does this",
                         trunk.map_or("whatsapp", TrunkId::as_str),
@@ -1255,6 +1265,9 @@ impl Run<'_> {
         ));
         let mut last = Ending::failed("no trunk could place the call");
         for (trunk, leg) in &routing.legs {
+            if !self.may_go_out_through(trunk).await {
+                continue;
+            }
             self.trunk = Some(trunk.clone());
             let channel = self.next_channel();
             let placement = Placement {
@@ -1303,6 +1316,7 @@ impl Run<'_> {
             {
                 Attempt::Over(ending) => return ending,
                 Attempt::NextTrunk(ending) => {
+                    self.release_the_trunks_but(None).await;
                     self.note(format!(
                         "trunk {} did not take the call ({}); a phone's call out would move on, and so does this",
                         trunk,
@@ -1849,12 +1863,17 @@ impl Run<'_> {
                             if outside {
                                 number_answered = true;
                                 self.answered_at.get_or_insert(self.now());
-                                self.trunk = routing
+                                let carrying = routing
                                     .legs
                                     .iter()
                                     .find(|(_, leg)| leg.uri == branch.target)
-                                    .or_else(|| routing.legs.first())
                                     .map(|(trunk, _)| trunk.clone());
+                                // Every other trunk's slot is given back; when which one answered cannot be
+                                // told, every slot is kept, so the count errs high and never low.
+                                if let Some(carrying) = carrying {
+                                    self.release_the_trunks_but(Some(&carrying)).await;
+                                    self.trunk = Some(carrying);
+                                }
                                 self.note(format!(
                                     "{number} answered and is connected to extension {extension}"
                                 ));
@@ -1883,6 +1902,7 @@ impl Run<'_> {
                     self.note(format!(
                         "{number} did not take the call ({code}); hanging up the extension"
                     ));
+                    self.release_the_trunks_but(None).await;
                     outside_failure = Some(Ending {
                         outcome: Outcome::Relayed {
                             number: number.clone(),
@@ -1978,10 +1998,24 @@ impl Run<'_> {
                 self.note(format!(
                     "extension {extension} answered ({aor}); dialling {number}"
                 ));
-                let legs: Vec<OutboundLeg> =
-                    routing.legs.iter().map(|(_, leg)| leg.clone()).collect();
-                self.trunk = routing.legs.first().map(|(trunk, _)| trunk.clone());
-                if let Err(error) = placed
+                let mut legs: Vec<OutboundLeg> = Vec::with_capacity(routing.legs.len());
+                // Named by the first trunk dialled until the answer says which one carried it.
+                self.trunk = None;
+                for (trunk, leg) in &routing.legs {
+                    if self.may_go_out_through(trunk).await {
+                        self.trunk.get_or_insert_with(|| trunk.clone());
+                        legs.push(leg.clone());
+                    }
+                }
+                if legs.is_empty() {
+                    self.note(format!(
+                        "no trunk has room to dial {number}; hanging up the extension"
+                    ));
+                    outside_failure = Some(Ending::failed(
+                        "every trunk the outbound flow names is at its limit",
+                    ));
+                    hang_up(placed.control.as_ref(), channel).await;
+                } else if let Err(error) = placed
                     .control
                     .dial_out(
                         legs,
@@ -2317,3 +2351,4 @@ async fn carry_events(
 
 #[cfg(test)]
 mod tests;
+mod trunk_limits;

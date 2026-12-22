@@ -31059,6 +31059,58 @@ pub(crate) mod tests {
         resolver
     }
 
+    /// **A call out through a trunk another node owns is counted once, on the node the call lives on.** The
+    /// calling node holds the trunk's slot for the leg it relays; the owning node, placing that leg, holds none,
+    /// even with the trunk shown full to it, because the call it carries was already counted.
+    #[tokio::test]
+    async fn a_call_out_relayed_to_the_trunks_owner_is_counted_on_the_calling_node_only() {
+        let mut flow = dial_out_flow(CallerId::Trunk);
+        if let Some(node) = flow
+            .nodes
+            .iter_mut()
+            .find(|node| node.id.as_str() == "carrier")
+            && let Block::DialOut(dial) = &mut node.block
+        {
+            dial.trunks = vec![TrunkId::from("owned")];
+        }
+        let mut resolver = FakeResolver::new(Lookup::Live(flow)).placed_by("201");
+        resolver.trunk_leaves_from = vec![("owned", owned_by_node_a("owned"))];
+        let calling = run_call_with(
+            resolver,
+            handover(Some("+15550100")),
+            Plan {
+                ring: Some(RingResult::Answered),
+                trunk_limits: vec![("owned", 1)],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let legs: Vec<&OutboundLeg> = calling.dials_out.iter().flatten().collect();
+        assert!(legs[0].relay.is_some(), "{legs:?}");
+        assert_eq!(
+            calling.trunk_slots_taken,
+            vec![(
+                "owned".to_owned(),
+                siphon_pbx_core::trunk_slots::Direction::Out
+            )]
+        );
+
+        let owning = run_call_with(
+            a_valid_trunk_hop(None),
+            trunk_hop_handover(),
+            Plan {
+                ring: Some(RingResult::Answered),
+                trunk_limits: vec![("trunk-1", 0)],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(owning.dials_out.iter().flatten().count(), 1);
+        assert!(owning.trunk_slots_taken.is_empty());
+    }
+
     /// The owning node places the one leg the hop names through its own route to the carrier: connecting,
     /// from a caller whose engine signals its own address, presenting what the calling node decided, its
     /// cluster address as the Contact host, and no record of its own, its leg appended to the calling

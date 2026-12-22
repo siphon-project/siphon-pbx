@@ -204,6 +204,8 @@ pub(crate) mod fake {
         /// Every slot ever taken, by trunk and direction, for a test to read.
         taken: Vec<(String, Direction)>,
         released: BTreeSet<String>,
+        /// The trunk of every slot given back, in the order they were.
+        released_in_order: Vec<String>,
         next: u64,
         /// The next hold fails, as a database that cannot be reached does.
         fail_next: bool,
@@ -237,6 +239,11 @@ pub(crate) mod fake {
         /// Every slot ever taken, in order, by trunk and direction.
         pub(crate) fn taken(&self) -> Vec<(String, Direction)> {
             self.lock().taken.clone()
+        }
+
+        /// The trunk of every slot given back, in the order it was.
+        pub(crate) fn released_in_order(&self) -> Vec<String> {
+            self.lock().released_in_order.clone()
         }
 
         fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -288,7 +295,9 @@ pub(crate) mod fake {
         fn release<'a>(&'a self, slot: &'a Slot) -> TrunkSlotFuture<'a, ()> {
             Box::pin(async move {
                 let mut state = self.lock();
-                state.held.remove(&slot.id);
+                if state.held.remove(&slot.id).is_some() {
+                    state.released_in_order.push(slot.trunk.as_str().to_owned());
+                }
                 state.released.insert(slot.id.clone());
                 Ok(())
             })

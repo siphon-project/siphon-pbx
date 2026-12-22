@@ -1,6 +1,7 @@
 //! A placed call, driven against a fake control plane: every way one can end is recorded, and nothing it
 //! opened is left behind.
 
+use crate::trunk_slots::fake::FakeTrunkSlots;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use siphon_pbx_core::api_tokens::{Scope, TokenGrant};
@@ -1254,10 +1255,20 @@ struct Harness {
     resolver: Arc<FakeResolver>,
     voice_sessions: Arc<siphon_pbx_core::voice_sessions::VoiceSessions>,
     reattachments: Arc<Reattachments>,
+    trunk_slots: Arc<FakeTrunkSlots>,
     context: Context,
 }
 
 fn harness(resolver: FakeResolver, scripts: Vec<Script>) -> Harness {
+    harness_with_slots(resolver, scripts, FakeTrunkSlots::default())
+}
+
+/// A harness whose trunks have the limits `trunk_slots` sets.
+fn harness_with_slots(
+    resolver: FakeResolver,
+    scripts: Vec<Script>,
+    trunk_slots: FakeTrunkSlots,
+) -> Harness {
     let voice_sessions = Arc::new(siphon_pbx_core::voice_sessions::VoiceSessions::default());
     let placer = Arc::new(FakePlacer::new(scripts, Arc::clone(&voice_sessions)));
     let history = Arc::new(FakeHistory::default());
@@ -1266,7 +1277,8 @@ fn harness(resolver: FakeResolver, scripts: Vec<Script>) -> Harness {
     let originator = Arc::new(RecordingOriginator::default());
     let slot = Arc::new(OriginateSlot::default());
     slot.set(originator.clone());
-    let context = Context {
+    let trunk_slots = Arc::new(trunk_slots);
+    let mut context = Context {
         services: crate::actor::tests::services_for_a_placed_call(
             resolver.clone(),
             history.clone(),
@@ -1280,6 +1292,8 @@ fn harness(resolver: FakeResolver, scripts: Vec<Script>) -> Harness {
         reattachments: Arc::clone(&reattachments),
         grace: Duration::from_millis(200),
     };
+    context.services.trunk_slots =
+        Arc::clone(&trunk_slots) as Arc<dyn crate::trunk_slots::TrunkSlots>;
     Harness {
         originator,
         placer,
@@ -1287,6 +1301,7 @@ fn harness(resolver: FakeResolver, scripts: Vec<Script>) -> Harness {
         resolver,
         voice_sessions,
         reattachments,
+        trunk_slots,
         context,
     }
 }
@@ -1313,6 +1328,11 @@ impl Harness {
             "the bot's session was closed"
         );
         assert_eq!(self.reattachments.live(), 0, "the channel was let go of");
+        assert_eq!(
+            self.trunk_slots.held_total(),
+            0,
+            "every trunk slot the call took was given back"
+        );
         assert!(
             self.context.services.live_calls.is_empty(),
             "the call was taken off the live calls list"
@@ -3161,6 +3181,11 @@ impl Harness {
             "the bot's session was closed"
         );
         assert_eq!(self.reattachments.live(), 0, "the channel was let go of");
+        assert_eq!(
+            self.trunk_slots.held_total(),
+            0,
+            "every trunk slot the call took was given back"
+        );
         let (record, origination) = self
             .history
             .records
@@ -4450,4 +4475,245 @@ async fn a_placed_call_whose_number_answered_is_listed_as_answered_and_ended_fro
             .await,
         Err(siphon_pbx_core::live_call_registry::EndError::NotFound)
     );
+}
+
+// ── a trunk's call limits ────────────────────────────────────────────────────────────────────────────
+
+fn out(trunk: &str) -> (String, siphon_pbx_core::trunk_slots::Direction) {
+    (
+        trunk.to_owned(),
+        siphon_pbx_core::trunk_slots::Direction::Out,
+    )
+}
+
+/// A bot's call over two trunks whose first fails 503 and whose second answers, under `slots`.
+fn two_trunk_bot_call(slots: FakeTrunkSlots) -> Harness {
+    harness_with_slots(
+        FakeResolver::new(Some(outbound(&[FIRST_TRUNK, SECOND_TRUNK]))),
+        vec![
+            placed(vec![ended("rejected", Some(503))]),
+            Script::Placed {
+                first: vec![answered()],
+                on_hangup: vec![ended("bye", None)],
+                on_dial_out: Vec::new(),
+                report: Some(VoiceReport::Finished),
+            },
+        ],
+        slots,
+    )
+}
+
+/// A bot's call over two trunks whose one placement is answered, under `slots`: for a call that tries one.
+fn answered_bot_call(slots: FakeTrunkSlots) -> Harness {
+    harness_with_slots(
+        FakeResolver::new(Some(outbound(&[FIRST_TRUNK, SECOND_TRUNK]))),
+        vec![Script::Placed {
+            first: vec![answered()],
+            on_hangup: vec![ended("bye", None)],
+            on_dial_out: Vec::new(),
+            report: Some(VoiceReport::Finished),
+        }],
+        slots,
+    )
+}
+
+/// **A placed call skips a trunk at its limit** and is placed through the next, holding that trunk's slot until
+/// it is over. The control is the same call with room on both: both are tried, one slot at a time.
+#[tokio::test]
+async fn a_placed_call_skips_a_trunk_at_its_limit_and_is_placed_through_the_next() {
+    let full_first = answered_bot_call(
+        FakeTrunkSlots::default()
+            .limited(FIRST_TRUNK, 0)
+            .limited(SECOND_TRUNK, 1),
+    );
+    let (record, origination) = full_first.run(to_the_bot()).await;
+    let placements = full_first.placer.placements();
+    assert_eq!(placements.len(), 1, "only the trunk with room is tried");
+    assert_eq!(
+        placements[0].next_hop.as_deref(),
+        Some("sip:second.carrier.test:5060;transport=udp")
+    );
+    assert_eq!(origination.trunk.as_deref(), Some(SECOND_TRUNK));
+    assert!(matches!(record.outcome, Outcome::DialledOut { .. }));
+    assert_eq!(full_first.trunk_slots.taken(), vec![out(SECOND_TRUNK)]);
+
+    let room_on_both = two_trunk_bot_call(
+        FakeTrunkSlots::default()
+            .limited(FIRST_TRUNK, 1)
+            .limited(SECOND_TRUNK, 1),
+    );
+    let (record, origination) = room_on_both.run(to_the_bot()).await;
+    assert_eq!(room_on_both.placer.placements().len(), 2);
+    assert_eq!(origination.trunk.as_deref(), Some(SECOND_TRUNK));
+    assert!(matches!(record.outcome, Outcome::DialledOut { .. }));
+    assert_eq!(
+        room_on_both.trunk_slots.taken(),
+        vec![out(FIRST_TRUNK), out(SECOND_TRUNK)],
+        "the first trunk's slot was taken for its attempt and given back before the second"
+    );
+}
+
+/// A placed call whose every trunk is at its limit is placed through none, and is not recorded as dialled out.
+#[tokio::test]
+async fn a_placed_call_whose_every_trunk_is_at_its_limit_is_not_placed() {
+    let harness = answered_bot_call(
+        FakeTrunkSlots::default()
+            .limited(FIRST_TRUNK, 0)
+            .limited(SECOND_TRUNK, 0),
+    );
+    let (record, _) = harness.run(to_the_bot()).await;
+    assert!(harness.placer.placements().is_empty());
+    assert!(
+        !matches!(record.outcome, Outcome::DialledOut { .. }),
+        "{:?}",
+        record.outcome
+    );
+    assert!(harness.trunk_slots.taken().is_empty());
+}
+
+/// A placed call skips a trunk whose limits cannot be read, as one with no room: a limit is never exceeded on a
+/// guess. The first hold, on the first trunk, fails.
+#[tokio::test]
+async fn a_placed_call_skips_a_trunk_whose_limits_cannot_be_read() {
+    let harness = answered_bot_call(
+        FakeTrunkSlots::default()
+            .limited(FIRST_TRUNK, 5)
+            .limited(SECOND_TRUNK, 5)
+            .failing(),
+    );
+    let (_, origination) = harness.run(to_the_bot()).await;
+    assert_eq!(harness.placer.placements().len(), 1);
+    assert_eq!(origination.trunk.as_deref(), Some(SECOND_TRUNK));
+    assert_eq!(harness.trunk_slots.taken(), vec![out(SECOND_TRUNK)]);
+}
+
+/// A call placed to run a flow is no way past a trunk's limit either: the full first trunk is skipped.
+#[tokio::test]
+async fn a_call_placed_to_run_a_flow_skips_a_trunk_at_its_limit() {
+    let harness = harness_with_slots(
+        FakeResolver::new(Some(outbound(&[FIRST_TRUNK, SECOND_TRUNK])))
+            .with_the_flow_to_run(announce_record_bot(60)),
+        vec![Script::Placed {
+            first: vec![answered()],
+            on_hangup: vec![ended("bye", None)],
+            on_dial_out: Vec::new(),
+            report: Some(VoiceReport::Finished),
+        }],
+        FakeTrunkSlots::default()
+            .limited(FIRST_TRUNK, 0)
+            .limited(SECOND_TRUNK, 1),
+    );
+    harness.placer.plays_finish.store(true, Ordering::Relaxed);
+    let (_, origination) = harness.run(to_the_flow()).await;
+    assert_eq!(harness.placer.placements().len(), 1);
+    assert_eq!(origination.trunk.as_deref(), Some(SECOND_TRUNK));
+    assert_eq!(harness.trunk_slots.taken(), vec![out(SECOND_TRUNK)]);
+}
+
+/// The extension's answer, then the number dialled onto it, answered on the first carrier.
+fn click_to_dial(slots: FakeTrunkSlots) -> Harness {
+    harness_with_slots(
+        FakeResolver::new(Some(outbound(&[FIRST_TRUNK, SECOND_TRUNK]))),
+        vec![Script::Placed {
+            first: vec![
+                branch(
+                    "phone-1",
+                    "sip:201@192.0.2.20:5061",
+                    Some(LegOutcome::Answered),
+                ),
+                answered(),
+            ],
+            on_hangup: vec![ended("bye", None)],
+            on_dial_out: vec![
+                branch(
+                    "carrier-1",
+                    "sip:+15550100@first.carrier.test:5060",
+                    Some(LegOutcome::Answered),
+                ),
+                ended("bye", None),
+            ],
+            report: None,
+        }],
+        slots,
+    )
+}
+
+fn dialled_uris(harness: &Harness) -> Vec<String> {
+    harness
+        .placer
+        .verbs()
+        .into_iter()
+        .find_map(|verb| match verb {
+            Verb::DialOut { uris, .. } => Some(uris),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// **The number a click-to-dial puts the extension through to goes out only through trunks with room**, holding
+/// the answering trunk's slot until the call is over. The control is the same call with no trunk limited, which
+/// dials both and holds nothing.
+#[tokio::test]
+async fn a_click_to_dial_dials_only_through_trunks_with_room() {
+    let one_full = click_to_dial(
+        FakeTrunkSlots::default()
+            .limited(FIRST_TRUNK, 1)
+            .limited(SECOND_TRUNK, 0),
+    );
+    let (record, origination) = one_full.run(from_extension()).await;
+    assert_eq!(
+        dialled_uris(&one_full),
+        vec!["sip:+15550100@first.carrier.test:5060".to_owned()]
+    );
+    assert!(matches!(record.outcome, Outcome::DialledOut { .. }));
+    assert_eq!(origination.trunk.as_deref(), Some(FIRST_TRUNK));
+    assert_eq!(one_full.trunk_slots.taken(), vec![out(FIRST_TRUNK)]);
+
+    let unlimited = click_to_dial(FakeTrunkSlots::default());
+    unlimited.run(from_extension()).await;
+    assert_eq!(dialled_uris(&unlimited).len(), 2);
+    assert!(unlimited.trunk_slots.taken().is_empty());
+}
+
+/// At the answer a click-to-dial gives back the slot of every trunk but the one that answered: the call goes on
+/// through the first carrier, and the second must not stay counted for the rest of it.
+#[tokio::test]
+async fn a_click_to_dial_gives_back_the_trunks_that_did_not_answer() {
+    let harness = click_to_dial(
+        FakeTrunkSlots::default()
+            .limited(FIRST_TRUNK, 1)
+            .limited(SECOND_TRUNK, 1),
+    );
+    let (_, origination) = harness.run(from_extension()).await;
+    assert_eq!(dialled_uris(&harness).len(), 2);
+    assert_eq!(
+        harness.trunk_slots.taken(),
+        vec![out(FIRST_TRUNK), out(SECOND_TRUNK)]
+    );
+    assert_eq!(origination.trunk.as_deref(), Some(FIRST_TRUNK));
+    // Given back in the order the hold took them would mean both waited for the end of the call; the second
+    // first means it went back at the answer, while the first still carried the call.
+    assert_eq!(
+        harness.trunk_slots.released_in_order(),
+        vec![SECOND_TRUNK.to_owned(), FIRST_TRUNK.to_owned()]
+    );
+}
+
+/// A click-to-dial whose every trunk is at its limit dials nothing and hangs the extension up, rather than
+/// leaving it holding a line to nowhere.
+#[tokio::test]
+async fn a_click_to_dial_whose_every_trunk_is_at_its_limit_hangs_the_extension_up() {
+    let harness = click_to_dial(
+        FakeTrunkSlots::default()
+            .limited(FIRST_TRUNK, 0)
+            .limited(SECOND_TRUNK, 0),
+    );
+    let (record, _) = harness.run(from_extension()).await;
+    assert!(dialled_uris(&harness).is_empty());
+    assert!(
+        harness.placer.verbs().contains(&Verb::Hangup),
+        "{:?}",
+        harness.placer.verbs()
+    );
+    assert!(!matches!(record.outcome, Outcome::DialledOut { .. }));
 }
