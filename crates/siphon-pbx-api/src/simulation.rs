@@ -264,6 +264,8 @@ pub(crate) async fn run(
         // A simulation is one call over an empty ledger, so a pool picks its first bot and no bot is unreachable;
         // the organisation's zone only names the day its shares are counted on.
         unreachable_bots: BTreeSet::new(),
+        // Nor is any trunk at its limit: a simulation holds no slot on a carrier.
+        trunks_at_limit: BTreeSet::new(),
         bot_calls: BTreeMap::new(),
         bot_agent_answers_after_ms: 0,
         time_zone: Some(time_zone.as_str().to_owned()),

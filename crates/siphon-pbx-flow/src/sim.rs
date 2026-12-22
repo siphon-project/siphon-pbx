@@ -178,6 +178,12 @@ pub struct Scenario {
     /// never picks up, the way an extension not in `phones` cannot be reached.
     #[serde(default)]
     pub outside: Option<OutsideAnswer>,
+    /// Trunks at one of their call limits, at once or per second. A dial out none of whose trunks has room
+    /// is placed through none of them and leaves by `no_route`, before the carrier is asked anything, the
+    /// way the live adapter skips a trunk at its limit. A dial out with room on any trunk goes on to
+    /// [`Scenario::outside`].
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub trunks_at_limit: BTreeSet<TrunkId>,
     /// What the voice bot does when a voice block hands it the caller. Nothing said means no bot
     /// answers at all, the way an extension not in `phones` cannot be reached.
     ///
@@ -987,6 +993,22 @@ impl<'scenario> World<'scenario> {
                 } => self.ring_targets(now, targets, *timeout_ms)?,
                 // A WhatsApp user is "outside" the organisation as a carrier's callee is: the scenario's
                 // `outside` answer decides how the call ends.
+                Command::DialOut { trunks, .. }
+                    if !trunks.is_empty()
+                        && trunks
+                            .iter()
+                            .all(|trunk| self.scenario.trunks_at_limit.contains(trunk)) =>
+                {
+                    self.dial_out += 1;
+                    let generation = self.dial_out;
+                    self.schedule(
+                        now,
+                        Pending::DialOutSettled {
+                            generation,
+                            event: Event::DialOutNoRoute,
+                        },
+                    );
+                }
                 Command::DialOut { timeout_ms, .. } => self.dial_out_settles(now, *timeout_ms)?,
                 // The live resolver refuses a business number that cannot place calls before anything is
                 // placed, and the call takes the route's own port; the simulator answers the same way.

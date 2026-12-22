@@ -1379,6 +1379,10 @@ async fn serve(
                     database.clone(),
                     registration.node.clone(),
                 )),
+                // The trunks' call limits, in the database so a limit holds across every node.
+                trunk_slots: Arc::new(siphon_pbx_control::trunk_slots::DatabaseTrunkSlots::new(
+                    database.clone(),
+                )),
             };
             let originator = siphon_pbx_control::originate::Originator::new(
                 services.clone(),
@@ -1920,7 +1924,8 @@ async fn claim_lease(
     now_leading
 }
 
-/// How often lapsed extension bindings and IMS registrations are swept, so the tables drain.
+/// How often lapsed extension bindings, IMS registrations and spent trunk call slots are swept, so the tables
+/// drain.
 const PRUNE_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
 
 async fn prune_registrations(database: Database) {
@@ -1939,6 +1944,15 @@ async fn prune_registrations(database: Database) {
             }
             Ok(_) => {}
             Err(error) => tracing::warn!(%error, "could not sweep IMS registrations"),
+        }
+        // A limited trunk sweeps its own spent slots each time it is asked for one; this drains a trunk that
+        // stopped taking calls, and the slots of a trunk whose limits were lifted.
+        match siphon_pbx_core::trunk_slots::prune(&database, jiff::Timestamp::now()).await {
+            Ok(pruned) if pruned > 0 => {
+                tracing::debug!(pruned, "swept trunk call slots that stopped counting");
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%error, "could not sweep trunk call slots"),
         }
     }
 }

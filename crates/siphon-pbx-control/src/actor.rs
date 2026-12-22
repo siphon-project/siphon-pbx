@@ -415,6 +415,15 @@ pub struct Handover {
     pub call: IncomingCall,
 }
 
+/// How long a call keeps the slot it took on a trunk it goes out through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeldUntil {
+    /// Until the dial ends: kept on the trunk that answers it, given back by every other.
+    TheDialEnds,
+    /// Until the call ends: a leg that goes on through the trunk once placed (a transfer out, a consult).
+    TheCallEnds,
+}
+
 /// What a call's actor needs besides the call itself.
 #[derive(Clone)]
 pub struct Services {
@@ -477,6 +486,9 @@ pub struct Services {
     pub live_calls: Arc<LiveCallRegistry>,
     /// The counters a voice block's pool of bots is chosen from, in Postgres so they hold across nodes.
     pub pools: Arc<dyn siphon_pbx_core::bot_pools::BotPools>,
+    /// The trunks' call limits, whose slots a call over a limited trunk holds, in Postgres so they hold
+    /// across nodes. See [`crate::trunk_slots`].
+    pub trunk_slots: Arc<dyn crate::trunk_slots::TrunkSlots>,
 }
 
 impl Services {
@@ -508,6 +520,8 @@ pub enum Ending {
     /// The call's source is at a place the deployment's own country and network rules refuse, and it was
     /// refused.
     GeoRefused,
+    /// The call came in over a trunk already at one of its call limits, and was refused `503`.
+    TrunkAtLimit,
     /// siphon-sip ended the call before its flow was looked up.
     EndedBeforeFlow,
     /// A call an S-CSCF handed over that this PBX has nothing to do with, sent back to the S-CSCF
@@ -961,6 +975,8 @@ pub async fn run_adopted(
             // A call this PBX placed was routed by no lookup of a number.
             routed: None,
             started_at,
+            inbound_trunk: InboundTrunk::Unasked,
+            trunk_slot: None,
         },
         control,
         mailbox,
@@ -1281,6 +1297,39 @@ pub async fn run(
         }
     }
 
+    // **503 for a trunk at its limit**, before any flow runs: the carrier's channels are full, which is
+    // momentary, and a 503 is what lets a carrier with another route to this number fail over to it.
+    let from_outside = caller_origin == CallerOrigin::Elsewhere && ims.is_none();
+    let (inbound_trunk, trunk_slot) = match admit_from_its_trunk(
+        services,
+        &tenant,
+        handover.call.source_address,
+        from_outside,
+        &handover.sip_call_id,
+    )
+    .await
+    {
+        Arrival::Through { trunk, slot } => (trunk, slot),
+        Arrival::Refused { trunk, reached } => {
+            tracing::info!(
+                sip_call_id = handover.sip_call_id,
+                %number,
+                organisation = %tenant,
+                trunk = trunk.as_str(),
+                %reached,
+                "the call came in over a trunk at its limit; refusing it 503"
+            );
+            return refuse(
+                control,
+                &handover.sip_call_id,
+                503,
+                "Service Unavailable",
+                Ending::TrunkAtLimit,
+            )
+            .await;
+        }
+    };
+
     run_flow(
         Flight {
             handover,
@@ -1296,6 +1345,8 @@ pub async fn run(
             teams,
             routed,
             started_at,
+            inbound_trunk,
+            trunk_slot,
         },
         control,
         mailbox,
@@ -1360,6 +1411,10 @@ pub(crate) struct Flight {
     /// `called.routed`; `number` stays what the INVITE delivered, which a flow's own conditions read.
     pub(crate) routed: Option<String>,
     pub(crate) started_at: jiff::Timestamp,
+    /// The trunk the call came in over, when that was asked as it arrived.
+    pub(crate) inbound_trunk: InboundTrunk,
+    /// The slot the call holds on the limited trunk it came in over, given back when it ends.
+    pub(crate) trunk_slot: Option<crate::trunk_slots::HeldTrunk>,
 }
 
 /// Run a call's flow to its end and record it. **The one loop every call is driven by**, whether its flow
@@ -1401,6 +1456,8 @@ pub(crate) async fn run_flow(
         teams,
         routed,
         started_at,
+        inbound_trunk,
+        trunk_slot,
     } = flight;
     let sip_call_id = handover.sip_call_id.as_str();
     // The id the call's row will be written under, given now and not when the call ends, so a call placed on
@@ -1542,6 +1599,9 @@ pub(crate) async fn run_flow(
         trunk_by_uri: std::collections::HashMap::new(),
         presented_by_uri: std::collections::HashMap::new(),
         last_trunk: None,
+        inbound_trunk,
+        trunk_slots: trunk_slot.into_iter().collect(),
+        dial_out_slots: Vec::new(),
         dialling: None,
         recording: None,
         recording_stopped_by_the_bot: None,
@@ -2087,6 +2147,9 @@ pub(crate) async fn run_flow(
     // And the translation's slot under the operator's caps, and the seconds of a stretch still running: a
     // call that ends translated, on any path, gives its slot back and has every second counted once.
     calling.finish_the_translation(services).await;
+    // And every slot the call holds on a limited trunk, in or out, awaited so a call that is over no longer
+    // counts against its carrier's channels.
+    calling.release_the_trunks().await;
     // The same, one level up, and for a sharper reason: a queue holds the caller's own mailbox, so a
     // caller left in a line is one the queue goes on offering to agents after the call is over. Two
     // paths reach here without the executor having pushed `LeaveQueue` — a connected call, where this
@@ -2344,6 +2407,15 @@ struct Calling<'a> {
     /// The trunk the call's most recent carrier leg was placed through: the call's trunk when no carrier leg
     /// answered, the last one it tried.
     last_trunk: Option<String>,
+    /// The trunk the call came in over, when that was asked as it arrived; its record names it from this.
+    inbound_trunk: InboundTrunk,
+    /// The slots the call holds on limited trunks and keeps until it ends: the one it came in over, and the
+    /// one a dial out of it was answered through.
+    trunk_slots: Vec<crate::trunk_slots::HeldTrunk>,
+    /// The slots the dial out now under way holds, one on every limited trunk it may fail over to, because
+    /// siphon-sip and not this call picks which carries it. Settled when the dial ends: the answering trunk's
+    /// moves to `trunk_slots` and the rest are given back (`settle_the_dial_out_slots`).
+    dial_out_slots: Vec<crate::trunk_slots::HeldTrunk>,
     /// What the dial now under way is for. The control plane reports every dial the same way, whether
     /// it rang a desk phone or placed a call through a carrier, so this is what says which family of
     /// outcome the flow is waiting for. One field rather than a flag per family: two flags can both be
@@ -3134,6 +3206,99 @@ impl Calling<'_> {
             .flatten()
     }
 
+    /// Ask `trunk`'s limits to let a call out of this one through it. `true` when it may go, holding the
+    /// trunk's slot when the trunk is limited, for as long as `until` says; `false` when a limit refuses it
+    /// now, so the trunk is skipped as one that cannot take the call. A failure to ask lets it through
+    /// uncounted, loudly: see [`admit_from_its_trunk`] for why a limit never fails closed.
+    async fn may_go_out_through(
+        &mut self,
+        services: &Services,
+        tenant: &TenantId,
+        trunk: &TrunkId,
+        until: HeldUntil,
+    ) -> bool {
+        let owner = siphon_pbx_core::trunk_slots::Owner {
+            node: services.live_calls.node(),
+            instance: services.live_calls.instance(),
+        };
+        match crate::trunk_slots::admit(
+            &services.trunk_slots,
+            owner,
+            tenant,
+            &siphon_pbx_core::TrunkId::new(trunk.as_str()),
+            siphon_pbx_core::trunk_slots::Direction::Out,
+            self.sip_call_id,
+        )
+        .await
+        {
+            Ok(crate::trunk_slots::Admission::Through(slot)) => {
+                match until {
+                    HeldUntil::TheDialEnds => self.dial_out_slots.extend(slot),
+                    HeldUntil::TheCallEnds => self.trunk_slots.extend(slot),
+                }
+                true
+            }
+            Ok(crate::trunk_slots::Admission::Refused(reached)) => {
+                tracing::info!(
+                    sip_call_id = self.sip_call_id,
+                    trunk = trunk.as_str(),
+                    %reached,
+                    "the trunk is at its limit; skipping it"
+                );
+                false
+            }
+            Err(error) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    trunk = trunk.as_str(),
+                    %error,
+                    "the trunk's call limits could not be checked; the call goes out through it uncounted"
+                );
+                true
+            }
+        }
+    }
+
+    /// The dial out under way ended: answered through one of its trunks, or not at all. The answering trunk's
+    /// slot is kept until the call ends and every other is given back; when the answering trunk cannot be
+    /// told, every slot is kept, so the count errs high and never lets a carrier past its limit.
+    ///
+    /// Given back by dropping, which spawns the release: this runs where a flow event is chosen, which does
+    /// not wait.
+    fn settle_the_dial_out_slots(&mut self, answered: bool) {
+        if self.dial_out_slots.is_empty() {
+            return;
+        }
+        let slots = std::mem::take(&mut self.dial_out_slots);
+        if !answered {
+            drop(slots);
+            return;
+        }
+        let Some(carrying) = self
+            .legs
+            .answered_target()
+            .and_then(|target| self.trunk_by_uri.get(target))
+        else {
+            self.trunk_slots.extend(slots);
+            return;
+        };
+        let (kept, released): (Vec<_>, Vec<_>) = slots
+            .into_iter()
+            .partition(|held| held.trunk().as_str() == carrying);
+        self.trunk_slots.extend(kept);
+        drop(released);
+    }
+
+    /// Give back every trunk slot the call holds, awaited: the call is over.
+    async fn release_the_trunks(&mut self) {
+        for held in std::mem::take(&mut self.dial_out_slots)
+            .into_iter()
+            .chain(std::mem::take(&mut self.trunk_slots))
+        {
+            held.release().await;
+        }
+    }
+
     /// Remember that the carrier leg ringing `uri` was placed through `trunk`.
     ///
     /// Bounded like the legs themselves: a flow that loops through a dial places legs for as long as the
@@ -3161,8 +3326,9 @@ impl Calling<'_> {
 
     /// What the call keeps beyond what it was, read once it is over. See [`CallDetails`].
     ///
-    /// The trunk it came in on is looked up here and not when the call arrives, so the lookup costs the
-    /// caller nothing; a lookup that fails leaves it unnamed, loudly, and never fails the record.
+    /// The trunk it came in on is the one found as it arrived, where it was asked then (a call that rang in,
+    /// whose trunk's limits it was let through), and looked up here otherwise; a lookup that fails leaves it
+    /// unnamed, loudly, and never fails the record.
     async fn details(
         &self,
         outcome: &Outcome,
@@ -3172,8 +3338,10 @@ impl Calling<'_> {
         tenant: &TenantId,
         direction: DirectionFacts,
     ) -> CallDetails {
-        let inbound_trunk = match self.trunk_source() {
-            Some(address) => match services
+        let inbound_trunk = match (&self.inbound_trunk, self.trunk_source()) {
+            (InboundTrunk::Asked(trunk), _) => trunk.clone(),
+            (InboundTrunk::Unasked, None) => None,
+            (InboundTrunk::Unasked, Some(address)) => match services
                 .resolver
                 .inbound_trunk(tenant, address, services.clock.now())
                 .await
@@ -3188,7 +3356,6 @@ impl Calling<'_> {
                     None
                 }
             },
-            None => None,
         };
         CallDetails {
             answered_at: self.answered_at,
@@ -4186,11 +4353,18 @@ impl Calling<'_> {
                             "a transfer out names a trunk whose calls leave from another node, and a \
                              transfer cannot be sent there; skipping it"
                         ),
-                        Ok(leg) => {
+                        // Held until the call ends: the transferred leg goes on through this trunk, and
+                        // a refused transfer ends the call anyway.
+                        Ok(leg)
+                            if self
+                                .may_go_out_through(services, tenant, trunk, HeldUntil::TheCallEnds)
+                                .await =>
+                        {
                             self.note_trunk(&leg, trunk);
                             placed = Some(leg);
                             break;
                         }
+                        Ok(_) => {}
                         Err(reason) => tracing::warn!(
                             sip_call_id = self.sip_call_id,
                             trunk = trunk.as_str(),
@@ -5278,6 +5452,8 @@ impl Calling<'_> {
         // correlate of that — it happens to be published from inside the same function — and the
         // mechanism is the better thing to hang a re-attach off. See [`crate::media_intent`].
         self.final_code = Some(200);
+        // A dial out or a divert through trunks: the answering trunk keeps its slot, the others give theirs back.
+        self.settle_the_dial_out_slots(true);
         match self.dialling {
             Some(Dialling::Divert) => Event::DivertAnswered,
             Some(Dialling::OutThroughTrunk) => Event::DialOutAnswered,
@@ -6076,9 +6252,21 @@ impl Calling<'_> {
                             &self.caller_number,
                             local_domain.as_deref(),
                         ) {
+                            // A trunk at its limit is one that cannot take the call now: skipped, as one
+                            // that is gone is, so the dial fails over to the next.
                             Ok(leg) => {
-                                self.note_trunk(&leg, trunk);
-                                legs.push(leg);
+                                if self
+                                    .may_go_out_through(
+                                        services,
+                                        tenant,
+                                        trunk,
+                                        HeldUntil::TheDialEnds,
+                                    )
+                                    .await
+                                {
+                                    self.note_trunk(&leg, trunk);
+                                    legs.push(leg);
+                                }
                             }
                             // Sent from here, the carrier would refuse it: the next trunk is worth more.
                             Err(reason) => tracing::warn!(
@@ -6128,6 +6316,7 @@ impl Calling<'_> {
                     Ok(()) => Step::Next,
                     // Refused up front: no carrier took it, which is the no-route port, not an error.
                     Err(error) => {
+                        self.settle_the_dial_out_slots(false);
                         tracing::info!(
                             sip_call_id = self.sip_call_id,
                             %error,
@@ -6429,6 +6618,17 @@ impl Calling<'_> {
                                     },
                                     which,
                                 ));
+                                if !self
+                                    .may_go_out_through(
+                                        services,
+                                        tenant,
+                                        trunk,
+                                        HeldUntil::TheDialEnds,
+                                    )
+                                    .await
+                                {
+                                    continue;
+                                }
                                 self.note_trunk(&leg, trunk);
                                 legs.push(leg);
                             }
@@ -6467,6 +6667,7 @@ impl Calling<'_> {
                     {
                         Ok(()) => Step::Next,
                         Err(error) => {
+                            self.settle_the_dial_out_slots(false);
                             self.divert_failed(command, error, executor, services, directory)
                         }
                     }
@@ -8481,11 +8682,17 @@ impl Calling<'_> {
                         &self.caller_number,
                         domain,
                     ) {
-                        Ok(built) => {
+                        // Held until the call ends: a consult that is answered may become the call.
+                        Ok(built)
+                            if self
+                                .may_go_out_through(services, tenant, trunk, HeldUntil::TheCallEnds)
+                                .await =>
+                        {
                             self.note_trunk(&built, trunk);
                             found = Some(built);
                             break;
                         }
+                        Ok(_) => {}
                         Err(reason) => tracing::warn!(
                             sip_call_id = self.sip_call_id,
                             trunk = trunk.as_str(),
@@ -10256,6 +10463,13 @@ impl Calling<'_> {
     /// answer is named against the extension being dialled, since the control plane does not carry it,
     /// and marks the call answered: siphon-sip answered the caller and bridged the pair.
     fn event_for(&mut self, input: Option<CallInput>) -> Event {
+        // A dial that ended unanswered went out through none of its trunks: every slot it took is given back.
+        if matches!(
+            input,
+            Some(CallInput::RingBusy | CallInput::RingUnavailable { .. } | CallInput::RingNoAnswer)
+        ) {
+            self.settle_the_dial_out_slots(false);
+        }
         match input {
             Some(CallInput::Ended { reason, .. }) if reason == "cancelled" || reason == "bye" => {
                 Event::CallerHungUp
@@ -10585,6 +10799,108 @@ pub(crate) async fn import_the_recording(
             reason = recorded.stopped_because.as_deref().unwrap_or("not stated"),
             "the call's recording does not cover the whole call"
         );
+    }
+}
+
+/// Which trunk a call came in over, as far as it was asked when the call arrived.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InboundTrunk {
+    /// Not asked yet: the call's record asks, once it is over (a call this PBX placed).
+    Unasked,
+    /// Asked as the call arrived: the trunk, or `None` for a call that came over none, or from a source no
+    /// single trunk of the organisation owns, or whose lookup failed (said so, loudly, at the time).
+    Asked(Option<siphon_pbx_core::TrunkId>),
+}
+
+/// What a call arriving over a trunk was answered by that trunk's limits.
+enum Arrival {
+    /// It goes on into its flow, holding the trunk's slot when the trunk is limited.
+    Through {
+        trunk: InboundTrunk,
+        slot: Option<crate::trunk_slots::HeldTrunk>,
+    },
+    /// The trunk is at a limit now: the call is refused before any flow runs.
+    Refused {
+        trunk: siphon_pbx_core::TrunkId,
+        reached: siphon_pbx_core::trunk_slots::Reached,
+    },
+}
+
+/// Find the trunk a call from outside came in over and let it through that trunk's limits.
+///
+/// **Asked as the call arrives, once**, so a call over a full trunk is refused before its flow runs, and the
+/// call's record names the trunk from this same answer rather than asking again. The trunk is the
+/// organisation's own one at the source (`FlowResolver::inbound_trunk`), never any trunk at that address: two
+/// organisations on one carrier are two pools of channels, and a call to one never counts against the other.
+///
+/// **A failure lets the call through, loudly.** A limit is a carrier's capacity, not a gate a stranger is
+/// kept out by: a carrier past it refuses the call itself. Refusing every call from outside while the
+/// database is away would take the telephony down for a deployment that limits no trunk at all.
+async fn admit_from_its_trunk(
+    services: &Services,
+    tenant: &TenantId,
+    source: Option<std::net::IpAddr>,
+    from_outside: bool,
+    sip_call_id: &str,
+) -> Arrival {
+    let Some(source) = source.filter(|_| from_outside) else {
+        return Arrival::Through {
+            trunk: InboundTrunk::Asked(None),
+            slot: None,
+        };
+    };
+    let trunk = match services
+        .resolver
+        .inbound_trunk(tenant, source, services.clock.now())
+        .await
+    {
+        Ok(trunk) => trunk.map(|trunk| trunk.id),
+        Err(error) => {
+            tracing::error!(
+                sip_call_id,
+                %error,
+                "the trunk this call came in on could not be looked up; it is let through uncounted and its record leaves the trunk unnamed"
+            );
+            None
+        }
+    };
+    let Some(trunk) = trunk else {
+        return Arrival::Through {
+            trunk: InboundTrunk::Asked(None),
+            slot: None,
+        };
+    };
+    let owner = siphon_pbx_core::trunk_slots::Owner {
+        node: services.live_calls.node(),
+        instance: services.live_calls.instance(),
+    };
+    match crate::trunk_slots::admit(
+        &services.trunk_slots,
+        owner,
+        tenant,
+        &trunk,
+        siphon_pbx_core::trunk_slots::Direction::In,
+        sip_call_id,
+    )
+    .await
+    {
+        Ok(crate::trunk_slots::Admission::Through(slot)) => Arrival::Through {
+            trunk: InboundTrunk::Asked(Some(trunk)),
+            slot,
+        },
+        Ok(crate::trunk_slots::Admission::Refused(reached)) => Arrival::Refused { trunk, reached },
+        Err(error) => {
+            tracing::error!(
+                sip_call_id,
+                trunk = trunk.as_str(),
+                %error,
+                "the trunk's call limits could not be checked; the call is let through uncounted"
+            );
+            Arrival::Through {
+                trunk: InboundTrunk::Asked(Some(trunk)),
+                slot: None,
+            }
+        }
     }
 }
 
@@ -11256,6 +11572,7 @@ pub(crate) mod tests {
                 siphon_pbx_core::instances::NodeId::default(),
             )),
             pools: Arc::new(crate::fake_pools::FakePools::default()),
+            trunk_slots: Arc::new(crate::trunk_slots::fake::FakeTrunkSlots::default()),
         }
     }
     use crate::control::OutboundLeg;
@@ -11866,6 +12183,10 @@ pub(crate) mod tests {
         unreachable_bots: Vec<&'static str>,
         /// Calls other calls already hold on a pool's bots, as `(bot, count)`.
         pool_active: Vec<(&'static str, u32)>,
+        /// Each limited trunk's most calls at once, as `(trunk id, most)`. A trunk not listed is unlimited.
+        trunk_limits: Vec<(&'static str, u32)>,
+        /// The first slot asked for fails, as a database that cannot be reached does.
+        trunk_slots_fail: bool,
         /// What the bot does once the engine has its socket, delivered as this call's inputs. Nothing
         /// said means a bot that takes the call and never reports.
         after_bot: Vec<CallInput>,
@@ -19771,6 +20092,10 @@ pub(crate) mod tests {
         switched: Vec<Switched>,
         /// How many calls the registry still held once the call was over and its actor had returned.
         live_calls_left: usize,
+        /// Every trunk slot the call took, in order, as (trunk id, direction).
+        trunk_slots_taken: Vec<(String, siphon_pbx_core::trunk_slots::Direction)>,
+        /// How many trunk slots were still held, on any trunk, once the call was over.
+        trunk_slots_left: usize,
         /// Every voice bot's transfer written to an audit log, in order.
         audited_transfers: Vec<AuditedTransfer>,
         /// Every call a voice bot asked for that the originator accepted, in order.
@@ -19986,6 +20311,20 @@ pub(crate) mod tests {
         }
     }
 
+    /// The trunk slots of [`run_call_with`], under the plan's limits.
+    fn trunk_slots_for(plan: &Plan) -> crate::trunk_slots::fake::FakeTrunkSlots {
+        let slots = plan.trunk_limits.iter().fold(
+            crate::trunk_slots::fake::FakeTrunkSlots::default(),
+            |slots, (trunk, most)| slots.limited(trunk, *most),
+        );
+        if plan.trunk_slots_fail {
+            slots.failing()
+        } else {
+            slots
+        }
+    }
+
+    #[allow(clippy::too_many_lines)] // one fake per service a call reaches, and one field per thing it saw
     async fn run_call_with(
         mut resolver: FakeResolver,
         handover: Handover,
@@ -20123,6 +20462,7 @@ pub(crate) mod tests {
             crate::fake_pools::FakePools::default(),
             |pools, (bot, count)| pools.with_active(bot, *count),
         ));
+        let trunk_slots = Arc::new(trunk_slots_for(&plan));
         let services = Services {
             recordings: Arc::new(FakeRecordings {
                 fail: plan.save_fails,
@@ -20153,6 +20493,7 @@ pub(crate) mod tests {
             preparation: Arc::clone(&preparation) as Arc<dyn BotPreparation>,
             live_calls: Arc::clone(&live_calls),
             pools: Arc::clone(&pools) as Arc<dyn siphon_pbx_core::bot_pools::BotPools>,
+            trunk_slots: Arc::clone(&trunk_slots) as Arc<dyn crate::trunk_slots::TrunkSlots>,
         };
         let console = plan.console_end_by.map(|by| {
             let registry = Arc::clone(&live_calls);
@@ -20314,6 +20655,8 @@ pub(crate) mod tests {
             console_end,
             switched,
             live_calls_left: live_calls.len(),
+            trunk_slots_taken: trunk_slots.taken(),
+            trunk_slots_left: trunk_slots.held_total(),
         }
     }
 
@@ -30566,6 +30909,121 @@ pub(crate) mod tests {
         );
     }
 
+    /// A divert out is no way past a trunk's limit: at the limit no leg goes out, and with room for one it goes
+    /// out holding the slot, given back once the divert went unanswered.
+    #[tokio::test]
+    async fn a_divert_out_skips_a_trunk_at_its_limit_and_one_with_room_goes_out() {
+        let divert = |most: u32| {
+            run_call_with(
+                FakeResolver::new(Lookup::Live(divert_out_flow(
+                    siphon_pbx_flow::model::DivertReason::Unconditional,
+                )))
+                .placed_by("201"),
+                handover(Some("+15550100")),
+                Plan {
+                    ring: Some(RingResult::NoAnswer),
+                    trunk_limits: vec![("carrier", most)],
+                    ..Plan::default()
+                },
+                FakeHistory::default(),
+            )
+        };
+        let full = divert(0).await;
+        assert!(full.dials_out.is_empty(), "{:?}", full.dials_out);
+        assert!(full.trunk_slots_taken.is_empty());
+
+        let with_room = divert(1).await;
+        assert_eq!(with_room.dials_out.len(), 1, "{:?}", with_room.dials_out);
+        assert_eq!(
+            with_room.trunk_slots_taken,
+            vec![(
+                "carrier".to_owned(),
+                siphon_pbx_core::trunk_slots::Direction::Out
+            )]
+        );
+        assert_eq!(with_room.trunk_slots_left, 0);
+    }
+
+    /// A phone's transfer out is no way past a trunk's limit: at the limit it is not placed, and with room for
+    /// one it is, holding the slot until the call is over.
+    #[tokio::test]
+    async fn a_transfer_out_by_refer_is_not_placed_through_a_trunk_at_its_limit() {
+        let transfer = |most: u32| {
+            transferred_by(
+                FakeResolver::new(Lookup::Live(ring_flow()))
+                    .placed_by("201")
+                    .placing_calls_out_through(dial_out_flow(CallerId::Trunk)),
+                pressed_transfer("sip:+15550199@office.test"),
+                Plan {
+                    trunk_limits: vec![("carrier", most)],
+                    ..Plan::default()
+                },
+            )
+        };
+        let full = transfer(0).await;
+        assert!(transfers_out(&full).is_empty(), "{:?}", full.verbs);
+        assert!(full.trunk_slots_taken.is_empty());
+
+        let with_room = transfer(1).await;
+        assert_eq!(transfers_out(&with_room).len(), 1, "{:?}", with_room.verbs);
+        assert_eq!(with_room.trunk_slots_taken.len(), 1);
+        assert_eq!(
+            with_room.trunk_slots_left, 0,
+            "given back as the call ended"
+        );
+    }
+
+    /// A warm transfer's consult to a number is no way past a trunk's limit: at the limit no consult is placed,
+    /// and with room for one it is.
+    #[tokio::test(start_paused = true)]
+    async fn a_consult_to_a_number_is_not_placed_through_a_trunk_at_its_limit() {
+        use crate::consult::ConsultInput;
+        let warm = |most: u32| {
+            let (after_bot, answer) = bot_transferring(named("sales"), TransferMode::Warm);
+            let finished = run_call_with(
+                flow_presenting_the_main_number(),
+                handover(Some(NUMBER)),
+                Plan {
+                    voice_bots: vec![(BOT_ID, BOT)],
+                    after_bot,
+                    transfer_settings: sales_presenting(None),
+                    after_consult: vec![
+                        consult(ConsultInput::Answered),
+                        consult(ConsultInput::Declined {
+                            reason: "in a meeting".to_owned(),
+                        }),
+                        CallInput::VoiceReported {
+                            report: VoiceReport::Finished,
+                        },
+                    ],
+                    trunk_limits: vec![("carrier", most)],
+                    ..Plan::default()
+                },
+                FakeHistory::default(),
+            );
+            async move {
+                let finished = finished.await;
+                drop(answer);
+                finished
+            }
+        };
+        let full = warm(0).await;
+        assert!(
+            full.consult_placements.is_empty(),
+            "{:?}",
+            full.consult_placements
+        );
+        assert!(full.trunk_slots_taken.is_empty());
+
+        let with_room = warm(1).await;
+        assert_eq!(with_room.consult_placements.len(), 1);
+        assert_eq!(with_room.trunk_slots_taken.len(), 1);
+        assert_eq!(
+            with_room.trunk_slots_left, 0,
+            "given back as the call ended"
+        );
+    }
+
     /// A phone's transfer out (the REFER's new leg) carries the chosen trunk's account.
     #[tokio::test]
     async fn a_transfer_out_by_refer_carries_the_chosen_trunks_account() {
@@ -36010,6 +36468,202 @@ pub(crate) mod tests {
         // Still a whole record: the answer to the caller and the path were not lost with the lookup.
         assert_eq!(record.final_code, Some(480));
         assert_eq!(visited(record), vec!["inbound", "bye"]);
+    }
+
+    // ── a trunk's call limits ─────────────────────────────────────────────────────────────────────────
+
+    /// A call to the organisation's number from its carrier's address.
+    fn from_the_carrier() -> Handover {
+        let mut from_a_carrier = handover(Some(NUMBER));
+        from_a_carrier.call.source_address = Some("192.0.2.10".parse().expect("address"));
+        from_a_carrier
+    }
+
+    async fn carrier_call(resolver: FakeResolver, plan: Plan) -> Finished {
+        run_call_with(resolver, from_the_carrier(), plan, FakeHistory::default()).await
+    }
+
+    /// **A call over a trunk at its limit is refused `503` before any flow runs**, and its accepted twin is the
+    /// same call with room for one: it runs its flow, holds the trunk's slot while it does, names the trunk in
+    /// its record and gives the slot back when it ends.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_over_a_trunk_at_its_limit_is_refused_503_and_one_with_room_runs_its_flow() {
+        let refused = carrier_call(
+            FakeResolver::new(Lookup::Live(hang_up_flow())).called_in_from_elsewhere(),
+            Plan {
+                trunk_limits: vec![(TRUNK_ID, 0)],
+                ..Plan::default()
+            },
+        )
+        .await;
+        assert_eq!(refused.rejects, vec![(503, "Service Unavailable")]);
+        assert_eq!(refused.summary.ending, Ending::TrunkAtLimit);
+        assert_eq!(refused.summary.final_code, Some(503));
+        assert!(
+            refused.records.is_empty(),
+            "no flow ran, so nothing is recorded"
+        );
+        assert!(refused.trunk_slots_taken.is_empty());
+
+        let through = carrier_call(
+            FakeResolver::new(Lookup::Live(hang_up_flow())).called_in_from_elsewhere(),
+            Plan {
+                trunk_limits: vec![(TRUNK_ID, 1)],
+                ..Plan::default()
+            },
+        )
+        .await;
+        let record = the_only_record(&through);
+        assert_eq!(visited(record), vec!["inbound", "bye"]);
+        assert_eq!(
+            record.details.inbound_trunk,
+            Some(siphon_pbx_core::TrunkId::new(TRUNK_ID)),
+            "named from the answer the limit was checked with"
+        );
+        assert_eq!(
+            through.trunk_slots_taken,
+            vec![(
+                TRUNK_ID.to_owned(),
+                siphon_pbx_core::trunk_slots::Direction::In
+            )]
+        );
+        assert_eq!(through.trunk_slots_left, 0, "given back as the call ended");
+    }
+
+    /// A call one of the organisation's own phones placed came over no trunk, so a trunk at its limit refuses it
+    /// nothing, even from the carrier's very address. The control is the carrier's call above.
+    #[tokio::test(start_paused = true)]
+    async fn a_phones_call_is_never_counted_against_a_trunk() {
+        let finished = carrier_call(
+            FakeResolver::new(Lookup::Live(hang_up_flow())).placed_by("201"),
+            Plan {
+                trunk_limits: vec![(TRUNK_ID, 0)],
+                ..Plan::default()
+            },
+        )
+        .await;
+        assert!(finished.rejects.iter().all(|(code, _)| *code != 503));
+        assert_eq!(visited(the_only_record(&finished)), vec!["inbound", "bye"]);
+        assert!(finished.trunk_slots_taken.is_empty());
+    }
+
+    /// A limit that cannot be checked lets the call through, uncounted: a limit is a carrier's capacity, and the
+    /// telephony does not go down with the database. The trunk is still named in the record.
+    #[tokio::test(start_paused = true)]
+    async fn a_trunk_limit_that_cannot_be_checked_lets_the_call_through_uncounted() {
+        let finished = carrier_call(
+            FakeResolver::new(Lookup::Live(hang_up_flow())).called_in_from_elsewhere(),
+            Plan {
+                trunk_limits: vec![(TRUNK_ID, 0)],
+                trunk_slots_fail: true,
+                ..Plan::default()
+            },
+        )
+        .await;
+        let record = the_only_record(&finished);
+        assert_eq!(visited(record), vec!["inbound", "bye"]);
+        assert_eq!(
+            record.details.inbound_trunk,
+            Some(siphon_pbx_core::TrunkId::new(TRUNK_ID))
+        );
+        assert!(finished.trunk_slots_taken.is_empty());
+    }
+
+    /// A dial out over two trunks, `first` and `second`.
+    fn dial_out_over_two_trunks() -> Flow {
+        let mut flow = dial_out_flow(CallerId::Caller);
+        for node in &mut flow.nodes {
+            if let Block::DialOut(dial_out) = &mut node.block {
+                dial_out.trunks = vec![TrunkId::from("first"), TrunkId::from("second")];
+            }
+        }
+        flow
+    }
+
+    /// **A trunk at its limit is skipped by a dial out**, which goes out through the next one and holds that
+    /// trunk's slot until the call ends; the control is the same dial with room on both, which places both legs.
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_out_skips_a_trunk_at_its_limit_and_goes_out_through_the_next() {
+        let answered = |limits: Vec<(&'static str, u32)>| Plan {
+            ring: Some(RingResult::Answered),
+            trunk_limits: limits,
+            ..Plan::default()
+        };
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(dial_out_over_two_trunks())),
+            handover(Some("0015550100")),
+            answered(vec![("first", 0), ("second", 1)]),
+            FakeHistory::default(),
+        )
+        .await;
+        let [legs] = finished.dials_out.as_slice() else {
+            panic!("one dial out, got {:?}", finished.dials_out);
+        };
+        assert_eq!(legs.len(), 1, "only the trunk with room is dialled");
+        assert_eq!(
+            finished.trunk_slots_taken,
+            vec![(
+                "second".to_owned(),
+                siphon_pbx_core::trunk_slots::Direction::Out
+            )]
+        );
+        assert_eq!(
+            the_only_record(&finished).details.outbound_trunk,
+            Some(siphon_pbx_core::TrunkId::new("second"))
+        );
+        assert_eq!(finished.trunk_slots_left, 0, "given back as the call ended");
+
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(dial_out_over_two_trunks())),
+            handover(Some("0015550100")),
+            answered(vec![("first", 1), ("second", 1)]),
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.dials_out[0].len(), 2, "both have room");
+        assert_eq!(finished.trunk_slots_taken.len(), 2);
+        assert_eq!(finished.trunk_slots_left, 0);
+    }
+
+    /// Every trunk of a dial out at its limit is a dial out no trunk can take: the no-route port, with nothing
+    /// dialled and nothing held. The control is the same dial with room on one trunk, above.
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_out_whose_every_trunk_is_at_its_limit_takes_the_no_route_port() {
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(dial_out_over_two_trunks())),
+            handover(Some("0015550100")),
+            Plan {
+                trunk_limits: vec![("first", 0), ("second", 0)],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(finished.dials_out.is_empty(), "{:?}", finished.dials_out);
+        assert_eq!(
+            visited(the_only_record(&finished)),
+            vec!["out", "carrier", "bye"]
+        );
+        assert!(finished.trunk_slots_taken.is_empty());
+    }
+
+    /// A dial out that nobody answers gives back the slots it took on every trunk, the moment it ends: the call
+    /// goes on (here to hang up), and it must not keep counting against carriers it no longer uses.
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_dial_out_gives_back_every_slot_it_took() {
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(dial_out_over_two_trunks())),
+            handover(Some("0015550100")),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                trunk_limits: vec![("first", 1), ("second", 1)],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.trunk_slots_taken.len(), 2);
+        assert_eq!(finished.trunk_slots_left, 0);
     }
 
     // ── what a call is for the call detail record: its direction, its link and a blind transfer's leg ────

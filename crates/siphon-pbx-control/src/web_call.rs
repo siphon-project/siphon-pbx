@@ -180,6 +180,9 @@ pub async fn serve(
             // Settled by the token, never by a lookup of the number it dials.
             routed: None,
             started_at,
+            // A browser's call comes over no trunk, so no trunk's limits count it.
+            inbound_trunk: crate::actor::InboundTrunk::Asked(None),
+            trunk_slot: None,
         },
         control,
         mailbox,

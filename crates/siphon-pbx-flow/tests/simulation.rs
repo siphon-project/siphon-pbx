@@ -9,7 +9,7 @@
 // them, so it is restated here for this test crate only.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use jiff::Timestamp;
@@ -356,6 +356,7 @@ fn scenario(start: &str) -> Scenario {
         ringing_elsewhere: Vec::new(),
         pickups: None,
         outside: None,
+        trunks_at_limit: BTreeSet::new(),
         bot: None,
         prepare: None,
         refer: None,
@@ -4791,6 +4792,47 @@ fn a_dial_out_leaves_by_the_port_that_says_what_the_far_end_did() {
             ended_at_node(&simulation),
             format!("end:out:{expected}"),
             "when the far end {does:?}"
+        );
+    }
+}
+
+/// **A dial out whose every trunk is at its limit leaves by `no_route`** without asking the carrier, which here
+/// would answer; the controls are the same dial with room on one of two trunks, and with no trunk at its limit.
+#[test]
+fn a_dial_out_whose_every_trunk_is_at_its_limit_leaves_by_no_route() {
+    let over = |trunks: &[&str], at_limit: &[&str]| {
+        let flow = Build::outbound()
+            .node(
+                "out",
+                Block::DialOut(DialOut {
+                    trunks: trunks.iter().map(|trunk| TrunkId::from(*trunk)).collect(),
+                    every_outbound_trunk: false,
+                    whatsapp: None,
+                    number: NumberForm::E164,
+                    caller_id: CallerId::Trunk,
+                    ring_secs: 30,
+                }),
+            )
+            .wire("in", port::NEXT, "out")
+            .finish();
+        let scenario = Scenario {
+            outside: Some(OutsideAnswer::Answers { after_ms: 4_000 }),
+            trunks_at_limit: at_limit.iter().map(|trunk| TrunkId::from(*trunk)).collect(),
+            ..dialling("0015550100")
+        };
+        run_with(flow, &with_trunk(), &scenario)
+    };
+    let full = over(&["carrier", "backup"], &["carrier", "backup"]);
+    assert_eq!(ended_at_node(&full), format!("end:out:{}", port::NO_ROUTE));
+
+    for room in [
+        over(&["carrier", "backup"], &["carrier"]),
+        over(&["carrier"], &[]),
+    ] {
+        assert!(
+            matches!(&room.outcome, Outcome::DialledOut { .. }),
+            "ended as {:?}",
+            room.outcome
         );
     }
 }

@@ -25,6 +25,9 @@ pub enum CallOutcome {
     /// The call's source is at a place the deployment's own country and network rules refuse, and it was
     /// refused.
     GeoRefused,
+    /// The call came in over a trunk already at one of its call limits, and was refused `503`
+    /// ([`crate::trunk_slots`]).
+    TrunkAtLimit,
     /// siphon-sip's handover could not be read.
     Unreadable,
     /// siphon-pbx reconnected and no longer had the call's flow state.
@@ -141,13 +144,14 @@ impl WebCallRefusal {
 
 impl CallOutcome {
     /// Every outcome, in the order the counters keep them.
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 26] = [
         Self::UnknownNumber,
         Self::Dropped,
         Self::LookupFailed,
         Self::OrganisationDisabled,
         Self::AccessRefused,
         Self::GeoRefused,
+        Self::TrunkAtLimit,
         Self::Unreadable,
         Self::LostOnRestart,
         Self::EndedBeforeFlow,
@@ -178,6 +182,7 @@ impl CallOutcome {
             Self::OrganisationDisabled => "organisation_disabled",
             Self::AccessRefused => "access_refused",
             Self::GeoRefused => "geo_refused",
+            Self::TrunkAtLimit => "trunk_at_limit",
             Self::Unreadable => "unreadable",
             Self::LostOnRestart => "lost_on_restart",
             Self::EndedBeforeFlow => "ended_before_flow",
