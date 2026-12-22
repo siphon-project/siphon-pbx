@@ -540,6 +540,37 @@ pub struct WhatsAppGateway {
     pub signalling_networks: Vec<String>,
 }
 
+/// A deployment-wide ceiling on the calls siphon-sip lets in, rendered as its `b2bua.inbound_limit`.
+///
+/// It is flood protection for the whole deployment, set by whoever runs it, and sits in front of every
+/// organisation's own trunk limits: siphon-sip refuses an INVITE past it with `503` and `Retry-After: 1` (its
+/// defaults, kept) before the call reaches siphon-pbx, so a flood costs siphon-pbx nothing. siphon-sip
+/// counts calls it places itself toward the concurrent ceiling without refusing them, and never refuses an
+/// emergency call or an INVITE with `Replaces`. Both ceilings are per siphon-sip instance, so on a cluster
+/// each node takes this much.
+///
+/// siphon-sip reads the block once, at start (1.25.3 builds its admission controller when the dispatcher is
+/// built and no reload reaches it), so a changed ceiling restarts siphon-sip: `apply-telephony` sees the
+/// field reported as needing one. **A zero is not representable:** siphon-sip reads `0` as unlimited, so a
+/// deployment that wrote `0` meaning "refuse everything" would get the opposite.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct InboundCeiling {
+    /// Calls up at once through this siphon-sip, in and out. `None` is no ceiling.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_calls: Option<std::num::NonZeroU32>,
+    /// New calls in per second, with a burst of one second's worth. A call siphon-sip challenges for digest
+    /// credentials spends two. `None` is no ceiling.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_calls_per_second: Option<std::num::NonZeroU32>,
+}
+
+impl InboundCeiling {
+    /// Whether neither ceiling is set, so nothing is rendered and the file is the one it always was.
+    fn is_unset(&self) -> bool {
+        self.max_concurrent_calls.is_none() && self.max_calls_per_second.is_none()
+    }
+}
+
 /// What siphon-pbx sets in siphon-sip's configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Telephony {
@@ -611,6 +642,8 @@ pub struct Telephony {
     /// ([`DEFAULT_MAX_EXPIRES_SECS`] unless the deployment sets another). Below the 60 s floor every REGISTER
     /// would be refused with 423, so the render refuses it instead.
     pub registration_max_expires: u32,
+    /// The deployment-wide ceiling on calls let in, rendered as `b2bua.inbound_limit` when either is set.
+    pub inbound_ceiling: InboundCeiling,
     /// Where siphon-sip polls for the carriers a call may go out through, served by siphon-pbx's
     /// internal gateway route. `None` renders no `gateway` block, and no call can be placed out.
     pub gateway_url: Option<String>,
@@ -1769,6 +1802,9 @@ struct B2bua {
     /// `an_isc_application_server_lets_an_ims_party_take_over_a_leg_it_carries`.
     #[serde(skip_serializing_if = "Option::is_none")]
     accept_replaces: Option<bool>,
+    /// The deployment's ceiling, left out when it set none so an upgrade renders the same file.
+    #[serde(skip_serializing_if = "InboundCeiling::is_unset")]
+    inbound_limit: InboundCeiling,
 }
 
 /// RFC 4028 session timers. Present at all because absent means off: siphon-sip holds this block as an
@@ -3727,6 +3763,7 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
             },
             max_call_duration_secs: MAX_CALL_DURATION_SECS,
             accept_replaces: telephony.isc_application_server.then_some(true),
+            inbound_limit: telephony.inbound_ceiling,
         },
         session_timer: SessionTimer {
             enabled: true,
@@ -3825,6 +3862,7 @@ mod tests {
             tls_listen: "0.0.0.0:5061".to_owned(),
             ws_listen: "0.0.0.0:5080".to_owned(),
             registration_max_expires: DEFAULT_MAX_EXPIRES_SECS,
+            inbound_ceiling: InboundCeiling::default(),
             gateway_url: Some("http://127.0.0.1:9109/internal/gateways".to_owned()),
             registrant_url: Some("http://127.0.0.1:9109/internal/registrants".to_owned()),
             registrant_lookup_url: Some(
@@ -5211,6 +5249,49 @@ mod tests {
         assert!(!text.contains("header_policies"), "{text}");
         assert_eq!(
             top_level_block(&text, "b2bua"),
+            "b2bua:\n  default_header_policy: sip-trunk-edge@2026\n  max_call_duration_secs: 14400\n"
+        );
+    }
+
+    #[test]
+    fn a_deployment_ceiling_is_rendered_as_siphon_sips_inbound_limit_with_only_what_was_set() {
+        let ceiling = |concurrent: Option<u32>, per_second: Option<u32>| Telephony {
+            inbound_ceiling: InboundCeiling {
+                max_concurrent_calls: concurrent.and_then(std::num::NonZeroU32::new),
+                max_calls_per_second: per_second.and_then(std::num::NonZeroU32::new),
+            },
+            ..telephony()
+        };
+        let block = |telephony: &Telephony| {
+            let text = render(telephony).unwrap_or_else(|error| panic!("render: {error}"));
+            top_level_block(&text, "b2bua")
+        };
+        assert_eq!(
+            block(&ceiling(Some(2000), Some(50))),
+            concat!(
+                "b2bua:\n",
+                "  default_header_policy: sip-trunk-edge@2026\n",
+                "  max_call_duration_secs: 14400\n",
+                "  inbound_limit:\n",
+                "    max_concurrent_calls: 2000\n",
+                "    max_calls_per_second: 50\n",
+            )
+        );
+        // One ceiling alone renders only that one: an absent key is siphon-sip's unlimited, never a written 0.
+        assert_eq!(
+            block(&ceiling(None, Some(1))),
+            concat!(
+                "b2bua:\n",
+                "  default_header_policy: sip-trunk-edge@2026\n",
+                "  max_call_duration_secs: 14400\n",
+                "  inbound_limit:\n",
+                "    max_calls_per_second: 1\n",
+            )
+        );
+        // The control: with neither set the block is exactly the one every release before wrote, so an
+        // upgrade does not restart siphon-sip for a ceiling nobody asked for.
+        assert_eq!(
+            block(&ceiling(None, None)),
             "b2bua:\n  default_header_policy: sip-trunk-edge@2026\n  max_call_duration_secs: 14400\n"
         );
     }

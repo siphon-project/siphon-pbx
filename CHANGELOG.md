@@ -17,6 +17,13 @@ All notable changes to siphon-pbx are documented here. The format follows
   counted, and a limited trunk needs a source address no other trunk of its organisation shares. If the limits
   cannot be read the call is refused 503 rather than let through. The telephony e2e proves both directions on
   the wire.
+- **A deployment-wide ceiling on calls into siphon-sip.** `SIPHON_PBX_INBOUND_MAX_CONCURRENT_CALLS` and
+  `SIPHON_PBX_INBOUND_MAX_CALLS_PER_SECOND` render siphon-sip's `b2bua.inbound_limit`: an INVITE past either is
+  refused `503` with `Retry-After: 1` before it reaches siphon-pbx, as flood protection in front of every
+  organisation's own trunk limits. Per siphon-sip instance; a whole number from 1 (a `0` is refused, since siphon-sip
+  would read it as unlimited). siphon-sip reads the ceiling only at start, so changing it restarts siphon-sip on the
+  next `docker compose up`. Unset, the default, renders the same file as before. The telephony e2e proves the
+  restart, the refusal and the control on the wire.
 - **Ringing an extension bound to an Arnacon identity rings its app beside its phones.** A Ring block, a ring
   group, a queue's offer and a divert add `sip:<identity>@<SIPHON_PBX_ARNACON_DOMAIN>` to the same dial as the
   extension's phones, so the first to answer takes the call; siphon-sip's app listener wakes the app. An app that

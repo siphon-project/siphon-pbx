@@ -635,6 +635,24 @@ siphon-sip loses its bindings without the phone knowing. Not below 60, the short
 accepts; a lower value, or one that is not a whole number, stops the render with an error naming it.
 - Default: `300`. Layers: telephony. Read by: init-telephony. On change: siphon-sip re-render (a restart).
 
+### `SIPHON_PBX_INBOUND_MAX_CONCURRENT_CALLS`
+A deployment-wide ceiling on the calls up at once through siphon-sip, rendered as its
+`b2bua.inbound_limit.max_concurrent_calls`. An inbound INVITE past it is refused `503` with `Retry-After: 1`
+before it reaches siphon-pbx, so it is flood protection for the whole deployment rather than an organisation's
+setting (an organisation limits its own carrier with a trunk's call limits). Calls siphon-sip places itself
+count toward it but are never refused, and neither is an emergency call nor an INVITE with `Replaces`. Per
+siphon-sip instance: on a cluster each node takes this many. A whole number from 1; `0`, which siphon-sip
+would read as unlimited, or anything that is not a whole number stops the render with an error naming it.
+- Default: unset, no ceiling. Layers: telephony. Read by: init-telephony. On change: siphon-sip re-render (a
+  restart: siphon-sip reads the ceiling only at start).
+
+### `SIPHON_PBX_INBOUND_MAX_CALLS_PER_SECOND`
+The same ceiling on new inbound calls per second (`b2bua.inbound_limit.max_calls_per_second`), with a burst of
+one second's worth, refused the same way. siphon-sip counts INVITEs, so a call it challenges for credentials
+spends two.
+- Default: unset, no ceiling. Layers: telephony. Read by: init-telephony. On change: siphon-sip re-render (a
+  restart).
+
 ### `SIPHON_PBX_SIP_TLS_PROXY_HOST`
 The compose service name of the TLS proxy, resolved by init-telephony to the proxy's own address on every
 `compose up`. Leave it unset: with `docker-compose.tls.yml` in the stack the proxy is `caddy` and nothing needs

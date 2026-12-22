@@ -2305,6 +2305,75 @@ compose run --rm --no-deps telephony-ready || fail "the stack did not answer aga
 place_call +15550100 480 "e2e-480-after-log-shipping-$run@example.invalid"
 
 fi
+# The deployment-wide inbound ceiling, on the wire: `up` again with SIPHON_PBX_INBOUND_MAX_CALLS_PER_SECOND=1, which
+# init-telephony renders as siphon-sip's b2bua.inbound_limit. siphon-sip reads that block only at start, so
+# apply-telephony must restart it onto the file, and that restart is asserted, not assumed. Then a burst of calls
+# to the hang-up flow inside one second: the first spends the second's one call and reaches the flow (480), the
+# rest are refused 503 with Retry-After by siphon-sip before siphon-pbx sees them. The control is the same burst
+# once the ceiling is gone again: every call reaches the flow.
+if step 1 "a deployment-wide inbound ceiling: siphon-sip is restarted onto it, refuses a burst past it with 503 and Retry-After, and without it the same burst reaches the flow"; then
+cp "$here/invite_ceiling_uac.xml" "$work/scenarios/invite_ceiling_uac.xml"
+sed -i "s/FLOW_STATUS/480/" "$work/scenarios/invite_ceiling_uac.xml"
+# ceiling_burst <label>: four calls to the hang-up flow at 20 a second, all from one SIPp; prints
+# "<480s> <503s> <503s carrying Retry-After>" read from its message log.
+ceiling_burst() {
+  local label="$1" directory="$work/ceiling-$1" received
+  mkdir -p "$directory"
+  rm -f "$directory"/*_messages.log
+  cp "$work/scenarios/invite_ceiling_uac.xml" "$directory/invite_ceiling_uac.xml"
+  if ! docker run --rm $(sipp_network) --volume "$directory:/burst" --workdir /burst "$sipp_image" \
+    -sf /burst/invite_ceiling_uac.xml -i "$stack_address" -p 5070 -s +15550100 \
+    -cid_str "e2e-ceiling-$label-%u-$run@example.invalid" -m 4 -r 20 -trace_msg \
+    -timeout 30s -timeout_error "$stack_address:5060" >"$work/sipp-ceiling-$label.log" 2>&1; then
+    tail -n 40 "$work/sipp-ceiling-$label.log" >&2
+    fail "a call of the $label burst ended in neither 480 nor 503"
+  fi
+  received="$(cat "$directory"/*_messages.log 2>/dev/null | tr -d '\r')"
+  printf '%s %s %s' \
+    "$(grep -c '^SIP/2.0 480' <<<"$received" || true)" \
+    "$(grep -c '^SIP/2.0 503' <<<"$received" || true)" \
+    "$(awk '/^SIP\/2.0 503/ {refusal = 1} refusal && /^Retry-After: *[0-9]+/ {count++; refusal = 0} END {print count + 0}' <<<"$received")"
+}
+# ceiling_up <what>: `up` again and wait until the stack answers, asserting apply-telephony restarted siphon-sip.
+ceiling_up() {
+  local what="$1" upped rendered applied
+  engine_connections="$(logged siphon-sip "siphon-rtp control connection established")"
+  engine_container="$(compose ps --quiet siphon-sip)"
+  upped="$(compose up --detach --no-build 2>&1)" || {
+    printf '%s\n' "$upped" >&2
+    fail "docker compose up failed $what"
+  }
+  rendered="$(compose logs --no-color --no-log-prefix init-telephony | tail -n 1)"
+  case "$rendered" in
+  *"replaced "*) ;;
+  *) fail "the up $what did not replace siphon-sip's configuration: $rendered" ;;
+  esac
+  applied="$(compose logs --no-color --no-log-prefix apply-telephony | tail -n 1)"
+  case "$applied" in
+  *"restarted onto it"*) ;;
+  *) fail "apply-telephony did not restart siphon-sip $what, and siphon-sip reads the ceiling only at start: $applied" ;;
+  esac
+  wait_for_logged siphon-sip "siphon-rtp control connection established" \
+    "$(engine_connections_expected "$engine_container" "$engine_connections")"
+  wait_until_connected
+  compose run --rm --no-deps telephony-ready || fail "the stack did not answer again $what"
+}
+export SIPHON_PBX_INBOUND_MAX_CALLS_PER_SECOND=1
+ceiling_up "with an inbound ceiling of one call a second"
+read -r answered refused retry_after <<<"$(ceiling_burst limited)"
+[ "$((answered + refused))" = 4 ] || fail "the limited burst got $answered 480s and $refused 503s, not four answers"
+[ "$answered" -ge 1 ] || fail "no call of the limited burst reached the flow, so the ceiling refused what it should let in"
+[ "$refused" -ge 2 ] || fail "only $refused calls of a burst of four in under a second were refused at one call a second"
+[ "$retry_after" = "$refused" ] || fail "$refused calls were refused and only $retry_after carried Retry-After"
+printf '   (one call a second: %s reached the flow, %s were refused 503 with Retry-After)\n' "$answered" "$refused"
+unset SIPHON_PBX_INBOUND_MAX_CALLS_PER_SECOND
+ceiling_up "putting the inbound ceiling back off"
+read -r answered refused retry_after <<<"$(ceiling_burst unlimited)"
+[ "$answered" = 4 ] && [ "$refused" = 0 ] ||
+  fail "without the ceiling the same burst got $answered 480s and $refused 503s, not four calls reaching the flow"
+printf '   (no ceiling: all four reached the flow)\n'
+
+fi
 # siphon-sip reads what it calls itself from the file init-telephony renders, and since 1.15.0 it applies a
 # new value of it on `POST /admin/config/reload` without a restart. So the brand is saved through the
 # operator API the console uses and then `docker compose up` is run again, exactly as a deploy runs it:

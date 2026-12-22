@@ -45,9 +45,9 @@ use siphon_pbx_core::config::{DEFAULT_CONTROL_APP, RedisConfig, TeamsConfig, Wha
 use siphon_pbx_core::instances::NodeId;
 use siphon_pbx_core::logging::{LOG_FORMAT_VARIABLE, LogFormat};
 use siphon_pbx_core::siphon_sip::{
-    ArnaconListener, CdrCollector, CdrSettings, DIGEST_ALGORITHMS_VARIABLE, REDIS_CA_FILE_PREFIX,
-    RegistrarStore, TEAMS_CERTIFICATE_FILE, TEAMS_PRIVATE_KEY_FILE, TeamsSbc, Telephony,
-    WhatsAppGateway, parse_digest_algorithms, redis_ca_file_name, render,
+    ArnaconListener, CdrCollector, CdrSettings, DIGEST_ALGORITHMS_VARIABLE, InboundCeiling,
+    REDIS_CA_FILE_PREFIX, RegistrarStore, TEAMS_CERTIFICATE_FILE, TEAMS_PRIVATE_KEY_FILE, TeamsSbc,
+    Telephony, WhatsAppGateway, parse_digest_algorithms, redis_ca_file_name, render,
 };
 
 /// Where siphon-sip takes SIP, and serves the metrics the stack's Prometheus scrapes: every interface of
@@ -126,6 +126,11 @@ const WS_LISTEN_VARIABLE: &str = "SIPHON_PBX_SIP_WS_LISTEN";
 /// What sets the longest registration interval siphon-sip grants a phone, in seconds. Unset or blank is
 /// `DEFAULT_MAX_EXPIRES_SECS`: short enough that a phone siphon-sip lost comes back within minutes.
 const REGISTRATION_MAX_EXPIRES_VARIABLE: &str = "SIPHON_PBX_REGISTRATION_MAX_EXPIRES";
+/// What sets the deployment-wide ceiling on calls up at once through siphon-sip. Unset or blank is none.
+/// See `siphon_pbx_core::siphon_sip::InboundCeiling`.
+const INBOUND_MAX_CONCURRENT_CALLS_VARIABLE: &str = "SIPHON_PBX_INBOUND_MAX_CONCURRENT_CALLS";
+/// What sets the deployment-wide ceiling on new calls in per second. Unset or blank is none.
+const INBOUND_MAX_CALLS_PER_SECOND_VARIABLE: &str = "SIPHON_PBX_INBOUND_MAX_CALLS_PER_SECOND";
 /// Where the compose file mounts the minimal REGISTER script. Calls need no script (`control.inbound`).
 const SCRIPT_PATH: &str = "/etc/siphon/scripts/pbx_register.py";
 /// The login role siphon-sip's credential backend connects as: a member of `siphon_sip_auth`, which can
@@ -535,6 +540,16 @@ pub fn init(
         registration_max_expires: registration_max_expires(
             std::env::var(REGISTRATION_MAX_EXPIRES_VARIABLE).ok(),
         )?,
+        inbound_ceiling: InboundCeiling {
+            max_concurrent_calls: ceiling(
+                INBOUND_MAX_CONCURRENT_CALLS_VARIABLE,
+                std::env::var(INBOUND_MAX_CONCURRENT_CALLS_VARIABLE).ok(),
+            )?,
+            max_calls_per_second: ceiling(
+                INBOUND_MAX_CALLS_PER_SECOND_VARIABLE,
+                std::env::var(INBOUND_MAX_CALLS_PER_SECOND_VARIABLE).ok(),
+            )?,
+        },
         // siphon-sip reads both the carriers and the trunks it registers to from siphon-pbx over
         // loopback, with the same shared token the REGISTER script pushes registration state with.
         // Without the token there is no way to serve either safely, so neither block is rendered: no
@@ -1170,6 +1185,21 @@ fn registration_max_expires(value: Option<String>) -> Result<u32, String> {
     }
 }
 
+/// One of the deployment's inbound ceilings: unset or blank is none, and anything else must be a whole number
+/// from 1. A `0` is refused rather than passed on, because siphon-sip reads it as unlimited, the opposite of
+/// what someone writing it to refuse every call would mean.
+fn ceiling(variable: &str, value: Option<String>) -> Result<Option<std::num::NonZeroU32>, String> {
+    match value.as_deref().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(text) => match text.parse::<u32>() {
+            Ok(number) => std::num::NonZeroU32::new(number).map(Some).ok_or_else(|| {
+                format!("{variable} must be at least 1; leave it unset for no ceiling")
+            }),
+            Err(_) => Err(format!("{variable} must be a whole number, not {text:?}")),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1700,6 +1730,7 @@ mod tests {
             tls_listen: "0.0.0.0:5061".to_owned(),
             ws_listen: "0.0.0.0:5080".to_owned(),
             registration_max_expires: siphon_pbx_core::siphon_sip::DEFAULT_MAX_EXPIRES_SECS,
+            inbound_ceiling: InboundCeiling::default(),
             // This scratch writes no registration token, so neither the carriers nor the trunks to
             // register to are served, and neither block is rendered.
             gateway_url: None,
@@ -3564,5 +3595,29 @@ mod tests {
             refused.contains("SIPHON_PBX_REGISTRATION_MAX_EXPIRES"),
             "{refused}"
         );
+    }
+
+    #[test]
+    fn an_inbound_ceiling_is_a_whole_number_from_one_and_unset_or_blank_is_none() {
+        let variable = INBOUND_MAX_CONCURRENT_CALLS_VARIABLE;
+        assert_eq!(ceiling(variable, None), Ok(None));
+        assert_eq!(ceiling(variable, Some("  ".to_owned())), Ok(None));
+        assert_eq!(
+            ceiling(variable, Some(" 250 ".to_owned())),
+            Ok(std::num::NonZeroU32::new(250))
+        );
+        // A zero would render siphon-sip's unlimited, so it is refused with the variable named.
+        let zero = ceiling(variable, Some("0".to_owned())).expect_err("zero");
+        assert!(
+            zero.contains(variable) && zero.contains("at least 1"),
+            "{zero}"
+        );
+        for refused in ["-1", "ten", "2.5", "4294967296"] {
+            let error = ceiling(variable, Some(refused.to_owned())).expect_err(refused);
+            assert!(
+                error.contains(variable) && error.contains("whole number"),
+                "{error}"
+            );
+        }
     }
 }

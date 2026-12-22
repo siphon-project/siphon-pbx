@@ -164,6 +164,11 @@ services:
       # lost (its registrar wiped) is back within five minutes rather than whenever its own interval runs out.
       # Not below 60, the floor every REGISTER must clear.
       SIPHON_PBX_REGISTRATION_MAX_EXPIRES: ${SIPHON_PBX_REGISTRATION_MAX_EXPIRES:-}
+      # A deployment-wide ceiling on calls into siphon-sip, rendered as its b2bua.inbound_limit: an INVITE past
+      # it is refused 503 with Retry-After before it reaches siphon-pbx. Per siphon-sip instance. Both unset,
+      # the default, renders no ceiling and the file every release before wrote. Changing either restarts siphon-sip.
+      SIPHON_PBX_INBOUND_MAX_CONCURRENT_CALLS: ${SIPHON_PBX_INBOUND_MAX_CONCURRENT_CALLS:-}
+      SIPHON_PBX_INBOUND_MAX_CALLS_PER_SECOND: ${SIPHON_PBX_INBOUND_MAX_CALLS_PER_SECOND:-}
       # Where the other nodes reach this one, and the networks they send from: an extra TCP listener on
       # the address when SIP binds another single one, and the networks exempt from the abuse controls.
       # Both unset for a single node, which renders the file it always did.
