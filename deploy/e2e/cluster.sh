@@ -1514,7 +1514,12 @@ jq -e '.max_concurrent == 1' <<<"$summary" >/dev/null ||
 step "a queue shared by callers on both nodes rings its agent once at a time: passed"
 
 # ── Q2: the queue's owner killed outright ─────────────────────────────────────────────────────────────────
-
+# Defined here beside Q1 and run LAST (see the end of this script): killing a node's siphon-pbx moves every trunk
+# it owns to the other node, and the balancer hands one back when it returns, so run anywhere earlier it would
+# move the trunk A3 moved, whose wire captures T1 relies on.
+queue_owner_killed() {
+wait_until_connected "$first_address"
+wait_until_connected "$second_address"
 step "Q2: the first node, which owns the queue, is killed; the caller on the second node keeps their call and is re-joined to the new owner"
 # A queue is one line kept by one node, the one that took its lease first. A caller on the first node joins
 # first, so the first node owns the queue; a caller on the second node waits in its line, their call and hold
@@ -1560,6 +1565,7 @@ docker rm --force "$owners_caller" >/dev/null 2>&1 || true
 first start siphon-pbx >/dev/null
 wait_until_connected "$first_address"
 step "the owner of a queue killed outright: its caller on the other node stays up and is re-joined to the new owner: passed"
+}
 
 # ── R2: the second node's siphon-sip restarted ────────────────────────────────────────────────────────────
 
@@ -2862,6 +2868,7 @@ docker rm --force "$w_carrier" >/dev/null 2>&1 || true
 
 step "a warm transfer to a number through another node's trunk carries audio both ways on both engines: passed"
 if [ -n "$only" ]; then
+  queue_owner_killed
   exit 0
 fi
 
@@ -3587,3 +3594,6 @@ rm -f "$semantics_file"
 "$stranded_stack" up --detach --no-build --no-deps siphon-pbx >/dev/null 2>&1 || true
 
 step "a node whose siphon-pbx died stands down and leaves the trunk to the node that took it: passed"
+
+# ── Q2, last: see its definition beside Q1 ──────────────────────────────────────────────────────────────────
+queue_owner_killed
