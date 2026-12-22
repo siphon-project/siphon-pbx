@@ -2551,7 +2551,10 @@ expected="$(jq -cn --arg run "$run" '[
 ]')"
 listed=""
 for _ in $(seq 20); do
-  listed="$(api_call GET /calls | jq -c '[.[] | [.sip_call_id, .flow_name]]')"
+  # The ceiling step's bursts are left out: how many of the limited burst a 1/s ceiling admits is timing, and that
+  # step asserts its own counts (at least one of the limited burst, all four of the unlimited one).
+  listed="$(api_call GET /calls |
+    jq -c '[.[] | select(.sip_call_id | startswith("e2e-ceiling-") | not) | [.sip_call_id, .flow_name]]')"
   if [ "$listed" = "$expected" ]; then
     break
   fi
