@@ -226,6 +226,17 @@ jobs:
             sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libxml2-utils
           fi
           xmllint --version 2>&1 | sed -n 1p
+      # The fax tests decode what our encoders write with two implementations that share none of our code.
+      # They fail, never skip, without them.
+      - name: poppler and MuPDF (poppler-utils, mupdf-tools)
+        run: |
+          if ! command -v pdfimages >/dev/null 2>&1 || ! command -v mutool >/dev/null 2>&1; then
+            sudo -n apt-get update
+            sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends poppler-utils mupdf-tools
+          fi
+          # Older poppler exits non-zero after printing its version; the tests check the output instead.
+          pdfimages -v 2>&1 | sed -n 1p || true
+          mutool -v 2>&1 | sed -n 1p || true
       # Integration tests are not #[ignore]d, so they run here too. --locked keeps the build
       # reproducible against the committed lockfile.
       - run: cargo test --workspace --all-features --locked

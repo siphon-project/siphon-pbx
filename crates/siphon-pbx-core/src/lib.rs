@@ -62,6 +62,7 @@ pub mod dialog_presence;
 pub mod directory;
 pub mod error;
 pub mod extensions;
+pub mod fax;
 pub mod feature_codes;
 #[cfg(any(test, feature = "postgres-tests"))]
 pub mod file_server;
