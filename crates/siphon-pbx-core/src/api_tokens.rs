@@ -72,6 +72,40 @@ pub enum Scope {
 }
 
 impl Scope {
+    /// Every scope this release issues. `ordinal` is an exhaustive match, so a scope added to the enum without
+    /// a place here fails to compile, and the test beside it fails until the list holds it; the database test
+    /// then checks that the latest `api_tokens_scopes_check` admits every one of them, so a migration that
+    /// rewrites the constraint with only its own scope fails CI instead of refusing the others' tokens.
+    pub const ALL: [Self; 10] = [
+        Self::FlowsRead,
+        Self::CallsOriginate,
+        Self::RecordingsRead,
+        Self::CallsWeb,
+        Self::CallsTranslate,
+        Self::CdrsRead,
+        Self::PromptsRead,
+        Self::PromptsWrite,
+        Self::TransfersRead,
+        Self::TransfersWrite,
+    ];
+
+    /// The scope's place in [`Self::ALL`].
+    #[cfg(test)]
+    const fn ordinal(self) -> usize {
+        match self {
+            Self::FlowsRead => 0,
+            Self::CallsOriginate => 1,
+            Self::RecordingsRead => 2,
+            Self::CallsWeb => 3,
+            Self::CallsTranslate => 4,
+            Self::CdrsRead => 5,
+            Self::PromptsRead => 6,
+            Self::PromptsWrite => 7,
+            Self::TransfersRead => 8,
+            Self::TransfersWrite => 9,
+        }
+    }
+
     fn as_str(self) -> &'static str {
         match self {
             Self::FlowsRead => "flows:read",
@@ -468,6 +502,16 @@ mod tests {
             assert_eq!(Scope::parse(scope.as_str()), Some(scope));
         }
         assert_eq!(Scope::RecordingsRead.as_str(), "recordings:read");
+    }
+
+    #[test]
+    fn the_list_of_every_scope_holds_each_scope_once_in_its_place() {
+        for (place, scope) in Scope::ALL.iter().enumerate() {
+            assert_eq!(scope.ordinal(), place, "{scope:?}");
+        }
+        // `ordinal` is exhaustive, so its largest value is the last scope: the list is exactly that long.
+        let last = Scope::ALL.iter().map(|scope| scope.ordinal()).max();
+        assert_eq!(last, Some(Scope::ALL.len() - 1));
     }
 
     #[test]

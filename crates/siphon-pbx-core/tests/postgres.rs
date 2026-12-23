@@ -43179,6 +43179,80 @@ async fn a_token_without_the_secret_scope_keeps_a_digest_trunk_where_it_is_and_o
 }
 
 #[tokio::test]
+async fn the_latest_api_token_constraint_admits_every_scope_this_release_issues() {
+    // Each migration that adds an organisation token scope rewrites `api_tokens_scopes_check` whole. One written
+    // from an older list (two pull requests adding a scope each, merged in either order) silently drops the other's
+    // scope, and its tokens then fail to be issued in production. Read the constraint the migrated schema actually
+    // holds, never a migration file, and check it against the enum.
+    let test = TestDatabase::migrated().await.expect("test database");
+    let connection = test.database.get().await.expect("connection");
+    let definition: String = connection
+        .query_one(
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'api_tokens_scopes_check'",
+            &[],
+        )
+        .await
+        .expect("constraint")
+        .get(0);
+    let admitted: std::collections::BTreeSet<&str> =
+        definition.split('\'').skip(1).step_by(2).collect();
+    let issued: Vec<String> = Scope::ALL
+        .iter()
+        .map(|scope| {
+            serde_json::to_value(scope)
+                .expect("scope")
+                .as_str()
+                .expect("a scope is a string")
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(issued.len(), Scope::ALL.len());
+    for scope in &issued {
+        assert!(
+            admitted.contains(scope.as_str()),
+            "{scope} is issued but the database refuses it: {definition}"
+        );
+    }
+    // The other way round: every name it admits is one a token can carry, bar the two flow scopes the first
+    // migration listed before the enum dropped them (no token has been issued with either since).
+    for name in &admitted {
+        let known = serde_json::from_value::<Scope>(json!(name)).is_ok();
+        assert!(
+            known || ["flows:write", "flows:publish"].contains(name),
+            "{name} is admitted but no token can carry it"
+        );
+    }
+    // And a real insert per scope, so the check is the database's own and not this test's reading of it.
+    let tenant: String = connection
+        .query_one(
+            "INSERT INTO tenants (name, time_zone) VALUES ('Example Office', 'UTC') RETURNING id::text",
+            &[],
+        )
+        .await
+        .expect("organisation")
+        .get(0);
+    for scope in &issued {
+        let stored = connection
+            .execute(
+                "INSERT INTO api_tokens (tenant_id, name, token_hash, hint, scopes, expires_at)
+                 VALUES ($1::text::uuid, $2, sha256(convert_to($2, 'UTF8')), 'abcd', $3, now() + interval '1 day')",
+                &[&tenant, &format!("token {scope}"), &vec![scope.clone()]],
+            )
+            .await;
+        assert!(stored.is_ok(), "{scope}: {stored:?}");
+    }
+    // The positive control's other side: a name outside the list is refused.
+    let refused = connection
+        .execute(
+            "INSERT INTO api_tokens (tenant_id, name, token_hash, hint, scopes, expires_at)
+             VALUES ($1::text::uuid, 'bogus', sha256(convert_to('bogus', 'UTF8')), 'abcd', ARRAY['calls:everything'], now() + interval '1 day')",
+            &[&tenant],
+        )
+        .await;
+    assert!(refused.is_err(), "an unknown scope was stored");
+}
+
+#[tokio::test]
 async fn the_database_admits_exactly_the_operator_token_scopes_this_release_issues_and_no_other() {
     use siphon_pbx_core::operator_tokens::Scope as OperatorScope;
     // Contracting, because the release before reads a token's scopes into a closed enum: a token with a
