@@ -6,6 +6,11 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **siphon-sip 1.26.0 and control SDK 0.23.0.** A device registering two outbound flows (two `reg-id`s) now
+  keeps both bindings instead of only the last one. Push notification bindings are not enabled.
+
 ## [1.0.19] - 2026-12-22
 
 ### Added

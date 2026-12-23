@@ -82,7 +82,7 @@ serde_json = "1.0.151"
 serde_path_to_error = "0.1.20"
 sha3 = { version = "0.12.0", default-features = false }
 # The control client siphon-sip 1.25.1 ships with.
-siphon-control-client = "=0.22.0"
+siphon-control-client = "=0.23.0"
 thiserror = "2.0.20"
 tokio = { version = "1.53.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-postgres = "0.7.18"
