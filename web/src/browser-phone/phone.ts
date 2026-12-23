@@ -41,7 +41,7 @@ interface Session {
   // Null on an incoming call until it is answered: JsSIP makes the peer connection then and announces it with
   // `peerconnection`.
   connection: RTCPeerConnection | null;
-  direction: string;
+  direction: string | null;
   on(event: string, listener: (data?: unknown) => void): void;
   answer(options: object): void;
   terminate(): void;
@@ -159,7 +159,7 @@ async function run(config: PhoneConfig): Promise<void> {
 
   ua.on("connected", () => void report("connected"));
   ua.on("disconnected", () => void report("disconnected"));
-  ua.on("registrationFailed", (data: { cause?: string; response?: { status_code?: number } }) => {
+  ua.on("registrationFailed", (data: { cause?: string | null; response?: { status_code?: number } | null }) => {
     void finish("registration_failed", { cause: data.cause ?? null, status: data.response?.status_code ?? null });
   });
 
