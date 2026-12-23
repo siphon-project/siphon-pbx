@@ -5,7 +5,8 @@ name: repo hygiene
 # word per line, so this public file names none of the words it forbids and the runner masks them in logs.
 #
 # A pull request from a fork gets no secrets, so it skips the scan with a notice; the push to main that
-# merges it runs the scan. Anywhere else an empty list is an error, not a pass, because a scan with
+# merges it runs the scan. A Dependabot pull request is the same case: its runs get only Dependabot
+# secrets, never the repository's Actions secrets, and its diff touches lockfiles only. Anywhere else an empty list is an error, not a pass, because a scan with
 # nothing to look for passes every tree and looks exactly like a clean one.
 #
 # The one exception is the README's sponsors section, see the scan below.
@@ -31,10 +32,11 @@ jobs:
         env:
           DENY_WORDS: ${{ secrets.HYGIENE_DENY_WORDS }}
           FROM_FORK: ${{ github.event.pull_request.head.repo.fork == true }}
+          FROM_DEPENDABOT: ${{ github.event.pull_request.user.login == 'dependabot[bot]' }}
         run: |
           if [ -z "$DENY_WORDS" ]; then
-            if [ "$FROM_FORK" = "true" ]; then
-              echo "::notice::pull request from a fork: no deny list available, the scan runs on main after merge"
+            if [ "$FROM_FORK" = "true" ] || [ "$FROM_DEPENDABOT" = "true" ]; then
+              echo "::notice::pull request without repository secrets (fork or Dependabot): no deny list available, the scan runs on main after merge"
               exit 0
             fi
             echo "::error::HYGIENE_DENY_WORDS is empty or missing; the scan would pass every tree"
