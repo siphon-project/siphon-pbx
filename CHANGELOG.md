@@ -10,6 +10,8 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 - **siphon-sip 1.26.0 and control SDK 0.23.0.** A device registering two outbound flows (two `reg-id`s) now
   keeps both bindings instead of only the last one. Push notification bindings are not enabled.
+- **siphon-rtp 1.10.1.** The echo canceller now finds and holds the echo of speech on noisy lines, and
+  recovers when it has learned the caller instead of the echo; a call's pcap capture is written in time order.
 
 ## [1.0.19] - 2026-12-22
 
