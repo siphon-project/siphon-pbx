@@ -43,3 +43,11 @@ path = "fuzz_targets/config_yaml_fuzz.rs"
 test = false
 doc = false
 bench = false
+
+# A received fax: the TIFF Class F file the media engine writes, read by `fax::tiff::read`.
+[[bin]]
+name = "fax_tiff_fuzz"
+path = "fuzz_targets/fax_tiff_fuzz.rs"
+test = false
+doc = false
+bench = false

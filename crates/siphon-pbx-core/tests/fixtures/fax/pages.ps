@@ -1,0 +1,13 @@
+%!PS
+% Two fax test pages: text, a diagonal stroke, a filled disc, a thin grid and a long rule.
+/Helvetica findfont 40 scalefont setfont
+72 700 moveto (Fax page one 0123456789) show
+100 100 moveto 500 300 lineto 4 setlinewidth stroke
+300 450 120 0 360 arc fill
+0.5 setlinewidth 72 20 540 { dup 150 moveto 250 lineto stroke } for
+showpage
+/Courier findfont 24 scalefont setfont
+72 720 moveto (Page two: ABCDEFGHIJKLMNOPQRSTUVWXYZ) show
+36 380 moveto 576 380 lineto 2 setlinewidth stroke
+100 200 200 100 rectfill
+showpage

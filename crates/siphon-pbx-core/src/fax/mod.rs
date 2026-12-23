@@ -10,5 +10,6 @@
 pub mod bitmap;
 mod codes;
 pub mod t6;
+pub mod tiff;
 
 pub use bitmap::{Bitmap, BitmapError};

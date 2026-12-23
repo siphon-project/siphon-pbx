@@ -128,6 +128,26 @@ pub fn read_pbm(path: &Path) -> Pbm {
 /// Test-only scaffolding: the production wrapper is `fax::pdf`. This one is kept minimal so it can be
 /// read whole: catalog, page tree, page, image, contents, cross-reference table.
 pub fn ccitt_pdf(data: &[u8], width: u32, height: u32, k: i32) -> Vec<u8> {
+    ccitt_pdf_aligned(data, width, height, k, false)
+}
+
+/// [`ccitt_pdf`] for data out of a TIFF. T.4 (`k` >= 0) from TIFF always carries EOL codes, so it is
+/// described with `/EndOfLine true`, and `byte_aligned` (`T4Options` bit 2) becomes `/EncodedByteAlign`.
+/// `/EndOfBlock false` for every strip: `/Rows` is exact, and a TIFF strip need not end in RTC or EOFB
+/// (RFC 2306 section 3.8.5), where the default `true` would promise one.
+///
+/// The PDF reference says a decoder accepts EOLs even with `/EndOfLine false`, but decoders differ in
+/// practice. Measured on Ghostscript's T.4 fixtures: with `/EncodedByteAlign true` alone, MuPDF aligns the
+/// start of each line's data as if there were no EOLs and decodes the wrong pixels, while poppler decodes
+/// them correctly. With `/EndOfLine true` added, both match Ghostscript.
+pub fn ccitt_pdf_aligned(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    k: i32,
+    byte_aligned: bool,
+) -> Vec<u8> {
+    let end_of_line = k >= 0;
     let contents = format!("q {width} 0 0 {height} 0 0 cm /Im0 Do Q");
     let mut objects: Vec<Vec<u8>> = vec![
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
@@ -141,7 +161,7 @@ pub fn ccitt_pdf(data: &[u8], width: u32, height: u32, k: i32) -> Vec<u8> {
     let mut image = format!(
         "<< /Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /DeviceGray \
          /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K {k} /Columns {width} \
-         /Rows {height} /BlackIs1 false >> /Length {} >>\nstream\n",
+         /Rows {height} /BlackIs1 false /EndOfLine {end_of_line} /EncodedByteAlign {byte_aligned} /EndOfBlock false >> /Length {} >>\nstream\n",
         data.len()
     )
     .into_bytes();
@@ -214,4 +234,47 @@ pub fn mupdf_render(directory: &Path, pdf: &Path) -> Pbm {
 
 fn path(path: &Path) -> &str {
     path.to_str().expect("a UTF-8 scratch path")
+}
+
+/// A small deterministic generator (xorshift64), so a failing image can be reproduced from its seed.
+pub struct Noise(u64);
+
+impl Noise {
+    pub fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    pub fn below(&mut self, limit: u32) -> u32 {
+        (self.next() % u64::from(limit)) as u32
+    }
+}
+
+/// A page that exercises all three modes: filled rectangles (vertical and pass between lines), sparse
+/// noise (horizontal with short runs) and a few long runs (make-up codes).
+pub fn busy_page(width: u32, height: u32, seed: u64) -> siphon_pbx_core::fax::Bitmap {
+    let mut noise = Noise(seed);
+    let mut page = siphon_pbx_core::fax::Bitmap::white(width, height).unwrap();
+    for _ in 0..12 {
+        let (x, y) = (noise.below(width), noise.below(height));
+        let (w, h) = (
+            noise.below(width / 3 + 1) + 1,
+            noise.below(height / 3 + 1) + 1,
+        );
+        for yy in y..(y + h).min(height) {
+            // Ragged edges, so neighbouring lines differ by a pixel or two.
+            let shift = noise.below(3);
+            for xx in (x + shift)..(x + w).min(width) {
+                page.set(xx, yy, true);
+            }
+        }
+    }
+    for _ in 0..(width * height / 40) {
+        let (x, y) = (noise.below(width), noise.below(height));
+        let black = !page.is_black(x, y);
+        page.set(x, y, black);
+    }
+    page
 }
