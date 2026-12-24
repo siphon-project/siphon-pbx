@@ -48,6 +48,11 @@ pub fn scratch(name: &str) -> PathBuf {
 
 /// Run a tool, panicking with its stderr unless it exits 0.
 pub fn run(tool: &str, arguments: &[&str]) {
+    run_output(tool, arguments);
+}
+
+/// [`run`], returning what the tool printed on stdout.
+pub fn run_output(tool: &str, arguments: &[&str]) -> String {
     let output = Command::new(tool)
         .args(arguments)
         .output()
@@ -59,6 +64,7 @@ pub fn run(tool: &str, arguments: &[&str]) {
         output.status,
         String::from_utf8_lossy(&output.stderr)
     );
+    String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
 /// A decoded bilevel image: width, height and rows packed most significant bit first, `1` black.
