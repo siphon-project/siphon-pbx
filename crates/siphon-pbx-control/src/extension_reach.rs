@@ -7,11 +7,12 @@
 //! node's siphon-sip with the signed hop ([`NodeLeg`]), and that node rings its own binding with the media it
 //! needs (a phone's or a browser's).
 //!
-//! An extension registered on this node only from browsers is still placed with the desk-phone profile, which a
-//! browser cannot answer. Offering it the browser's media needs the bridge that later joins the leg to keep the
-//! browser's DTLS association, which siphon-sip's anchored bridge does not yet do (the re-anchored leg is offered
-//! the engine's same certificate on a new engine call, the browser keeps its old keys, and the joined call is
-//! silent), so it waits on that rather than ringing a browser into a call that cannot carry audio.
+//! **An extension registered only from browsers is not placed at all** ([`ExtensionReach::BrowserOnly`]). A
+//! desk-phone offer is one a browser cannot answer, so it would ring until its timeout for nothing; and a leg
+//! offered the browser's own media could be answered but not joined to the caller afterwards, because the bridge
+//! re-anchors the leg and siphon-sip cannot yet do that with a browser's DTLS association kept (it refuses such a
+//! bridge, `webrtc_peer_reanchor_unsupported`). So the caller is told at once that the destination cannot be
+//! reached this way. A desk phone of the same extension on another node is still reached through that node.
 //!
 //! One decision, read from the one registrar answer a ring and a transfer read, so the ways in cannot disagree
 //! about where an extension is.
@@ -32,6 +33,20 @@ pub enum ExtensionReach {
     Here { aor: String },
     /// Registered only on another node: rung through that node.
     Node(NodeLeg),
+    /// Registered on this node from browsers only, and on no other node: not placed (see the module).
+    BrowserOnly { aor: String },
+}
+
+/// Why a leg to an extension is not placed: its only contacts are browsers (see the module).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BrowserOnly;
+
+impl std::fmt::Display for BrowserOnly {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(
+            "the extension is registered only from a browser, which a call placed by the PBX cannot be joined to yet",
+        )
+    }
 }
 
 /// Where `extension`'s phones are reached from this node. A phone registered here is reached here, as a ring
@@ -47,21 +62,29 @@ pub async fn reach_extension(
     Ok(reach_of(&targets, extension, domain))
 }
 
-/// [`reach_extension`] over the targets the registrar answered.
+/// [`reach_extension`] over the targets the registrar answered: a phone here first, then a phone on another node,
+/// then a browser here (which is not placed), and an extension registered nowhere at its domain's address.
 fn reach_of(targets: &[RingTarget], extension: &str, domain: &str) -> ExtensionReach {
-    let here = targets.iter().find_map(|target| match target {
-        RingTarget::Aor(aor) | RingTarget::Browser(aor) => Some(aor.clone()),
+    let phone_here = targets.iter().find_map(|target| match target {
+        RingTarget::Aor(aor) => Some(aor.clone()),
         _ => None,
     });
-    if let Some(aor) = here {
+    if let Some(aor) = phone_here {
         return ExtensionReach::Here { aor };
     }
     let node = targets.iter().find_map(|target| match target {
         RingTarget::Node(leg) => Some(leg.clone()),
         _ => None,
     });
-    match node {
-        Some(leg) => ExtensionReach::Node(leg),
+    if let Some(leg) = node {
+        return ExtensionReach::Node(leg);
+    }
+    let browser_here = targets.iter().find_map(|target| match target {
+        RingTarget::Browser(aor) => Some(aor.clone()),
+        _ => None,
+    });
+    match browser_here {
+        Some(aor) => ExtensionReach::BrowserOnly { aor },
         None => ExtensionReach::Here {
             aor: format!("sip:{extension}@{domain}"),
         },
@@ -94,9 +117,10 @@ enum Kind {
 }
 
 impl Approach {
-    /// How to place a leg to an extension found at `reach`.
-    pub fn of(reach: ExtensionReach) -> Self {
-        match reach {
+    /// How to place a leg to an extension found at `reach`, or [`BrowserOnly`] when it is not placed.
+    pub fn of(reach: ExtensionReach) -> Result<Self, BrowserOnly> {
+        Ok(match reach {
+            ExtensionReach::BrowserOnly { .. } => return Err(BrowserOnly),
             ExtensionReach::Here { aor } => Self {
                 target: Target::Aor(aor.clone()),
                 aor,
@@ -118,7 +142,7 @@ impl Approach {
                 early_offer: true,
                 kind: Kind::Node,
             },
-        }
+        })
     }
 
     /// The media profile of a bot's consult leg: a desk phone's, or the plain one a node's engine is faced with
@@ -166,7 +190,7 @@ mod tests {
     fn an_extension_registered_only_on_another_node_is_reached_through_it() {
         let reach = reach_of(&[RingTarget::Node(node_leg())], "202", "office.test");
         assert_eq!(reach, ExtensionReach::Node(node_leg()));
-        let approach = Approach::of(reach);
+        let approach = Approach::of(reach).expect("a phone on another node is placed");
         assert_eq!(approach.target, Target::Uri(node_leg().uri));
         assert_eq!(approach.aor, "sip:202@office.test:5061");
         assert_eq!(
@@ -194,7 +218,7 @@ mod tests {
             "202",
             "office.test",
         );
-        let approach = Approach::of(reach);
+        let approach = Approach::of(reach).expect("a desk phone here is placed");
         assert_eq!(
             approach.target,
             Target::Aor("sip:202@office.test:5061".to_owned())
@@ -234,23 +258,44 @@ mod tests {
         assert!(matches!(reach, ExtensionReach::Here { .. }), "{reach:?}");
     }
 
-    /// A browser registered here is reached here, never through another node; it is still offered the desk
-    /// phone's media, which waits on the anchored bridge keeping a browser's DTLS association (see the module).
+    /// A browser cannot answer the desk-phone offer a placed leg carries, and a leg it could answer could not be
+    /// joined to the caller (see the module), so a browser alone is not placed at all: the caller is told so at
+    /// once instead of ringing it for nothing.
     #[test]
-    fn an_extension_registered_here_only_from_a_browser_is_reached_here_without_a_hop() {
+    fn an_extension_registered_here_only_from_a_browser_is_not_placed() {
         let reach = reach_of(
             &[RingTarget::Browser("sip:203@office.test".to_owned())],
             "203",
             "office.test",
         );
-        let approach = Approach::of(reach);
         assert_eq!(
-            approach.target,
-            Target::Aor("sip:203@office.test".to_owned())
+            reach,
+            ExtensionReach::BrowserOnly {
+                aor: "sip:203@office.test".to_owned(),
+            }
         );
-        assert!(approach.next_hop.is_none() && approach.headers.is_empty());
-        assert!(!approach.early_offer);
-        assert_eq!(approach.anchor_profile(), PHONE_ANCHOR_PROFILE);
+        assert_eq!(Approach::of(reach), Err(BrowserOnly));
+    }
+
+    /// The positive control beside the refusal above: the same extension with a desk phone on another node is
+    /// reached through that node, because the phone there can answer.
+    #[test]
+    fn an_extension_with_a_browser_here_and_a_phone_on_another_node_is_reached_through_that_node() {
+        for targets in [
+            vec![
+                RingTarget::Browser("sip:203@office.test".to_owned()),
+                RingTarget::Node(node_leg()),
+            ],
+            vec![
+                RingTarget::Node(node_leg()),
+                RingTarget::Browser("sip:203@office.test".to_owned()),
+            ],
+        ] {
+            let reach = reach_of(&targets, "203", "office.test");
+            assert_eq!(reach, ExtensionReach::Node(node_leg()));
+            let approach = Approach::of(reach).expect("a phone on another node is placed");
+            assert_eq!(approach.origin(), CallerOrigin::ClusterNode);
+        }
     }
 
     #[test]

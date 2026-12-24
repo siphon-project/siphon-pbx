@@ -16,6 +16,9 @@
 #      browser. The transfer is offered the browser's media form (full ICE, DTLS-SRTP, Opus), the browser answers
 #      and hears the caller, the desk phone is told 200 on the REFER's subscription and released, and the call's
 #      record holds an answered transfer leg at the browser's extension. Wireshark reads the DTLS and ICE.
+#   y  a voice bot's warm transfer to an extension whose only contact is a browser fails at once with a reason: the
+#      browser is not rung (it could not answer the consult, nor be joined to the caller yet), and the caller stays
+#      with the bot, which it hears, until the flow hangs up.
 #   c  a browser calls a number a flow hands to a voice bot: the bot hears the browser's audio and the
 #      browser hears the bot's.
 #   d  Wireshark decodes the DTLS handshake (with the use_srtp extension) and the STUN connectivity checks
@@ -1454,5 +1457,99 @@ jq -e '.direction == "inbound" and .final_code == 200 and .outcome.outcome == "a
 docker rm --force "$browser_x" "$phone_x" >/dev/null 2>&1 || true
 api_call DELETE "/trunks/$direct_trunk" >/dev/null
 printf 'x: the desk phone transferred the caller to the browser, which answered over WebRTC with the caller'"'"'s audio\n'
+
+# ── y: a voice bot's warm transfer to a browser is refused at once ───────────────────────────────────────
+
+step "y: a voice bot's warm transfer to an extension whose only contact is a browser fails at once, without ringing it, and the caller stays with the bot"
+# A consult is offered the desk phone's media, which a browser cannot answer, and a consult it could answer could
+# not be joined to the caller (siphon-sip cannot yet re-anchor a WebRTC leg with its DTLS association kept). So the
+# PBX does not ring the browser for nothing: the bot is told at once that the transfer failed, with the reason, and
+# keeps the caller, who hears it until the flow hangs up. A browser rung anyway, a bot told no_answer after a ring
+# timeout, or a caller left with nobody is the finding. The positive control for a warm transfer that is placed is
+# the telephony run's, to a desk phone.
+mkdir -p "$work/out/y"
+y_bot_port=9102
+y_bot_secret="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+y_bot_id="$(api_call POST /voice-bots "$(jq -cn --arg endpoint "ws://127.0.0.1:$y_bot_port/stream" \
+  --arg secret "$y_bot_secret" '{name: "Consulting assistant", endpoint: $endpoint, secret: $secret}')" | jq -r .id)"
+[ -n "$y_bot_id" ] && [ "$y_bot_id" != null ] || fail "the voice bot of y was not configured"
+api_call PUT /settings/transfer-destinations '{"destinations": [{"name": "desk", "description": "A browser desk",
+  "target": {"extension": "203"}, "modes": ["warm"]}], "allow_any_number": false}' |
+  jq -e '.destinations | length == 1' >/dev/null || fail "the transfer destination for the bot of y was not set"
+y_flow="$(publish_flow "$(jq -cn --arg bot "$y_bot_id" '{
+  name: "Assistant that consults a browser",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550114"]}},
+    {id: "talk", position: {x: 200, y: 0}, block: {type: "voice_bot", bot: $bot,
+      instructions: "Help the caller, and hand them on to the desk if they ask.", max_secs: 90}},
+    {id: "done", position: {x: 400, y: 0}, block: {type: "hang_up"}},
+    {id: "no-bot", position: {x: 400, y: 100}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "talk"},
+    {from: "talk", port: "completed", to: "done"},
+    {from: "talk", port: "unavailable", to: "no-bot"}
+  ]
+}')")"
+[ -n "$y_flow" ] && [ "$y_flow" != null ] || fail "the flow of y was not published"
+# The browser is registered and would answer; that it is never offered a session is what this step expects.
+browser_y="$(in_namespace --detach "$browser_image" python3 -I /e2e/browser_run.py \
+  --server wss://office.test/sip --realm sip.office.test --map-host "office.test=$caddy_address" \
+  --spki "$spki" --owner "$(id -u):$(id -g)" --keep /out/y --user 203 --password "$password_203" \
+  --action answer --talk-seconds 5 --wait-seconds 40)"
+helpers="$helpers $browser_y"
+wait_logged "$browser_y" '"event": "registered"' "the browser did not register over WSS for extension 203"
+api_call GET /extensions/registrations |
+  jq -e '[.[] | select(.number == "203") | .contacts[].source // ""] | all(test("transport=wss?"))' >/dev/null ||
+  fail "extension 203 is not registered over WebSocket alone: $(api_call GET /extensions/registrations)"
+# Two sessions: the caller's, and the caller given back. A consult session would be a third.
+y_bot="$(in_namespace --detach "$browser_image" python3 -I /e2e/stub_bot.py \
+  --host 127.0.0.1 --port "$y_bot_port" --pbx http://127.0.0.1:8080 --secret "$y_bot_secret" \
+  --finish --listen-secs 2 --linger-secs 1 --calls 2 --consult accept \
+  --transfer '[{"destination": "desk", "mode": "warm", "summary": "wants to change an order"}]')"
+helpers="$helpers $y_bot"
+wait_logged "$y_bot" 'is listening on' "the stub bot of y did not start listening" 30
+direct_trunk="$(api_call POST /trunks '{"name": "Direct-dial carrier", "direction": "inbound", "host": "127.0.0.1",
+  "port": 5090, "transport": "udp", "authentication": "ip", "source_networks": ["127.0.0.1"]}' | jq -r .id)"
+[ -n "$direct_trunk" ] && [ "$direct_trunk" != null ] || fail "the direct-dial carrier trunk was not created"
+# The caller talks to the bot with real audio and requires the flow's BYE.
+cp "$here/invite_voice_bot_uac.xml" "$work/scenarios/invite_voice_bot_uac.xml"
+cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
+y_call_id="e2e-browser-consult-$run@example.invalid"
+y_started="$(date +%s)"
+docker run --rm --network "container:$netns" --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_voice_bot_uac.xml -i 127.0.0.1 -p 5093 -mi 127.0.0.1 -mp 6093 -s +15550114 \
+  -cid_str "$y_call_id" -m 1 -timeout 120s -timeout_error 127.0.0.1:5060 >"$work/y-sipp.log" 2>&1 ||
+  fail "the caller of y did not stay with the bot and get the flow's BYE: $(tail -n 30 "$work/y-sipp.log")"
+y_took=$(( $(date +%s) - y_started ))
+timeout 40 docker wait "$y_bot" >/dev/null 2>&1 || true
+docker logs "$y_bot" >"$work/y-bot.log" 2>&1 || true
+y_seen="$(sed -n 's/^served: //p' "$work/y-bot.log" | jq -s -c .)"
+docker logs "$browser_y" >"$work/y.log" 2>&1 || true
+printf 'caller: %s s\nbot: %s\n' "$y_took" "$y_seen"
+
+# The bot was told FAILED with the reason, not no_answer after a ring, and kept the caller.
+jq -e '[.[] | select(.consult != true and .reattached != true)] | length == 1 and (.[0]
+  | .transfers[0].status == 200 and .transfers[0].body.outcome == "failed"
+  and ((.transfers[0].body.reason // "") | contains("registered only from a browser")) and .given_back == true)' \
+  <<<"$y_seen" >/dev/null ||
+  fail "the caller's bot was not told at once that a warm transfer to a browser-only extension failed: $y_seen"
+jq -e '[.[] | select(.consult == true)] | length == 0' <<<"$y_seen" >/dev/null ||
+  fail "a consult was placed to the browser-only extension: $y_seen"
+jq -e '[.[] | select(.reattached == true)] | length == 1 and (.[0] | .audio_frames_out > 25
+  and .report == {outcome: "finished"} and .report_status == 204)' <<<"$y_seen" >/dev/null ||
+  fail "the caller was not kept with the bot after the refused transfer: $y_seen"
+# The browser was never offered a session (it is registered: see above).
+if grep -q '"event": "session"' "$work/y.log"; then
+  fail "the browser-only extension was rung for the warm transfer: $(grep -o '"event": "[a-z_]*"' "$work/y.log" | tr '\n' ' ')"
+fi
+# The call is over, not stuck, and its record keeps the transfer as failed.
+y_record="$(call_record "$y_call_id")"
+jq -e '(.trace | any(.step == "transfer" and .mode == "warm" and .verdict == "failed"))
+  and (.trace | any(.step == "transfer" and .verdict == "completed") | not)' <<<"$y_record" >/dev/null ||
+  fail "the refused warm transfer to the browser was kept as $y_record"
+docker rm --force "$browser_y" "$y_bot" >/dev/null 2>&1 || true
+api_call DELETE "/trunks/$direct_trunk" >/dev/null
+printf 'y: the warm transfer to the browser-only extension failed at once, and the caller stayed with the bot\n'
 
 step "the browser run is complete"
