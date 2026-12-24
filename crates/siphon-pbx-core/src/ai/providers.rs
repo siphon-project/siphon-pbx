@@ -1030,8 +1030,7 @@ const VOICE_FROM: &str = "FROM ai_voices
 
 fn voice_from_row(row: &Row) -> Result<Voice> {
     let base_url: String = row.get(6);
-    let host =
-        BaseUrl::parse(&base_url).map_or_else(|_| base_url, |parsed| parsed.host().to_owned());
+    let host = BaseUrl::parse(&base_url).map_or(base_url, |parsed| parsed.host().to_owned());
     Ok(Voice {
         id: AiVoiceId::new(row.get::<_, String>(0)),
         name: row.get(1),
