@@ -433,7 +433,7 @@ jobs:
       - name: Install cargo-fuzz (pinned)
         run: cargo install cargo-fuzz --version 0.13.2 --locked
       # Seed the corpus from what the repository already holds: the simservs fixtures from the standards'
-      # own examples, the flow documents and the configuration files in fuzz/seeds. A target with no seeds
+      # own examples, the flow documents and the configuration files in fuzz/seeds, and Ghostscript's fax TIFFs. A target with no seeds
       # of its own starts from nothing, and a missing seed directory fails here rather than fuzzing blind.
       - name: Seed the corpus
         run: |
@@ -443,6 +443,7 @@ jobs:
             simservs_fuzz) cp crates/siphon-pbx-core/tests/fixtures/simservs/*.xml "$corpus"/ ;;
             flow_document_fuzz) cp fuzz/seeds/flow_document/* "$corpus"/ ;;
             config_yaml_fuzz) cp fuzz/seeds/config_yaml/* "$corpus"/ ;;
+            fax_tiff_fuzz) cp crates/siphon-pbx-core/tests/fixtures/fax/*.tif "$corpus"/ ;;
             *) echo "::error::no seeds named for ${{ matrix.target }}"; exit 1 ;;
           esac
           ls "$corpus" | wc -l

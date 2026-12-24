@@ -9,51 +9,8 @@
 #[path = "support/pdf_tools.rs"]
 mod pdf_tools;
 
-use pdf_tools::{Pbm, ccitt_pdf, mupdf_render, poppler_image, scratch};
+use pdf_tools::{Pbm, busy_page, ccitt_pdf, mupdf_render, poppler_image, scratch};
 use siphon_pbx_core::fax::{Bitmap, t6};
-
-/// A small deterministic generator (xorshift64), so a failing image can be reproduced from its seed.
-struct Noise(u64);
-
-impl Noise {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-
-    fn below(&mut self, limit: u32) -> u32 {
-        (self.next() % u64::from(limit)) as u32
-    }
-}
-
-/// A page that exercises all three modes: filled rectangles (vertical and pass between lines), sparse
-/// noise (horizontal with short runs) and a few long runs (make-up codes).
-fn busy_page(width: u32, height: u32, seed: u64) -> Bitmap {
-    let mut noise = Noise(seed);
-    let mut page = Bitmap::white(width, height).unwrap();
-    for _ in 0..12 {
-        let (x, y) = (noise.below(width), noise.below(height));
-        let (w, h) = (
-            noise.below(width / 3 + 1) + 1,
-            noise.below(height / 3 + 1) + 1,
-        );
-        for yy in y..(y + h).min(height) {
-            // Ragged edges, so neighbouring lines differ by a pixel or two.
-            let shift = noise.below(3);
-            for xx in (x + shift)..(x + w).min(width) {
-                page.set(xx, yy, true);
-            }
-        }
-    }
-    for _ in 0..(width * height / 40) {
-        let (x, y) = (noise.below(width), noise.below(height));
-        let black = !page.is_black(x, y);
-        page.set(x, y, black);
-    }
-    page
-}
 
 fn assert_same(decoder: &str, decoded: &Pbm, page: &Bitmap) {
     assert_eq!(
