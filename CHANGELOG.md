@@ -41,9 +41,14 @@ All notable changes to siphon-pbx are documented here. The format follows
   keeps both bindings instead of only the last one. Push notification bindings are not enabled.
 - **siphon-rtp 1.10.1.** The echo canceller now finds and holds the echo of speech on noisy lines, and
   recovers when it has learned the caller instead of the echo; a call's pcap capture is written in time order.
-- **siphon-sip 1.27.0.** A voice bot's warm transfer or a placed call to an extension registered only from a
-  browser is now refused cleanly (the transfer fails and the caller stays with the bot) instead of joining the
-  two parties into silence; keeping the browser's audio across the join needs a later siphon-rtp release.
+- **siphon-sip 1.27.0.** siphon-sip refuses a bridge that would re-anchor a WebRTC leg
+  (`webrtc_peer_reanchor_unsupported`) rather than join the two parties into silence.
+- **A warm transfer or a placed call to an extension registered only from a browser fails at once, saying why.**
+  The leg was offered a desk phone's media, which a browser cannot answer, so it rang until the ring timeout and a
+  voice bot heard `no_answer` for a destination that was on; a leg the browser could answer could not be joined to
+  the caller yet. The bot now hears `failed` with the reason and keeps the caller, and a placed call ends with it.
+  A desk phone of the same extension on another node is still reached. Browsers become reachable this way with the
+  siphon-sip release that joins a WebRTC leg.
 - **siphon-sip 1.28.0.** Adds optional OAuth2 client credentials for its HTTP gateway and registrant sources;
   siphon-pbx does not configure them, so nothing changes in behaviour.
 

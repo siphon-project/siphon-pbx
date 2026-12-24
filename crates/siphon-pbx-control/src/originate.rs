@@ -1769,7 +1769,17 @@ impl Run<'_> {
                 )));
             }
         };
-        let approach = crate::extension_reach::Approach::of(reach);
+        // A browser alone is not rung for nothing: the call placed to it ends at once, saying why.
+        let approach = match crate::extension_reach::Approach::of(reach) {
+            Ok(approach) => approach,
+            Err(refused) => {
+                tracing::warn!(
+                    extension,
+                    "a call placed to an extension is not made: {refused}"
+                );
+                return Err(Ending::failed(format!("extension {extension}: {refused}")));
+            }
+        };
         let channel = self.next_channel();
         // The phone is shown the number it is about to be put through to, at the organisation's own domain,
         // so its display and its call log name the party rather than this PBX.

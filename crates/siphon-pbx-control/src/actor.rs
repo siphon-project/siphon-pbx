@@ -8693,7 +8693,16 @@ impl Calling<'_> {
                     .map_err(|error| {
                         format!("the destination's registration could not be read: {error}")
                     })?;
-                    let approach = crate::extension_reach::Approach::of(reach);
+                    // A browser alone is not rung for nothing: the bot hears at once that the transfer failed.
+                    let approach =
+                        crate::extension_reach::Approach::of(reach).map_err(|refused| {
+                            tracing::warn!(
+                                sip_call_id = self.sip_call_id,
+                                extension = extension.as_str(),
+                                "a warm transfer's consult is not placed: {refused}"
+                            );
+                            format!("extension {extension} cannot take a warm transfer: {refused}")
+                        })?;
                     // The phone is shown the caller it is being asked about, at the organisation's domain.
                     let shown = self.presented_caller(domain);
                     return Ok(ConsultDestination {
@@ -34010,6 +34019,61 @@ pub(crate) mod tests {
             crate::originate::Target::Aor("sip:204@office.test:5061".to_owned())
         );
         assert!(both.next_hop.is_none() && both.headers.is_empty());
+    }
+
+    /// **A bot's warm transfer to an extension registered only from a browser places no consult and fails at
+    /// once, saying why.** The consult's desk-phone offer is one a browser cannot answer, so it rang until its
+    /// timeout and the bot heard `no_answer` for a destination that was on; and a consult the browser could
+    /// answer could not be joined to the caller. The control is the same transfer with the extension's phone
+    /// registered here, which is consulted.
+    #[tokio::test(start_paused = true)]
+    async fn a_warm_transfer_to_an_extension_registered_only_from_a_browser_places_no_consult_and_fails_at_once()
+     {
+        let (after_bot, answer) = bot_transferring(named("manager"), TransferMode::Warm);
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(conversation_flow()))
+                .with_registered_browser_aor("sip:204@office.test"),
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                after_bot,
+                transfer_settings: destinations_holding(
+                    false,
+                    siphon_pbx_flow::hold::HoldAudio::Prompt {
+                        prompt: PromptId::from("hold"),
+                    },
+                ),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(
+            finished.consult_placements.is_empty(),
+            "{:?}",
+            finished.consult_placements
+        );
+        match answer.await.expect("the bot was answered") {
+            TransferAnswer::Settled { verdict, reason } => {
+                assert_eq!(verdict, TransferVerdict::Failed);
+                let reason = reason.unwrap_or_default();
+                assert!(
+                    reason.contains("registered only from a browser"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected a verdict, got {other:?}"),
+        }
+
+        let (phone, _) = the_consult_to_an_extension_registered_as(
+            FakeResolver::new(Lookup::Live(conversation_flow()))
+                .with_registered_aor("sip:204@office.test"),
+        )
+        .await;
+        assert_eq!(
+            phone.target,
+            crate::originate::Target::Aor("sip:204@office.test".to_owned())
+        );
     }
 
     #[tokio::test(start_paused = true)]

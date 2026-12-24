@@ -4717,3 +4717,40 @@ async fn a_click_to_dial_whose_every_trunk_is_at_its_limit_hangs_the_extension_u
     );
     assert!(!matches!(record.outcome, Outcome::DialledOut { .. }));
 }
+
+/// **A call placed to an extension registered only from a browser is not made, and says why.** The desk-phone
+/// offer a placed leg carries is one a browser cannot answer, and a leg it could answer could not be joined to the
+/// number dialled afterwards, so ringing it would only ring out. The control beside it: the same extension with a
+/// desk phone on another node is placed through that node.
+#[tokio::test]
+async fn a_call_placed_to_an_extension_registered_only_from_a_browser_places_nothing_and_says_why()
+{
+    let harness = harness(
+        FakeResolver::new(Some(outbound(&[FIRST_TRUNK]))).registered_as(vec![
+            crate::control::RingTarget::Browser("sip:201@office.test".to_owned()),
+        ]),
+        vec![placed(vec![answered()])],
+    );
+    let (record, _) = harness.run(from_extension()).await;
+    assert!(
+        harness.placer.placements().is_empty(),
+        "{:?}",
+        harness.placer.placements()
+    );
+    assert!(
+        matches!(&record.outcome, Outcome::FlowError { message, .. }
+            if message.contains("registered only from a browser")),
+        "{:?}",
+        record.outcome
+    );
+
+    let (remote, _) = an_extension_called_when_registered_as(vec![
+        crate::control::RingTarget::Browser("sip:201@office.test".to_owned()),
+        a_phone_on_another_node(),
+    ])
+    .await;
+    assert_eq!(
+        remote.target,
+        Target::Uri("sip:201@office.test:5061;x-siphon-node=node-b".to_owned())
+    );
+}
