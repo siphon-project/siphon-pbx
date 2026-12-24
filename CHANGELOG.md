@@ -27,6 +27,8 @@ All notable changes to siphon-pbx are documented here. The format follows
 - **siphon-sip 1.27.0.** A voice bot's warm transfer or a placed call to an extension registered only from a
   browser is now refused cleanly (the transfer fails and the caller stays with the bot) instead of joining the
   two parties into silence; keeping the browser's audio across the join needs a later siphon-rtp release.
+- **siphon-sip 1.28.0.** Adds optional OAuth2 client credentials for its HTTP gateway and registrant sources;
+  siphon-pbx does not configure them, so nothing changes in behaviour.
 
 ## [1.0.19] - 2026-12-22
 
