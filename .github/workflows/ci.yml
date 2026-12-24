@@ -237,6 +237,14 @@ jobs:
           # Older poppler exits non-zero after printing its version; the tests check the output instead.
           pdfimages -v 2>&1 | sed -n 1p || true
           mutool -v 2>&1 | sed -n 1p || true
+      # The fax header test reads the stamped header back with an OCR engine; it fails without one.
+      - name: Tesseract (tesseract-ocr, English data)
+        run: |
+          if ! command -v tesseract >/dev/null 2>&1 || ! tesseract --list-langs 2>/dev/null | grep -qx eng; then
+            sudo -n apt-get update
+            sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng
+          fi
+          tesseract --version 2>&1 | sed -n 1p
       # Integration tests are not #[ignore]d, so they run here too. --locked keeps the build
       # reproducible against the committed lockfile.
       - run: cargo test --workspace --all-features --locked

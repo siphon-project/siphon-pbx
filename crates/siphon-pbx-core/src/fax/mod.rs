@@ -9,6 +9,8 @@
 
 pub mod bitmap;
 mod codes;
+pub mod font;
+pub mod page;
 pub mod pdf;
 pub mod t6;
 pub mod tiff;
