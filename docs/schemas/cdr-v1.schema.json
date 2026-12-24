@@ -113,6 +113,22 @@
         }
       }
     },
+    "queues": {
+      "type": "array",
+      "description": "The queues the caller waited in, in order. Absent for a call that joined none, and for a record frozen before it existed.",
+      "items": {
+        "type": "object",
+        "required": ["id", "name", "joined_at", "left_at", "wait_ms", "result"],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": ["string", "null"], "description": "The queue's name when the caller joined it." },
+          "joined_at": { "type": "string", "format": "date-time" },
+          "left_at": { "type": "string", "format": "date-time" },
+          "wait_ms": { "type": "integer", "minimum": 0 },
+          "result": { "enum": ["answered", "abandoned", "failed_over", "broke_out", "ended"] }
+        }
+      }
+    },
     "recordings": {
       "type": "array",
       "items": {

@@ -1,7 +1,7 @@
 // How the call log reads a call record: how the call ended, the blocks it passed through, and its
 // legs. Kept apart from the page so the reading is tested on its own.
 
-import type { BotReport, CallLeg, CallOutcome, CallRecord, EndedBy, LegOutcome, Outcome, RecordedTraceEntry } from "./api/types";
+import type { BotReport, CallLeg, CallOutcome, CallRecord, EndedBy, LegOutcome, Outcome, QueueExit, RecordedTraceEntry } from "./api/types";
 import type { IconName } from "./components/Icon";
 import type { Directory } from "./directory";
 import { nodeSummary } from "./editor/summary";
@@ -129,6 +129,15 @@ export interface CallPath {
   finished: { outcome: Outcome; offset_ms: number } | null;
 }
 
+/** How a wait in a queue ended, as a line of the step the caller waited in. */
+const QUEUE_EXITS: Record<QueueExit, string> = {
+  answered: "left the queue: an agent answered",
+  abandoned: "left the queue: the caller hung up while waiting",
+  failed_over: "left the queue: sent to its failover",
+  broke_out: "left the queue: pressed the breakout key",
+  ended: "left the queue: the wait ended",
+};
+
 /** One transfer a voice bot asked for, as a line of the step it was asked from. */
 export function transferNote(entry: {
   to: string;
@@ -198,6 +207,12 @@ export function callPath(trace: RecordedTraceEntry[], startedAt: string): CallPa
         break;
       case "connected_to_bot":
         stepFor(node, at).notes.push({ text: "connected to a voice bot agent", offset_ms: at });
+        break;
+      case "joined_queue":
+        stepFor(node, at).notes.push({ text: `joined the queue ${entry.name ?? entry.queue}`, offset_ms: at });
+        break;
+      case "left_queue":
+        stepFor(node, at).notes.push({ text: QUEUE_EXITS[entry.result], offset_ms: at });
         break;
       case "transfer":
         stepFor(node, at).notes.push({ text: transferNote(entry), offset_ms: at });

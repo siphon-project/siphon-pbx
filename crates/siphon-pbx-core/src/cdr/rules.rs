@@ -6,8 +6,9 @@
 //! release adds reads as unknown and falls to the plain rule, never to an error, so a record written by an
 //! older release still freezes.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use siphon_pbx_flow::executor::QueueExit;
 
 use crate::calls::EndedBy;
 
@@ -367,6 +368,50 @@ pub fn last_step(trace: &Value) -> Option<String> {
         .rev()
         .find_map(|line| line.get("node").and_then(Value::as_str))
         .map(str::to_owned)
+}
+
+/// One queue the call waited in, as the trace's two lines about it say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueWait {
+    pub id: String,
+    pub name: Option<String>,
+    pub joined_at: jiff::Timestamp,
+    /// When the wait ended and how. `None` for a trace that stops while the caller is still in line.
+    pub left: Option<(jiff::Timestamp, QueueExit)>,
+}
+
+/// The queues the call waited in, in order: none for a call that joined none, and for a trace stored before a
+/// call's queues were written to it.
+pub fn queue_waits(trace: &Value) -> Vec<QueueWait> {
+    let mut waits: Vec<QueueWait> = Vec::new();
+    for line in trace.as_array().into_iter().flatten() {
+        let text = |key: &str| line.get(key).and_then(Value::as_str);
+        let Some(at) = text("at").and_then(|at| at.parse::<jiff::Timestamp>().ok()) else {
+            continue;
+        };
+        match (text("step"), text("queue")) {
+            (Some("joined_queue"), Some(queue)) => waits.push(QueueWait {
+                id: queue.to_owned(),
+                name: text("name").map(str::to_owned),
+                joined_at: at,
+                left: None,
+            }),
+            (Some("left_queue"), Some(queue)) => {
+                let result = line
+                    .get("result")
+                    .and_then(|result| QueueExit::deserialize(result).ok())
+                    .unwrap_or(QueueExit::Ended);
+                if let Some(wait) = waits
+                    .last_mut()
+                    .filter(|wait| wait.id == queue && wait.left.is_none())
+                {
+                    wait.left = Some((at, result));
+                }
+            }
+            _ => {}
+        }
+    }
+    waits
 }
 
 /// The flow and version the call ended in: the last hand-over the trace names, else `None` so the caller

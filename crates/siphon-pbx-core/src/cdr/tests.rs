@@ -4,6 +4,7 @@
 
 use serde_json::{Value, json};
 use siphon_pbx_flow::executor::BotReport;
+use siphon_pbx_flow::queue::{QueueMember, QueueSettings, QueueStrategy};
 
 use super::*;
 use crate::FlowId;
@@ -537,6 +538,150 @@ fn the_number_of_a_leg_is_the_user_part_of_what_it_rang() {
     ] {
         assert_eq!(user_part(uri), number, "{uri}");
     }
+}
+
+#[test]
+fn a_call_that_waited_in_queues_names_each_with_its_wait_and_every_other_has_no_such_key() {
+    let plain = frozen(&call());
+    assert!(plain.get("queues").is_none(), "{plain}");
+
+    let line = |seconds: i64, step: &str, more: Value| {
+        let mut line = json!({"at": at(seconds), "node": "q", "step": step});
+        line.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        line
+    };
+    let mut queued = call();
+    queued.trace = json!([
+        entered("queue", "q"),
+        line(
+            1,
+            "joined_queue",
+            json!({"queue": "sales", "name": "Sales"})
+        ),
+        line(
+            31,
+            "left_queue",
+            json!({"queue": "sales", "result": "failed_over"})
+        ),
+        line(31, "joined_queue", json!({"queue": "support"})),
+        line(
+            33,
+            "left_queue",
+            json!({"queue": "support", "result": "answered"})
+        ),
+    ]);
+    let record = frozen(&queued);
+    assert_eq!(
+        record["queues"],
+        json!([
+            {"id": "sales", "name": "Sales", "joined_at": at(1), "left_at": at(31), "wait_ms": 30_000,
+             "result": "failed_over"},
+            {"id": "support", "name": null, "joined_at": at(31), "left_at": at(33), "wait_ms": 2_000,
+             "result": "answered"},
+        ])
+    );
+    assert_eq!(checked_against_the_schema(&record), Vec::<String>::new());
+
+    // A trace that stops while the caller is in line: the wait runs to the end of the call.
+    queued.trace = json!([line(
+        3,
+        "joined_queue",
+        json!({"queue": "sales", "name": "Sales"})
+    )]);
+    let record = frozen(&queued);
+    assert_eq!(record["queues"][0]["left_at"], json!(at(63)));
+    assert_eq!(record["queues"][0]["wait_ms"], 60_000);
+    assert_eq!(record["queues"][0]["result"], "ended");
+}
+
+/// A queue of one phone, which a caller waits `max_wait_secs` for.
+fn queue_of_one_phone(name: &str, extension: &str, max_wait_secs: u32) -> QueueSettings {
+    QueueSettings {
+        name: name.to_owned(),
+        strategy: QueueStrategy::Linear,
+        max_wait_secs,
+        join_when_empty: true,
+        leave_when_empty: false,
+        hold_music: None,
+        announcements: None,
+        agent_ring_secs: 10,
+        agent_retry_secs: 5,
+        wrap_up_secs: 0,
+        members: vec![QueueMember::extension(extension, 1)],
+    }
+}
+
+/// The contract between the executor and the record: what a real simulated call writes into its trace, as the
+/// serialiser writes it, is what [`build`] reads the queues from. Neither side is a hand-made document, so a
+/// rename of a trace key or of a result on either side fails here and not silently as `ended`.
+#[test]
+fn the_trace_of_a_simulated_call_through_two_queues_in_a_row_becomes_the_records_queues() {
+    use siphon_pbx_flow::directory::StaticDirectory;
+    use siphon_pbx_flow::model::Flow;
+    use siphon_pbx_flow::sim::{Scenario, simulate};
+    let flow: Flow = serde_json::from_value(json!({
+        "name": "Two queues",
+        "nodes": [
+            {"id": "in", "block": {"type": "inbound", "numbers": ["+15550100"]}},
+            {"id": "first", "block": {"type": "queue", "queue": "sales"}},
+            {"id": "second", "block": {"type": "queue", "queue": "support"}},
+            {"id": "bye", "block": {"type": "hang_up"}}
+        ],
+        "edges": [
+            {"from": "in", "port": "next", "to": "first"},
+            {"from": "first", "port": "failover", "to": "second"},
+            {"from": "second", "port": "failover", "to": "bye"}
+        ]
+    }))
+    .expect("a flow");
+    let directory = StaticDirectory::new()
+        .with_extension("201", true)
+        .with_extension("202", true)
+        .with_queue("sales", queue_of_one_phone("Sales", "201", 30))
+        .with_queue("support", queue_of_one_phone("Support", "202", 20));
+    // Both phones are busy, so each queue holds the caller for its whole wait and then fails over.
+    let scenario: Scenario = serde_json::from_value(json!({
+        "start": "2026-01-07T17:28:00Z",
+        "caller_number": "+15550142",
+        "dialled_number": "+15550100",
+        "phones": {
+            "201": {"state": "busy", "answer_after_ms": null},
+            "202": {"state": "busy", "answer_after_ms": null}
+        }
+    }))
+    .expect("a scenario");
+    let simulation = simulate(std::sync::Arc::new(flow), &directory, &scenario).expect("a run");
+
+    let mut queued = call();
+    queued.started_at = scenario.start;
+    queued.ended_at = simulation.ended_at;
+    queued.trace = serde_json::to_value(&simulation.trace).expect("the trace serialises");
+    let record = frozen(&queued);
+    let queues = record["queues"].as_array().expect("queues are there");
+    assert_eq!(queues.len(), 2, "{}", record["queues"]);
+    let summary: Vec<(&str, &str, &str, u64)> = queues
+        .iter()
+        .map(|queue| {
+            (
+                queue["id"].as_str().unwrap(),
+                queue["name"].as_str().unwrap(),
+                queue["result"].as_str().unwrap(),
+                queue["wait_ms"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("sales", "Sales", "failed_over", 30_000),
+            ("support", "Support", "failed_over", 20_000)
+        ]
+    );
+    // The second wait starts where the first ended.
+    assert_eq!(queues[0]["left_at"], queues[1]["joined_at"]);
+    assert_eq!(checked_against_the_schema(&record), Vec::<String>::new());
 }
 
 // ── the published schema ─────────────────────────────────────────────────────────────────────────────

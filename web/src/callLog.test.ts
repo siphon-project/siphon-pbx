@@ -197,6 +197,23 @@ describe("the call log", () => {
     ]);
   });
 
+  it("says which queue a caller joined and how the wait ended, on the step they waited in", () => {
+    const at = "2026-10-27T09:00:00Z";
+    const path = callPath(
+      [
+        { at, node: "queue", step: "entered", block: "queue" },
+        { at, node: "queue", step: "joined_queue", queue: "q1", name: "Sales" },
+        { at, node: "queue", step: "left_queue", queue: "q1", result: "abandoned" },
+      ],
+      at,
+    );
+    expect(path.steps).toHaveLength(1);
+    expect(path.steps[0]?.notes.map((note) => note.text)).toEqual([
+      "joined the queue Sales",
+      "left the queue: the caller hung up while waiting",
+    ]);
+  });
+
   it("says how a call ended with the names the directory has", () => {
     expect(outcomeSentence({ outcome: "answered", by: "201" }, directory)).toBe("Answered by 201 Alex Morgan.");
     expect(outcomeSentence({ outcome: "answered", by: "299" }, directory)).toBe("Answered by 299.");

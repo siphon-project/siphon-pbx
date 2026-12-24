@@ -1127,6 +1127,9 @@ wait_for_cdr() {
   fail "the CDR receiver was not sent $wanted record(s) of the call $1 satisfying: $2"
 }
 
+# What a delivery that was received intact satisfies, for the filter of wait_for_cdr.
+cdr_good='.status == 200 and .bearer_ok and .event_ok and .content_type_ok and .timestamp_ok and .signature_ok'
+
 # wait_for_delivery <call id> <jq filter>: waits up to 90 seconds for the call's upload row to satisfy it.
 wait_for_delivery() {
   local row=""
@@ -15819,6 +15822,9 @@ jq -e --arg flow "$answered_queue_flow" --arg agent "$queue_agent" '.flow_id == 
 # and not a ring's answered port (a queue block has neither).
 jq -e '[.trace[] | select(.step == "entered") | .node] == ["inbound", "line"]' <<<"$record" >/dev/null ||
   fail "a queued caller connected to an agent should end at the queue block: $(jq -c .trace <<<"$record")"
+# The record the receiver was sent says how the wait ended: the PBX answers a call before it queues it, so the
+# disposition is `answered` either way, and `queues[0].result` is what tells an agent's answer from a caller who gave up.
+wait_for_cdr "$call_id" "$cdr_good and .queues[0].result == \"answered\" and (.queues | length) == 1"
 # The agent was rung as a leg of its own, under its own Call-ID, and answered. One leg: the queue offers
 # the caller at the front of the line to the agents it chose, and this queue has one.
 jq -e --arg agent "$queue_agent" --arg call "$call_id" '(.legs | length) == 1
@@ -15962,6 +15968,30 @@ jq -e --arg agent "$queue_agent" '(.legs | length) == 1 and .legs[0].extension_n
   fail "siphon-sip was not told the ring was stopped because the caller left the line"
 
 fi
+if step 1 "a caller who hangs up while waiting in a queue: the delivered record's queue result is abandoned, beside the answered one above"; then
+# The control for the answered step above is this one: both deliver `disposition: answered` (the PBX answers a
+# call before it queues it), and only `queues[0].result` tells them apart. Nobody staffs this queue (its member
+# is never registered) but it admits callers when empty, so the caller waits the twenty seconds the scenario
+# gives it and then hangs up, with the queue's maximum wait far from run out.
+abandoned_queue="$(create_queue "Abandoned" 120 60 true "$queue_nobody")"
+[ -n "$abandoned_queue" ] && [ "$abandoned_queue" != null ] || fail "the abandoned queue was not created"
+abandoned_queue_flow="$(queue_flow "+15550139" "$abandoned_queue" "")"
+cp "$here/invite_queue_waits_uac.xml" "$work/scenarios/invite_queue_waits_uac.xml"
+call_id="e2e-queue-abandoned-$run@example.invalid"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_queue_waits_uac.xml \
+  -i "$stack_address" -p 5098 -mi "$stack_address" -mp 6164 \
+  -s +15550139 -cid_str "$call_id" \
+  -m 1 -timeout 90s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  fail "a caller who waited in a queue and then hung up was not carried through the call"
+fi
+wait_for_cdr "$call_id" "$cdr_good and .disposition == \"answered\" and .queues[0].result == \"abandoned\" and (.queues | length) == 1"
+office_status_for DELETE "/flows/$abandoned_queue_flow" >/dev/null
+office_status_for DELETE "/queues/$abandoned_queue" >/dev/null
+
+fi
 if step 1 "a queue nobody is staffing: the caller is turned away at once, with nothing rung at all"; then
 # The fourth ending, and the control for the three above: a queue that admits nobody when it is unstaffed
 # sends the caller straight out of its failover port. It is the one shape in which NO ring is placed, so it
@@ -16102,7 +16132,6 @@ if step 1 "call detail records: each call reached the operator's receiver once, 
 # ended from the console) and a flow that refused with 480, which the record calls unanswered.
 cdr_answered="e2e-livecalls-$run@example.invalid"
 cdr_unanswered="e2e-480-$run@example.invalid"
-cdr_good='.status == 200 and .bearer_ok and .event_ok and .content_type_ok and .timestamp_ok and .signature_ok'
 wait_for_cdr "$cdr_answered" "$cdr_good and .disposition == \"answered\" and .external_ref == \"$cdr_external_ref\""
 wait_for_cdr "$cdr_unanswered" "$cdr_good and .disposition == \"no_answer\" and .external_ref == \"$cdr_external_ref\""
 # One record per call, the same record name on every attempt, and nothing delivered that failed a check.

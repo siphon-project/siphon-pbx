@@ -52,6 +52,18 @@ class HandleTests(unittest.TestCase):
         self.assertEqual(record["external_ref"], "CRM-1")
         self.assertTrue(all(record[key] for key in ("bearer_ok", "event_ok", "signature_ok", "timestamp_ok")))
 
+    def test_the_queues_a_caller_waited_in_are_logged_as_delivered(self):
+        queues = [{"queue_id": "q-1", "name": "Sales", "wait_ms": 4200, "result": "abandoned"}]
+        document = json.loads(BODY)
+        document["queues"] = queues
+        body = json.dumps(document).encode()
+        status, record = self.receiver().handle(headers(body), body, NOW)
+        self.assertEqual(status, 200)
+        self.assertEqual(record["queues"], queues)
+        # The control: a call that joined no queue carries no `queues`, and the log says so rather than inventing one.
+        _, plain = self.receiver().handle(headers(), BODY, NOW)
+        self.assertIsNone(plain["queues"])
+
     def test_each_wrong_thing_is_refused_beside_the_good_delivery(self):
         for name, wrong, expected in [
             ("token", headers(token="other"), 401),

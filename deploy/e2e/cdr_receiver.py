@@ -85,6 +85,8 @@ class Receiver:
                 sip_call_id=document.get("sip_call_id"),
                 disposition=document.get("disposition"),
                 external_ref=organisation.get("external_ref"),
+                # How each queue wait ended, as delivered; absent (None) for a call that joined no queue.
+                queues=document.get("queues"),
             )
         except ValueError as error:
             record["error"] = str(error)

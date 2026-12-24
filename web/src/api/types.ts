@@ -2862,12 +2862,18 @@ export type TransferVerdict =
   | "queued"
   | "failover";
 
+/** How a caller's wait in a queue ended. */
+export type QueueExit = "answered" | "abandoned" | "failed_over" | "broke_out" | "ended";
+
 export type Step =
   | { step: "entered"; block: string }
   | { step: "left"; port: string; reason: string }
   | { step: "note"; text: string }
   | { step: "connected"; extension: string }
   | { step: "connected_to_bot"; bot: string }
+  /** The call joined a queue's line, and left it: the time between the two is how long the caller waited. */
+  | { step: "joined_queue"; queue: string; name?: string }
+  | { step: "left_queue"; queue: string; result: QueueExit }
   /** The call was handed to another flow, `version` of it. The lines after this one, until the next of these,
    *  name blocks of that flow; lines before the first name blocks of the flow the call entered. */
   | { step: "entered_flow"; flow: string; version: number }
@@ -3612,6 +3618,8 @@ export interface Cdr {
   handled_by: { kind: CdrHandlerKind; id: string | null; name: string | null };
   flow: { id: string; version: number; last_step: string | null } | null;
   legs: CdrLeg[];
+  /** The queues the caller waited in, in order. Absent when none. */
+  queues?: { id: string; name: string | null; joined_at: string; left_at: string; wait_ms: number; result: QueueExit }[];
   recordings: { id: string }[];
   node: string | null;
 }

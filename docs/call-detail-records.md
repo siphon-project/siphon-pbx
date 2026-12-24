@@ -104,6 +104,24 @@ transfer's consult) carries `presented_caller`: the caller ID it presented, whic
 `withheld` when it asked for the caller to be hidden. The key is **absent** from a leg that presented none and from a
 record frozen before it existed.
 
+A call that waited in a queue carries `queues`, one entry per queue in the order the caller joined them, whether a
+Queue block or a voice bot's transfer put them there:
+
+```json
+"queues": [
+  { "id": "00000000-0000-0000-0000-000000000000", "name": "Sales", "joined_at": "2026-12-01T10:00:02Z",
+    "left_at": "2026-12-01T10:00:44Z", "wait_ms": 42000, "result": "answered" }
+]
+```
+
+`name` is the queue's name when the caller joined it. `result` is `answered` (an agent took the caller, a person or
+a voice bot), `abandoned` (the caller hung up while waiting), `failed_over` (the queue's maximum wait passed, or
+nobody staffs it), `broke_out` (the caller pressed the breakout key) or `ended` (anything else). The PBX answers a
+call before it queues it, so `disposition` is `answered` for a caller who gave up in the queue: `result` is what
+tells the two apart. A call whose executor was rebuilt while the caller waited (the node that held it restarted
+and the call was taken up again) no longer knows it was in a line when the call ends, so that wait reads `ended`
+and not `abandoned`: the line a wait is in is not stored, only the two trace lines that open and close it. The key is **absent** from a call that joined no queue and from a record frozen before it existed.
+
 `disposition` is one of `answered`, `no_answer`, `busy`, `failed` and `cancelled`. `organisation.external_ref` is the
 reference the operator gave the organisation, for the system that bills it.
 

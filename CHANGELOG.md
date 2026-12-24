@@ -29,6 +29,11 @@ All notable changes to siphon-pbx are documented here. The format follows
   a queue whose agents are all on a break behaves as one nobody has logged in to (`leave_when_empty`,
   `join_when_empty`). It works for every phone in a queue, also one that does not log in. The reason is optional, only stored and shown, and gone when the break ends.
   Kept in its own table (migration 0169).
+- **A call record names the queues the caller waited in.** The CDR carries `queues`: each queue's id and name, when the
+  caller joined and left it, `wait_ms`, and how the wait ended (`answered`, `abandoned`, `failed_over`, `broke_out` or
+  `ended`), whether a Queue block or a voice bot's transfer put them there. So a caller who gave up in the queue can be
+  told from one an agent took, which `disposition` cannot say. Added within version 1 and absent when the call joined
+  no queue. No migration: it is read from two new lines of the call's trace, which the call log shows too.
 
 ### Changed
 

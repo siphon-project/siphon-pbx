@@ -27,6 +27,7 @@ mod rules;
 mod store;
 
 use serde::Serialize;
+use siphon_pbx_flow::executor::QueueExit;
 
 use crate::calls::{Call, CallDirection, EndedBy, Leg, LegKind};
 
@@ -135,6 +136,20 @@ pub struct CdrLeg {
     pub presented_caller: Option<String>,
 }
 
+/// One queue the caller waited in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CdrQueue {
+    pub id: String,
+    /// The queue's name when the caller joined it. Null where it could not be read then.
+    pub name: Option<String>,
+    pub joined_at: jiff::Timestamp,
+    pub left_at: jiff::Timestamp,
+    /// How long the caller was in line: `left_at - joined_at`.
+    pub wait_ms: u64,
+    /// How the wait ended: `answered`, `abandoned`, `failed_over`, `broke_out` or `ended`.
+    pub result: QueueExit,
+}
+
 /// A recording of the call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RecordingRef {
@@ -174,6 +189,10 @@ pub struct Cdr {
     /// Null for a call an auto-generated flow handled, which is not stored.
     pub flow: Option<FlowRef>,
     pub legs: Vec<CdrLeg>,
+    /// The queues the caller waited in, in order. Left out of the record of a call that joined none, which is
+    /// how a record frozen before this existed reads too: a field added within version 1.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub queues: Vec<CdrQueue>,
     /// The ids of the call's recordings; empty for a call that recorded nothing.
     pub recordings: Vec<RecordingRef>,
     pub node: Option<String>,
@@ -329,6 +348,21 @@ pub fn build(
             .iter()
             .enumerate()
             .map(|(position, leg)| cdr_leg(call, position, leg))
+            .collect(),
+        queues: rules::queue_waits(&call.trace)
+            .into_iter()
+            .map(|wait| {
+                // A trace that stops in line is a call that ended there.
+                let (left_at, result) = wait.left.unwrap_or((call.ended_at, QueueExit::Ended));
+                CdrQueue {
+                    id: wait.id,
+                    name: wait.name,
+                    joined_at: wait.joined_at,
+                    left_at,
+                    wait_ms: span_ms(wait.joined_at, left_at),
+                    result,
+                }
+            })
             .collect(),
         recordings: recordings
             .iter()

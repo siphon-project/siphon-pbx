@@ -1128,6 +1128,22 @@ pub struct TraceEntry {
     pub step: Step,
 }
 
+/// How a caller's wait in a queue ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueExit {
+    /// An agent took the caller, a person or a voice bot.
+    Answered,
+    /// The caller hung up while waiting.
+    Abandoned,
+    /// The queue gave up on the caller: they waited its maximum, or nobody staffs it.
+    FailedOver,
+    /// The caller pressed the breakout key.
+    BrokeOut,
+    /// Anything else: the caller could not be put in the line, or the call ended for another reason.
+    Ended,
+}
+
 /// What happened at a trace line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "step", rename_all = "snake_case")]
@@ -1147,6 +1163,15 @@ pub enum Step {
     Connected { extension: ExtensionId },
     /// A queue connected the call to one of its voice bot agents.
     ConnectedToBot { bot: VoiceBotId },
+    /// The call joined a queue's line, from a Queue block or by a voice bot's transfer. The name is the queue's at
+    /// that moment, so a record made later does not depend on the queue still being there.
+    JoinedQueue {
+        queue: QueueId,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    /// The call left the queue it had joined last. The time between the two lines is how long the caller waited.
+    LeftQueue { queue: QueueId, result: QueueExit },
     /// A voice bot's transfer was settled: where to (a destination's name or a number), how, and what
     /// came of it. One line per attempt, a refused or failed one included, so the call's history says
     /// every transfer the bot asked for and not only the one that worked.
@@ -1652,6 +1677,8 @@ pub struct CallExecutor {
     agent_session: Option<(NodeId, VoiceBotId)>,
     /// When the caller joined the queue they are in now, so the bot agent can be told how long they waited.
     queued_since: Option<Timestamp>,
+    /// The queue the caller is waiting in now, and the block that put them there.
+    in_queue: Option<(QueueId, NodeId)>,
 }
 
 /// Which bot a block means, or why none can be had.
@@ -1770,6 +1797,7 @@ impl CallExecutor {
             prepared_bot: None,
             agent_session: None,
             queued_since: None,
+            in_queue: None,
         };
         let mut commands = Vec::new();
         match entry {
@@ -2608,7 +2636,10 @@ impl CallExecutor {
                     return;
                 }
                 Block::Queue(block) => {
-                    if directory.queue(&block.queue).is_none() {
+                    let Some(name) = directory
+                        .queue(&block.queue)
+                        .map(|settings| settings.name.clone())
+                    else {
                         self.fail(
                             Some(node.id.clone()),
                             format!("queue {} does not exist", block.queue),
@@ -2616,9 +2647,9 @@ impl CallExecutor {
                             out,
                         );
                         return;
-                    }
+                    };
                     self.ensure_answered(out);
-                    self.queued_since = Some(now);
+                    self.joined_queue(&block.queue, Some(name), &node.id, now);
                     out.push(Command::JoinQueue {
                         queue: block.queue.clone(),
                     });
@@ -4675,7 +4706,6 @@ impl CallExecutor {
             } => {
                 out.push(Command::DetachVoiceBot);
                 self.bot_holds_the_audio = false;
-                self.queued_since = Some(now);
                 out.push(Command::JoinQueue { queue });
                 out.push(Command::AnswerTransfer {
                     verdict: TransferVerdict::Queued,
@@ -4915,17 +4945,20 @@ impl CallExecutor {
             // to the agent bot. Breakout from a connected queue is not built yet, so a bot agent completes the
             // transfer as any agent does; the arm below is where it settles `BrokeOut` instead once it is.
             (TransferKind::Queue { .. }, Event::QueueConnected { by }) => {
+                self.left_queue(QueueExit::Answered, now);
                 TransferSettled::Completed {
                     by: by.extension().cloned(),
                 }
             }
             (TransferKind::Queue { .. }, Event::QueueJoinFailed { reason }) => {
+                self.left_queue(QueueExit::Ended, now);
                 TransferSettled::NotCompleted {
                     verdict: TransferVerdict::Failed,
                     reason,
                 }
             }
             (TransferKind::Queue { .. }, Event::QueueFailover { reason }) => {
+                self.left_queue(QueueExit::FailedOver, now);
                 TransferSettled::FailedOver {
                     reason: reason.to_string(),
                 }
@@ -4935,7 +4968,10 @@ impl CallExecutor {
                     breakout: Some(wanted),
                 },
                 Event::Digit { key },
-            ) if key == wanted => TransferSettled::BrokeOut { key },
+            ) if key == wanted => {
+                self.left_queue(QueueExit::BrokeOut, now);
+                TransferSettled::BrokeOut { key }
+            }
             (TransferKind::Refer, Event::ReferCompleted) => TransferSettled::Completed { by: None },
             (TransferKind::Refer, Event::ReferFailed { verdict, reason }) => {
                 TransferSettled::NotCompleted { verdict, reason }
@@ -5374,6 +5410,10 @@ impl CallExecutor {
                 leg,
                 timeout_ms,
             } => {
+                if let TransferLeg::Queue { queue, .. } = &leg {
+                    let name = directory.queue(queue).map(|settings| settings.name.clone());
+                    self.joined_queue(queue, name, &state.node, now);
+                }
                 self.start_transfer(state, to, leg, timeout_ms, now, out);
                 return;
             }
@@ -5540,6 +5580,33 @@ impl CallExecutor {
         self.finish(Outcome::AnsweredByBot { bot }, now);
     }
 
+    /// Note that the caller joined `queue`, and since when they wait.
+    fn joined_queue(
+        &mut self,
+        queue: &QueueId,
+        name: Option<String>,
+        node: &NodeId,
+        now: Timestamp,
+    ) {
+        self.queued_since = Some(now);
+        self.in_queue = Some((queue.clone(), node.clone()));
+        self.record(
+            now,
+            Some(node),
+            Step::JoinedQueue {
+                queue: queue.clone(),
+                name,
+            },
+        );
+    }
+
+    /// Note how the caller's wait ended, if they were waiting.
+    fn left_queue(&mut self, result: QueueExit, now: Timestamp) {
+        if let Some((queue, node)) = self.in_queue.take() {
+            self.record(now, Some(&node), Step::LeftQueue { queue, result });
+        }
+    }
+
     fn queue_event(
         &mut self,
         node: NodeId,
@@ -5551,6 +5618,7 @@ impl CallExecutor {
     ) {
         match event {
             Event::QueueConnected { by } => {
+                self.left_queue(QueueExit::Answered, now);
                 match by {
                     QueueAgent::Extension(extension) => {
                         self.record(
@@ -5571,6 +5639,7 @@ impl CallExecutor {
                 self.phase = Phase::Connected;
             }
             Event::QueueFailover { reason } => {
+                self.left_queue(QueueExit::FailedOver, now);
                 self.exit(
                     &node,
                     port::FAILOVER,
@@ -5581,6 +5650,7 @@ impl CallExecutor {
                 );
             }
             Event::Digit { key } if Some(key) == breakout => {
+                self.left_queue(QueueExit::BrokeOut, now);
                 out.push(Command::LeaveQueue);
                 self.exit(
                     &node,
@@ -6018,6 +6088,15 @@ impl CallExecutor {
     }
 
     fn finish(&mut self, outcome: Outcome, now: Timestamp) {
+        // A caller still in line when the call ends: whatever ended it, the wait ends with it.
+        self.left_queue(
+            if matches!(outcome, Outcome::CallerHungUp { .. }) {
+                QueueExit::Abandoned
+            } else {
+                QueueExit::Ended
+            },
+            now,
+        );
         let node = match &outcome {
             Outcome::HungUp { node }
             | Outcome::Rejected { node, .. }
