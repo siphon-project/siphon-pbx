@@ -356,18 +356,6 @@ pub async fn pauses(client: &impl GenericClient, tenant: &TenantId) -> Result<Ve
     .await
 }
 
-/// [`logins`] and [`pauses`], for a reader without a connection of its own.
-pub async fn logins_and_pauses(
-    database: &Database,
-    tenant: &TenantId,
-) -> Result<(Vec<QueueAgentKey>, Vec<QueueAgentKey>)> {
-    let connection = database.get().await?;
-    Ok((
-        logins(&*connection, tenant).await?,
-        pauses(&*connection, tenant).await?,
-    ))
-}
-
 async fn keys(
     client: &impl GenericClient,
     tenant: &TenantId,

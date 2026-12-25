@@ -57518,3 +57518,99 @@ async fn an_agent_takes_a_break_with_a_reason_and_it_ends_when_they_come_back_or
     assert!(!log.to_string().contains("training"));
     test.finish().await.expect("cleanup");
 }
+
+#[tokio::test]
+async fn a_bot_reads_an_extension_on_do_not_disturb_or_an_agent_on_a_break_as_a_flow_and_the_queue_do()
+ {
+    use siphon_pbx_core::queue_lines::QueueLine;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let bot = a_voice_bot(&mut office, "Assistant").await;
+    let sales = four_destinations(&mut office).await;
+    a_live_member(&test, "node-a", "127.0.0.1").await;
+    phones_registered(&test, "node-a").await;
+    let busy_201 = office.where_the_cluster_says(&["201"], QueueLine::default());
+    let _reports = open_a_session(&busy_201, "00000000000000d7", &office_id, &bot);
+    let mut office = busy_201;
+    let path = "/voice/sessions/00000000000000d7/destinations";
+    let read = async |office: &mut App| {
+        let read = office.session_request(path, SECRET, None, None).await;
+        assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+        (
+            read.body["destinations"][1]["available"].clone(),
+            read.body["destinations"][3]["agents_available"].clone(),
+        )
+    };
+    // The positive control: 202 is registered and free, so it counts in the ring group and in the queue.
+    assert_eq!(read(&mut office).await, (json!(1), json!(1)));
+
+    let set = office
+        .json(
+            "PUT",
+            "/api/v1/extensions/202/do-not-disturb",
+            json!({ "on": true }),
+        )
+        .await;
+    assert!(set.status.is_success(), "{} {}", set.status, set.body);
+    assert_eq!(read(&mut office).await, (json!(0), json!(0)));
+    let back = office
+        .json(
+            "PUT",
+            "/api/v1/extensions/202/do-not-disturb",
+            json!({ "on": false }),
+        )
+        .await;
+    assert!(back.status.is_success(), "{} {}", back.status, back.body);
+    assert_eq!(read(&mut office).await, (json!(1), json!(1)));
+
+    // A break from the queue leaves 202 out of the queue and in the ring group, which knows nothing of it.
+    let paused = office
+        .json(
+            "PUT",
+            &format!("/api/v1/queues/{sales}/agents/202"),
+            json!({ "paused": true }),
+        )
+        .await;
+    assert!(
+        paused.status.is_success(),
+        "{} {}",
+        paused.status,
+        paused.body
+    );
+    assert_eq!(read(&mut office).await, (json!(1), json!(0)));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_agent_on_a_break_is_not_available_in_the_queue_status() {
+    use siphon_pbx_core::queue_lines::QueueLine;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let sales = four_destinations(&mut office).await;
+    a_live_member(&test, "node-a", "127.0.0.1").await;
+    phones_registered(&test, "node-a").await;
+    let mut office = office.where_the_cluster_says(&[], QueueLine::default());
+    // The positive control: both phones are registered and on no call.
+    let before = office.get(QUEUE_STATUS).await;
+    assert_eq!(before.body["queues"][0]["agents"]["available"], 2);
+    let paused = office
+        .json(
+            "PUT",
+            &format!("/api/v1/queues/{sales}/agents/202"),
+            json!({ "paused": true }),
+        )
+        .await;
+    assert!(
+        paused.status.is_success(),
+        "{} {}",
+        paused.status,
+        paused.body
+    );
+    let after = office.get(QUEUE_STATUS).await;
+    assert_eq!(
+        after.body["queues"][0]["agents"],
+        json!({ "total": 2, "available": 1 })
+    );
+    test.finish().await.expect("cleanup");
+}

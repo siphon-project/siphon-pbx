@@ -657,8 +657,8 @@ same answer:
 - `waiting` and `longest_wait_secs` are added up over every node of the cluster.
 - `agents.total` counts every member the queue is configured with: voice bots, and agents who log in to the queue
   and are not logged in now. `agents.available` counts those who could take a call now: a phone that can be reached,
-  on no call, not on do-not-disturb and, for a member who logs in, logged in; a voice bot that holds fewer calls
-  than its maximum. It does not yet leave out an agent in wrap-up or in the rest after an unanswered offer.
+  on no call, not on do-not-disturb, not on a break from the queue and, for a member who logs in, logged in; a
+  voice bot that holds fewer calls than its maximum. It does not yet leave out an agent in wrap-up or in the rest after an unanswered offer.
 - `partial` is `true` when a node of the cluster could not be asked, or when the list of nodes could not be read at
   all so none was asked. The counts are then what is known and may be off.
 - No caller and no agent is named. The answer is `Cache-Control: no-store`; polling every few seconds is fine

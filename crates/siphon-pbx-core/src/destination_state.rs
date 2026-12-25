@@ -8,21 +8,21 @@
 //! unavailable; a ring group is a count of members available out of its size; a number is `unknown`; a queue
 //! is counts and durations.
 //!
-//! **One answer everywhere.** An extension's state is [`crate::directory::live_extension_states`], the same
-//! read the directory an Extension status flow block runs against is built from, so a bot and a flow cannot
-//! disagree about whether 201 is free.
+//! **One answer everywhere.** Every state is read from the directory a call runs against
+//! ([`crate::directory::load_with_live_states`]): an extension as an Extension status block reads it, and a
+//! queue's agents as [`siphon_pbx_flow::queue::member_available`] judges them for the queue status. So a bot,
+//! a flow and a wallboard cannot disagree about whether 201 is free, on do-not-disturb or on a break.
 //!
-//! This is the pure half: given the states and the queue lines, which are read elsewhere (the cluster-wide
+//! This is the pure half: given the directory and the queue lines, which are read elsewhere (the cluster-wide
 //! ones need the HTTP API), it says what each destination reads as.
 
 use std::collections::BTreeMap;
 
 use serde::Serialize;
-use siphon_pbx_flow::directory::ExtensionState;
-use siphon_pbx_flow::ids::{ExtensionId, QueueId, TransferDestinationName};
-use siphon_pbx_flow::queue::QueueSettings;
+use siphon_pbx_flow::directory::{Directory, ExtensionState};
+use siphon_pbx_flow::ids::{QueueId, TransferDestinationName};
+use siphon_pbx_flow::queue::{QueueSettings, member_available};
 
-use crate::directory::LiveExtensionStates;
 use crate::queue_lines::QueueLine;
 use crate::transfer_destinations::{TransferDestination, TransferTarget};
 
@@ -70,34 +70,6 @@ pub struct DestinationReading {
 pub struct QueueInput {
     pub settings: QueueSettings,
     pub line: QueueLine,
-    /// The queue's members who log in and are logged in now.
-    pub logged_in: std::collections::BTreeSet<ExtensionId>,
-    /// The queue's members who are on a break now.
-    pub paused: std::collections::BTreeSet<ExtensionId>,
-    /// How many of the queue's voice bot agents could take a call now: the organisation still has the bot
-    /// and it holds fewer calls than its maximum. See [`bot_agents_with_room`].
-    pub bot_agents_available: u32,
-}
-
-/// How many of `settings`' voice bot agents could take a call now, given the bots the organisation has and
-/// how many calls each holds in whichever flow or queue (the one count a bot's maximum is judged by).
-pub fn bot_agents_with_room(
-    settings: &QueueSettings,
-    existing: &std::collections::BTreeSet<siphon_pbx_flow::ids::VoiceBotId>,
-    calls: &BTreeMap<siphon_pbx_flow::ids::VoiceBotId, u32>,
-) -> u32 {
-    count(
-        settings
-            .members
-            .iter()
-            .filter_map(|member| {
-                let bot = member.agent.bot()?;
-                let held = calls.get(bot).copied().unwrap_or(0);
-                (existing.contains(bot) && member.max_concurrent.is_none_or(|most| held < most))
-                    .then_some(())
-            })
-            .count(),
-    )
 }
 
 /// How each of `listed` reads, those `allowed` names only (every one for `None`, as a voice block with no
@@ -108,7 +80,7 @@ pub fn bot_agents_with_room(
 pub fn read(
     listed: &[TransferDestination],
     allowed: Option<&[TransferDestinationName]>,
-    extensions: &LiveExtensionStates,
+    directory: &dyn Directory,
     queues: &BTreeMap<QueueId, QueueInput>,
 ) -> Vec<DestinationReading> {
     let mut readings = Vec::new();
@@ -118,13 +90,13 @@ pub fn read(
     {
         let reading = match &destination.target {
             TransferTarget::Extension(extension) => Reading::Extension {
-                state: extensions.state_of(extension),
+                state: directory.extension_state(extension),
             },
             TransferTarget::RingGroup(members) => Reading::RingGroup {
                 available: count(
                     members
                         .iter()
-                        .filter(|member| extensions.state_of(member) == ExtensionState::Available)
+                        .filter(|member| directory.extension_available(member))
                         .count(),
                 ),
                 size: count(members.len()),
@@ -144,26 +116,17 @@ pub fn read(
                 };
                 Reading::Queue {
                     waiting: input.line.waiting,
-                    // The engine's own reading of who is free: a member who is logged in, if they log in at
-                    // all, and not on a break, and whose extension is available. A member on a call or wrapping up
-                    // anywhere in the cluster is busy, which is why this reads the cluster-wide states.
+                    // The one reading of who is free that the queue status gives too: logged in if they log
+                    // in at all, not on a break, not on do-not-disturb, and free anywhere in the cluster (the
+                    // directory carries the cluster-wide states); a voice bot the organisation has, with room.
                     agents_available: count(
                         input
                             .settings
                             .members
                             .iter()
-                            .filter_map(|member| Some((member.dynamic, member.agent.extension()?)))
-                            .filter(|(dynamic, extension)| {
-                                (!dynamic || input.logged_in.contains(*extension))
-                                    && !input.paused.contains(*extension)
-                            })
-                            .map(|(_, extension)| extension)
-                            .filter(|extension| {
-                                extensions.state_of(extension) == ExtensionState::Available
-                            })
+                            .filter(|member| member_available(queue, member, directory))
                             .count(),
-                    )
-                    .saturating_add(input.bot_agents_available),
+                    ),
                     longest_wait_secs: input.line.longest_wait_secs,
                     expected_wait_secs: None,
                 }
@@ -186,6 +149,8 @@ mod tests {
     use super::*;
     use crate::transfer_destinations::TransferMode;
     use serde_json::json;
+    use siphon_pbx_flow::directory::StaticDirectory;
+    use siphon_pbx_flow::ids::ExtensionId;
     use siphon_pbx_flow::queue::{QueueMember, QueueStrategy};
 
     fn destination(name: &str, target: TransferTarget) -> TransferDestination {
@@ -197,14 +162,6 @@ mod tests {
             caller_id: None,
             breakout_key: None,
         }
-    }
-
-    fn states(states: &[(&str, ExtensionState)]) -> LiveExtensionStates {
-        LiveExtensionStates::of(
-            states
-                .iter()
-                .map(|(extension, state)| (ExtensionId::from(*extension), *state)),
-        )
     }
 
     fn queue(members: &[(&str, bool)]) -> QueueSettings {
@@ -245,13 +202,13 @@ mod tests {
         ]
     }
 
-    fn live() -> LiveExtensionStates {
-        states(&[
-            ("201", ExtensionState::Busy),
-            ("202", ExtensionState::Available),
-            ("203", ExtensionState::Available),
-            ("204", ExtensionState::Available),
-        ])
+    /// 201 is on a call, 202 to 204 are registered and free, 205 is not registered.
+    fn live() -> StaticDirectory {
+        StaticDirectory::new()
+            .with_extension_state("201", ExtensionState::Busy)
+            .with_extension_state("202", ExtensionState::Available)
+            .with_extension_state("203", ExtensionState::Available)
+            .with_extension_state("204", ExtensionState::Available)
     }
 
     fn queues() -> BTreeMap<QueueId, QueueInput> {
@@ -271,78 +228,113 @@ mod tests {
                     waiting: 3,
                     longest_wait_secs: 42,
                 },
-                logged_in: std::collections::BTreeSet::new(),
-                paused: std::collections::BTreeSet::new(),
-                bot_agents_available: 0,
             },
         )])
     }
 
     #[test]
     fn a_queue_counts_a_voice_bot_agent_with_room_beside_its_free_phones() {
-        use siphon_pbx_flow::ids::VoiceBotId;
         let mut settings = queue(&[("202", false)]);
         settings.members.push(QueueMember::bot("bot-a", 1, Some(2)));
         settings.members.push(QueueMember::bot("bot-b", 1, Some(1)));
         settings.members.push(QueueMember::bot("bot-gone", 1, None));
-        let existing = std::collections::BTreeSet::from([
-            VoiceBotId::from("bot-a"),
-            VoiceBotId::from("bot-b"),
-        ]);
-        // bot-a holds one of two, bot-b is at its one, and bot-gone is no longer the organisation's.
-        let calls = BTreeMap::from([
-            (VoiceBotId::from("bot-a"), 1),
-            (VoiceBotId::from("bot-b"), 1),
-        ]);
-        assert_eq!(bot_agents_with_room(&settings, &existing, &calls), 1);
-        // The control: with bot-b's call gone it has room too.
-        assert_eq!(
-            bot_agents_with_room(&settings, &existing, &BTreeMap::new()),
-            2
-        );
-        let input = QueueInput {
-            settings,
-            line: QueueLine {
-                waiting: 0,
-                longest_wait_secs: 0,
-            },
-            logged_in: std::collections::BTreeSet::new(),
-            paused: std::collections::BTreeSet::new(),
-            bot_agents_available: 1,
+        let sales = || {
+            BTreeMap::from([(
+                QueueId::from("sales"),
+                QueueInput {
+                    settings: settings.clone(),
+                    line: QueueLine {
+                        waiting: 0,
+                        longest_wait_secs: 0,
+                    },
+                },
+            )])
         };
-        let readings = read(
-            &[destination(
-                "sales",
-                TransferTarget::Queue(QueueId::from("sales")),
-            )],
-            None,
-            &live(),
-            &BTreeMap::from([(QueueId::from("sales"), input)]),
-        );
+        let available = |directory: &StaticDirectory| {
+            let readings = read(
+                &[destination(
+                    "sales",
+                    TransferTarget::Queue(QueueId::from("sales")),
+                )],
+                None,
+                directory,
+                &sales(),
+            );
+            serde_json::to_value(&readings).expect("serialises")[0]["agents_available"].clone()
+        };
+        // bot-a holds one of two, bot-b is at its one, and bot-gone is no longer the organisation's.
+        let bots = live()
+            .with_voice_bot("bot-a")
+            .with_voice_bot("bot-b")
+            .with_bot_active_calls("bot-a", 1);
         assert_eq!(
-            serde_json::to_value(&readings).expect("serialises")[0]["agents_available"],
+            available(&bots.clone().with_bot_active_calls("bot-b", 1)),
             2,
             "one free phone and one bot with room"
         );
+        // The control: with bot-b's call gone it has room too.
+        assert_eq!(available(&bots), 3);
     }
 
     #[test]
     fn a_member_counts_as_available_only_while_logged_in_and_not_on_a_break() {
-        let available = |queues: &BTreeMap<QueueId, QueueInput>| {
-            let readings = serde_json::to_value(read(&listed(), None, &live(), queues));
+        let available = |directory: &StaticDirectory| {
+            let readings = serde_json::to_value(read(&listed(), None, directory, &queues()));
             readings.expect("serialises")[3]["agents_available"].clone()
         };
-        let mut queues = queues();
-        assert_eq!(available(&queues), 2);
-        for input in queues.values_mut() {
-            input.logged_in.insert(ExtensionId::from("203"));
-        }
-        assert_eq!(available(&queues), 3);
+        assert_eq!(available(&live()), 2);
+        let logged_in = live().with_queue_login("sales", "203");
+        assert_eq!(available(&logged_in), 3);
         // 203 and 202 take a break, one who logs in and one who does not.
-        for input in queues.values_mut() {
-            input.paused = ["202", "203"].map(ExtensionId::from).into();
-        }
-        assert_eq!(available(&queues), 1);
+        let on_a_break = logged_in
+            .with_queue_pause("sales", "202")
+            .with_queue_pause("sales", "203");
+        assert_eq!(available(&on_a_break), 1);
+    }
+
+    #[test]
+    fn an_extension_on_do_not_disturb_is_unavailable_to_the_bot_as_extension_ring_group_member_and_agent()
+     {
+        // The control: 202 free reads as available everywhere it appears.
+        let free = read(&listed(), None, &live(), &queues());
+        let on_do_not_disturb = read(
+            &listed(),
+            None,
+            &live().with_do_not_disturb("202"),
+            &queues(),
+        );
+        assert_eq!(
+            serde_json::to_value(&free).expect("serialises")[1]["available"],
+            2
+        );
+        assert_eq!(
+            serde_json::to_value(&free).expect("serialises")[3]["agents_available"],
+            2
+        );
+        let read_back = serde_json::to_value(&on_do_not_disturb).expect("serialises");
+        assert_eq!(
+            read_back[1]["available"], 1,
+            "202 is left out of the ring group"
+        );
+        assert_eq!(
+            read_back[3]["agents_available"], 1,
+            "202 is left out of the queue"
+        );
+        let alone = read(
+            &[destination(
+                "free",
+                TransferTarget::Extension(ExtensionId::from("202")),
+            )],
+            None,
+            &live().with_do_not_disturb("202"),
+            &BTreeMap::new(),
+        );
+        assert_eq!(
+            alone[0].reading,
+            Reading::Extension {
+                state: ExtensionState::Unavailable
+            }
+        );
     }
 
     #[test]

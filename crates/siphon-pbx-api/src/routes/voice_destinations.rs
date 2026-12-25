@@ -100,6 +100,19 @@ pub async fn destinations(
         Ok(extensions) => extensions,
         Err(error) => return unavailable("which extensions are registered", &error),
     };
+    // The directory a call runs against, built on the cluster-wide states just read, so do-not-disturb, queue
+    // logins and breaks and the voice bots' calls are judged as a flow and the queue status judge them.
+    let directory = match directory::load_with_live_states(
+        &state.database,
+        &owner.tenant,
+        jiff::Timestamp::now(),
+        &extensions,
+    )
+    .await
+    {
+        Ok(directory) => directory,
+        Err(error) => return unavailable("the organisation's directory", &error),
+    };
     // Only the queues a destination the block allows names are asked about, so a queue the bot cannot
     // transfer to is not read at all.
     let wanted: Vec<siphon_pbx_flow::ids::QueueId> = listed
@@ -123,82 +136,20 @@ pub async fn destinations(
         };
         let gathered = cluster_queues::gather(&state, &owner.tenant, &wanted).await;
         unreachable.extend(gathered.unreachable);
-        // Voice bot agents are counted only when a queue has one, which is when these are worth reading.
-        let has_bot_agents = settings.iter().any(|record| {
-            record
-                .settings
-                .members
-                .iter()
-                .any(|member| member.agent.bot().is_some())
-        });
-        let (existing, held) = if has_bot_agents {
-            let ids = match siphon_pbx_core::voice_bots::ids(&state.database, &owner.tenant).await {
-                Ok(ids) => ids,
-                Err(error) => return unavailable("the organisation's voice bots", &error),
-            };
-            let held = match siphon_pbx_core::bot_pools::active_calls(
-                &state.database,
-                &owner.tenant,
-            )
-            .await
-            {
-                Ok(held) => held,
-                Err(error) => return unavailable("how many calls the voice bots hold", &error),
-            };
-            (
-                ids.iter()
-                    .map(|bot| siphon_pbx_flow::ids::VoiceBotId::from(bot.as_str()))
-                    .collect(),
-                held,
-            )
-        } else {
-            (
-                std::collections::BTreeSet::new(),
-                std::collections::BTreeMap::new(),
-            )
-        };
-        let (logins, pauses) =
-            match siphon_pbx_core::queue_agents::logins_and_pauses(&state.database, &owner.tenant)
-                .await
-            {
-                Ok(both) => both,
-                Err(error) => {
-                    return unavailable("who is logged in to the queues or on a break", &error);
-                }
-            };
         for record in settings {
             if let Some(line) = gathered.lines.get(&record.id) {
-                let bot_agents_available = siphon_pbx_core::destination_state::bot_agents_with_room(
-                    &record.settings,
-                    &existing,
-                    &held,
-                );
-                let of_this_queue = |agents: &[(
-                    siphon_pbx_flow::ids::QueueId,
-                    siphon_pbx_flow::ids::ExtensionId,
-                )]| {
-                    agents
-                        .iter()
-                        .filter(|(queue, _)| *queue == record.id)
-                        .map(|(_, extension)| extension.clone())
-                        .collect()
-                };
-                let (logged_in, paused) = (of_this_queue(&logins), of_this_queue(&pauses));
                 queues.insert(
                     record.id,
                     siphon_pbx_core::destination_state::QueueInput {
                         settings: record.settings,
                         line: *line,
-                        logged_in,
-                        paused,
-                        bot_agents_available,
                     },
                 );
             }
         }
     }
     let destinations =
-        siphon_pbx_core::destination_state::read(&listed, allowed.as_deref(), &extensions, &queues);
+        siphon_pbx_core::destination_state::read(&listed, allowed.as_deref(), &directory, &queues);
     if !unreachable.is_empty() {
         tracing::warn!(
             organisation = %owner.tenant,
