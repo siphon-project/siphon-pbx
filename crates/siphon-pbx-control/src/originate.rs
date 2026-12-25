@@ -41,6 +41,7 @@ use siphon_control_client::sip::{AorRing, OriginateMedia, OriginateOptions};
 use siphon_control_client::{Call, SipClient};
 use siphon_pbx_core::TenantId;
 use siphon_pbx_core::call_context::{self, BotContext, CallFacts};
+use siphon_pbx_core::call_events::CallEventKind;
 use siphon_pbx_core::calls::{
     CallDetails, CallRecord, EndedBy, LegEnd, LegOutcome, LegRecord, Origination,
 };
@@ -61,6 +62,7 @@ use crate::actor::{
     AdoptedBot, AdoptedEnd, AdoptedFlow, AdoptedRun, Adoption, CallInput, HangupCause, HangupParty,
     Services,
 };
+use crate::call_events::Emitter;
 use crate::control::{CallControl, CallerOrigin, OutboundLeg, VerbError, WhenAnswered};
 use crate::live::{LiveCall, input_for, verb_error};
 use crate::reattachable::Reattachable;
@@ -723,6 +725,10 @@ async fn drive(request: Request, context: &Context, permit: Permit) {
         hangup: None,
         trunk_slots: Vec::new(),
     };
+    // Told from here to the record, for every placed call whether or not its far end ever answers: the call is
+    // the request and this is where it starts, and the actor that takes over once the far end answers (a flow
+    // or a bot) does not tell the start or the end of a call it was handed.
+    run.tell(CallEventKind::CallStarted);
     let asked = match &request.requested_by {
         Requester::Token(grant) => format!(
             "placed because the API token \u{201c}{}\u{201d} asked for a call to {}",
@@ -819,6 +825,21 @@ impl Run<'_> {
 
     fn tenant(&self) -> &TenantId {
         &self.request.tenant
+    }
+
+    /// Tell the stream `kind` of this call, under the id its request gave it and the Call-ID it has now: the
+    /// channel's until a leg reaches the far end.
+    fn tell(&self, kind: CallEventKind) {
+        let services = &self.context.services;
+        Emitter::new(
+            Arc::clone(&services.call_events),
+            Arc::clone(&services.clock),
+            self.request.tenant.clone(),
+            self.sip_call_id.clone(),
+            Some(self.request.call_id.clone()),
+            self.request.external_ref.clone(),
+        )
+        .emit(kind);
     }
 
     fn next_channel(&mut self) -> String {
@@ -1826,6 +1847,10 @@ impl Run<'_> {
         // can be seen and ended from the console; the guard takes it off the list on every way out.
         let mut shown = self.shown_live(extension, &number);
         let (live, mut asks) = self.context.services.live_calls.register(shown.clone());
+        // The extension's phone is ringing from the moment the placement was accepted.
+        self.tell(CallEventKind::CallRinging {
+            extension: extension.to_owned(),
+        });
         let mut ended_from_the_console: Option<String> = None;
         loop {
             let heard = tokio::select! {
@@ -1872,6 +1897,8 @@ impl Run<'_> {
                         if end.outcome == LegOutcome::Answered {
                             if outside {
                                 number_answered = true;
+                                // The far end of the number, which is no extension of ours.
+                                self.tell(CallEventKind::CallAnswered { extension: None });
                                 self.answered_at.get_or_insert(self.now());
                                 let carrying = routing
                                     .legs
@@ -1891,11 +1918,19 @@ impl Run<'_> {
                                 live.publish(shown.clone());
                             } else if !extension_answered {
                                 extension_answered = true;
+                                self.tell(CallEventKind::CallAnswered {
+                                    extension: Some(extension.to_owned()),
+                                });
                             }
                         }
                     }
                 }
                 Heard::Input(CallInput::RingAnswered) if !dialling => {
+                    if !extension_answered {
+                        self.tell(CallEventKind::CallAnswered {
+                            extension: Some(extension.to_owned()),
+                        });
+                    }
                     extension_answered = true;
                 }
                 Heard::Input(
@@ -2243,6 +2278,7 @@ impl Run<'_> {
             // The audio the call's own flow recorded is stored against the row that now exists, the way a
             // call that rang in has it stored from the same step.
             Ok(call_id) => {
+                self.tell(CallEventKind::CallEnded);
                 if let Some(recording) = recording {
                     crate::actor::import_the_recording(
                         &call_id,
@@ -2254,6 +2290,7 @@ impl Run<'_> {
                 }
             }
             Err(error) => {
+                self.tell(CallEventKind::CallEnded);
                 tracing::error!(call_id = self.request.call_id, %error, "a call placed through the API could not be recorded");
                 if recording.is_some_and(|recording| !recording.written.is_empty()) {
                     tracing::error!(

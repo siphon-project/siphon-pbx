@@ -1219,6 +1219,13 @@ async fn serve(
                 config.originate_calls_per_minute,
                 siphon_pbx_core::originate::RATE_WINDOW,
             );
+            // The live call and queue events: every call's actor tells them to this sink without waiting, and one
+            // writer on this node appends them to the log every node's stream reads from.
+            let (call_events, call_events_writer) =
+                siphon_pbx_control::call_events::LiveCallEvents::new(
+                    siphon_pbx_control::call_events::CAPACITY,
+                );
+            tokio::spawn(call_events_writer.run(database.clone()));
             let slot = Arc::new(siphon_pbx_control::originate::ControlSlot::default());
             // Where a call's actor finds the originator, which is built from these services and so set below.
             let originate_slot = Arc::new(siphon_pbx_control::originate::OriginateSlot::default());
@@ -1383,6 +1390,7 @@ async fn serve(
                 trunk_slots: Arc::new(siphon_pbx_control::trunk_slots::DatabaseTrunkSlots::new(
                     database.clone(),
                 )),
+                call_events: Arc::new(call_events),
             };
             let originator = siphon_pbx_control::originate::Originator::new(
                 services.clone(),
