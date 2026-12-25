@@ -24,6 +24,7 @@ use crate::resolve::{
     RegisteredAorFuture, ResolveFuture, SipDomainFuture, TrunkRoute, TrunkRouteFuture,
     VoiceBotFuture,
 };
+use siphon_pbx_core::call_events::CallEventKind;
 use siphon_pbx_core::voice_sessions::VoiceReport;
 
 const TENANT: &str = "11111111-1111-4111-8111-111111111111";
@@ -1249,6 +1250,7 @@ impl siphon_pbx_core::originate::Originate for RecordingOriginator {
 }
 
 struct Harness {
+    events: Arc<crate::call_events::RecordedEvents>,
     originator: Arc<RecordingOriginator>,
     placer: Arc<FakePlacer>,
     history: Arc<FakeHistory>,
@@ -1294,7 +1296,10 @@ fn harness_with_slots(
     };
     context.services.trunk_slots =
         Arc::clone(&trunk_slots) as Arc<dyn crate::trunk_slots::TrunkSlots>;
+    let events = Arc::new(crate::call_events::RecordedEvents::default());
+    context.services.call_events = Arc::clone(&events) as Arc<dyn crate::call_events::CallEvents>;
     Harness {
+        events,
         originator,
         placer,
         history,
@@ -3981,7 +3986,11 @@ async fn a_call_placed_with_a_flow_announces_records_and_then_hands_the_answered
         }],
     );
     harness.placer.plays_finish.store(true, Ordering::Relaxed);
-    let (record, _) = harness.run(to_the_flow()).await;
+    let request = to_the_flow();
+    let (record, _) = harness.run(request.clone()).await;
+    // The flow's actor runs the call after the far end answers, and it tells neither the start nor the end of a
+    // call it was handed: the one that placed it did, once each.
+    told_once_around(&harness, &request);
 
     // Placed anchored and plain, with no bot dialled on the answer: the flow decides what the answer leads to.
     let placement = harness.placer.placements().pop().expect("placed");
@@ -4753,4 +4762,120 @@ async fn a_call_placed_to_an_extension_registered_only_from_a_browser_places_not
         remote.target,
         Target::Uri("sip:201@office.test:5061;x-siphon-node=node-b".to_owned())
     );
+}
+
+/// What a placed call told the stream, in order, with every event's identity checked against the request: the id
+/// the request gave the call, the organisation, and the label the caller gave it.
+fn told_by(harness: &Harness, request: &Request) -> Vec<CallEventKind> {
+    let told = harness.events.all();
+    for pending in &told {
+        assert_eq!(pending.tenant, request.tenant);
+        assert_eq!(
+            pending.event.call_id.as_deref(),
+            Some(request.call_id.as_str())
+        );
+        assert_eq!(pending.event.external_ref, request.external_ref);
+    }
+    told.into_iter().map(|pending| pending.event.kind).collect()
+}
+
+#[tokio::test]
+async fn a_call_placed_to_an_extension_tells_the_ring_each_answer_and_the_end_under_its_own_id() {
+    let harness = harness(
+        FakeResolver::new(Some(outbound(&[FIRST_TRUNK]))),
+        vec![Script::Placed {
+            first: vec![
+                branch("phone-1", "sip:201@192.0.2.20:5061", None),
+                branch(
+                    "phone-1",
+                    "sip:201@192.0.2.20:5061",
+                    Some(LegOutcome::Answered),
+                ),
+                answered(),
+            ],
+            on_hangup: vec![ended("bye", None)],
+            on_dial_out: vec![
+                branch("carrier-1", "sip:+15550100@first.carrier.test:5060", None),
+                branch(
+                    "carrier-1",
+                    "sip:+15550100@first.carrier.test:5060",
+                    Some(LegOutcome::Answered),
+                ),
+                Heard::Ended {
+                    reason: "bye".to_owned(),
+                    code: None,
+                    initiator: Some(crate::actor::HangupParty::Callee),
+                },
+            ],
+            report: None,
+        }],
+    );
+    let mut request = from_extension();
+    request.external_ref = Some("crm-7".to_owned());
+    let (_, origination) = harness.run(request.clone()).await;
+    assert_eq!(
+        told_by(&harness, &request),
+        vec![
+            CallEventKind::CallStarted,
+            CallEventKind::CallRinging {
+                extension: "201".to_owned()
+            },
+            CallEventKind::CallAnswered {
+                extension: Some("201".to_owned())
+            },
+            CallEventKind::CallAnswered { extension: None },
+            CallEventKind::CallEnded,
+        ]
+    );
+    // The id on the events is the one the call's record was written under.
+    assert_eq!(origination.id, request.call_id);
+}
+
+#[tokio::test]
+async fn a_call_placed_to_an_extension_that_does_not_answer_tells_no_answer() {
+    let harness = harness(
+        FakeResolver::new(Some(outbound(&[FIRST_TRUNK]))),
+        vec![placed(vec![
+            branch("phone-1", "sip:201@192.0.2.20:5061", None),
+            ended(RING_TIMEOUT, Some(487)),
+        ])],
+    );
+    let request = from_extension();
+    harness.run(request.clone()).await;
+    // The control beside the answered call above: the same ring, and the answers are what is missing.
+    assert_eq!(
+        told_by(&harness, &request),
+        vec![
+            CallEventKind::CallStarted,
+            CallEventKind::CallRinging {
+                extension: "201".to_owned()
+            },
+            CallEventKind::CallEnded,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_call_placed_to_a_bot_is_told_from_its_request_to_its_record_by_the_one_that_placed_it() {
+    let harness = harness(
+        FakeResolver::new(Some(outbound(&[FIRST_TRUNK]))),
+        vec![placed(vec![answered(), ended("bye", None)])],
+    );
+    let request = to_the_bot();
+    harness.run(request.clone()).await;
+    told_once_around(&harness, &request);
+}
+
+/// The call began with `call.started` and ended with `call.ended`, and each was told once.
+fn told_once_around(harness: &Harness, request: &Request) {
+    let told = told_by(harness, request);
+    assert_eq!(told.first(), Some(&CallEventKind::CallStarted), "{told:?}");
+    assert_eq!(told.last(), Some(&CallEventKind::CallEnded), "{told:?}");
+    for kind in [CallEventKind::CallStarted, CallEventKind::CallEnded] {
+        assert_eq!(
+            told.iter().filter(|told| **told == kind).count(),
+            1,
+            "{told:?}"
+        );
+    }
 }

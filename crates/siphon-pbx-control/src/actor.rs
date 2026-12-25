@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use siphon_pbx_core::TenantId;
 use siphon_pbx_core::call_context::{self, BotContext, CallFacts};
+use siphon_pbx_core::call_events::{Agent, CallEventKind, QueueRef};
 use siphon_pbx_core::calls::{CallDetails, CallDirection, CallRecord, EndedBy, LegKind};
 use siphon_pbx_core::live_call_registry::{EndReply, LiveCall, LiveCallRegistry, LiveRequest};
 use siphon_pbx_core::trunks::{DiversionHeaders, Identification};
@@ -31,6 +32,7 @@ use crate::clock::Clock;
 use siphon_pbx_flow::model::{CallerId, Flow};
 
 use crate::announcements::AnnouncementSource;
+use crate::call_events::{CallEvents, Emitter};
 use crate::control::{
     BotLeg, CallControl, CallerOrigin, NodeLeg, OutboundLeg, PresentedCaller, RecordingKind,
     RingTarget, SourcePlacement, TeamsLeg, TeeShape, VerbError, WhenAnswered,
@@ -483,6 +485,9 @@ pub struct Services {
     /// The trunks' call limits, whose slots a call over a limited trunk holds, in Postgres so they hold
     /// across nodes. See [`crate::trunk_slots`].
     pub trunk_slots: Arc<dyn crate::trunk_slots::TrunkSlots>,
+    /// Where each call's live events go: what a program following the organisation's calls reads. Shared across
+    /// every call's actor; telling one never waits. See [`crate::call_events`].
+    pub call_events: Arc<dyn CallEvents>,
 }
 
 impl Services {
@@ -1430,6 +1435,9 @@ pub(crate) async fn run_flow(
     // A call this PBX placed that runs a flow of the organisation: no bot holds it, and its far end has already
     // answered, so the flow starts on an answered call whose audio the engine anchors.
     let answered_on_arrival = adopted_end.is_some() && adopted_bot.is_none();
+    // A call this PBX placed has its events told by whatever placed it, from its request to its record, because
+    // that is the whole of the call and this loop is only the part after the far end answered.
+    let adopted_call = adopted_end.is_some();
     let Flight {
         handover,
         number,
@@ -1560,6 +1568,14 @@ pub(crate) async fn run_flow(
     } else {
         CallExecutor::start(flow, info, services.clock.now(), directory.as_ref())
     };
+    let events = Emitter::new(
+        Arc::clone(&services.call_events),
+        Arc::clone(&services.clock),
+        tenant.clone(),
+        sip_call_id,
+        call_id.clone(),
+        external_ref.clone(),
+    );
     let mut calling = Calling {
         control,
         sip_call_id,
@@ -1593,6 +1609,7 @@ pub(crate) async fn run_flow(
         dialling: None,
         recording: None,
         recording_stopped_by_the_bot: None,
+        events,
         media: MediaIntents::default(),
         translation: None,
         voice: None,
@@ -1628,6 +1645,9 @@ pub(crate) async fn run_flow(
     let (live, mut end_requests) = services
         .live_calls
         .register(live_facts.snapshot(&calling, &executor));
+    if !adopted_call {
+        calling.events.emit(CallEventKind::CallStarted);
+    }
     calling
         .carry_out(
             &mut executor,
@@ -2144,7 +2164,7 @@ pub(crate) async fn run_flow(
     // also starts the agent's wrap-up, and a call that left by the failover route — so this is the
     // ending rather than a safety net. Its answer about the rest of a command batch means nothing here:
     // there is no batch left to carry out.
-    let _ = calling.leave_the_queue(services).await;
+    let _ = calling.leave_the_queue(services, &executor).await;
 
     // And out of the registry of ringing calls, which the ring's own outcome normally does. This is the
     // backstop for the ending that arrives without one: a caller who hung up while the phones rang. An
@@ -2153,8 +2173,12 @@ pub(crate) async fn run_flow(
     calling.ring_is_over().await;
 
     let ended_at = services.clock.now();
+    let events = calling.events.clone();
     let Some(outcome) = executor.outcome().cloned() else {
         tracing::error!(sip_call_id, %number, "the flow finished without an outcome; the call is not recorded");
+        if !adopted_call {
+            events.emit_with_row(CallEventKind::CallEnded, None);
+        }
         return CallSummary {
             ending: Ending::Flow(FlowEnding::FlowError),
             final_code: calling.final_code,
@@ -2297,11 +2321,14 @@ pub(crate) async fn run_flow(
     };
     match services.history.record(&record).await {
         Ok(call_id) => {
+            // Told before the audio is imported, which can take a while and is no part of the call ending.
+            events.emit_with_row(CallEventKind::CallEnded, Some(&call_id));
             if let Some(recorded) = recorded {
                 import_the_recording(&call_id, &record.tenant, recorded, services).await;
             }
         }
         Err(error) => {
+            events.emit_with_row(CallEventKind::CallEnded, None);
             tracing::error!(sip_call_id = %record.sip_call_id, %error, "cannot record the finished call");
             if recorded.is_some_and(|recorded| !recorded.written.is_empty()) {
                 // There is no row to attach the audio to, so the files stay on the volume rather than
@@ -2415,6 +2442,8 @@ struct Calling<'a> {
     recording: Option<ActiveRecording>,
     /// When the call's recording was stopped at a bot's request, so the call's path says so.
     recording_stopped_by_the_bot: Option<jiff::Timestamp>,
+    /// Tells this call's events to the stream: what the live-calls subscribers read. See [`crate::call_events`].
+    events: Emitter,
     /// What this call has asked the media engine to attach to its audio, and what has to be asked for
     /// again when the engine's session for the call is replaced. See [`crate::media_intent`].
     media: MediaIntents,
@@ -2741,6 +2770,11 @@ struct Queued {
     /// address-of-record from it, and a queue whose organisation has none can ring nobody at all — which
     /// is a flow error at the queue block rather than a caller waiting out the maximum in silence.
     sip_domain: String,
+    /// The queue, as the stream names it: its id and the name it had when the caller joined.
+    queue: QueueRef,
+    /// Whether the stream has been told the caller left the line (`queue.left`), so that the caller's way out
+    /// is told once however many places notice it.
+    left_told: bool,
 }
 
 /// One ring a queue asked this call to place.
@@ -3110,6 +3144,22 @@ impl Calling<'_> {
         }
     }
 
+    /// Tell the stream which of the organisation's phones the dial just placed is ringing, once each.
+    ///
+    /// Called where the dial was accepted, not where its targets were chosen: a dial refused up front rang
+    /// nothing, and a program popping up a caller on a phone that never rang would be wrong.
+    fn tell_the_ring(&self) {
+        let mut told: Vec<&str> = Vec::new();
+        for (_, extension) in &self.dialled_at {
+            if !told.contains(&extension.as_str()) {
+                told.push(extension.as_str());
+                self.events.emit(CallEventKind::CallRinging {
+                    extension: extension.as_str().to_owned(),
+                });
+            }
+        }
+    }
+
     /// Note the instant the caller was answered, the first time the call is seen to have been.
     ///
     /// Read from the one place every pass of the call's loop starts from rather than set where each verb
@@ -3387,6 +3437,9 @@ impl Calling<'_> {
         let pickup = self.pickup.take()?;
         self.anchored = false;
         self.bridged = true;
+        self.events.emit(CallEventKind::CallAnswered {
+            extension: Some(pickup.by.as_str().to_owned()),
+        });
         tracing::info!(
             sip_call_id = self.sip_call_id,
             by = pickup.by.as_str(),
@@ -4653,7 +4706,19 @@ impl Calling<'_> {
                         generation,
                         ring_ms,
                     });
+                    // The offer first and then the phones it rings: each is the reason for the next.
+                    let mut offered: Vec<&str> = Vec::new();
+                    for (_, extension) in &self.dialled_at {
+                        if !offered.contains(&extension.as_str()) {
+                            offered.push(extension.as_str());
+                            self.events.emit(CallEventKind::QueueOffered {
+                                queue: queued.queue.clone(),
+                                agent: Agent::Extension(extension.as_str().to_owned()),
+                            });
+                        }
+                    }
                 }
+                self.tell_the_ring();
             }
             // Refused up front — no registered contact, or the caller has gone. Either way nobody is
             // ringing, so the queue is told the offer failed and moves on to the next agents. Never a
@@ -4780,6 +4845,10 @@ impl Calling<'_> {
         queued.offer = Some(QueueOffer {
             generation,
             ring_ms: 0,
+        });
+        self.events.emit(CallEventKind::QueueOffered {
+            queue: queued.queue.clone(),
+            agent: Agent::VoiceBot(bot.as_str().to_owned()),
         });
         tracing::info!(
             sip_call_id = self.sip_call_id,
@@ -4923,6 +4992,7 @@ impl Calling<'_> {
         reason: siphon_pbx_flow::queue::FailoverReason,
     ) -> Event {
         self.stop_the_hold_music().await;
+        self.tell_the_caller_left_the_queue(crate::call_events::left_by_failover(reason));
         Event::QueueFailover { reason }
     }
 
@@ -4950,12 +5020,44 @@ impl Calling<'_> {
             );
         }
         queued.connected_to = Some(by.clone());
+        // The agent first and then the call: the queue's caller is answered because an agent took them.
+        let queue = queued.queue.clone();
+        let (agent, extension) = match by {
+            siphon_pbx_flow::queue::QueueAgent::Extension(extension) => (
+                Agent::Extension(extension.as_str().to_owned()),
+                Some(extension.as_str().to_owned()),
+            ),
+            siphon_pbx_flow::queue::QueueAgent::Bot(bot) => {
+                (Agent::VoiceBot(bot.as_str().to_owned()), None)
+            }
+        };
+        self.events
+            .emit(CallEventKind::QueueAnswered { queue, agent });
+        self.events.emit(CallEventKind::CallAnswered { extension });
+        let Some(queued) = &mut self.queued else {
+            return;
+        };
         if let Some(offer) = queued.offer.take() {
             queued
                 .waiting
                 .offer_answered(offer.generation, by.clone())
                 .await;
         }
+    }
+
+    /// Tell the stream the caller left the queue's line without an agent, once: whichever of the places that
+    /// can tell it gets there first, the others find it told.
+    fn tell_the_caller_left_the_queue(&mut self, reason: siphon_pbx_core::call_events::LeftReason) {
+        let Some(queued) = self.queued.as_mut() else {
+            return;
+        };
+        if std::mem::replace(&mut queued.left_told, true) {
+            return;
+        }
+        self.events.emit(CallEventKind::QueueLeft {
+            queue: queued.queue.clone(),
+            reason,
+        });
     }
 
     /// Take the caller out of the queue they are waiting in.
@@ -4965,7 +5067,7 @@ impl Calling<'_> {
     /// then the commands of whatever the caller is going to instead — a voicemail greeting, a prompt — in
     /// one batch, and `carry_out` runs them in order. Stopping the ring first is what keeps an agent who
     /// picks up a moment later from being bridged onto a caller who is already recording a message.
-    async fn leave_the_queue(&mut self, services: &Services) -> Step {
+    async fn leave_the_queue(&mut self, services: &Services, executor: &CallExecutor) -> Step {
         if self.queued.is_none() {
             return Step::Next;
         }
@@ -5021,6 +5123,16 @@ impl Calling<'_> {
             self.dialling = None;
         }
         self.stop_the_hold_music().await;
+        // How the executor recorded the wait ending says why; an agent taking the caller is no leaving.
+        if self
+            .queued
+            .as_ref()
+            .is_some_and(|queued| queued.connected_to.is_none())
+            && let Some(reason) = crate::call_events::how_the_wait_ended(executor.trace())
+                .and_then(crate::call_events::left_by_exit)
+        {
+            self.tell_the_caller_left_the_queue(reason);
+        }
         let Some(queued) = self.queued.take() else {
             return step;
         };
@@ -5350,6 +5462,20 @@ impl Calling<'_> {
         // A dial out or a divert through trunks: the answering trunk keeps its slot, the others give theirs back.
         self.settle_the_dial_out_slots(true);
         match self.dialling {
+            // A queue's offer is told by [`Self::queue_offer_answered`], which names the queue and the agent
+            // and then the answer, in that order.
+            Some(Dialling::QueueOffer) => {}
+            // The far end of a call that left the organisation: no extension answered it.
+            Some(Dialling::OutThroughTrunk) => self
+                .events
+                .emit(CallEventKind::CallAnswered { extension: None }),
+            Some(Dialling::Divert | Dialling::Ring) | None => {
+                self.events.emit(CallEventKind::CallAnswered {
+                    extension: self.answering_extension(),
+                });
+            }
+        }
+        match self.dialling {
             Some(Dialling::Divert) => Event::DivertAnswered,
             Some(Dialling::OutThroughTrunk) => Event::DialOutAnswered,
             // A queue's offer: the phone that answered is the agent the caller is now talking to, which
@@ -5370,6 +5496,26 @@ impl Calling<'_> {
                 by: self.phone_that_answered(),
             },
         }
+    }
+
+    /// The extension whose phone took the dial, for the stream: only what the answered leg itself says, and the
+    /// first one dialled for a ring that reported no branch. **Not** a guess from an earlier ring: a call
+    /// diverted to a number that answers has no extension, and naming the last one that rang would be wrong.
+    fn answering_extension(&self) -> Option<String> {
+        self.legs
+            .answered_aor()
+            .and_then(|aor| self.extension_dialled_at(aor))
+            .or_else(|| {
+                self.legs
+                    .answered_target()
+                    .and_then(|target| self.extension_dialled_at(target))
+            })
+            .or_else(|| {
+                (self.dialling != Some(Dialling::Divert))
+                    .then(|| self.dialled_at.first().map(|(_, extension)| extension))
+                    .flatten()
+            })
+            .map(|extension| extension.as_str().to_owned())
     }
 
     /// The extension whose phone took the dial, as the control plane named the branch that answered —
@@ -6019,7 +6165,10 @@ impl Calling<'_> {
                     )
                     .await
                 {
-                    Ok(()) => Step::Next,
+                    Ok(()) => {
+                        self.tell_the_ring();
+                        Step::Next
+                    }
                     // A dial refused up front — no registered contact for the extension, or any other
                     // refusal — means it could not be reached: take the ring's unavailable port. (A
                     // caller already gone is treated the same; the flow's next step then finds it gone
@@ -6374,7 +6523,10 @@ impl Calling<'_> {
                         )
                         .await
                     {
-                        Ok(()) => Step::Next,
+                        Ok(()) => {
+                            self.tell_the_ring();
+                            Step::Next
+                        }
                         Err(error) => {
                             // Nothing rang, so nothing is left for a pickup to claim.
                             self.ring_is_over().await;
@@ -6929,6 +7081,16 @@ impl Calling<'_> {
                             call = waiting.call().0,
                             "the caller is waiting in a queue"
                         );
+                        let queue_ref = QueueRef {
+                            id: queue.as_str().to_owned(),
+                            name: directory.queue(&queue).map_or_else(
+                                || queue.as_str().to_owned(),
+                                |queue| queue.name.clone(),
+                            ),
+                        };
+                        self.events.emit(CallEventKind::QueueEntered {
+                            queue: queue_ref.clone(),
+                        });
                         self.queued = Some(Queued {
                             waiting,
                             hold_music: None,
@@ -6937,6 +7099,8 @@ impl Calling<'_> {
                             held_failover: None,
                             connected_to: None,
                             sip_domain: domain,
+                            queue: queue_ref,
+                            left_told: false,
                         });
                         Step::Next
                     }
@@ -6970,7 +7134,7 @@ impl Calling<'_> {
                     }
                 }
             }
-            Action::LeaveQueue => self.leave_the_queue(services).await,
+            Action::LeaveQueue => self.leave_the_queue(services, executor).await,
             Action::StartTimer { timer, after_ms } => {
                 self.timers.start(timer, after_ms);
                 Step::Next
@@ -9134,6 +9298,9 @@ impl Calling<'_> {
         if consult.extension.is_some() {
             self.transferred_to = consult.extension.clone();
         }
+        self.events.emit(CallEventKind::CallAnswered {
+            extension: consult.extension.clone(),
+        });
         tracing::info!(
             sip_call_id = self.sip_call_id,
             consult_sip_call_id = consult.sip_call_id,
@@ -11299,6 +11466,8 @@ fn asserted_number(ims: Option<&ImsSession>) -> Option<String> {
 pub(crate) mod tests {
     use super::*;
 
+    mod call_events;
+
     /// The services an actor needs, with every one this PBX's placed calls do not touch answered by a fake
     /// that does nothing. For the tests of the code that places a call and then hands it to an actor
     /// ([`crate::originate`]).
@@ -11375,6 +11544,7 @@ pub(crate) mod tests {
             )),
             pools: Arc::new(crate::fake_pools::FakePools::default()),
             trunk_slots: Arc::new(crate::trunk_slots::fake::FakeTrunkSlots::default()),
+            call_events: Arc::new(crate::call_events::RecordedEvents::default()),
         }
     }
     use crate::control::OutboundLeg;
@@ -19832,6 +20002,8 @@ pub(crate) mod tests {
 
     struct Finished {
         summary: CallSummary,
+        /// The live events the call told, in the order it told them.
+        call_events: Vec<siphon_pbx_core::call_events::PendingEvent>,
         /// The endpoints a call looked up, by id.
         remote_reached: Vec<String>,
         /// Every request an announcement endpoint was sent, as the JSON body it would receive.
@@ -20274,6 +20446,7 @@ pub(crate) mod tests {
             |pools, (bot, count)| pools.with_active(bot, *count),
         ));
         let trunk_slots = Arc::new(trunk_slots_for(&plan));
+        let call_events = Arc::new(crate::call_events::RecordedEvents::default());
         let services = Services {
             recordings: Arc::new(FakeRecordings {
                 fail: plan.save_fails,
@@ -20305,6 +20478,7 @@ pub(crate) mod tests {
             live_calls: Arc::clone(&live_calls),
             pools: Arc::clone(&pools) as Arc<dyn siphon_pbx_core::bot_pools::BotPools>,
             trunk_slots: Arc::clone(&trunk_slots) as Arc<dyn crate::trunk_slots::TrunkSlots>,
+            call_events: Arc::clone(&call_events) as Arc<dyn CallEvents>,
         };
         let console = plan.console_end_by.map(|by| {
             let registry = Arc::clone(&live_calls);
@@ -20371,6 +20545,7 @@ pub(crate) mod tests {
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone(),
             audited_originates,
+            call_events: call_events.all(),
             summary,
             remote_reached: announcements.reached(),
             remote_requests: announcements.requests(),

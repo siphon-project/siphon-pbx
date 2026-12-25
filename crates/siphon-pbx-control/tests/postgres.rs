@@ -9270,3 +9270,65 @@ async fn a_registered_phone_inside_metas_networks_is_still_the_organisations_pho
     );
     test.finish().await.expect("cleanup");
 }
+
+/// The writer task appends what the sink was given, in the order it was given, and one batch is one
+/// transaction: events told in a burst arrive contiguous and in order, tenant by tenant.
+#[tokio::test]
+async fn the_writer_task_appends_told_events_in_order_and_stops_when_the_sink_is_gone() {
+    use siphon_pbx_control::call_events::{CallEvents, LiveCallEvents};
+    use siphon_pbx_core::call_events::{self, CallEvent, CallEventKind, PendingEvent};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let (sink, writer) = LiveCallEvents::new(64);
+    let writing = tokio::spawn(writer.run(database.clone()));
+    let kinds = [
+        CallEventKind::CallStarted,
+        CallEventKind::CallRinging {
+            extension: "201".to_owned(),
+        },
+        CallEventKind::CallAnswered {
+            extension: Some("201".to_owned()),
+        },
+        CallEventKind::CallEnded,
+    ];
+    for (index, kind) in kinds.iter().enumerate() {
+        sink.record(PendingEvent {
+            tenant: tenant.clone(),
+            event: CallEvent {
+                at: jiff::Timestamp::now(),
+                call_id: Some("11111111-1111-4111-8111-111111111111".to_owned()),
+                sip_call_id: format!("call-{index}@example.invalid"),
+                external_ref: None,
+                kind: kind.clone(),
+            },
+        });
+    }
+    // Every sink gone ends the writer once it has appended what it was given.
+    drop(sink);
+    tokio::time::timeout(std::time::Duration::from_secs(10), writing)
+        .await
+        .expect("the writer ends when the sink is gone")
+        .expect("the writer did not panic");
+    let connection = database.get().await.expect("connection");
+    let page = call_events::read_after(&*connection, &tenant, None, 100)
+        .await
+        .expect("read");
+    let stored: Vec<_> = page
+        .events
+        .iter()
+        .map(|stored| (stored.event.sip_call_id.clone(), stored.event.kind.clone()))
+        .collect();
+    let expected: Vec<_> = kinds
+        .iter()
+        .enumerate()
+        .map(|(index, kind)| (format!("call-{index}@example.invalid"), kind.clone()))
+        .collect();
+    assert_eq!(stored, expected, "in the order they were told");
+    assert!(
+        page.events
+            .windows(2)
+            .all(|pair| pair[0].cursor != pair[1].cursor)
+    );
+    test.finish().await.expect("cleanup");
+}
