@@ -2,7 +2,8 @@
 //!
 //! Counts and durations only; no caller and no agent is named. The line comes from every node that runs the queue
 //! ([`crate::cluster_queues`]), and who is free from the same directory a call's own queue is run against, so a
-//! phone on do-not-disturb or an agent who is not logged in does not count as available here either.
+//! phone on do-not-disturb, an agent on a break or one who is not logged in does not count as available here
+//! either.
 
 use axum::Json;
 use axum::extract::{FromRequestParts, Path, State};
@@ -53,8 +54,8 @@ impl FromRequestParts<AppState> for ReadingQueues {
 /// How many agents a queue has and how many of them could take a call now.
 ///
 /// `total` counts every member the queue is configured with, a dynamic agent who is not logged in included.
-/// `available` is who is free right now: not on do-not-disturb, not on a call, logged in where the queue asks
-/// for it. It does not yet leave out an agent in wrap-up or in the rest after an unanswered offer.
+/// `available` is who is free right now: not on do-not-disturb, not on a break, not on a call, logged in where the
+/// queue asks for it. It does not yet leave out an agent in wrap-up or in the rest after an unanswered offer.
 #[derive(Debug, Serialize)]
 struct Agents {
     total: usize,

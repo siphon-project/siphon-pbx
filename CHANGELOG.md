@@ -52,6 +52,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 - **siphon-sip 1.28.0.** Adds optional OAuth2 client credentials for its HTTP gateway and registrant sources;
   siphon-pbx does not configure them, so nothing changes in behaviour.
 
+### Fixed
+
+- **A voice bot reading its destinations no longer counts an extension on do-not-disturb as available.** It read
+  each extension by its registration alone, so a phone on do-not-disturb showed as `available`, and counted in a ring
+  group and among a queue's free agents, while no flow or queue would ring it. The destinations are now read from the
+  directory a call runs against, so an Extension status block, a queue and the bot give one answer.
+- **An agent on a break no longer counts as available in `GET /api/v1/queues/status`.**
+
 ## [1.0.19] - 2026-12-22
 
 ### Added

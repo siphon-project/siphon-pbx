@@ -146,6 +146,17 @@ pub async fn load_with_cluster_busy(
 ) -> Result<StaticDirectory> {
     // Before the one connection is taken, because it needs one of its own.
     let live = live_extension_states(database, tenant, busy).await?;
+    load_with_live_states(database, tenant, now, &live).await
+}
+
+/// [`load`], with each extension's state taken from `live`: for a reader that has already asked the cluster
+/// ([`live_extension_states`]) and needs to know which nodes did not answer, which the directory does not carry.
+pub async fn load_with_live_states(
+    database: &Database,
+    tenant: &TenantId,
+    now: jiff::Timestamp,
+    live: &LiveExtensionStates,
+) -> Result<StaticDirectory> {
     let connection = database.get().await?;
     let tenant_param = tenant.as_str();
     let mut directory = StaticDirectory::new();

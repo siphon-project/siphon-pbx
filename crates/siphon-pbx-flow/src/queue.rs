@@ -330,8 +330,8 @@ pub fn admits(id: &QueueId, settings: &QueueSettings, directory: &dyn Directory)
 }
 
 /// Whether `member` could be offered a caller now, as far as the directory can tell: a phone that is logged in
-/// (if dynamic), can take a call and is not on do-not-disturb, or a voice bot the organisation has that holds
-/// fewer calls than its maximum.
+/// (if dynamic), is not on a break from this queue, can take a call and is not on do-not-disturb, or a voice bot
+/// the organisation has that holds fewer calls than its maximum.
 ///
 /// For a reader outside the running queue, as [`admits`] is. An agent wrapping up, resting after an unanswered
 /// offer or on a call their phone's state does not show is the running queue's to know, so a reader that has the
@@ -340,6 +340,7 @@ pub fn member_available(id: &QueueId, member: &QueueMember, directory: &dyn Dire
     match &member.agent {
         QueueAgent::Extension(extension) => {
             (!member.dynamic || directory.queue_member_logged_in(id, extension))
+                && !directory.queue_member_paused(id, extension)
                 && agent_state(directory, extension) == ExtensionState::Available
         }
         QueueAgent::Bot(bot) => {
@@ -1229,6 +1230,28 @@ mod tests {
             &bot,
             &has_bot.with_bot_active_calls("assistant", 2)
         ));
+    }
+
+    #[test]
+    fn a_member_on_a_break_is_not_available_in_that_queue_whether_they_log_in_or_not() {
+        let sales = QueueId::from("sales");
+        let desk = QueueMember::extension(ExtensionId::from("201"), 1);
+        let dynamic = QueueMember {
+            dynamic: true,
+            ..desk.clone()
+        };
+        let registered = StaticDirectory::new()
+            .with_extension("201", true)
+            .with_queue_login("sales", "201");
+        // The control: free and logged in, both count.
+        assert!(member_available(&sales, &desk, &registered));
+        assert!(member_available(&sales, &dynamic, &registered));
+        let on_a_break = registered.clone().with_queue_pause("sales", "201");
+        assert!(!member_available(&sales, &desk, &on_a_break));
+        assert!(!member_available(&sales, &dynamic, &on_a_break));
+        // A break from another queue leaves this one alone.
+        let elsewhere = registered.with_queue_pause("support", "201");
+        assert!(member_available(&sales, &desk, &elsewhere));
     }
 
     fn at(text: &str) -> Timestamp {
