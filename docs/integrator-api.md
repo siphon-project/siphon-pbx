@@ -1561,6 +1561,46 @@ the `sip_call_id` of its [call detail record](call-detail-records.md).
 - An operator token has no such scope: no operator token reads an organisation's calls.
 - It is a snapshot to poll, not a feed: a call that rings for less than your interval may never be in one.
 
+## Call events
+
+`GET /api/v1/calls/events` at the organisation's own hostname is a stream of what happens to its calls and queues, as
+it happens, for a program with an organisation API token that carries `calls:events`. It answers
+`text/event-stream` and stays open. Use it to pop up the caller when an agent's phone rings; use
+[`GET /calls/live`](#live-calls) for what is up now.
+
+```
+id: MTIz
+event: call.ringing
+data: {"id":"MTIz","type":"call.ringing","at":"2026-12-25T10:00:03.120Z","call_id":"c0ffee","sip_call_id":"a84b4c76e66710@192.0.2.10","external_ref":null,"extension":"201"}
+```
+
+- **Event types.** `call.started`, `call.ringing` (`extension`), `call.answered` (`extension`, absent when the answer
+  was not one of the organisation's phones: a carrier answering a call that went out, or a voice bot taking a queued
+  caller), `call.ended`, `queue.entered`, `queue.offered` (`agent`), `queue.answered` (`agent`) and `queue.left`
+  (`reason`). Every queue event carries `queue` (`id` and `name`). `agent` is `{"extension": "201"}` or
+  `{"voice_bot": "Reception"}`. `reason` is `abandoned` (the caller hung up while waiting), `timeout` (the queue's
+  longest wait ran out), `failover` (no agent to offer the caller to, or all of them tried) or `breakout` (the caller
+  left for another destination).
+- **Every event** also has `id` (the cursor, the same as the SSE `id:`), `type` (the SSE `event:`), `at`, `call_id`
+  (the id the call's [detail record](call-detail-records.md) is written under, `null` for a moment that has none yet),
+  `sip_call_id` and `external_ref` (the reference a program gave when it placed the call, else `null`). One call's
+  events share `call_id`, which is the CDR's.
+- **Order and delivery.** Events are in the same order whichever node you are connected to, and a client that falls
+  behind is brought up to date from the log, so none is skipped. A reconnect with the last `id` you handled
+  repeats nothing and misses nothing, for as long as the event is kept.
+- **Resuming.** Send the last `id` as `Last-Event-ID` (a browser's `EventSource` does this by itself) or as
+  `?after=`; the header wins when both are sent. Without either, the stream starts at the newest event there is now.
+  An id that is not one the stream gave out is `400 invalid_cursor`.
+- **Retention.** Events are kept 24 hours. An id older than that answers `410 cursor_expired`: events were lost, so
+  read `GET /calls/live` for what is up and follow the stream from now.
+- **A comment line (`: keep-alive`) is sent every 15 seconds**, so a proxy does not close an idle stream.
+- **Streams per organisation.** An organisation may have 10 streams open on a node; the 11th is `429 too_many_streams`
+  with `Retry-After`.
+- **`503 database`** when the node cannot read the event log within five seconds of the request; try again.
+- **Token only.** The route takes no console session, and a request from a browser (an `Origin` header) is refused,
+  as for the other token routes. The scope names callers, so no other scope implies it, and an operator token has
+  no such scope.
+
 ## Placed calls
 
 An operator token holding `calls:originate` asks the PBX to call a number for an organisation and hand the call

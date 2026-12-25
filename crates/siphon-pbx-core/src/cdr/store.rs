@@ -48,7 +48,7 @@ pub enum Scope<'a> {
 
 /// Where a read carries on from: the `seq` of the last record the previous read returned. Opaque to a client,
 /// which passes back what it was given.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Cursor {
     seq: i64,
 }

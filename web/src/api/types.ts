@@ -1535,7 +1535,8 @@ export type ApiTokenScope =
   | "transfers:write"
   | "queues:read"
   | "calls:live"
-  | "queues:agents";
+  | "queues:agents"
+  | "calls:events";
 
 /** An API token as the list shows it: never the token itself. */
 export interface ApiToken {

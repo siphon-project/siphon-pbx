@@ -188,6 +188,9 @@ impl App {
             // No page may frame the interface unless a test names one (`framed_by`).
             frame_ancestors: Arc::from(Vec::new()),
             trusted_proxy: None,
+            // The node's own defaults: a 200 ms poll and ten streams an organisation. The tests that need others
+            // build the server with `streaming_events_with`.
+            call_event_streams: Arc::default(),
         };
         Self {
             router: router(state.clone()),
@@ -195,6 +198,55 @@ impl App {
             host: host.to_owned(),
             cookie: None,
         }
+    }
+
+    /// The same browser, at a server whose call event streams poll every `poll_interval`, buffer
+    /// `buffered_events` events each and let an organisation open `streams_per_organisation`.
+    fn streaming_events_with(
+        &self,
+        poll_interval: std::time::Duration,
+        buffered_events: usize,
+        streams_per_organisation: usize,
+    ) -> Self {
+        let state = AppState {
+            call_event_streams: Arc::new(siphon_pbx_api::CallEventStreams::new(
+                poll_interval,
+                buffered_events,
+                streams_per_organisation,
+            )),
+            ..self.state.clone()
+        };
+        Self {
+            router: router(state.clone()),
+            state,
+            host: self.host.clone(),
+            cookie: self.cookie.clone(),
+        }
+    }
+
+    /// `GET /calls/events` as a program sends it: the token, and `Last-Event-ID` when it has one. The response
+    /// is handed back whole and unread, since its body is the stream.
+    async fn open_events(
+        &self,
+        token: Option<&str>,
+        last_event_id: Option<&str>,
+        query: &str,
+    ) -> axum::http::Response<Body> {
+        let mut builder = Request::builder()
+            .method("GET")
+            .uri(format!("/api/v1/calls/events{query}"))
+            .header(header::HOST, &self.host);
+        if let Some(token) = token {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        if let Some(id) = last_event_id {
+            builder = builder.header("last-event-id", id);
+        }
+        self.router
+            .clone()
+            .oneshot(connected(builder.body(Body::empty()).unwrap()))
+            .await
+            .expect("response")
     }
 
     /// The same browser, at a server that takes WhatsApp Business Calling calls from Meta's networks.
@@ -17327,7 +17379,7 @@ async fn a_member_is_refused_every_route_that_is_not_opted_in_while_an_administr
         refused += 1;
     }
     assert!(refused > 90, "only {refused} routes were swept");
-    assert_eq!(token_only, 4, "every route of a program's was swept");
+    assert_eq!(token_only, 5, "every route of a program's was swept");
 
     // The routes a member is let into, and their own account's, never answer admin_only.
     for (method, path) in &routes {
@@ -46522,7 +46574,7 @@ async fn every_operation_of_the_document_is_a_route_the_router_serves_with_that_
         );
         organisation_walked += 1;
     }
-    assert_eq!(organisation_walked, 17);
+    assert_eq!(organisation_walked, 18);
     // The positive control: a method the router does not serve on a documented path is not a route.
     let absent = operator
         .as_a_program("PATCH", "/api/v1/operator/organisations", &token, None)
@@ -57612,5 +57664,539 @@ async fn an_agent_on_a_break_is_not_available_in_the_queue_status() {
         after.body["queues"][0]["agents"],
         json!({ "total": 2, "available": 1 })
     );
+    test.finish().await.expect("cleanup");
+}
+
+// ── the call events stream (#669) ───────────────────────────────────────────────────────────────────────
+
+/// One event of a stream, as the wire gives it.
+#[derive(Debug)]
+struct Frame {
+    id: String,
+    event: String,
+    data: Value,
+}
+
+/// A response's server-sent events, read frame by frame with a deadline, so a stream that sends nothing fails a
+/// test rather than hanging it.
+struct EventStream {
+    body: axum::body::BodyDataStream,
+    text: String,
+}
+
+impl EventStream {
+    /// The stream of a `200` response, which is `text/event-stream`.
+    fn of(response: axum::http::Response<Body>) -> Self {
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/event-stream"
+        );
+        Self {
+            body: response.into_body().into_data_stream(),
+            text: String::new(),
+        }
+    }
+
+    /// The next event, skipping keep-alive comments.
+    async fn next(&mut self) -> Frame {
+        use futures_util::StreamExt;
+        loop {
+            while let Some(end) = self.text.find("\n\n") {
+                let block: String = self.text.drain(..end + 2).collect();
+                let (mut id, mut event, mut data) = (None, None, None);
+                for line in block.lines() {
+                    if let Some(value) = line.strip_prefix("id: ") {
+                        id = Some(value.to_owned());
+                    } else if let Some(value) = line.strip_prefix("event: ") {
+                        event = Some(value.to_owned());
+                    } else if let Some(value) = line.strip_prefix("data: ") {
+                        data = Some(serde_json::from_str(value).expect("JSON data"));
+                    }
+                }
+                if let (Some(id), Some(event), Some(data)) = (id, event, data) {
+                    return Frame { id, event, data };
+                }
+            }
+            let chunk = tokio::time::timeout(std::time::Duration::from_secs(10), self.body.next())
+                .await
+                .expect("an event within ten seconds")
+                .expect("the stream stays open")
+                .expect("a chunk");
+            self.text
+                .push_str(std::str::from_utf8(&chunk).expect("UTF-8"));
+        }
+    }
+
+    /// The next `count` events.
+    async fn take(&mut self, count: usize) -> Vec<Frame> {
+        let mut frames = Vec::new();
+        for _ in 0..count {
+            frames.push(self.next().await);
+        }
+        frames
+    }
+
+    /// Whether nothing more arrives within `wait`.
+    async fn quiet_for(&mut self, wait: std::time::Duration) -> bool {
+        tokio::time::timeout(wait, self.next()).await.is_err()
+    }
+}
+
+fn a_logged_event(
+    tenant: &siphon_pbx_core::TenantId,
+    sip_call_id: &str,
+    kind: siphon_pbx_core::call_events::CallEventKind,
+) -> siphon_pbx_core::call_events::PendingEvent {
+    siphon_pbx_core::call_events::PendingEvent {
+        tenant: tenant.clone(),
+        event: siphon_pbx_core::call_events::CallEvent {
+            at: jiff::Timestamp::now(),
+            call_id: Some("call-9".to_owned()),
+            sip_call_id: sip_call_id.to_owned(),
+            external_ref: None,
+            kind,
+        },
+    }
+}
+
+async fn log_events(
+    test: &TestDatabase,
+    events: &[siphon_pbx_core::call_events::PendingEvent],
+) -> Vec<i64> {
+    siphon_pbx_core::call_events::append_batch(&test.database, events)
+        .await
+        .expect("append")
+}
+
+/// The cursor of each event of `tenant`, as a client is given it.
+async fn logged_cursors(test: &TestDatabase, tenant: &siphon_pbx_core::TenantId) -> Vec<String> {
+    let connection = test.database.get().await.expect("connection");
+    siphon_pbx_core::call_events::read_after(&*connection, tenant, None, 1000)
+        .await
+        .expect("read")
+        .events
+        .iter()
+        .map(|stored| stored.cursor.encode())
+        .collect()
+}
+
+/// An office with a token that follows its events, and the id of the office.
+async fn following_office(test: &TestDatabase) -> (App, App, String, siphon_pbx_core::TenantId) {
+    let (mut operator, mut office) = onboard(test).await;
+    let token = token_with(&mut office, "Desktop", json!(["calls:events"])).await;
+    let tenant =
+        siphon_pbx_core::TenantId::new(organisation_id(&mut operator, "office.test").await);
+    (operator, office, token, tenant)
+}
+
+#[tokio::test]
+async fn a_stream_sends_what_is_logged_after_it_opened_in_order_and_not_what_came_before() {
+    use siphon_pbx_core::call_events::{Agent, CallEventKind, QueueRef};
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, office, token, tenant) = following_office(&test).await;
+    log_events(
+        &test,
+        &[a_logged_event(
+            &tenant,
+            "before@example.invalid",
+            CallEventKind::CallStarted,
+        )],
+    )
+    .await;
+    let office = office.streaming_events_with(std::time::Duration::from_millis(20), 64, 10);
+    let mut stream = EventStream::of(office.open_events(Some(&token), None, "").await);
+    let queue = QueueRef {
+        id: "7c9e6679-7425-40de-944b-e07fc1f90ae7".to_owned(),
+        name: "Support".to_owned(),
+    };
+    let sequences = log_events(
+        &test,
+        &[
+            a_logged_event(&tenant, "live@example.invalid", CallEventKind::CallStarted),
+            a_logged_event(
+                &tenant,
+                "live@example.invalid",
+                CallEventKind::QueueEntered {
+                    queue: queue.clone(),
+                },
+            ),
+            a_logged_event(
+                &tenant,
+                "live@example.invalid",
+                CallEventKind::QueueOffered {
+                    queue,
+                    agent: Agent::Extension("201".to_owned()),
+                },
+            ),
+        ],
+    )
+    .await;
+    let frames = stream.take(3).await;
+    let kinds: Vec<&str> = frames.iter().map(|frame| frame.event.as_str()).collect();
+    assert_eq!(kinds, ["call.started", "queue.entered", "queue.offered"]);
+    // The event before the stream opened is not among them, and each carries its own cursor as its id.
+    let cursors = logged_cursors(&test, &tenant).await;
+    assert_eq!(cursors.len(), 4, "{sequences:?}");
+    let ids: Vec<&str> = frames.iter().map(|frame| frame.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        cursors[1..].iter().map(String::as_str).collect::<Vec<_>>()
+    );
+    let offered = &frames[2].data;
+    assert_eq!(offered["type"], "queue.offered");
+    assert_eq!(offered["id"], frames[2].id);
+    assert_eq!(offered["sip_call_id"], "live@example.invalid");
+    assert_eq!(offered["call_id"], "call-9");
+    assert_eq!(offered["external_ref"], Value::Null);
+    assert_eq!(offered["queue"]["name"], "Support");
+    assert_eq!(offered["agent"], json!({ "extension": "201" }));
+    assert!(
+        offered["at"].as_str().is_some_and(|at| at.ends_with('Z')),
+        "{offered}"
+    );
+    assert!(
+        stream
+            .quiet_for(std::time::Duration::from_millis(200))
+            .await
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_stream_resumed_after_an_event_sends_only_the_later_ones_and_then_what_follows() {
+    use siphon_pbx_core::call_events::CallEventKind;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, office, token, tenant) = following_office(&test).await;
+    let office = office.streaming_events_with(std::time::Duration::from_millis(20), 64, 10);
+    log_events(
+        &test,
+        &[
+            a_logged_event(&tenant, "a@example.invalid", CallEventKind::CallStarted),
+            a_logged_event(
+                &tenant,
+                "a@example.invalid",
+                CallEventKind::CallRinging {
+                    extension: "201".to_owned(),
+                },
+            ),
+            a_logged_event(
+                &tenant,
+                "a@example.invalid",
+                CallEventKind::CallAnswered {
+                    extension: Some("201".to_owned()),
+                },
+            ),
+            a_logged_event(&tenant, "a@example.invalid", CallEventKind::CallEnded),
+        ],
+    )
+    .await;
+    let cursors = logged_cursors(&test, &tenant).await;
+    // `Last-Event-ID`, as a browser's EventSource sends it.
+    let mut by_header = EventStream::of(
+        office
+            .open_events(Some(&token), Some(&cursors[1]), "")
+            .await,
+    );
+    let later = by_header.take(2).await;
+    assert_eq!(
+        later
+            .iter()
+            .map(|frame| frame.event.as_str())
+            .collect::<Vec<_>>(),
+        ["call.answered", "call.ended"]
+    );
+    log_events(
+        &test,
+        &[a_logged_event(
+            &tenant,
+            "b@example.invalid",
+            CallEventKind::CallStarted,
+        )],
+    )
+    .await;
+    let next = by_header.next().await;
+    assert_eq!(
+        (next.event.as_str(), next.data["sip_call_id"].as_str()),
+        ("call.started", Some("b@example.invalid"))
+    );
+    assert!(
+        by_header
+            .quiet_for(std::time::Duration::from_millis(200))
+            .await
+    );
+    // `?after=` is the same, and the header wins over it when both are sent.
+    let mut by_query = EventStream::of(
+        office
+            .open_events(Some(&token), None, &format!("?after={}", cursors[2]))
+            .await,
+    );
+    assert_eq!(by_query.next().await.event, "call.ended");
+    let mut both = EventStream::of(
+        office
+            .open_events(
+                Some(&token),
+                Some(&cursors[2]),
+                &format!("?after={}", cursors[0]),
+            )
+            .await,
+    );
+    assert_eq!(both.next().await.event, "call.ended");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_cursor_older_than_the_log_is_gone_and_one_inside_it_resumes() {
+    use siphon_pbx_core::call_events::CallEventKind;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, office, token, tenant) = following_office(&test).await;
+    log_events(
+        &test,
+        &(0..3)
+            .map(|index| {
+                a_logged_event(
+                    &tenant,
+                    &format!("{index}@example.invalid"),
+                    CallEventKind::CallStarted,
+                )
+            })
+            .collect::<Vec<_>>(),
+    )
+    .await;
+    let cursors = logged_cursors(&test, &tenant).await;
+    // The first two are swept, as the leader does once they are old enough.
+    let swept = test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "DELETE FROM call_events WHERE sip_call_id IN ('0@example.invalid', '1@example.invalid')",
+            &[],
+        )
+        .await
+        .expect("sweep");
+    assert_eq!(swept, 2);
+    let gone = office
+        .open_events(Some(&token), Some(&cursors[0]), "")
+        .await;
+    assert_eq!(gone.status(), StatusCode::GONE);
+    let body = to_bytes(gone.into_body(), 1 << 20).await.expect("body");
+    let body: Value = serde_json::from_slice(&body).expect("JSON");
+    assert_eq!(body["error"]["code"], "cursor_expired");
+    // The positive control: the cursor of the event just before the oldest kept loses nothing, so it resumes.
+    let mut resumed = EventStream::of(
+        office
+            .open_events(Some(&token), Some(&cursors[1]), "")
+            .await,
+    );
+    assert_eq!(
+        resumed.next().await.data["sip_call_id"],
+        "2@example.invalid"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_cursor_the_stream_never_gave_out_is_refused_and_a_real_one_is_not() {
+    use siphon_pbx_core::call_events::CallEventKind;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, office, token, tenant) = following_office(&test).await;
+    log_events(
+        &test,
+        &[a_logged_event(
+            &tenant,
+            "a@example.invalid",
+            CallEventKind::CallStarted,
+        )],
+    )
+    .await;
+    let cursors = logged_cursors(&test, &tenant).await;
+    for (header_value, query) in [
+        (Some("not-a-cursor!"), ""),
+        (None, "?after=%2A%2A"),
+        // Valid base64url, but not the decimal text of a sequence number.
+        (Some("YWJj"), ""),
+    ] {
+        let refused = office.open_events(Some(&token), header_value, query).await;
+        assert_eq!(
+            refused.status(),
+            StatusCode::BAD_REQUEST,
+            "{header_value:?} {query}"
+        );
+        let body = to_bytes(refused.into_body(), 1 << 20).await.expect("body");
+        let body: Value = serde_json::from_slice(&body).expect("JSON");
+        assert_eq!(body["error"]["code"], "invalid_cursor");
+    }
+    let accepted = office
+        .open_events(Some(&token), Some(&cursors[0]), "")
+        .await;
+    assert_eq!(accepted.status(), StatusCode::OK);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn only_a_token_with_the_events_scope_follows_the_stream() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let without = token_with(&mut office, "Wallboard", json!(["queues:read"])).await;
+    let with = token_with(&mut office, "Desktop", json!(["calls:events"])).await;
+    let refused = office.open_events(Some(&without), None, "").await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let body = to_bytes(refused.into_body(), 1 << 20).await.expect("body");
+    let body: Value = serde_json::from_slice(&body).expect("JSON");
+    assert_eq!(body["error"]["code"], "insufficient_scope");
+    // The positive control: the same request with the scope is let in.
+    let _stream = EventStream::of(office.open_events(Some(&with), None, "").await);
+    // No token is no stream, and a console session is not a token.
+    assert_eq!(
+        office.open_events(None, None, "").await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let session = office.get("/api/v1/calls/events").await;
+    assert_eq!(session.status, StatusCode::UNAUTHORIZED, "{}", session.body);
+    // Another organisation's hostname does not know the token.
+    let (other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    assert_eq!(
+        other.open_events(Some(&with), None, "").await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_stream_never_carries_another_organisations_events() {
+    use siphon_pbx_core::call_events::CallEventKind;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, office, token, tenant) = following_office(&test).await;
+    let (mut other, other_id) =
+        onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let other_tenant = siphon_pbx_core::TenantId::new(other_id);
+    let other_token = token_with(&mut other, "Desktop", json!(["calls:events"])).await;
+    let office = office.streaming_events_with(std::time::Duration::from_millis(20), 64, 10);
+    let mut mine = EventStream::of(office.open_events(Some(&token), None, "").await);
+    let other_office = office.at("other.test");
+    let mut theirs = EventStream::of(other_office.open_events(Some(&other_token), None, "").await);
+    log_events(
+        &test,
+        &[
+            a_logged_event(
+                &other_tenant,
+                "theirs@example.invalid",
+                CallEventKind::CallStarted,
+            ),
+            a_logged_event(&tenant, "mine@example.invalid", CallEventKind::CallStarted),
+            a_logged_event(
+                &other_tenant,
+                "theirs2@example.invalid",
+                CallEventKind::CallEnded,
+            ),
+        ],
+    )
+    .await;
+    // The positive control: each organisation's stream carries its own events.
+    assert_eq!(
+        mine.next().await.data["sip_call_id"],
+        "mine@example.invalid"
+    );
+    let own: Vec<Frame> = theirs.take(2).await;
+    assert_eq!(
+        own.iter()
+            .map(|frame| frame.data["sip_call_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["theirs@example.invalid", "theirs2@example.invalid"]
+    );
+    assert!(mine.quiet_for(std::time::Duration::from_millis(300)).await);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_stream_that_falls_behind_the_channel_still_receives_every_event_once_in_order() {
+    use siphon_pbx_core::call_events::CallEventKind;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, office, token, tenant) = following_office(&test).await;
+    // A channel of two, and a stream nobody reads while thirty events go past it.
+    let office = office.streaming_events_with(std::time::Duration::from_millis(20), 2, 10);
+    let mut stream = EventStream::of(office.open_events(Some(&token), None, "").await);
+    let events: Vec<_> = (0..30)
+        .map(|index| {
+            a_logged_event(
+                &tenant,
+                &format!("call-{index:02}@example.invalid"),
+                CallEventKind::CallStarted,
+            )
+        })
+        .collect();
+    log_events(&test, &events).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    log_events(
+        &test,
+        &[a_logged_event(
+            &tenant,
+            "call-30@example.invalid",
+            CallEventKind::CallEnded,
+        )],
+    )
+    .await;
+    let frames = stream.take(31).await;
+    let seen: Vec<&str> = frames
+        .iter()
+        .map(|frame| frame.data["sip_call_id"].as_str().unwrap())
+        .collect();
+    let expected: Vec<String> = (0..=30)
+        .map(|index| format!("call-{index:02}@example.invalid"))
+        .collect();
+    assert_eq!(
+        seen,
+        expected.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+    assert!(
+        stream
+            .quiet_for(std::time::Duration::from_millis(200))
+            .await,
+        "an event came twice"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_organisation_may_open_ten_streams_and_the_eleventh_is_told_to_wait() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, office, token, _tenant) = following_office(&test).await;
+    let office = office.streaming_events_with(std::time::Duration::from_millis(20), 64, 10);
+    let streams = office.state.call_event_streams.clone();
+    assert!(!streams.polling(), "nothing polls before a stream is open");
+    let mut open = Vec::new();
+    for _ in 0..10 {
+        open.push(EventStream::of(
+            office.open_events(Some(&token), None, "").await,
+        ));
+    }
+    assert_eq!(streams.open_streams(), 10);
+    assert!(streams.polling());
+    let refused = office.open_events(Some(&token), None, "").await;
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(refused.headers().contains_key(header::RETRY_AFTER));
+    let body = to_bytes(refused.into_body(), 1 << 20).await.expect("body");
+    let body: Value = serde_json::from_slice(&body).expect("JSON");
+    assert_eq!(body["error"]["code"], "too_many_streams");
+    // The cap is the organisation's: another organisation opens its own.
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let other_token = token_with(&mut other, "Desktop", json!(["calls:events"])).await;
+    let other_office = office.at("other.test");
+    let _theirs = EventStream::of(other_office.open_events(Some(&other_token), None, "").await);
+    // The positive control: closing one makes room for exactly one more.
+    drop(open.pop());
+    let _again = EventStream::of(office.open_events(Some(&token), None, "").await);
+    assert_eq!(
+        office.open_events(Some(&token), None, "").await.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // Everything closed: no stream is counted and the poller has stopped.
+    drop(open);
+    drop(_again);
+    drop(_theirs);
+    assert_eq!(streams.open_streams(), 0);
+    assert!(!streams.polling());
     test.finish().await.expect("cleanup");
 }
