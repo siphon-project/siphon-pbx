@@ -83,7 +83,7 @@ pub(crate) async fn leads(database: &Database, registration: &Registration) -> R
 /// Delete batches of `statement` until one comes back short, each in its own leader transaction.
 /// `statement` answers the rows and bytes it removed. `None` when the lease was lost before the first batch;
 /// whatever was removed before it was lost is answered.
-async fn in_batches(
+pub(crate) async fn in_batches(
     database: &Database,
     registration: &Registration,
     statement: &str,
@@ -704,6 +704,18 @@ pub async fn run(
             }),
             None => return Ok(Some(swept)),
         }
+    }
+    // The live event log has one fixed window, for every organisation: it is a notification a program reads
+    // within seconds, not a record, so no retention rule or hold applies and it has no kind to report.
+    if let Some(rows) = crate::call_events::sweep_older_than(
+        database,
+        registration,
+        now - jiff::SignedDuration::from_secs(crate::call_events::RETAINED.as_secs() as i64),
+    )
+    .await?
+        && rows > 0
+    {
+        tracing::info!(rows, "deleted call events past their day");
     }
     let trace_days =
         match retention::resolve(&policy, fallbacks, &BTreeMap::new(), false)[&Kind::SipTraces] {

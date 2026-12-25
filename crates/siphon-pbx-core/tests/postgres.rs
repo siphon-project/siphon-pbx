@@ -1957,7 +1957,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
             125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141,
             142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158,
-            159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169,
+            159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170,
         ]
     );
     drop(connection);
@@ -4027,7 +4027,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123,
                 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
                 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
-                156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169,
+                156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170,
             ]
         );
     }
@@ -44797,7 +44797,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
             105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
             122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138,
             139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
-            156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169,
+            156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170,
         ]
     );
     drop(connection);
@@ -45201,7 +45201,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
             106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
             123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
             140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
-            157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169
+            157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170
         ]
     );
     assert_eq!(report.schema_version, latest_version());
@@ -45250,6 +45250,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
     expected.insert("pool_member_taken".to_owned(), 0);
     expected.insert("pool_member_places".to_owned(), 0);
     expected.insert("trunk_call_slots".to_owned(), 0);
+    expected.insert("call_events".to_owned(), 0);
     assert_eq!(row_counts(&*connection, "siphon_pbx").await, expected);
     let partitions: i64 = connection
         .query_one(
@@ -56740,6 +56741,361 @@ async fn saving_a_queue_forgets_the_logins_of_a_member_who_left_or_stopped_loggi
     assert!(
         logins.iter().all(|login| login.dynamic && !login.logged_in),
         "{logins:?}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+// ---- call events (#669) ----
+
+fn a_call_event(
+    tenant: &TenantId,
+    sip_call_id: &str,
+    at: jiff::Timestamp,
+    kind: siphon_pbx_core::call_events::CallEventKind,
+) -> siphon_pbx_core::call_events::PendingEvent {
+    siphon_pbx_core::call_events::PendingEvent {
+        tenant: tenant.clone(),
+        event: siphon_pbx_core::call_events::CallEvent {
+            at,
+            call_id: None,
+            sip_call_id: sip_call_id.to_owned(),
+            external_ref: Some("ref-1".to_owned()),
+            kind,
+        },
+    }
+}
+
+async fn a_second_organisation(database: &siphon_pbx_core::db::Database) -> TenantId {
+    TenantId::new(
+        database
+            .get()
+            .await
+            .expect("connection")
+            .query_one(
+                "INSERT INTO tenants (name, time_zone) VALUES ('Other Office', 'UTC') RETURNING id::text",
+                &[],
+            )
+            .await
+            .expect("organisation")
+            .get::<_, String>(0),
+    )
+}
+
+#[tokio::test]
+async fn call_events_read_back_as_written_after_a_cursor_and_with_the_page_boundary() {
+    use siphon_pbx_core::call_events::{self, Agent, CallEventKind, QueueRef};
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let queue = QueueRef {
+        id: "7c9e6679-7425-40de-944b-e07fc1f90ae7".to_owned(),
+        name: "Support".to_owned(),
+    };
+    let now = jiff::Timestamp::now();
+    let kinds = [
+        CallEventKind::CallStarted,
+        CallEventKind::QueueEntered {
+            queue: queue.clone(),
+        },
+        CallEventKind::QueueOffered {
+            queue: queue.clone(),
+            agent: Agent::Extension("201".to_owned()),
+        },
+        CallEventKind::CallEnded,
+    ];
+    let pending: Vec<_> = kinds
+        .iter()
+        .map(|kind| a_call_event(&tenant, "call-1@example.invalid", now, kind.clone()))
+        .collect();
+    let sequences = call_events::append_batch(database, &pending)
+        .await
+        .expect("append");
+    assert_eq!(sequences.len(), 4);
+    assert!(sequences.windows(2).all(|pair| pair[0] < pair[1]));
+
+    let connection = database.get().await.expect("connection");
+    let first = call_events::read_after(&*connection, &tenant, None, 3)
+        .await
+        .expect("read");
+    assert_eq!(first.events.len(), 3);
+    assert!(first.more, "a fourth is behind the limit");
+    assert_eq!(first.events[1].event.kind, kinds[1]);
+    assert_eq!(first.events[0].event.sip_call_id, "call-1@example.invalid");
+    assert_eq!(first.events[0].event.external_ref.as_deref(), Some("ref-1"));
+    // Carry on from the third's cursor, as a client does after the cursor was round-tripped as text.
+    let cursor =
+        siphon_pbx_core::cdr::Cursor::decode(&first.events[2].cursor.encode()).expect("cursor");
+    let rest = call_events::read_after(&*connection, &tenant, Some(&cursor), 3)
+        .await
+        .expect("read");
+    assert_eq!(rest.events.len(), 1);
+    assert!(!rest.more);
+    assert_eq!(rest.events[0].event.kind, CallEventKind::CallEnded);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn call_events_keep_sequence_order_across_concurrent_appends() {
+    use siphon_pbx_core::call_events::{self, CallEventKind};
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let now = jiff::Timestamp::now();
+    let mut tasks = Vec::new();
+    for writer in 0..8 {
+        let database = database.clone();
+        let tenant = tenant.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut written = Vec::new();
+            for step in 0..10 {
+                let sip_call_id = format!("writer-{writer}-{step}@example.invalid");
+                let batch = [
+                    a_call_event(&tenant, &sip_call_id, now, CallEventKind::CallStarted),
+                    a_call_event(&tenant, &sip_call_id, now, CallEventKind::CallEnded),
+                ];
+                let sequences = call_events::append_batch(&database, &batch)
+                    .await
+                    .expect("append");
+                written.push((sip_call_id, sequences));
+            }
+            written
+        }));
+    }
+    let mut every_batch = Vec::new();
+    for task in tasks {
+        every_batch.extend(task.await.expect("writer"));
+    }
+    assert_eq!(every_batch.len(), 80);
+    // One batch is contiguous: nothing from another writer sits between its two events.
+    for (sip_call_id, sequences) in &every_batch {
+        assert_eq!(sequences[1], sequences[0] + 1, "{sip_call_id}");
+    }
+    // Reading in seq order sees every event exactly once and in the order the sequence numbers say.
+    let connection = database.get().await.expect("connection");
+    let mut cursor = None;
+    let mut seen = Vec::new();
+    loop {
+        let page = call_events::read_after(&*connection, &tenant, cursor.as_ref(), 50)
+            .await
+            .expect("read");
+        cursor = page.events.last().map(|stored| stored.cursor);
+        seen.extend(page.events);
+        if !page.more {
+            break;
+        }
+    }
+    assert_eq!(seen.len(), 160);
+    let cursors: Vec<_> = seen.iter().map(|stored| stored.cursor.encode()).collect();
+    let mut distinct = cursors.clone();
+    distinct.dedup();
+    assert_eq!(distinct.len(), 160);
+    // The commit order: the transaction that took a lower seq committed first, so a reader never finds a
+    // lower seq appearing after a higher one. Within the read the pairs stay together.
+    for pair in seen.chunks(2) {
+        assert_eq!(pair[0].event.sip_call_id, pair[1].event.sip_call_id);
+        assert_eq!(pair[0].event.kind, CallEventKind::CallStarted);
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn one_organisation_never_reads_the_events_of_another() {
+    use siphon_pbx_core::call_events::{self, CallEventKind};
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let other = a_second_organisation(database).await;
+    let now = jiff::Timestamp::now();
+    call_events::append_batch(
+        database,
+        &[
+            a_call_event(
+                &tenant,
+                "mine@example.invalid",
+                now,
+                CallEventKind::CallStarted,
+            ),
+            a_call_event(
+                &other,
+                "theirs@example.invalid",
+                now,
+                CallEventKind::CallStarted,
+            ),
+        ],
+    )
+    .await
+    .expect("append");
+    let connection = database.get().await.expect("connection");
+    let mine = call_events::read_after(&*connection, &tenant, None, 10)
+        .await
+        .expect("read");
+    let theirs = call_events::read_after(&*connection, &other, None, 10)
+        .await
+        .expect("read");
+    // The positive control: each does read its own, so the refusal is not an empty log.
+    assert_eq!(mine.events.len(), 1);
+    assert_eq!(mine.events[0].event.sip_call_id, "mine@example.invalid");
+    assert_eq!(theirs.events.len(), 1);
+    assert_eq!(theirs.events[0].event.sip_call_id, "theirs@example.invalid");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_call_event_sweep_drains_what_is_old_and_keeps_what_is_fresh() {
+    use siphon_pbx_core::call_events::{self, CallEventKind};
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let sweeper = leading(database).await;
+    let now = jiff::Timestamp::now();
+    let old = now - jiff::SignedDuration::from_hours(30);
+    let mut pending: Vec<_> = (0..12)
+        .map(|index| {
+            a_call_event(
+                &tenant,
+                &format!("old-{index}@example.invalid"),
+                old,
+                CallEventKind::CallStarted,
+            )
+        })
+        .collect();
+    pending.push(a_call_event(
+        &tenant,
+        "fresh@example.invalid",
+        now,
+        CallEventKind::CallStarted,
+    ));
+    call_events::append_batch(database, &pending)
+        .await
+        .expect("append");
+    let cutoff = now - jiff::SignedDuration::from_secs(call_events::RETAINED.as_secs() as i64);
+    let removed = call_events::sweep_older_than(database, &sweeper, cutoff)
+        .await
+        .expect("sweep");
+    assert_eq!(removed, Some(12));
+    let connection = database.get().await.expect("connection");
+    let left = call_events::read_after(&*connection, &tenant, None, 100)
+        .await
+        .expect("read");
+    assert_eq!(left.events.len(), 1);
+    assert_eq!(left.events[0].event.sip_call_id, "fresh@example.invalid");
+    // A second sweep finds nothing more, and a process that does not lead deletes nothing at all.
+    assert_eq!(
+        call_events::sweep_older_than(database, &sweeper, cutoff)
+            .await
+            .expect("sweep"),
+        Some(0)
+    );
+    let follower = node(database, "pbx-node-b").await;
+    call_events::append_batch(
+        database,
+        &[a_call_event(
+            &tenant,
+            "stale@example.invalid",
+            old,
+            CallEventKind::CallStarted,
+        )],
+    )
+    .await
+    .expect("append");
+    assert_eq!(
+        call_events::sweep_older_than(database, &follower, cutoff)
+            .await
+            .expect("sweep"),
+        None
+    );
+    // The store drains to its baseline once the leader sweeps: only the fresh one is left.
+    assert_eq!(
+        call_events::sweep_older_than(database, &sweeper, cutoff)
+            .await
+            .expect("sweep"),
+        Some(1)
+    );
+    let remaining: i64 = connection
+        .query_one("SELECT count(*) FROM call_events", &[])
+        .await
+        .expect("count")
+        .get(0);
+    assert_eq!(remaining, 1);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_cursor_is_expired_once_events_after_it_were_swept_and_not_before() {
+    use siphon_pbx_core::call_events::{self, CallEventKind};
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let sweeper = leading(database).await;
+    let now = jiff::Timestamp::now();
+    let old = now - jiff::SignedDuration::from_hours(30);
+    call_events::append_batch(
+        database,
+        &[
+            a_call_event(
+                &tenant,
+                "a@example.invalid",
+                old,
+                CallEventKind::CallStarted,
+            ),
+            a_call_event(
+                &tenant,
+                "b@example.invalid",
+                now,
+                CallEventKind::CallStarted,
+            ),
+            a_call_event(&tenant, "c@example.invalid", now, CallEventKind::CallEnded),
+        ],
+    )
+    .await
+    .expect("append");
+    let connection = database.get().await.expect("connection");
+    let all = call_events::read_after(&*connection, &tenant, None, 10)
+        .await
+        .expect("read");
+    let first = all.events[0].cursor;
+    let second = all.events[1].cursor;
+    // Nothing is swept yet: every cursor resumes.
+    assert!(
+        !call_events::is_expired(&*connection, &first)
+            .await
+            .expect("expired")
+    );
+    let cutoff = now - jiff::SignedDuration::from_secs(call_events::RETAINED.as_secs() as i64);
+    call_events::sweep_older_than(database, &sweeper, cutoff)
+        .await
+        .expect("sweep");
+    // The cursor at the swept event itself lost nothing after it, and the one after it still resumes.
+    assert!(
+        !call_events::is_expired(&*connection, &first)
+            .await
+            .expect("expired")
+    );
+    assert!(
+        !call_events::is_expired(&*connection, &second)
+            .await
+            .expect("expired")
+    );
+    // A cursor before the first ever event is the "from the start" case: expired once the first was swept.
+    let before_all = siphon_pbx_core::cdr::Cursor::decode("MA").expect("zero cursor");
+    assert!(
+        call_events::is_expired(&*connection, &before_all)
+            .await
+            .expect("expired")
+    );
+    // Sweep everything: a cursor at an old position has lost the events after it, the newest does not.
+    let later = now + jiff::SignedDuration::from_hours(48);
+    call_events::sweep_older_than(database, &sweeper, later)
+        .await
+        .expect("sweep");
+    assert!(
+        call_events::is_expired(&*connection, &first)
+            .await
+            .expect("expired")
+    );
+    let newest = call_events::newest_cursor(&*connection)
+        .await
+        .expect("newest")
+        .expect("something was appended");
+    assert!(
+        !call_events::is_expired(&*connection, &newest)
+            .await
+            .expect("expired")
     );
     test.finish().await.expect("cleanup");
 }

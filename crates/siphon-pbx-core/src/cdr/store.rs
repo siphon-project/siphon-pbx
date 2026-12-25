@@ -59,6 +59,12 @@ impl Cursor {
         self.seq
     }
 
+    /// The cursor that stands just after the row numbered `seq`. For another log numbered the same way, which
+    /// shares this encoding rather than a second copy of it ([`crate::call_events`]).
+    pub(crate) fn after(seq: i64) -> Self {
+        Self { seq }
+    }
+
     /// The cursor as a client is given it: base64url of the sequence number's decimal text.
     pub fn encode(&self) -> String {
         crate::base64url::encode(self.seq.to_string().as_bytes())
