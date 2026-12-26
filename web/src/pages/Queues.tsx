@@ -37,8 +37,8 @@ export function Queues() {
           <Icon name="queue" />
           <span>
             A queue holds callers in line with hold music, rings the agents you list and connects the one who answers.
-            An agent who <strong>logs in</strong> takes calls only while logged in to the queue, which a program does for
-            them through the API; until then the queue does not ring them. One thing on this page does not reach a live
+            An agent who <strong>logs in</strong> takes calls only while logged in to the queue, which they do on their
+            own page (You) or a program does for them through the API; until then the queue does not ring them. One thing on this page does not reach a live
             call yet: telling callers their <strong>place in the line</strong> records it against the call without
             reading it out — speaking a number needs number audio this release does not have. It works in the simulator.
           </span>

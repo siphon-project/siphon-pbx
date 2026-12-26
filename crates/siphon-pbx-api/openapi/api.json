@@ -9162,6 +9162,53 @@
         }
       }
     },
+    "/queues/agents": {
+      "get": {
+        "summary": "List every queue's agents",
+        "tags": [
+          "queues"
+        ],
+        "operationId": "get_queues_agents",
+        "description": "Every queue with at least one phone the caller may see, by name, each with those phones' logins and breaks, as `GET /queues/{id}/agents` gives them for one queue. A token reads every queue of the organisation. From the console, a member who is not granted the queues section gets the queues their own extensions are in, with only those extensions, which is how an agent finds the queues to log in to.",
+        "security": [
+          {
+            "apiToken": [
+              "queues:agents"
+            ]
+          }
+        ],
+        "servers": [
+          {
+            "url": "/api/v1",
+            "description": "The organisation's own hostname, for example https://office.example.com/api/v1, never the operator address."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/QueueAgents"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
     "/queues/{id}/agents": {
       "get": {
         "summary": "List who is logged in to a queue",
@@ -9169,7 +9216,7 @@
           "queues"
         ],
         "operationId": "get_queues_id_agents",
-        "description": "The queue's phones, in the order its settings list them, with whether each logs in (`dynamic`) and is logged in now. A phone that does not log in is always in the queue. `paused` says who is on a break, and `pause_reason` why. Voice bots are not listed: a bot neither logs in nor takes a break.",
+        "description": "The queue's phones, in the order its settings list them, with whether each logs in (`dynamic`) and is logged in now. A phone that does not log in is always in the queue. `paused` says who is on a break, and `pause_reason` why. Voice bots are not listed: a bot neither logs in nor takes a break. From the console, a member who is not granted the queues section sees and changes only the extensions they hold: a colleague's phone is not found. A queue none of their extensions is in is not found.",
         "security": [
           {
             "apiToken": [
@@ -9231,7 +9278,7 @@
           "queues"
         ],
         "operationId": "put_queues_id_agents_number",
-        "description": "Log an agent in to the queue or out of it (`logged_in`), or start or end their break there (`paused`). What is left out stays as it is, and setting what it already is changes nothing. An agent on a break is offered no caller; logging out ends the break. An agent who logs out or takes a break during a call keeps the call and is offered no other. An extension that is not a member of the queue is `404`; logging out a member who does not log in, or a break of one who is not logged in, is `409`.",
+        "description": "Log an agent in to the queue or out of it (`logged_in`), or start or end their break there (`paused`). What is left out stays as it is, and setting what it already is changes nothing. An agent on a break is offered no caller; logging out ends the break. An agent who logs out or takes a break during a call keeps the call and is offered no other. An extension that is not a member of the queue is `404`; logging out a member who does not log in, or a break of one who is not logged in, is `409`. From the console, a member who is not granted the queues section sees and changes only the extensions they hold: a colleague's phone is not found.",
         "security": [
           {
             "apiToken": [
@@ -15464,6 +15511,40 @@
                 "description": "Those who could take a call now.",
                 "minimum": 0
               }
+            }
+          }
+        }
+      },
+      "QueueAgents": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "queue",
+          "agents"
+        ],
+        "description": "One queue's phones the caller may see, with their logins.",
+        "properties": {
+          "queue": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "name"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "name": {
+                "type": "string"
+              }
+            }
+          },
+          "agents": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentLogin"
             }
           }
         }

@@ -2739,6 +2739,32 @@ export interface QueueSettings {
   members: QueueMember[];
 }
 
+/** One of a queue's phones and its login, as `GET /queues/agents` and `GET /queues/{id}/agents` give it. */
+export interface AgentLogin {
+  extension: string;
+  /** Whether the phone logs in at all; one that does not is always in the queue. */
+  dynamic: boolean;
+  logged_in: boolean;
+  logged_in_at: string | null;
+  /** On a break: still in the queue and offered no caller. */
+  paused: boolean;
+  paused_at: string | null;
+  pause_reason: string | null;
+}
+
+/** A queue with the phones the signed-in user may see in it: for a member, their own. */
+export interface QueueAgents {
+  queue: { id: string; name: string };
+  agents: AgentLogin[];
+}
+
+/** What to change of an agent; what is left out stays as it is. */
+export interface AgentChange {
+  logged_in?: boolean;
+  paused?: boolean;
+  reason?: string;
+}
+
 export interface QueueRecord extends QueueSettings {
   id: string;
   updated_at: string;

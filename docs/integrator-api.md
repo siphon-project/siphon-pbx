@@ -667,12 +667,22 @@ same answer:
 ## Queue agents
 
 A member of a queue whose settings say they log in (`dynamic`) is offered callers only while logged in, and any
-member can take a break. A program, such as an agent's desktop, reads and sets both per queue:
+member can take a break. A program, such as an agent's desktop, reads and sets both per queue, and an agent does it
+for their own phone from their own account:
 
 | Route | Takes |
 | --- | --- |
-| `GET /api/v1/queues/{id}/agents` and `PUT /api/v1/queues/{id}/agents/{number}` at the organisation's own hostname | an organisation API token with `queues:agents`, or a console session with the queues section |
+| `GET /api/v1/queues/agents`, `GET /api/v1/queues/{id}/agents` and `PUT /api/v1/queues/{id}/agents/{number}` at the organisation's own hostname | an organisation API token with `queues:agents`, or any console session: an administrator or a member granted the queues section reaches every agent, any other member only their own (below) |
 | `GET /operator/organisations/{organisation}/queues/{queue_id}/agents` and `PUT .../agents/{number}` | an operator token with `queues:agents`, or an operator's session |
+
+`GET /api/v1/queues/agents` answers every queue with at least one agent the caller may see, by name, each with
+those agents as `GET /api/v1/queues/{id}/agents` gives them:
+`[{"queue": {"id": "…", "name": "Support"}, "agents": [ … ]}]`.
+
+**An agent's own account.** A member of the organisation who is not granted the queues section reaches only the
+extensions they hold, in the queues those extensions are members of: `GET /api/v1/queues/agents` lists exactly
+those (it is how they find their queues), a queue none of their extensions is in is `404`, and a colleague's
+extension is `404`, the same answer as one that is not a member. Their console page (You) offers the same.
 
 `PUT` takes `logged_in`, `paused` or both, with an optional `reason` beside `paused: true`, and leaves what is not
 in the body as it is. It answers with the agent; `GET` answers a list of them:

@@ -22,6 +22,8 @@ import type {
   TransferSettings,
   TransferSettingsView,
   AddressRules,
+  AgentChange,
+  AgentLogin,
   AddressStatus,
   ArnaconConnection,
   ArnaconDeployment,
@@ -120,6 +122,7 @@ import type {
   People,
   Prompt,
   PublishOutcome,
+  QueueAgents,
   QueueRecord,
   QueueSettings,
   Range,
@@ -1235,6 +1238,11 @@ export const api = {
     create: (settings: QueueSettings) => post<QueueRecord>("/queues", settings),
     update: (id: string, settings: QueueSettings) => put<QueueRecord>(`/queues/${segment(id)}`, settings),
     remove: (id: string) => remove(`/queues/${segment(id)}`),
+    /** Every queue with a phone the signed-in user may see, each with those phones' logins: a member's own. */
+    agents: () => get<QueueAgents[]>("/queues/agents"),
+    /** Log a phone in to a queue or out of it, or start or end its break. */
+    setAgent: (id: string, extension: string, change: AgentChange) =>
+      put<AgentLogin>(`/queues/${segment(id)}/agents/${segment(extension)}`, change),
   },
 
   flows: {

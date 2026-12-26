@@ -1509,6 +1509,7 @@ pub fn router(state: AppState) -> Router {
             get(routes::queues::list).post(routes::queues::create),
         )
         .route("/queues/status", get(routes::queue_status::get))
+        .route("/queues/agents", get(routes::queue_agents::list_all))
         .route("/queues/{id}/agents", get(routes::queue_agents::list))
         .route(
             "/queues/{id}/agents/{number}",

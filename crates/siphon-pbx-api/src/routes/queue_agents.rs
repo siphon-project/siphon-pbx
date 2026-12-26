@@ -1,17 +1,21 @@
-//! `/queues/{id}/agents`: who is logged in to a queue or on a break, and changing it.
+//! `/queues/{id}/agents` and `/queues/agents`: who is logged in to a queue or on a break, and changing it.
 //!
-//! Logging in is for the members whose settings say they do (`dynamic`); a break is for any. A session in the queues section or an API token with
-//! `queues:agents` reaches the organisation's own routes, and an operator (or their token with that scope) the same
-//! at the operator address. Nothing else of a queue is reachable here.
+//! Logging in is for the members whose settings say they do (`dynamic`); a break is for any. An administrator, a
+//! member whose group grants the queues section, or an API token with `queues:agents` reaches every agent of the
+//! organisation's queues, and an operator (or their token with that scope) the same at the operator address. **Any
+//! other member reaches their own phones only**: the extensions they hold, in the queues those are members of, so an
+//! agent logs in, logs out and takes a break from their own account. The core query decides which, through the
+//! session's [`siphon_pbx_core::access::Viewer`]. Nothing else of a queue is reachable here.
 
 use axum::Json;
 use axum::extract::{FromRequestParts, Path, State};
 use axum::http::header;
 use axum::http::request::Parts;
 use serde::Deserialize;
+use siphon_pbx_core::access::Viewer;
 use siphon_pbx_core::api_tokens::{Scope, TokenGrant};
 use siphon_pbx_core::audit::{Actor, Author};
-use siphon_pbx_core::queue_agents::{self, AgentChange, AgentLogin};
+use siphon_pbx_core::queue_agents::{self, AgentChange, AgentLogin, QueueAgents};
 use siphon_pbx_core::{TenantId, tenants};
 use siphon_pbx_flow::ids::{ExtensionId, QueueId};
 
@@ -20,21 +24,22 @@ use crate::error::{ApiError, ApiResult};
 use crate::routes::operator::organisation_id;
 use crate::routes::placed_calls::token_with;
 use crate::section;
-use crate::session::{Acting, ApiJson, CurrentOperator};
+use crate::session::{Acting, ApiJson, CurrentOperator, MembersToo};
 use crate::site::TenantSite;
 
 /// Whoever may read and change who is logged in. A request presenting `Authorization` is decided by the token
-/// alone, never by a cookie beside it.
+/// alone, never by a cookie beside it. A session is any user of the organisation, reading through its viewer.
 pub enum ManagingAgents {
     Session(Acting<section::Queues>),
     Token { tenant: TenantId, grant: TokenGrant },
 }
 
 impl ManagingAgents {
-    fn organisation(&self) -> &TenantId {
+    /// Whose agents may be read and changed: the session's own viewer, or everything of the organisation for a token.
+    fn viewer(&self) -> Viewer {
         match self {
-            Self::Session(acting) => acting.organisation(),
-            Self::Token { tenant, .. } => tenant,
+            Self::Session(acting) => acting.viewer(),
+            Self::Token { tenant, .. } => Viewer::Everything(tenant.clone()),
         }
     }
 
@@ -63,9 +68,9 @@ impl FromRequestParts<AppState> for ManagingAgents {
             .await?;
             return Ok(Self::Token { tenant, grant });
         }
-        Ok(Self::Session(
-            Acting::<section::Queues>::from_request_parts(parts, state).await?,
-        ))
+        let MembersToo(acting) =
+            MembersToo::<Acting<section::Queues>>::from_request_parts(parts, state).await?;
+        Ok(Self::Session(acting))
     }
 }
 
@@ -91,6 +96,17 @@ impl From<AgentUpdate> for AgentChange {
     }
 }
 
+/// `GET /queues/agents`: every queue with a phone the caller may see, each with those phones' logins and breaks. A
+/// member sees the queues their own extensions are in, which is how they find them.
+pub async fn list_all(
+    State(state): State<AppState>,
+    managing: ManagingAgents,
+) -> ApiResult<Json<Vec<QueueAgents>>> {
+    Ok(Json(
+        queue_agents::list_all(&state.database, &managing.viewer()).await?,
+    ))
+}
+
 /// `GET /queues/{id}/agents`: the queue's phones, which are logged in and which are on a break.
 pub async fn list(
     State(state): State<AppState>,
@@ -99,7 +115,7 @@ pub async fn list(
 ) -> ApiResult<Json<Vec<AgentLogin>>> {
     let queue = QueueId::from(queue);
     Ok(Json(
-        queue_agents::list(&state.database, managing.organisation(), &queue).await?,
+        queue_agents::list(&state.database, &managing.viewer(), &queue).await?,
     ))
 }
 
@@ -114,7 +130,7 @@ pub async fn set(
         queue_agents::set(
             &state.database,
             managing.author(),
-            managing.organisation(),
+            &managing.viewer(),
             &QueueId::from(queue),
             &ExtensionId::from(number),
             update.into(),
@@ -132,7 +148,12 @@ pub async fn operator_list(
     let tenant = organisation_id(&id)?;
     tenants::get(&state.database, &tenant).await?;
     Ok(Json(
-        queue_agents::list(&state.database, &tenant, &QueueId::from(queue)).await?,
+        queue_agents::list(
+            &state.database,
+            &Viewer::Everything(tenant),
+            &QueueId::from(queue),
+        )
+        .await?,
     ))
 }
 
@@ -149,7 +170,7 @@ pub async fn operator_set(
         queue_agents::set(
             &state.database,
             Actor::Operator(&operator),
-            &tenant,
+            &Viewer::Everything(tenant),
             &QueueId::from(queue),
             &ExtensionId::from(number),
             update.into(),

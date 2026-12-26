@@ -17153,6 +17153,10 @@ fn member_route(method: &str, path: &str) -> bool {
                 || path == "/api/v1/recordings"
                 || path == "/api/v1/recordings/00000000-0000-4000-8000-000000000000"
                 || path == "/api/v1/recordings/00000000-0000-4000-8000-000000000000/audio"
+                // The queues their own extensions are in and those phones' logins, so an agent logs in from
+                // their own account; the store says which phones are theirs.
+                || path == "/api/v1/queues/agents"
+                || path == "/api/v1/queues/00000000-0000-4000-8000-000000000000/agents"
         }
         "DELETE" => {
             path == message
@@ -17174,6 +17178,8 @@ fn member_route(method: &str, path: &str) -> bool {
                 || path == "/api/v1/extensions/299/do-not-disturb"
                 || path == "/api/v1/extensions/299/withhold-caller-id"
                 || path == "/api/v1/extensions/299/reject-anonymous"
+                // An agent logging their own phone in, out or on a break, on the same terms.
+                || path == "/api/v1/queues/00000000-0000-4000-8000-000000000000/agents/299"
         }
         _ => false,
     }
@@ -46582,7 +46588,7 @@ async fn every_operation_of_the_document_is_a_route_the_router_serves_with_that_
         );
         organisation_walked += 1;
     }
-    assert_eq!(organisation_walked, 18);
+    assert_eq!(organisation_walked, 19);
     // The positive control: a method the router does not serve on a documented path is not a route.
     let absent = operator
         .as_a_program("PATCH", "/api/v1/operator/organisations", &token, None)
@@ -57383,6 +57389,194 @@ async fn a_token_logs_an_agent_in_and_out_of_a_queue_and_the_log_names_it() {
         .as_a_backend("PUT", &fixed, Some(&token), log_in(true))
         .await;
     assert_eq!(already.status, StatusCode::OK, "{}", already.body);
+    test.finish().await.expect("cleanup");
+}
+
+/// Make `email` the holder of extension `number`, as the administrator.
+async fn hold_extension(office: &mut App, number: &str, email: &str) {
+    let holder = user_id(office, email).await;
+    let held = office
+        .json(
+            "PUT",
+            &format!("/api/v1/extensions/{number}/holder"),
+            json!({ "holder": holder }),
+        )
+        .await;
+    assert_eq!(held.status, StatusCode::OK, "{}", held.body);
+}
+
+#[tokio::test]
+async fn an_agent_logs_their_own_extension_in_and_takes_a_break_from_their_own_account_and_no_one_elses()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let queue = a_queue_202_logs_in_to(&mut office).await;
+    let mut sam = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+    hold_extension(&mut office, "202", "sam@example.com").await;
+    let agents = format!("/api/v1/queues/{queue}/agents");
+    let mine = format!("{agents}/202");
+    let theirs = format!("{agents}/201");
+
+    // Sam sees the queues their extension is in (the fixture's Sales and this Support), with their own phone only.
+    let numbers = |body: &Value| -> Vec<String> {
+        body.as_array()
+            .expect("a list")
+            .iter()
+            .map(|agent| agent["extension"].as_str().expect("extension").to_owned())
+            .collect()
+    };
+    let found = sam.get("/api/v1/queues/agents").await;
+    assert_eq!(found.status, StatusCode::OK, "{}", found.body);
+    let names = |body: &Value| -> Vec<String> {
+        body.as_array()
+            .expect("a list")
+            .iter()
+            .map(|entry| entry["queue"]["name"].as_str().expect("name").to_owned())
+            .collect()
+    };
+    assert_eq!(
+        names(&found.body),
+        vec!["Sales", "Support"],
+        "{}",
+        found.body
+    );
+    assert_eq!(found.body[1]["queue"]["id"], json!(queue));
+    for entry in found.body.as_array().expect("a list") {
+        assert_eq!(numbers(&entry["agents"]), vec!["202"], "{}", found.body);
+    }
+    let one = sam.get(&agents).await;
+    assert_eq!(one.status, StatusCode::OK, "{}", one.body);
+    assert_eq!(numbers(&one.body), vec!["202"]);
+    // The administrator sees both phones of the same queue.
+    assert_eq!(numbers(&office.get(&agents).await.body), vec!["201", "202"]);
+
+    // Log in, a break with a reason, back, and out: each from Sam's own session.
+    let on = sam.json("PUT", &mine, json!({ "logged_in": true })).await;
+    assert_eq!(on.status, StatusCode::OK, "{}", on.body);
+    assert_eq!(on.body["logged_in"], true);
+    let away = sam
+        .json("PUT", &mine, json!({ "paused": true, "reason": "lunch" }))
+        .await;
+    assert_eq!(away.status, StatusCode::OK, "{}", away.body);
+    assert_eq!(
+        (
+            away.body["paused"].clone(),
+            away.body["pause_reason"].clone()
+        ),
+        (json!(true), json!("lunch"))
+    );
+    let back = sam.json("PUT", &mine, json!({ "paused": false })).await;
+    assert_eq!(back.body["paused"], false, "{}", back.body);
+    let off = sam.json("PUT", &mine, json!({ "logged_in": false })).await;
+    assert_eq!(off.status, StatusCode::OK, "{}", off.body);
+    assert_eq!(off.body["logged_in"], false);
+    let log = office.get("/api/v1/audit?limit=4").await;
+    assert_eq!(
+        log.body[0]["action"], "queue.agent_logged_out",
+        "{}",
+        log.body
+    );
+    assert_eq!(log.body[0]["actor"], "Sam Carter", "{}", log.body);
+    assert_eq!(
+        log.body[3]["action"], "queue.agent_logged_in",
+        "{}",
+        log.body
+    );
+
+    // A colleague's phone in the same queue is not found for Sam, and is left as it was ...
+    let refused = sam.json("PUT", &theirs, json!({ "paused": true })).await;
+    assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.body);
+    assert_eq!(office.get(&agents).await.body[0]["paused"], false);
+    // ... while the administrator changes the same phone with the same request.
+    let done = office.json("PUT", &theirs, json!({ "paused": true })).await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+    assert_eq!(done.body["paused"], true);
+
+    // A queue none of Sam's extensions is in is not found for Sam, and is not in their list.
+    let billing = office
+        .json(
+            "POST",
+            "/api/v1/queues",
+            json!({
+                "name": "Billing", "strategy": "linear", "max_wait_secs": 120,
+                "join_when_empty": true, "leave_when_empty": false, "agent_ring_secs": 20,
+                "agent_retry_secs": 5, "wrap_up_secs": 10,
+                "members": [{ "extension": "201", "priority": 1 }]
+            }),
+        )
+        .await;
+    assert_eq!(billing.status, StatusCode::CREATED, "{}", billing.body);
+    let billing = billing.body["id"].as_str().expect("queue id").to_owned();
+    let hidden = sam.get(&format!("/api/v1/queues/{billing}/agents")).await;
+    assert_eq!(hidden.status, StatusCode::NOT_FOUND, "{}", hidden.body);
+    assert_eq!(
+        names(&sam.get("/api/v1/queues/agents").await.body),
+        vec!["Sales", "Support"]
+    );
+    // A token reads every queue, by name.
+    let token = token_with(&mut office, "Agent desktop", json!(["queues:agents"])).await;
+    let everything = office
+        .as_a_backend("GET", "/api/v1/queues/agents", Some(&token), None)
+        .await;
+    let mut documented = Documented::new(String::new());
+    documented.hold("GET", "/queues/agents", 200, &everything);
+    assert_eq!(names(&everything.body), vec!["Billing", "Sales", "Support"]);
+
+    // A member whose group grants the queues section changes anyone's, as an administrator does.
+    let sam_id = user_id(&mut office, "sam@example.com").await;
+    permission_group(&mut office, "Supervisors", &["queues"], &[&sam_id]).await;
+    let granted = sam.json("PUT", &theirs, json!({ "paused": false })).await;
+    assert_eq!(granted.status, StatusCode::OK, "{}", granted.body);
+    assert_eq!(numbers(&sam.get(&agents).await.body), vec!["201", "202"]);
+    test.finish().await.expect("cleanup");
+}
+
+/// A member's queues as the You page reads them, pinned to `web/src/api/queue-agents.fixture.json`: the app's tests
+/// read that same file, so the shape the page is written against is the one this server emits. One phone always in
+/// the queue, one that logs in and is on a break. Regenerate with SIPHON_PBX_WRITE_FIXTURES=1.
+#[tokio::test]
+async fn a_members_queues_are_the_shape_the_web_app_reads() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let queue = a_queue_202_logs_in_to(&mut office).await;
+    let mut sam = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+    hold_extension(&mut office, "202", "sam@example.com").await;
+    let mine = format!("/api/v1/queues/{queue}/agents/202");
+    let on = sam.json("PUT", &mine, json!({ "logged_in": true })).await;
+    assert_eq!(on.status, StatusCode::OK, "{}", on.body);
+    let away = sam
+        .json("PUT", &mine, json!({ "paused": true, "reason": "lunch" }))
+        .await;
+    assert_eq!(away.status, StatusCode::OK, "{}", away.body);
+    let mut answer = sam.get("/api/v1/queues/agents").await.body;
+    // What differs from run to run: the queue ids and the times. Their presence is asserted before they are fixed.
+    for (index, entry) in answer
+        .as_array_mut()
+        .expect("a list")
+        .iter_mut()
+        .enumerate()
+    {
+        assert!(entry["queue"]["id"].is_string(), "{entry}");
+        entry["queue"]["id"] = json!(format!("00000000-0000-4000-8000-{:012}", index + 1));
+        for agent in entry["agents"].as_array_mut().expect("agents") {
+            for field in ["logged_in_at", "paused_at"] {
+                if !agent[field].is_null() {
+                    agent[field] = json!("2026-12-26T09:00:00Z");
+                }
+            }
+        }
+    }
+    let expected = format!("{}\n", serde_json::to_string_pretty(&answer).expect("json"));
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api/queue-agents.fixture.json");
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "web/src/api/queue-agents.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+    );
     test.finish().await.expect("cleanup");
 }
 
