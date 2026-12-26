@@ -712,6 +712,15 @@ describe("trunk health", () => {
     );
   });
 
+  it("says checking for a trunk no probe has answered yet, not down", () => {
+    expect(healthPill("both", health({ state: "checking", up: 0, checks_missed: 0 }))).toEqual({
+      label: "checking",
+      tone: "idle",
+    });
+    // Positive control: the same counts with the trunk down read as down.
+    expect(healthPill("both", health({ state: "down", up: 0, checks_missed: 0 }))?.tone).toBe("crit");
+  });
+
   it("says a host that does not resolve, and is silent for a trunk that is not served", () => {
     expect(healthPill("outbound", health({ state: "no_address", up: 0, total: 0 }))).toEqual({
       label: "host does not resolve",

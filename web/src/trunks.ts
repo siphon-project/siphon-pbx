@@ -65,6 +65,8 @@ export function healthPill(
   switch (health.state) {
     case "healthy":
       return { label: "up", tone: "ok" };
+    case "checking":
+      return { label: "checking", tone: "idle" };
     case "down":
       return {
         label: `down, ${health.checks_missed ?? 0}/${health.failure_threshold ?? 0} missed`,

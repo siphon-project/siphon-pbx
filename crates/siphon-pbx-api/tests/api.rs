@@ -34458,6 +34458,7 @@ async fn trunk_health_reports_each_state_and_only_the_organisations_own_groups()
         ("Unresolved", "outbound", "198.51.100.128/26"),
         ("Missing", "both", "198.51.100.192/26"),
         ("Inbound", "inbound", "203.0.113.0/26"),
+        ("Checking", "outbound", "203.0.113.128/26"),
     ] {
         let mut settings = address_trunk(name, &[network]);
         settings["direction"] = json!(direction);
@@ -34477,6 +34478,9 @@ async fn trunk_health_reports_each_state_and_only_the_organisations_own_groups()
 
     // One admin answer holding the office's groups, another organisation's, the Teams group, and a group
     // for the inbound-only trunk that siphon-sip would never really report.
+    // siphon-sip 1.30.0: a probed destination no probe has answered yet is not healthy but `unknown`.
+    let mut checking = gateway_group(&ids["Checking"], 0, 1, 0);
+    checking["destinations"][0]["state"] = json!("unknown");
     let admin = fake_admin(
         200,
         json!([
@@ -34486,6 +34490,7 @@ async fn trunk_health_reports_each_state_and_only_the_organisations_own_groups()
             gateway_group(&theirs, 1, 1, 0),
             gateway_group(&ids["Inbound"], 1, 1, 0),
             gateway_group(siphon_pbx_core::config::TEAMS_GATEWAY_GROUP, 1, 3, 0),
+            checking,
         ])
         .to_string(),
     );
@@ -34510,9 +34515,12 @@ async fn trunk_health_reports_each_state_and_only_the_organisations_own_groups()
     assert_eq!(of("Missing")["state"], "no_address");
     assert_eq!(of("Missing")["total"], Value::Null);
     assert_eq!(of("Inbound")["state"], "not_served");
-    // Exactly the five trunks of this organisation: neither the other organisation's trunk nor the Teams
+    // Beside `Down`, which has the same counts and no destination awaiting its first probe.
+    assert_eq!(of("Checking")["state"], "checking");
+    assert_eq!(of("Checking")["up"], 0);
+    // Exactly the six trunks of this organisation: neither the other organisation's trunk nor the Teams
     // group is in the answer, while the office's own are (the positive control above).
-    assert_eq!(entries.len(), 5, "{entries:?}");
+    assert_eq!(entries.len(), 6, "{entries:?}");
     assert!(
         !entries
             .iter()

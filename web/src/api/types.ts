@@ -1508,7 +1508,7 @@ export interface TrunkRegistration {
   updated_at: string;
 }
 
-export type TrunkHealthState = "healthy" | "down" | "no_address" | "not_served";
+export type TrunkHealthState = "healthy" | "checking" | "down" | "no_address" | "not_served";
 
 /** One trunk's health as this node's siphon-sip sees it from its OPTIONS probes. The counts are null when
  *  siphon-sip reported no group for the trunk, which is not the same as a group reporting zero. */
