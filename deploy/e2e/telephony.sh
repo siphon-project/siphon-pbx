@@ -159,6 +159,12 @@
 #                                      leaves by `queue_failover` where drawn (the destination asserted),
 #                                      by `unavailable` where not; the bot's session stays valid meanwhile
 #                                      and GET transfer reads `queued` while waiting, then `completed`
+#   call events                      a token with calls:events follows a queued call to an agent who answers:
+#                                      call.started, queue.entered, queue.offered, call.ringing, queue.answered,
+#                                      call.answered and call.ended, in order, naming the agent and sharing the
+#                                      call_id the CDR carries; a caller who hangs up while waiting leaves with
+#                                      queue.left abandoned; a reconnect with Last-Event-ID replays only what
+#                                      followed it; a token without the scope is 403, none 401, a bad cursor 400
 #   a voice bot's warm transfer      the caller is taken off the bot and hears the hold prompt looping; the
 #                                      same bot consults the destination on a `kind: consult` session told the
 #                                      summary and no destinations; accepted, the two are joined with audio
@@ -16120,6 +16126,183 @@ done
 office_status_for DELETE "/flows/$status_queue_flow" >/dev/null
 office_status_for DELETE "/queues/$status_queue" >/dev/null
 office_status_for DELETE "/extensions/$status_agent_number" >/dev/null
+
+fi
+if step 1 "call events: a token with calls:events follows a queued call to an agent who answers, in order under the call id the record carries, a caller who gives up waiting leaves the queue abandoned, and a reconnect with Last-Event-ID replays only what followed"; then
+# What the route's own tests cannot say: the events come from the real call actors on the real stack, in the
+# order the wire produced them. The stream is read by curl into a file and checked by call_events_check.py, which
+# parses it as any SSE client would and shares no code with the PBX. The call id the events carry is held to the
+# one the CDR receiver was sent for the same call, so "one id" means the record's own.
+#
+# Ports: 5320 is the agent's phone (media 6440), 5321 the answered caller (6441), 5322 the one who gives up (6442).
+# The agent's phone is the one that registered and it answers the call, so no INVITE is left to retransmit to
+# a port a later step reuses; the second queue's only member is never registered, so nothing is rung for it.
+call_events_check="$here/call_events_check.py"
+events_highest="$(api_call GET /extensions |
+  jq -r '[.[].number | select(test("^[0-9]+$")) | tonumber] | if length == 0 then empty else max end')"
+[ -n "$events_highest" ] || fail "no numeric extension to derive the call events step's from"
+events_agent="$((events_highest + 14))"
+events_nobody="$((events_highest + 15))"
+api_call POST /extensions "$(jq -cn --arg number "$events_agent" \
+  '{number: $number, name: "Events agent", voicemail: false}')" >/dev/null
+api_call POST /extensions "$(jq -cn --arg number "$events_nobody" \
+  '{number: $number, name: "Events nobody", voicemail: false}')" >/dev/null
+events_agent_password="$(api_call POST "/extensions/$events_agent/credential" | jq -r .password)"
+[ -n "$events_agent_password" ] && [ "$events_agent_password" != null ] ||
+  fail "no credential was issued for the call events agent $events_agent"
+register_phone office.test "$events_agent" "$events_agent_password" 30s 5320 || {
+  tail -n 40 "$work/sipp-register-$events_agent-5320.log" >&2
+  fail "the call events agent $events_agent did not register"
+}
+events_agent_registered=""
+for _ in $(seq 40); do
+  events_agent_registered="$(api_call GET /extensions/registrations |
+    jq -r --arg number "$events_agent" '[.[] | select(.number == $number) |
+      select((.contacts | length) >= 1) | .number] | first // empty')"
+  [ -n "$events_agent_registered" ] && break
+  sleep 0.5
+done
+[ -n "$events_agent_registered" ] || fail "the call events agent $events_agent never reached siphon-pbx as registered"
+events_queue="$(create_queue "Events" 120 60 true "$events_agent")"
+events_empty_queue="$(create_queue "Events nobody" 120 60 true "$events_nobody")"
+{ [ -n "$events_queue" ] && [ "$events_queue" != null ] && [ -n "$events_empty_queue" ] &&
+  [ "$events_empty_queue" != null ]; } || fail "the call events queues were not created"
+events_queue_flow="$(queue_flow "+15550233" "$events_queue" "")"
+events_empty_flow="$(queue_flow "+15550234" "$events_empty_queue" "")"
+events_token="$(api_call POST /tokens '{"name": "Desktop", "scopes": ["calls:events"]}' | jq -r .token)"
+events_other_token="$(api_call POST /tokens '{"name": "Not a desktop", "scopes": ["cdrs:read"]}' | jq -r .token)"
+{ [ -n "$events_token" ] && [ "$events_token" != null ] && [ -n "$events_other_token" ] &&
+  [ "$events_other_token" != null ]; } || fail "the tokens for following call events were not issued"
+events_url="http://office.test:$port/api/v1/calls/events"
+# events_status <token or ""> [query]: the status the stream answers, without reading the stream.
+events_status() {
+  local arguments=(--silent --output /dev/null --write-out '%{http_code}' --max-time 5
+    --resolve "office.test:$port:$stack_address")
+  [ -z "$1" ] || arguments+=(--header "authorization: Bearer $1")
+  curl "${arguments[@]}" "$events_url${2:-}" || true
+}
+# The refusals, each beside the control that the same request with the scope is let in (the stream below).
+[ "$(events_status "$events_other_token")" = 403 ] ||
+  fail "a token without calls:events was not refused the call events stream"
+[ "$(events_status "")" = 401 ] || fail "the call events stream answered a request with no token"
+[ "$(events_status "$events_token" "?after=%2A%2A")" = 400 ] ||
+  fail "a cursor the stream never gave out was not refused 400"
+events_a="$work/events-a-$run.sse"
+rm -f "$events_a" "$work/events-a-$run.headers"
+curl --silent --no-buffer --resolve "office.test:$port:$stack_address" \
+  --header "authorization: Bearer $events_token" --dump-header "$work/events-a-$run.headers" \
+  --output "$events_a" "$events_url" &
+events_a_pid=$!
+# The head is sent once the stream has found where it starts (the newest event there is now), so nothing the calls
+# below do can fall before it. A proxy-free hop: the first keep-alive, at fifteen seconds, is the latest it can be.
+events_open=""
+for _ in $(seq 40); do
+  if grep -q '^HTTP/[0-9.]* 200' "$work/events-a-$run.headers" 2>/dev/null; then
+    events_open=yes
+    break
+  fi
+  sleep 1
+done
+[ -n "$events_open" ] || {
+  kill "$events_a_pid" 2>/dev/null || true
+  fail "the call events stream did not open: $(cat "$work/events-a-$run.headers" 2>/dev/null)"
+}
+grep -qi '^content-type: text/event-stream' "$work/events-a-$run.headers" ||
+  fail "the call events stream is not text/event-stream: $(cat "$work/events-a-$run.headers")"
+
+cp "$here/phone_answers_bridged_uas.xml" "$work/scenarios/phone_answers_bridged_uas.xml"
+cp "$here/invite_prompt_then_ring_uac.xml" "$work/scenarios/invite_prompt_then_ring_uac.xml"
+cp "$here/invite_queue_waits_uac.xml" "$work/scenarios/invite_queue_waits_uac.xml"
+events_phone="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_answers_bridged_uas.xml \
+  -i "$stack_address" -p 5320 -mi "$stack_address" -mp 6440 \
+  -m 1 -timeout 120s)"
+events_answered_sip="e2e-events-answered-$run@example.invalid"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_prompt_then_ring_uac.xml \
+  -i "$stack_address" -p 5321 -mi "$stack_address" -mp 6441 \
+  -s +15550233 -cid_str "$events_answered_sip" \
+  -m 1 -timeout 90s -timeout_error "$stack_address:5060" >"$work/sipp-$events_answered_sip.log" 2>&1; then
+  tail -n 40 "$work/sipp-$events_answered_sip.log" >&2
+  docker logs "$events_phone" 2>&1 | tail -n 40 >&2
+  docker rm --force "$events_phone" >/dev/null 2>&1 || true
+  kill "$events_a_pid" 2>/dev/null || true
+  fail "the call whose events are followed was not bridged onto its agent"
+fi
+phone_passed "$events_phone" "the agent of the call whose events are followed"
+docker rm --force "$events_phone" >/dev/null 2>&1 || true
+events_abandoned_sip="e2e-events-abandoned-$run@example.invalid"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_queue_waits_uac.xml \
+  -i "$stack_address" -p 5322 -mi "$stack_address" -mp 6442 \
+  -s +15550234 -cid_str "$events_abandoned_sip" \
+  -m 1 -timeout 90s -timeout_error "$stack_address:5060" >"$work/sipp-$events_abandoned_sip.log" 2>&1; then
+  tail -n 40 "$work/sipp-$events_abandoned_sip.log" >&2
+  kill "$events_a_pid" 2>/dev/null || true
+  fail "a caller who waited in a queue and hung up was not carried through the call"
+fi
+# Both calls have ended once two call.ended events are in the file: the stream is polled every 200 ms.
+events_complete=""
+for _ in $(seq 30); do
+  if python3 -I "$call_events_check" ended "$events_a" 2 2>/dev/null; then
+    events_complete=yes
+    break
+  fi
+  sleep 1
+done
+kill "$events_a_pid" 2>/dev/null || true
+wait "$events_a_pid" 2>/dev/null || true
+[ -n "$events_complete" ] || {
+  cat "$events_a" >&2
+  fail "the call events stream did not carry both calls to their end"
+}
+events_answered_id="$(python3 -I "$call_events_check" answered "$events_a" "$events_answered_sip" "$events_agent")" || {
+  cat "$events_a" >&2
+  fail "the events of the answered queue call are not the ladder the wire produced"
+}
+events_abandoned_id="$(python3 -I "$call_events_check" abandoned "$events_a" "$events_abandoned_sip")" || {
+  cat "$events_a" >&2
+  fail "the events of the caller who gave up waiting are not the ones expected"
+}
+# The id the events carry is the one the record the receiver was sent carries.
+wait_for_cdr "$events_answered_sip" "$cdr_good"
+wait_for_cdr "$events_abandoned_sip" "$cdr_good and .queues[0].result == \"abandoned\""
+for pair in "$events_answered_sip:$events_answered_id" "$events_abandoned_sip:$events_abandoned_id"; do
+  record_call_id="$(jq -rs --arg call "${pair%%:*}" \
+    '[.[] | select(.sip_call_id == $call) | .call_id] | first // empty' "$cdr_dir/received.jsonl")"
+  [ -n "$record_call_id" ] && [ "$record_call_id" = "${pair#*:}" ] ||
+    fail "the events of ${pair%%:*} carry call_id ${pair#*:}, the record carries '$record_call_id'"
+done
+# Reconnecting with the id of the answer replays what followed it, the end of the first call and the whole of the
+# second, and nothing up to the id. The same stream read by `?after=` is the same.
+events_answer_cursor="$(python3 -I "$call_events_check" id "$events_a" "$events_answered_sip" call.answered)"
+events_b="$work/events-b-$run.sse"
+rm -f "$events_b"
+curl --silent --no-buffer --max-time 5 --resolve "office.test:$port:$stack_address" \
+  --header "authorization: Bearer $events_token" --header "last-event-id: $events_answer_cursor" \
+  --output "$events_b" "$events_url" || true
+python3 -I "$call_events_check" resumed "$events_a" "$events_b" "$events_answer_cursor" >/dev/null || {
+  cat "$events_b" >&2
+  fail "a stream resumed at the answer did not hold exactly what followed it"
+}
+events_c="$work/events-c-$run.sse"
+rm -f "$events_c"
+curl --silent --no-buffer --max-time 5 --resolve "office.test:$port:$stack_address" \
+  --header "authorization: Bearer $events_token" \
+  --output "$events_c" "$events_url?after=$events_answer_cursor" || true
+cmp -s "$events_b" "$events_c" || fail "?after= and Last-Event-ID resumed to different streams"
+for flow_id in "$events_queue_flow" "$events_empty_flow"; do
+  office_status_for DELETE "/flows/$flow_id" >/dev/null
+done
+for queue_id in "$events_queue" "$events_empty_queue"; do
+  office_status_for DELETE "/queues/$queue_id" >/dev/null
+done
+for extension in "$events_agent" "$events_nobody"; do
+  office_status_for DELETE "/extensions/$extension" >/dev/null
+done
 
 fi
 if step 1 "call detail records: each call reached the operator's receiver once, signed, with its disposition and the organisation's reference, a refused first delivery was retried, and a range can be sent again"; then
