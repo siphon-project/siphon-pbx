@@ -15998,6 +15998,94 @@ office_status_for DELETE "/flows/$abandoned_queue_flow" >/dev/null
 office_status_for DELETE "/queues/$abandoned_queue" >/dev/null
 
 fi
+if step 1 "an agent logs in to a queue from their own account: logged out the queue does not ring their phone, logged in it does, and on a break it does not again"; then
+# The queue engine has honoured a login since #674, but nothing on the wire proved it, and an agent's own account
+# could not set one. Here the agent is a member of the organisation who holds the queue's agent extension and
+# signs in with their own session, never the administrator's: each change below goes through that session.
+#
+# The refusals cannot pass vacuously. While the agent is logged out or on a break the caller waits the queue's
+# whole maximum and leaves by failover with **no leg at all**: the agent's phone is registered (the first queue
+# step) and nothing listens on its port, so an offer would be recorded as a leg that failed. The positive control
+# sits between them on the same queue and the same phone: logged in, the phone is rung and bridged.
+agent_member_email="queue-agent-$run@example.com"
+agent_member_cookies="$work/queue-agent-member-cookies"
+agent_member_call() { request office.test "$agent_member_cookies" "$@"; }
+agent_invite_link="$(api_call POST /users/invites "$(jq -cn --arg email "$agent_member_email" \
+  '{email: $email, role: "member"}')" | jq -r .link)"
+agent_invite="${agent_invite_link##*invite=}"
+[ -n "$agent_invite" ] && [ "$agent_invite" != null ] && [ "$agent_invite" != "$agent_invite_link" ] ||
+  fail "the agent was not invited: $agent_invite_link"
+agent_member_call POST /join "$(jq -cn --arg token "$agent_invite" \
+  '{invite: $token, name: "Queue Agent", password: "a long passphrase for the queue agent"}')" |
+  jq -e '.user.role == "member"' >/dev/null || fail "the agent did not join as a member"
+agent_member_id="$(api_call GET /users |
+  jq -r --arg email "$agent_member_email" '.users[] | select(.email == $email) | .id')"
+[ -n "$agent_member_id" ] || fail "the agent is not among the organisation's users"
+api_call PUT "/extensions/$queue_agent/holder" "$(jq -cn --arg holder "$agent_member_id" '{holder: $holder}')" \
+  >/dev/null || fail "the agent was not made the holder of extension $queue_agent"
+
+logs_in_queue="$(api_call POST /queues "$(jq -cn --arg member "$queue_agent" --arg music "$prompt_id" '{
+  name: "Agents log in", strategy: "ring_all", max_wait_secs: 10, join_when_empty: true,
+  leave_when_empty: false, hold_music: $music, agent_ring_secs: 30, agent_retry_secs: 1,
+  wrap_up_secs: 0, members: [{extension: $member, priority: 1, dynamic: true}]
+}')" | jq -r .id)"
+[ -n "$logs_in_queue" ] && [ "$logs_in_queue" != null ] || fail "the queue whose agent logs in was not created"
+logs_in_queue_flow="$(queue_flow "+15550159" "$logs_in_queue" "")"
+own_agent="/queues/$logs_in_queue/agents/$queue_agent"
+
+# not_offered <call id> <sipp port> <media port> <what>: a caller waits the whole line and leaves by failover, and
+# the agent's phone was never offered the call.
+not_offered() {
+  local call="$1"
+  if ! docker run --rm $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf /scenarios/invite_answered_uac.xml \
+    -i "$stack_address" -p "$2" -mi "$stack_address" -mp "$3" \
+    -s +15550159 -cid_str "$call" \
+    -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call.log" 2>&1; then
+    tail -n 40 "$work/sipp-$call.log" >&2
+    fail "the caller to the queue whose agent is $4 was not hung up through the failover route"
+  fi
+  local kept
+  kept="$(call_record "$call")"
+  jq -e --arg flow "$logs_in_queue_flow" '.flow_id == $flow and .outcome.outcome == "hung_up"
+    and .outcome.node == "gave-up" and (.legs | length) == 0' <<<"$kept" >/dev/null ||
+    fail "the queue offered a caller to an agent who is $4: $(jq -c '{outcome, legs}' <<<"$kept")"
+}
+
+# The agent sees the queue from their own account, logged out.
+agent_member_call GET /queues/agents |
+  jq -e --arg queue "$logs_in_queue" --arg agent "$queue_agent" '[.[] | select(.queue.id == $queue) | .agents[]]
+    | length == 1 and .[0].extension == $agent and .[0].dynamic and (.[0].logged_in | not)' >/dev/null ||
+  fail "the agent does not see the queue they are in, logged out: $(agent_member_call GET /queues/agents)"
+not_offered "e2e-queue-logged-out-$run@example.invalid" 5323 6443 "logged out"
+
+# A colleague's extension is not the agent's to change, while their own is.
+colleague_status="$(curl --silent --output /dev/null --write-out '%{http_code}' --cookie "$agent_member_cookies" \
+  --resolve "office.test:$port:$stack_address" --request PUT --header "x-requested-with: siphon-pbx" \
+  --header "content-type: application/json" --data '{"logged_in": true}' \
+  "http://office.test:$port/api/v1/queues/$logs_in_queue/agents/$queue_nobody")"
+[ "$colleague_status" = 404 ] || fail "the agent changed an extension they do not hold (HTTP $colleague_status)"
+agent_member_call PUT "$own_agent" '{"logged_in": true}' | jq -e '.logged_in' >/dev/null ||
+  fail "the agent could not log their own extension in to the queue"
+
+queue_agent_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_answers_bridged_uas.xml \
+  -i "$stack_address" -p 5093 -mi "$stack_address" -mp 6150 \
+  -m 1 -timeout 120s)"
+call_id="e2e-queue-logged-in-$run@example.invalid"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_prompt_then_ring_uac.xml \
+  -i "$stack_address" -p 5324 -mi "$stack_address" -mp 6444 \
+  -s +15550159 -cid_str "$call_id" \
+  -m 1 -timeout 90s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$queue_agent_container" 2>&1 | tail -n 40 >&2
+  docker rm --force "$queue_agent_container" >/dev/null 2>&1 || true
+  fail "the queue did not bridge a caller onto the agent who had logged in from their own account"
+fi
 if step 1 "a queue nobody is staffing: the caller is turned away at once, with nothing rung at all"; then
 # The fourth ending, and the control for the three above: a queue that admits nobody when it is unstaffed
 # sends the caller straight out of its failover port. It is the one shape in which NO ring is placed, so it
@@ -16032,10 +16120,12 @@ jq -e --arg flow "$unstaffed_queue_flow" '.flow_id == $flow and .final_code == 2
 # first, then the queues, then the extensions. Read through `office_status_for` rather than `api_call`:
 # this script runs under `set -e`, and a refusal there would abort the run inside its own cleanup.
 for queue_flow_id in "$answered_queue_flow" "$impatient_queue_flow" "$breakout_queue_flow" \
-  "$unstaffed_queue_flow"; do
+  "$unstaffed_queue_flow" "${logs_in_queue_flow:-}"; do
+  [ -n "$queue_flow_id" ] || continue
   office_status_for DELETE "/flows/$queue_flow_id" >/dev/null
 done
-for queue_id in "$answered_queue" "$impatient_queue" "$breakout_queue" "$unstaffed_queue"; do
+for queue_id in "$answered_queue" "$impatient_queue" "$breakout_queue" "$unstaffed_queue" "${logs_in_queue:-}"; do
+  [ -n "$queue_id" ] || continue
   office_status_for DELETE "/queues/$queue_id" >/dev/null
 done
 for queue_extension in "$queue_agent" "$queue_nobody"; do
@@ -16053,6 +16143,25 @@ done
 api_call GET /extensions | jq -e --arg agent "$queue_agent" --arg nobody "$queue_nobody" \
   'all(.[]; .number != $agent and .number != $nobody)' >/dev/null ||
   fail "the queue's own extensions outlived its steps"
+
+fi
+docker rm --force "$queue_agent_container" >/dev/null 2>&1 || true
+record="$(call_record "$call_id")"
+jq -e --arg agent "$queue_agent" '.outcome.outcome == "answered" and .outcome.by == $agent
+  and (.legs | length) == 1 and .legs[0].extension_number == $agent and .legs[0].outcome == "answered"' \
+  <<<"$record" >/dev/null || fail "the logged-in agent's call was kept as $(jq -c '{outcome, legs}' <<<"$record")"
+
+# On a break, from their own account, with a reason: in the queue still, and offered nothing.
+agent_member_call PUT "$own_agent" '{"paused": true, "reason": "lunch"}' |
+  jq -e '.paused and .pause_reason == "lunch" and .logged_in' >/dev/null ||
+  fail "the agent could not take a break from their own account"
+not_offered "e2e-queue-on-a-break-$run@example.invalid" 5325 6445 "on a break"
+agent_member_call PUT "$own_agent" '{"logged_in": false}' | jq -e '(.logged_in | not) and (.paused | not)' \
+  >/dev/null || fail "the agent could not log out from their own account"
+# The audit log names the agent, not the administrator.
+api_call GET "/audit?limit=1" | jq -e '.[0].action == "queue.agent_logged_out" and .[0].actor == "Queue Agent"' \
+  >/dev/null || fail "the audit log does not name the agent for their own logout: $(api_call GET "/audit?limit=1")"
+printf '   (logged out: not offered; logged in: rung and bridged; on a break: not offered; a colleague: 404)\n'
 
 fi
 if step 1 "queue status: a token with queues:read sees one caller waiting, and how long, while the caller is in the line, and nobody once the caller has hung up"; then
