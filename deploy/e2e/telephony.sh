@@ -16086,6 +16086,25 @@ if ! docker run --rm $(sipp_network) \
   docker rm --force "$queue_agent_container" >/dev/null 2>&1 || true
   fail "the queue did not bridge a caller onto the agent who had logged in from their own account"
 fi
+docker rm --force "$queue_agent_container" >/dev/null 2>&1 || true
+record="$(call_record "$call_id")"
+jq -e --arg agent "$queue_agent" '.outcome.outcome == "answered" and .outcome.by == $agent
+  and (.legs | length) == 1 and .legs[0].extension_number == $agent and .legs[0].outcome == "answered"' \
+  <<<"$record" >/dev/null || fail "the logged-in agent's call was kept as $(jq -c '{outcome, legs}' <<<"$record")"
+
+# On a break, from their own account, with a reason: in the queue still, and offered nothing.
+agent_member_call PUT "$own_agent" '{"paused": true, "reason": "lunch"}' |
+  jq -e '.paused and .pause_reason == "lunch" and .logged_in' >/dev/null ||
+  fail "the agent could not take a break from their own account"
+not_offered "e2e-queue-on-a-break-$run@example.invalid" 5325 6445 "on a break"
+agent_member_call PUT "$own_agent" '{"logged_in": false}' | jq -e '(.logged_in | not) and (.paused | not)' \
+  >/dev/null || fail "the agent could not log out from their own account"
+# The audit log names the agent, not the administrator.
+api_call GET "/audit?limit=1" | jq -e '.[0].action == "queue.agent_logged_out" and .[0].actor == "Queue Agent"' \
+  >/dev/null || fail "the audit log does not name the agent for their own logout: $(api_call GET "/audit?limit=1")"
+printf '   (logged out: not offered; logged in: rung and bridged; on a break: not offered; a colleague: 404)\n'
+
+fi
 if step 1 "a queue nobody is staffing: the caller is turned away at once, with nothing rung at all"; then
 # The fourth ending, and the control for the three above: a queue that admits nobody when it is unstaffed
 # sends the caller straight out of its failover port. It is the one shape in which NO ring is placed, so it
@@ -16143,25 +16162,6 @@ done
 api_call GET /extensions | jq -e --arg agent "$queue_agent" --arg nobody "$queue_nobody" \
   'all(.[]; .number != $agent and .number != $nobody)' >/dev/null ||
   fail "the queue's own extensions outlived its steps"
-
-fi
-docker rm --force "$queue_agent_container" >/dev/null 2>&1 || true
-record="$(call_record "$call_id")"
-jq -e --arg agent "$queue_agent" '.outcome.outcome == "answered" and .outcome.by == $agent
-  and (.legs | length) == 1 and .legs[0].extension_number == $agent and .legs[0].outcome == "answered"' \
-  <<<"$record" >/dev/null || fail "the logged-in agent's call was kept as $(jq -c '{outcome, legs}' <<<"$record")"
-
-# On a break, from their own account, with a reason: in the queue still, and offered nothing.
-agent_member_call PUT "$own_agent" '{"paused": true, "reason": "lunch"}' |
-  jq -e '.paused and .pause_reason == "lunch" and .logged_in' >/dev/null ||
-  fail "the agent could not take a break from their own account"
-not_offered "e2e-queue-on-a-break-$run@example.invalid" 5325 6445 "on a break"
-agent_member_call PUT "$own_agent" '{"logged_in": false}' | jq -e '(.logged_in | not) and (.paused | not)' \
-  >/dev/null || fail "the agent could not log out from their own account"
-# The audit log names the agent, not the administrator.
-api_call GET "/audit?limit=1" | jq -e '.[0].action == "queue.agent_logged_out" and .[0].actor == "Queue Agent"' \
-  >/dev/null || fail "the audit log does not name the agent for their own logout: $(api_call GET "/audit?limit=1")"
-printf '   (logged out: not offered; logged in: rung and bridged; on a break: not offered; a colleague: 404)\n'
 
 fi
 if step 1 "queue status: a token with queues:read sees one caller waiting, and how long, while the caller is in the line, and nobody once the caller has hung up"; then
