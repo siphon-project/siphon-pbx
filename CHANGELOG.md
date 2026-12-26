@@ -65,6 +65,9 @@ All notable changes to siphon-pbx are documented here. The format follows
   never answers goes down on its first failed probe instead of after about 90 seconds. Trunk health reads such a
   trunk as `checking` (the Trunks page says so) rather than `down` until its first probe round trip. 1.29.0's LCR
   additions are not configured by siphon-pbx.
+- **siphon-rtp 1.11.0.** A DTMF burst no longer shifts the audio timestamps after it, and a prompt toward one party
+  of a bot's call no longer cuts the other party's audio to the bot and the recording. Its new takeover of either
+  party is not used by siphon-pbx yet.
 
 ### Fixed
 
