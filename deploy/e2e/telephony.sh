@@ -16096,6 +16096,10 @@ jq -e --arg agent "$queue_agent" '.outcome.outcome == "answered" and .outcome.by
 agent_member_call PUT "$own_agent" '{"paused": true, "reason": "lunch"}' |
   jq -e '.paused and .pause_reason == "lunch" and .logged_in' >/dev/null ||
   fail "the agent could not take a break from their own account"
+# A break reaches the queue through the directory snapshot it reads, which is good for a second
+# (`SNAPSHOT_GOOD_FOR`, siphon-pbx-control queues.rs): the documented "every node within a few seconds". A caller
+# arriving inside that second is offered by the snapshot from before the break, so the call waits it out first.
+sleep 3
 not_offered "e2e-queue-on-a-break-$run@example.invalid" 5325 6445 "on a break"
 agent_member_call PUT "$own_agent" '{"logged_in": false}' | jq -e '(.logged_in | not) and (.paused | not)' \
   >/dev/null || fail "the agent could not log out from their own account"
