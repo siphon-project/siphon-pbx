@@ -8,6 +8,11 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **An agent logs in to their queues and takes a break from their own account.** A member who holds an extension in
+  a queue can log it in, out and on a break, with an optional reason, from their You page or the same API routes with
+  their session; they see and change only the extensions they hold, in the queues those are in. A new read,
+  `GET /api/v1/queues/agents`, lists every queue with the agents the caller may see (a member's own, everything for
+  an administrator or a `queues:agents` token). No migration and no new scope.
 - **A program can follow calls and queues as they happen.** `GET /api/v1/calls/events` with an organisation API token
   is a server-sent events stream: `call.started`, `call.ringing`, `call.answered`, `call.ended`, `queue.entered`,
   `queue.offered`, `queue.answered` and `queue.left`, each with the call's id (the detail record's), the SIP Call-ID, the

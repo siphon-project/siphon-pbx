@@ -56630,7 +56630,7 @@ async fn deleting_a_queue_takes_its_logins_and_leaves_those_of_another_queue() {
         queue_agents::set(
             &test.database,
             by,
-            &tenant,
+            &siphon_pbx_core::access::Viewer::Everything(tenant.clone()),
             queue,
             &ExtensionId::from("201"),
             queue_agents::AgentChange {
@@ -56663,7 +56663,7 @@ async fn deleting_an_extension_takes_its_logins_and_leaves_those_of_another() {
         queue_agents::set(
             &test.database,
             by,
-            &tenant,
+            &siphon_pbx_core::access::Viewer::Everything(tenant.clone()),
             &queue,
             &ExtensionId::from(number),
             queue_agents::AgentChange {
@@ -56704,7 +56704,7 @@ async fn saving_a_queue_forgets_the_logins_of_a_member_who_left_or_stopped_loggi
         queue_agents::set(
             &test.database,
             by,
-            &tenant,
+            &siphon_pbx_core::access::Viewer::Everything(tenant.clone()),
             &queue,
             &ExtensionId::from(number),
             queue_agents::AgentChange {
@@ -56735,9 +56735,13 @@ async fn saving_a_queue_forgets_the_logins_of_a_member_who_left_or_stopped_loggi
     queues::update(&test.database, by, &tenant, &queue, &settings)
         .await
         .expect("members added again");
-    let logins = queue_agents::list(&test.database, &tenant, &queue)
-        .await
-        .expect("list");
+    let logins = queue_agents::list(
+        &test.database,
+        &siphon_pbx_core::access::Viewer::Everything(tenant.clone()),
+        &queue,
+    )
+    .await
+    .expect("list");
     assert!(
         logins.iter().all(|login| login.dynamic && !login.logged_in),
         "{logins:?}"

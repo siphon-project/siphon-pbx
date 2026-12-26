@@ -91,10 +91,10 @@ fn every_operation_answers_the_refusals_every_token_route_can_give() {
         counted += 1;
     }
     // 105 an operator token reaches (three the device credentials of an extension, one the ICE servers of an extension, three of them the caps on translated calls, one the call detail records,
-    // five the prompts, two placing a call and reading it back, one amending the default flow, two making and amending the flow placed calls run, one the arnacon endpoint, one the status of the queues, two the agents of a queue), and the eighteen organisation operations a program places a call, asks for a web-call
+    // five the prompts, two placing a call and reading it back, one amending the default flow, two making and amending the flow placed calls run, one the arnacon endpoint, one the status of the queues, two the agents of a queue), and the nineteen organisation operations a program places a call, asks for a web-call
     // token, reads one back, switches a live call's translation on and off, pulls its call detail records,
-    // manages its prompts, reads and sets its transfer settings, reads the status of its queues, reads its live calls, follows its call events and logs the agents of its queues in and out with.
-    assert_eq!(counted, 126);
+    // manages its prompts, reads and sets its transfer settings, reads the status of its queues, reads its live calls, follows its call events, lists every queue's agents and logs the agents of its queues in and out with.
+    assert_eq!(counted, 127);
 }
 
 #[test]

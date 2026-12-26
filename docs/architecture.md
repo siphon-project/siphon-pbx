@@ -1656,9 +1656,11 @@ call and **not read out**, because speaking a number needs number audio this rel
 the validator warns at publish time wherever a queue asks for it. A dynamic member takes calls only while
 logged in to the queue. A login is a row of `queue_agents` (migration 0168), apart from the queue's settings so that
 saving those cannot undo it, and is set through `PUT /queues/{id}/agents/{number}` by a session, an API token or an
-operator token with `queues:agents`. The live directory carries it, so every node's engine reads the same logins
+operator token with `queues:agents`; a member without the queues section reaches only the extensions they hold, a
+filter `queue_agents` applies through the session's `Viewer`. The live directory carries it, so every node's engine reads the same logins
 within the couple of seconds its snapshot is good for. A break is kept the same way in `queue_agent_pauses`
-(migration 0169), for any member: the agent is offered no caller but still staffs the queue, so its callers wait.
+(migration 0169), for any member: the agent is offered no caller and does not staff the queue, so a queue whose
+agents are all on a break follows its settings for an empty one.
 
 **Call pickup is the other thing that reaches past one call, and it is built the same way.** A phone
 dialling `*8` has to find a *different* call — one still ringing somewhere in the same organisation — stop

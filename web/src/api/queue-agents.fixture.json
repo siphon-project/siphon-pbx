@@ -1,0 +1,36 @@
+[
+  {
+    "agents": [
+      {
+        "dynamic": false,
+        "extension": "202",
+        "logged_in": true,
+        "logged_in_at": null,
+        "pause_reason": null,
+        "paused": false,
+        "paused_at": null
+      }
+    ],
+    "queue": {
+      "id": "00000000-0000-4000-8000-000000000001",
+      "name": "Sales"
+    }
+  },
+  {
+    "agents": [
+      {
+        "dynamic": true,
+        "extension": "202",
+        "logged_in": true,
+        "logged_in_at": "2026-12-26T09:00:00Z",
+        "pause_reason": "lunch",
+        "paused": true,
+        "paused_at": "2026-12-26T09:00:00Z"
+      }
+    ],
+    "queue": {
+      "id": "00000000-0000-4000-8000-000000000002",
+      "name": "Support"
+    }
+  }
+]

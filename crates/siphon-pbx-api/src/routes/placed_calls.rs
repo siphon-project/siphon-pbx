@@ -162,6 +162,11 @@ pub const ROUTES: &[TokenRoute] = &[
     // These two also take a session in the queues section: see `queue_agents::ManagingAgents`.
     TokenRoute {
         method: "GET",
+        path: "/queues/agents",
+        scope: Scope::QueuesAgents,
+    },
+    TokenRoute {
+        method: "GET",
         path: "/queues/{id}/agents",
         scope: Scope::QueuesAgents,
     },

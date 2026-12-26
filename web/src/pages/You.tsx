@@ -3,7 +3,7 @@
 
 import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { api } from "../api/client";
-import type { CallForwarding, Extension, LinkStatus, Me } from "../api/types";
+import type { AgentLogin, CallForwarding, Extension, LinkStatus, Me, QueueAgents } from "../api/types";
 import { CallsIn } from "../components/CallsIn";
 import { Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
@@ -15,6 +15,7 @@ import { avatarTint, initials } from "../format";
 import { linkOffer, linkReturn, linkStartUrl, nameProblem } from "../identityLink";
 import { oidcErrorMessage } from "../oidc";
 import { sectionDescription, sectionLabel } from "../sections";
+import { type AgentAction, actionChange, actionLabel, agentActions, agentStatus } from "../agentLogin";
 
 export function You({ me, account }: { me: Me; account: Account }) {
   const user = me.user;
@@ -114,6 +115,7 @@ export function You({ me, account }: { me: Me; account: Account }) {
           </div>
         </div>
         {user.extensions.length ? <YourCalls numbers={user.extensions} /> : null}
+        {user.extensions.length ? <YourQueues /> : null}
         <div className="card panel stack">
           <div className="nav-label" style={{ padding: 0 }}>
             Signing in
@@ -191,6 +193,135 @@ function YourCalls({ numbers }: { numbers: string[] }) {
         </div>
       ))}
     </>
+  );
+}
+
+/** The longest reason a break takes, as the server counts it (`queue_agents::REASON_MAX_CHARS`). */
+const BREAK_REASON_MAX_CHARS = 100;
+
+/**
+ * Logging in to the queues the signed-in user's extensions are in, and taking a break from them. The server answers
+ * only their own phones (`GET /queues/agents`), so a member sees exactly what they may change; nothing shows when
+ * none of their extensions is in a queue.
+ */
+function YourQueues() {
+  const [queues, setQueues] = useState<QueueAgents[]>([]);
+  const [pausing, setPausing] = useState<{ queue: QueueAgents["queue"]; agent: AgentLogin } | null>(null);
+  useEffect(() => {
+    api.queues.agents().then(setQueues, toastError);
+  }, []);
+
+  const replace = (queueId: string, updated: AgentLogin) =>
+    setQueues((current) =>
+      current.map((entry) =>
+        entry.queue.id === queueId
+          ? {
+              ...entry,
+              agents: entry.agents.map((agent) => (agent.extension === updated.extension ? updated : agent)),
+            }
+          : entry,
+      ),
+    );
+  const act = async (queue: QueueAgents["queue"], agent: AgentLogin, action: AgentAction, reason = "") => {
+    try {
+      replace(queue.id, await api.queues.setAgent(queue.id, agent.extension, actionChange(action, reason)));
+      toast(`${actionLabel(action)}: ${queue.name}, extension ${agent.extension}`);
+      return true;
+    } catch (error) {
+      toastError(error);
+      return false;
+    }
+  };
+
+  if (queues.length === 0) return null;
+  return (
+    <div className="card panel stack">
+      {pausing ? (
+        <TakeABreak
+          queueName={pausing.queue.name}
+          onClose={() => setPausing(null)}
+          onSubmit={async (reason) => {
+            if (await act(pausing.queue, pausing.agent, "pause", reason)) setPausing(null);
+          }}
+        />
+      ) : null}
+      <div className="nav-label" style={{ padding: 0 }}>
+        Your queues
+      </div>
+      <span className="hint">
+        A queue offers you its callers while you are in it. A break keeps your place and stops the offers until you end
+        it; calls straight to your extension still reach you.
+      </span>
+      {queues.flatMap((entry) =>
+        entry.agents.map((agent) => {
+          const status = agentStatus(agent);
+          return (
+            <div className="row" style={{ gap: 12, flexWrap: "wrap" }} key={`${entry.queue.id}:${agent.extension}`}>
+              <span style={{ fontWeight: 500, minWidth: 140 }}>{entry.queue.name}</span>
+              <span className="mono faint">{agent.extension}</span>
+              <span className={`pill ${status.tone}`}>{status.label}</span>
+              <span style={{ marginLeft: "auto", display: "flex", gap: 8 }}>
+                {agentActions(agent).map((action) => (
+                  <button
+                    key={action}
+                    className="btn"
+                    type="button"
+                    onClick={() =>
+                      action === "pause" ? setPausing({ queue: entry.queue, agent }) : void act(entry.queue, agent, action)
+                    }
+                  >
+                    {actionLabel(action)}
+                  </button>
+                ))}
+              </span>
+            </div>
+          );
+        }),
+      )}
+    </div>
+  );
+}
+
+/** Ask for a break's optional reason, which is only stored and shown. */
+function TakeABreak({
+  queueName,
+  onClose,
+  onSubmit,
+}: {
+  queueName: string;
+  onClose: () => void;
+  onSubmit: (reason: string) => Promise<void>;
+}) {
+  const [reason, setReason] = useState("");
+  const [busy, setBusy] = useState(false);
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    await onSubmit(reason);
+    setBusy(false);
+  };
+  return (
+    <Modal title={`Take a break from ${queueName}`} onClose={onClose}>
+      <form className="stack" onSubmit={submit}>
+        <Field label="Reason" hint="Optional. Shown to whoever manages the queue, and gone when the break ends.">
+          <input
+            className="input"
+            value={reason}
+            maxLength={BREAK_REASON_MAX_CHARS}
+            onChange={(event) => setReason(event.target.value)}
+            autoFocus
+          />
+        </Field>
+        <div className="panel-foot">
+          <button className="btn" type="button" onClick={onClose}>
+            Cancel
+          </button>
+          <button className="btn primary" type="submit" disabled={busy}>
+            Take a break
+          </button>
+        </div>
+      </form>
+    </Modal>
   );
 }
 

@@ -5,10 +5,15 @@
 //! their desktop's, and must not be undone by an administrator saving the queue's settings meanwhile. A break is kept
 //! the same way, for any member: a paused agent is in the queue still and is offered no caller.
 //!
+//! **Who may see and change which agent** is a [`Viewer`]'s to say: everything of the organisation for an
+//! administrator, an operator, a token or a member whose group grants the queues section, and for any other member
+//! only the extensions they hold, in the queues those extensions are members of. An agent logs their own phone in
+//! and out and takes their own break; a colleague's is not found, the same answer as a phone that is not a member.
+//!
 //! The live directory reads both ([`logins`], [`pauses`]), so every node's queue engine sees the same logins within the couple of
 //! seconds its snapshot is good for. An agent who logs out or pauses during a call keeps the call and is offered no other.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::SystemTime;
 
 use serde::Serialize;
@@ -16,6 +21,7 @@ use siphon_pbx_flow::ids::{ExtensionId, QueueId};
 use siphon_pbx_flow::queue::{QueueMember, QueueSettings};
 use tokio_postgres::GenericClient;
 
+use crate::access::Viewer;
 use crate::audit::Author;
 use crate::db::Database;
 use crate::error::{Error, Result, parse_stored};
@@ -127,44 +133,156 @@ async fn settings(
     parse_stored("queue", row.get(0))
 }
 
-/// The phones of `queue`, in the order its settings list them, each with its login.
-pub async fn list(
-    database: &Database,
+/// The extensions whose agent the viewer may see and change: `None` for all of them, and for a member who reads
+/// only their own, the extensions they hold now.
+async fn held_by(client: &impl GenericClient, viewer: &Viewer) -> Result<Option<BTreeSet<String>>> {
+    let Some(member) = viewer.member() else {
+        return Ok(None);
+    };
+    Ok(Some(
+        client
+            .query(
+                "SELECT number FROM extensions
+                 WHERE tenant_id = $1::text::uuid AND user_id = $2::text::uuid",
+                &[&viewer.tenant().as_str(), &member],
+            )
+            .await?
+            .iter()
+            .map(|row| row.get(0))
+            .collect(),
+    ))
+}
+
+/// The logins of a set of queues, by queue id and extension.
+type Logins = BTreeMap<(String, String), SystemTime>;
+/// The breaks of a set of queues, by queue id and extension.
+type Pauses = BTreeMap<(String, String), Pause>;
+
+/// The logins and breaks of the organisation's queues, or of one of them.
+async fn logins_and_pauses(
+    client: &impl GenericClient,
     tenant: &TenantId,
+    queue: Option<&QueueId>,
+) -> Result<(Logins, Pauses)> {
+    let queue = queue.map(QueueId::as_str);
+    let since = client
+        .query(
+            "SELECT queue_id::text, extension, logged_in_at FROM queue_agents
+             WHERE tenant_id = $1::text::uuid AND ($2::text IS NULL OR queue_id = $2::text::uuid)",
+            &[&tenant.as_str(), &queue],
+        )
+        .await?
+        .iter()
+        .map(|row| ((row.get(0), row.get(1)), row.get(2)))
+        .collect();
+    let pauses = client
+        .query(
+            "SELECT queue_id::text, extension, paused_at, reason FROM queue_agent_pauses
+             WHERE tenant_id = $1::text::uuid AND ($2::text IS NULL OR queue_id = $2::text::uuid)",
+            &[&tenant.as_str(), &queue],
+        )
+        .await?
+        .iter()
+        .map(|row| ((row.get(0), row.get(1)), (row.get(2), row.get(3))))
+        .collect();
+    Ok((since, pauses))
+}
+
+/// The phones of one queue the viewer may see, in the order its settings list them, each with its login.
+fn agents_of(
     queue: &QueueId,
+    settings: &QueueSettings,
+    held: Option<&BTreeSet<String>>,
+    since: &mut Logins,
+    pauses: &mut Pauses,
 ) -> Result<Vec<AgentLogin>> {
-    let mut connection = database.get().await?;
-    let transaction = connection.transaction().await?;
-    let settings = settings(&transaction, tenant, queue).await?;
-    let mut since: BTreeMap<String, SystemTime> = transaction
-        .query(
-            "SELECT extension, logged_in_at FROM queue_agents WHERE queue_id = $1::text::uuid",
-            &[&queue.as_str()],
-        )
-        .await?
-        .iter()
-        .map(|row| (row.get(0), row.get(1)))
-        .collect();
-    let mut pauses: BTreeMap<String, Pause> = transaction
-        .query(
-            "SELECT extension, paused_at, reason FROM queue_agent_pauses WHERE queue_id = $1::text::uuid",
-            &[&queue.as_str()],
-        )
-        .await?
-        .iter()
-        .map(|row| (row.get(0), (row.get(1), row.get(2))))
-        .collect();
-    transaction.commit().await?;
     let mut agents = Vec::new();
     for member in &settings.members {
-        let extension = member.agent.extension().map(ExtensionId::as_str);
+        let Some(extension) = member.agent.extension().map(ExtensionId::as_str) else {
+            continue;
+        };
+        if held.is_some_and(|held| !held.contains(extension)) {
+            continue;
+        }
+        let key = (queue.as_str().to_owned(), extension.to_owned());
         agents.extend(AgentLogin::of(
             member,
-            extension.and_then(|extension| since.remove(extension)),
-            extension.and_then(|extension| pauses.remove(extension)),
+            since.remove(&key),
+            pauses.remove(&key),
         )?);
     }
     Ok(agents)
+}
+
+/// The phones of `queue` the viewer may see, in the order its settings list them, each with its login.
+///
+/// A member who reads only their own sees the extensions they hold, and a queue none of them is in is not found,
+/// so as not to say it exists.
+pub async fn list(
+    database: &Database,
+    viewer: &Viewer,
+    queue: &QueueId,
+) -> Result<Vec<AgentLogin>> {
+    let tenant = viewer.tenant();
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let settings = settings(&transaction, tenant, queue).await?;
+    let held = held_by(&transaction, viewer).await?;
+    let (mut since, mut pauses) = logins_and_pauses(&transaction, tenant, Some(queue)).await?;
+    transaction.commit().await?;
+    let agents = agents_of(queue, &settings, held.as_ref(), &mut since, &mut pauses)?;
+    if held.is_some() && agents.is_empty() {
+        return Err(Error::NotFound("queue"));
+    }
+    Ok(agents)
+}
+
+/// A queue, named, as [`list_all`] answers it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct QueueName {
+    pub id: QueueId,
+    pub name: String,
+}
+
+/// One queue's phones the viewer may see, with their logins.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct QueueAgents {
+    pub queue: QueueName,
+    pub agents: Vec<AgentLogin>,
+}
+
+/// Every queue of the organisation with at least one phone the viewer may see, by name, each with those phones'
+/// logins: for a member who reads only their own, the queues their extensions are in, which is how they find them.
+pub async fn list_all(database: &Database, viewer: &Viewer) -> Result<Vec<QueueAgents>> {
+    let tenant = viewer.tenant();
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let queues = transaction
+        .query(
+            "SELECT id::text, name, settings::text FROM queues
+             WHERE tenant_id = $1::text::uuid ORDER BY name, id",
+            &[&tenant.as_str()],
+        )
+        .await?;
+    let held = held_by(&transaction, viewer).await?;
+    let (mut since, mut pauses) = logins_and_pauses(&transaction, tenant, None).await?;
+    transaction.commit().await?;
+    let mut answer = Vec::new();
+    for row in &queues {
+        let id = QueueId::from(row.get::<_, String>(0));
+        let settings: QueueSettings = parse_stored("queue", row.get(2))?;
+        let agents = agents_of(&id, &settings, held.as_ref(), &mut since, &mut pauses)?;
+        if !agents.is_empty() {
+            answer.push(QueueAgents {
+                queue: QueueName {
+                    id,
+                    name: row.get(1),
+                },
+                agents,
+            });
+        }
+    }
+    Ok(answer)
 }
 
 /// Log `extension` in to `queue` or out of it, or start or end their break there. Setting what it already is changes
@@ -172,19 +290,28 @@ pub async fn list(
 ///
 /// Logging out ends a break. An extension that is not a member is not found. Logging out one who does not log in is
 /// a conflict, since such a member is always in the queue, and so is a break of one who is not logged in.
+///
+/// A member who reads only their own changes only an extension they hold: anyone else's is not found, the same answer
+/// as a phone that is not a member, decided in the transaction that makes the change.
 pub async fn set(
     database: &Database,
     by: impl Into<Author<'_>>,
-    tenant: &TenantId,
+    viewer: &Viewer,
     queue: &QueueId,
     extension: &ExtensionId,
     change: AgentChange,
 ) -> Result<AgentLogin> {
     let by: Author<'_> = by.into();
+    let tenant = viewer.tenant();
     let change = change.checked()?;
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
     let settings = settings(&transaction, tenant, queue).await?;
+    if let Some(held) = held_by(&transaction, viewer).await?
+        && !held.contains(extension.as_str())
+    {
+        return Err(Error::NotFound("agent"));
+    }
     let member = settings
         .members
         .iter()
